@@ -96,6 +96,7 @@ mod result_ids;
 pub mod ruby_evidence;
 pub mod ruby_instrumenter;
 pub mod ruby_mutants;
+pub mod ruby_probes;
 pub mod ruby_project;
 pub mod ruby_run;
 pub mod run_currency;

@@ -1,41 +1,26 @@
 # frozen_string_literal: true
 
 # Development gate for the Ruby frontend. For every file in a corpus it
-# applies the plan's insertions the way the runtime does, adds the runtime's
-# own load-time probe before every statement, and checks
-# against Ruby itself that
-#   1. the transformed source compiles and keeps its line count,
-#   2. every stdlib branch key the plan expects exists in the untouched
-#      source where the plan says (Ruby 3.3 reads the keys there; 3.4+ reads
-#      no keys at all, so the transformed positions are not checked),
-#   3. every statement the plan expects to prove by a line is either on a
-#      countable line or carries a load-time probe.
+# applies the plan's insertions the way the runtime does and checks against
+# Ruby itself that the transformed source compiles and keeps its line count.
 #
 # With `--load` it also runs each file twice, once untouched and once
-# transformed, each in its own process, and checks that
-#   4. the transformation changed nothing: a file that loads untouched still
-#      loads with its probes, which exercises every wrapped expression, and
-#      defines the same number of methods.
-# Library files that cannot load outside their own dependency tree fail both
-# runs and are skipped.
+# transformed, each in its own process, and checks that the transformation
+# changed nothing: a file that loads untouched still loads with its probes,
+# which exercises every wrapped expression, and defines the same number of
+# methods. Library files that cannot load outside their own dependency tree
+# fail both runs and are skipped.
 #
-# The runtime's own `Supercov::LoadTime` does the transformation and the
-# column arithmetic here, so this sweep tests the code that ships.
+# The runtime's own `Supercov::LoadTime` does the transformation here, so
+# this sweep tests the code that ships.
 #
 # Usage:
 #   cargo run -p supercov-engine --example ruby_plan -- FILES... > plan.json
 #   ruby scripts/ruby-position-sweep.rb [--load] plan.json
 #
-# Exit status is non-zero when any file fails. On Ruby 3.3, which does not
-# apply Coverage to code compiled by hand, checks 2 and 3 are skipped -- 3.3
-# reads no keys and probes every statement, as 3.4 does -- and methods are
-# counted from the compiled instruction sequences instead.
+# Exit status is non-zero when any file fails.
 
-require "coverage"
 require "json"
-
-# Ruby 3.3 does not apply Coverage to code compiled by hand.
-HAND_COMPILED_COVERAGE = (RUBY_VERSION.split(".").first(2).map(&:to_i) <=> [3, 4]) >= 0
 
 # The methods an instruction sequence defines, wherever they nest.
 def method_iseqs(iseq)
@@ -47,47 +32,12 @@ require_relative "../runtime/ruby/supercov_runtime"
 
 # One file, transformed the way the runtime transforms it.
 class SweptFile
-  attr_reader :path, :plan, :source, :transformed, :probed_lines
+  attr_reader :source, :transformed
 
   def initialize(path, plan)
-    @path = path
-    @plan = plan
     @source = File.binread(path)
-    # As the runtime does on 3.4+: every statement gets a table probe.
-    lines = plan["lines"].to_h { |line, id| [line.to_i, id] }
-    extra, probes = Supercov::LoadTime.statement_probes(
-      "$__supercov", 1 << 40, lines, plan["statementOffsets"] || {}, [],
-      plan["ractorBlocks"] || [], Supercov::LINE_TABLE, plan["refineBlocks"] || [], @source
-    )
-    @probed_lines = probes.each_value.to_h { |target| [target["id"], true] }
-    @edits = Supercov::LoadTime.merge_edits(plan["edits"], extra)
-    @transformed = Supercov::LoadTime.apply_edits(@source, @edits)
-    @index = Supercov::LoadTime.index_edits(@source, @edits)
-  end
-
-  def shifted(span, kind) = Supercov::LoadTime.shift(span, kind, @index)
-
-  # The keys as Ruby 3.3 looks them up: positions in the untouched source. A
-  # key that proves nothing (an `if` whose decision is probed and whose arms
-  # own their lines) is not checked: Ruby folds some of those away entirely,
-  # `if x and false` for one, and nothing depends on them.
-  def branch_keys
-    plan["branches"].filter_map do |branch|
-      next if branch["hits"].empty? && branch["decision"].nil?
-
-      key = branch["key"]
-      ["branch", key["group"], key["branch"], *key["unshifted"].flatten]
-    end
-  end
-
-  # Statements the plan proves by their first line, and whether that line is
-  # countable in the transformed source or carries a load-time probe.
-  def unprovable_lines(reported_lines)
-    plan["lines"].filter_map do |line, id|
-      next if @probed_lines[id] || !reported_lines[line.to_i - 1].nil?
-
-      "line #{line} is neither countable nor probed"
-    end
+    edits = plan["edits"].flat_map { |edit| [edit["offset"], edit["text"]] }
+    @transformed = Supercov::LoadTime.apply_edits(@source, edits)
   end
 end
 
@@ -96,33 +46,19 @@ end
 # raises here instead of passing silently.
 class StubProbe
   def c(_key, _index, value) = value
-  def d(_key, value) = value
-  def w(_key, value) = value
-  def f(_key, value) = value
-  def l(_key, value) = value
-  def ok(_key, value) = value
-  def hm(_key, value) = value
-  def fb(_key) = nil
-  def pre(_key) = nil
-  def es(_key) = nil
-  def s(_key) = nil
-  def n(_key, value) = value
-  def hs(_key) = nil
-  def h(_key, _index) = nil
-  def hm0(_key) = nil
-  def p(_key) = nil
-  def ok0(_key) = nil
+  %i[d w u f l n ok hm].each { |name| define_method(name) { |_key, value| value } }
+  %i[pre es hs h hm0 p ok0 z t lp].each { |name| define_method(name) { |*| nil } }
 end
 
 # `--load-one` runs in its own process: load one file, with or without its
-# insertions, and report where Ruby says its methods are.
+# insertions, and report how many methods it defines.
 def load_one(plan_path, path, probed)
   plans = JSON.parse(File.read(plan_path))
   file = SweptFile.new(path, plans.fetch(path))
   synthetic = "/supercov-sweep/#{File.basename(path)}"
   $__supercov = StubProbe.new
-  $__supercov_lines = {}
-  Coverage.start(lines: true, branches: true, methods: true)
+  $__supercov_hit = {}
+  $__supercov_loop = {}
   iseq = nil
   begin
     source = probed ? file.transformed : file.source.dup.force_encoding(Encoding::UTF_8)
@@ -132,13 +68,7 @@ def load_one(plan_path, path, probed)
     puts JSON.generate("status" => "unloadable", "error" => "#{error.class}: #{error.message.to_s.lines.first.to_s.strip}")
     return
   end
-  unless HAND_COMPILED_COVERAGE
-    puts JSON.generate("status" => "loaded", "methods" => Array.new(method_iseqs(iseq)))
-    return
-  end
-  reported = Coverage.result(stop: true, clear: true)[synthetic] || {}
-  methods = (reported[:methods] || {}).keys.map { |method| [method[1].to_s, method[2], method[3], method[4], method[5]] }
-  puts JSON.generate("status" => "loaded", "methods" => methods)
+  puts JSON.generate("status" => "loaded", "methods" => method_iseqs(iseq))
 end
 
 # A child that hangs (a file that starts a server at load, say) must not stop
@@ -184,11 +114,9 @@ end
 load_mode = ARGV.delete("--load")
 plan_path = ARGV.fetch(0)
 plans = JSON.parse(File.read(plan_path))
-Coverage.start(lines: true, branches: true, methods: true)
 
 files = 0
 failures = 0
-probed_at_runtime = 0
 loaded = 0
 methods_seen = 0
 plans.each do |path, plan|
@@ -199,13 +127,12 @@ plans.each do |path, plan|
     next
   end
   file = SweptFile.new(path, plan)
-  probed_at_runtime += file.probed_lines.size
   if file.transformed.count("\n") != file.source.count("\n")
     puts "LINES  #{path}: line count changed"
     failures += 1
     next
   end
-  # A synthetic path keeps Coverage entries apart between files.
+  # A path of its own, as each file has.
   synthetic = "/supercov-sweep/#{files}/#{File.basename(path)}"
   begin
     RubyVM::InstructionSequence.compile(file.transformed, synthetic, synthetic, 1)
@@ -214,37 +141,16 @@ plans.each do |path, plan|
     failures += 1
     next
   end
-  # The untouched source, compiled apart, is where Ruby 3.3 reads the keys.
-  plain_synthetic = "/supercov-sweep/#{files}/plain/#{File.basename(path)}"
-  RubyVM::InstructionSequence.compile(file.source.dup.force_encoding(Encoding::UTF_8), plain_synthetic, plain_synthetic, 1)
   missing = []
-  if HAND_COMPILED_COVERAGE
-    results = Coverage.result(stop: false, clear: true)
-    reported = results[synthetic]
-    plain_reported = results[plain_synthetic]
-    if reported.nil? || plain_reported.nil?
-      puts "COVER  #{path}: Ruby reported no coverage for the compiled file"
-      failures += 1
-      next
-    end
-    ruby_keys = {}
-    plain_reported[:branches].each do |group, branches|
-      branches.each_key do |branch|
-        ruby_keys[["branch", group[0].to_s, branch[0].to_s, branch[2], branch[3], branch[4], branch[5]]] = true
-      end
-    end
-    missing = file.branch_keys.reject { |key| ruby_keys[key] }.map { |key| "branch #{key[1..].inspect}" }
-    missing.concat(file.unprovable_lines(reported[:lines]))
-  end
   if load_mode
     plain = load_result(plan_path, path, false)
     if plain["status"] == "loaded"
       probed = load_result(plan_path, path, true)
       if probed["status"] == "loaded"
         loaded += 1
-        methods_seen += plain["methods"].length
-        if plain["methods"].length != probed["methods"].length
-          missing << "defines #{plain['methods'].length} method(s) untouched but #{probed['methods'].length} with probes"
+        methods_seen += plain["methods"]
+        if plain["methods"] != probed["methods"]
+          missing << "defines #{plain['methods']} method(s) untouched but #{probed['methods']} with probes"
         end
       else
         missing << "loads untouched but not with its probes: #{probed['error']}"
@@ -254,12 +160,11 @@ plans.each do |path, plan|
   next if missing.empty?
 
   failures += 1
-  puts "KEYS   #{path}:"
-  missing.first(8).each { |entry| puts "         #{entry}" }
-  puts "         ... #{missing.length - 8} more" if missing.length > 8
+  puts "LOAD   #{path}:"
+  missing.each { |entry| puts "         #{entry}" }
 end
 
-summary = "#{files} file(s), #{failures} failing, #{probed_at_runtime} statement line(s) probed at load time"
-summary += ", #{loaded} file(s) loaded and #{methods_seen} method key(s) checked" if load_mode
+summary = "#{files} file(s), #{failures} failing"
+summary += ", #{loaded} file(s) loaded and #{methods_seen} method(s) checked" if load_mode
 puts summary
 exit(failures.zero? ? 0 : 1)

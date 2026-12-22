@@ -5,24 +5,17 @@
 //! obligation is decided here, ahead of the run, from source alone.
 //!
 //! Alongside the shared [`CoverageManifest`] this module emits a *probe plan*
-//! for the stdlib-only Ruby runtime. The runtime reads Ruby's `Coverage`
-//! module for lines, and proves everything else two ways at once, so that
-//! either interpreter generation can pick its own:
+//! for the stdlib-only Ruby runtime. Every statement takes a probe that notes
+//! it ran, one store and no call. The statement that starts a branch body or
+//! a method body proves the branch, the method and the decision outcome it
+//! witnesses (the `implied` map), and what has no such statement -- an
+//! else-less or modifier `if`, a ternary, `&.`, a `case` without `else`, an
+//! empty body -- gets a probe of its own, as do the operands of `&&`/`||`
+//! for MC/DC, `||=`, loop entry and `rescue` flow.
 //!
-//! - **Ruby 3.4+** reads line events only. Asking `Coverage` for `branches`
-//!   and `methods` too made every sample rebuild both tables for every loaded
-//!   file (7 ms per sample with 550 files, five samples per test), which was
-//!   80% of the runtime's cost. Instead, the statement that starts a branch
-//!   body or a method body proves the branch, the method and the decision
-//!   outcome it witnesses (the `implied` map), and what has no such statement
-//!   — an else-less or modifier `if`, a ternary, `&.`, a `case` without
-//!   `else`, an empty body — gets a probe. Probes also prove what `Coverage`
-//!   never sees: the operands of `&&`/`||` for MC/DC, `||=`, loop entry,
-//!   `rescue` flow and a second statement on a line.
-//! - **Ruby 3.3** cannot apply the insertions (it does not cover code compiled
-//!   by a load hook), so it keeps asking `Coverage` for branches and methods
-//!   and proves those obligations by matching its keys in the untouched
-//!   source; the probe-only remainder is declared unmeasured.
+//! Ruby's own `Coverage` is asked for lines alone, for what loads without
+//! probes: asking it for `branches` and `methods` made every sample rebuild
+//! both tables for every loaded file.
 //!
 //! No insertion contains a newline, so line numbers, backtraces and the
 //! stdlib line table stay exact.
@@ -42,9 +35,10 @@ use crate::{
     coverage_report::{
         BranchAlternativeMeta, BranchMeta, CoverageManifest, DecisionMeta, PointMeta,
     },
+    ruby_probes::{RUBY_HIT_TABLE, RUBY_LOOP_TABLE, condition_ends, numbers},
 };
 
-pub const RUBY_PROBE_PLAN_VERSION: u32 = 1;
+pub const RUBY_PROBE_PLAN_VERSION: u32 = 2;
 /// Global the runtime binds its probe receiver to. Chosen to be unpronounceable
 /// in application code.
 pub const RUBY_PROBE_RECEIVER: &str = "$__supercov";
@@ -127,45 +121,6 @@ impl std::fmt::Display for RubyInstrumenterError {
 
 impl std::error::Error for RubyInstrumenterError {}
 
-/// A source span in one-based lines and zero-based byte columns, the units
-/// Ruby's `Coverage` module reports. Serialized as `[[line, col], [line, col]]`.
-/// What a stdlib key's span names.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum KeyKind {
-    /// A statement list (`then`, `else`, `when`, `in`, a loop body): Ruby
-    /// spans it from its first statement's start to its last statement's
-    /// end, so a probe or wrapper on its first statement becomes part of it.
-    List,
-    /// One expression node: a wrapper around it is a different node.
-    Node,
-    /// A zero-width position at the end of a predicate, which Ruby reports
-    /// for an `if` without a body; it follows anything inserted up to there.
-    Point,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(from = "[[usize; 2]; 2]", into = "[[usize; 2]; 2]")]
-pub struct PlanSpan {
-    pub start: [usize; 2],
-    pub end: [usize; 2],
-}
-
-impl From<[[usize; 2]; 2]> for PlanSpan {
-    fn from(value: [[usize; 2]; 2]) -> Self {
-        Self {
-            start: value[0],
-            end: value[1],
-        }
-    }
-}
-
-impl From<PlanSpan> for [[usize; 2]; 2] {
-    fn from(value: PlanSpan) -> Self {
-        [value.start, value.end]
-    }
-}
-
 /// One text insertion the runtime applies to the original source before
 /// compiling it. Offsets are bytes into the original file; the runtime applies
 /// insertions from the end of the file backwards, so offsets stay valid.
@@ -174,60 +129,14 @@ impl From<PlanSpan> for [[usize; 2]; 2] {
 pub struct Edit {
     pub offset: usize,
     pub text: String,
-    /// `clause`, `statement`, `opener` or `closer`: how the insertion sits
-    /// relative to the node at its offset, which decides whether keys
-    /// starting or ending there move (see [`Collector::shifted`]).
-    pub rank: String,
-    /// The other end of the range the insertion belongs to: the end of the
-    /// wrapped node or probed statement for an opener or probe, the opener's
-    /// offset for a closer.
-    pub scope: usize,
-}
-
-/// A `Coverage` branch key: the group type (`if`, `case`, `&.`, `while`), the
-/// branch type (`then`, `else`, `when`, `in`, `body`) and the branch span in
-/// post-insertion coordinates.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StdlibKey {
-    pub group: String,
-    pub branch: String,
-    /// What the key's span names, which decides how insertions at its edges
-    /// move it (see [`Collector::shifted`]).
-    pub kind: KeyKind,
-    /// Span after the plan's insertions are applied.
-    pub span: PlanSpan,
-    /// Span in the untouched source, for interpreters that cannot apply the
-    /// insertions (Ruby 3.3 does not cover code compiled by a load hook).
-    pub unshifted: PlanSpan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StdlibDecision {
+pub struct ImpliedDecision {
     pub id: String,
     pub value: bool,
     pub outcome: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct BranchKeyPlan {
-    pub key: StdlibKey,
-    /// Obligation IDs proven when this branch executed: alternatives and any
-    /// statement whose first line is shared with an earlier statement.
-    pub hits: Vec<String>,
-    /// A single-condition decision whose vector this branch witnesses.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decision: Option<StdlibDecision>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MethodKeyPlan {
-    pub span: PlanSpan,
-    pub unshifted: PlanSpan,
-    pub id: String,
 }
 
 /// What observing one obligation also proves: the branch body it starts, the
@@ -240,34 +149,7 @@ pub struct ImpliedPlan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hits: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub decisions: Vec<StdlibDecision>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CaseClausePlan {
-    pub key: StdlibKey,
-    pub missed: String,
-    pub selected: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CaseNoMatchPlan {
-    pub key: StdlibKey,
-    pub matched: String,
-    pub unmatched: String,
-}
-
-/// `case` clauses are tested in order, so a clause was missed exactly when a
-/// later clause (or the implicit else) was selected. The runtime derives that
-/// per phase from the selected counts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CasePlan {
-    pub clauses: Vec<CaseClausePlan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_match: Option<CaseNoMatchPlan>,
+    pub decisions: Vec<ImpliedDecision>,
 }
 
 /// Short-circuit structure of a decision. Leaves are condition indexes.
@@ -402,35 +284,25 @@ pub enum ProbeTarget {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RubyFilePlan {
     pub edits: Vec<Edit>,
-    /// Line -> statement id for statements that own their first line.
+    /// The first number of the file's probes, and the one after its last.
+    pub probe_keys: [u64; 2],
+    /// Line -> statement id for statements that own their first line, which
+    /// Ruby's line table reports for a file loaded without its probes.
     pub lines: BTreeMap<usize, String>,
-    /// Statement id -> [start, end] byte offsets for line-owned statements,
-    /// so the runtime can probe one whose first line Ruby turns out not to
-    /// count (`begin`, `case` without subject, multi-line literals).
-    pub statement_offsets: BTreeMap<String, [usize; 2]>,
-    pub branches: Vec<BranchKeyPlan>,
-    pub methods: Vec<MethodKeyPlan>,
-    pub cases: Vec<CasePlan>,
-    /// Obligation id -> what its observation implies (Ruby 3.4+ path).
+    /// Those of `lines` in a `Ractor.new` block, which take no probe: Ruby's
+    /// own line table alone reports them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unprobed: BTreeMap<usize, String>,
+    /// Obligation id -> what its observation implies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub implied: BTreeMap<String, ImpliedPlan>,
-    /// This file's share of [`RubyProbePlan::probe_obligations`], so a file
-    /// the runtime fails to instrument can declare exactly its own.
-    #[serde(default)]
-    pub probe_obligations: Vec<String>,
-    /// Byte ranges of `Ractor.new` blocks, where the runtime must not add
-    /// load-time probes either (see [`RACTOR_BLOCK_LIMITATION`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ractor_blocks: Vec<[usize; 2]>,
-    /// Byte ranges of `refine` blocks. A refinement is active inside its own
-    /// block, so an operator the block refines -- `Hash#[]=` among them --
-    /// is not the one a table probe means; statements there take the
-    /// method-call probe instead.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub refine_blocks: Vec<[usize; 2]>,
+    /// What only a probe proves, unless a statement of `lines` implies it:
+    /// each statement without a line of its own, each function and each
+    /// alternative. A file that loads without its probes declares these.
+    pub probed: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RubyProbePlan {
     pub version: u32,
@@ -438,10 +310,6 @@ pub struct RubyProbePlan {
     pub receiver: String,
     pub files: BTreeMap<String, RubyFilePlan>,
     pub probes: BTreeMap<u64, ProbeTarget>,
-    /// See [`RubyProbePlan::probe_obligations`]; stored so the runtime can
-    /// declare them without re-deriving alternative ids.
-    #[serde(default)]
-    pub probe_obligations: Vec<String>,
     /// The project's code or tests mention Ractors: every probe goes through
     /// [`RUBY_RACTOR_SAFE_RECEIVER`], statements included, which a project
     /// without them never pays for.
@@ -449,33 +317,30 @@ pub struct RubyProbePlan {
     pub ractors: bool,
 }
 
+impl ProbeTarget {
+    /// Whether the probe compares what a mutant would give, which the runtime
+    /// needs the target for.
+    pub fn compares_values(&self) -> bool {
+        matches!(
+            self,
+            Self::Operand { .. } | Self::Call { .. } | Self::Truth { .. }
+        )
+    }
+}
+
 impl RubyProbePlan {
     /// Send every probe through the Ractor-safe receiver.
     pub fn use_ractor_safe_receiver(&mut self) {
         let global = format!("{RUBY_PROBE_RECEIVER}.");
         let safe = format!("{RUBY_RACTOR_SAFE_RECEIVER}.");
-        for file in self.files.values_mut() {
-            for edit in &mut file.edits {
-                edit.text = edit.text.replace(&global, &safe);
-            }
-        }
+        self.files
+            .values_mut()
+            .flat_map(|file| &mut file.edits)
+            .for_each(|edit| {
+                edit.text = stores_as_calls(&edit.text).replace(&global, &safe);
+            });
         self.receiver = RUBY_RACTOR_SAFE_RECEIVER.into();
         self.ractors = true;
-    }
-
-    /// Manifest obligations (points, decisions, branches) that only a probe
-    /// can prove: the union of each file's, which already leaves out what
-    /// Ruby 3.3 still proves through Coverage's keys. An interpreter that
-    /// cannot apply the insertions reports them as unmeasured.
-    pub fn probe_obligations(&self) -> Vec<String> {
-        let mut ids = self
-            .files
-            .values()
-            .flat_map(|file| file.probe_obligations.iter().cloned())
-            .collect::<Vec<_>>();
-        ids.sort();
-        ids.dedup();
-        ids
     }
 }
 
@@ -484,7 +349,7 @@ impl RubyProbePlan {
 fn probe_obligations_of(probes: &BTreeMap<u64, ProbeTarget>) -> Vec<String> {
     {
         let mut ids = BTreeSet::new();
-        for target in probes.values() {
+        probes.values().for_each(|target| {
             match target {
                 ProbeTarget::Statement { id } => {
                     ids.insert(id.clone());
@@ -498,9 +363,11 @@ fn probe_obligations_of(probes: &BTreeMap<u64, ProbeTarget>) -> Vec<String> {
                 } => {
                     ids.insert(id.clone());
                     ids.insert(branch_of(outcome_true));
-                    for derived in logical {
-                        ids.insert(branch_of(&derived.short_circuit));
-                    }
+                    ids.extend(
+                        logical
+                            .iter()
+                            .map(|derived| branch_of(&derived.short_circuit)),
+                    );
                     if let Some(loop_) = loop_ {
                         ids.insert(loop_.id.clone());
                     }
@@ -508,10 +375,8 @@ fn probe_obligations_of(probes: &BTreeMap<u64, ProbeTarget>) -> Vec<String> {
                 ProbeTarget::For { id, .. } => {
                     ids.insert(id.clone());
                 }
-                ProbeTarget::Logical { short_circuit, .. } => {
-                    ids.insert(branch_of(short_circuit));
-                }
-                ProbeTarget::Arrival { short_circuit, .. } => {
+                ProbeTarget::Logical { short_circuit, .. }
+                | ProbeTarget::Arrival { short_circuit, .. } => {
                     ids.insert(branch_of(short_circuit));
                 }
                 ProbeTarget::SafeNavigation { nil, .. } => {
@@ -523,37 +388,76 @@ fn probe_obligations_of(probes: &BTreeMap<u64, ProbeTarget>) -> Vec<String> {
                 }
                 ProbeTarget::Try { id, handlers, .. } => {
                     ids.insert(id.clone());
-                    for handler in handlers {
-                        ids.insert(handler.id.clone());
-                    }
+                    ids.extend(handlers.iter().map(|handler| handler.id.clone()));
                 }
                 // Values, not obligations.
                 ProbeTarget::Operand { .. }
                 | ProbeTarget::Call { .. }
                 | ProbeTarget::Truth { .. } => {}
             }
-        }
+        });
         ids.into_iter().collect()
     }
 }
 
-/// The probe keys an insertion's text calls: every `<receiver>.<name>(<key>`.
-fn probe_keys_in(text: &str) -> Vec<u64> {
+/// The probe numbers an insertion's text names: every
+/// `<receiver>.<name>(<number>` and `<table>[<number>]`.
+fn probe_numbers_in(text: &str) -> Vec<u64> {
     let mut keys = Vec::new();
     let mut rest = text;
     while let Some(position) = rest.find(RUBY_PROBE_RECEIVER) {
         rest = &rest[position + RUBY_PROBE_RECEIVER.len()..];
-        let Some(open) = rest.find('(') else { break };
-        let digits: String = rest[open + 1..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        // Every probe call opens with its key (`.s(12`, `.c(12, 0`), so the
-        // digits always parse.
-        keys.extend(digits.parse::<u64>().ok());
+        let Some(open) = rest.find(['(', '[']) else {
+            break;
+        };
         rest = &rest[open + 1..];
+        let end = rest.find([')', ']', ',']).unwrap_or(rest.len());
+        // Every probe opens with a number (`.hs(12`, `.c(12, 0`), so this
+        // always reads.
+        keys.extend(rest[..end].parse::<u64>().ok());
     }
     keys
+}
+
+/// Record what `number` says.
+fn stored(number: u64) -> String {
+    format!("{RUBY_HIT_TABLE}[{number}] = true")
+}
+
+/// Record whether the loop of `key` is inside its body.
+fn looping(key: u64, inside: bool) -> String {
+    format!("{RUBY_LOOP_TABLE}[{key}] = {inside}")
+}
+
+/// `text` with each store into a probe table made a method call instead, for
+/// where the store would not reach the table: a non-main Ractor may not touch
+/// a global, and inside a `refine` block an operator the block refines --
+/// `Hash#[]=` among them -- is not the one the store means.
+fn stores_as_calls(text: &str) -> String {
+    let mut called = String::new();
+    let mut rest = text;
+    while let Some((before, method, after)) = [(RUBY_HIT_TABLE, "t"), (RUBY_LOOP_TABLE, "lp")]
+        .into_iter()
+        .filter_map(|(table, method)| {
+            let (before, after) = rest.split_once(table)?;
+            Some((before, method, after))
+        })
+        .min_by_key(|(before, _, _)| before.len())
+    {
+        // `[<number>] = <true or false>`, as `stored` and `looping` write it.
+        let (key, after) = after[1..]
+            .split_once("] = ")
+            .expect("a table is only stored into");
+        let value = if after.starts_with("true") {
+            "true"
+        } else {
+            "false"
+        };
+        called.push_str(before);
+        called.push_str(&format!("{RUBY_PROBE_RECEIVER}.{method}({key}, {value})"));
+        rest = &after[value.len()..];
+    }
+    called + rest
 }
 
 /// What Prism gives a `case`'s conditions, and a `case ... in`'s.
@@ -640,42 +544,6 @@ fn obligation_of(id: &str) -> String {
     }
 }
 
-/// Everything Ruby 3.3 proves by matching `Coverage`'s branch and method
-/// keys. A probe that proves one of these on 3.4+ is not a gap on 3.3.
-fn stdlib_provable(
-    branches: &[BranchKeyPlan],
-    cases: &[CasePlan],
-    methods: &[MethodKeyPlan],
-) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
-    for branch in branches {
-        for hit in &branch.hits {
-            ids.insert(obligation_of(hit));
-        }
-        if let Some(decision) = &branch.decision {
-            ids.insert(decision.id.clone());
-            ids.insert(obligation_of(&decision.outcome));
-        }
-    }
-    for case in cases {
-        // A case has a clause at least.
-        ids.extend(case.clauses.iter().flat_map(|clause| {
-            [
-                obligation_of(&clause.missed),
-                obligation_of(&clause.selected),
-            ]
-        }));
-        if let Some(no_match) = &case.no_match {
-            ids.insert(obligation_of(&no_match.matched));
-            ids.insert(obligation_of(&no_match.unmatched));
-        }
-    }
-    for method in methods {
-        ids.insert(method.id.clone());
-    }
-    ids
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct RubyFileObligations {
     pub manifest: CoverageManifest,
@@ -711,25 +579,14 @@ struct PendingEdit {
     order: i64,
     sequence: usize,
     text: String,
-    scope: usize,
 }
 
-/// How a statement that a stdlib branch key proves on Ruby 3.3 is proven on
-/// 3.4+, where no keys are read.
-#[derive(Debug, Clone)]
-enum KeyProof {
-    /// Like any statement: its own line when it owns one, else a probe.
-    Probe,
-    /// The body of a modifier (`x if c`, `x while c`): it runs exactly when
-    /// this decision outcome or loop alternative is observed, and its line
-    /// belongs to the modifier statement.
-    Implied(String),
-}
-
-#[derive(Debug, Clone)]
-struct KeyStatement {
-    index: usize,
-    proof: KeyProof,
+/// What reads a decision: an `if` its truth alone, an `x = a && b` its value,
+/// which its probes then hand back as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Value {
+    Truth,
+    Kept,
 }
 
 /// The body statements whose execution witnesses each outcome of a
@@ -747,21 +604,20 @@ struct Collector<'a> {
     line_starts: Vec<usize>,
     manifest: CoverageManifest,
     lines: BTreeMap<usize, String>,
-    statement_offsets: BTreeMap<String, [usize; 2]>,
-    branches: Vec<BranchKeyPlan>,
-    methods: Vec<MethodKeyPlan>,
-    cases: Vec<CasePlan>,
+    unprobed: BTreeMap<usize, String>,
     implied: BTreeMap<String, ImpliedPlan>,
     probes: BTreeMap<u64, ProbeTarget>,
     edits: Vec<PendingEdit>,
+    first_probe: u64,
     next_probe: &'a mut u64,
     point_ids: BTreeSet<String>,
     decision_ids: BTreeSet<String>,
     branch_ids: BTreeSet<String>,
     claimed_lines: BTreeSet<usize>,
-    /// Statement start offsets a stdlib branch key proves on Ruby 3.3 (index
-    /// into `branches`), and how 3.4+ proves them instead.
-    key_statements: BTreeMap<usize, KeyStatement>,
+    /// The body of a modifier (`x if c`, `x while c`), by its start offset:
+    /// it runs exactly when this decision outcome or loop entry is observed,
+    /// and its line belongs to the modifier statement.
+    modifier_bodies: BTreeMap<usize, String>,
     /// Start offsets of the body expressions of endless method definitions,
     /// which take a wrapped probe because `def m = s(k); expr` would end the
     /// definition at the probe.
@@ -797,7 +653,9 @@ struct Collector<'a> {
     begin_unmeasured: Vec<(String, usize)>,
     /// Byte ranges of `Ractor.new` blocks; no insertion may land inside.
     ractor_blocks: Vec<(usize, usize)>,
-    /// Byte ranges of `refine` blocks (see [`RubyFilePlan::refine_blocks`]).
+    /// Byte ranges of `refine` blocks. A refinement is active inside its own
+    /// block, so an operator the block refines -- `Hash#[]=` among them --
+    /// is not the one a table store means; probes there are method calls.
     refine_blocks: Vec<[usize; 2]>,
 }
 
@@ -826,13 +684,11 @@ impl<'a> Collector<'a> {
                 probe_tables: Default::default(),
             },
             lines: BTreeMap::new(),
-            statement_offsets: BTreeMap::new(),
-            branches: Vec::new(),
-            methods: Vec::new(),
-            cases: Vec::new(),
+            unprobed: BTreeMap::new(),
             implied: BTreeMap::new(),
             probes: BTreeMap::new(),
             edits: Vec::new(),
+            first_probe: *next_probe,
             next_probe,
             point_ids: BTreeSet::new(),
             point_spans: BTreeMap::new(),
@@ -847,7 +703,7 @@ impl<'a> Collector<'a> {
             decision_ids: BTreeSet::new(),
             branch_ids: BTreeSet::new(),
             claimed_lines: BTreeSet::new(),
-            key_statements: BTreeMap::new(),
+            modifier_bodies: BTreeMap::new(),
             endless_bodies: std::collections::BTreeSet::new(),
             tree_logicals: BTreeSet::new(),
             expression_lists: BTreeSet::new(),
@@ -867,48 +723,17 @@ impl<'a> Collector<'a> {
         (line_index + 1, offset - self.line_starts[line_index])
     }
 
-    fn span(&self, start: usize, end: usize) -> PlanSpan {
-        let (start_line, start_column) = self.line_column(start);
-        let (end_line, end_column) = self.line_column(end);
-        PlanSpan {
-            start: [start_line, start_column],
-            end: [end_line, end_column],
-        }
-    }
-
-    fn point_span(&self, offset: usize) -> PlanSpan {
-        let (line, column) = self.line_column(offset);
-        PlanSpan {
-            start: [line, column],
-            end: [line, column],
-        }
-    }
-
-    fn location_span(&self, location: &Location<'_>) -> PlanSpan {
-        self.span(location.start_offset(), location.end_offset())
-    }
-
-    fn node_span(&self, node: &Node<'_>) -> PlanSpan {
-        self.location_span(&node.location())
-    }
-
     fn text(&self, start: usize, end: usize) -> String {
         String::from_utf8_lossy(&self.source[start.min(end)..end.min(self.source.len())])
             .trim()
             .to_owned()
     }
 
-    fn statements_span(&self, statements: &Option<StatementsNode<'_>>) -> Option<PlanSpan> {
-        statements
-            .as_ref()
-            .map(|statements| self.location_span(&statements.location()))
-    }
-
     // -- edits --------------------------------------------------------------
 
     /// No edit holds a newline, so every line keeps its number; the tests
     /// check this of every shape they probe.
-    fn edit(&mut self, offset: usize, rank: EditRank, text: String, scope: usize) {
+    fn edit(&mut self, offset: usize, rank: EditRank, text: String) {
         let order = match rank {
             EditRank::Opener => self.depth,
             EditRank::Closer => -self.depth,
@@ -921,13 +746,12 @@ impl<'a> Collector<'a> {
             order,
             sequence,
             text,
-            scope,
         });
     }
 
     fn probe_key(&mut self, target: ProbeTarget) -> u64 {
         let key = *self.next_probe;
-        *self.next_probe += 1;
+        *self.next_probe += numbers(&target);
         self.probes.insert(key, target);
         key
     }
@@ -1126,8 +950,26 @@ impl<'a> Collector<'a> {
     }
 
     fn wrap(&mut self, start: usize, end: usize, opener: String) {
-        self.edit(start, EditRank::Opener, opener, end);
-        self.edit(end, EditRank::Closer, "))".into(), start);
+        self.wrap_in(start, end, opener, "))".into());
+    }
+
+    fn wrap_in(&mut self, start: usize, end: usize, opener: String, closer: String) {
+        self.edit(start, EditRank::Opener, opener);
+        self.edit(end, EditRank::Closer, closer);
+    }
+
+    /// A condition read for its truth alone, which it keeps: `whens` are the
+    /// stores its being false, and its being true, runs, one of them at least.
+    fn wrap_condition(&mut self, start: usize, end: usize, whens: [Option<String>; 2]) {
+        let closer = match whens {
+            [Some(falsy), Some(truthy)] => format!(") ? ({truthy}) : !({falsy}))"),
+            [Some(falsy), None] => format!(") || !({falsy}))"),
+            [None, truthy] => {
+                let truthy = truthy.expect("a condition ends an evaluation one way at least");
+                format!(") && ({truthy}))")
+            }
+        };
+        self.wrap_in(start, end, "((".into(), closer);
     }
 
     // -- manifest helpers ---------------------------------------------------
@@ -1197,28 +1039,6 @@ impl<'a> Collector<'a> {
         Some(id)
     }
 
-    fn stdlib(
-        &mut self,
-        group: &str,
-        branch: &str,
-        span: PlanSpan,
-        kind: KeyKind,
-        hits: Vec<String>,
-    ) -> usize {
-        self.branches.push(BranchKeyPlan {
-            key: StdlibKey {
-                group: group.into(),
-                branch: branch.into(),
-                kind,
-                span,
-                unshifted: span,
-            },
-            hits,
-            decision: None,
-        });
-        self.branches.len() - 1
-    }
-
     // -- statements ---------------------------------------------------------
 
     /// Prism makes a statements node only for one statement or more.
@@ -1238,35 +1058,22 @@ impl<'a> Collector<'a> {
         }
         self.push_point(&id, start, end, PointKind::Statement, None);
         let (line, _) = self.line_column(start);
-        if let Some(key) = self.key_statements.get(&start).cloned() {
-            // The body of a modifier or one-line branch: on Ruby 3.3 the
-            // stdlib branch key that proves the branch proves this statement.
-            self.branches[key.index].hits.push(id.clone());
-            if let KeyProof::Implied(by) = key.proof {
-                // A modifier body shares its line with the modifier statement,
-                // so the line proves nothing about it; the decision outcome or
-                // loop entry that runs it does.
-                self.claimed_lines.insert(line);
-                self.implied.entry(by).or_default().hits.push(id);
-                return;
-            }
-        }
-        if self.needs_probe(node) {
-            // No instruction carries this statement's first line: `x = begin`
-            // starts executing inside the begin body.
+        if let Some(by) = self.modifier_bodies.get(&start).cloned() {
+            // Its line proves nothing about it; the decision outcome or loop
+            // entry that runs it does.
             self.claimed_lines.insert(line);
-            let key = self.probe_key(ProbeTarget::Statement { id });
-            self.statement_probe(start, end, key);
-        } else if self.claimed_lines.insert(line) {
-            // Ruby's line table counts the statement's first line; the
-            // offsets let the runtime probe it instead where the interpreter
-            // turns out not to count that line.
-            self.lines.insert(line, id.clone());
-            self.statement_offsets.insert(id, [start, end]);
-        } else {
-            let key = self.probe_key(ProbeTarget::Statement { id });
-            self.statement_probe(start, end, key);
+            self.implied.entry(by).or_default().hits.push(id);
+            return;
         }
+        // Ruby's line table counts a statement's first line too, which stands
+        // in for the probe in a file loaded without probes -- unless no
+        // instruction carries the line: `x = begin` starts executing inside
+        // the begin body.
+        if self.claimed_lines.insert(line) && !self.starts_later(node) {
+            self.lines.insert(line, id.clone());
+        }
+        let key = self.probe_key(ProbeTarget::Statement { id });
+        self.statement_probe(start, end, key);
     }
 
     /// `s(k); statement`, or `(s(k); expression)` for the body of an endless
@@ -1274,25 +1081,19 @@ impl<'a> Collector<'a> {
     fn statement_probe(&mut self, start: usize, end: usize, key: u64) {
         if self.endless_bodies.contains(&start) {
             self.depth += 1;
-            self.edit(
-                start,
-                EditRank::Opener,
-                format!("({RUBY_PROBE_RECEIVER}.s({key}); "),
-                end,
-            );
-            self.edit(end, EditRank::Closer, ")".into(), start);
+            self.edit(start, EditRank::Opener, format!("({}; ", stored(key)));
+            self.edit(end, EditRank::Closer, ")".into());
             self.depth -= 1;
         } else {
             self.edit(
                 start,
                 EditRank::StatementProbe,
-                format!("{RUBY_PROBE_RECEIVER}.s({key}); "),
-                end,
+                format!("{}; ", stored(key)),
             );
         }
     }
 
-    fn needs_probe(&self, node: &Node<'_>) -> bool {
+    fn starts_later(&self, node: &Node<'_>) -> bool {
         let value = if let Some(write) = node.as_local_variable_write_node() {
             Some(write.value())
         } else if let Some(write) = node.as_instance_variable_write_node() {
@@ -1322,17 +1123,12 @@ impl<'a> Collector<'a> {
         !self.branches_measured && !ids.iter().any(|id| self.proving.contains(*id))
     }
 
-    /// Register the first statement of a body as proven by a stdlib key.
-    fn key_body(&mut self, statements: Option<StatementsNode<'_>>, index: usize, proof: KeyProof) {
-        if let KeyProof::Implied(by) = &proof {
-            self.proving.insert(by.clone());
-        }
-        if let Some(first) = statements.and_then(|statements| statements.body().iter().next()) {
-            self.key_statements.insert(
-                first.location().start_offset(),
-                KeyStatement { index, proof },
-            );
-        }
+    /// Register the body of a modifier as proven by `by`.
+    fn modifier_body(&mut self, statements: &StatementsNode<'_>, by: String) {
+        // A list has a statement at least, and starts where its first does.
+        self.modifier_bodies
+            .insert(statements.location().start_offset(), by.clone());
+        self.proving.insert(by);
     }
 
     /// A clause header (`when 1 then`, `elsif b`, `else`) runs its test on
@@ -1382,7 +1178,6 @@ impl<'a> Collector<'a> {
                     offset,
                     EditRank::Closer,
                     format!("{before}{RUBY_PROBE_RECEIVER}.hs({key}){after}"),
-                    offset,
                 );
             }
         }
@@ -1465,7 +1260,7 @@ impl<'a> Collector<'a> {
         predicate: Node<'_>,
         kind: &str,
         loop_: Option<LoopTarget>,
-        wrapper: &str,
+        value: Value,
     ) -> Option<u64> {
         let location = predicate.location();
         let (start, end) = (location.start_offset(), location.end_offset());
@@ -1537,26 +1332,63 @@ impl<'a> Collector<'a> {
                 });
             }
         }
+        let not = leaves
+            .iter()
+            .map(|(_, _, not)| not % 2 == 1)
+            .collect::<Vec<_>>();
+        let width = leaves.len();
+        let ends = (value == Value::Truth)
+            .then(|| condition_ends(&tree, &not))
+            .flatten();
+        let until = loop_.as_ref().map(|target| target.until);
         let key = self.probe_key(ProbeTarget::Decision {
             id,
-            width: leaves.len(),
-            not: leaves.iter().map(|(_, _, not)| not % 2 == 1).collect(),
+            width,
+            not,
             tree,
             outcome_true: format!("{outcome_id}:true"),
             outcome_false: format!("{outcome_id}:false"),
             logical: derived,
             loop_,
         });
+        // What an evaluation with this outcome stores: a loop's predicate
+        // also says that the loop goes into its body, or is left.
+        let mut number = key;
+        let mut seen = |(_, outcome): (u64, bool)| {
+            number += 1;
+            match until {
+                Some(until) if until != outcome => {
+                    format!("{}; {}", looping(key, true), stored(number))
+                }
+                Some(_) => format!("{RUBY_PROBE_RECEIVER}.z({key}); {}", stored(number)),
+                None => stored(number),
+            }
+        };
         self.depth += 1;
-        self.wrap(
-            start,
-            end,
-            format!("{RUBY_PROBE_RECEIVER}.{wrapper}({key}, ("),
-        );
-        self.depth += 1;
-        // A lone condition's value is the outcome; the runtime reads it from
-        // the outcome probe, so it needs no wrapper of its own.
-        if leaves.len() > 1 {
+        if let Some(ends) = ends {
+            // Each condition is reached one way, so the one that decides the
+            // outcome names every value before it.
+            self.depth += 1;
+            leaves
+                .iter()
+                .zip(ends)
+                .for_each(|((leaf_start, leaf_end, _), whens)| {
+                    let whens = whens.map(|end| end.map(&mut seen));
+                    self.wrap_condition(*leaf_start, *leaf_end, whens);
+                });
+            self.depth -= 1;
+        } else {
+            let method = match until {
+                None => "d",
+                Some(false) => "w",
+                Some(true) => "u",
+            };
+            self.wrap(
+                start,
+                end,
+                format!("{RUBY_PROBE_RECEIVER}.{method}({key}, ("),
+            );
+            self.depth += 1;
             leaves
                 .iter()
                 .enumerate()
@@ -1567,22 +1399,16 @@ impl<'a> Collector<'a> {
                         format!("{RUBY_PROBE_RECEIVER}.c({key}, {index}, ("),
                     );
                 });
+            self.depth -= 1;
         }
-        self.depth -= 2;
+        self.depth -= 1;
         Some(key)
     }
 
-    /// A single-condition `if`/`unless`/ternary decision: Ruby's `then`/`else`
-    /// counts already witness both outcomes, so no probe is inserted.
-    fn stdlib_decision(
-        &mut self,
-        predicate: Node<'_>,
-        kind: &str,
-        then_index: usize,
-        else_index: usize,
-        then_is_true: bool,
-        proof: DecisionProof,
-    ) {
+    /// A single-condition `if`/`unless`/ternary decision: the first statement
+    /// of each arm witnesses its outcome, so the predicate is probed only
+    /// where an arm has none.
+    fn lone_decision(&mut self, predicate: Node<'_>, kind: &str, proof: DecisionProof) {
         let location = predicate.location();
         let (start, end) = (location.start_offset(), location.end_offset());
         let id = stable_id(self.file, "decision", start, end, kind);
@@ -1618,22 +1444,7 @@ impl<'a> Collector<'a> {
             source,
             [("true", "true"), ("false", "false")],
         );
-        let (true_index, false_index) = if then_is_true {
-            (then_index, else_index)
-        } else {
-            (else_index, then_index)
-        };
-        self.branches[true_index].decision = Some(StdlibDecision {
-            id: id.clone(),
-            value: true,
-            outcome: format!("{outcome_id}:true"),
-        });
-        self.branches[false_index].decision = Some(StdlibDecision {
-            id: id.clone(),
-            value: false,
-            outcome: format!("{outcome_id}:false"),
-        });
-        // Ruby 3.4+ reads no branch keys. Both arms have a statement: each
+        // Both arms have a statement: each
         // arm's first statement witnesses its outcome. Otherwise the
         // predicate is probed -- one call per evaluation, no condition
         // wrapper, because a lone condition's value is the outcome.
@@ -1648,7 +1459,7 @@ impl<'a> Collector<'a> {
                         .entry(statement.clone())
                         .or_default()
                         .decisions
-                        .push(StdlibDecision {
+                        .push(ImpliedDecision {
                             id: id.clone(),
                             value,
                             outcome: format!("{outcome_id}:{value}"),
@@ -1670,7 +1481,11 @@ impl<'a> Collector<'a> {
                 loop_: None,
             });
             self.depth += 1;
-            self.wrap(start, end, format!("{RUBY_PROBE_RECEIVER}.d({key}, ("));
+            self.wrap_condition(
+                operand_location.start_offset(),
+                operand_location.end_offset(),
+                [Some(stored(key + 1)), Some(stored(key + 2))],
+            );
             self.depth -= 1;
         }
     }
@@ -1778,22 +1593,12 @@ impl<'a> Collector<'a> {
         &mut self,
         predicate: impl Fn() -> Node<'n>,
         kind: &str,
-        then_index: usize,
-        else_index: usize,
-        then_is_true: bool,
         proof: DecisionProof,
     ) {
         if self.is_compound(predicate()) {
-            self.probe_decision(predicate(), kind, None, "d");
+            self.probe_decision(predicate(), kind, None, Value::Truth);
         } else {
-            self.stdlib_decision(
-                predicate(),
-                kind,
-                then_index,
-                else_index,
-                then_is_true,
-                proof,
-            );
+            self.lone_decision(predicate(), kind, proof);
         }
     }
 
@@ -1801,29 +1606,6 @@ impl<'a> Collector<'a> {
 
     fn if_node(&mut self, node: &IfNode<'_>, kind: &str) {
         self.predicate_probe(&node.predicate(), true);
-        let location = node.location();
-        let node_span = self.location_span(&location);
-        let then_statements = self.statements_span(&node.statements());
-        // An `if` without a body gets a zero-width key at its predicate's end.
-        let (then_span, then_kind) = match then_statements {
-            Some(span) => (span, KeyKind::List),
-            None => (
-                self.point_span(node.predicate().location().end_offset()),
-                KeyKind::Point,
-            ),
-        };
-        let (else_span, else_kind) = match node.subsequent() {
-            Some(subsequent) => match subsequent.as_else_node() {
-                Some(else_node) => match self.statements_span(&else_node.statements()) {
-                    Some(span) => (span, KeyKind::List),
-                    None => (self.node_span(&subsequent), KeyKind::Node),
-                },
-                None => (self.node_span(&subsequent), KeyKind::Node),
-            },
-            None => (node_span, KeyKind::Node),
-        };
-        let then_index = self.stdlib("if", "then", then_span, then_kind, Vec::new());
-        let else_index = self.stdlib("if", "else", else_span, else_kind, Vec::new());
         if kind == "ternary" {
             // A ternary's arms are expressions, not statements; it has both.
             self.expression_lists.extend(
@@ -1834,21 +1616,17 @@ impl<'a> Collector<'a> {
         } else {
             // `x if c`: the body precedes the keyword and shares its line
             // with the modifier statement, so the true outcome proves it.
-            let modifier = node.statements().is_some_and(|statements| {
+            let modified = node.statements().filter(|statements| {
                 statements.location().start_offset() < node.predicate().location().start_offset()
             });
-            let then_proof = if modifier {
-                KeyProof::Implied(self.decision_outcomes(&node.predicate(), kind).0)
-            } else {
-                KeyProof::Probe
-            };
+            if let Some(body) = modified {
+                self.modifier_body(&body, self.decision_outcomes(&node.predicate(), kind).0);
+            }
             self.claim_line_at(node.predicate().location().end_offset());
-            self.key_body(node.statements(), then_index, then_proof);
             if let Some(subsequent) = node.subsequent()
                 && let Some(else_node) = subsequent.as_else_node()
             {
                 self.claim_line_at(else_node.else_keyword_loc().end_offset());
-                self.key_body(else_node.statements(), else_index, KeyProof::Probe);
             }
         }
         let proof = if kind == "ternary" {
@@ -1865,49 +1643,21 @@ impl<'a> Collector<'a> {
                     .unwrap_or_default(),
             }
         };
-        self.predicate_decision(
-            || node.predicate(),
-            kind,
-            then_index,
-            else_index,
-            true,
-            proof,
-        );
+        self.predicate_decision(|| node.predicate(), kind, proof);
     }
 
     fn unless_node(&mut self, node: &UnlessNode<'_>) {
         self.predicate_probe(&node.predicate(), true);
-        let node_span = self.location_span(&node.location());
-        let then_statements = self.statements_span(&node.statements());
-        let (then_span, then_kind) = match then_statements {
-            Some(span) => (span, KeyKind::List),
-            None => (
-                self.point_span(node.predicate().location().end_offset()),
-                KeyKind::Point,
-            ),
-        };
-        let (else_span, else_kind) = match node.else_clause() {
-            Some(else_node) => match self.statements_span(&else_node.statements()) {
-                Some(span) => (span, KeyKind::List),
-                None => (self.location_span(&else_node.location()), KeyKind::Node),
-            },
-            None => (node_span, KeyKind::Node),
-        };
-        let then_index = self.stdlib("unless", "then", then_span, then_kind, Vec::new());
-        let else_index = self.stdlib("unless", "else", else_span, else_kind, Vec::new());
-        let modifier = node.statements().is_some_and(|statements| {
+        let modified = node.statements().filter(|statements| {
             statements.location().start_offset() < node.predicate().location().start_offset()
         });
-        let then_proof = if modifier {
-            KeyProof::Implied(self.decision_outcomes(&node.predicate(), "unless").1)
-        } else {
-            KeyProof::Probe
-        };
+        if let Some(body) = modified {
+            let (_, falsy) = self.decision_outcomes(&node.predicate(), "unless");
+            self.modifier_body(&body, falsy);
+        }
         self.claim_line_at(node.predicate().location().end_offset());
-        self.key_body(node.statements(), then_index, then_proof);
         if let Some(else_node) = node.else_clause() {
             self.claim_line_at(else_node.else_keyword_loc().end_offset());
-            self.key_body(else_node.statements(), else_index, KeyProof::Probe);
         }
         // `unless` runs `then` when the predicate is falsy.
         let proof = DecisionProof {
@@ -1921,14 +1671,7 @@ impl<'a> Collector<'a> {
                 .into_iter()
                 .collect(),
         };
-        self.predicate_decision(
-            || node.predicate(),
-            "unless",
-            then_index,
-            else_index,
-            false,
-            proof,
-        );
+        self.predicate_decision(|| node.predicate(), "unless", proof);
     }
 
     fn loop_node(
@@ -1959,22 +1702,16 @@ impl<'a> Collector<'a> {
                 until,
             })
         };
-        // The stdlib `body` key proves a same-offset modifier body statement
-        // on 3.3; on 3.4+ `x while c` runs its body exactly when the loop is
-        // entered, and any other body statement is proven like a statement.
-        if let Some(body_span) = self.statements_span(&statements) {
-            let index = self.stdlib(kind, "body", body_span, KeyKind::List, Vec::new());
-            let modifier = !begin_modifier
-                && statements.as_ref().is_some_and(|statements| {
-                    statements.location().start_offset() < predicate.location().start_offset()
-                });
-            let proof = match (&loop_target, modifier) {
-                (Some(target), true) => KeyProof::Implied(target.entered.clone()),
-                _ => KeyProof::Probe,
-            };
-            self.key_body(statements, index, proof);
+        // `x while c` runs its body exactly when the loop is entered; any
+        // other body statement is proven like a statement.
+        if let Some(target) = &loop_target
+            && let Some(body) = statements.filter(|statements| {
+                statements.location().start_offset() < predicate.location().start_offset()
+            })
+        {
+            self.modifier_body(&body, target.entered.clone());
         }
-        self.probe_decision(predicate, kind, loop_target, "w");
+        self.probe_decision(predicate, kind, loop_target, Value::Truth);
     }
 
     fn for_node(&mut self, node: &ForNode<'_>) {
@@ -2010,8 +1747,7 @@ impl<'a> Collector<'a> {
             Some(first) => self.edit(
                 first.location().start_offset(),
                 EditRank::StatementProbe,
-                format!("{RUBY_PROBE_RECEIVER}.fb({key}); "),
-                first.location().end_offset(),
+                format!("{}; {}; ", looping(key, false), stored(key)),
             ),
             None => {
                 self.manifest.unmeasured.push(format!("{id}:entered"));
@@ -2068,13 +1804,11 @@ impl<'a> Collector<'a> {
         self.edit(
             first.location().start_offset(),
             EditRank::StatementProbe,
-            format!("{RUBY_PROBE_RECEIVER}.fb({key}); "),
-            first.location().end_offset(),
+            format!("{}; {}; ", looping(key, false), stored(key)),
         );
     }
 
     fn case_node(&mut self, node: &CaseNode<'_>) {
-        let node_span = self.location_span(&node.location());
         let (start, end) = (node.location().start_offset(), node.location().end_offset());
         // Known up front so that every clause selection also proves "some
         // clause matched" for a `case` without `else`.
@@ -2092,7 +1826,6 @@ impl<'a> Collector<'a> {
                 "case-else",
             )
         });
-        let mut clauses = Vec::new();
         let mut clause_ids = Vec::new();
         // A case has a `when` at least.
         let all = node
@@ -2107,20 +1840,6 @@ impl<'a> Collector<'a> {
                     &format!("case-when-{index}"),
                     [("missed", "not selected"), ("selected", "selected")],
                 )?;
-                let statements = self.statements_span(&when.statements());
-                let span = statements.unwrap_or_else(|| self.location_span(&when.location()));
-                let key_index = self.stdlib(
-                    "case",
-                    "when",
-                    span,
-                    if statements.is_some() {
-                        KeyKind::List
-                    } else {
-                        KeyKind::Node
-                    },
-                    vec![format!("{id}:selected")],
-                );
-                self.key_body(when.statements(), key_index, KeyProof::Probe);
                 let proven =
                     self.clause_proof(&id, &clause_ids, no_match_id.as_deref(), else_id.as_deref());
                 // An empty body gets its probe after `then`, or as a `then` of
@@ -2135,18 +1854,13 @@ impl<'a> Collector<'a> {
                 };
                 self.claim_line_at(offset);
                 self.body_proves(&when.statements(), proven, offset, before, "");
-                clauses.push(CaseClausePlan {
-                    key: self.branches[key_index].key.clone(),
-                    missed: format!("{id}:missed"),
-                    selected: format!("{id}:selected"),
-                });
                 clause_ids.push(id);
                 Some(())
             });
         if all.is_none() {
             return;
         }
-        let no_match = match node.else_clause() {
+        match node.else_clause() {
             Some(else_node) => {
                 let id = self
                     .branch(
@@ -2156,20 +1870,6 @@ impl<'a> Collector<'a> {
                         [("missed", "not selected"), ("selected", "selected")],
                     )
                     .expect("an else follows its case's first clause, registered fresh above");
-                let statements = self.statements_span(&else_node.statements());
-                let span = statements.unwrap_or_else(|| self.location_span(&else_node.location()));
-                let key_index = self.stdlib(
-                    "case",
-                    "else",
-                    span,
-                    if statements.is_some() {
-                        KeyKind::List
-                    } else {
-                        KeyKind::Node
-                    },
-                    vec![format!("{id}:selected")],
-                );
-                self.key_body(else_node.statements(), key_index, KeyProof::Probe);
                 let proven = self.clause_proof(&id, &clause_ids, None, None);
                 self.claim_line_at(else_node.else_keyword_loc().end_offset());
                 self.body_proves(
@@ -2179,43 +1879,25 @@ impl<'a> Collector<'a> {
                     " ",
                     "",
                 );
-                clauses.push(CaseClausePlan {
-                    key: self.branches[key_index].key.clone(),
-                    missed: format!("{id}:missed"),
-                    selected: format!("{id}:selected"),
-                });
-                None
             }
-            None => self
-                .branch(
-                    start,
-                    end,
-                    "case-no-match",
-                    [
-                        ("matched", "some clause matched"),
-                        ("unmatched", "no clause matched"),
-                    ],
-                )
-                .map(|id| {
-                    let key_index = self.stdlib(
-                        "case",
-                        "else",
-                        node_span,
-                        KeyKind::Node,
-                        vec![format!("{id}:unmatched")],
-                    );
-                    // Ruby 3.4+: an `else` of Supercov's own, whose only
-                    // statement is the probe, runs exactly when no clause
-                    // matched and leaves the value nil as before.
-                    self.no_match_probe(&id, &clause_ids, node.end_keyword_loc().start_offset());
-                    CaseNoMatchPlan {
-                        key: self.branches[key_index].key.clone(),
-                        matched: format!("{id}:matched"),
-                        unmatched: format!("{id}:unmatched"),
-                    }
-                }),
-        };
-        self.cases.push(CasePlan { clauses, no_match });
+            None => {
+                let id = self
+                    .branch(
+                        start,
+                        end,
+                        "case-no-match",
+                        [
+                            ("matched", "some clause matched"),
+                            ("unmatched", "no clause matched"),
+                        ],
+                    )
+                    .expect("a case is registered with its first clause, fresh above");
+                // Ruby 3.4+: an `else` of Supercov's own, whose only
+                // statement is the probe, runs exactly when no clause
+                // matched and leaves the value nil as before.
+                self.no_match_probe(&id, &clause_ids, node.end_keyword_loc().start_offset());
+            }
+        }
     }
 
     /// What selecting a clause proves: itself selected, every earlier clause
@@ -2250,7 +1932,6 @@ impl<'a> Collector<'a> {
             end_keyword,
             EditRank::StatementProbe,
             format!("else {RUBY_PROBE_RECEIVER}.hs({key}); "),
-            end_keyword,
         );
     }
 
@@ -2268,7 +1949,7 @@ impl<'a> Collector<'a> {
         }
         let key = self.probe_key(ProbeTarget::Hits { ids });
         let (line, _) = self.line_column(start);
-        self.edit(start, EditRank::Opener, "begin; ".into(), end);
+        self.edit(start, EditRank::Opener, "begin; ".into());
         self.edit(
             end,
             EditRank::Closer,
@@ -2276,13 +1957,10 @@ impl<'a> Collector<'a> {
                 "; rescue ::NoMatchingPatternError; {RUBY_PROBE_RECEIVER}.hs({key}) if \
                  $!.backtrace_locations&.first&.then {{ |l| l.lineno == {line} && l.path == __FILE__ }}; \
                  raise; end"
-            ),
-            start,
-        );
+            ));
     }
 
     fn case_match_node(&mut self, node: &CaseMatchNode<'_>) {
-        let node_span = self.location_span(&node.location());
         let (start, end) = (node.location().start_offset(), node.location().end_offset());
         let no_match_id = node
             .else_clause()
@@ -2298,7 +1976,6 @@ impl<'a> Collector<'a> {
                 "case-else",
             )
         });
-        let mut clauses = Vec::new();
         let mut clause_ids = Vec::new();
         // A case has a `in` at least.
         let all = node
@@ -2313,20 +1990,6 @@ impl<'a> Collector<'a> {
                     &format!("case-in-{index}"),
                     [("missed", "not selected"), ("selected", "selected")],
                 )?;
-                let statements = self.statements_span(&in_node.statements());
-                let span = statements.unwrap_or_else(|| self.location_span(&in_node.location()));
-                let key_index = self.stdlib(
-                    "case",
-                    "in",
-                    span,
-                    if statements.is_some() {
-                        KeyKind::List
-                    } else {
-                        KeyKind::Node
-                    },
-                    vec![format!("{id}:selected")],
-                );
-                self.key_body(in_node.statements(), key_index, KeyProof::Probe);
                 let proven =
                     self.clause_proof(&id, &clause_ids, no_match_id.as_deref(), else_id.as_deref());
                 let (offset, before) = match in_node.then_loc() {
@@ -2335,28 +1998,23 @@ impl<'a> Collector<'a> {
                 };
                 self.claim_line_at(offset);
                 self.body_proves(&in_node.statements(), proven, offset, before, "");
-                clauses.push(CaseClausePlan {
-                    key: self.branches[key_index].key.clone(),
-                    missed: format!("{id}:missed"),
-                    selected: format!("{id}:selected"),
-                });
                 clause_ids.push(id);
                 // A guard is a decision of its own; Ruby reports no branch key
                 // for it, so it is always probe-driven.
                 let pattern = in_node.pattern();
                 if let Some(guard) = pattern.as_if_node() {
                     self.guard_nodes.insert(pattern.location().start_offset());
-                    self.probe_decision(guard.predicate(), "in-guard", None, "d");
+                    self.probe_decision(guard.predicate(), "in-guard", None, Value::Truth);
                 } else if let Some(guard) = pattern.as_unless_node() {
                     self.guard_nodes.insert(pattern.location().start_offset());
-                    self.probe_decision(guard.predicate(), "in-guard-unless", None, "d");
+                    self.probe_decision(guard.predicate(), "in-guard-unless", None, Value::Truth);
                 }
                 Some(())
             });
         if all.is_none() {
             return;
         }
-        let no_match = match node.else_clause() {
+        match node.else_clause() {
             Some(else_node) => {
                 let id = self
                     .branch(
@@ -2366,20 +2024,6 @@ impl<'a> Collector<'a> {
                         [("missed", "not selected"), ("selected", "selected")],
                     )
                     .expect("an else follows its case's first clause, registered fresh above");
-                let statements = self.statements_span(&else_node.statements());
-                let span = statements.unwrap_or_else(|| self.location_span(&else_node.location()));
-                let key_index = self.stdlib(
-                    "case",
-                    "else",
-                    span,
-                    if statements.is_some() {
-                        KeyKind::List
-                    } else {
-                        KeyKind::Node
-                    },
-                    vec![format!("{id}:selected")],
-                );
-                self.key_body(else_node.statements(), key_index, KeyProof::Probe);
                 let proven = self.clause_proof(&id, &clause_ids, None, None);
                 self.claim_line_at(else_node.else_keyword_loc().end_offset());
                 self.body_proves(
@@ -2389,40 +2033,22 @@ impl<'a> Collector<'a> {
                     " ",
                     "",
                 );
-                clauses.push(CaseClausePlan {
-                    key: self.branches[key_index].key.clone(),
-                    missed: format!("{id}:missed"),
-                    selected: format!("{id}:selected"),
-                });
-                None
             }
-            None => self
-                .branch(
-                    start,
-                    end,
-                    "case-no-match",
-                    [
-                        ("matched", "some pattern matched"),
-                        ("unmatched", "no pattern matched"),
-                    ],
-                )
-                .map(|id| {
-                    let key_index = self.stdlib(
-                        "case",
-                        "else",
-                        node_span,
-                        KeyKind::Node,
-                        vec![format!("{id}:unmatched")],
-                    );
-                    self.no_match_rescue(&id, &clause_ids, start, end);
-                    CaseNoMatchPlan {
-                        key: self.branches[key_index].key.clone(),
-                        matched: format!("{id}:matched"),
-                        unmatched: format!("{id}:unmatched"),
-                    }
-                }),
-        };
-        self.cases.push(CasePlan { clauses, no_match });
+            None => {
+                let id = self
+                    .branch(
+                        start,
+                        end,
+                        "case-no-match",
+                        [
+                            ("matched", "some pattern matched"),
+                            ("unmatched", "no pattern matched"),
+                        ],
+                    )
+                    .expect("a case is registered with its first clause, fresh above");
+                self.no_match_rescue(&id, &clause_ids, start, end);
+            }
+        }
     }
 
     fn safe_navigation(&mut self, node: &CallNode<'_>, receiver: &Node<'_>) {
@@ -2435,34 +2061,7 @@ impl<'a> Collector<'a> {
         ) else {
             return;
         };
-        // Ruby's key runs from the receiver to the closing parenthesis or the
-        // last argument, and to the message when there are no arguments; a
-        // block or block argument is never part of it.
-        let end = match node.arguments() {
-            Some(arguments) => node
-                .closing_loc()
-                .map(|closing| closing.end_offset())
-                .unwrap_or_else(|| arguments.location().end_offset()),
-            None => node
-                .message_loc()
-                .map(|message| message.end_offset())
-                .unwrap_or_else(|| location.end_offset()),
-        };
-        let (start_line, start_column) = self.line_column(location.start_offset());
-        let (end_line, end_column) = self.line_column(end);
-        let span = PlanSpan {
-            start: [start_line, start_column],
-            end: [end_line, end_column],
-        };
-        self.stdlib(
-            "&.",
-            "then",
-            span,
-            KeyKind::Node,
-            vec![format!("{id}:called")],
-        );
-        self.stdlib("&.", "else", span, KeyKind::Node, vec![format!("{id}:nil")]);
-        // Ruby 3.4+: the receiver's value decides, so the receiver is probed.
+        // The receiver's value decides, so the receiver is probed.
         if self.leaves_out(&[&format!("{id}:nil"), &format!("{id}:called")]) {
             return;
         }
@@ -2494,7 +2093,7 @@ impl<'a> Collector<'a> {
             return;
         }
         self.depth += 1;
-        self.probe_decision(operand(), "value", None, "d");
+        self.probe_decision(operand(), "value", None, Value::Kept);
         self.depth -= 1;
     }
 
@@ -2566,9 +2165,8 @@ impl<'a> Collector<'a> {
                     node_start,
                     EditRank::Opener,
                     format!("({RUBY_PROBE_RECEIVER}.l({key}, {name}); "),
-                    node_end,
                 );
-                self.edit(node_end, EditRank::Closer, ")".into(), node_start);
+                self.edit(node_end, EditRank::Closer, ")".into());
                 self.depth -= 1;
             }
             None => {
@@ -2585,22 +2183,15 @@ impl<'a> Collector<'a> {
                     node_start,
                     EditRank::Opener,
                     format!("({RUBY_PROBE_RECEIVER}.pre({key}); "),
-                    node_end,
                 );
-                self.edit(node_end, EditRank::Closer, ")".into(), node_start);
+                self.edit(node_end, EditRank::Closer, ")".into());
                 self.depth += 1;
                 self.edit(
                     value_location.start_offset(),
                     EditRank::Opener,
                     format!("({RUBY_PROBE_RECEIVER}.es({key}); "),
-                    value_location.end_offset(),
                 );
-                self.edit(
-                    value_location.end_offset(),
-                    EditRank::Closer,
-                    ")".into(),
-                    value_location.start_offset(),
-                );
+                self.edit(value_location.end_offset(), EditRank::Closer, ")".into());
                 self.depth -= 2;
             }
         }
@@ -2660,13 +2251,13 @@ impl<'a> Collector<'a> {
             id: id.clone(),
             handlers,
         });
-        for (index, (offset, leading, scope_end)) in handler_edits.into_iter().enumerate() {
+        for (index, (offset, leading)) in handler_edits.into_iter().enumerate() {
             let text = if leading {
                 format!("; {RUBY_PROBE_RECEIVER}.h({key}, {index})")
             } else {
                 format!("{RUBY_PROBE_RECEIVER}.h({key}, {index}); ")
             };
-            self.edit(offset, EditRank::StatementProbe, text, scope_end);
+            self.edit(offset, EditRank::StatementProbe, text);
         }
         // Propagation clause: after every user clause, before else/ensure/end.
         // Prism closes every `begin`, explicit or a body's, with its `end`.
@@ -2686,7 +2277,6 @@ impl<'a> Collector<'a> {
             offset,
             EditRank::Clause,
             format!("rescue Exception => __supercov_e; {RUBY_PROBE_RECEIVER}.p({key}); raise; "),
-            offset,
         );
         // Completion: the else clause runs only after a completed body.
         if let Some(else_clause) = node.else_clause() {
@@ -2698,13 +2288,11 @@ impl<'a> Collector<'a> {
                     first.location().start_offset(),
                     EditRank::StatementProbe,
                     format!("{RUBY_PROBE_RECEIVER}.ok0({key}); "),
-                    first.location().end_offset(),
                 ),
                 None => self.edit(
                     else_clause.else_keyword_loc().end_offset(),
                     EditRank::StatementProbe,
                     format!(" {RUBY_PROBE_RECEIVER}.ok0({key});"),
-                    else_clause.else_keyword_loc().end_offset(),
                 ),
             }
             return;
@@ -2730,16 +2318,12 @@ impl<'a> Collector<'a> {
 
     /// Where the handler-entry probe goes: before the first body statement,
     /// or right after the clause header when the body is empty.
-    fn handler_probe_position(&self, clause: &RescueNode<'_>) -> (usize, bool, usize) {
+    fn handler_probe_position(&self, clause: &RescueNode<'_>) -> (usize, bool) {
         if let Some(first) = clause
             .statements()
             .and_then(|statements| statements.body().iter().next())
         {
-            return (
-                first.location().start_offset(),
-                false,
-                first.location().end_offset(),
-            );
+            return (first.location().start_offset(), false);
         }
         let offset = if let Some(then_keyword) = clause.then_keyword_loc() {
             then_keyword.end_offset()
@@ -2750,7 +2334,7 @@ impl<'a> Collector<'a> {
         } else {
             clause.keyword_loc().end_offset()
         };
-        (offset, true, offset)
+        (offset, true)
     }
 
     /// True for an expression whose own value can be a jump: a `return`,
@@ -2967,17 +2551,11 @@ impl<'a> Collector<'a> {
                         (format!("{RUBY_PROBE_RECEIVER}.ok({key}, ("), "))")
                     };
                     self.depth += 1;
-                    self.edit(
-                        arguments_location.start_offset(),
-                        EditRank::Opener,
-                        open,
-                        arguments_location.end_offset(),
-                    );
+                    self.edit(arguments_location.start_offset(), EditRank::Opener, open);
                     self.edit(
                         arguments_location.end_offset(),
                         EditRank::Closer,
                         close.into(),
-                        arguments_location.start_offset(),
                     );
                     self.depth -= 1;
                 }
@@ -2985,7 +2563,6 @@ impl<'a> Collector<'a> {
                     keyword.start_offset(),
                     EditRank::StatementProbe,
                     format!("{RUBY_PROBE_RECEIVER}.ok0({key}); "),
-                    end,
                 ),
             }
             return;
@@ -2995,7 +2572,6 @@ impl<'a> Collector<'a> {
                 start,
                 EditRank::StatementProbe,
                 format!("{RUBY_PROBE_RECEIVER}.ok0({key}); "),
-                end,
             );
             return;
         }
@@ -3046,14 +2622,8 @@ impl<'a> Collector<'a> {
                 fallback.start_offset(),
                 EditRank::Opener,
                 format!("({RUBY_PROBE_RECEIVER}.hm0({key}); "),
-                fallback.end_offset(),
             );
-            self.edit(
-                fallback.end_offset(),
-                EditRank::Closer,
-                ")".into(),
-                fallback.start_offset(),
-            );
+            self.edit(fallback.end_offset(), EditRank::Closer, ")".into());
         } else {
             self.wrap(
                 fallback.start_offset(),
@@ -3082,13 +2652,7 @@ impl<'a> Collector<'a> {
             return;
         }
         self.push_point(&id, start, end, PointKind::Function, Some(name));
-        let span = self.location_span(&location);
-        self.methods.push(MethodKeyPlan {
-            span,
-            unshifted: span,
-            id: id.clone(),
-        });
-        // Ruby 3.4+: the body's first statement runs exactly when the method
+        // The body's first statement runs exactly when the method
         // is entered; a body with none gets a probe after the signature.
         let body_statements = body_statements(node.body());
         let signature_end = node
@@ -3119,57 +2683,6 @@ impl<'a> Collector<'a> {
 
     // -- finishing ----------------------------------------------------------
 
-    /// Column shift the insertions cause on one line, for positions the
-    /// runtime will read back from Ruby's `Coverage`. Insertions strictly
-    /// inside a key's line range move whatever follows them. At a key's start,
-    /// a probe moves an expression (it now follows the probe) but not a
-    /// statement list whose first statement was probed, since the list still
-    /// starts where the probe does; a list strictly containing the probed
-    /// statement moves. An opener moves a key whose node it wraps (the node
-    /// now sits inside the wrapper) and leaves alone a key whose node contains
-    /// the wrapped one, since that node now begins with the wrapper. At a key's
-    /// end, only a closer whose opener lies inside the key extends it: a list
-    /// includes a wrapper around its last statement, an expression does not
-    /// include the wrapper around itself. A point key follows everything
-    /// inserted up to it, closers included.
-    fn shifted(&self, span: PlanSpan, kind: KeyKind, edits: &[PendingEdit]) -> PlanSpan {
-        let start_offset = self.line_starts[span.start[0] - 1] + span.start[1];
-        let end_offset = self.line_starts[span.end[0] - 1] + span.end[1];
-        let mut start_shift = 0;
-        let mut end_shift = 0;
-        for edit in edits {
-            let (line, _) = self.line_column(edit.offset);
-            let moves_start = edit.offset < start_offset
-                || (edit.offset == start_offset
-                    && match (edit.rank, kind) {
-                        (_, KeyKind::Point) => true,
-                        (EditRank::Closer, _) => false,
-                        (EditRank::Opener, KeyKind::List) => end_offset < edit.scope,
-                        (EditRank::Opener, KeyKind::Node) => end_offset <= edit.scope,
-                        (_, KeyKind::List) => end_offset < edit.scope,
-                        (_, KeyKind::Node) => true,
-                    });
-            let moves_end = edit.offset < end_offset
-                || (edit.offset == end_offset
-                    && match (edit.rank, kind) {
-                        (_, KeyKind::Point) => true,
-                        (EditRank::Closer, KeyKind::List) => edit.scope >= start_offset,
-                        (EditRank::Closer, KeyKind::Node) => edit.scope > start_offset,
-                        _ => false,
-                    });
-            if line == span.start[0] && moves_start {
-                start_shift += edit.text.len();
-            }
-            if line == span.end[0] && moves_end {
-                end_shift += edit.text.len();
-            }
-        }
-        PlanSpan {
-            start: [span.start[0], span.start[1] + start_shift],
-            end: [span.end[0], span.end[1] + end_shift],
-        }
-    }
-
     /// Remove every insertion inside a `Ractor.new` block. What those probes
     /// alone would have proven -- and what their observations would have
     /// implied -- leaves the denominator, declared at the block; lines stay.
@@ -3187,14 +2700,28 @@ impl<'a> Collector<'a> {
             pending.into_iter().partition(|edit| inside(edit.offset));
         let keys = dropped
             .iter()
-            .flat_map(|edit| probe_keys_in(&edit.text))
+            .flat_map(|edit| probe_numbers_in(&edit.text))
+            .filter_map(|number| self.probes.range(..=number).next_back())
+            .map(|(key, _)| *key)
             .collect::<BTreeSet<_>>();
         // Every key an insertion names is a probe still in the table.
         let targets = self
             .probes
             .extract_if(.., |key, _| keys.contains(key))
             .collect::<BTreeMap<_, _>>();
+        // A statement on a line of its own is Ruby's line table's to report.
+        let dropped = targets
+            .values()
+            .flat_map(target_ids)
+            .collect::<BTreeSet<_>>();
+        self.unprobed = self
+            .lines
+            .iter()
+            .filter(|(_, id)| dropped.contains(*id))
+            .map(|(line, id)| (*line, id.clone()))
+            .collect();
         let mut unmeasured = probe_obligations_of(&targets);
+        unmeasured.retain(|id| !self.unprobed.values().any(|owned| owned == id));
         targets
             .values()
             .flat_map(target_ids)
@@ -3239,49 +2766,35 @@ impl<'a> Collector<'a> {
         if !ractor_blocks.is_empty() {
             pending = self.drop_ractor_insertions(pending, &ractor_blocks);
         }
-        let branches = std::mem::take(&mut self.branches)
-            .into_iter()
-            .map(|mut branch| {
-                branch.key.span = self.shifted(branch.key.span, branch.key.kind, &pending);
-                branch
-            })
-            .collect::<Vec<_>>();
-        let cases: Vec<CasePlan> = std::mem::take(&mut self.cases)
-            .into_iter()
-            .map(|mut case| {
-                // A case has a clause at least.
-                case.clauses.iter_mut().for_each(|clause| {
-                    clause.key.span = self.shifted(clause.key.span, clause.key.kind, &pending);
-                });
-                if let Some(no_match) = &mut case.no_match {
-                    no_match.key.span =
-                        self.shifted(no_match.key.span, no_match.key.kind, &pending);
-                }
-                case
-            })
-            .collect();
-        let methods: Vec<MethodKeyPlan> = std::mem::take(&mut self.methods)
-            .into_iter()
-            .map(|mut method| {
-                method.span = self.shifted(method.span, KeyKind::Node, &pending);
-                method
-            })
-            .collect();
+        let refined = std::mem::take(&mut self.refine_blocks);
+        for edit in &mut pending {
+            if refined
+                .iter()
+                .any(|[start, end]| (*start..*end).contains(&edit.offset))
+            {
+                edit.text = stores_as_calls(&edit.text);
+            }
+        }
         let edits = pending
             .into_iter()
             .map(|edit| Edit {
                 offset: edit.offset,
                 text: edit.text,
-                rank: match edit.rank {
-                    EditRank::Clause => "clause",
-                    EditRank::StatementProbe => "statement",
-                    EditRank::Opener => "opener",
-                    EditRank::Closer => "closer",
-                }
-                .into(),
-                scope: edit.scope,
             })
-            .collect::<Vec<_>>();
+            .collect();
+        let owned = self.lines.values().collect::<BTreeSet<_>>();
+        let points = self.manifest.points.iter().map(|point| &point.id);
+        let alternatives = self
+            .manifest
+            .branches
+            .iter()
+            .flat_map(|branch| &branch.alternatives)
+            .map(|alternative| &alternative.id);
+        let probed = points
+            .filter(|id| !owned.contains(id))
+            .chain(alternatives)
+            .cloned()
+            .collect();
         if let Some((id, line)) = self.begin_unmeasured.first() {
             let source = self
                 .manifest
@@ -3305,27 +2818,12 @@ impl<'a> Collector<'a> {
             value_sites: std::mem::take(&mut self.value_sites),
             manifest: self.manifest,
             plan: RubyFilePlan {
-                refine_blocks: std::mem::take(&mut self.refine_blocks),
-                ractor_blocks: ractor_blocks
-                    .iter()
-                    .map(|(start, end)| [*start, *end])
-                    .collect(),
-                // What only a probe proves on 3.3: the probe-provable set
-                // minus what 3.3 still proves through Coverage's keys.
-                probe_obligations: {
-                    let keyed = stdlib_provable(&branches, &cases, &methods);
-                    probe_obligations_of(&self.probes)
-                        .into_iter()
-                        .filter(|id| !keyed.contains(id))
-                        .collect()
-                },
+                probe_keys: [self.first_probe, *self.next_probe],
                 edits,
                 lines: self.lines,
-                statement_offsets: self.statement_offsets,
-                branches,
-                methods,
-                cases,
+                unprobed: std::mem::take(&mut self.unprobed),
                 implied: self.implied,
+                probed,
             },
             probes: self.probes,
         }
@@ -4289,6 +3787,12 @@ mod tests {
         }
         assert!(kinds.len() >= 5, "{kinds:?}");
         assert!(target_ids(&ProbeTarget::Hits { ids: Vec::new() }).is_empty());
+        // A value a mutant would give is no obligation.
+        let truth = ProbeTarget::Truth {
+            site: "s".into(),
+            kinds: Vec::new(),
+        };
+        assert!(probe_obligations_of(&[(0, truth)].into()).is_empty());
         let plan = serde_json::to_value(&obligations.plan).unwrap();
         let read: RubyFilePlan = serde_json::from_value(plan.clone()).unwrap();
         assert_eq!(serde_json::to_value(&read).unwrap(), plan);
@@ -4298,10 +3802,17 @@ mod tests {
             receiver: RUBY_PROBE_RECEIVER.into(),
             files: BTreeMap::new(),
             probes: BTreeMap::new(),
-            probe_obligations: Vec::new(),
             ractors: false,
         };
+        empty.files.insert("lib/a.rb".into(), read);
         empty.use_ractor_safe_receiver();
+        let edits = &empty.files["lib/a.rb"].edits;
+        assert!(
+            edits
+                .iter()
+                .any(|edit| edit.text.contains(RUBY_RACTOR_SAFE_RECEIVER))
+        );
+        assert!(!edits.iter().any(|edit| edit.text.contains("$__supercov")));
         assert!(empty.ractors);
         assert_eq!(empty.receiver, RUBY_RACTOR_SAFE_RECEIVER);
     }
@@ -4459,12 +3970,12 @@ end
             String::from_utf8(apply_edits(SOURCE.as_bytes(), &obligations.plan.edits)).unwrap();
         assert_eq!(transformed.lines().count(), SOURCE.lines().count());
         assert!(
-            transformed.contains("if $__supercov.d(0, ($__supercov.c(0, 0, (a)) && ($__supercov.c(0, 1, (b)) || $__supercov.c(0, 2, (c)))))"),
+            transformed.contains("if ((a) || !($__supercov_hit[8] = true)) && (((b) && ($__supercov_hit[9] = true)) || ((c) ? ($__supercov_hit[11] = true) : !($__supercov_hit[10] = true)))"),
             "{transformed}"
         );
-        assert!(transformed.contains("while $__supercov.w("));
+        assert!(transformed.contains("$__supercov.z("), "{transformed}");
         assert!(transformed.contains("for x in $__supercov.f("));
-        assert!(transformed.contains("do $__supercov.fb("));
+        assert!(transformed.contains("do $__supercov_loop["));
         assert!(transformed.contains("x = $__supercov.l("));
         assert!(transformed.contains("($__supercov.pre("));
         assert!(transformed.contains("||= ($__supercov.es("));
@@ -4473,15 +3984,9 @@ end
         assert!(transformed.contains("$__supercov.ok("));
         assert!(transformed.contains("rescue $__supercov.hm("));
         // The second statement on the `y = ...; z = ...` line gets a probe.
-        assert!(transformed.contains("; $__supercov.s("));
-        // Same-offset modifier bodies are proven by the stdlib branch key.
-        assert!(
-            obligations
-                .plan
-                .branches
-                .iter()
-                .any(|branch| !branch.hits.is_empty() && branch.key.group == "if")
-        );
+        let shared = SOURCE.lines().position(|line| line.contains("; z = "));
+        let line = transformed.lines().nth(shared.unwrap()).unwrap();
+        assert!(line.contains("; $__supercov_hit["), "{line}");
     }
 
     #[test]
@@ -4495,7 +4000,7 @@ end
         let transformed =
             String::from_utf8(apply_edits(source.as_bytes(), &obligations.plan.edits)).unwrap();
         assert!(
-            transformed.contains("def inc(x) = ($__supercov.s("),
+            transformed.contains("def inc(x) = ($__supercov_hit[3] = true; x + 1)"),
             "{transformed}"
         );
         assert!(
@@ -4503,13 +4008,7 @@ end
             "{transformed}"
         );
         // `if false` has no branch and its dead arm no statements.
-        assert!(
-            obligations
-                .plan
-                .branches
-                .iter()
-                .all(|branch| branch.key.group != "if")
-        );
+        assert!(obligations.manifest.decisions.is_empty());
         assert!(
             obligations
                 .manifest
@@ -4555,7 +4054,6 @@ end
             "{:?}",
             obligations.manifest.unmeasured
         );
-        assert!(!obligations.plan.probe_obligations.is_empty());
     }
 
     /// A body whose last statement can jump completes through one of that
@@ -4607,22 +4105,6 @@ end
         }
     }
 
-    /// Ruby's key for `&.` runs to the closing parenthesis, or the last
-    /// argument without one, or the message; a call by `.()` has none of
-    /// them, and its key is the whole call.
-    #[test]
-    fn a_safe_navigation_key_ends_where_ruby_ends_it() {
-        let (obligations, _) = probed("x&.foo(1)\nx&.foo 1, 2\nx&.size\nx&.()\n");
-        let ends = obligations
-            .plan
-            .branches
-            .iter()
-            .filter(|branch| branch.key.group == "&." && branch.key.branch == "then")
-            .map(|branch| branch.key.unshifted.end)
-            .collect::<Vec<_>>();
-        assert_eq!(ends, [[1, 9], [2, 11], [3, 7], [4, 5]]);
-    }
-
     #[test]
     fn expressions_that_can_return_are_never_wrapped() {
         // `ok(k, (if a then return b end))` passes an expression that can jump
@@ -4672,53 +4154,17 @@ end
         let obligations = build_ruby_obligations("m.rb", source.as_bytes(), &mut probe).unwrap();
         let instrumented =
             String::from_utf8(apply_edits(source.as_bytes(), &obligations.plan.edits)).unwrap();
-        assert!(instrumented.starts_with("def f a, b; "), "{instrumented}");
-    }
-
-    #[test]
-    fn stdlib_keys_shift_with_insertions_on_their_line() {
-        let source = "def f(a, b)\n  x = 1 if a && b\nend\n";
-        let mut probe = 0;
-        let obligations = build_ruby_obligations("m.rb", source.as_bytes(), &mut probe).unwrap();
-        let then_key = obligations
-            .plan
-            .branches
-            .iter()
-            .find(|branch| branch.key.branch == "then")
-            .unwrap();
-        // `x = 1` starts at column 2 and nothing is inserted before it.
-        assert_eq!(then_key.key.span.start, [2, 2]);
-        // Its end (column 7) is untouched too: insertions land in the
-        // predicate, which comes after the body on this line.
-        assert_eq!(then_key.key.span.end, [2, 7]);
-        let else_key = obligations
-            .plan
-            .branches
-            .iter()
-            .find(|branch| branch.key.branch == "else")
-            .unwrap();
-        // The implicit else uses the whole if node, whose end moves right by
-        // every inserted byte on that line.
-        let inserted: usize = obligations
-            .plan
-            .edits
-            .iter()
-            .map(|edit| edit.text.len())
-            .sum();
-        assert_eq!(else_key.key.span.end, [2, 17 + inserted]);
         assert!(
-            then_key.hits.len() == 1,
-            "modifier body statement proven by the then key"
+            instrumented.contains("def f a, b; $__supercov.hs(1)"),
+            "{instrumented}"
         );
     }
 
     #[test]
     fn line_events_prove_bodies_and_probes_prove_the_rest() {
-        // Ruby 3.4+ reads no branch or method keys. A body's first statement
-        // implies the branch, the method and the decision outcome; an `if`
-        // without `else`, a `&.` and a `case` without `else` are probed; the
-        // ids Ruby 3.3 still proves through its keys are not declared as
-        // probe-only.
+        // A body's first statement implies the branch, the method and the
+        // decision outcome; an `if` without `else`, a `&.` and a `case`
+        // without `else` are probed.
         let source = "def both(a)\n  if a\n    1\n  else\n    2\n  end\nend\n\ndef guard(a)\n  return 0 if a\n  a&.size\nend\n\ndef pick(v)\n  case v\n  when 1 then :one\n  when 2\n    :two\n  end\nend\n\ndef short = 3\n\ndef empty; end\n";
         let mut probe = 0;
         let obligations =
@@ -4753,9 +4199,9 @@ end
         assert!(three.decisions[0].value);
         let five = &plan.implied[&statement_on(5)];
         assert!(!five.decisions[0].value);
-        assert!(!transformed.contains(".d(") || transformed.matches(".d(").count() == 1);
+        assert!(transformed.contains("if a\n"), "{transformed}");
 
-        // `return 0 if a`: the predicate is probed (one `d`, no `c`), and the
+        // `return 0 if a`: the predicate is probed, and the
         // body is implied by the true outcome, not by its line.
         let guard_decision = manifest
             .decisions
@@ -4767,45 +4213,23 @@ end
             plan.implied.contains_key(&outcome_true),
             "modifier body implied by its outcome"
         );
-        assert!(transformed.contains("return 0 if $__supercov.d("));
         assert!(
-            !transformed.contains(".c("),
-            "a lone condition needs no wrapper"
+            transformed.contains("return 0 if ((a) ? ($__supercov_hit["),
+            "{transformed}"
         );
         // `a&.size`: the receiver is probed.
         assert!(transformed.contains("$__supercov.n("));
         // `case` without `else` gets an else of its own; the one-line `when`
         // body is a probed statement.
         assert!(transformed.contains("else $__supercov.hs("));
-        assert!(transformed.contains("when 1 then $__supercov.s("));
+        assert!(transformed.contains("when 1 then $__supercov_hit["));
         // Endless and empty methods.
-        assert!(transformed.contains("def short = ($__supercov.s("));
+        assert!(transformed.contains("def short = ($__supercov_hit["));
         assert!(transformed.contains("def empty; $__supercov.hs("));
-        let empty_probe = plan
-            .edits
-            .iter()
-            .find(|edit| edit.text.contains(".hs(") && edit.text.starts_with("; "))
-            .unwrap();
-        assert!(empty_probe.text.contains("hs"));
-        // Everything 3.3 proves through keys stays out of the 3.3 declaration:
-        // the modifier body statement, the guard decision, the `&.` branch,
-        // the case alternatives and the methods.
-        for id in [
-            guard_decision.id.clone(),
-            function("empty"),
-            function("short"),
-        ] {
-            assert!(
-                !plan.probe_obligations.contains(&id),
-                "{id} is key-provable on 3.3"
-            );
-        }
-        let safe = manifest
-            .branches
-            .iter()
-            .find(|b| b.kind == "safe-navigation")
-            .unwrap();
-        assert!(!plan.probe_obligations.contains(&safe.id));
+        // A file that loads without its probes declares what no line implies.
+        let probed = &plan.probed;
+        assert!(probed.contains(&outcome_true) && probed.contains(&function("empty")));
+        assert!(!probed.contains(&statement_on(3)));
     }
 
     #[test]
@@ -4822,7 +4246,7 @@ end
         let transformed = String::from_utf8(apply_edits(source.as_bytes(), &plan.edits)).unwrap();
         let block_line = transformed.lines().nth(1).unwrap();
         assert!(
-            !block_line.contains("$__supercov"),
+            block_line.ends_with("Ractor.new(a) { |v| v ? 1 : 2 }.take"),
             "no probe inside the Ractor block: {block_line}"
         );
         assert!(
@@ -4830,7 +4254,7 @@ end
                 .lines()
                 .nth(5)
                 .unwrap()
-                .contains("$__supercov.d("),
+                .contains("((a) ? ($__supercov_hit["),
             "the ternary outside is probed"
         );
         let inside = manifest.decisions.iter().find(|d| d.line == 2).unwrap();
@@ -4840,15 +4264,12 @@ end
         );
         let outside = manifest.decisions.iter().find(|d| d.line == 6).unwrap();
         assert!(!manifest.unmeasured.contains(&outside.id));
-        assert_eq!(plan.ractor_blocks.len(), 1);
         assert!(
             manifest
                 .limitations
                 .iter()
                 .any(|l| l["id"] == RACTOR_BLOCK_LIMITATION && l["line"] == 2)
         );
-        // Dropped probes are not in the plan either, so 3.3 declares nothing for them.
-        assert!(!plan.probe_obligations.contains(&inside.id));
     }
 
     #[test]
@@ -4977,18 +4398,16 @@ end
         let (obligations, transformed) = probed(source);
         // The probe before the block stays; none is left inside it.
         assert!(
-            transformed.contains("$__supercov.n(0, (x))&.size"),
+            transformed.contains("$__supercov.n(3, (x))&.size"),
             "{transformed}"
         );
-        let [[block_start, _]] = obligations.plan.ractor_blocks[..] else {
-            panic!("{:?}", obligations.plan.ractor_blocks);
-        };
+        let block_start = source.find("Ractor.new").unwrap();
         assert!(
             obligations
                 .plan
                 .edits
                 .iter()
-                .all(|edit| edit.offset < block_start)
+                .all(|edit| edit.offset <= block_start)
         );
         let manifest = &obligations.manifest;
         let unmeasured = &manifest.unmeasured;
@@ -5031,25 +4450,9 @@ end
     }
 
     #[test]
-    fn empty_case_arms_are_keyed_by_their_clause_and_probed_where_a_body_would_start() {
+    fn empty_case_arms_are_probed_where_a_body_would_start() {
         let source = "def c(x)\n  case x\n  in 1\n  in 2 then 3\n  else\n  end\n  case x\n  when 1\n  else\n  end\nend\n";
-        let (obligations, transformed) = probed(source);
-        let keys = obligations
-            .plan
-            .branches
-            .iter()
-            .map(|branch| (branch.key.branch.as_str(), branch.key.kind))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            keys,
-            [
-                ("in", KeyKind::Node),
-                ("in", KeyKind::List),
-                ("else", KeyKind::Node),
-                ("when", KeyKind::Node),
-                ("else", KeyKind::Node),
-            ]
-        );
+        let (_, transformed) = probed(source);
         assert!(
             transformed.contains("in 1 then $__supercov.hs("),
             "{transformed}"
@@ -5074,33 +4477,33 @@ end
             // An `else` that returns: each arm carries the probe.
             (
                 "    unless x\n      1\n    else\n      return 2\n    end",
-                &["$__supercov.ok(0, (1))", "return $__supercov.ok(0, (2))"][..],
+                &["$__supercov.ok(2, (1))", "return $__supercov.ok(2, (2))"][..],
             ),
             // Nothing jumps: the construct is wrapped whole.
             (
                 "    begin\n      x\n    rescue ArgumentError\n      1\n    end",
-                &["$__supercov.ok(0, (begin"],
+                &["$__supercov.ok(2, (begin"],
             ),
             (
                 "    case x\n    when 1 then 2\n    end",
-                &["$__supercov.ok(0, (case x"],
+                &["$__supercov.ok(2, (case x"],
             ),
             (
                 "    case x\n    when 1 then 2\n    else return 3\n    end",
-                &["$__supercov.ok(0, (2))", "return $__supercov.ok(0, (3))"],
+                &["$__supercov.ok(2, (2))", "return $__supercov.ok(2, (3))"],
             ),
             (
                 "    case x\n    in 1 then 2\n    else return 3\n    end",
-                &["$__supercov.ok(0, (2))", "return $__supercov.ok(0, (3))"],
+                &["$__supercov.ok(2, (2))", "return $__supercov.ok(2, (3))"],
             ),
             (
                 "    begin\n      return 1\n    rescue StandardError\n      2\n    end",
-                &["return $__supercov.ok(0, (", "$__supercov.ok(0, (2))"],
+                &["return $__supercov.ok(2, (", "$__supercov.ok(2, (2))"],
             ),
             // `redo` has no value: the probe goes before it.
             (
                 "    xs.each do\n      begin\n        redo\n      rescue StandardError\n        nil\n      end\n    end",
-                &["$__supercov.ok0(2); redo"],
+                &["$__supercov.ok0(9); $__supercov_hit[12] = true; redo"],
             ),
         ];
         for (body, fragments) in cases {
@@ -5122,18 +4525,53 @@ end
         );
     }
 
+    /// What only a mutant's value or a `||=` probes in a block leaves with it
+    /// too, and so do the operands of its decisions.
+    #[test]
+    fn a_ractor_block_declares_its_assignments_and_nested_conditions() {
+        let source = "Ractor.new(1) do |y|\n  @a ||= y + 1\n  p 1 while y && y.b\n  y == 1 ? y.c(1) : 2\nend\n";
+        let (obligations, _) = probed(source);
+        let manifest = &obligations.manifest;
+        // The block's own statement is outside it.
+        assert_eq!(obligations.probes.len(), 1, "{:?}", obligations.probes);
+        for branch in &manifest.branches {
+            assert!(manifest.unmeasured.contains(&branch.id), "{}", branch.kind);
+        }
+        assert!(manifest.decisions.len() >= 2);
+        for decision in &manifest.decisions {
+            assert!(manifest.unmeasured.contains(&decision.id));
+        }
+        assert!(!obligations.plan.unprobed.is_empty());
+    }
+
+    /// A decision whose conditions are reached in several ways is seen
+    /// condition by condition, a loop's by a method that says it goes on.
+    #[test]
+    fn a_decision_seen_condition_by_condition_says_which_kind_it_is() {
+        for (source, method) in [
+            ("p 1 if (a || b) && c\n", "d"),
+            ("p 1 while (a || b) && c\n", "w"),
+            ("p 1 until (a || b) && c\n", "u"),
+        ] {
+            let (_, text) = probed(source);
+            assert!(
+                text.contains(&format!("{RUBY_PROBE_RECEIVER}.{method}(")),
+                "{source}: {text}"
+            );
+        }
+    }
+
     /// Every kind of probe a block can hold leaves with it, and what each
     /// would have proven is declared; an empty block holds none to drop.
     #[test]
     fn a_ractor_block_declares_what_each_kind_of_probe_would_have_proven() {
         let source = "def b(x)\n  Ractor.new(x) do |y|\n    for i in y do\n      i\n    end\n    z = y && y.size\n    w = y&.size\n    begin\n      y.go\n    rescue StandardError\n      nil\n    end\n    case y\n    when 1 then 2\n    end\n    if y then 3 end\n  end\n  Ractor.new { }\nend\n";
         let (obligations, _) = probed(source);
-        let [[first, first_end], [second, second_end]] = obligations.plan.ractor_blocks[..] else {
-            panic!("{:?}", obligations.plan.ractor_blocks);
-        };
+        let first = source.find("Ractor.new").unwrap();
+        let first_end = source.find("  Ractor.new { }").unwrap();
         assert!(obligations.plan.edits.iter().all(|edit| {
-            !(first..first_end).contains(&edit.offset)
-                && !(second..second_end).contains(&edit.offset)
+            let inside = |start: usize, end: usize| (start + 1..end).contains(&edit.offset);
+            !inside(first, first_end) && !inside(first_end + 2, source.len() - 4)
         }));
         let manifest = &obligations.manifest;
         let kinds = manifest
@@ -5163,13 +4601,14 @@ end
     #[test]
     fn only_a_literal_block_on_a_receiverless_refine_or_ractor_new_is_set_apart() {
         let source = "Ractor.new(1)\nRactor.new(&blk)\nx.refine(String) do\nend\nrefine(String)\nrefine(String, &blk)\n";
-        let (obligations, _) = probed(source);
-        assert!(obligations.plan.ractor_blocks.is_empty());
-        assert!(obligations.plan.refine_blocks.is_empty());
-        let source = format!("{source}Ractor.new {{ 1 }}\nrefine(String) do\nend\n");
-        let (obligations, _) = probed(&source);
-        assert_eq!(obligations.plan.ractor_blocks.len(), 1);
-        assert_eq!(obligations.plan.refine_blocks.len(), 1);
+        let (obligations, transformed) = probed(source);
+        assert!(obligations.manifest.limitations.is_empty());
+        assert!(!transformed.contains("$__supercov.t("), "{transformed}");
+        let source = format!("{source}Ractor.new {{ 1 }}\nrefine(String) do\n  2\nend\n");
+        let (obligations, transformed) = probed(&source);
+        assert_eq!(obligations.manifest.limitations.len(), 1);
+        // A store into a table is a call where the block may refine it.
+        assert_eq!(transformed.matches("$__supercov.t(").count(), 1);
     }
 
     #[test]
@@ -5185,11 +4624,11 @@ end
             .collect::<Vec<_>>();
         assert_eq!(begins, ["do\n  1\nrescue StandardError\n  2\nend"]);
         assert!(
-            transformed.contains("$__supercov.ok(0, (1))"),
+            transformed.contains("$__supercov.ok(2, (1))"),
             "{transformed}"
         );
         assert!(
-            transformed.contains("$__supercov.h(0, 0); 2"),
+            transformed.contains("$__supercov.h(2, 0); $__supercov_hit[6] = true; 2"),
             "{transformed}"
         );
     }
@@ -5198,7 +4637,8 @@ end
     fn a_literal_predicate_with_an_empty_live_arm_leaves_nothing_to_measure() {
         let source = "x = \"#{}\"\nif true\nend\nif false\n  1\nelse\nend\nunless true\n  2\nend\nunless true\n  3\nelse\nend\nunless false\nend\n";
         let (obligations, transformed) = probed(source);
-        assert_eq!(transformed, source);
+        // Each statement's own probe, and nothing else.
+        assert_eq!(transformed.matches("$__supercov").count(), 6);
         let manifest = &obligations.manifest;
         assert!(manifest.decisions.is_empty() && manifest.branches.is_empty());
         let statements = manifest
@@ -5220,7 +4660,7 @@ end
     }
 
     /// Stands in for the runtime: every probe passes its value through.
-    const STUB_RUNTIME: &str = "$__supercov = Object.new\nclass << $__supercov\n  def c(_k, _i, v) = v\n  %i[d w f l n ok hm].each { |m| define_method(m) { |_k, v| v } }\n  %i[fb pre es s hs h hm0 p ok0].each { |m| define_method(m) { |*| nil } }\nend\n";
+    const STUB_RUNTIME: &str = "$__supercov_hit = {}\n$__supercov_loop = {}\n$__supercov = Object.new\nclass << $__supercov\n  def c(_k, _i, v) = v\n  %i[d w u f l n ok hm].each { |m| define_method(m) { |_k, v| v } }\n  %i[pre es hs h hm0 p ok0 z].each { |m| define_method(m) { |*| nil } }\nend\n";
 
     fn ruby_prints(program: &str) -> String {
         use std::io::Write as _;
@@ -5259,7 +4699,9 @@ end
         // A block whose body is a `begin` without the keyword is entered at
         // its first statement.
         assert!(
-            transformed.contains("$__supercov.fb(3); $__supercov.ok(4, (n += v))"),
+            transformed.contains(
+                "$__supercov_hit[24] = true; $__supercov_hit[29] = true; $__supercov.ok("
+            ),
             "{transformed}"
         );
         let conditions = obligations
@@ -5323,33 +4765,6 @@ end
         assert!(branches >= 8, "{branches}");
     }
 
-    /// An edit at a node key's very edge moves it by its rank: a closer at
-    /// the start ends what came before, and an opener at the end begins what
-    /// comes after; neither is part of the node.
-    #[test]
-    fn an_edit_at_a_node_keys_edge_moves_it_by_its_rank() {
-        let source = b"abc def\n";
-        let mut next = 0;
-        let collector = Collector::new("lib/t.rb", source, &mut next);
-        let span = PlanSpan {
-            start: [1, 0],
-            end: [1, 3],
-        };
-        let edit = |offset, rank| PendingEdit {
-            offset,
-            rank,
-            order: 0,
-            sequence: 0,
-            text: "XX".into(),
-            scope: 5,
-        };
-        // Before the end all the same, so the end moves past it.
-        let closer = collector.shifted(span, KeyKind::Node, &[edit(0, EditRank::Closer)]);
-        assert_eq!((closer.start, closer.end), ([1, 0], [1, 5]));
-        let opener = collector.shifted(span, KeyKind::Node, &[edit(3, EditRank::Opener)]);
-        assert_eq!(opener, span);
-    }
-
     #[test]
     fn registering_the_same_node_twice_declares_it_once() {
         let source = b"def m(a, b)\n  a || b\nend\nif a\n  1\nend\n";
@@ -5374,24 +4789,17 @@ end
         let predicate = || statements[1].as_if_node().unwrap().predicate();
         let mut next = 0;
         let mut collector = Collector::new("lib/t.rb", source, &mut next);
-        let span = collector.point_span(0);
-        let then_index = collector.stdlib("if", "then", span, KeyKind::Point, Vec::new());
-        let else_index = collector.stdlib("if", "else", span, KeyKind::Point, Vec::new());
         for _ in 0..2 {
             collector.def_node(&def);
             collector.statement(&statements[1]);
-            collector.stdlib_decision(
-                predicate(),
-                "if",
-                then_index,
-                else_index,
-                true,
-                DecisionProof::default(),
-            );
+            collector.lone_decision(predicate(), "if", DecisionProof::default());
         }
-        let first = collector.probe_decision(or(), "value", None, "d");
+        let first = collector.probe_decision(or(), "value", None, Value::Kept);
         assert!(first.is_some());
-        assert_eq!(collector.probe_decision(or(), "value", None, "d"), None);
+        assert_eq!(
+            collector.probe_decision(or(), "value", None, Value::Kept),
+            None
+        );
         assert_eq!(collector.manifest.points.len(), 2);
         assert_eq!(collector.manifest.decisions.len(), 2);
         let alternatives = [("a", "a")];
@@ -5417,7 +4825,9 @@ end
         let mut next = 0;
         let mut collector = Collector::new("lib/t.rb", source, &mut next);
         let declared = collector.branch(5, 6, "logical-or", [("x", "x")]);
-        let key = collector.probe_decision(or, "value", None, "d").unwrap();
+        let key = collector
+            .probe_decision(or, "value", None, Value::Kept)
+            .unwrap();
         let Some(ProbeTarget::Decision { logical, .. }) = collector.probes.get(&key) else {
             panic!("{:?}", collector.probes);
         };
@@ -5483,6 +4893,6 @@ end
         let text = format!(
             "{RUBY_PROBE_RECEIVER}.s(12); {RUBY_PROBE_RECEIVER}.c(3, 0); {RUBY_PROBE_RECEIVER}"
         );
-        assert_eq!(probe_keys_in(&text), [12, 3]);
+        assert_eq!(probe_numbers_in(&text), [12, 3]);
     }
 }

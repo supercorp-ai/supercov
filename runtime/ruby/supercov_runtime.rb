@@ -6,14 +6,9 @@
 # This file, loaded through RUBYOPT before any application code, does three
 # things and nothing else:
 #
-# 1. Starts Ruby's own Coverage module and turns its per-phase deltas into
-#    first-sighting hits. On Ruby 3.3+ it asks for line events alone: a
-#    statement that starts a branch body or method body proves the branch,
-#    the method and the decision outcome (the plan's `implied` map), and the
-#    rest is probed. Asking for `branches` and `methods` too made every sample
-#    rebuild both tables for every loaded file -- 80% of the runtime's cost.
-#    Ruby 3.3 takes the same path: it does not apply Coverage to a file
-#    compiled through the hook, and every statement there carries a probe.
+# 1. Starts Ruby's own Coverage module for one-shot lines, which measure what
+#    loads without probes: a file it could not instrument, and a statement
+#    inside a Ractor block.
 # 2. Installs a RubyVM::InstructionSequence.load_iseq hook that splices the
 #    plan's probe calls into application sources in memory as they load. The
 #    files on disk are never touched; no insertion contains a newline.
@@ -28,11 +23,11 @@ require "coverage"
 require "rbconfig"
 # No `require "json"`: this file loads through RUBYOPT before Bundler sets up,
 # and activating the json default gem here would clash with an application
-# whose Gemfile pins another version. The plan is a Ruby literal and the
+# whose Gemfile pins another version. The plan is Ruby's Marshal and the
 # evidence records use the small encoder below.
 
 module Supercov
-  PLAN_VERSION = 1
+  PLAN_VERSION = 2
   EVIDENCE_VERSION = 1
   PLAN_ENV = "SUPERCOV_RUBY_PLAN"
   EVIDENCE_DIR_ENV = "SUPERCOV_RUBY_EVIDENCE_DIR"
@@ -48,8 +43,6 @@ module Supercov
   SKIP_PROBES = ENV["SUPERCOV_RUBY_SKIP_PROBES"].to_s.split(",").map(&:strip).reject(&:empty?)
 
   TRANSPORT_MAGIC = "SCVRUBY1".b
-  # The global Hash statement probes store into (see LoadTime.statement_probes).
-  LINE_TABLE = "$__supercov_lines"
   # Version 2 checksums records with CRC-32 (zlib's, in C); version 1 with
   # FNV-1a computed here byte by byte, where zlib cannot be loaded safely.
   TRANSPORT_VERSION = 2
@@ -61,8 +54,9 @@ module Supercov
   TRANSPORT_MAX_RECORD_SIZE = 4 * 1024 * 1024
   MAX_OPEN_EVALUATIONS = 64
 
-  # Evidence transport: a preallocated file of framed JSON records. Each frame
-  # is [commit u8][3 zero][length u32][checksum u32][4 zero][payload][pad to 8].
+  # Evidence transport: a preallocated file of framed records, JSON (kind 0)
+  # or the numbers one context's probes stored (kind 1). Each frame
+  # is [commit u8][kind u8][2 zero][length u32][checksum u32][4 zero][payload][pad to 8].
   # The commit byte is written last so a killed process never leaves a
   # committed frame without its payload.
   # JSON output without the json gem.
@@ -70,12 +64,16 @@ module Supercov
     module_function
 
     # The plan file is Marshal written by Supercov itself, holding only
-    # hashes, arrays, strings, numbers, booleans and nil.
+    # hashes, arrays, strings, numbers, booleans and nil: first what every
+    # process needs, then each file's own parts, read when that file loads.
+    # Returns the first and where the others start.
     def load_plan(path)
-      plan = Marshal.load(File.binread(path)) # rubocop:disable Security/MarshalLoad
-      raise "Supercov Ruby plan #{path} is not a Hash" unless plan.is_a?(Hash)
+      File.open(path, "rb") do |file|
+        plan = Marshal.load(file) # rubocop:disable Security/MarshalLoad
+        raise "Supercov Ruby plan #{path} is not a Hash" unless plan.is_a?(Hash)
 
-      plan
+        [plan, file.pos]
+      end
     end
 
     ESCAPES = { '"' => '\\"', "\\" => "\\\\", "\n" => "\\n", "\r" => "\\r", "\t" => "\\t", "\b" => "\\b", "\f" => "\\f" }.freeze
@@ -125,154 +123,8 @@ module Supercov
     end
   end
 
-  # Load-time repair of one file's plan, and the only implementation of the
-  # column arithmetic the runtime needs. Ruby decides for itself which lines
-  # it will ever count, so a statement whose first line this interpreter does
-  # not count is given a probe here, and every key on an affected line moves
-  # by the same rule the instrumenter applied to the planned insertions.
-  # `scripts/ruby-position-sweep.rb` drives these functions over real corpora,
-  # which is what keeps that rule honest.
   module LoadTime
     module_function
-
-    def line_starts(source)
-      starts = [0]
-      source.each_byte.with_index { |byte, index| starts << index + 1 if byte == 10 }
-      starts
-    end
-
-    # Probes for the plan's statements whose first line `stub` (Ruby's own
-    # `Coverage.line_stub`) shows this interpreter will never count. Returns
-    # the insertions and the probe targets they need, numbered from `first_key`.
-    # `blocked` ranges (Ractor blocks, where no probe may run) get no probe;
-    # their statements come back in the third element for the caller to declare.
-    #
-    # With `table`, every probe is a store into that global Hash rather than a
-    # method call -- no frame, no allocation -- and the runtime harvests the
-    # table at each phase boundary: the line-level attribution per test that
-    # Coverage's oneshot lines cannot give, at the price of one hash store per
-    # executed statement.
-    #
-    # Inside `calls_only` ranges (`refine` blocks, where a refined `Hash#[]=`
-    # would answer the store) the method-call probe is used even with `table`.
-    #
-    # An endless method's body (`def m(...) = super`) follows its `=`
-    # directly; a prefix there would end the method before the body, so that
-    # probe wraps the body instead (`= (probe; super)`). `source` shows it.
-    def statement_probes(receiver, first_key, lines, statement_offsets, stub, blocked = [], table = nil, calls_only = [], source = nil)
-      edits = []
-      probes = {}
-      skipped = []
-      key = first_key
-      lines.each do |line, id|
-        next unless stub[line - 1].nil?
-
-        span = statement_offsets[id]
-        next if span.nil?
-
-        if blocked.any? { |start, finish| span[0] >= start && span[0] < finish }
-          skipped << id
-          next
-        end
-
-        probes[key] = { "kind" => "statement", "id" => id }
-        refined = calls_only.any? { |start, finish| span[0] >= start && span[0] < finish }
-        text = table && !refined ? "#{table}[#{key}] = true; " : "#{receiver}.s(#{key}); "
-        before = source && source.byteslice([span[0] - 256, 0].max, [span[0], 256].min)
-        if before&.match?(/(?<![=!<>])=\s*\z/)
-          edits << { "offset" => span[0], "text" => "(#{text}", "rank" => "opener", "scope" => span[1] }
-          edits << { "offset" => span[1], "text" => ")", "rank" => "closer", "scope" => span[0] }
-        else
-          edits << { "offset" => span[0], "text" => text, "rank" => "statement", "scope" => span[1] }
-        end
-        key += 1
-      end
-      [edits, probes, skipped]
-    end
-
-    # Planned and load-time insertions in the order they are applied: where
-    # both sit at one offset the load-time probe goes first, so the statement
-    # is observed before anything wrapping it.
-    def merge_edits(planned, extra)
-      return planned if extra.empty?
-
-      ranked = extra.map { |edit| [0, edit] } + planned.map { |edit| [1, edit] }
-      ranked.each_with_index.sort_by { |(rank, edit), index| [edit["offset"], rank, index] }.map { |(_, edit), _| edit }
-    end
-
-    # The insertions grouped by the line they sit on. A key's span only ever
-    # moves because of insertions on its own first and last lines, so this is
-    # built once per file and every key then looks at two short lists.
-    def index_edits(source, edits)
-      starts = line_starts(source)
-      by_line = {}
-      edits.each do |edit|
-        line = line_of(starts, edit["offset"])
-        (by_line[line] ||= []) << edit
-      end
-      { starts: starts, by_line: by_line }
-    end
-
-    def line_of(starts, offset)
-      low = 0
-      high = starts.length - 1
-      while low < high
-        middle = (low + high + 1) / 2
-        if starts[middle] <= offset
-          low = middle
-        else
-          high = middle - 1
-        end
-      end
-      low + 1
-    end
-
-    # Where a key's span lands once the insertions are in place. Insertions
-    # strictly inside the span move what follows them; at the edges the key's
-    # kind decides, exactly as in the instrumenter's `shifted`.
-    def shift(span, kind, index)
-      starts = index[:starts]
-      start_line, start_column = span[0]
-      end_line, end_column = span[1]
-      start_offset = starts[start_line - 1] + start_column
-      end_offset = starts[end_line - 1] + end_column
-      start_shift = 0
-      (index[:by_line][start_line] || []).each do |edit|
-        offset = edit["offset"]
-        moves = offset < start_offset ||
-          (offset == start_offset &&
-            if kind == "point"
-              true
-            elsif edit["rank"] == "closer"
-              false
-            elsif kind == "list"
-              end_offset < edit["scope"]
-            elsif edit["rank"] == "opener"
-              end_offset <= edit["scope"]
-            else
-              true
-            end)
-        start_shift += edit["text"].bytesize if moves
-      end
-      end_shift = 0
-      (index[:by_line][end_line] || []).each do |edit|
-        offset = edit["offset"]
-        closer = edit["rank"] == "closer"
-        moves = offset < end_offset ||
-          (offset == end_offset &&
-            if kind == "point"
-              true
-            elsif closer && kind == "list"
-              edit["scope"] >= start_offset
-            elsif closer
-              edit["scope"] > start_offset
-            else
-              false
-            end)
-        end_shift += edit["text"].bytesize if moves
-      end
-      [[start_line, start_column + start_shift], [end_line, end_column + end_shift]]
-    end
 
     # Sources are read as bytes; Ruby's default source encoding is UTF-8 and a
     # magic comment in the file still overrides it when compiling.
@@ -285,10 +137,9 @@ module Supercov
 
       pieces = []
       cursor = 0
-      edits.each do |edit|
-        offset = edit["offset"]
+      edits.each_slice(2) do |offset, text|
         pieces << source.byteslice(cursor, offset - cursor)
-        pieces << edit["text"].b
+        pieces << text.b
         cursor = offset
       end
       pieces << source.byteslice(cursor, source.bytesize - cursor)
@@ -328,8 +179,15 @@ module Supercov
     end
 
     # A record already written as JSON.
-    def write_json(json)
-      payload = json.b
+    def write_json(json) = write_payload(json.b, 0)
+
+    # The numbers a context's probes stored: no text, so a boundary costs one
+    # `pack` whatever a test ran.
+    def write_numbers(context, numbers)
+      write_payload([context].pack("Q<") << numbers.pack("L<*"), 1)
+    end
+
+    def write_payload(payload, kind)
       @lock.synchronize do
         if payload.bytesize > TRANSPORT_MAX_RECORD_SIZE
           drop
@@ -341,7 +199,7 @@ module Supercov
           drop
           return
         end
-        frame = [0, 0, 0, 0, payload.bytesize, checksum(payload), 0].pack("CCCCL<L<L<")
+        frame = [0, kind, 0, 0, payload.bytesize, checksum(payload), 0].pack("CCCCL<L<L<")
         put(frame + payload + ("\0" * (next_cursor - payload_end)), @cursor)
         commit(@cursor)
         @cursor = next_cursor
@@ -455,7 +313,8 @@ module Supercov
     attr_accessor :adapter_active
 
     def initialize(plan_path, evidence_dir, run_id, worker)
-      @plan = Encode.load_plan(plan_path)
+      @plan_path = plan_path
+      @plan, @file_plans_at = Encode.load_plan(plan_path)
       raise "unsupported Supercov Ruby plan version #{@plan['version'].inspect}" unless @plan["version"] == PLAN_VERSION
 
       @root = File.realpath(@plan["root"])
@@ -465,17 +324,15 @@ module Supercov
       source_root = ENV[SOURCE_ROOT_ENV].to_s
       @source_root = source_root.empty? ? nil : File.realpath(source_root)
       @files = @plan["files"]
+      @planned = @files.to_h { |file, _| [File.join(@root, file), file] }
       # In an image built from the copy (Supercov's `docker` launcher says
       # so), the copy's files are at a path of the image's own (`/app`),
       # found from the first file loaded from it (`container_relative`).
       @container_map = nil
       @container_tried = {}
       @in_container = ENV[CONTAINER_ENV] == "1"
+      # The mutant-value probes of the files loaded.
       @probes = {}
-      @plan["probes"].each { |key, target| @probes[Integer(key)] = target }
-      @receiver = @plan["receiver"] || "$__supercov"
-      # Keys for probes synthesized at load time never collide with the plan's.
-      @dynamic_key = 1 << 40
       @evidence_dir = evidence_dir
       @run_id = run_id
       @worker = worker
@@ -490,8 +347,11 @@ module Supercov
       @next_context = 1
       @identities = {}
       @seen_hits = {}
+      @quoted = {}
       @compiled = {}
       @unprobed_lines = {}
+      @unprobed_files = {}
+      @lines_by_file = {}
       # What was loaded before this runtime started Coverage (a gemspec's
       # `require "x/version"` as `-rbundler/setup` evaluates it, ahead of
       # RUBYOPT's own `-r`) is in no Coverage result: Ruby counts only what
@@ -501,14 +361,11 @@ module Supercov
       @features_seen = $LOADED_FEATURES.size
       @pending_hits = {}
       @id_numbers = {}
-      @line_ids = {}
-      @seen_vectors = {}
-      # Decision ids as JSON strings, for their records (see vector).
-      @encoded_ids = {}
-      # Per context and decision probe, the evaluations already recorded,
-      # by their condition values and outcome (see probe_decision).
-      @finished_decisions = {}
-      @decision_effects = {}
+      # Per context, what its probes stored since the last boundary and its
+      # loops under way (see sheet).
+      @sheets = {}
+      @hits_by_thread = ByThread.new(self, 0)
+      @loops_by_thread = ByThread.new(self, 1)
       # Per context, each value record's outcomes seen, as bits.
       @value_bits = {}
       # Per context, the value probes whose every kind has differed there.
@@ -527,14 +384,11 @@ module Supercov
       @value_skip = []
       @builtins = {}
       @open = {}
-      @loop_state = {}
-      @pending_loops = {}
-      # Guards adding to and settling the loops and arrivals a phase leaves
-      # open. Probes on a thread with no phase of its own add them while
-      # another thread's phase ends; adding to a hash being iterated raised,
-      # and a copy taken first was not atomic on Ruby 4.0, which then
-      # crashed. Taken once per loop or arrival a phase opens, never per
-      # iteration.
+      # Guards adding to and settling the arrivals a phase leaves open. Probes
+      # on a thread with no phase of its own add them while another thread's
+      # phase ends; adding to a hash being iterated raised, and a copy taken
+      # first was not atomic on Ruby 4.0, which then crashed. Taken once per
+      # arrival a phase opens, never per iteration.
       @settle_lock = Mutex.new
       @arrivals = {}
       @limitations = {}
@@ -544,36 +398,24 @@ module Supercov
       @realpath_cache = {}
       @saw_file = false
       @matched_file = false
-      # Every statement of an instrumented file carries a probe, so a file
-      # compiled through the load hook needs nothing from Coverage -- which
-      # 3.3 does not apply to such files. Older Rubies run on stdlib coverage
-      # alone and declare every probe-only obligation unmeasured.
-      @probes_supported = Supercov.probes_supported?
       @coverage_of_compiled = (RUBY_VERSION.split(".").first(2).map(&:to_i) <=> [3, 4]) >= 0
-      # Coverage's branch and method keys are read only where probes cannot
-      # stand in for them.
-      @stdlib_keys = !@probes_supported
-      @stdlib_every_phase = @stdlib_keys
-      compile_file_plans
+      # Coverage is read at every phase's end only once a measured file has
+      # been loaded without probes.
+      @stdlib_every_phase = false
+      route
     end
 
-    def probes_supported? = @probes_supported
-
-    # Whether some file's lines are Ruby's Coverage's to report: every file
-    # where probes are unsupported, else one loaded without them.
+    # Whether some file's lines are Ruby's Coverage's to report: one loaded
+    # without probes.
     def coverage_alone? = @stdlib_every_phase || features_without_probes?
 
-    # Ruby's own line table decides which lines can ever be counted. A plan
-    # statement whose first line is not countable on this interpreter (the
-    # `case ... in` line on 3.3, for example) is declared unmeasured instead
-    # of appearing as a gap the tests could never close.
-    def declare_uncountable_lines
-      @lines_by_file.each_key { |absolute| declare_uncountable_lines_for(absolute) }
-    end
-
-    def declare_uncountable_lines_for(absolute)
-      lines = @lines_by_file[absolute]
-      return if lines.nil? || !File.file?(absolute)
+    # Ruby's own line table decides which lines can ever be counted. A
+    # statement of a file loaded without probes whose first line is not
+    # countable on this interpreter (the `case ... in` line on 3.3, for
+    # example) is declared unmeasured instead of appearing as a gap the tests
+    # could never close.
+    def declare_uncountable_lines_for(absolute, lines)
+      return unless File.file?(absolute)
 
       stub = begin
         Coverage.line_stub(absolute)
@@ -592,54 +434,20 @@ module Supercov
       end
     end
 
-    def declare_probe_gap(obligations)
-      obligations.each do |id|
-        limitation(
-          "ruby-probe-obligations-need-3.4",
-          "Ruby #{RUBY_VERSION} does not measure code compiled by a load hook, so obligations that need a probe (multi-condition decisions, ||=, loops, rescue flow, same-line statements) are unmeasured; Ruby 3.4 or newer measures them",
-          nil,
-          id,
-        )
-      end
+    # A planned file's own part of the plan: what loading it with probes
+    # needs, or (`detail`) what it takes to report it without them.
+    def file_plan(file, detail: false)
+      offset, size = @files[file].fetch(detail ? 1 : 0)
+      plan = Marshal.load(File.binread(@plan_path, size, @file_plans_at + offset)) # rubocop:disable Security/MarshalLoad
+      # Numbered by line or by probe: written as pairs, a Hash's keys being
+      # text there.
+      %w[lines unprobed values].each { |name| plan[name] = plan[name].each_slice(2).to_h if plan[name] }
+      plan
     end
 
-    # -- plan compilation ---------------------------------------------------
-
-    def compile_file_plans
-      @lines_by_file = {}
-      @statement_offsets_by_file = {}
-      @branch_keys_by_file = {}
-      @method_keys_by_file = {}
-      @cases_by_file = {}
-      @edits_by_file = {}
-      @span_field_by_file = {}
-      @implied = {}
-      @files.each do |relative, file_plan|
-        absolute = File.join(@root, relative)
-        @lines_by_file[absolute] = file_plan["lines"].transform_keys(&:to_i)
-        @statement_offsets_by_file[absolute] = file_plan["statementOffsets"] || {}
-        @cases_by_file[absolute] = file_plan["cases"]
-        @edits_by_file[absolute] = file_plan["edits"]
-        (file_plan["implied"] || {}).each { |id, plan| @implied[id] = plan }
-        index_file_keys(absolute, file_plan, @probes_supported ? "span" : "unshifted")
-      end
-    end
-
-    # Positions the runtime will look for in Ruby's results: the shifted ones
-    # while this file carries its insertions, the source's own otherwise.
-    def index_file_keys(absolute, file_plan, span_field)
-      @span_field_by_file[absolute] = span_field
-      keys = {}
-      file_plan["branches"].each do |branch|
-        key = branch["key"]
-        keys[[key["group"], key["branch"], *flatten_span(key[span_field])]] = branch
-      end
-      @branch_keys_by_file[absolute] = keys
-      @method_keys_by_file[absolute] = file_plan["methods"].to_h { |method| [flatten_span(method[span_field]), method["id"]] }
-    end
-
-    def flatten_span(span)
-      [span[0][0], span[0][1], span[1][0], span[1][1]]
+    # The statements Ruby's own line table can report, by line.
+    def lines_of(absolute)
+      @lines_by_file[absolute] ||= file_plan(@planned.fetch(absolute), detail: true)["lines"]
     end
 
     # -- source transformation ----------------------------------------------
@@ -647,16 +455,14 @@ module Supercov
     # Called by the load_iseq hook for every file Ruby is about to compile.
     # Returns nil for files outside the plan so the default loader runs.
     def compile(path)
-      return nil unless @probes_supported
-
       absolute = realpath(path)
-      edits = absolute && @edits_by_file[absolute]
+      file = absolute && @planned[absolute]
       # In an image of the copy, a file is the copy's by its path there.
-      if edits.nil? && @in_container && absolute && (inside = relative(absolute))
+      if file.nil? && @in_container && absolute && (inside = relative(absolute))
         absolute = File.join(@root, inside)
-        edits = @edits_by_file[absolute]
+        file = @planned[absolute]
       end
-      return nil if edits.nil?
+      return nil if file.nil? || @unprobed_files[absolute]
 
       # Ruby 3.3 applies no Coverage to a file compiled here, so while the
       # program has started Coverage of its own, its files load untouched
@@ -672,12 +478,16 @@ module Supercov
       end
 
       source = File.binread(path)
-      edits = probe_uncountable_lines(absolute, source, edits)
+      @matched_file = true
+      plan = file_plan(file)
+      edits = plan["edits"]
       # Nothing to insert: Ruby's own loader compiles the untouched file, with
       # whatever cache (bootsnap) it keeps, exactly as without Supercov.
       return nil if edits.empty?
 
       transformed = LoadTime.apply_edits(source, edits)
+      @probes.merge!(plan["values"]) if plan["values"]
+      left_to_coverage(absolute, plan["unprobed"]) if plan["unprobed"]
       iseq = RubyVM::InstructionSequence.compile(transformed, path, path, 1)
       @compiled[absolute] = true
       iseq
@@ -693,52 +503,32 @@ module Supercov
 
     # One file carries no insertions, because compiling it with them failed
     # or because the run asked for it to be left alone. Ruby loads and
-    # measures the untouched source instead, so its keys revert to the
-    # positions in that source and its probe obligations are declared.
+    # measures the untouched source instead, and what only its probes prove is
+    # declared.
     def uninstrumented(absolute, reason)
-      return if absolute.nil? || @edits_by_file.delete(absolute).nil?
+      return if absolute.nil? || !@planned.key?(absolute) || @unprobed_files[absolute]
+
+      @unprobed_files[absolute] = true
 
       # Its lines are Coverage's to report now, phase by phase, and a one-shot
       # line goes to the first test that runs it.
       @stdlib_every_phase = true
       record("t" => "lines", "mode" => "first")
 
-      file_plan = @files[relative(absolute)]
-      return if file_plan.nil?
-
-      index_file_keys(absolute, file_plan, "unshifted")
+      plan = file_plan(@planned[absolute], detail: true)
       # Only what a probe would have proven is declared: Ruby still applies
-      # Coverage to the untouched source, so lines, methods and the branches
-      # it reports itself stay measured and keep their place in the total.
+      # Coverage to the untouched source, so its lines stay measured and keep
+      # their place in the total.
       debug("#{relative(absolute)}: #{reason}")
-      (file_plan["probeObligations"] || []).each do |id|
+      only_probed(plan, absolute).each do |id|
         limitation("ruby-file-not-instrumented", reason, relative(absolute), id)
       end
-      # Ruby 3.4+ reads no branch or method keys, so what only a key proved
-      # in this file, and no line-owned statement implies, is declared too.
-      if @probes_supported
-        key_only_obligations(file_plan, absolute).each do |id|
-          limitation("ruby-file-not-instrumented", reason, relative(absolute), id)
-        end
-      end
-      declare_uncountable_lines_for(absolute)
+      declare_uncountable_lines_for(absolute, plan["lines"])
     end
 
-    def key_only_obligations(file_plan, absolute)
-      keyed = []
-      file_plan["branches"].each do |branch|
-        keyed.concat(branch["hits"])
-        if (decision = branch["decision"])
-          keyed << decision["id"] << decision["outcome"]
-        end
-      end
-      file_plan["cases"].each do |case_plan|
-        case_plan["clauses"].each { |clause| keyed << clause["missed"] << clause["selected"] }
-        if (no_match = case_plan["noMatch"])
-          keyed << no_match["matched"] << no_match["unmatched"]
-        end
-      end
-      file_plan["methods"].each { |method| keyed << method["id"] }
+    # What a file's probes prove and no statement Ruby counts a line of
+    # implies: statements that share a line, functions, branches, decisions.
+    def only_probed(plan, absolute)
       # Implications whose statement Ruby's own line table observes still
       # hold in an untouched file; those behind a probe do not, and nor do
       # those of a statement on a line this interpreter never counts (3.3
@@ -748,13 +538,17 @@ module Supercov
       rescue StandardError
         []
       end
-      line_owned = file_plan["lines"].filter_map { |line, id| id unless stub[line.to_i - 1].nil? }
-      implied = (file_plan["implied"] || {}).flat_map do |id, plan|
-        next [] unless line_owned.include?(id)
+      line_owned = plan["lines"].filter_map { |line, id| [id, true] unless stub[line - 1].nil? }.to_h
+      implied = plan["implied"].flat_map do |id, by|
+        next [] unless line_owned[id]
 
-        (plan["hits"] || []) + (plan["decisions"] || []).flat_map { |decision| [decision["id"], decision["outcome"]] }
+        (by["hits"] || []) + (by["decisions"] || []).map { |decision| decision["outcome"] }
       end
-      (keyed - implied).map { |id| obligation_of(id) }.uniq
+      (plan["probed"] - implied).flat_map do |id|
+        obligation = obligation_of(id)
+        # A decision goes with its outcome's branch.
+        obligation.end_with?(":outcome") ? [obligation, obligation.delete_suffix(":outcome")] : [obligation]
+      end.uniq
     end
 
     # A point is its own obligation; an alternative belongs to its branch.
@@ -762,36 +556,13 @@ module Supercov
       id.count(":") >= 3 ? id.rpartition(":").first : id
     end
 
-    # Ruby's own line table decides which lines can be counted. A statement
-    # the plan expects to prove by its first line, on a line this interpreter
-    # never counts (`begin`, a `case` without subject, a multi-line literal),
-    # gets a statement probe here instead, and the stdlib keys on those lines
-    # are re-shifted with the same rule Rust applied to the planned edits.
-    def probe_uncountable_lines(absolute, source, edits)
-      lines = @lines_by_file[absolute]
-      offsets = @statement_offsets_by_file[absolute]
-      return edits if lines.nil? || lines.empty? || offsets.nil?
-
-      # Every statement gets a table probe: Coverage's oneshot lines fire once
-      # per process, which credits a line to the first test that ran it and
-      # to no other, and a test's line set is what test impact and assertion
-      # coverage read.
-      stub = []
-      file_plan = @files[relative(absolute)]
-      blocked = file_plan["ractorBlocks"] || []
-      refined = file_plan["refineBlocks"] || []
-      # The line table is a global, which a Ractor cannot store into.
-      table = @plan["ractors"] ? nil : LINE_TABLE
-      extra, probes, skipped = LoadTime.statement_probes(@receiver, @dynamic_key, lines, offsets, stub, blocked, table, refined, source)
-      unless skipped.empty?
-        # A statement in a Ractor block takes no probe: Coverage's one-shot
-        # line reports it, phase by phase, to the first test that runs it.
-        by_id = lines.to_h { |line, id| [id, line] }
-        @unprobed_lines[absolute] = skipped.filter_map { |id| by_id[id] }.to_h { |line| [line, true] }
-        @stdlib_every_phase = true
-        record("t" => "lines", "mode" => "first")
-      end
-      skipped.each do |id|
+    # A statement in a Ractor block takes no probe: Coverage's one-shot line
+    # reports it, phase by phase, to the first test that runs it.
+    def left_to_coverage(absolute, lines)
+      @unprobed_lines[absolute] = lines
+      @stdlib_every_phase = true
+      record("t" => "lines", "mode" => "first")
+      lines.each_value do |id|
         limitation(
           "ruby-line-not-countable",
           "Ruby #{RUBY_VERSION} records no line event for this statement's first line, and inside a Ractor block no probe can stand in for it",
@@ -799,36 +570,6 @@ module Supercov
           id,
         )
       end
-      return edits if extra.empty?
-
-      @probes.merge!(probes)
-      probes.each { |key, target| @line_ids[key] = target["id"] }
-      @dynamic_key += probes.size
-      merged = LoadTime.merge_edits(edits, extra)
-      reshift_keys(absolute, source, merged)
-      merged
-    end
-
-    # The plan's keys are positions in the source Rust transformed; the
-    # load-time probes move some of them again.
-    def reshift_keys(absolute, source, edits)
-      index = LoadTime.index_edits(source, edits)
-      file_plan = @files[relative(absolute)]
-      file_plan["branches"].each do |branch|
-        key = branch["key"]
-        key["span"] = LoadTime.shift(key["unshifted"], key["kind"], index)
-      end
-      file_plan["cases"].each do |case_plan|
-        case_plan["clauses"].each do |clause|
-          clause["key"]["span"] = LoadTime.shift(clause["key"]["unshifted"], clause["key"]["kind"], index)
-        end
-        no_match = case_plan["noMatch"]
-        no_match["key"]["span"] = LoadTime.shift(no_match["key"]["unshifted"], no_match["key"]["kind"], index) if no_match
-      end
-      file_plan["methods"].each do |method|
-        method["span"] = LoadTime.shift(method["unshifted"], "node", index)
-      end
-      index_file_keys(absolute, file_plan, "span")
     end
 
     def realpath(path)
@@ -934,8 +675,11 @@ module Supercov
         @value_skip.clear
         thread = Thread.current
         ending = thread[:__supercov_context] || @context
-        settle_arrivals(ending)
-        settle_loops(ending)
+        # A thread that joins another's phase ends nothing of it.
+        if thread[:__supercov_context] || others_active(thread).empty?
+          settle_arrivals(ending)
+          settle_loops(ending)
+        end
         sample_stdlib(thread, ending)
         if identity.nil?
           @context = 0
@@ -956,12 +700,16 @@ module Supercov
           # read it first recorded under a context the evidence had not
           # declared yet (Campfire's system tests, a Puma request beside an
           # Action Cable thread), and the run could not be published.
-          record({ "t" => "phase", "ctx" => context, "at" => now_ms }.merge(stored))
+          record_json(
+            %({"t":"phase","ctx":#{context},"at":#{now_ms},"worker":#{quoted(stored["worker"])},"test":#{quoted(stored["test"])},"retry":#{stored["retry"]},"phase":#{quoted(stored["phase"])}}),
+          )
           @context = context
           thread[:__supercov_context] = context
           @active_threads[thread] = context
           hook_assertions if identity[:phase] == "call"
         end
+        @sheets.delete(ending) unless ending.zero? || @active_threads.value?(ending)
+        route
         @context
       end
     end
@@ -971,16 +719,37 @@ module Supercov
     # belongs to no single test: it goes to the run's background and the run
     # says so. Probe hits stay exact per thread.
     def sample_stdlib(thread, context)
-      others = @active_threads.filter_map { |other, ctx| ctx if other != thread && ctx != 0 && other.alive? }
-      if !others.empty? && !one_attempt?([context, *others])
+      flush_keys(context)
+      others = others_active(thread)
+      if !others.empty? && coverage_alone? && !one_attempt?([context, *others])
         limitation(
           "ruby-concurrent-test-phases",
-          "tests ran concurrently in threads; line, branch and method observations made while phases overlapped are attributed to the run, not to a test (probe observations stay exact)",
+          "tests ran concurrently in threads; what Ruby's Coverage observed while phases overlapped is attributed to the run, not to a test (probe observations stay exact)",
         )
         collect_stdlib(0)
       else
         collect_stdlib(context)
       end
+    end
+
+    # The phases other threads are in.
+    def others_active(thread)
+      @active_threads.filter_map { |other, ctx| ctx if other != thread && ctx != 0 && other.alive? }
+    end
+
+    # What a context's probes stored since its last boundary, its loops under
+    # way, and the evaluations it saw condition by condition.
+    def sheet(context)
+      @sheets[context] || @seen_lock.synchronize { @sheets[context] ||= [{}, {}, {}] }
+    end
+
+    # Point the probes' tables at the sheet of the one context every thread
+    # runs in, or, while threads run tests of their own side by side, at a
+    # stand-in that asks which thread stores: each test's probes stay its own
+    # either way.
+    def route
+      together = @active_threads.all? { |thread, context| context == @context || !thread.alive? }
+      $__supercov_hit, $__supercov_loop = together ? sheet(@context) : [@hits_by_thread, @loops_by_thread]
     end
 
     # Whether phases are of one test attempt at most, counting a request that
@@ -1120,20 +889,12 @@ module Supercov
     # one from the identity.
     def outcome(worker, test, retry_index, phase, outcome, xfail, runner, file = nil, tags = nil, title = nil)
       @mutex.synchronize do
-        entry = {
-          "t" => "outcome",
-          "worker" => worker,
-          "test" => test,
-          "retry" => retry_index.to_i,
-          "phase" => phase,
-          "outcome" => outcome,
-          "xfail" => xfail ? true : false,
-          "runner" => runner,
-        }
-        entry["file"] = file if file
-        entry["tags"] = tags if tags && !tags.empty?
-        entry["title"] = title if title.is_a?(String) && !title.empty?
-        record(entry)
+        json = +%({"t":"outcome","worker":#{quoted(worker)},"test":#{quoted(test)},"retry":#{retry_index.to_i})
+        json << %(,"phase":#{quoted(phase)},"outcome":#{quoted(outcome)},"xfail":#{xfail ? true : false},"runner":#{quoted(runner)})
+        json << %(,"file":#{quoted(file)}) if file
+        json << %(,"tags":#{Encode.json(tags)}) if tags && !tags.empty?
+        json << %(,"title":#{quoted(title)}) if title.is_a?(String) && !title.empty?
+        record_json(json << "}")
       end
     end
 
@@ -1144,10 +905,34 @@ module Supercov
       flush_hits
     end
 
+    # Write what `context`'s probes stored since its last boundary, as the
+    # numbers they are: what each proves is the reader's to work out, once per
+    # run rather than once per test here.
+    def flush_keys(context)
+      sheet = sheet(context)
+      stored = sheet[0]
+      unless stored.empty?
+        # The probes move to the new table before the old one is read.
+        sheet[0] = {}
+        $__supercov_hit = sheet[0] if $__supercov_hit.equal?(stored)
+        ensure_transport
+        stored.keys.each_slice(NUMBERS_PER_RECORD) { |numbers| @transport.write_numbers(context, numbers) }
+      end
+      evaluations = sheet[2]
+      return if evaluations.empty?
+
+      sheet[2] = {}
+      written = evaluations.keys.map do |evaluation|
+        above = evaluation >> 32
+        "#{evaluation & 0xffff_ffff}:#{(above >> 1).to_s(4).reverse}:#{above & 1}"
+      end
+      record("t" => "evaluations", "ctx" => context, "k" => written)
+    end
+
+    # A record holds 4 MiB at most, and a number is four bytes.
+    NUMBERS_PER_RECORD = 1_000_000
+
     def collect_observations(context, final)
-      table = $__supercov_lines
-      harvest_lines(context, table.keys) unless table.empty?
-      table.clear
       # Ruby 3.4+ probes every statement of an instrumented file, so reading
       # Coverage -- a hash of every file it tracks, gems included, at every
       # phase boundary -- adds nothing for them. It is read per phase only
@@ -1159,81 +944,18 @@ module Supercov
       # the tests end stops it -- reach only its view (`SharedCoverage`).
       result = SharedCoverage.take
       result.each do |path, data|
-        lines = @lines_by_file[path]
+        next unless @planned.key?(path)
+
         # A file compiled with probes has every statement probed, test by
         # test; its oneshot lines would only credit the run with them again.
+        lines = @compiled[path] ? @unprobed_lines[path] : lines_of(path)
         next if lines.nil?
 
-        unprobed = @compiled[path] && (@unprobed_lines[path] || {})
-        next if unprobed && unprobed.empty?
-
-        executed = data[:oneshot_lines] || []
-        executed.each do |line|
-          next if unprobed && !unprobed[line]
-
+        (data[:oneshot_lines] || []).each do |line|
           id = lines[line]
           hit(context, id) if id
         end
-        next unless @stdlib_keys
-
-        keys = @branch_keys_by_file[path]
-        selected = {}
-        (data[:branches] || {}).each do |group, branches|
-          group_type = group[0].to_s
-          branches.each do |branch, count|
-            next if count.zero?
-
-            key = [group_type, branch[0].to_s, branch[2], branch[3], branch[4], branch[5]]
-            selected[key] = count
-            plan = keys[key]
-            if plan.nil?
-              debug("unmatched stdlib branch key #{key.inspect} in #{path}")
-              next
-            end
-            plan["hits"].each { |id| hit(context, id) }
-            if (decision = plan["decision"])
-              vector(context, decision["id"], decision["value"] ? "2" : "1", decision["value"])
-              hit(context, decision["outcome"])
-            end
-          end
-        end
-        derive_cases(context, @cases_by_file[path], selected, @span_field_by_file[path])
-        methods = @method_keys_by_file[path]
-        (data[:methods] || {}).each do |method, count|
-          next if count.zero?
-
-          id = methods[[method[2], method[3], method[4], method[5]]]
-          hit(context, id) if id
-        end
       end
-    end
-
-    # A when/in clause was missed in every execution that selected a later
-    # clause or fell through to the implicit else; an explicit else was
-    # missed in every execution that selected an earlier clause. Counts, not
-    # flags: one phase can hold both kinds of execution.
-    def derive_cases(context, cases, selected, span_field)
-      cases.each do |case_plan|
-        clauses = case_plan["clauses"]
-        no_match = case_plan["noMatch"]
-        counts = clauses.map { |clause| selected[key_of(clause["key"], span_field)] || 0 }
-        implicit = no_match ? (selected[key_of(no_match["key"], span_field)] || 0) : 0
-        if no_match
-          hit(context, no_match["unmatched"]) if implicit.positive?
-          hit(context, no_match["matched"]) if counts.sum.positive?
-        end
-        clauses.each_with_index do |clause, index|
-          later = counts[(index + 1)..].sum + implicit
-          earlier = counts[0...index].sum
-          explicit_else = clause["key"]["branch"] == "else"
-          missed = explicit_else ? earlier.positive? : later.positive?
-          hit(context, clause["missed"]) if missed
-        end
-      end
-    end
-
-    def key_of(key, span_field)
-      [key["group"], key["branch"], *flatten_span(key[span_field])]
     end
 
     # -- observations -------------------------------------------------------
@@ -1251,25 +973,6 @@ module Supercov
         seen[id] = true
         (@pending_hits[context] ||= []) << id
       end
-      imply(context, id)
-    end
-
-    # The statements a phase's probes stored, as first sightings: one lock
-    # for the batch rather than one per statement.
-    def harvest_lines(context, keys)
-      seen = @seen_hits[context] ||= {}
-      fresh = nil
-      @seen_lock.synchronize do
-        keys.each do |key|
-          id = @line_ids[key]
-          next if id.nil? || seen[id]
-
-          seen[id] = true
-          (fresh ||= []) << id
-        end
-        (@pending_hits[context] ||= []).concat(fresh) if fresh
-      end
-      fresh&.each { |id| imply(context, id) }
     end
 
     # Whether a measured file was required without passing through the
@@ -1283,7 +986,7 @@ module Supercov
       @features_seen = features.size
       fresh.each do |feature|
         absolute = realpath(feature)
-        next unless absolute && @lines_by_file.key?(absolute) && !@compiled[absolute]
+        next unless absolute && @planned.key?(absolute) && !@compiled[absolute]
 
         @stdlib_every_phase = true
       end
@@ -1331,43 +1034,6 @@ module Supercov
       end
     end
 
-    # What one observation proves besides itself: the branch alternatives and
-    # the method whose body starts with this statement, and the
-    # single-condition decision outcome it decides. One hash lookup per first
-    # sighting; nothing per execution.
-    def imply(context, id)
-      implied = @implied[id]
-      return if implied.nil?
-
-      (implied["hits"] || []).each { |other| hit(context, other) }
-      (implied["decisions"] || []).each do |decision|
-        vector(context, decision["id"], decision["value"] ? "2" : "1", decision["value"])
-        hit(context, decision["outcome"])
-      end
-    end
-
-    def vector(context, decision_id, digits, outcome)
-      # Nested by context and decision, so a sighting allocates no key and
-      # hashes the decision's id once.
-      decisions = @seen_vectors[context]
-      seen = decisions && decisions[decision_id]
-      return if seen && seen[digits]
-
-      @seen_lock.synchronize do
-        seen = ((@seen_vectors[context] ||= {})[decision_id] ||= {})
-        return if seen[digits]
-
-        seen[digits] = true
-      end
-      # Written at once, so a test whose process ends during it (`exit!`, a
-      # signal) keeps its decisions. The record is the one the encoder writes,
-      # built directly: the encoder's walk was most of a decision-heavy
-      # suite's evidence cost. Digits are 0, 1 and 2 only; the id is encoded
-      # once.
-      id = @encoded_ids[decision_id] ||= Encode.string(decision_id, +"")
-      record_json(%({"t":"dec","ctx":#{Integer(context)},"id":#{id},"v":"#{digits}","o":#{outcome ? 1 : 0}}))
-    end
-
     def limitation(id, reason, file = nil, obligation = nil)
       key = [id, file, obligation]
       return if @limitations[key]
@@ -1397,90 +1063,18 @@ module Supercov
       value
     end
 
-    # Decision outcome: closes the innermost open evaluation.
+    # Decision outcome: closes the innermost open evaluation, whose number is
+    # its key, then the outcome, then each condition's two bits.
     def probe_decision(key, value)
-      context = current_context
-      truthy = value ? true : false
-      evaluations = @open[context]
+      evaluations = @open[current_context]
       stack = evaluations && evaluations[key]
-      bits =
-        if stack && !stack.empty?
-          frame = stack.pop
-          stack.pop
-          frame
-        elsif @probes[key]["width"] == 1
-          # A lone condition carries no c() wrapper: its value is the
-          # outcome, read back through the condition's own negation.
-          (@probes[key]["not"][0] ? !truthy : truthy) ? 2 : 1
-        else
-          0
-        end
-      # What an evaluation records follows from its condition values and
-      # outcome alone, and within one context each record is written once: a
-      # combination this context has already finished records nothing new.
-      code = (bits << 1) | (truthy ? 1 : 0)
-      finished = ((@finished_decisions[context] ||= {})[key] ||= {})
-      return value if finished[code]
-
-      # The same combination in another context records the same things:
-      # what it records is worked out once per decision and combination.
-      effects = ((@decision_effects[key] ||= {})[code] ||= decision_effects(@probes[key], bits, truthy))
-      finish_decision(context, effects)
-      finished[code] = true
+      bits = 0
+      if stack && !stack.empty?
+        bits = stack.pop
+        stack.pop
+      end
+      sheet(current_context)[2][(bits << 33) | (value ? 1 << 32 : 0) | key] = true
       value
-    end
-
-    # What an evaluation of `target` records, from its condition bits and
-    # outcome alone: the vector's digits, then the ids it hits. `false` when
-    # the values do not evaluate to the outcome, which is declared once.
-    def decision_effects(target, bits, outcome)
-      values = Array.new(target["width"]) do |index|
-        digit = (bits >> (2 * index)) & 3
-        digit.zero? ? nil : digit == 2
-      end
-      target["not"].each_with_index do |negated, index|
-        values[index] = !values[index] if negated && !values[index].nil?
-      end
-      expected = evaluate_tree(target["tree"], values)
-      if expected.nil? || expected != outcome
-        limitation("ruby-decision-vector-inconsistent", "observed condition values do not evaluate to the observed outcome", nil, target["id"])
-        return false
-      end
-      digits = values.map { |v| v.nil? ? "0" : (v ? "2" : "1") }.join.freeze
-      hits = [outcome ? target["outcomeTrue"] : target["outcomeFalse"]]
-      target["logical"].each do |logical|
-        previous = logical["previousLeaves"].any? { |i| !values[i].nil? }
-        operand = logical["operandLeaves"].any? { |i| !values[i].nil? }
-        if operand
-          hits << logical["evaluated"]
-        elsif previous
-          hits << logical["shortCircuit"]
-        end
-      end
-      [target["id"], digits, outcome, hits.freeze].freeze
-    end
-
-    def finish_decision(context, effects)
-      return unless effects
-
-      id, digits, outcome, hits = effects
-      vector(context, id, digits, outcome)
-      hits.each { |hit_id| hit(context, hit_id) }
-    end
-
-    def evaluate_tree(tree, values)
-      return values[tree] if tree.is_a?(Integer)
-
-      op = tree["op"]
-      result = nil
-      tree["items"].each do |item|
-        result = evaluate_tree(item, values)
-        return nil if result.nil?
-        break if (op == "and" && result == false) || (op == "or" && result == true)
-      end
-      return nil if result.nil?
-
-      tree["negate"] ? !result : result
     end
 
     # -- infection probes ---------------------------------------------------
@@ -1783,77 +1377,45 @@ module Supercov
       end
     end
 
-    # while/until predicate: a decision plus the loop's zero/entered outcomes.
-    def probe_while(key, value)
-      target = @probes[key]
-      truthy = value ? true : false
+    # while/until predicate: a decision, and whether the loop goes into its
+    # body or is left.
+    def probe_while(key, value, enters)
       probe_decision(key, value)
-      loop_target = target["loop"]
-      if loop_target
-        enters = loop_target["until"] ? !truthy : truthy
-        context = current_context
-        states = (@loop_state[context] ||= {})
-        id = loop_target["id"]
-        expecting_first = !states.key?(id) || states[id]
-        if enters
-          hit(context, loop_target["entered"]) if expecting_first
-          states[id] = false
-        else
-          hit(context, loop_target["zero"]) if expecting_first
-          states[id] = true
-        end
+      if (value ? true : false) != enters
+        probe_loop_left(key)
+      else
+        $__supercov_loop[key] = true
       end
       value
     end
 
+    # A while/until loop was left by its predicate: after no iteration, unless
+    # it entered its body since it was last left.
+    def probe_loop_left(key)
+      loops = $__supercov_loop
+      $__supercov_hit[key] = true unless loops[key]
+      loops[key] = false
+      nil
+    end
+
     # for-loop head: the next body probe decides between zero and entered.
-    # Loop states and the loops a phase has pending are kept per context,
-    # then per loop: a probe allocates no key, and a phase's end takes its
-    # own pending loops without looking at every other phase's.
     def probe_for(key, collection)
-      context = current_context
-      target = @probes[key]
-      id = target["id"]
-      zero = target["zero"]
-      states = (@loop_state[context] ||= {})
-      hit(context, zero) if states[id] == :pending
-      states[id] = :pending
-      @settle_lock.synchronize { (@pending_loops[context] ||= {})[id] = zero }
+      loops = $__supercov_loop
+      $__supercov_hit[key + 1] = true if loops[key] == PENDING
+      loops[key] = PENDING
       collection
     end
 
-    def probe_for_body(key)
-      context = current_context
-      target = @probes[key]
-      id = target["id"]
-      states = (@loop_state[context] ||= {})
-      hit(context, target["entered"]) if states[id] == :pending
-      states[id] = :entered
-      pending = @pending_loops[context]
-      @settle_lock.synchronize { @pending_loops[context]&.delete(id) } if pending&.key?(id)
-      nil
-    end
+    # A for loop reached, and its body not yet.
+    PENDING = 1
 
     # A loop reached for the last time in a phase and never entered ran zero
     # times; nothing reaches it again to say so, so the phase's end does.
     def settle_loops(context)
-      settled = @settle_lock.synchronize { @pending_loops.delete(context) }
-      return unless settled
-
-      states = (@loop_state[context] ||= {})
-      settled.each do |id, zero|
-        hit(context, zero)
-        states[id] = :settled
-      end
-    end
-
-    # Value-context `&&`/`||`/`||=`/`&&=`: the left operand decides the branch.
-    def probe_logical(key, left)
-      target = @probes[key]
-      truthy = left ? true : false
-      short = target["op"] == "or" ? truthy : !truthy
-      hit(current_context, short ? target["shortCircuit"] : target["evaluated"])
-      left
+      hits, loops = sheet(context)
+      # A copy in one step: another thread may still be adding its own.
+      loops.to_a.each { |key, state| hits[key + 1] = true if state == PENDING }
+      loops.clear
     end
 
     # Operator assignment on a target that cannot be re-read: `pre` counts
@@ -1862,23 +1424,21 @@ module Supercov
     # arrival and when the phase ends, so recursion inside the right side
     # cannot be mistaken for one.
     def probe_arrival(key)
-      target = @probes[key]
       state = arrival_state(current_context, key)
-      settle_arrival(current_context, target, state)
+      settle_arrival(current_context, key, state)
       state[0] += 1
       nil
     end
 
     def probe_evaluation_started(key)
-      target = @probes[key]
       state = arrival_state(current_context, key)
       state[1] += 1
-      hit(current_context, target["evaluated"])
+      $__supercov_hit[key] = true
       nil
     end
 
-    def settle_arrival(context, target, state)
-      hit(context, target["shortCircuit"]) if state[0] > state[1]
+    def settle_arrival(context, key, state)
+      sheet(context)[0][key + 1] = true if state[0] > state[1]
     end
 
     # Arrival states by context, then by probe: a phase's end settles its own
@@ -1891,61 +1451,16 @@ module Supercov
     def settle_arrivals(context)
       arrivals = @settle_lock.synchronize { @arrivals[context]&.dup }
       arrivals&.each do |key, state|
-        settle_arrival(context, @probes[key], state)
+        settle_arrival(context, key, state)
       end
     end
 
-    def probe_statement(key)
-      hit(current_context, @probes[key]["id"])
-      nil
-    end
-
-    # `&.`: the receiver decides which alternative ran.
-    def probe_safe_navigation(key, value)
-      target = @probes[key]
-      hit(current_context, value.nil? ? target["nil"] : target["called"])
-      value
-    end
-
-    # Where a branch or method body would start when it has no statement.
-    def probe_hits(key)
-      @probes[key]["ids"].each { |id| hit(current_context, id) }
-      nil
-    end
-
-    # rescue flow
-    def probe_handler(key, index)
-      target = @probes[key]
-      hit(current_context, target["raised"])
-      handlers = target["handlers"]
-      hit(current_context, handlers[index]["selected"])
-      handlers[0...index].each { |handler| hit(current_context, handler["missed"]) }
-      nil
-    end
-
-    def probe_propagated(key)
-      target = @probes[key]
-      hit(current_context, target["raised"])
-      target["handlers"].each { |handler| hit(current_context, handler["missed"]) }
-      nil
-    end
-
-    def probe_ok(key, value)
-      hit(current_context, @probes[key]["success"])
-      value
-    end
-
-    def probe_ok0(key)
-      hit(current_context, @probes[key]["success"])
-      nil
-    end
-
-    def probe_rescue_modifier(key, value)
-      hit(current_context, @probes[key]["raised"])
-      value
-    end
-
     # -- transport ----------------------------------------------------------
+
+    # `value` as JSON, encoded once: a test's name is in six records or more.
+    def quoted(value)
+      @quoted[value] ||= Encode.json(value).freeze
+    end
 
     def record(entry)
       ensure_transport
@@ -1986,7 +1501,7 @@ module Supercov
         "ruby" => RUBY_VERSION,
         "executable" => RbConfig.ruby,
         "argv" => ARGV.dup,
-        "lines" => @probes_supported ? "exact" : "first",
+        "lines" => "exact",
       )
       identity = @identities[@context]
       transport.write({ "t" => "phase", "ctx" => @context, "at" => now_ms }.merge(identity)) if forked && @context != 0 && identity
@@ -2002,6 +1517,7 @@ module Supercov
 
         settle_arrivals(@context)
         settle_loops(@context)
+        @sheets.keys.each { |context| flush_keys(context) }
         collect_stdlib(@context, final: true)
         @closed = true
         record("t" => "exit", "at" => now_ms)
@@ -2035,27 +1551,86 @@ module Supercov
 
     def c(key, index, value) = @runtime.probe_condition(key, index, value)
     def d(key, value) = @runtime.probe_decision(key, value)
-    def w(key, value) = @runtime.probe_while(key, value)
+    def w(key, value) = @runtime.probe_while(key, value, true)
+    def u(key, value) = @runtime.probe_while(key, value, false)
+    def z(key) = @runtime.probe_loop_left(key)
     def f(key, collection) = @runtime.probe_for(key, collection)
-    def fb(key) = @runtime.probe_for_body(key)
-    def l(key, left) = @runtime.probe_logical(key, left)
     def pre(key) = @runtime.probe_arrival(key)
     def es(key) = @runtime.probe_evaluation_started(key)
-    def s(key) = @runtime.probe_statement(key)
-    def n(key, value) = @runtime.probe_safe_navigation(key, value)
-    def hs(key) = @runtime.probe_hits(key)
-    def h(key, index) = @runtime.probe_handler(key, index)
-    def hm(key, value) = @runtime.probe_rescue_modifier(key, value)
-    def hm0(key) = @runtime.probe_rescue_modifier(key, nil)
-    def p(key) = @runtime.probe_propagated(key)
-    def ok(key, value) = @runtime.probe_ok(key, value)
-    def ok0(key) = @runtime.probe_ok0(key)
+
+    # What a probe saw is a number from its own `key` on (`ruby_probes.rs`
+    # says which is which).
+    def t(key, value) = ($__supercov_hit[key] = value)
+    def lp(key, inside) = ($__supercov_loop[key] = inside)
+
+    def s(key)
+      $__supercov_hit[key] = true
+      nil
+    end
+
+    # Value-context `&&`/`||`/`||=`/`&&=`: the left operand decides the branch.
+    def l(key, left)
+      $__supercov_hit[left ? key : key + 1] = true
+      left
+    end
+
+    # `&.`: the receiver decides which alternative ran.
+    def n(key, value)
+      $__supercov_hit[value.nil? ? key + 1 : key] = true
+      value
+    end
+
+    # Where a branch or method body would start when it has no statement.
+    def hs(key)
+      $__supercov_hit[key] = true
+      nil
+    end
+
+    # An exception taken by handler `index`, by a `rescue` modifier, or by
+    # none; or the body completed.
+    def h(key, index)
+      $__supercov_hit[key + 2 + index] = true
+      nil
+    end
+
+    def hm(key, value)
+      $__supercov_hit[key + 1] = true
+      value
+    end
+
+    def hm0(key)
+      $__supercov_hit[key + 1] = true
+      nil
+    end
+    alias p hm0
+
+    def ok(key, value)
+      $__supercov_hit[key] = true
+      value
+    end
+    alias ok0 s
+
     def bo(key, left) = @skip[key] ? left : @runtime.probe_operand(key, left)
     def mc(key, receiver) = @skip[key] ? receiver : @runtime.probe_call(key, receiver)
     def cv(key, value)
       skip = @skip[key]
       skip == true || skip == (value ? Runtime::TRUTHY : Runtime::FALSY) ? value : @runtime.probe_truth(key, value)
     end
+  end
+
+  # Stands in for a probe table while threads run tests side by side: each
+  # store goes to the sheet of the thread's own context.
+  class ByThread
+    def initialize(runtime, table)
+      @runtime = runtime
+      @table = table
+    end
+
+    def []=(key, value)
+      @runtime.sheet(@runtime.current_context)[@table][key] = value
+    end
+
+    def [](key) = @runtime.sheet(@runtime.current_context)[@table][key]
   end
 
   # The receiver of a project that uses Ractors. A non-main Ractor cannot
@@ -2098,7 +1673,10 @@ module Supercov
     def self.d(key, value) = MAIN.equal?(Ractor.current) ? $__supercov.d(key, value) : value
     def self.w(key, value) = MAIN.equal?(Ractor.current) ? $__supercov.w(key, value) : value
     def self.f(key, collection) = MAIN.equal?(Ractor.current) ? $__supercov.f(key, collection) : collection
-    def self.fb(key) = MAIN.equal?(Ractor.current) ? $__supercov.fb(key) : nil
+    def self.u(key, value) = MAIN.equal?(Ractor.current) ? $__supercov.u(key, value) : value
+    def self.z(key) = MAIN.equal?(Ractor.current) ? $__supercov.z(key) : nil
+    def self.t(key, value) = MAIN.equal?(Ractor.current) ? $__supercov.t(key, value) : value
+    def self.lp(key, inside) = MAIN.equal?(Ractor.current) ? $__supercov.lp(key, inside) : inside
     def self.l(key, left) = MAIN.equal?(Ractor.current) ? $__supercov.l(key, left) : left
     def self.pre(key) = MAIN.equal?(Ractor.current) ? $__supercov.pre(key) : nil
     def self.es(key) = MAIN.equal?(Ractor.current) ? $__supercov.es(key) : nil
@@ -2617,6 +2195,20 @@ module Supercov
           private :exec if owner == Kernel
         end)
       end
+      # `exit!` runs no `at_exit` either.
+      [Kernel, Kernel.singleton_class, Process.singleton_class].each do |owner|
+        owner.prepend(Module.new do
+          define_method(:exit!) do |*args|
+            begin
+              runtime.close
+            rescue ThreadError
+              # Called from a signal handler, which may take no lock.
+            end
+            super(*args)
+          end
+          private :exit! if owner == Kernel
+        end)
+      end
     end
 
     def self.with_environment(runtime, args)
@@ -2632,12 +2224,6 @@ module Supercov
   end
 
   @runtime = nil
-
-  # Ruby 3.3 and newer compile instrumented files through the load hook with a
-  # probe on every statement; each test is credited with every line it runs.
-  def self.probes_supported?
-    (RUBY_VERSION.split(".").first(2).map(&:to_i) <=> [3, 3]) >= 0
-  end
 
   # Closes the evidence at exit, or once test-unit has run its tests where
   # they are still to run. A suite that required test-unit before this
@@ -2679,9 +2265,7 @@ module Supercov
       number = ENV["TEST_ENV_NUMBER"].to_s
       worker = number.empty? ? "main" : "worker-#{number}"
     end
-    keys = !Supercov.probes_supported?
-    SharedCoverage.install({ oneshot_lines: true, **(keys ? { branches: true, methods: true } : {}) })
-    $__supercov_lines = {}
+    SharedCoverage.install({ oneshot_lines: true })
     runtime = Runtime.new(plan_path, evidence_dir, run_id, worker)
     $__supercov = Probe.new(runtime)
     SharedCoverage.on_restart = lambda do |added|
@@ -2708,8 +2292,6 @@ module Supercov
         runtime.limitation("ruby-inherited-context-invalid", "SUPERCOV_CONTEXT was not a valid Supercov identity")
       end
     end
-    runtime.declare_probe_gap(runtime.plan["probeObligations"] || []) unless runtime.probes_supported?
-    runtime.declare_uncountable_lines unless runtime.probes_supported?
     Attach.install(runtime)
     Propagation.install(runtime)
     Requests.install(runtime)

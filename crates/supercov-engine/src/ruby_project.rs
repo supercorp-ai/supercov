@@ -188,6 +188,10 @@ pub fn prepare_ruby_server_project(
     prepare(root, roots, true)
 }
 
+/// How many probe numbers a file is given for each of its bytes: no Ruby has
+/// as much to tell apart as that.
+const NUMBERS_PER_BYTE: u64 = 16;
+
 fn prepare(
     root: &Path,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
@@ -225,24 +229,40 @@ fn prepare(
     };
     let mut plan_files = BTreeMap::<String, RubyFilePlan>::new();
     let mut probes = BTreeMap::new();
-    let mut next_probe = 0u64;
     let mut limitation_ids = BTreeSet::new();
     let mut unparseable = Vec::new();
     let listing = std::env::var("SUPERCOV_MUTANTS").is_ok_and(|value| value == "1");
     let mut listed_files = Vec::new();
+    // Read, parsed and planned side by side, each file's probes numbered from
+    // where the ones before it could reach at most.
+    let mut sources = Vec::with_capacity(files.sources.len());
+    let mut first_probe = 0;
     for relative in &files.sources {
         let path = root.join(relative);
         // fault-site: ruby-project.prepare
         let source = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        match crate::ruby_instrumenter::build_ruby_obligations_with(
-            relative,
-            &source,
-            &mut next_probe,
-            listing,
-        ) {
+        let reserved = NUMBERS_PER_BYTE * (source.len() as u64 + 1);
+        sources.push((relative, source, first_probe));
+        first_probe += reserved;
+    }
+    let planned = crate::threads::parallel_map_up_to(
+        &sources,
+        sources.len().div_ceil(8),
+        |(relative, source, first_probe)| {
+            let mut next_probe = *first_probe;
+            crate::ruby_instrumenter::build_ruby_obligations_with(
+                relative,
+                source,
+                &mut next_probe,
+                listing,
+            )
+        },
+    );
+    for ((relative, source, _), planned) in sources.iter().zip(planned) {
+        match planned {
             Ok(obligations) => {
                 if listing {
-                    listed_files.push((relative.clone(), source.clone(), obligations.clone()));
+                    listed_files.push(((*relative).clone(), source.clone(), obligations.clone()));
                 }
                 manifest.points.extend(obligations.manifest.points);
                 manifest.decisions.extend(obligations.manifest.decisions);
@@ -258,10 +278,10 @@ fn prepare(
                         manifest.limitations.push(item);
                     }
                 }
-                plan_files.insert(relative.clone(), obligations.plan);
+                plan_files.insert((*relative).clone(), obligations.plan);
                 probes.extend(obligations.probes);
             }
-            Err(error) => unparseable.push((relative.clone(), error.to_string())),
+            Err(error) => unparseable.push(((*relative).clone(), error.to_string())),
         }
     }
     // No limitation the instrumenter declares is the file-level one.
@@ -332,10 +352,8 @@ fn prepare(
         receiver: RUBY_PROBE_RECEIVER.into(),
         files: plan_files,
         probes,
-        probe_obligations: Vec::new(),
         ractors: false,
     };
-    plan.probe_obligations = plan.probe_obligations();
     if mentions_ractors(root, &files) {
         plan.use_ractor_safe_receiver();
     }
