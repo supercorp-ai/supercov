@@ -442,7 +442,13 @@ module Supercov
       @seen_hits = {}
       @compiled = {}
       @unprobed_lines = {}
-      @features_seen = 0
+      # What was loaded before this runtime started Coverage (a gemspec's
+      # `require "x/version"` as `-rbundler/setup` evaluates it, ahead of
+      # RUBYOPT's own `-r`) is in no Coverage result: Ruby counts only what
+      # it compiles after `Coverage.start`. Such a file carries no probes,
+      # and reading Coverage after every test would find nothing for it, so
+      # only what loads from here on can call for that.
+      @features_seen = $LOADED_FEATURES.size
       @pending_hits = {}
       @id_numbers = {}
       @line_ids = {}
@@ -452,6 +458,7 @@ module Supercov
       # Per context and decision probe, the evaluations already recorded,
       # by their condition values and outcome (see probe_decision).
       @finished_decisions = {}
+      @decision_effects = {}
       # Per context, each value record's outcomes seen, as bits.
       @value_bits = {}
       # Per context, the value probes whose every kind has differed there.
@@ -1364,38 +1371,50 @@ module Supercov
       finished = ((@finished_decisions[context] ||= {})[key] ||= {})
       return value if finished[code]
 
-      target = @probes[key]
-      values = Array.new(target["width"]) do |index|
-        digit = (bits >> (2 * index)) & 3
-        digit.zero? ? nil : digit == 2
-      end
-      finish_decision(target, values, truthy)
+      # The same combination in another context records the same things:
+      # what it records is worked out once per decision and combination.
+      effects = ((@decision_effects[key] ||= {})[code] ||= decision_effects(@probes[key], bits, truthy))
+      finish_decision(context, effects)
       finished[code] = true
       value
     end
 
-    def finish_decision(target, values, outcome)
-      values = values.map { |v| v.nil? ? nil : v }
+    # What an evaluation of `target` records, from its condition bits and
+    # outcome alone: the vector's digits, then the ids it hits. `false` when
+    # the values do not evaluate to the outcome, which is declared once.
+    def decision_effects(target, bits, outcome)
+      values = Array.new(target["width"]) do |index|
+        digit = (bits >> (2 * index)) & 3
+        digit.zero? ? nil : digit == 2
+      end
       target["not"].each_with_index do |negated, index|
         values[index] = !values[index] if negated && !values[index].nil?
       end
       expected = evaluate_tree(target["tree"], values)
       if expected.nil? || expected != outcome
         limitation("ruby-decision-vector-inconsistent", "observed condition values do not evaluate to the observed outcome", nil, target["id"])
-        return
+        return false
       end
-      digits = values.map { |v| v.nil? ? "0" : (v ? "2" : "1") }.join
-      vector(current_context, target["id"], digits, outcome)
-      hit(current_context, outcome ? target["outcomeTrue"] : target["outcomeFalse"])
+      digits = values.map { |v| v.nil? ? "0" : (v ? "2" : "1") }.join.freeze
+      hits = [outcome ? target["outcomeTrue"] : target["outcomeFalse"]]
       target["logical"].each do |logical|
         previous = logical["previousLeaves"].any? { |i| !values[i].nil? }
         operand = logical["operandLeaves"].any? { |i| !values[i].nil? }
         if operand
-          hit(current_context, logical["evaluated"])
+          hits << logical["evaluated"]
         elsif previous
-          hit(current_context, logical["shortCircuit"])
+          hits << logical["shortCircuit"]
         end
       end
+      [target["id"], digits, outcome, hits.freeze].freeze
+    end
+
+    def finish_decision(context, effects)
+      return unless effects
+
+      id, digits, outcome, hits = effects
+      vector(context, id, digits, outcome)
+      hits.each { |hit_id| hit(context, hit_id) }
     end
 
     def evaluate_tree(tree, values)

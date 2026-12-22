@@ -525,7 +525,15 @@ dropped, function and class names are kept (`f.name`), `debugger` is kept,
 and nothing is renamed. What it still assumes is what any optimising
 JavaScript compiler assumes: the built-ins behave as the language defines
 them (`"a".trim()` is `"a"`), and the program does not read its own source
-text. A function that reads its source (`f.toString()`) is the one place
+text. The minifier assumes more than that of some built-ins: that
+`decodeURI`, `Object.keys`, `isNaN`, `String`, `Math`'s methods and a few
+more cannot throw when their arguments have no effects, where the language
+has each throw on some argument (`decodeURI("%")`, `Object.keys(null)`,
+`isNaN(1n)`). It drops such a call whose value is unused, and the `try`
+around it: every mutant of hono's `try { decodeURI(path) } catch { ... }`
+compiled to the original, and its tests killed them. So each of these that
+a file names is declared a variable of both programs first (`var decodeURI =
+globalThis.decodeURI`), and a call to a variable is assumed to do anything. A function that reads its source (`f.toString()`) is the one place
 the two differ, and there the strong build places no switch at all
 (`function-source`); a stack trace's columns, the other way to see the
 text, differ under the strong build's switches anyway. The source compared
