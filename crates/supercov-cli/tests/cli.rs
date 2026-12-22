@@ -5319,6 +5319,35 @@ fn the_harness_commands_refuse_input_they_cannot_read() {
     );
     project.supercov(&["__sweep-trash"]).exits(2);
     project.supercov(&["__sweep-trash", root]).succeeds();
+    // A trash it cannot list is not swept, and its exit says so.
+    std::fs::create_dir_all(project.root.join(".supercov/.trash/old")).unwrap();
+    project
+        .supercov_with(
+            &["__sweep-trash", root],
+            &[("SUPERCOV_TEST_FAULT", "trash-list")],
+        )
+        .exits(2);
+}
+
+/// A run whose sweep of the last one's workspace cannot be started measures
+/// all the same, and empties the trash itself as it ends.
+#[test]
+fn a_sweep_that_cannot_be_started_is_made_up_for_at_the_end() {
+    let project = Project::cart("sweep-launch");
+    let old = project.root.join(".supercov/.trash/old/file");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, "x").unwrap();
+    let ran = project.supercov_with(
+        &["--", "node", "--test"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "spawn#main.sweep-trash-within.launch",
+        )],
+    );
+    let said = ran.stderr();
+    assert_eq!(ran.code(), 0, "{said}");
+    assert!(fired_at(&said, "main.sweep-trash-within.launch"), "{said}");
+    assert!(!old.exists());
 }
 
 /// A sandbox SDK as a package would ship it: it mounts a host directory into
@@ -20838,7 +20867,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read_dir@2",
             "fs.file_type@1",
             "fs.create_dir_all#rust-owned-doctests.packages => rust-owned-doctests.packages",
-            "fs.rename#lifecycle.publish-metadata => lifecycle.publish-metadata",
+            "fs.open_with#lifecycle.publish-metadata => lifecycle.publish-metadata",
             "fs.open_with#evidence-archive.write-entries.open-with => evidence-archive.write-entries.open-with",
             "fs.canonicalize@9",
             "fs.canonicalize@10",
@@ -21993,7 +22022,6 @@ fn an_import_whose_step_fails_says_so() {
         "fs.create_dir_all@3",
         "fs.create_dir_all@4",
         "fs.create_dir_all@5",
-        "fs.create_dir_all@6",
         "fs.open_with@1",
         "fs.open_with@2",
         "fs.open_with@4",
@@ -22008,7 +22036,6 @@ fn an_import_whose_step_fails_says_so() {
         "fs.rename@1",
         "fs.rename@2",
         "fs.rename@3",
-        "fs.rename@4",
         // The store of runs listed, and the lock released after importing.
         "fs.read_dir#run-store.discover-runs",
         "copy-release",
@@ -23377,7 +23404,6 @@ fn a_merge_whose_step_fails_says_so() {
         "fs.rename@2",
         "fs.rename@3",
         "fs.rename@4",
-        "fs.rename@5",
     ] {
         let project = Project::cart("merge-steps");
         project.supercov(&["--", "node", "--test"]).succeeds();
@@ -28075,18 +28101,15 @@ fn a_test_writing_one_of_the_run_s_own_files_into_its_evidence_stops_the_run() {
 
 /// The workspace a run replaces is swept from the trash while the tests run.
 /// A part of it already gone -- removed by hand meanwhile, its listing or
-/// itself -- is as swept as one removed here, and the trash is left empty; a
-/// part that cannot be removed leaves the rest of that tree in the trash, for
-/// a later sweep.
+/// itself -- is as swept as one removed here; a part that cannot be removed
+/// leaves the rest of that tree for a later sweep, the one the run ends with
+/// among them. The trash is left empty.
 #[test]
 fn a_replaced_workspace_is_swept_whatever_is_gone_meanwhile() {
-    for (fault, emptied) in [
-        (
-            "fs.remove_file:2#lifecycle.remove-tree-on.remove-file",
-            true,
-        ),
-        ("fs.read_dir:2#lifecycle.remove-tree-on.read-dir", true),
-        ("fs.remove_file#lifecycle.remove-tree-on.remove-file", false),
+    for fault in [
+        "fs.remove_file:2#lifecycle.remove-tree-on.remove-file",
+        "fs.read_dir:2#lifecycle.remove-tree-on.read-dir",
+        "fs.remove_file#lifecycle.remove-tree-on.remove-file",
     ] {
         let project = Project::cart("sweep");
         assert_eq!(project.supercov(&["--", "node", "--test"]).code(), 0);
@@ -28105,7 +28128,7 @@ fn a_replaced_workspace_is_swept_whatever_is_gone_meanwhile() {
                     .count()
             })
             .unwrap_or(0);
-        assert_eq!(left == 0, emptied, "{fault}: {left} left");
+        assert_eq!(left, 0, "{fault}");
     }
 }
 

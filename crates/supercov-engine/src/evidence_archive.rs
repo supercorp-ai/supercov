@@ -533,6 +533,7 @@ pub(crate) fn write_archive_resolving(
         destination,
         EVIDENCE_ARCHIVE_SCHEMA_VERSION,
         EVIDENCE_ARCHIVE_MAGIC,
+        true,
         fault,
         contents,
     )
@@ -548,7 +549,8 @@ pub(crate) fn write_archive_with_fault(
 }
 
 /// `write_archive` for entries `canonicalize_entries` already put in order,
-/// borrowed: what the archive is written from can be read meanwhile.
+/// borrowed: what the archive is written from can be read meanwhile. It is
+/// not synced to the disk: publication copies it, and syncs the copy.
 pub(crate) fn write_canonical_archive(
     entries: &[EvidenceArchiveEntry],
     destination: &Path,
@@ -569,6 +571,7 @@ pub(crate) fn write_canonical_archive(
         destination,
         EVIDENCE_ARCHIVE_SCHEMA_VERSION,
         EVIDENCE_ARCHIVE_MAGIC,
+        false,
         None,
         original_contents,
     )
@@ -579,6 +582,7 @@ fn write_entries(
     destination: &Path,
     schema_version: u32,
     magic: &str,
+    durable: bool,
     fault: Option<EvidenceArchiveWriteFault>,
     contents: impl FnMut(&EvidenceArchiveEntry) -> Option<PackedEntry>,
 ) -> Result<EvidenceArchiveMetadata, EvidenceArchiveError> {
@@ -613,12 +617,16 @@ fn write_entries(
         // Finishing flushed the buffer, so nothing is left in it.
         let (faulting, _) = gzip.finish()?.into_parts();
         let file = faulting.inner;
-        fs::sync_all(&file)?;
+        if durable {
+            fs::sync_all(&file)?;
+        }
         let compressed_bytes = fs::file_metadata(&file)?.len();
         drop(file);
         // fault-site: evidence-archive.write-entries.rename
         fs::rename(&temporary, destination)?;
-        sync_directory(parent);
+        if durable {
+            sync_directory(parent);
+        }
         Ok(EvidenceArchiveMetadata {
             schema_version,
             format: "framed+gzip",
@@ -865,17 +873,24 @@ const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 255];
 /// input side by side, as pigz does, written after a [`GZIP_HEADER`]. Each
 /// piece is raw deflate from a fresh compressor, ended by a sync flush and
 /// the last by the final block, so the pieces join into one deflate stream;
-/// their CRCs combine into the member's.
+/// their CRCs combine into the member's. A piece is compressed from when it
+/// is whole, while the rest of the input is still being written.
 struct ParallelGzip<W: Write> {
     inner: W,
-    pending: Vec<u8>,
+    /// The piece being filled. It is held once full, until more input says it
+    /// is not the last.
+    filling: Vec<u8>,
+    /// The pieces being compressed, in order.
+    running: std::collections::VecDeque<crate::threads::Thread<Compressed>>,
     crc: crc32fast::Hasher,
     total: u64,
     piece: usize,
     threads: usize,
 }
 
-const PARALLEL_GZIP_PIECE: usize = 4 << 20;
+type Compressed = (Vec<u8>, crc32fast::Hasher);
+
+const PARALLEL_GZIP_PIECE: usize = 1 << 20;
 
 /// How many pieces a `ParallelGzip` compresses at once: one per core.
 fn parallel_gzip_threads() -> usize {
@@ -889,11 +904,12 @@ impl<W: Write> ParallelGzip<W> {
         Self::with_pieces(inner, PARALLEL_GZIP_PIECE, parallel_gzip_threads())
     }
 
-    /// Pieces of `piece` bytes, `threads` of them to a batch.
+    /// Pieces of `piece` bytes, `threads` of them at once.
     fn with_pieces(inner: W, piece: usize, threads: usize) -> Self {
         Self {
             inner,
-            pending: Vec::new(),
+            filling: Vec::new(),
+            running: std::collections::VecDeque::new(),
             crc: crc32fast::Hasher::new(),
             total: 0,
             piece,
@@ -901,31 +917,24 @@ impl<W: Write> ParallelGzip<W> {
         }
     }
 
-    /// Compress the pieces of `input`, the last ending the stream when
-    /// `last`, and write them in order. `input` is never empty: a batch is
-    /// written once more than a batch is held, and the rest when it is.
-    fn compress(&mut self, input: &[u8], last: bool) -> io::Result<()> {
-        let pieces = input.chunks(self.piece).collect::<Vec<_>>();
-        let count = pieces.len();
-        let compressed = std::thread::scope(|scope| {
-            let handles = pieces
-                .iter()
-                .enumerate()
-                .map(|(index, piece)| {
-                    let ends = last && index + 1 == count;
-                    crate::threads::spawn_scoped(scope, move || {
-                        let mut crc = crc32fast::Hasher::new();
-                        crc.update(piece);
-                        (deflate_piece(piece, ends), crc)
-                    })
-                })
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap_or_else(crate::threads::rethrow))
-                .collect::<Vec<_>>()
-        });
-        compressed.into_iter().try_for_each(|(bytes, crc)| {
+    /// Start compressing the piece held, the last ending the stream, once
+    /// fewer than `threads` are.
+    fn compress(&mut self, last: bool) -> io::Result<()> {
+        self.write_until(self.threads - 1)?;
+        let piece = std::mem::take(&mut self.filling);
+        self.running.push_back(crate::threads::spawn(move || {
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(&piece);
+            (deflate_piece(&piece, last), crc)
+        }));
+        Ok(())
+    }
+
+    /// Write the oldest pieces, compressed, until `left` are being.
+    fn write_until(&mut self, left: usize) -> io::Result<()> {
+        let written = self.running.len().saturating_sub(left);
+        self.running.drain(..written).try_for_each(|piece| {
+            let (bytes, crc) = piece.join().unwrap_or_else(crate::threads::rethrow);
             self.inner.write_all(&bytes)?;
             self.crc.combine(&crc);
             Ok(())
@@ -939,10 +948,7 @@ impl<W: Write> ParallelGzip<W> {
         if piece.len < 64 * 1024 {
             return self.write_all(&piece.unpack());
         }
-        let mut pending = std::mem::take(&mut self.pending);
-        self.compress(&pending, false)?;
-        pending.clear();
-        self.pending = pending;
+        self.compress(false).and_then(|()| self.write_until(0))?;
         self.inner.write_all(&piece.deflated)?;
         self.crc.combine(&piece.crc);
         self.total += piece.len as u64;
@@ -950,12 +956,7 @@ impl<W: Write> ParallelGzip<W> {
     }
 
     fn finish(mut self) -> io::Result<W> {
-        let pending = std::mem::take(&mut self.pending);
-        if pending.is_empty() {
-            self.inner.write_all(&deflate_piece(&[], true))?;
-        } else {
-            self.compress(&pending, true)?;
-        }
+        self.compress(true).and_then(|()| self.write_until(0))?;
         let crc = self.crc.clone().finalize();
         self.inner.write_all(&crc.to_le_bytes())?;
         // ISIZE is the input's length modulo 2^32.
@@ -967,26 +968,18 @@ impl<W: Write> ParallelGzip<W> {
 
 impl<W: Write> Write for ParallelGzip<W> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let batch = self.piece * self.threads;
         let mut rest = buffer;
-        // Hold one batch for the final block. Large entries can then be
-        // compressed straight from the caller's slice without copying their
-        // remaining bytes into a fresh buffer after every batch.
-        if !self.pending.is_empty() && rest.len() > batch - self.pending.len() {
-            let (fill, tail) = rest.split_at(batch - self.pending.len());
-            self.pending.extend_from_slice(fill);
-            let mut pending = std::mem::take(&mut self.pending);
-            self.compress(&pending, false)?;
-            pending.clear();
-            self.pending = pending;
+        while !rest.is_empty() {
+            if self.filling.len() == self.piece {
+                self.compress(false)?;
+            }
+            if self.filling.is_empty() {
+                self.filling.reserve_exact(self.piece);
+            }
+            let (fill, tail) = rest.split_at(rest.len().min(self.piece - self.filling.len()));
+            self.filling.extend_from_slice(fill);
             rest = tail;
         }
-        while rest.len() > batch {
-            let (piece, tail) = rest.split_at(batch);
-            self.compress(piece, false)?;
-            rest = tail;
-        }
-        self.pending.extend_from_slice(rest);
         self.total += buffer.len() as u64;
         Ok(buffer.len())
     }
@@ -2157,9 +2150,10 @@ mod tests {
             .unwrap();
             assert!(matches!(error, EvidenceArchiveError::Io(_)));
         }
-        // More than a batch written: the batch is compressed then, and fails.
+        // More pieces written than are compressed at once: the first is
+        // written then, and fails.
         let mut gzip = ParallelGzip::with_pieces(full(0), 16, 2);
-        filled(gzip.write_all(&noise(40, 3)).unwrap_err());
+        filled(gzip.write_all(&noise(80, 3)).unwrap_err());
         // An empty stream, and a stream of input, failing as they finish.
         filled(
             ParallelGzip::with_pieces(full(0), 16, 2)
@@ -2181,6 +2175,9 @@ mod tests {
         }
         // A flush writes nothing: the pieces are written as they are made.
         ParallelGzip::with_pieces(full(0), 16, 2).flush().unwrap();
+        // Nothing given is nothing held.
+        let mut empty = ParallelGzip::with_pieces(full(0), 16, 2);
+        assert_eq!(empty.write(b"").unwrap(), 0);
     }
 
     /// A piece compresses into as much output as it needs, whether the
@@ -2199,7 +2196,7 @@ mod tests {
         }
     }
 
-    /// An archive larger than a batch is compressed as it is written, and a
+    /// An archive of more pieces than are compressed at once is written as it goes, and a
     /// disk already full fails it there, leaving nothing.
     #[test]
     fn an_archive_larger_than_a_batch_fails_as_it_is_written() {
@@ -2208,7 +2205,7 @@ mod tests {
         let mut entries = identity_entries();
         entries.push(entry(
             "noise.bin",
-            &noise(PARALLEL_GZIP_PIECE * parallel_gzip_threads() + 1, 9),
+            &noise(PARALLEL_GZIP_PIECE * (parallel_gzip_threads() + 1) + 1, 9),
         ));
         let error = write_archive_with_fault(
             entries,

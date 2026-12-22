@@ -4166,12 +4166,23 @@ fn finish_trash_sweep(root: &Path) {
         // Still at it: it goes on by itself, as a sweep given up on does.
         return;
     }
-    sweep_trash_within(root, deadline.saturating_duration_since(Instant::now()));
+    // What the run moved there last: a sweep in this process, as starting one
+    // took a hundredth of a second. One not done in time ends with the
+    // command, and the next command takes over what is left.
+    supercov_engine::lifecycle::sweep_trash_in_background(root);
+    supercov_engine::lifecycle::finish_background_sweep(
+        deadline.saturating_duration_since(Instant::now()),
+    );
 }
 
 /// Starts a sweep and gives it until `patience` runs out; the sweep, if it
 /// is still running then.
 fn sweep_trash_within(root: &Path, patience: Duration) -> Option<std::process::Child> {
+    // Mostly there is nothing to sweep: starting a process to find that out
+    // was a hundredth of a second of every run.
+    if supercov_engine::lifecycle::trash_is_empty(root) {
+        return None;
+    }
     let executable = supercov_engine::fault::io(
         "sweep-exe",
         std::io::ErrorKind::NotFound,
@@ -4194,6 +4205,7 @@ fn sweep_trash_within(root: &Path, patience: Duration) -> Option<std::process::C
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    // fault-site: main.sweep-trash-within.launch
     let child = command.launch().ok()?;
     // The sweep is given until `patience` runs out to finish, so that a
     // command launched right after Supercov does not find the trash on its

@@ -686,47 +686,62 @@ fn configuration_files(
     Ok(files)
 }
 
+/// What `git` says of the checkout at `root`, one command's whole output.
+fn git(root: &Path, arguments: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .args(arguments)
+        .current_dir(root)
+        .launch_output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 fn git_integrity(root: &Path) -> Option<GitIntegrity> {
-    let revision = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(root)
-        .launch_output()
-        .ok();
-    let status = Command::new("git")
-        .args(["status", "--porcelain=v1"])
-        .current_dir(root)
-        .launch_output()
-        .ok();
-    if !revision
-        .as_ref()
-        .is_some_and(|output| output.status.success())
-        && !status
-            .as_ref()
-            .is_some_and(|output| output.status.success())
-    {
-        return None;
-    }
+    // One process says all three; counting the commits between the branch and
+    // its upstream would walk the history for a number nothing reads.
+    let status = git(
+        root,
+        &["status", "--porcelain=v2", "--branch", "--no-ahead-behind"],
+    );
+    let Some(status) = status else {
+        // An index git cannot read still has a commit beside it.
+        let revision = git(root, &["rev-parse", "HEAD"])?;
+        return Some(GitIntegrity {
+            branch: git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                .map(|branch| branch.trim().to_owned()),
+            revision: Some(revision.trim().to_owned()),
+            dirty: true,
+        });
+    };
+    // `(initial)` before the first commit, and `(detached)` on no branch.
+    let header = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("# branch.")
+                    .and_then(|line| line.strip_prefix(name))
+            })
+            .filter(|value| !value.starts_with('('))
+            .map(str::to_owned)
+    };
     Some(GitIntegrity {
-        branch: Command::new("git")
-            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .current_dir(root)
-            .launch_output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .map(|branch| branch.trim().to_owned())
-            .filter(|branch| !branch.is_empty()),
-        revision: revision
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .map(|revision| revision.trim().to_owned()),
-        dirty: !status.as_ref().is_some_and(|output| {
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .all(|line| not_a_change(root, line))
-        }),
+        branch: header("head "),
+        revision: header("oid "),
+        dirty: !status
+            .lines()
+            .filter(|line| !line.starts_with("# "))
+            .all(|line| not_a_change(root, line)),
     })
+}
+
+/// [`git_integrity`] on a core of its own: git reads the whole checkout, and
+/// so does the fingerprint beside it.
+fn git_integrity_beside(root: &Path) -> crate::threads::Thread<Option<GitIntegrity>> {
+    let root = root.to_owned();
+    crate::threads::spawn(move || git_integrity(&root))
 }
 
 /// Lockfiles an install rewrites: no line of one is code a change holds.
@@ -762,19 +777,25 @@ const INSTALL_DIRECTORIES: &[&str] = &[
     ".yarn/",
 ];
 
-/// Whether a line of `git status --porcelain=v1` is no change to what the
+/// Whether an entry of `git status --porcelain=v2` is no change to what the
 /// project is made of: a lockfile an install rewrote, or a directory a
 /// package manager installed into. A run measured with only those is
 /// measured on its commit.
 fn not_a_change(root: &Path, line: &str) -> bool {
-    let Some((state, path)) = line.split_at_checked(3) else {
-        return false;
-    };
-    let path = path.trim_matches('"');
-    let name = path.rsplit('/').next().unwrap_or(path);
-    if state != "?? " {
+    let Some(untracked) = line.strip_prefix("? ") else {
+        // Its state, modes and objects come before the path, and a rename's
+        // earlier path after it.
+        let before = match line.as_bytes().first() {
+            Some(b'1') => 8,
+            Some(b'2') => 9,
+            _ => 10,
+        };
+        let path = line.splitn(before + 1, ' ').nth(before).unwrap_or_default();
+        let path = path.split('\t').next().unwrap_or(path).trim_matches('"');
+        let name = path.rsplit('/').next().unwrap_or(path);
         return LOCKFILES.contains(&name);
-    }
+    };
+    let path = untracked.trim_matches('"');
     // Git names an untracked directory once, at its top (`vendor/`).
     INSTALL_DIRECTORIES
         .iter()
@@ -804,6 +825,7 @@ pub fn create_run_integrity(
     if !valid_sha256(&frontend.engine_execution_sha256) {
         return Err(IntegrityError::InvalidEngineDigest("execution engine"));
     }
+    let git = git_integrity_beside(root);
     let tests = test_files(root)?;
     let dependencies = dependency_files(root)?;
     let configuration = configuration_files(root, project)?;
@@ -904,7 +926,7 @@ pub fn create_run_integrity(
     Ok(RunIntegrity {
         schema_version: RUN_INTEGRITY_SCHEMA_VERSION,
         instrumenter_version: frontend.version.clone(),
-        git: git_integrity(root),
+        git: git.join().unwrap_or_else(crate::threads::rethrow),
         fingerprint: RunFingerprint {
             algorithm: "sha256".into(),
             source,
@@ -935,6 +957,7 @@ pub fn create_explicit_run_integrity(
     if !valid_sha256(&frontend.engine_execution_sha256) {
         return Err(IntegrityError::InvalidEngineDigest("execution engine"));
     }
+    let git = git_integrity_beside(root);
     let source = digest_files(root, inputs.source_files.iter().map(|path| root.join(path)))?;
     let tests = digest_files(root, inputs.test_files.iter().map(|path| root.join(path)))?;
     let dependencies = digest_manifests(
@@ -1000,7 +1023,7 @@ pub fn create_explicit_run_integrity(
     Ok(RunIntegrity {
         schema_version: RUN_INTEGRITY_SCHEMA_VERSION,
         instrumenter_version: format!("supercov-{}-{}", frontend.language, frontend.version),
-        git: git_integrity(root),
+        git: git.join().unwrap_or_else(crate::threads::rethrow),
         fingerprint: RunFingerprint {
             // The frozen store contract names the digest primitive here. The
             // domain-separation version belongs to the producer implementation,
@@ -1125,7 +1148,21 @@ mod tests {
         let dirty = git_integrity(&root).unwrap();
         assert!(dirty.dirty);
         assert!(!not_a_change(&root, "?"));
-        assert!(!not_a_change(&root, "?? empty/"));
+        assert!(!not_a_change(&root, "? empty/"));
+        // A lockfile renamed, and one two branches both changed.
+        let objects = "0123456 0123456";
+        assert!(not_a_change(
+            &root,
+            &format!("2 R. N... 100644 100644 100644 {objects} R100 a/yarn.lock\told name.txt")
+        ));
+        assert!(not_a_change(
+            &root,
+            &format!("u UU N... 100644 100644 100644 100644 {objects} 0123456 yarn.lock")
+        ));
+        assert!(!not_a_change(
+            &root,
+            &format!("1 .M N... 100644 100644 100644 {objects} not yarn.lock")
+        ));
         // HEAD is the lockfile's commit now.
         let clean = installed;
         assert_eq!(dirty.revision, clean.revision);
