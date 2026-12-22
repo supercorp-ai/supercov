@@ -10,13 +10,15 @@ const binary =
   repository,
   `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`,
 );
-// Vitest's browser page now and then connects and is never told to run a
-// file (its orchestrator waits: seen four times on 2026-12-22, once in the
-// plain run). A timeout is tried once more where nothing of Supercov's had
-// run in the browser: its setup calls a command before the first test. A
-// hang after that is Supercov's to answer for and fails.
+// Vitest's browser page now and then connects and gets no further (five
+// times on 2026-12-22, once in the plain run): it waits for good, or Vitest
+// gives the session up after 60 s. Such a run is tried once more where
+// nothing of Supercov's had run in the browser: its setup calls a command
+// before the first test. A hang after that is Supercov's to answer for.
 function stalledBeforeTests(r) {
-  return r.error?.code === 'ETIMEDOUT' && !/Triggering command "__supercov/.test(`${r.stdout}${r.stderr}`);
+  const output = `${r.stdout}${r.stderr}`;
+  return (r.error?.code === 'ETIMEDOUT' || (r.status !== 0 && output.includes('Failed to connect to the browser session')))
+    && !/Triggering command "__supercov/.test(output);
 }
 function run(command, args, env = process.env) {
   const attempt = () => spawnSync(command, args, {
@@ -28,7 +30,7 @@ function run(command, args, env = process.env) {
   });
   let r = attempt();
   if (stalledBeforeTests(r)) {
-    console.error(`[react-hydration] Vitest's browser ran no test in 120 s; once more. ${command} ${args.join(' ')}\n${r.stdout ?? ''}\n${r.stderr ?? ''}`);
+    console.error(`[react-hydration] Vitest's browser ran no test; once more. ${command} ${args.join(' ')}\n${r.stdout ?? ''}\n${r.stderr ?? ''}`);
     r = attempt();
   }
   // A timeout also returns the output up to that point. Keep Vitest's
