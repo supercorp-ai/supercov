@@ -174,11 +174,6 @@ fn measure(
     let instrumented = temporary(&format!("{label}-instrumented"));
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../runtime/jvm/com/supercorp/supercov/Supercov.java");
-    write(
-        &instrumented,
-        "com/supercorp/supercov/Supercov.java",
-        &std::fs::read_to_string(runtime).expect("runtime"),
-    );
     let mut next = 0;
     let mut decisions = 0;
     let obligations = build_jvm_obligations(
@@ -194,6 +189,14 @@ fn measure(
         "Work.java",
         &rewrite(source, &obligations.edits),
     );
+    write(
+        &instrumented,
+        "com/supercorp/supercov/Supercov.java",
+        &std::fs::read_to_string(runtime).expect("runtime").replace(
+            "PROBE_COUNT = 0;",
+            &format!("PROBE_COUNT = {};", obligations.probes.len() + 1),
+        ),
+    );
     let widths = obligations
         .decision_widths
         .iter()
@@ -204,8 +207,7 @@ fn measure(
         &instrumented,
         "Bench.java",
         &harness(&format!(
-            "com.supercorp.supercov.Supercov.arm({}, new int[] {{{widths}}});",
-            obligations.probes.len() + 1
+            "com.supercorp.supercov.Supercov.arm(new int[] {{{widths}}});"
         )),
     );
     let compile = Command::new(javac)

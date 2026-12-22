@@ -308,9 +308,10 @@ impl Collector<'_> {
     }
 
     /// Registers a decision of two conditions or more and observes them:
-    /// returns its index, and whether it is a chain whose vector the code
-    /// computes as a constant (`bk`) rather than through `c` calls (`bd`).
-    fn add_decision(&mut self, node: Node, kind: &str) -> Option<(usize, bool)> {
+    /// returns its index, and whether each of its ends is a probe (`bk`)
+    /// rather than each of its conditions observed (`c`, `bd`). `arms` are
+    /// the probes of the branch it decides, true and false.
+    fn add_decision(&mut self, node: Node, kind: &str, arms: &[u64]) -> Option<(usize, bool)> {
         let mut leaves = Vec::new();
         condition_nodes(node, self.source, &mut leaves);
         if leaves.len() < 2 {
@@ -330,7 +331,7 @@ impl Collector<'_> {
                 .flatten();
         let path = groups.is_some();
         if let Some((groups, last)) = &groups {
-            self.path_edits(groups, *last);
+            self.path_edits(groups, *last, index as u32, arms);
         }
         // A decision has a leaf at least.
         leaves
@@ -361,22 +362,36 @@ impl Collector<'_> {
     }
 
     /// Writes a path decision (`path_groups`) as nested conditionals
-    /// whose ends are its vectors: `a && b` becomes `a ? path("&&", b ? K :
-    /// K) : K`, `a || b` becomes `a ? K : path("||", b ? K : K)`. The same
+    /// whose ends are probes: `a && b` becomes `a ? path("&&", b ? E :
+    /// E) : E`, `a || b` becomes `a ? E : path("||", b ? E : E)`. The same
     /// conditions run in the same order, each only when the original would
     /// have reached it. The operator cannot be taken out of the source, so it
     /// becomes the text of `path`'s first argument, which ignores it.
     ///
-    /// Each conditional is cast to `long`: `javac` types a bare one that is
+    /// Each conditional is cast to `int`: `javac` types a bare one that is
     /// an argument twice, so nested in one another they took twice as long
     /// for each condition, and a decision of fourteen over a minute.
-    fn path_edits(&mut self, groups: &[PathGroup], last: usize) {
-        let key = |evaluated: u64, values: u64, outcome: bool| {
-            let key = evaluated
+    fn path_edits(&mut self, groups: &[PathGroup], last: usize, decision: u32, arms: &[u64]) {
+        let at = groups[0].operators[0].start_byte();
+        let mut probes = Vec::new();
+        // In the order of the vectors: by how many conditions were evaluated,
+        // false before true.
+        let mut end = |evaluated: u64, values: u64, outcome: bool| {
+            let vector = evaluated
                 | (values << CHAIN_VALUE_SHIFT)
                 | (u64::from(outcome) << CHAIN_OUTCOME_SHIFT);
-            format!("0x{key:x}L")
+            *self.next_probe += 1;
+            let id = *self.next_probe;
+            let alternative = arms[usize::from(!outcome)] as u32;
+            let target = GoProbeTarget::End {
+                decision,
+                vector,
+                alternative,
+            };
+            probes.push((id, GoProbe { id, target, at }));
+            id * 2 + u64::from(outcome)
         };
+        let mut edits = Vec::new();
         let mut tails: Vec<(usize, String)> = Vec::new();
         let (mut evaluated, mut values, mut position) = (0u64, 0u64, 0u32);
         // Each group is the last operand of the one around it, so when one
@@ -397,26 +412,21 @@ impl Collector<'_> {
                 let open = format!("{RUNTIME_CLASS}.path(\"");
                 if group.and {
                     // The condition before a `&&` false ends it false.
-                    let stop = key(evaluated, values, false);
-                    self.edit(operator.start_byte(), 20, format!("? {open}"));
+                    let stop = end(evaluated, values, false);
+                    edits.push((operator.start_byte(), 20, format!("? {open}")));
                     tails.push((group.end, format!(")) : {stop}")));
                     values |= bit;
                 } else {
-                    let stop = key(evaluated, values | bit, true);
-                    self.edit(operator.start_byte(), 20, format!("? {stop} : {open}"));
+                    let stop = end(evaluated, values | bit, true);
+                    edits.push((operator.start_byte(), 20, format!("? {stop} : {open}")));
                     tails.push((group.end, "))".to_owned()));
                 }
-                self.edit(operator.end_byte(), 4, "\", (long) (".to_owned());
+                edits.push((operator.end_byte(), 4, "\", (int) (".to_owned()));
             });
         let bit = 1u64 << position;
-        tails.push((
-            last,
-            format!(
-                " ? {} : {}",
-                key(evaluated | bit, values | bit, true),
-                key(evaluated | bit, values, false)
-            ),
-        ));
+        let no = end(evaluated | bit, values, false);
+        let yes = end(evaluated | bit, values | bit, true);
+        tails.push((last, format!(" ? {yes} : {no}")));
         // Innermost first: the last condition's ends, then each operator's.
         let mut merged: Vec<(usize, String)> = Vec::new();
         tails.into_iter().rev().for_each(|(at, text)| {
@@ -425,9 +435,11 @@ impl Collector<'_> {
                 None => merged.push((at, text)),
             }
         });
-        merged
+        edits.extend(merged.into_iter().map(|(at, text)| (at, 21, text)));
+        edits
             .into_iter()
-            .for_each(|(at, text)| self.edit(at, 21, text));
+            .for_each(|(at, rank, text)| self.edit(at, rank, text));
+        self.probes.extend(probes);
     }
 
     /// Give a branch arm somewhere to record itself.
@@ -547,7 +559,7 @@ fn body_block<'t>(node: Node<'t>, language: JvmLanguage) -> Option<Node<'t>> {
 /// non-short-circuiting `&` and `|` deliberately do not split: both operands
 /// always run, so neither can independently affect the outcome in the sense
 /// MC/DC means.
-/// Widest chain given a constant vector: past it, `bd` records no vector.
+/// Widest decision whose ends are probes: past it, `bd` records no vector.
 const CHAIN_WIDTH: usize = 24;
 /// Where `bd` puts a vector's values and its outcome; the conditions
 /// evaluated take the bits below the values.
@@ -924,7 +936,7 @@ fn walk(collector: &mut Collector, node: Node) {
                 let probes = collector.add_branch(node, "value", &["true", "false"]);
                 // `&&` or `||` has two operands, each a condition at least.
                 let index = collector
-                    .add_decision(node, "value")
+                    .add_decision(node, "value", &probes)
                     .expect("a logical value has two conditions");
                 wrap_decision(collector, node, &probes, index);
             }
@@ -993,7 +1005,7 @@ fn walk(collector: &mut Collector, node: Node) {
                         }));
                     } else if collector.branches_measured {
                         let probes = collector.add_branch(node, "loop", &["true", "false"]);
-                        match collector.add_decision(inner, "loop") {
+                        match collector.add_decision(inner, "loop", &probes) {
                             Some(index) => wrap_decision(collector, inner, &probes, index),
                             None => wrap_condition(collector, inner, &probes),
                         }
@@ -1090,7 +1102,7 @@ fn if_node(collector: &mut Collector, node: Node) -> Option<()> {
                 "reason": "the compiler reads this condition to narrow a type in the branch below it, so observing its operands would stop the code compiling; the branch is recorded from its arms and carries no condition vectors",
             }));
     } else if measured {
-        match collector.add_decision(condition, "if") {
+        match collector.add_decision(condition, "if", &probes) {
             Some(index) => wrap_decision(collector, condition, &probes, index),
             None => wrap_condition(collector, condition, &probes),
         }
@@ -1124,12 +1136,9 @@ fn wrap_decision(
     (index, chain): (usize, bool),
 ) {
     if chain {
-        let wrapper = format!(
-            "{RUNTIME_CLASS}.bk({}, {}, {index}, (long) (",
-            probes[0], probes[1]
-        );
+        let wrapper = format!("{RUNTIME_CLASS}.bk((int) (");
         collector.edit(node.start_byte(), 5, wrapper);
-        // After the chain's last key, which ranks 21.
+        // After the last end, which ranks 21.
         collector.edit(node.end_byte(), 22, "))".to_owned());
         return;
     }
@@ -1812,9 +1821,26 @@ class Outer {
         let source = "class X { boolean f(int x, int y) { return x == 1 && (y == 2 || y == 3); } }";
         let (obligations, _) = java(source);
         let plain = rewrite_plain(source, &obligations.edits);
+        let ends = obligations
+            .probes
+            .values()
+            .filter_map(|probe| match probe.target {
+                GoProbeTarget::End { vector, .. } => Some((probe.id, vector)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let vectors = ends.iter().map(|(_, vector)| *vector).collect::<Vec<_>>();
+        assert_eq!(
+            vectors,
+            [0x1, 0x1_0000_0300_0003, 0x100_0007, 0x1_0000_0500_0007]
+        );
         assert!(
             plain.contains(&format!(
-                "x == 1 ? {RUNTIME_CLASS}.path(\"&&\", (long) ( (y == 2 ? 0x1000003000003L : {RUNTIME_CLASS}.path(\"||\", (long) ( y == 3 ? 0x1000005000007L : 0x1000007L))))) : 0x1L"
+                "x == 1 ? {RUNTIME_CLASS}.path(\"&&\", (int) ( (y == 2 ? {} : {RUNTIME_CLASS}.path(\"||\", (int) ( y == 3 ? {} : {}))))) : {}",
+                ends[1].0 * 2 + 1,
+                ends[3].0 * 2 + 1,
+                ends[2].0 * 2,
+                ends[0].0 * 2
             )),
             "{plain}"
         );
@@ -1931,15 +1957,23 @@ class Outer {
                 .edits
                 .iter()
                 .filter_map(|edit| {
-                    // A condition's call names its decision first; a path
-                    // decision's names it third.
-                    let argument = match (edit.text.find(".c("), edit.text.find(".bk(")) {
-                        (Some(at), _) => edit.text[at + 3..].split(',').next(),
-                        (None, Some(at)) => edit.text[at + 4..].split(',').nth(2),
-                        (None, None) => None,
-                    }?;
-                    argument.trim().parse::<u32>().ok()
+                    let at = edit.text.find(".c(")?;
+                    edit.text[at + 3..]
+                        .split(',')
+                        .next()?
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
                 })
+                .chain(
+                    obligations
+                        .probes
+                        .values()
+                        .filter_map(|probe| match probe.target {
+                            GoProbeTarget::End { decision, .. } => Some(decision),
+                            _ => None,
+                        }),
+                )
                 .collect::<std::collections::BTreeSet<_>>()
         };
         assert_eq!(referenced(&java), [0].into());
@@ -2129,7 +2163,7 @@ class Outer {
     }
 
     /// Stands in for the runtime: every probe passes its value through.
-    const STUB_RUNTIME: &str = "package com.supercorp.supercov;\npublic final class Supercov {\n  public static int[] HITS = new int[256];\n  public static boolean c(int id, int index, boolean value) { return value; }\n  public static boolean b(int whenTrue, int whenFalse, boolean value) { return value; }\n  public static boolean bd(int whenTrue, int whenFalse, int id, boolean value) { return value; }\n  public static boolean bk(int whenTrue, int whenFalse, int id, long key) { return (key >>> 48) != 0L; }\n  public static long path(String operator, long key) { return key; }\n}\n";
+    const STUB_RUNTIME: &str = "package com.supercorp.supercov;\npublic final class Supercov {\n  public static int[] HITS = new int[256];\n  public static boolean c(int id, int index, boolean value) { return value; }\n  public static boolean b(int whenTrue, int whenFalse, boolean value) { return value; }\n  public static boolean bd(int whenTrue, int whenFalse, int id, boolean value) { return value; }\n  public static boolean bk(int end) { return (end & 1) != 0; }\n  public static int path(String operator, int end) { return end; }\n}\n";
 
     /// What class `X`, compiled with the stub runtime, prints.
     fn java_prints(root: &std::path::Path, source: &str) -> String {

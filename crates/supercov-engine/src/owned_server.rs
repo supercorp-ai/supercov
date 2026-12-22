@@ -248,8 +248,9 @@ pub fn publish(
             .keys()
             .max()
             .map_or(0, |highest| *highest as usize + 1);
-        let (evidence, outcomes, credited, overlapped) =
+        let (mut evidence, outcomes, credited, overlapped) =
             credit(&windows, served, probe_count, server.widths);
+        crate::owned_evidence::read_ends(&mut evidence, server.probes);
         // The tests came from the browser runner, whichever runner the
         // frontend declares for its own suites.
         let mut declaration = server.declaration;

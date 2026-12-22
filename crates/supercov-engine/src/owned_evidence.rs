@@ -233,6 +233,55 @@ pub fn unpack_vector(key: u64, width: u8) -> McdcVector {
     }
 }
 
+/// Gives each decision end reached (`GoProbeTarget::End`) as what it says: the
+/// decision's vector, and the branch arm it took.
+pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) {
+    let ends = probes
+        .iter()
+        .filter_map(|(id, probe)| match probe.target {
+            GoProbeTarget::End {
+                decision,
+                vector,
+                alternative,
+            } => Some((
+                *id as u32,
+                (
+                    PackedVector {
+                        decision,
+                        key: vector,
+                    },
+                    alternative,
+                ),
+            )),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    for test in &mut evidence.tests {
+        let reached = test
+            .probes
+            .keys()
+            .filter_map(|probe| ends.get(probe).map(|end| (*probe, *end)))
+            .collect::<Vec<_>>();
+        for (probe, (vector, alternative)) in reached {
+            test.probes.remove(&probe);
+            test.probes.insert(alternative, ARM_TAKEN);
+            test.vectors.push(vector);
+        }
+    }
+    for probe in 0..evidence.global.len() {
+        if evidence.global[probe] != 0
+            && let Some((_, alternative)) = ends.get(&(probe as u32))
+        {
+            evidence.global[probe] = 0;
+            // The arm's probe was numbered before its decision's ends.
+            evidence.global[*alternative as usize] = ARM_TAKEN;
+        }
+    }
+}
+
+/// What a branch arm's probe holds once it ran.
+const ARM_TAKEN: u32 = 2;
+
 /// How a test's name and package became the identity the report uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedTestOutcome {
@@ -473,7 +522,9 @@ fn obligations(probes: &BTreeMap<u64, GoProbe>) -> BTreeMap<u32, String> {
             let obligation = match &probe.target {
                 GoProbeTarget::Statement { id } | GoProbeTarget::Function { id } => id.clone(),
                 GoProbeTarget::Alternative { alternative, .. } => alternative.clone(),
-                GoProbeTarget::Comparison { .. } | GoProbeTarget::Operation { .. } => {
+                GoProbeTarget::Comparison { .. }
+                | GoProbeTarget::Operation { .. }
+                | GoProbeTarget::End { .. } => {
                     return None;
                 }
             };
@@ -932,6 +983,46 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_end_reached_is_its_vector_and_the_arm_it_took() {
+        let probe = |id, target| (id, GoProbe { id, target, at: 0 });
+        let arm = |name: &str| GoProbeTarget::Alternative {
+            branch: "b".into(),
+            alternative: name.into(),
+        };
+        let end = |vector, alternative| GoProbeTarget::End {
+            decision: 0,
+            vector,
+            alternative,
+        };
+        let probes = BTreeMap::from([
+            probe(1, arm("b.true")),
+            probe(2, arm("b.false")),
+            probe(3, end(0b01, 2)),
+            probe(4, end(0b11, 1)),
+        ]);
+        let mut evidence = OwnedEvidence {
+            // Both ends reached in the run, one of them by the test.
+            global: vec![0, 0, 0, 2, 2],
+            tests: vec![OwnedTestEvidence {
+                probes: BTreeMap::from([(3, 2)]),
+                ..Default::default()
+            }],
+            widths: vec![2],
+            decision_vectors: vec![Vec::new()],
+        };
+        read_ends(&mut evidence, &probes);
+        assert_eq!(evidence.global, [0, 2, 2, 0, 0]);
+        assert_eq!(evidence.tests[0].probes, BTreeMap::from([(2, 2)]));
+        assert_eq!(
+            evidence.tests[0].vectors,
+            [PackedVector {
+                decision: 0,
+                key: 0b01
+            }]
+        );
+    }
+
     #[test]
     fn each_owned_evidence_error_says_what_failed() {
         assert_eq!(

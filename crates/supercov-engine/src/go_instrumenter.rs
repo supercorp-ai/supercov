@@ -52,6 +52,14 @@ pub enum GoProbeTarget {
         branch: String,
         alternative: String,
     },
+    /// One way a JVM decision can end, where each of its conditions is reached
+    /// by one path only: its packed vector, and the probe of the branch arm it
+    /// takes (`owned_evidence::read_ends`).
+    End {
+        decision: u32,
+        vector: u64,
+        alternative: u32,
+    },
     /// A comparison's operands, for weak mutation: the runtime stores the
     /// relations they were seen in as bits (`lt` 1, `eq` 2, `gt` 4,
     /// `unordered` 8), and the run reads them as the site's outcomes. `site`

@@ -69,12 +69,11 @@ public final class SupercovAntFormatter implements JUnitResultFormatter, Ignored
     armed = true;
     try {
       Class<?> config = Class.forName(CONFIG);
-      int probes = config.getField("PROBES").getInt(null);
       int[] widths = (int[]) config.getField("WIDTHS").get(null);
       evidenceDirectory = (String) config.getField("EVIDENCE").get(null);
-      Supercov.arm(probes, widths);
+      Supercov.arm(widths);
     } catch (ReflectiveOperationException | ClassCastException e) {
-      Supercov.arm(0, new int[0]);
+      Supercov.arm(new int[0]);
     }
     // A JVM the task kills for running past its timeout never reaches the
     // end of its suite, but on Linux and macOS it is stopped, not destroyed:
