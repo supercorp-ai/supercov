@@ -52,7 +52,12 @@ fi
 mkdir -p "$work"
 source="$work/$project"
 if [ ! -d "$source" ]; then
-  git clone -q --depth 1 --branch "$tag" "$repository" "$source"
+  # GitHub refuses a clone now and then (403, 2026-12-22): three tries.
+  for wait in 10 30 0; do
+    git clone -q --depth 1 --branch "$tag" "$repository" "$source" && break
+    [ "$wait" != 0 ] || exit 128
+    sleep "$wait"
+  done
 fi
 
 # A shard (SHARD=k/n) is the k-th of n shares of the project's source files:
