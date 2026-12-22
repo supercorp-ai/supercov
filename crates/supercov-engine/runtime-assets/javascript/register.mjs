@@ -1415,6 +1415,18 @@ if (isJestEntrypoint && process.env.SUPERCOV_EVIDENCE_DIR) {
             process.argv.splice(index, 1);
             index -= 1;
         }
+        else if (/^--projects(?:=|$)/.test(argument ?? "")) {
+            // Jest reads these projects without `--config`: ours reads them.
+            // Like Jest's parser, up to the next option.
+            let end = index + 1;
+            while (end < process.argv.length && !process.argv[end].startsWith("-"))
+                end += 1;
+            const [first, ...others] = process.argv.splice(index, end - index);
+            const values = [...(first.includes("=") ? [first.slice("--projects=".length)] : []), ...others];
+            const before = JSON.parse(process.env.SUPERCOV_ORIGINAL_JEST_PROJECTS ?? "[]");
+            process.env.SUPERCOV_ORIGINAL_JEST_PROJECTS = JSON.stringify([...before, ...values]);
+            index -= 1;
+        }
         else if (/^--coverage-?[Tt]hreshold(?:=|$)/.test(argument ?? "")) {
             // Overrides the configuration's coverageThreshold, which
             // jest.config.mjs leaves out (see the coverage tools above).

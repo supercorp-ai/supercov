@@ -44,13 +44,17 @@ export default class SupercovJestReporter {
         if (!evidenceDirectory)
             return;
         const testFile = localFile(test.path);
-        const identity = `${testFile}\0${result.fullName}${occurrence ? `\0${occurrence}` : ""}`;
+        // Named by jest.config.mjs where the run has several projects.
+        const project = test.context?.config?.globals?.["__SUPERCOV_JEST_PROJECT__"];
+        const inProject = project === undefined ? "" : `\0project\0${project}`;
+        const identity = `${testFile}\0${result.fullName}${occurrence ? `\0${occurrence}` : ""}${inProject}`;
         const testId = `jest:${digest(identity)}`;
         const retry = Math.max((result.invocations ?? 1) - 1, 0);
         const status = attemptStatus(result.status);
         const provenance = inferTestProvenance({
             runner: "jest",
             file: testFile,
+            ...(project === undefined ? {} : { project }),
             explicitKind: process.env["SUPERCOV_TEST_KIND"],
             tags: testTags(undefined, [result.fullName]),
         });

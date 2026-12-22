@@ -1,0 +1,1 @@
+- Jest configurations with `projects` are measured: they recorded no test. Projects named by a folder, a configuration file or a pattern, inline ones, their own presets, `--projects` and `--selectProjects` run as Jest runs them, a file in two projects counts as each project's own tests, and mutants run in the project that tests them.
