@@ -687,98 +687,95 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
         .map(|test| ((test.package.clone(), test.name.clone()), test))
         .collect::<BTreeMap<_, _>>();
     let empty = OwnedTestEvidence::default();
-    let mut raw_results = outcomes
-        .iter()
-        .map(|outcome| {
-            // By its package where the evidence names one: a test of the
-            // same name in another package is another test.
-            let test = recorded
-                .get(&(outcome.package.clone(), outcome.name.clone()))
-                .or_else(|| recorded.get(&(String::new(), outcome.name.clone())))
-                .copied()
-                .unwrap_or(&empty);
-            // A test nothing could be credited to takes no hits at all, and
-            // says so. Handing it the record's probes would be worse than
-            // wrong: the runtime gives an unattributed record none, so the
-            // result would read as a test that reached nothing.
-            let test = if outcome.attributed { test } else { &empty };
-            let test_id = format!("{}::{}", outcome.package, outcome.name);
-            let phase = test_phase(&test_id);
-            let role = if outcome.setup { "setup" } else { "test" };
-            let provenance = TestProvenance {
-                // What the record says, when the frontend declares it. A JVM
-                // project can run JUnit and TestNG in one JVM, and a result
-                // naming the wrong one would claim it was attributed by a
-                // lifecycle that never saw it.
-                runner: if declared.contains(outcome.runner.as_str()) {
-                    outcome.runner.clone()
-                } else {
-                    default_runner.clone()
-                },
-                kind: crate::test_kind::from_tags(&test.tags)
-                    .unwrap_or("unit")
-                    .into(),
-                project: Some(outcome.package.clone()),
-                source: source.clone(),
-                tags: test.tags.clone(),
-            };
-            RawTestResult {
-                duration_ms: None,
-                span: None,
-                scope: Some(ExecutionScope {
-                    version: 1,
-                    run_id: run_id.to_owned(),
-                    // The unit that ran as its own process: a Go test binary
-                    // is built per package, and a JVM suite is one JVM. A
-                    // worker identity the reader can trust is what lets it
-                    // accept exact attribution at all.
-                    worker_id: outcome.package.clone(),
-                    test_id: test_id.clone(),
-                    test_key: stable_id("owned-test", &[&outcome.package, &outcome.name]),
-                    retry: 0,
-                    attempt_id: stable_id(
-                        "owned-attempt",
-                        &[run_id, &outcome.package, &outcome.name, "0"],
-                    ),
-                }),
-                test_id: Some(test_id),
-                test: outcome.name.clone(),
-                test_file: outcome.file.clone(),
-                title: None,
-                retry: Some(0),
-                status: Some(outcome.status.clone()),
-                expected_status: None,
-                flaky: false,
-                provenance: provenance.clone(),
-                role: role.into(),
-                attribution: if outcome.attributed {
-                    crate::coverage_report::ATTRIBUTION_EXACT
-                } else {
-                    crate::coverage_report::ATTRIBUTION_RUN_WIDE
-                }
+    let mut raw_results = crate::threads::parallel_map(outcomes, |outcome| {
+        // By its package where the evidence names one: a test of the
+        // same name in another package is another test.
+        let test = recorded
+            .get(&(outcome.package.clone(), outcome.name.clone()))
+            .or_else(|| recorded.get(&(String::new(), outcome.name.clone())))
+            .copied()
+            .unwrap_or(&empty);
+        // A test nothing could be credited to takes no hits at all, and
+        // says so. Handing it the record's probes would be worse than
+        // wrong: the runtime gives an unattributed record none, so the
+        // result would read as a test that reached nothing.
+        let test = if outcome.attributed { test } else { &empty };
+        let test_id = format!("{}::{}", outcome.package, outcome.name);
+        let phase = test_phase(&test_id);
+        let role = if outcome.setup { "setup" } else { "test" };
+        let provenance = TestProvenance {
+            // What the record says, when the frontend declares it. A JVM
+            // project can run JUnit and TestNG in one JVM, and a result
+            // naming the wrong one would claim it was attributed by a
+            // lifecycle that never saw it.
+            runner: if declared.contains(outcome.runner.as_str()) {
+                outcome.runner.clone()
+            } else {
+                default_runner.clone()
+            },
+            kind: crate::test_kind::from_tags(&test.tags)
+                .unwrap_or("unit")
                 .into(),
-                // Every event a probe produces belongs to the test body: the
-                // runtime binds coverage at the test boundary and knows
-                // nothing of setup or teardown. One declared phase says
-                // exactly that, and leaves the events with somewhere real to
-                // point rather than at a phase nobody declared.
-                phases: vec![CoveragePhase {
-                    id: phase.clone(),
-                    kind: role.into(),
-                    operation: format!("{} {}", provenance.runner, outcome.name),
-                    source: outcome.file.clone(),
-                    caused_by_phase_id: None,
-                    started_at_ms: 0,
-                    ended_at_ms: None,
-                    status: Some(outcome.status.clone()),
-                    error: None,
-                }],
-                runtime: vec![snapshot(test, manifest, &by_probe, &sites, &phase)],
-                browser: Vec::new(),
-                server: Vec::new(),
+            project: Some(outcome.package.clone()),
+            source: source.clone(),
+            tags: test.tags.clone(),
+        };
+        RawTestResult {
+            duration_ms: None,
+            span: None,
+            scope: Some(ExecutionScope {
+                version: 1,
+                run_id: run_id.to_owned(),
+                // The unit that ran as its own process: a Go test binary
+                // is built per package, and a JVM suite is one JVM. A
+                // worker identity the reader can trust is what lets it
+                // accept exact attribution at all.
+                worker_id: outcome.package.clone(),
+                test_id: test_id.clone(),
+                test_key: stable_id("owned-test", &[&outcome.package, &outcome.name]),
+                retry: 0,
+                attempt_id: stable_id(
+                    "owned-attempt",
+                    &[run_id, &outcome.package, &outcome.name, "0"],
+                ),
+            }),
+            test_id: Some(test_id),
+            test: outcome.name.clone(),
+            test_file: outcome.file.clone(),
+            title: None,
+            retry: Some(0),
+            status: Some(outcome.status.clone()),
+            expected_status: None,
+            flaky: false,
+            provenance: provenance.clone(),
+            role: role.into(),
+            attribution: if outcome.attributed {
+                crate::coverage_report::ATTRIBUTION_EXACT
+            } else {
+                crate::coverage_report::ATTRIBUTION_RUN_WIDE
             }
-        })
-        .collect::<Vec<_>>();
+            .into(),
+            // Every event a probe produces belongs to the test body: the
+            // runtime binds coverage at the test boundary and knows
+            // nothing of setup or teardown. One declared phase says
+            // exactly that, and leaves the events with somewhere real to
+            // point rather than at a phase nobody declared.
+            phases: vec![CoveragePhase {
+                id: phase.clone(),
+                kind: role.into(),
+                operation: format!("{} {}", provenance.runner, outcome.name),
+                source: outcome.file.clone(),
+                caused_by_phase_id: None,
+                started_at_ms: 0,
+                ended_at_ms: None,
+                status: Some(outcome.status.clone()),
+                error: None,
+            }],
+            runtime: vec![snapshot(test, manifest, &by_probe, &sites, &phase)],
+            browser: Vec::new(),
+            server: Vec::new(),
+        }
+    });
     // Everything the run reached that no test claimed.
     //
     // A Go test that calls t.Parallel() is deliberately left unattributed:

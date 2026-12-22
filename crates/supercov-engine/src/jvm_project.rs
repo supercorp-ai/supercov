@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use crate::coverage_report::CoverageManifest;
 use crate::go_instrumenter::GoProbe;
 use crate::integrity::ExplicitIntegrityInputs;
-use crate::jvm_instrumenter::{JvmLanguage, build_jvm_obligations};
+use crate::jvm_instrumenter::{JvmLanguage, build_jvm_obligations_in};
 
 /// Directories that never hold this project's measured source.
 const EXCLUDED_DIRECTORIES: &[&str] = &[
@@ -448,9 +448,22 @@ fn prepare_listing(
     });
     let mut mutants = listing.then(BTreeMap::new);
     let mut value_sites = BTreeMap::new();
-    for (relative, language) in &files.sources {
-        let path = root.join(relative);
-        let Ok(source) = crate::fault_fs::read_to_string(&path) else {
+    let texts = files
+        .sources
+        .iter()
+        .map(|(relative, language)| {
+            let text = crate::fault_fs::read_to_string(root.join(relative)).ok();
+            (text, *language)
+        })
+        .collect::<Vec<_>>();
+    // Parsed at once; a file's probes are numbered from the last one's, so
+    // the rest goes in order.
+    let trees = crate::threads::parallel_map_up_to(&texts, texts.len(), |(text, language)| {
+        let text = text.as_deref()?;
+        Some(crate::jvm_instrumenter::parse(text, *language))
+    });
+    for (((relative, language), (text, _)), tree) in files.sources.iter().zip(&texts).zip(trees) {
+        let (Some(source), Some(tree)) = (text, tree) else {
             let reason = "file could not be read as UTF-8";
             manifest
                 .limitations
@@ -458,14 +471,16 @@ fn prepare_listing(
             unparseable.push((relative.clone(), reason.to_owned()));
             continue;
         };
-        match build_jvm_obligations(
-            relative,
-            &source,
-            *language,
-            &mut next_probe,
-            &mut next_decision,
-        ) {
-            Ok(obligations) => {
+        match tree {
+            Ok(tree) => {
+                let obligations = build_jvm_obligations_in(
+                    &tree,
+                    relative,
+                    source,
+                    *language,
+                    &mut next_probe,
+                    &mut next_decision,
+                );
                 manifest.decisions.extend(obligations.manifest.decisions);
                 manifest.points.extend(obligations.manifest.points);
                 manifest.branches.extend(obligations.manifest.branches);
@@ -477,9 +492,7 @@ fn prepare_listing(
                 let mut edits = obligations.edits;
                 let mut plain = false;
                 if let (Some(index), Some(mutants)) = (&index, &mut mutants) {
-                    let tree = crate::jvm_instrumenter::parse(&source, *language)
-                        .expect("a source whose obligations were built parses");
-                    let found = crate::jvm_mutants::enumerate(&source, &tree, *language, index);
+                    let found = crate::jvm_mutants::enumerate(source, &tree, *language, index);
                     let mut listed = found
                         .iter()
                         .map(|mutant| {
@@ -490,13 +503,13 @@ fn prepare_listing(
                     // probe, where nothing else says which tests ran them.
                     let bodies = match language {
                         JvmLanguage::Kotlin => {
-                            crate::jvm_mutants::kotlin_expression_bodies(&tree, &source)
+                            crate::jvm_mutants::kotlin_expression_bodies(&tree, source)
                         }
                         JvmLanguage::Java => Vec::new(),
                     };
                     let (probe_edits, sites) = crate::jvm_strong::probe_edits(
                         relative,
-                        &source,
+                        source,
                         &found,
                         &mut listed,
                         &bodies,
@@ -514,9 +527,9 @@ fn prepare_listing(
                     if plain {
                         // A probe hides an operator in a comment, which a
                         // comment the rewrite places inside it would end.
-                        crate::jvm_instrumenter::rewrite_plain(&source, &edits)
+                        crate::jvm_instrumenter::rewrite_plain(source, &edits)
                     } else {
-                        crate::jvm_instrumenter::rewrite(&source, &edits)
+                        crate::jvm_instrumenter::rewrite(source, &edits)
                     },
                 ));
             }

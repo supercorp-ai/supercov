@@ -411,9 +411,18 @@ pub fn prepare_go_project(
         .then(|| crate::go_strong::site_facts(root, project, &files.sources, tags))
         .flatten()
         .unwrap_or_default();
-    for relative in &files.sources {
-        let path = root.join(relative);
-        let Ok(source) = crate::fault_fs::read_to_string(&path) else {
+    let texts = files
+        .sources
+        .iter()
+        .map(|relative| crate::fault_fs::read_to_string(root.join(relative)).ok())
+        .collect::<Vec<_>>();
+    // Parsed at once; a file's probes are numbered from the last one's, so
+    // the rest goes in order.
+    let trees = crate::threads::parallel_map_up_to(&texts, texts.len(), |text| {
+        text.as_deref().map(crate::go_instrumenter::parse)
+    });
+    for ((relative, text), tree) in files.sources.iter().zip(&texts).zip(trees) {
+        let (Some(source), Some(tree)) = (text, tree) else {
             let reason = "file could not be read as UTF-8";
             manifest
                 .limitations
@@ -424,18 +433,20 @@ pub fn prepare_go_project(
         // Weak mutation's value probes, where the run lists its mutants: a
         // file that has one is compiled as Go 1.21 at least, whose inference
         // of untyped operands the probe's generic call leans on.
-        let language = language_minor(root, relative, &source);
-        match crate::go_instrumenter::build_go_obligations_valued(
-            relative,
-            &source,
-            &mut next_probe,
-            &mut next_decision,
-            crate::go_instrumenter::RUNTIME_ALIAS,
-            language >= 18,
-            requested,
-            facts.get(relative),
-        ) {
-            Ok(obligations) => {
+        let language = language_minor(root, relative, source);
+        match tree {
+            Ok(tree) => {
+                let obligations = crate::go_instrumenter::build_go_obligations_in(
+                    &tree,
+                    relative,
+                    source,
+                    &mut next_probe,
+                    &mut next_decision,
+                    crate::go_instrumenter::RUNTIME_ALIAS,
+                    language >= 18,
+                    requested,
+                    facts.get(relative),
+                );
                 manifest.decisions.extend(obligations.manifest.decisions);
                 manifest.points.extend(obligations.manifest.points);
                 manifest.branches.extend(obligations.manifest.branches);
@@ -458,14 +469,14 @@ pub fn prepare_go_project(
                         })
                         .collect();
                     let listed =
-                        crate::go_mutants::candidate_mutants_probed(relative, &source, &probed)
+                        crate::go_mutants::candidate_mutants_probed(relative, source, &probed)
                             .expect("a file that was instrumented parses");
                     mutants.insert(relative.clone(), listed);
                 }
                 probes.extend(obligations.probes);
                 decision_widths.extend(obligations.decision_widths);
                 let mut text = crate::go_instrumenter::rewrite_removing(
-                    &source,
+                    source,
                     &obligations.edits,
                     &obligations.removed,
                 );
