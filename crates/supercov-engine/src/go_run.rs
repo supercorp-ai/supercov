@@ -1489,6 +1489,11 @@ mod tests {
         // above the clause in real Go, and a reader that took the first line
         // would find none of them.
         assert_eq!(package_name("package main\n").as_deref(), Some("main"));
+        // An identifier may start with `_`.
+        assert_eq!(
+            package_name("package _internal\n").as_deref(),
+            Some("_internal")
+        );
         assert_eq!(
             package_name("//go:build linux\n\n// Copyright.\npackage worker\n").as_deref(),
             Some("worker")
