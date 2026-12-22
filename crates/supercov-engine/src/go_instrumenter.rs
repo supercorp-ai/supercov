@@ -10,6 +10,7 @@
 //! cannot anchor is not silently dropped: it is either an obligation with a
 //! location or it is absent from the manifest entirely.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use tree_sitter::{Node, Parser};
@@ -1124,15 +1125,16 @@ impl<'a> Collector<'a> {
         }
         // `if`, `for` and `switch` are statements too, and their own point is
         // what says the construct was reached at all.
-        if in_statement_position(node)
-            && matches!(
-                node.kind(),
-                "if_statement"
-                    | "for_statement"
-                    | "expression_switch_statement"
-                    | "type_switch_statement"
-                    | "select_statement"
-            )
+        // Finding a node's parent searches from the root, so its kind is asked
+        // first.
+        if matches!(
+            node.kind(),
+            "if_statement"
+                | "for_statement"
+                | "expression_switch_statement"
+                | "type_switch_statement"
+                | "select_statement"
+        ) && in_statement_position(node)
         {
             self.add_point(node, PointKind::Statement, None);
         }
@@ -1291,35 +1293,55 @@ pub fn rewrite(source: &str, edits: &[GoEdit]) -> String {
 /// `rewrite`, with each of `removed`'s byte ranges taken out first: no edit
 /// lands inside one, and an edit at its start goes where it was.
 pub fn rewrite_removing(source: &str, edits: &[GoEdit], removed: &[(usize, usize)]) -> String {
-    let mut ordered = edits.to_vec();
-    ordered.sort_by(|a, b| b.at.cmp(&a.at).then(b.rank.cmp(&a.rank)));
     let lines = std::iter::once(0)
         .chain(source.match_indices('\n').map(|(at, _)| at + 1))
         .collect::<Vec<_>>();
-    let mut out = source.to_owned();
-    let mut placed = None;
+    place(source, edits, removed, |at| {
+        let line = lines.partition_point(|start| *start <= at);
+        let column = at - lines[line - 1] + 1;
+        format!("/*line :{line}:{column}*/")
+    })
+}
+
+/// `source` with `edits` placed and `removed` taken out, and at each offset
+/// that has edits, after them, what `mark` says of it.
+pub(crate) fn place(
+    source: &str,
+    edits: &[GoEdit],
+    removed: &[(usize, usize)],
+    mark: impl Fn(usize) -> String,
+) -> String {
+    let mut ordered = edits.iter().collect::<Vec<_>>();
+    ordered.sort_by(|a, b| b.at.cmp(&a.at).then(b.rank.cmp(&a.rank)));
     let mut removals = removed.to_vec();
     removals.sort_unstable();
+    // The pieces of the new text from its end to its start, so what is
+    // inserted moves nothing: the source from `rest` on is among them.
+    let mut pieces = Vec::with_capacity(ordered.len() * 3 + 1);
+    let mut rest = source.len();
+    let mut placed = None;
     // Every edit is placed at an offset of a node parsed from `source`.
     for edit in ordered {
         // Removals at or after this offset, before anything lands on it.
         while let Some(&(start, end)) = removals.last()
             && start >= edit.at
         {
-            out.replace_range(start..end, "");
+            pieces.push(Cow::Borrowed(&source[end..rest]));
+            rest = start;
             removals.pop();
         }
         if placed != Some(edit.at) {
             placed = Some(edit.at);
-            let line = lines.partition_point(|start| *start <= edit.at);
-            let column = edit.at - lines[line - 1] + 1;
-            out.insert_str(edit.at, &format!("/*line :{line}:{column}*/"));
+            pieces.push(Cow::Borrowed(&source[edit.at..rest]));
+            rest = edit.at;
+            pieces.push(Cow::Owned(mark(edit.at)));
         }
-        out.insert_str(edit.at, &edit.text);
+        pieces.push(Cow::Borrowed(edit.text.as_str()));
     }
     // Each removal has an edit at its start (the operation's own probe),
     // so none is left.
-    out
+    pieces.push(Cow::Borrowed(&source[..rest]));
+    pieces.into_iter().rev().collect()
 }
 
 /// The import rewritten source needs, placed straight after the package
@@ -1440,7 +1462,33 @@ pub fn build_go_obligations_valued(
     comparisons: bool,
     facts: Option<&std::collections::HashMap<usize, SiteFacts>>,
 ) -> Result<GoFileObligations, GoInstrumenterError> {
-    let tree = parse(source)?;
+    Ok(build_go_obligations_in(
+        &parse(source)?,
+        file,
+        source,
+        next_probe,
+        next_decision,
+        alias,
+        generics,
+        comparisons,
+        facts,
+    ))
+}
+
+/// [`build_go_obligations_valued`] for a file already parsed: a project's
+/// files are parsed at once, and numbered one after another.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_go_obligations_in(
+    tree: &tree_sitter::Tree,
+    file: &str,
+    source: &str,
+    next_probe: &mut u64,
+    next_decision: &mut u32,
+    alias: &str,
+    generics: bool,
+    comparisons: bool,
+    facts: Option<&std::collections::HashMap<usize, SiteFacts>>,
+) -> GoFileObligations {
     let decision_base = *next_decision;
     let mut collector = Collector {
         file,
@@ -1490,10 +1538,10 @@ pub fn build_go_obligations_valued(
     let calls_runtime = edits
         .iter()
         .any(|edit| edit.text.contains(&format!("{alias}.")));
-    if calls_runtime && let Some(import) = import_edit_in(&tree, alias, RUNTIME_IMPORT) {
+    if calls_runtime && let Some(import) = import_edit_in(tree, alias, RUNTIME_IMPORT) {
         edits.push(import);
     }
-    Ok(GoFileObligations {
+    GoFileObligations {
         manifest: CoverageManifest {
             metrics: None,
             decisions: collector.decisions,
@@ -1509,7 +1557,7 @@ pub fn build_go_obligations_valued(
         edits,
         decision_widths: collector.widths,
         removed: collector.removed,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -823,6 +823,26 @@ pub fn build_jvm_obligations(
     next_decision: &mut u32,
 ) -> Result<JvmFileObligations, JvmInstrumenterError> {
     let tree = parse(source, language)?;
+    Ok(build_jvm_obligations_in(
+        &tree,
+        file,
+        source,
+        language,
+        next_probe,
+        next_decision,
+    ))
+}
+
+/// [`build_jvm_obligations`] for a file already parsed: a project's files
+/// are parsed at once, and numbered one after another.
+pub(crate) fn build_jvm_obligations_in(
+    tree: &tree_sitter::Tree,
+    file: &str,
+    source: &str,
+    language: JvmLanguage,
+    next_probe: &mut u64,
+    next_decision: &mut u32,
+) -> JvmFileObligations {
     let decision_base = *next_decision;
     let mut collector = Collector {
         file,
@@ -843,7 +863,7 @@ pub fn build_jvm_obligations(
     };
     walk(&mut collector, tree.root_node());
     *next_decision += collector.widths.len() as u32;
-    Ok(JvmFileObligations {
+    JvmFileObligations {
         manifest: CoverageManifest {
             metrics: None,
             decisions: collector.decisions,
@@ -859,7 +879,7 @@ pub fn build_jvm_obligations(
         edits: collector.edits,
         decision_widths: collector.widths,
         point_spans: collector.point_spans,
-    })
+    }
 }
 
 fn walk(collector: &mut Collector, node: Node) {
@@ -1012,8 +1032,9 @@ fn walk(collector: &mut Collector, node: Node) {
             }));
             collector.ensure_body(node);
         }
-        _ if in_statement_position(node, language)
-            && is_statement(node, collector.source, language)
+        // Its kind first: finding a node's parent searches from the root.
+        _ if is_statement(node, collector.source, language)
+            && in_statement_position(node, language)
             && !is_opening_contract(node, collector.source, language) =>
         {
             collector.add_point(node, PointKind::Statement, None);
@@ -1335,13 +1356,7 @@ pub fn rewrite(source: &str, edits: &[GoEdit]) -> String {
 /// edit, which Java and Kotlin do not read: a value probe keeps the operator
 /// it stands for in a comment, and a comment placed inside it would end it.
 pub fn rewrite_plain(source: &str, edits: &[GoEdit]) -> String {
-    let mut ordered = edits.to_vec();
-    ordered.sort_by(|a, b| b.at.cmp(&a.at).then(b.rank.cmp(&a.rank)));
-    let mut out = source.to_owned();
-    for edit in ordered {
-        out.insert_str(edit.at, &edit.text);
-    }
-    out
+    crate::go_instrumenter::place(source, edits, &[], |_| String::new())
 }
 
 #[cfg(test)]
