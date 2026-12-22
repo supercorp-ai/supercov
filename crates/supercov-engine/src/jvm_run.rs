@@ -438,13 +438,13 @@ fn carried_build(build: JvmBuild, previous: &Path) -> CarriedBuild {
             // A source that cannot be read is not carried, and is compiled.
             let path = previous.join(&source);
             // fault-site: jvm-run.carried-build.read
-            let digest = fs::read(&path)
-                .ok()
-                .map(|bytes| <[u8; 32]>::from(Sha256::digest(&bytes)));
-            let modified = fs::metadata(&path).and_then(|metadata| metadata.modified());
-            if let (Some(digest), Ok(modified)) = (digest, modified) {
-                carried.digests.insert(source, (digest, modified));
-            }
+            let state = fs::read(&path).ok().and_then(|bytes| {
+                let modified = fs::metadata(&path).and_then(|metadata| metadata.modified());
+                modified
+                    .ok()
+                    .map(|modified| (<[u8; 32]>::from(Sha256::digest(&bytes)), modified))
+            });
+            carried.digests.extend(state.map(|state| (source, state)));
         }
     }
     carried
