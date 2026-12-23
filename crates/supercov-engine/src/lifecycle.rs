@@ -1116,13 +1116,17 @@ pub(crate) fn publish_run_with_fault(
     // What is published is the copy: it must be the evidence it was taken
     // of. Each is hashed on a core of its own, while the disk takes the copy.
     let differs = crate::fault::injected("published-copy-differs");
+    // Both files open at once, so a test names the copy's failure: the first
+    // open to come is either's.
+    let readable = crate::fault::io("published-copy-read", io::ErrorKind::Other, || Ok(()))
+        .map_err(|source| io_error(&evidence_copy, source));
     let (evidence, copy, synced) = std::thread::scope(|scope| {
         let evidence = crate::threads::spawn_scoped(scope, || file_sha256(evidence_source).ok());
         let copy = crate::threads::spawn_scoped(scope, || {
             if differs {
                 Ok([0; 32])
             } else {
-                file_sha256(&evidence_copy)
+                readable.and_then(|()| file_sha256(&evidence_copy))
             }
         });
         let synced = fs::sync_all(&copy_file);
@@ -3420,7 +3424,7 @@ mod tests {
         for fault in [
             "fs.create_dir_all",
             "fs.open",
-            "fs.open@2",
+            "published-copy-read",
             "fs.sync_all",
             "fs.open_with",
             "fs.sync_all@2",

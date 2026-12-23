@@ -15,7 +15,6 @@ use std::{
         Mutex, MutexGuard,
         atomic::{AtomicI32, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -1981,7 +1980,7 @@ fn end_marked(
             }
             return;
         }
-        thread::sleep(
+        std::thread::sleep(
             DETACHED_RESCAN_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
         );
     }
@@ -2441,6 +2440,8 @@ impl ProcessSupervisor {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
 
     fn supervise_command(
