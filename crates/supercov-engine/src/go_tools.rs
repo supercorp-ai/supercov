@@ -260,10 +260,10 @@ impl KeptOutput {
         variables.sort();
         said.extend(variables);
         let mut hash = Sha256::new();
-        for said in &said {
+        said.iter().for_each(|said| {
             hash.update((said.len() as u64).to_le_bytes());
             hash.update(said);
-        }
+        });
         Some(KeptOutput {
             name: format!("{kind}-{:x}", hash.finalize()),
             output,
@@ -582,6 +582,22 @@ mod tests {
         );
         let keeping = with_kept_tools(&command, None, Some(program), store, Kept::Keep);
         assert!(keeping[2].contains(" keep "), "{keeping:?}");
+    }
+
+    #[test]
+    fn a_link_may_read_nothing() {
+        let root = temporary("nothing");
+        let config = root.join("importcfg.link");
+        fs::write(&config, "").unwrap();
+        let mut linked = Vec::new();
+        assert_eq!(link_inputs(&[], &mut linked), Some(Vec::new()));
+        let arguments = ["-importcfg", config.to_str().unwrap()];
+        assert_eq!(
+            link_inputs(&arguments, &mut linked),
+            Some(vec!["-importcfg".to_owned()])
+        );
+        assert!(linked.is_empty());
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

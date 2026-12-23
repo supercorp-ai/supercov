@@ -193,29 +193,26 @@ const KEPT_PROGRAM: &str = "supercov_kept.rb";
 /// (`supercov_kept.rb`), beside the rest of the run: one process for each
 /// Ruby the command started, waited for when the result is dropped.
 fn compile_for_the_next_run(ruby_directory: &Path, runtime: &Path, store: &Path) -> Compiling {
-    let mut notes = std::collections::BTreeMap::<Vec<u8>, Vec<PathBuf>>::new();
-    for entry in std::fs::read_dir(ruby_directory)
+    let mut notes = std::collections::BTreeMap::<String, Vec<PathBuf>>::new();
+    std::fs::read_dir(ruby_directory)
         .into_iter()
         .flatten()
         .flatten()
-    {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("compile-") || name.ends_with(".part") {
-            continue;
-        }
-        let note = std::fs::read(entry.path()).unwrap_or_default();
-        let interpreter = note.split(|byte| *byte == b'\n').next().unwrap_or_default();
-        notes
-            .entry(interpreter.to_vec())
-            .or_default()
-            .push(entry.path());
-    }
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("compile-"))
+        .for_each(|entry| {
+            // The interpreter that left it, on a line of its own.
+            let note = std::fs::read(entry.path()).unwrap_or_default();
+            let interpreter = note.split(|byte| *byte == b'\n').next().unwrap_or_default();
+            notes
+                .entry(String::from_utf8_lossy(interpreter).into_owned())
+                .or_default()
+                .push(entry.path());
+        });
     Compiling(
         notes
             .into_iter()
             .filter_map(|(interpreter, notes)| {
-                std::process::Command::new(String::from_utf8(interpreter).ok()?)
+                std::process::Command::new(interpreter)
                     .arg("--disable-gems")
                     .arg(runtime.join(KEPT_PROGRAM))
                     .arg(store)

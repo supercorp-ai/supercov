@@ -16,8 +16,6 @@
 # one that does not compile is left to Ruby to refuse.
 module Supercov
   class Kept
-    NOTES = "compile-"
-
     # `notes` is the directory the run reads what to compile from.
     def initialize(directory, notes, crc32)
       @directory = directory
@@ -52,10 +50,12 @@ module Supercov
     def close(plan)
       return if @missing.empty? || @pid != Process.pid
 
-      name = "#{NOTES}#{Process.pid}-#{Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)}"
+      name = "#{Process.pid}-#{Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)}"
+      # Written whole, then named so that it is read.
+      part = File.join(@notes, "noting-#{name}")
       note = "#{RbConfig.ruby}\n".b << Marshal.dump([::RUBY_DESCRIPTION, plan, @missing])
-      File.binwrite(File.join(@notes, "#{name}.part"), note)
-      File.rename(File.join(@notes, "#{name}.part"), File.join(@notes, name))
+      File.binwrite(part, note)
+      File.rename(part, File.join(@notes, "compile-#{name}"))
     rescue StandardError
       nil
     end

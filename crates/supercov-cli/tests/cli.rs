@@ -15583,6 +15583,7 @@ fn imports_that_cannot_add_anything_are_refused() {
 /// and gems too, and the program cannot tell: the suite prints what it prints
 /// without Supercov on the first run and on the next, warnings, highlighted
 /// errors and refused files included, and an edit is measured.
+#[cfg(unix)]
 #[test]
 fn a_ruby_run_loads_what_the_last_one_compiled_and_nothing_else_changes() {
     let Some(ruby) = ruby() else {
