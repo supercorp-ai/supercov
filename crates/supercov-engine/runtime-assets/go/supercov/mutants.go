@@ -41,10 +41,10 @@ func Cmp[T cmp.Ordered](id uint32, op uint8, x, y T) bool {
 // record ORs `seen` into slot `id`, losing nothing to another goroutine's
 // store into it.
 func record(id uint32, seen uint32) {
-	if int(id) >= len(hits) {
+	if int(id) >= len(Hits) {
 		return
 	}
-	slot := &hits[id]
+	slot := &Hits[id]
 	for {
 		old := atomic.LoadUint32(slot)
 		if old&seen == seen || atomic.CompareAndSwapUint32(slot, old, old|seen) {

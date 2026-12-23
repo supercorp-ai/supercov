@@ -32,7 +32,7 @@ use crate::{
     frontend_protocol::validate_frontend_report_request,
     go_instrumenter::{RUNTIME_ALIAS, RUNTIME_IMPORT, rewrite},
     go_project::{PreparedGoProject, go_integrity_inputs, module_path},
-    go_test_harness::{instrument_test_file, probe_array_file, synthesized_harness},
+    go_test_harness::{instrument_test_file, probe_size_file, synthesized_harness},
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
@@ -65,22 +65,25 @@ const RUNTIME_VALUES_SOURCE: &str = include_str!("../runtime-assets/go/supercov/
 const RUNTIME_STRONG_SOURCE: &str = include_str!("../runtime-assets/go/supercov/strong.go");
 /// Weak mutation's value probes, behind `go1.21`.
 const RUNTIME_MUTANTS_SOURCE: &str = include_str!("../runtime-assets/go/supercov/mutants.go");
+const RUNTIME_SIZE_SOURCE: &str = include_str!("../runtime-assets/go/supercov/size.go");
 
 /// The runtime package's directory in a module's copy.
 pub(crate) const RUNTIME_DIRECTORY_NAME: &str = RUNTIME_DIRECTORY;
 
 /// The runtime package's files, by name.
-pub(crate) fn runtime_files() -> [(&'static str, &'static str); 4] {
+pub(crate) fn runtime_files() -> [(&'static str, &'static str); 5] {
     [
         ("supercov.go", RUNTIME_SOURCE),
         ("values.go", RUNTIME_VALUES_SOURCE),
         ("strong.go", RUNTIME_STRONG_SOURCE),
         ("mutants.go", RUNTIME_MUTANTS_SOURCE),
+        (SIZE_FILE, RUNTIME_SIZE_SOURCE),
     ]
 }
 
-/// The generated file that declares a package's probe array.
-const PROBE_FILE: &str = "supercov_probes.go";
+/// The runtime's file that says how many probes its array holds, written for
+/// each module.
+const SIZE_FILE: &str = "size.go";
 
 /// The generated file that arms the runtime and binds each test.
 const HARNESS_FILE: &str = "supercov_generated_test.go";
@@ -349,6 +352,14 @@ fn instrument_sources(
         members.into_iter().collect::<Vec<_>>()
     };
     let mut runtimes: Vec<(String, String)> = Vec::new();
+    // Probe ids are handed out across the whole module, so every package's
+    // probes are indices into one array.
+    let probe_count = project
+        .probes
+        .keys()
+        .max()
+        .map_or(0, |highest| *highest as usize + 1);
+    let size = probe_size_file(probe_count);
     // The root at least.
     directories.iter().try_for_each(|directory| -> Result<(), String> {
         let at = workspace.join(directory);
@@ -360,6 +371,7 @@ fn instrument_sources(
         })?;
         runtime_files().into_iter().try_for_each(|(name, contents)| {
             // fault-site: go-run.instrument-sources.write-1
+            let contents = if name == SIZE_FILE { size.as_str() } else { contents };
             write(&at.join(RUNTIME_DIRECTORY).join(name), contents)
         })?;
         runtimes.push((directory.clone(), format!("{module}/{RUNTIME_DIRECTORY}")));
@@ -370,25 +382,15 @@ fn instrument_sources(
     let mut sources = InstrumentedSources {
         project,
         runtimes,
-        probe_count: 0,
+        probe_count,
         source_packages: BTreeMap::new(),
     };
 
-    // Probe ids are handed out across the whole module, so every package
-    // reserves the same total: a probe from one package is the same index in
-    // the binary that links it as a dependency.
-    sources.probe_count = sources
-        .project
-        .probes
-        .keys()
-        .max()
-        .map_or(0, |highest| *highest as usize + 1);
-
-    // A directory's probe file joins the package most of its files declare:
-    // one behind a constraint the build leaves out can name another (`package
-    // main` for a tool), and a probe file in that package stops the real one
+    // A directory's package is the one most of its files declare: one behind
+    // a constraint the build leaves out can name another (`package main` for
+    // a tool), and a generated file in that package stops the real one
     // compiling. Its tests vote too, an external `p_test` for `p`, since they
-    // are built with the package the probe file has to join.
+    // are built with the package a generated file has to join.
     let mut declared: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for relative in &sources.project.files.tests {
         if let Some(name) = package_name(&read(&project_root.join(relative))?) {
@@ -449,18 +451,6 @@ fn instrument_sources(
             (directory, counts.swap_remove(best).1)
         })
         .collect();
-    for (directory, package) in &source_packages {
-        // fault-site: go-run.instrument-sources.write-3
-        write(
-            &workspace.join(directory).join(PROBE_FILE),
-            &probe_array_file(
-                package,
-                RUNTIME_ALIAS,
-                sources.import_for(&format!("{directory}/x.go")),
-                sources.probe_count,
-            ),
-        )?;
-    }
     sources.source_packages = source_packages;
     Ok(sources)
 }
@@ -1744,8 +1734,9 @@ mod tests {
         write(&root.join("none/n_test.go"), "// nothing here\n").unwrap();
         let instrumented =
             instrument_workspace(&root, &root, &root.join("evidence"), false, None, "").unwrap();
-        let probes = fs::read_to_string(root.join("lib").join(PROBE_FILE)).unwrap();
-        assert!(probes.contains("package lib\n"), "{probes}");
+        let size = root.join(RUNTIME_DIRECTORY).join(SIZE_FILE);
+        let size = fs::read_to_string(size).unwrap();
+        assert!(size.contains("const size = 1024\n"), "{size}");
         let harness = fs::read_to_string(root.join(HARNESS_FILE)).unwrap();
         assert!(harness.contains("package m_test\n"), "{harness}");
         assert!(!root.join("none").join(HARNESS_FILE).exists());

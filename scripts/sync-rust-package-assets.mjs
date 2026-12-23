@@ -118,6 +118,7 @@ const mappings = [
     "supercov/values.go",
     "supercov/strong.go",
     "supercov/mutants.go",
+    "supercov/size.go",
     "mutants/main.go",
     "mutants/go.mod",
   ]),

@@ -23261,10 +23261,7 @@ fn a_browser_suite_whose_servers_cannot_be_prepared_says_so() {
             "fs.create_dir_all#go-run.instrument-sources.write-2",
             "go-run.instrument-sources.write-2",
         ),
-        (
-            "fs.create_dir_all#go-run.instrument-sources.write-3",
-            "go-run.instrument-sources.write-3",
-        ),
+        ("go-run.instrument-sources.write-3",),
     ] {
         let project = Project::cart("browser-servers");
         project.write(".gitignore", "out/\nnode_modules/\n");
@@ -40696,7 +40693,7 @@ fn a_go_lines_run_answers_as_a_full_run() {
         .find(|path| path.ends_with("kinds.go"))
         .map(|path| std::fs::read_to_string(path).unwrap())
         .expect("the run's copy");
-    assert!(copy.contains("__supercovHits["), "{copy}");
+    assert!(copy.contains("__supercov.Hits["), "{copy}");
     assert!(!copy.contains("__supercov.B"), "{copy}");
 }
 

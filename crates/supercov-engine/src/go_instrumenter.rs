@@ -698,10 +698,11 @@ impl<'a> Collector<'a> {
             PointKind::Statement => node.start_byte(),
         };
         let probe = self.probe(target, at);
-        // A direct store into the array this package already holds, not a call
-        // that would have to find it first. This is the shape Go's own cover
-        // tool and JaCoCo both settled on: one move instruction.
-        self.call_before(at, format!("{HITS_VARIABLE}[{probe}] = 2"));
+        // A direct store into an array of a constant size, not a call that
+        // would have to find it first: one move instruction, and no bounds
+        // check to compile.
+        let alias = self.alias;
+        self.call_before(at, format!("{alias}.{HITS_VARIABLE}[{probe}] = 2"));
         self.points.push(PointMeta {
             id,
             kind,
@@ -1503,9 +1504,9 @@ pub fn build_go_obligations(
 /// collide with an identifier a project already uses.
 pub const RUNTIME_ALIAS: &str = "__supercov";
 
-/// The package-level array every probe stores into. Declared once per package
-/// by a generated file, so a probe is an array index rather than a call.
-pub const HITS_VARIABLE: &str = "__supercovHits";
+/// The runtime's array every probe stores into, so a probe is a store at a
+/// constant index rather than a call.
+pub const HITS_VARIABLE: &str = "Hits";
 
 /// The module path the rewritten source imports the runtime from.
 pub const RUNTIME_IMPORT: &str = "github.com/supercorp-ai/supercov/runtime/go/supercov";
@@ -1649,9 +1650,7 @@ pub(crate) fn build_go_obligations_in(
     }
     *next_decision += collector.widths.len() as u32;
     let mut edits = collector.edits;
-    // The import is only needed by files that call the runtime — decisions and
-    // branches do, a file of plain statements does not, and Go rejects an
-    // unused import.
+    // Only for a file that has a probe: Go rejects an unused import.
     let calls_runtime = edits
         .iter()
         .any(|edit| edit.text.contains(&format!("{alias}.")));
