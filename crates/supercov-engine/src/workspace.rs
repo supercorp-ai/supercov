@@ -2034,6 +2034,7 @@ pub fn sync_outputs_of(
         let to = root.join(relative);
         // A name in the project, never the project itself: validated above.
         let parent = to.parent().expect("a destination in the project");
+        // fault-site: workspace.bring-back.create-dir-all
         fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
         match naming_the_project(&from, &places)? {
             Some(text) => {
@@ -2223,6 +2224,7 @@ pub fn mirror_git_repository(root: &Path, workspace: &Path) -> Result<(), String
         git(workspace, &["read-tree", "HEAD"])?;
         // Supercov's own directories are not the command's untracked files.
         let exclude = target.join("info/exclude");
+        // fault-site: workspace.repository-info.create-dir-all
         fs::create_dir_all(target.join("info")).map_err(|error| error.to_string())?;
         let mut patterns = fs::read_to_string(&exclude).unwrap_or_default();
         patterns.push_str("\n.supercov/\n");
