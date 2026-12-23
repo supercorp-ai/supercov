@@ -543,22 +543,56 @@ fn stable_id(prefix: &str, values: &[&str]) -> String {
 }
 
 /// The obligation each probe answers for, by id.
-fn obligations(probes: &BTreeMap<u64, GoProbe>) -> BTreeMap<u32, String> {
-    probes
+struct Obligations {
+    /// Every obligation, sorted.
+    ids: Vec<String>,
+    /// Each probe's obligation, by its place among them. A test names what
+    /// it reached in order: sorting places is quicker than sorting names.
+    of_probe: BTreeMap<u32, usize>,
+}
+
+impl Obligations {
+    fn reached<'p>(&self, probes: impl Iterator<Item = &'p u32>) -> Vec<String> {
+        let mut places = probes
+            .filter_map(|probe| self.of_probe.get(probe).copied())
+            .collect::<Vec<_>>();
+        places.sort_unstable();
+        places.dedup();
+        places
+            .iter()
+            .map(|place| self.ids[*place].clone())
+            .collect()
+    }
+}
+
+fn obligations(probes: &BTreeMap<u64, GoProbe>) -> Obligations {
+    let mut named = probes
         .iter()
         .filter_map(|(id, probe)| {
             let obligation = match &probe.target {
-                GoProbeTarget::Statement { id } | GoProbeTarget::Function { id } => id.clone(),
-                GoProbeTarget::Alternative { alternative, .. } => alternative.clone(),
+                GoProbeTarget::Statement { id } | GoProbeTarget::Function { id } => id,
+                GoProbeTarget::Alternative { alternative, .. } => alternative,
                 GoProbeTarget::Comparison { .. }
                 | GoProbeTarget::Operation { .. }
                 | GoProbeTarget::End { .. } => {
                     return None;
                 }
             };
-            Some((*id as u32, obligation))
+            Some((obligation, *id as u32))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    named.sort_unstable();
+    let mut ids = Vec::<String>::new();
+    let of_probe = named
+        .into_iter()
+        .map(|(obligation, probe)| {
+            if ids.last() != Some(obligation) {
+                ids.push(obligation.clone());
+            }
+            (probe, ids.len() - 1)
+        })
+        .collect();
+    Obligations { ids, of_probe }
 }
 
 /// Each value probe's site, by probe id, and whether it is an operation's.
@@ -604,18 +638,13 @@ fn relations(bits: u32) -> Vec<String> {
 fn snapshot(
     evidence: &OwnedTestEvidence,
     manifest: &CoverageManifest,
-    by_probe: &BTreeMap<u32, String>,
+    obligations: &Obligations,
     sites: &BTreeMap<u32, (String, bool)>,
     phase: &str,
 ) -> RuntimeSnapshot {
     // The whole snapshot is one phase's, so it names the phase instead of
     // writing an event per hit and per vector: the analysis reads it exactly
     // as those events, and they were most of an owned run's evidence.
-    let hits = evidence
-        .probes
-        .keys()
-        .filter_map(|probe| by_probe.get(probe).cloned())
-        .collect::<BTreeSet<_>>();
     let mut by_decision: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
     for vector in &evidence.vectors {
         by_decision
@@ -623,17 +652,17 @@ fn snapshot(
             .or_default()
             .push(vector.key);
     }
-    let mut decisions = Vec::new();
-    for (index, meta) in manifest.decisions.iter().enumerate() {
-        let Some(keys) = by_decision.get(&(index as u32)) else {
-            continue;
-        };
-        let width = meta.conditions.len() as u8;
-        decisions.push(DecisionSnapshot {
-            id: meta.id.clone(),
-            vectors: keys.iter().map(|key| unpack_vector(*key, width)).collect(),
-        });
-    }
+    let decisions = by_decision
+        .into_iter()
+        .filter_map(|(index, keys)| {
+            let meta = manifest.decisions.get(index as usize)?;
+            let width = meta.conditions.len() as u8;
+            Some(DecisionSnapshot {
+                id: meta.id.clone(),
+                vectors: keys.iter().map(|key| unpack_vector(*key, width)).collect(),
+            })
+        })
+        .collect();
     let comparisons = evidence
         .probes
         .iter()
@@ -651,7 +680,7 @@ fn snapshot(
         .collect();
     RuntimeSnapshot {
         decisions,
-        hits: hits.into_iter().collect(),
+        hits: obligations.reached(evidence.probes.keys()),
         events: Vec::new(),
         logicals: Vec::new(),
         comparisons,
@@ -676,6 +705,16 @@ impl OwnedFrontendRun {
                 .expect("an owned frontend always declares a coverage model"),
         )
         .expect("owned coverage models are contract-valid");
+        // The two that grow with the project, side by side.
+        let (manifest, results) = crate::threads::both(
+            || serde_json::to_vec(&self.request.manifest).expect("plain data serializes"),
+            || {
+                crate::evidence_archive::test_result_entries(
+                    &self.request.manifest,
+                    &self.request.raw_results,
+                )
+            },
+        );
         let mut entries = vec![
             EvidenceArchiveEntry {
                 path: "coverage-model.json".into(),
@@ -687,14 +726,10 @@ impl OwnedFrontendRun {
             },
             EvidenceArchiveEntry {
                 path: "manifest.json".into(),
-                contents: serde_json::to_vec(&self.request.manifest)
-                    .expect("plain data serializes"),
+                contents: manifest,
             },
         ];
-        entries.extend(crate::evidence_archive::test_result_entries(
-            &self.request.manifest,
-            &self.request.raw_results,
-        ));
+        entries.extend(results);
         entries
     }
 }

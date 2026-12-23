@@ -356,10 +356,74 @@ pub(crate) fn unparseable_limitation(file: &str, reason: &str) -> serde_json::Va
     })
 }
 
+/// A project's sources instrumented before its copy was made, and what each
+/// was made from.
+pub(crate) type Early = crate::threads::Thread<(Vec<(String, String)>, crate::go_kept::Project)>;
+
+/// Begin instrumenting `project`'s sources beside the rest of a run's
+/// preparation, from the project's own files: its copy holds the same ones.
+/// Where it does not -- one was edited meanwhile, or named roots measure
+/// others -- what was made from each differs, and it is not used. Not begun
+/// for a run that lists its mutants, whose probes need the type checker.
+pub(crate) fn instrument_early(project: &Path, files: &GoFiles) -> Option<Early> {
+    if crate::go_run::mutants_requested() {
+        return None;
+    }
+    let project = project.to_owned();
+    let mut files = files.sources.clone();
+    files.retain(|file| !example_program(file));
+    Some(crate::threads::spawn(move || {
+        crate::fault::aside(|| {
+            let texts = texts_of(&project, &files);
+            let sources = sources_of(&project, &files, &texts);
+            let instrumented = crate::go_kept::instrument(&sources, Some(&project), None);
+            (made_from_each(&sources), instrumented)
+        })
+    }))
+}
+
+fn texts_of(root: &Path, files: &[String]) -> Vec<Option<String>> {
+    files
+        .iter()
+        .map(|relative| crate::fault_fs::read_to_string(root.join(relative)).ok())
+        .collect()
+}
+
+/// Each file that is text, and the Go it is compiled as. Weak mutation's
+/// value probes, where the run lists its mutants, have one compiled as Go
+/// 1.21 at least, whose inference of untyped operands their generic call
+/// leans on.
+fn sources_of<'a>(
+    root: &Path,
+    files: &'a [String],
+    texts: &'a [Option<String>],
+) -> Vec<crate::go_kept::Source<'a>> {
+    files
+        .iter()
+        .zip(texts)
+        .filter_map(|(file, text)| {
+            let text = text.as_deref()?;
+            Some(crate::go_kept::Source {
+                file,
+                text,
+                language: language_minor(root, file, text),
+            })
+        })
+        .collect()
+}
+
+fn made_from_each(sources: &[crate::go_kept::Source<'_>]) -> Vec<(String, String)> {
+    sources
+        .iter()
+        .map(|source| (source.file.to_owned(), crate::go_kept::made_from(source)))
+        .collect()
+}
+
 /// `root`'s sources, those of `files` found in it, measured; `project` is
 /// where the run's caches are (the project the workspace `root` is a copy
 /// of), and `tags` the build tags the command builds with. `keep` where a
-/// later run of the project reads what this one instrumented.
+/// later run of the project reads what this one instrumented, and `early`
+/// what [`instrument_early`] began.
 pub(crate) fn prepare_go_project(
     root: &Path,
     project: &Path,
@@ -367,6 +431,7 @@ pub(crate) fn prepare_go_project(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     tags: &str,
     keep: bool,
+    early: Option<Early>,
 ) -> Result<PreparedGoProject, String> {
     match roots {
         Some(roots) => {
@@ -415,32 +480,20 @@ pub(crate) fn prepare_go_project(
     let facts = requested.then(|| {
         crate::go_strong::site_facts(root, project, &files.sources, tags).unwrap_or_default()
     });
-    let texts = files
-        .sources
-        .iter()
-        .map(|relative| crate::fault_fs::read_to_string(root.join(relative)).ok())
-        .collect::<Vec<_>>();
-    // Weak mutation's value probes, where the run lists its mutants: a file
-    // that has one is compiled as Go 1.21 at least, whose inference of
-    // untyped operands the probe's generic call leans on.
-    let sources = files
-        .sources
-        .iter()
-        .zip(&texts)
-        .filter_map(|(file, text)| {
-            let text = text.as_deref()?;
-            Some(crate::go_kept::Source {
-                file,
-                text,
-                language: language_minor(root, file, text),
-            })
-        })
-        .collect::<Vec<_>>();
+    let texts = texts_of(root, &files.sources);
+    let sources = sources_of(root, &files.sources, &texts);
     let crate::go_kept::Project {
         files: numbered,
         sizes,
         keep,
-    } = crate::go_kept::instrument(&sources, keep.then_some(project), facts.as_ref());
+    } = early
+        .and_then(|early| {
+            let (made_from, instrumented) = early.join().unwrap_or_else(crate::threads::rethrow);
+            (made_from == made_from_each(&sources)).then_some(instrumented)
+        })
+        .unwrap_or_else(|| {
+            crate::go_kept::instrument(&sources, keep.then_some(project), facts.as_ref())
+        });
     let mut decision_slots = Vec::new();
     // A slot no file has is a decision of one condition nothing evaluates.
     let mut decision_widths = vec![1; sizes.decisions as usize];
@@ -756,6 +809,7 @@ mod tests {
             Some(&explicit_roots(&root, &["app.go"])),
             "",
             false,
+            None,
         )
         .unwrap();
         assert_eq!(project.files.sources, ["app.go"], "{:?}", project.files);
@@ -825,6 +879,7 @@ mod tests {
             None,
             "",
             false,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -873,6 +928,7 @@ mod tests {
             Some(&explicit_roots(&root, &["examples"])),
             "",
             false,
+            None,
         )
         .unwrap();
         assert_eq!(named.files.sources, ["examples/echo/main.go"]);
@@ -931,6 +987,39 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// What was instrumented before the copy was made is the copy's, unless
+    /// a file changed between the two.
+    #[test]
+    fn sources_instrumented_early_are_used_where_the_copy_holds_the_same() {
+        let root = fixture("early");
+        write(&root, "go.mod", "module example.com/app\n\ngo 1.22\n");
+        let function = "package app\n\nfunc F(a int) int {\n\treturn a\n}\n";
+        write(&root, "app.go", function);
+        write(
+            &root,
+            "examples/main.go",
+            "package main\n\nfunc main() {}\n",
+        );
+        let files = discover_go_files(&root).unwrap();
+        let prepared =
+            |early| prepare_go_project(&root, &root, files.clone(), None, "", true, early).unwrap();
+        let begun = || instrument_early(&root, &files).unwrap();
+        assert_eq!(prepared(Some(begun())), prepared(None));
+        let early = begun();
+        while !early.is_finished() {
+            std::thread::yield_now();
+        }
+        write(
+            &root,
+            "app.go",
+            &function.replace("return a", "return a + 1"),
+        );
+        let edited = prepared(Some(early));
+        assert!(edited.instrumented[0].1.contains("return a + 1"));
+        assert_eq!(edited, prepared(None));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_file_that_does_not_parse_is_reported_rather_than_skipped() {
         // A hole in the denominator that nobody is told about is a wrong
@@ -952,6 +1041,7 @@ mod tests {
             None,
             "",
             false,
+            None,
         )
         .unwrap();
         assert_eq!(project.unparseable.len(), 1);
@@ -993,7 +1083,8 @@ mod tests {
                 discover_go_files(&root).unwrap(),
                 None,
                 "",
-                false
+                false,
+                None
             )
             .is_err()
         );
