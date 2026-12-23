@@ -287,6 +287,26 @@ pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) 
     }
 }
 
+/// Gives each vector its decision's place in the manifest, for a runtime that
+/// indexes decisions by slot: `slots` holds the slot of each, in the
+/// manifest's order.
+pub fn order_decisions(evidence: &mut OwnedEvidence, slots: &[u32]) {
+    let places = slots
+        .iter()
+        .zip(0_u32..)
+        .map(|(slot, place)| (*slot, place))
+        .collect::<BTreeMap<_, _>>();
+    for test in &mut evidence.tests {
+        test.vectors.retain_mut(|vector| {
+            let place = places.get(&vector.decision);
+            place.is_some_and(|place| {
+                vector.decision = *place;
+                true
+            })
+        });
+    }
+}
+
 /// What a branch arm's probe holds once it ran.
 const ARM_TAKEN: u32 = 2;
 
@@ -993,6 +1013,20 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vectors_are_given_their_decisions_place_in_the_manifest() {
+        let vector = |decision| PackedVector { decision, key: 5 };
+        let mut evidence = OwnedEvidence {
+            tests: vec![OwnedTestEvidence {
+                vectors: vec![vector(9), vector(3), vector(4)],
+                ..OwnedTestEvidence::default()
+            }],
+            ..OwnedEvidence::default()
+        };
+        order_decisions(&mut evidence, &[3, 9]);
+        assert_eq!(evidence.tests[0].vectors, [vector(1), vector(0)]);
+    }
+
     #[test]
     fn an_end_reached_is_its_vector_and_the_arm_it_took() {
         let probe = |id, target| (id, GoProbe { id, target, at: 0 });

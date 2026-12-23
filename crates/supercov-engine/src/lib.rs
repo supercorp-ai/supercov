@@ -40,6 +40,7 @@ pub mod fault_process;
 pub mod frontend_detection;
 pub mod frontend_protocol;
 pub mod go_instrumenter;
+mod go_kept;
 pub mod go_mutants;
 pub mod go_project;
 pub mod go_run;

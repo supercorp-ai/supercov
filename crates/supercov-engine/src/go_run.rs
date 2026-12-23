@@ -339,9 +339,10 @@ fn instrument_sources(
     files: crate::go_project::GoFiles,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     tags: &str,
+    keep: bool,
 ) -> Result<InstrumentedSources, String> {
     let project =
-        crate::go_project::prepare_go_project(workspace, project_root, files, roots, tags)?;
+        crate::go_project::prepare_go_project(workspace, project_root, files, roots, tags, keep)?;
 
     // A go.work repository has several modules and no module at its root, so
     // each gets a runtime of its own: an import is resolved against the module
@@ -355,11 +356,7 @@ fn instrument_sources(
     let mut runtimes: Vec<(String, String)> = Vec::new();
     // Probe ids are handed out across the whole module, so every package's
     // probes are indices into one array.
-    let probe_count = project
-        .probes
-        .keys()
-        .max()
-        .map_or(0, |highest| *highest as usize + 1);
+    let probe_count = project.probe_slots;
     let size = probe_size_file(probe_count);
     // The root at least.
     directories.iter().try_for_each(|directory| -> Result<(), String> {
@@ -497,7 +494,7 @@ fn instrument_workspace(
     };
     let (instrumented_sources, mut instrumented_tests) = std::thread::scope(|scope| {
         let tests = crate::threads::spawn_scoped(scope, instrument_tests);
-        let instrumented = instrument_sources(project_root, workspace, files, roots, tags);
+        let instrumented = instrument_sources(project_root, workspace, files, roots, tags, true);
         let tests = tests.join().unwrap_or_else(crate::threads::rethrow);
         (instrumented, tests)
     });
@@ -892,7 +889,7 @@ pub fn run_direct_go(
             &root, &workspace, &ambient,
         )
         .map_err(|error| error.to_string())?;
-        let instrumented = instrument_workspace(
+        let mut instrumented = instrument_workspace(
             &root,
             &workspace,
             &evidence_directory,
@@ -1025,6 +1022,11 @@ pub fn run_direct_go(
             .map_err(|error| error.to_string())?;
         let source_inputs = source_inputs.manifest_beside_tests(&root);
         crate::lifecycle::sweep_replaced_beside_tests(&root);
+        // Waited for where the run ends, however it does.
+        let _kept = instrumented.project.keep.take().map(|data| {
+            let root = root.clone();
+            crate::threads::spawn(move || crate::go_kept::write(&root, &data))
+        });
         let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
             .map_err(|error| error.to_string())?;
         let test_command_ms = elapsed_ms(test_started);
@@ -1105,6 +1107,7 @@ pub fn run_direct_go(
         }
         let mut evidence = merge_evidence(parts);
         crate::owned_evidence::read_ends(&mut evidence, &instrumented.project.probes);
+        crate::owned_evidence::order_decisions(&mut evidence, &instrumented.project.decision_slots);
         let unattributed = instrumented
             .packages
             .iter()
@@ -1316,6 +1319,7 @@ impl GoServer {
                 files,
                 roots.as_ref(),
                 &build_tags(root, command),
+                false,
             )
         })?;
         let widths = sources
@@ -1893,6 +1897,7 @@ mod tests {
             crate::go_project::discover_go_files(&root).unwrap(),
             None,
             "",
+            false,
         )
         .unwrap()
         .probes
