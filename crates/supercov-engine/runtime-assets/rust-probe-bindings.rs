@@ -30,7 +30,7 @@ mod __SUPERCOV_MODULE__ {
     __SUPERCOV_BACKEND__
     use self::backend::recorder as native;
     pub use self::native::{DecisionFrame, reached};
-    static COLLECTOR: native::Collector = native::Collector::new(COMPILED);
+    static COLLECTOR: native::Collector = native::Collector::new(COMPILED, __SUPERCOV_STAMP__);
     #[inline(always)]
     pub fn hit(id: u32) { COLLECTOR.hit(id); }
     #[inline(always)]
