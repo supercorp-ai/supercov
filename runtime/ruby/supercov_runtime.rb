@@ -21,6 +21,7 @@ require "coverage"
 # RubyGems loads it, but a process started with `--disable-gems` (test-unit's
 # `assert_separately`) has not: the process record names the interpreter.
 require "rbconfig"
+require_relative "supercov_kept"
 # No `require "json"`: this file loads through RUBYOPT before Bundler sets up,
 # and activating the json default gem here would clash with an application
 # whose Gemfile pins another version. The plan is Ruby's Marshal and the
@@ -37,6 +38,8 @@ module Supercov
   # Set by Supercov's `docker` launcher in a service built from the copy.
   CONTAINER_ENV = "SUPERCOV_CONTAINER"
   SOURCE_ROOT_ENV = "SUPERCOV_RUBY_SOURCE_ROOT"
+  # This runtime's own files.
+  OWN = "#{File.realpath(__dir__)}/"
   # Where compiled files are kept from run to run.
   KEPT_ENV = "SUPERCOV_RUBY_COMPILED"
   DEBUG = !ENV["SUPERCOV_RUBY_DEBUG"].to_s.empty?
@@ -122,167 +125,6 @@ module Supercov
       out << '"'
       out << text.gsub(/["\\\x00-\x1f]/) { |char| ESCAPES[char] || format("\\u%04x", char.ord) }
       out << '"'
-    end
-  end
-
-  module LoadTime
-    module_function
-
-    # Sources are read as bytes; Ruby's default source encoding is UTF-8 and a
-    # magic comment in the file still overrides it when compiling.
-    # The result is UTF-8 whatever the bytes were read as, which is what Ruby
-    # assumes for a file it compiles itself; a magic comment in the source
-    # still wins. Returning the binary string for a file with no insertions
-    # made its literals and regexps ASCII-8BIT under measurement.
-    def apply_edits(source, edits)
-      return source.dup.force_encoding(Encoding::UTF_8) if edits.empty?
-
-      pieces = []
-      cursor = 0
-      edits.each_slice(2) do |offset, text|
-        pieces << source.byteslice(cursor, offset - cursor)
-        pieces << text.b
-        cursor = offset
-      end
-      pieces << source.byteslice(cursor, source.bytesize - cursor)
-      pieces.join.force_encoding(Encoding::UTF_8)
-    end
-  end
-
-  # Ruby compiles every file it loads again in every process: a third of
-  # what a short suite takes. What it compiled is kept from run to run, as
-  # Bootsnap does for a Rails app, and loaded where everything that decides
-  # it is the same: the file's text, compared whole, the probes put into it,
-  # its path, the Ruby and the options it compiles with.
-  #
-  # A file Ruby warned about is never kept, so its warning is printed by
-  # every run, and one that does not compile is left to Ruby to refuse.
-  class Kept
-    def initialize(directory, crc32)
-      @directory = directory
-      @crc32 = crc32
-      @warned = false
-      @watching = false
-      @lock = Mutex.new
-    end
-
-    # The compiled file, `nil` where Ruby is to load it itself. `source` is
-    # the file as it is, `plan` its part of the probe plan (empty for a file
-    # Supercov puts nothing into), and the block compiles it.
-    def load(path, source, plan, quiet: false)
-      return yield if ::RubyVM.keep_script_lines || defined?(::SCRIPT_LINES__)
-
-      meta = meta(path)
-      place = File.join(@directory, format("%08x", @crc32.call(meta)))
-      head = [meta.bytesize, source.bytesize, plan.bytesize].pack("L<3") << meta << source << plan
-      head << ("\0" * (-(head.bytesize + 4) % 16))
-      read(place, head) || compile(place, head, quiet) { yield }
-    end
-
-    private
-
-    # What beside a file's text decides how Ruby compiles it, and whether it
-    # says anything as it does.
-    def meta(path)
-      options = ::RubyVM::InstructionSequence.compile_option
-      categories = ::Warning.respond_to?(:categories) ? ::Warning.categories : %i[deprecated experimental]
-      state = [$VERBOSE, Encoding.default_external.name, *categories.map { |category| ::Warning[category] }]
-      # Compared before anything is written out: the options hardly change.
-      unless @options == options && @state == state
-        @options = options
-        @state = state
-        @told = [::RUBY_DESCRIPTION, options, state].inspect
-      end
-      "#{path}\0#{@told}".b
-    end
-
-    # A kept file is what `keep` wrote whole: its head, the checksum of the
-    # compiled code, and the code.
-    def read(place, head)
-      held = File.binread(place)
-      return nil unless held.start_with?(head)
-
-      code = held.byteslice(head.bytesize + 4, held.bytesize)
-      return nil unless @crc32.call(code) == held.unpack1("L<", offset: head.bytesize)
-
-      ::RubyVM::InstructionSequence.load_from_binary(code)
-    rescue StandardError
-      nil
-    end
-
-    def compile(place, head, quiet)
-      # One file at a time is watched for warnings; another thread's is
-      # compiled and not kept.
-      return quiet ? nil : yield unless @lock.try_lock
-
-      begin
-        watched(place, head, quiet) { yield }
-      ensure
-        @lock.unlock
-      end
-    end
-
-    def watched(place, head, quiet)
-      watch
-      @warned = false
-      @quiet = quiet
-      @thread = Thread.current
-      begin
-        compiled = yield
-      rescue SyntaxError, StandardError
-        raise unless quiet
-
-        return nil
-      ensure
-        warned = @warned
-        @thread = nil
-      end
-      # Ruby compiles it again, and says it itself.
-      return quiet ? nil : compiled if warned
-
-      keep(place, head, compiled)
-      compiled
-    end
-
-    def keep(place, head, compiled)
-      code = compiled.to_binary
-      Dir.mkdir(@directory) unless Dir.exist?(@directory)
-      # Written beside and moved: another process may be reading it.
-      part = "#{place}.#{Process.pid}.#{Thread.current.object_id}"
-      File.binwrite(part, head + [@crc32.call(code)].pack("L<") << code)
-      File.rename(part, place)
-    rescue StandardError
-      # Not kept: a full disk, a read-only project, code Ruby cannot write.
-      nil
-    end
-
-    # Whether Ruby warns as it compiles: seen in `Warning.warn`, which it
-    # calls for each. Put there once something has to be compiled.
-    def watch
-      return if @watching
-
-      @watching = true
-      kept = self
-      ::Warning.singleton_class.prepend(Module.new do
-        define_method(:warn) do |*args, **options|
-          next if kept.warned
-
-          # Ruby gives a category only to a `warn` that takes one: here, to
-          # the program's own.
-          options = {} if ::Warning.method(:warn).super_method.arity == 1
-          super(*args, **options)
-        end
-      end)
-    end
-
-    public
-
-    # Notes a warning given as this thread compiles; whether to hold it.
-    def warned
-      return false unless @thread == Thread.current
-
-      @warned = true
-      @quiet
     end
   end
 
@@ -492,7 +334,7 @@ module Supercov
       @compiled = {}
       kept = ENV[KEPT_ENV].to_s
       checksum = Transport.crc32 unless kept.empty? || @in_container
-      @kept = Kept.new(kept, checksum) if checksum
+      @kept = Kept.new(kept, File.dirname(plan_path), checksum) if checksum
       @unprobed_lines = {}
       @unprobed_files = {}
       @lines_by_file = {}
@@ -589,6 +431,8 @@ module Supercov
       File.binread(@plan_path, size, @file_plans_at + offset)
     end
 
+    def file_plan_at(file) = @file_plans_at + @files[file].first.first
+
     def read_plan(text)
       plan = Marshal.load(text) # rubocop:disable Security/MarshalLoad
       # Numbered by line or by probe: written as pairs, a Hash's keys being
@@ -640,9 +484,10 @@ module Supercov
 
       @probes.merge!(plan["values"]) if plan["values"]
       left_to_coverage(absolute, plan["unprobed"]) if plan["unprobed"]
-      compile = -> { RubyVM::InstructionSequence.compile(LoadTime.apply_edits(source, edits), path, path, 1) }
-      # Ruby's Coverage reads the lines left to it from a file compiled here.
-      iseq = @kept && !plan["unprobed"] && !SharedCoverage.program? ? @kept.load(path, source, text, &compile) : compile.call
+      # Ruby's Coverage reads the lines left to it, and a program its own, only
+      # from a file compiled here.
+      iseq = @kept.load(path, source, text, file_plan_at(file)) if @kept && !plan["unprobed"] && !SharedCoverage.program?
+      iseq ||= RubyVM::InstructionSequence.compile(LoadTime.apply_edits(source, edits), path, path, 1)
       @compiled[absolute] = true
       iseq
     rescue SyntaxError, StandardError => error
@@ -663,16 +508,10 @@ module Supercov
       return nil if @kept.nil? || SharedCoverage.program? || !Loader.kept_here?
 
       absolute = realpath(path)
-      return nil if absolute.nil? || @planned.key?(absolute)
+      # The runtime is at another place each run.
+      return nil if absolute.nil? || @planned.key?(absolute) || absolute.start_with?(OWN)
 
-      source = File.binread(path)
-      @kept.load(path, source, "", quiet: true) do
-        compiled = RubyVM::InstructionSequence.compile_file(path)
-        # Written to since: what was compiled may not be what was read.
-        raise IOError, "#{path} changed" unless File.binread(path) == source
-
-        compiled
-      end
+      @kept.load(path, File.binread(path))
     rescue StandardError
       nil
     end
@@ -1712,6 +1551,7 @@ module Supercov
         @sheets.keys.each { |context| flush_keys(context) }
         collect_stdlib(@context, final: true)
         @closed = true
+        @kept&.close(@plan_path)
         record("t" => "exit", "at" => now_ms)
         @transport&.close
         @worker == "main" && @saw_file && !@matched_file

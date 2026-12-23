@@ -32,6 +32,17 @@ use crate::fault_process::Launch as _;
 /// the tool and its arguments.
 pub const TOOL_COMMAND: &str = "__go-tool";
 
+/// Whether an earlier run of this checkout made `store`; made for the next
+/// one where none did. Keeping takes time that only a later run gets back, and
+/// a CI job that checks the project out afresh has none.
+pub(crate) fn ran_before(store: &Path) -> bool {
+    let made = store.is_dir();
+    if !made {
+        let _ = fs::create_dir_all(store);
+    }
+    made
+}
+
 /// What a run does with the outputs kept.
 ///
 /// Giving them where part of the project compiles again can cost more than
@@ -57,7 +68,7 @@ impl Kept {
         let same = fs::read_to_string(&note).is_ok_and(|last| last == inputs);
         if !same {
             // Without the note the next run keeps again.
-            let _ = fs::create_dir_all(store).and_then(|()| fs::write(&note, inputs));
+            let _ = fs::write(&note, inputs);
         }
         let places = std::thread::available_parallelism().map_or(1, usize::from);
         if same || packages * 2 <= places {
@@ -578,6 +589,8 @@ mod tests {
         let root = temporary("inputs");
         let store = root.join("cache/go-tools");
         let many = std::thread::available_parallelism().map_or(1, usize::from);
+        assert!(!ran_before(&store));
+        assert!(ran_before(&store));
         assert_eq!(Kept::for_run(&store, "a", many), Kept::Keep);
         assert_eq!(Kept::for_run(&store, "a", many), Kept::Give);
         assert_eq!(Kept::for_run(&store, "b", many), Kept::Keep);

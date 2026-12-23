@@ -971,7 +971,10 @@ pub fn run_direct_go(
         let command = crate::go_tools::with_kept_tools(
             &request.command,
             std::env::var("GOFLAGS").ok().as_deref(),
-            request.program.as_deref(),
+            request
+                .program
+                .as_deref()
+                .filter(|_| crate::go_tools::ran_before(&kept_tools)),
             &kept_tools,
             crate::go_tools::Kept::for_run(
                 &kept_tools,

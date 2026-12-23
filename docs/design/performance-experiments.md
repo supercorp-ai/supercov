@@ -69,6 +69,8 @@ Where the time goes:
 
 | Tried | Result | Kept? |
 |---|---|---|
+| Load the files an earlier run compiled (`supercov_kept.rb`), gems and tests too | liquid 477 → 421 ms (SimpleCov 465, plain 295), evidence byte-identical; the run that keeps them takes about 100 ms more, so a checkout's first run does not | Kept |
+| The same, written out by the measured process | Ruby 3.4+ refuses to write out what it compiles with Coverage on, and the program's `Warning.warn` had to be watched | Dropped for a program of its own after the tests |
 | Decisions recorded once per test, no allocation per condition (#367) | rack 2.25× → 1.98× | Kept |
 | Batch decision records | A test whose process ended mid-test lost its decisions | Dropped (inexact) |
 
