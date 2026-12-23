@@ -1,1 +1,0 @@
-- A Go run instruments its sources while its copy of the project is made, instead of after, and does less work once the tests have ended.

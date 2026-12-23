@@ -127,7 +127,7 @@ impl Instrumented {
     }
 }
 
-pub(crate) fn made_from(source: &Source<'_>) -> String {
+fn made_from(source: &Source<'_>) -> String {
     let mut digest = Sha256::new();
     digest.update(source.language.to_le_bytes());
     digest.update(source.text.as_bytes());

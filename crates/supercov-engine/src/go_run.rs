@@ -340,17 +340,9 @@ fn instrument_sources(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     tags: &str,
     keep: bool,
-    early: Option<crate::go_project::Early>,
 ) -> Result<InstrumentedSources, String> {
-    let project = crate::go_project::prepare_go_project(
-        workspace,
-        project_root,
-        files,
-        roots,
-        tags,
-        keep,
-        early,
-    )?;
+    let project =
+        crate::go_project::prepare_go_project(workspace, project_root, files, roots, tags, keep)?;
 
     // A go.work repository has several modules and no module at its root, so
     // each gets a runtime of its own: an import is resolved against the module
@@ -468,7 +460,6 @@ fn instrument_workspace(
     serialised: bool,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     tags: &str,
-    early: Option<crate::go_project::Early>,
 ) -> Result<InstrumentedWorkspace, String> {
     let files = crate::go_project::discover_go_files(workspace)?;
     // Each test file's text is instrumented on its own, so all of them are
@@ -503,8 +494,7 @@ fn instrument_workspace(
     };
     let (instrumented_sources, mut instrumented_tests) = std::thread::scope(|scope| {
         let tests = crate::threads::spawn_scoped(scope, instrument_tests);
-        let instrumented =
-            instrument_sources(project_root, workspace, files, roots, tags, true, early);
+        let instrumented = instrument_sources(project_root, workspace, files, roots, tags, true);
         let tests = tests.join().unwrap_or_else(crate::threads::rethrow);
         (instrumented, tests)
     });
@@ -871,10 +861,6 @@ pub fn run_direct_go(
             &mut integrity_inputs.execution_configuration,
             source_roots.as_deref(),
         );
-        let early = source_roots
-            .is_none()
-            .then(|| crate::go_project::instrument_early(&root, &files))
-            .flatten();
         let source_inputs =
             crate::source_capture::capture(&root, "go", integrity_inputs.assertion_paths())?;
         let integrity = create_explicit_run_integrity(
@@ -910,7 +896,6 @@ pub fn run_direct_go(
             serialised,
             roots.as_ref(),
             &build_tags(&root, &request.command),
-            early,
         )?;
         let workspace_preparation_ms = elapsed_ms(workspace_started);
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
@@ -1339,7 +1324,6 @@ impl GoServer {
                 roots.as_ref(),
                 &build_tags(root, command),
                 false,
-                None,
             )
         })?;
         let widths = sources
@@ -1768,8 +1752,7 @@ mod tests {
         write(&root.join("none/n.go"), "package none\n\nfunc N() {}\n").unwrap();
         write(&root.join("none/n_test.go"), "// nothing here\n").unwrap();
         let instrumented =
-            instrument_workspace(&root, &root, &root.join("evidence"), false, None, "", None)
-                .unwrap();
+            instrument_workspace(&root, &root, &root.join("evidence"), false, None, "").unwrap();
         let size = root.join(RUNTIME_DIRECTORY).join(SIZE_FILE);
         let size = fs::read_to_string(size).unwrap();
         assert!(size.contains("const size = 1024\n"), "{size}");
@@ -1784,7 +1767,7 @@ mod tests {
         assert_eq!(packages, [".", "lib"]);
         // A workspace that cannot be listed is refused.
         assert!(
-            instrument_workspace(&root, &root.join("gone"), &root, false, None, "", None)
+            instrument_workspace(&root, &root.join("gone"), &root, false, None, "")
                 .is_err_and(|error| error.contains("could not read"))
         );
         fs::remove_dir_all(&root).ok();
@@ -1919,7 +1902,6 @@ mod tests {
             None,
             "",
             false,
-            None,
         )
         .unwrap()
         .probes
