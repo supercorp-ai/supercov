@@ -1,1 +1,0 @@
-- Go files are parsed once when Supercov instruments them, not again to place the runtime's import: the workspace step on cobra takes 71 ms instead of 78 ms and on gin 91 ms instead of 98 ms, with byte-identical instrumented files.

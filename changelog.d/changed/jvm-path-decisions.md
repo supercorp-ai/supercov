@@ -1,1 +1,0 @@
-- Java: a decision whose conditions are each reached one way only (`a && b && c`, `a || b && c`) now records its condition vector as a constant chosen by the path it took, instead of through a call per condition. java-diff-utils' Myers test runs in 13 s under Supercov instead of 22 s (6 s without); the vectors recorded are the same.

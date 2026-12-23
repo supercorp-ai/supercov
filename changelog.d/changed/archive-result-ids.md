@@ -1,1 +1,0 @@
-- Python, Ruby, Go, Java, Kotlin and Rust: a run's evidence archive names each obligation once, several times smaller on suites of many tests, and is written and read faster.

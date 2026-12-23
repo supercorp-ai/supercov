@@ -1,1 +1,0 @@
-- Java and Kotlin mutants run in about half the time: a test runs without a mutant only once one fails it, a mutant with long tests is shared by the JVMs, and a mutant that never ends no longer holds up the others or waits for a round of its own. The time limit is three times the test's time and 5 s. Java and Kotlin tests have a duration in the report.

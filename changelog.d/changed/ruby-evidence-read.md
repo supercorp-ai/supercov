@@ -1,1 +1,0 @@
-- Reading a Ruby run's evidence copies a test's identity and each hit's name only when they are new, and looks obligations up by hash: liquid's evidence step takes 206 ms instead of 244 ms, with the same results.

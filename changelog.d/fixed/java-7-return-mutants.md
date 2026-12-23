@@ -1,2 +1,0 @@
-- Mutation testing works on Java projects that build for Java 7. A returned `new Box<>(x)` or generic call was given to a probe as an argument, which Java 7 cannot type, so the instrumented copy did not compile: gson could not be mutation tested at all.
-- A Java or Kotlin mutation run no longer waits forever when a test leaves threads and a security manager behind: gson's run decided every mutant in seconds and never ended.

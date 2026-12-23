@@ -1,1 +1,0 @@
-- A cached copy no longer copies a build output it takes from the last copy, only to remove it again: gson's `gson/target` was 1,265 files cloned from the project on every run. The workspace step on gson takes 194 ms instead of 383 ms, with the same results.

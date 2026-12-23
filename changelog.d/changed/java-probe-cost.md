@@ -1,1 +1,0 @@
-- Java and Kotlin runs cost less in tight loops: a decision records its conditions and its branch with one store, and compiled code holds the probe array's address. java-diff-utils' suite went from 25.5 s to 11-17 s under coverage, and from 45 s to 31 s with mutants recorded.

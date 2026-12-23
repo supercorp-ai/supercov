@@ -1,1 +1,0 @@
-- Go: a decision whose conditions are each reached one way only (`a && b && c`, `a || b && c`) now records the way it ended with one store, instead of a call for each condition and one for the outcome. Loops that test such a decision many times run faster under Supercov; most suites take as long as before. The hits and condition vectors recorded are the same.

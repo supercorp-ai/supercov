@@ -1,1 +1,0 @@
-- Small Ruby suites are measured faster: on Shopify's liquid, 800 tests in 0.29 s, a measured run went from 0.48 s to 0.46 s on Linux, against 0.45 s with SimpleCov. Each test's start, end and assertions cost less, and the evidence is byte for byte the same.
