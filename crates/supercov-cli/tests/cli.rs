@@ -15966,8 +15966,8 @@ fn a_go_edit_renumbers_its_own_file_alone() {
         })
     };
     run();
-    let before = copied();
     for text in [source("a", more), source("a", "")] {
+        let before = copied();
         project.write("a/s.go", &text);
         run();
         assert_eq!(copied(), before);
