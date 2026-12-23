@@ -101,7 +101,9 @@ pub fn rust_build_keys(
     build_configuration.extend_from_slice(rest);
     let (rustc, cargo) = crate::threads::both(
         || tool_version("rustc", &["-vV"]),
-        || tool_version("cargo", &["-Vv"]),
+        // Its version and commit: `-Vv` asks the system for its name as well,
+        // with programs of its own.
+        || tool_version("cargo", &["-V"]),
     );
     let mut identity = RustBuildCacheIdentity {
         schema_version: RUST_BUILD_CACHE_SCHEMA_VERSION,
