@@ -21777,7 +21777,9 @@ fn a_go_run_whose_own_step_fails_says_so() {
             "fs.create_dir_all@15",
             // The project's Go listed again as the run prepares it.
             "fs.read_dir#go-project.walk@2 => go-project.walk",
-            // The harness a test package is given.
+            // Each test file, then the harness a test package is given.
+            "fs.write#go-run.instrument-workspace.write-test => go-run.instrument-workspace.write-test",
+            "fs.create_dir_all#go-run.fresh-evidence-directory => go-run.fresh-evidence-directory",
             "fs.write#go-run.instrument-workspace => go-run.instrument-workspace",
             // The run's evidence archive.
             "fs.create_dir_all#evidence-archive.write-entries.create-dir-all => evidence-archive.write-entries.create-dir-all",
@@ -21850,6 +21852,8 @@ fn a_maven_run_whose_own_step_fails_says_so() {
             // The run's own evidence and work, moved to the trash once it is
             // published.
             "fs.create_dir_all#jvm-run.finalize-published-run",
+            "fs.create_dir_all#jvm-run.fresh-evidence-directory => jvm-run.fresh-evidence-directory",
+            "fs.create_dir_all#evidence-archive.write-entries.create-dir-all => evidence-archive.write-entries.create-dir-all",
         ],
     );
 }

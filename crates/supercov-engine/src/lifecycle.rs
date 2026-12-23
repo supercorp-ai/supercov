@@ -218,10 +218,7 @@ pub(crate) fn atomic_rename(source: &Path, destination: &Path) -> Result<(), Lif
     fs::create_dir_all(destination_parent).map_err(|error| io_error(destination_parent, error))?;
     fs::rename(source, destination).map_err(|error| io_error(destination, error))?;
     sync_directory(destination_parent)?;
-    if source_parent != destination_parent {
-        sync_directory(source_parent)?;
-    }
-    Ok(())
+    sync_directory(source_parent)
 }
 
 #[track_caller]

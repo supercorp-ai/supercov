@@ -501,6 +501,7 @@ fn stable_evidence_directory(root: &Path, workspace: &Path) -> PathBuf {
 fn fresh_evidence_directory(root: &Path, directory: &Path) -> Result<(), String> {
     crate::lifecycle::remove_scratch_tree_deferred(root, directory)
         .map_err(said)
+        // fault-site: jvm-run.fresh-evidence-directory
         .and_then(|_| fs::create_dir_all(directory).map_err(said))
 }
 
