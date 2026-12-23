@@ -106,10 +106,24 @@ pub struct InputManifest {
     pub language: String,
     pub files: FileManifest,
 }
+/// The Supercov that parsed a kept file. Another may read it differently.
+/// Its version stands for its grammars', which its own source does not name.
+const ENGINE_BUILD: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " ",
+    env!("SUPERCOV_ENGINE_SOURCE_SHA256")
+);
 /// The manifest's schema: files, their bytes and their declarations.
 pub const MANIFEST_SCHEMA: u32 = 3;
 impl Inputs {
     pub fn manifest(&self) -> InputManifest {
+        self.manifest_knowing(&FileManifest::new())
+    }
+
+    /// The manifest, with what `known` says of each file whose bytes are
+    /// still the ones it read: a file's units depend on its name and text
+    /// alone.
+    fn manifest_knowing(&self, known: &FileManifest) -> InputManifest {
         // Each file is parsed for its units, one file per core: one after
         // another they were a twentieth of a second of every JavaScript run.
         // A parse apiece is worth a worker; 64 files to one left a project of
@@ -119,18 +133,54 @@ impl Inputs {
             schema_version: MANIFEST_SCHEMA,
             language: self.language.clone(),
             files: crate::threads::parallel_map_up_to(&files, files.len(), |(p, s)| {
-                ((*p).clone(), FileFingerprint::read(p, s))
+                let now = FileFingerprint::of(s);
+                let fingerprint = match known.get(*p).filter(|known| known.same_bytes(&now)) {
+                    Some(known) => known.clone(),
+                    None => FileFingerprint {
+                        code: crate::source_units::code(p, s),
+                        ..now
+                    },
+                };
+                ((*p).clone(), fingerprint)
             })
             .into_iter()
             .collect(),
         }
     }
 
-    /// [`Inputs::manifest`], worked out beside the test command: it depends
-    /// on the captured text alone, and made after the tests it kept the
-    /// command waiting.
-    pub fn manifest_beside_tests(self) -> crate::threads::Thread<InputManifest> {
-        crate::threads::spawn(move || self.manifest())
+    /// [`Inputs::manifest`], parsing only the files that changed since the
+    /// last run kept what it read: parsing every file of a Go project again
+    /// took a third of Supercov's processor time, from the cores its tests
+    /// were compiling on.
+    pub fn manifest_kept(&self, root: &Path) -> InputManifest {
+        crate::fault::aside(|| self.manifest_kept_in(root))
+    }
+
+    fn manifest_kept_in(&self, root: &Path) -> InputManifest {
+        let kept = root.join(format!(".supercov/cache/source-units-{}", self.language));
+        // fault-site: source-manifest.read-kept
+        let known = crate::rust_build_cache::read_checked(root, &kept)
+            .and_then(|data| {
+                let files = data.strip_prefix(ENGINE_BUILD.as_bytes())?;
+                serde_json::from_slice::<FileManifest>(files).ok()
+            })
+            .unwrap_or_default();
+        let manifest = self.manifest_knowing(&known);
+        if manifest.files != known {
+            let mut data = ENGINE_BUILD.as_bytes().to_vec();
+            serde_json::to_writer(&mut data, &manifest.files).expect("plain data serializes");
+            // fault-site: source-manifest.write-kept
+            crate::rust_build_cache::write_checked(root, &kept, &data);
+        }
+        manifest
+    }
+
+    /// [`Inputs::manifest_kept`], worked out beside the test command: it
+    /// depends on the captured text alone, and made after the tests it kept
+    /// the command waiting.
+    pub fn manifest_beside_tests(self, root: &Path) -> crate::threads::Thread<InputManifest> {
+        let root = root.to_owned();
+        crate::threads::spawn(move || self.manifest_kept(&root))
     }
 }
 impl InputManifest {
@@ -2098,6 +2148,65 @@ mod tests {
 
     /// On an empty line of JavaScript the first column is the line's end,
     /// and no other column is on it.
+    /// A file whose bytes are what the last run read is not parsed again;
+    /// one that changed is, and so is every file where what was kept is
+    /// damaged or another Supercov's.
+    #[test]
+    fn a_file_is_parsed_once_for_every_run_that_reads_the_same_bytes() {
+        let root = crate::test_directory::TestDirectory::adopt(std::env::temp_dir().join(format!(
+            "supercov-kept-units-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        fs::create_dir_all(&*root).unwrap();
+        let kept = root.join(".supercov/cache/source-units-go");
+        let inputs = |b: &str| Inputs {
+            language: "go".into(),
+            files: [
+                ("a.go", "package p\n\nfunc A() {}\n"),
+                ("b.go", b),
+                ("broken.go", "func {"),
+            ]
+            .map(|(file, text)| (file.to_owned(), text.to_owned()))
+            .into(),
+        };
+        let first = inputs("package p\n\nfunc B() {}\n");
+        assert_eq!(first.manifest_kept(&root), first.manifest());
+        // What is kept is what is answered, for the same bytes alone.
+        let mut marked = first.manifest().files;
+        ["a.go", "b.go"].iter().for_each(|file| {
+            marked
+                .get_mut(*file)
+                .unwrap()
+                .code
+                .as_mut()
+                .unwrap()
+                .semantic = "kept".into();
+        });
+        let keep = |build: &str| {
+            let files = serde_json::to_vec(&marked).unwrap();
+            crate::rust_build_cache::write_checked(
+                &root,
+                &kept,
+                &[build.as_bytes(), &files].concat(),
+            );
+        };
+        keep(ENGINE_BUILD);
+        assert_eq!(first.manifest_kept(&root).files, marked);
+        let edited = inputs("package p\n\nfunc B() { println() }\n");
+        let now = edited.manifest_kept(&root);
+        assert_eq!(now.files["a.go"], marked["a.go"]);
+        assert_eq!(now.files["b.go"], edited.manifest().files["b.go"]);
+        assert_eq!(edited.manifest_kept(&root), now);
+        keep(&"0".repeat(ENGINE_BUILD.len()));
+        assert_eq!(first.manifest_kept(&root), first.manifest());
+        fs::write(&kept, "damaged").unwrap();
+        assert_eq!(first.manifest_kept(&root), first.manifest());
+    }
+
     #[test]
     fn an_empty_line_has_its_first_column_only() {
         assert_eq!(super::byte_column("a\n\nb\n", 2, 1, "javascript"), Some(1));

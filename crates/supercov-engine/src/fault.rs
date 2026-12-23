@@ -221,6 +221,23 @@ thread_local! {
     static DURING: std::cell::RefCell<Vec<Fault>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(any(test, debug_assertions))]
+thread_local! {
+    static ASIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `body`, whose calls only a fault that names their place counts: what
+/// a thread beside the run makes, at a moment of its own, would make the
+/// run's Nth call another each time.
+pub(crate) fn aside<R>(body: impl FnOnce() -> R) -> R {
+    #[cfg(any(test, debug_assertions))]
+    let earlier = ASIDE.replace(true);
+    let result = body();
+    #[cfg(any(test, debug_assertions))]
+    ASIDE.set(earlier);
+    result
+}
+
 /// Run `body` with the faults `faults` names (as `SUPERCOV_TEST_FAULT` does)
 /// on this thread.
 #[cfg(any(test, debug_assertions))]
@@ -359,9 +376,11 @@ fn take(faults: &[Fault], site: &str, place: Option<Place>) -> Option<Option<Opt
                     == Some(operation)
             })
     };
+    let aside = ASIDE.get();
+    let counted = |fault: &&Fault| !aside || matches!(fault.place, Some(Named::Site(_)));
     let mut named = false;
     let mut failed = None;
-    for fault in faults.iter().filter(named_here) {
+    for fault in faults.iter().filter(named_here).filter(counted) {
         named = true;
         let fails = match (&fault.place, place) {
             // A call from the Nth place the site was called from, counted
@@ -514,6 +533,17 @@ unsafe fn errno_location() -> *mut i32 {
 
 #[cfg(test)]
 mod tests {
+    /// A call made aside is none of the calls a fault counts.
+    #[test]
+    fn a_call_made_aside_is_not_counted() {
+        let fails = || super::injected("site");
+        super::during("site@2", || {
+            assert!(!fails());
+            assert!(!super::aside(fails));
+            assert!(fails());
+        });
+    }
+
     /// Another thread writes to standard error while a run's diagnostics are
     /// open, and the run waits for that thread: it must not wait forever.
     #[test]

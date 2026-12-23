@@ -389,6 +389,14 @@ pub fn sweep_trash_in_background(project_root: &Path) {
     }));
 }
 
+/// Empty the trash while the tests run, where there is any: the copy this
+/// run replaced, which its end would otherwise wait for.
+pub(crate) fn sweep_replaced_beside_tests(project_root: &Path) {
+    if !trash_is_empty(project_root) {
+        sweep_trash_in_background(project_root);
+    }
+}
+
 /// Whether there is no trash to empty, nor another sweeper emptying it.
 pub fn trash_is_empty(project_root: &Path) -> bool {
     // One that cannot be read is left to the sweeper, which says why.

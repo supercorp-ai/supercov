@@ -2693,7 +2693,8 @@ pub fn run_direct_jvm(
         // it or changes is the command's, and belongs in the project.
         let before = crate::workspace::workspace_output_baseline(&workspace)
             .map_err(|error| error.to_string())?;
-        let source_inputs = source_inputs.manifest_beside_tests();
+        let source_inputs = source_inputs.manifest_beside_tests(&root);
+        crate::lifecycle::sweep_replaced_beside_tests(&root);
         let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
             .map_err(|error| error.to_string())?;
         let test_command_ms = elapsed_ms(test_started);

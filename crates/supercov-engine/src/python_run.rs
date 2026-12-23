@@ -452,7 +452,7 @@ fn run_direct_python_in(
         }
         let adapter_setup_ms = elapsed_ms(adapter_started);
 
-        let source_inputs = source_inputs.manifest_beside_tests();
+        let source_inputs = source_inputs.manifest_beside_tests(&root);
         let test_started = Instant::now();
         let plan = ExecutionPlan {
             preparation: Vec::new(),

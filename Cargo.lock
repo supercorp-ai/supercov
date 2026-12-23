@@ -2624,6 +2624,7 @@ dependencies = [
  "flate2",
  "ignore",
  "libc",
+ "libmimalloc-sys",
  "mimalloc",
  "serde",
  "serde_json",
@@ -2633,6 +2634,7 @@ dependencies = [
  "tar",
  "tempfile",
  "time",
+ "tree-sitter",
  "ureq",
 ]
 
