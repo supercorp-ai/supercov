@@ -37,6 +37,8 @@ module Supercov
   # Set by Supercov's `docker` launcher in a service built from the copy.
   CONTAINER_ENV = "SUPERCOV_CONTAINER"
   SOURCE_ROOT_ENV = "SUPERCOV_RUBY_SOURCE_ROOT"
+  # Where compiled files are kept from run to run.
+  KEPT_ENV = "SUPERCOV_RUBY_COMPILED"
   DEBUG = !ENV["SUPERCOV_RUBY_DEBUG"].to_s.empty?
   # Escape hatch: a comma-separated list of path fragments to measure through
   # Ruby's Coverage module alone, without probe insertions.
@@ -144,6 +146,143 @@ module Supercov
       end
       pieces << source.byteslice(cursor, source.bytesize - cursor)
       pieces.join.force_encoding(Encoding::UTF_8)
+    end
+  end
+
+  # Ruby compiles every file it loads again in every process: a third of
+  # what a short suite takes. What it compiled is kept from run to run, as
+  # Bootsnap does for a Rails app, and loaded where everything that decides
+  # it is the same: the file's text, compared whole, the probes put into it,
+  # its path, the Ruby and the options it compiles with.
+  #
+  # A file Ruby warned about is never kept, so its warning is printed by
+  # every run, and one that does not compile is left to Ruby to refuse.
+  class Kept
+    def initialize(directory, crc32)
+      @directory = directory
+      @crc32 = crc32
+      @warned = false
+      @watching = false
+      @lock = Mutex.new
+    end
+
+    # The compiled file, `nil` where Ruby is to load it itself. `source` is
+    # the file as it is, `plan` its part of the probe plan (empty for a file
+    # Supercov puts nothing into), and the block compiles it.
+    def load(path, source, plan, quiet: false)
+      return yield if ::RubyVM.keep_script_lines || defined?(::SCRIPT_LINES__)
+
+      meta = meta(path)
+      place = File.join(@directory, format("%08x", @crc32.call(meta)))
+      head = [meta.bytesize, source.bytesize, plan.bytesize].pack("L<3") << meta << source << plan
+      head << ("\0" * (-(head.bytesize + 4) % 16))
+      read(place, head) || compile(place, head, quiet) { yield }
+    end
+
+    private
+
+    # What beside a file's text decides how Ruby compiles it, and whether it
+    # says anything as it does.
+    def meta(path)
+      options = ::RubyVM::InstructionSequence.compile_option
+      categories = ::Warning.respond_to?(:categories) ? ::Warning.categories : %i[deprecated experimental]
+      state = [$VERBOSE, Encoding.default_external.name, *categories.map { |category| ::Warning[category] }]
+      # Compared before anything is written out: the options hardly change.
+      unless @options == options && @state == state
+        @options = options
+        @state = state
+        @told = [::RUBY_DESCRIPTION, options, state].inspect
+      end
+      "#{path}\0#{@told}".b
+    end
+
+    # A kept file is what `keep` wrote whole: its head, the checksum of the
+    # compiled code, and the code.
+    def read(place, head)
+      held = File.binread(place)
+      return nil unless held.start_with?(head)
+
+      code = held.byteslice(head.bytesize + 4, held.bytesize)
+      return nil unless @crc32.call(code) == held.unpack1("L<", offset: head.bytesize)
+
+      ::RubyVM::InstructionSequence.load_from_binary(code)
+    rescue StandardError
+      nil
+    end
+
+    def compile(place, head, quiet)
+      # One file at a time is watched for warnings; another thread's is
+      # compiled and not kept.
+      return quiet ? nil : yield unless @lock.try_lock
+
+      begin
+        watched(place, head, quiet) { yield }
+      ensure
+        @lock.unlock
+      end
+    end
+
+    def watched(place, head, quiet)
+      watch
+      @warned = false
+      @quiet = quiet
+      @thread = Thread.current
+      begin
+        compiled = yield
+      rescue SyntaxError, StandardError
+        raise unless quiet
+
+        return nil
+      ensure
+        warned = @warned
+        @thread = nil
+      end
+      # Ruby compiles it again, and says it itself.
+      return quiet ? nil : compiled if warned
+
+      keep(place, head, compiled)
+      compiled
+    end
+
+    def keep(place, head, compiled)
+      code = compiled.to_binary
+      Dir.mkdir(@directory) unless Dir.exist?(@directory)
+      # Written beside and moved: another process may be reading it.
+      part = "#{place}.#{Process.pid}.#{Thread.current.object_id}"
+      File.binwrite(part, head + [@crc32.call(code)].pack("L<") << code)
+      File.rename(part, place)
+    rescue StandardError
+      # Not kept: a full disk, a read-only project, code Ruby cannot write.
+      nil
+    end
+
+    # Whether Ruby warns as it compiles: seen in `Warning.warn`, which it
+    # calls for each. Put there once something has to be compiled.
+    def watch
+      return if @watching
+
+      @watching = true
+      kept = self
+      ::Warning.singleton_class.prepend(Module.new do
+        define_method(:warn) do |*args, **options|
+          next if kept.warned
+
+          # Ruby gives a category only to a `warn` that takes one: here, to
+          # the program's own.
+          options = {} if ::Warning.method(:warn).super_method.arity == 1
+          super(*args, **options)
+        end
+      end)
+    end
+
+    public
+
+    # Notes a warning given as this thread compiles; whether to hold it.
+    def warned
+      return false unless @thread == Thread.current
+
+      @warned = true
+      @quiet
     end
   end
 
@@ -351,6 +490,9 @@ module Supercov
       @seen_hits = {}
       @quoted = {}
       @compiled = {}
+      kept = ENV[KEPT_ENV].to_s
+      checksum = Transport.crc32 unless kept.empty? || @in_container
+      @kept = Kept.new(kept, checksum) if checksum
       @unprobed_lines = {}
       @unprobed_files = {}
       @lines_by_file = {}
@@ -439,8 +581,16 @@ module Supercov
     # A planned file's own part of the plan: what loading it with probes
     # needs, or (`detail`) what it takes to report it without them.
     def file_plan(file, detail: false)
+      read_plan(file_plan_text(file, detail: detail))
+    end
+
+    def file_plan_text(file, detail: false)
       offset, size = @files[file].fetch(detail ? 1 : 0)
-      plan = Marshal.load(File.binread(@plan_path, size, @file_plans_at + offset)) # rubocop:disable Security/MarshalLoad
+      File.binread(@plan_path, size, @file_plans_at + offset)
+    end
+
+    def read_plan(text)
+      plan = Marshal.load(text) # rubocop:disable Security/MarshalLoad
       # Numbered by line or by probe: written as pairs, a Hash's keys being
       # text there.
       %w[lines unprobed values].each { |name| plan[name] = plan[name].each_slice(2).to_h if plan[name] }
@@ -481,16 +631,18 @@ module Supercov
 
       source = File.binread(path)
       @matched_file = true
-      plan = file_plan(file)
+      text = file_plan_text(file)
+      plan = read_plan(text)
       edits = plan["edits"]
       # Nothing to insert: Ruby's own loader compiles the untouched file, with
       # whatever cache (bootsnap) it keeps, exactly as without Supercov.
       return nil if edits.empty?
 
-      transformed = LoadTime.apply_edits(source, edits)
       @probes.merge!(plan["values"]) if plan["values"]
       left_to_coverage(absolute, plan["unprobed"]) if plan["unprobed"]
-      iseq = RubyVM::InstructionSequence.compile(transformed, path, path, 1)
+      compile = -> { RubyVM::InstructionSequence.compile(LoadTime.apply_edits(source, edits), path, path, 1) }
+      # Ruby's Coverage reads the lines left to it from a file compiled here.
+      iseq = @kept && !plan["unprobed"] && !SharedCoverage.program? ? @kept.load(path, source, text, &compile) : compile.call
       @compiled[absolute] = true
       iseq
     rescue SyntaxError, StandardError => error
@@ -500,6 +652,28 @@ module Supercov
         absolute,
         "Supercov could not compile this file with its probes (#{error.class}: #{error.message.to_s.lines.first.to_s.strip}), so it was measured through Ruby's Coverage module alone",
       )
+      nil
+    end
+
+    # A file Supercov puts nothing into, as an earlier run compiled it, or nil
+    # where Ruby is to load it: a measured file is Coverage's to report where
+    # it carries no probes, and a program that started Coverage is to find
+    # every file it would.
+    def kept(path)
+      return nil if @kept.nil? || SharedCoverage.program? || !Loader.kept_here?
+
+      absolute = realpath(path)
+      return nil if absolute.nil? || @planned.key?(absolute)
+
+      source = File.binread(path)
+      @kept.load(path, source, "", quiet: true) do
+        compiled = RubyVM::InstructionSequence.compile_file(path)
+        # Written to since: what was compiled may not be what was read.
+        raise IOError, "#{path} changed" unless File.binread(path) == source
+
+        compiled
+      end
+    rescue StandardError
       nil
     end
 
@@ -1731,11 +1905,28 @@ module Supercov
     def load_iseq(path)
       runtime = Supercov.runtime
       if runtime && !runtime.closed
-        compiled = runtime.compile(path)
+        compiled = runtime.compile(path) || runtime.kept(path)
         return compiled if compiled
       end
       defined?(super) ? super : nil
     end
+
+    # Whether a file may be loaded as an earlier run compiled it: not where a
+    # library's own `load_iseq` is in the way, which may rewrite the source.
+    # Bootsnap's only compiles it, and is off here (see `ruby_run.rs`).
+    def self.kept_here?
+      method = RubyVM::InstructionSequence.singleton_class.instance_method(:load_iseq)
+      while method
+        owner = method.owner
+        return false unless owner.equal?(Loader) || @copies.include?(owner) || owner.name.to_s.start_with?("Bootsnap::")
+
+        method = method.super_method
+      end
+      true
+    end
+    @copies = []
+
+    def self.copy = Loader.dup.tap { |copy| @copies << copy }
 
     # Put the hook in front of Ruby's loader and keep it there. A library
     # that prepends its own `load_iseq` later runs before this one, and one
@@ -1751,7 +1942,7 @@ module Supercov
         result = super(*modules)
         # `super`, Module#prepend itself: the copy goes on top without
         # coming back here.
-        super(Loader.dup) if modules.any? { |mod| mod.method_defined?(:load_iseq) || mod.private_method_defined?(:load_iseq) }
+        super(Loader.copy) if modules.any? { |mod| mod.method_defined?(:load_iseq) || mod.private_method_defined?(:load_iseq) }
         result
       end
     end
