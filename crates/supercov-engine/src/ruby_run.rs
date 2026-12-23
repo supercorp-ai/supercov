@@ -358,7 +358,7 @@ fn run_direct_ruby_in(
         }
         let adapter_setup_ms = elapsed_ms(adapter_started);
 
-        let source_inputs = source_inputs.manifest_beside_tests();
+        let source_inputs = source_inputs.manifest_beside_tests(&root);
         let mut variables = environment(
             std::env::vars_os().collect(),
             &root,
