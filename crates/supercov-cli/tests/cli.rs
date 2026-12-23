@@ -15782,11 +15782,14 @@ fn a_go_run_links_and_vets_again_only_what_changed() {
     assert_eq!(run().code(), 0);
     assert_eq!((kept("link-"), kept("vet-")), (2, vetted));
     assert_eq!(uncovered(), before);
-    // One package's test changed: that one is linked again and measured.
+    // One package's test changed: the run measures it and keeps nothing,
+    // and the next one links that package alone.
     write("a/a_test.go", &test(-1, -1));
-    assert_eq!(run().code(), 0);
-    assert_eq!(kept("link-"), 3);
-    assert!(!uncovered().contains("return -1"));
+    for links in [2, 3, 3] {
+        assert_eq!(run().code(), 0);
+        assert_eq!(kept("link-"), links);
+        assert!(!uncovered().contains("return -1"));
+    }
     // A test that now fails fails, and one back as it was passes.
     write("a/a_test.go", &test(-1, 5));
     assert_eq!(run().code(), 1);

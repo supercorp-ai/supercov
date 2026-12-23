@@ -969,19 +969,27 @@ pub fn run_direct_go(
             .then(|| go_recorder(&work_directory))
             .flatten();
         let kept_tools = root.join(".supercov/cache/go-tools");
+        let ran_before = crate::go_tools::ran_before(&kept_tools);
+        let unchanged = crate::go_tools::unchanged(
+            &kept_tools,
+            &serde_json::to_string(&integrity.fingerprint).expect("plain data"),
+        );
+        let ambient_flags = std::env::var("GOFLAGS").ok();
+        // A pass over the mutants builds with the flags recorded: the
+        // command's own.
+        let measured_command = if recorder.is_some() {
+            request.command.clone()
+        } else {
+            crate::go_tools::without_debug_information(&request.command, ambient_flags.as_deref())
+        };
         let command = crate::go_tools::with_kept_tools(
-            &request.command,
-            std::env::var("GOFLAGS").ok().as_deref(),
+            &measured_command,
+            ambient_flags.as_deref(),
             request
                 .program
                 .as_deref()
-                .filter(|_| crate::go_tools::ran_before(&kept_tools)),
+                .filter(|_| ran_before && unchanged),
             &kept_tools,
-            crate::go_tools::Kept::for_run(
-                &kept_tools,
-                &serde_json::to_string(&integrity.fingerprint).expect("plain data"),
-                instrumented.packages.len(),
-            ),
         );
         let test_started = Instant::now();
         let tests_began = std::time::SystemTime::now();

@@ -28,8 +28,8 @@ use sha2::{Digest, Sha256};
 use crate::fault_fs as fs;
 use crate::fault_process::Launch as _;
 
-/// The hidden command `-toolexec` names: `give` or `keep`, the store, then
-/// the tool and its arguments.
+/// The hidden command `-toolexec` names: the store, then the tool and its
+/// arguments.
 pub const TOOL_COMMAND: &str = "__go-tool";
 
 /// Whether an earlier run of this checkout made `store`; made for the next
@@ -43,47 +43,22 @@ pub(crate) fn ran_before(store: &Path) -> bool {
     made
 }
 
-/// What a run does with the outputs kept.
+/// Whether nothing the build reads (`inputs`, noted beside `store`) changed
+/// since the last run.
 ///
-/// Giving them where part of the project compiles again can cost more than
-/// it saves: a test that waits for the packages before it to print holds one
-/// of the places `go test` builds in, and a package whose link takes no time
-/// comes to wait there sooner. On gin, with 8 test packages and 4 places, a
-/// run after an edit took a sixth longer that way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kept {
-    /// Those with the same inputs are given.
-    Give,
-    /// Every tool runs, and what it gives is kept for the next run.
-    Keep,
-}
-
-impl Kept {
-    /// `Give` where nothing the build reads changed since the last run with
-    /// this store (`inputs`, noted beside it), and where the tests that wait
-    /// leave most of the places free.
-    pub(crate) fn for_run(store: &Path, inputs: &str, packages: usize) -> Self {
-        let note = store.with_extension("inputs");
-        let inputs = format!("{:x}", Sha256::digest(inputs));
-        let same = fs::read_to_string(&note).is_ok_and(|last| last == inputs);
-        if !same {
-            // Without the note the next run keeps again.
-            let _ = fs::write(&note, inputs);
-        }
-        let places = std::thread::available_parallelism().map_or(1, usize::from);
-        if same || packages * 2 <= places {
-            Kept::Give
-        } else {
-            Kept::Keep
-        }
+/// Only such a run starts Go's tools through Supercov. After an edit most
+/// outputs are new: starting each tool twice, reading what it reads and
+/// keeping a binary took 115 ms of cobra's 1.65 s and 180 ms of gin's 2.54 s,
+/// for a repeat that may never come.
+pub(crate) fn unchanged(store: &Path, inputs: &str) -> bool {
+    let note = store.with_extension("inputs");
+    let inputs = format!("{:x}", Sha256::digest(inputs));
+    let same = fs::read_to_string(&note).is_ok_and(|last| last == inputs);
+    if !same {
+        // Without the note the next run starts them as this one does.
+        let _ = fs::write(&note, inputs);
     }
-
-    fn word(self) -> &'static str {
-        match self {
-            Kept::Give => "give",
-            Kept::Keep => "keep",
-        }
-    }
+    same
 }
 
 /// The bytes of outputs a project keeps at most.
@@ -130,9 +105,50 @@ pub(crate) fn with_kept_tools(
     ambient: Option<&str>,
     program: Option<&Path>,
     store: &Path,
-    outputs: Kept,
 ) -> Vec<String> {
-    let mut kept = command.to_vec();
+    let (Some(program), Some(store)) = (program.and_then(quoted), quoted(store)) else {
+        return command.to_vec();
+    };
+    with_flag(
+        command,
+        ambient,
+        &["toolexec"],
+        format!("-toolexec={program} {TOOL_COMMAND} {store}"),
+    )
+}
+
+/// `command` with its own packages compiled without debug information, where
+/// it is `go test` itself: Go leaves that out of a test binary it only runs,
+/// so writing it is time for nothing. A command that keeps the binary or
+/// takes a profile gets it, and one with compiler or linker flags of its own
+/// stays as it was.
+pub(crate) fn without_debug_information(command: &[String], ambient: Option<&str>) -> Vec<String> {
+    with_flag(
+        command,
+        ambient,
+        &[
+            "blockprofile",
+            "c",
+            "cpuprofile",
+            "gcflags",
+            "ldflags",
+            "memprofile",
+            "mutexprofile",
+            "o",
+        ],
+        "-gcflags=./...=-dwarf=false".to_owned(),
+    )
+}
+
+/// `command` with `flag`, where it is `go test` itself and neither it nor
+/// `GOFLAGS` names one of `unless`.
+fn with_flag(
+    command: &[String],
+    ambient: Option<&str>,
+    unless: &[&str],
+    flag: String,
+) -> Vec<String> {
+    let mut flagged = command.to_vec();
     let starts_go = command
         .first()
         .and_then(|program| Path::new(program).file_stem())
@@ -141,27 +157,23 @@ pub(crate) fn with_kept_tools(
         .iter()
         .map(String::as_str)
         .chain(ambient.unwrap_or_default().split_whitespace())
-        .any(|argument| argument.trim_start_matches('-').starts_with("toolexec"));
+        .filter_map(|argument| argument.strip_prefix('-'))
+        .any(|argument| {
+            let name = argument.strip_prefix('-').unwrap_or(argument);
+            let name = name.strip_prefix("test.").unwrap_or(name);
+            unless.contains(&name.split('=').next().unwrap_or(name))
+        });
     if !starts_go || command.get(1).is_none_or(|verb| verb != "test") || named {
-        return kept;
+        return flagged;
     }
-    let (Some(program), Some(store)) = (program.and_then(quoted), quoted(store)) else {
-        return kept;
-    };
     // `-C <dir>` must stay the first flag.
     let at = match command.get(2).map(|flag| flag.trim_start_matches('-')) {
         Some("C") => 4,
         Some(flag) if flag.starts_with("C=") => 3,
         _ => 2,
     };
-    kept.insert(
-        at.min(kept.len()),
-        format!(
-            "-toolexec={program} {TOOL_COMMAND} {} {store}",
-            outputs.word()
-        ),
-    );
-    kept
+    flagged.insert(at.min(flagged.len()), flag);
+    flagged
 }
 
 /// `path` as one word of a flag Go splits into words: Go reads quotes of
@@ -174,22 +186,16 @@ fn quoted(path: &Path) -> Option<String> {
         .map(|quote| format!("{quote}{path}{quote}"))
 }
 
-/// Runs the tool `arguments` names (what to do with kept outputs, the store,
-/// the tool, its arguments), or gives the output it is kept to have; the exit
+/// Runs the tool `arguments` names (the store, the tool, its arguments), or gives the output it is kept to have; the exit
 /// code.
 pub fn run_tool(arguments: &[OsString]) -> i32 {
-    let [outputs, store, tool, arguments @ ..] = arguments else {
+    let [store, tool, arguments @ ..] = arguments else {
         let _ = writeln!(std::io::stderr(), "{TOOL_COMMAND}: no store and tool");
         return 2;
     };
     let environment = std::env::vars_os().collect::<Vec<_>>();
     match KeptOutput::of(tool, arguments, &environment) {
-        Some(kept) => kept.give(
-            outputs == Kept::Give.word(),
-            Path::new(store),
-            tool,
-            arguments,
-        ),
+        Some(kept) => kept.give(Path::new(store), tool, arguments),
         None => passed_on(tool, arguments),
     }
 }
@@ -271,9 +277,9 @@ impl KeptOutput {
         })
     }
 
-    fn give(&self, given: bool, store: &Path, tool: &OsStr, arguments: &[OsString]) -> i32 {
+    fn give(&self, store: &Path, tool: &OsStr, arguments: &[OsString]) -> i32 {
         let kept = store.join(&self.name);
-        if given && fs::copy(&kept, &self.output).is_ok() {
+        if fs::copy(&kept, &self.output).is_ok() {
             // When it was last of use, for what the store drops first.
             let _ = fs::open_with(std::fs::OpenOptions::new().append(true), &kept)
                 .and_then(|file| file.set_modified(SystemTime::now()));
@@ -538,9 +544,9 @@ mod tests {
         let program = Path::new("/a b/supercov");
         let store = Path::new("/it's/store");
         let kept = |command: &[&str], ambient: Option<&str>| {
-            with_kept_tools(&words(command), ambient, Some(program), store, Kept::Give)
+            with_kept_tools(&words(command), ambient, Some(program), store)
         };
-        let flag = "-toolexec=\"/a b/supercov\" __go-tool give \"/it's/store\"";
+        let flag = "-toolexec=\"/a b/supercov\" __go-tool \"/it's/store\"";
         for (command, expected) in [
             (
                 &["go", "test", "./..."][..],
@@ -573,15 +579,47 @@ mod tests {
         // A path that no quotes hold, and no program.
         let unquotable = Path::new("/it's \"it\"");
         assert_eq!(
-            with_kept_tools(&command, None, Some(program), unquotable, Kept::Give),
+            with_kept_tools(&command, None, Some(program), unquotable),
             command
         );
-        assert_eq!(
-            with_kept_tools(&command, None, None, store, Kept::Give),
-            command
-        );
-        let keeping = with_kept_tools(&command, None, Some(program), store, Kept::Keep);
-        assert!(keeping[2].contains(" keep "), "{keeping:?}");
+        assert_eq!(with_kept_tools(&command, None, None, store), command);
+    }
+
+    fn split(command: &str) -> Vec<String> {
+        command.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn debug_information_is_left_out_where_go_drops_it() {
+        let flag = "-gcflags=./...=-dwarf=false";
+        for (command, ambient, expected) in [
+            ("go test ./...", None, format!("go test {flag} ./...")),
+            (
+                "go test -C sub -count=1",
+                Some("-mod=mod"),
+                format!("go test -C sub {flag} -count=1"),
+            ),
+            // A test's own argument is not a flag of Go's.
+            ("go test c o", None, format!("go test {flag} c o")),
+        ] {
+            assert_eq!(
+                without_debug_information(&split(command), ambient),
+                split(&expected)
+            );
+        }
+        for (command, ambient) in [
+            ("make test", None),
+            ("go vet ./...", None),
+            ("go test -c", None),
+            ("go test -o a.test", None),
+            ("go test --cpuprofile=cpu.out", None),
+            ("go test -test.memprofile mem.out", None),
+            ("go test -ldflags=-w", None),
+            ("go test", Some("-gcflags=-N")),
+        ] {
+            let command = split(command);
+            assert_eq!(without_debug_information(&command, ambient), command);
+        }
     }
 
     #[test]
@@ -601,17 +639,14 @@ mod tests {
     }
 
     #[test]
-    fn outputs_are_given_where_nothing_changed_or_few_tests_wait() {
+    fn a_run_is_unchanged_where_the_last_one_had_its_inputs() {
         let root = temporary("inputs");
         let store = root.join("cache/go-tools");
-        let many = std::thread::available_parallelism().map_or(1, usize::from);
         assert!(!ran_before(&store));
         assert!(ran_before(&store));
-        assert_eq!(Kept::for_run(&store, "a", many), Kept::Keep);
-        assert_eq!(Kept::for_run(&store, "a", many), Kept::Give);
-        assert_eq!(Kept::for_run(&store, "b", many), Kept::Keep);
-        assert_eq!(Kept::for_run(&store, "c", 0), Kept::Give);
-        assert_eq!(Kept::for_run(&store, "c", many), Kept::Give);
+        for (inputs, expected) in [("a", false), ("a", true), ("b", false), ("a", false)] {
+            assert_eq!(unchanged(&store, inputs), expected, "{inputs}");
+        }
         fs::remove_dir_all(&root).ok();
     }
 
@@ -770,12 +805,7 @@ mod tests {
             }
 
             fn run(&self, tool: &Path, arguments: &[String]) -> i32 {
-                self.run_with("give", tool, arguments)
-            }
-
-            fn run_with(&self, outputs: &str, tool: &Path, arguments: &[String]) -> i32 {
                 let mut all = vec![
-                    OsString::from(outputs),
                     self.root.join("store").into_os_string(),
                     tool.as_os_str().to_owned(),
                 ];
@@ -946,21 +976,6 @@ mod tests {
             assert_eq!(build.vet(&tool, "package app", &from_cache), facts);
             assert_eq!(build.vet(&tool, "package app", &from_cache), facts);
             assert_eq!(build.ran(), before + 1);
-        }
-
-        #[test]
-        fn a_run_that_keeps_starts_the_tool_each_time() {
-            let mut build = Build::new("keep");
-            let tool = build.tool("link", LINKS);
-            build.link(&tool, &[]);
-            let output = build.work().join("app.test");
-            let arguments = words(&["-o", output.to_str().unwrap()]);
-            for count in 2..4 {
-                assert_eq!(build.run_with("keep", &tool, &arguments), 0);
-                assert_eq!(build.ran(), count);
-            }
-            assert_eq!(build.run_with("give", &tool, &arguments), 0);
-            assert_eq!(build.ran(), 3);
         }
 
         #[test]
