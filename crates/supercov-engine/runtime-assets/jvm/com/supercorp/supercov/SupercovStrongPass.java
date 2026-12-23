@@ -1274,13 +1274,14 @@ public final class SupercovStrongPass {
         profile.sharedBaselines++;
       }
       if (!executor.groups(test)
-          || test.millis() > GROUPED_MILLIS
+          || test.measuredMillis > GROUPED_MILLIS
           || baselineIsFirst(test)
           || Boolean.FALSE.equals(test.baseline)
           || units.contains(executor.unit(test))) {
         continue;
       }
-      millis += test.millis();
+      // Not a baseline's time: that one loaded the test's classes.
+      millis += test.measuredMillis;
       if (millis > GROUP_MILLIS) {
         break;
       }
