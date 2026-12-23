@@ -116,12 +116,15 @@ module Supercov
       def run(directory, notes)
         require "zlib"
         ::Warning.define_singleton_method(:warn) { |*, **| KeptCompiler.warned = true }
-        notes.each do |note|
+        # A suite of many processes notes the same files in each: rack's 42
+        # did, and compiling them for every note took 2.5 s.
+        noted = notes.flat_map do |note|
           description, plan, missing = Marshal.load(File.binread(note).split("\n", 2).last) # rubocop:disable Security/MarshalLoad
-          next unless description == ::RUBY_DESCRIPTION
+          next [] unless description == ::RUBY_DESCRIPTION
 
-          missing.each { |path, (state, part)| keep(directory, path, state, plan, part) }
+          missing.map { |path, (state, part)| [path, state, plan, part] }
         end
+        noted.uniq.each { |path, state, plan, part| keep(directory, path, state, plan, part) }
       end
 
       def keep(directory, path, state, plan, part)

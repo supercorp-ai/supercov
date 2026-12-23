@@ -66,12 +66,14 @@ const projects = {
   'go-cobra': {
     native: 'go test -count=1 -coverprofile=cover.out ./...',
     repo: 'https://github.com/spf13/cobra', ref: 'v1.8.1',
+    edit: ['command.go', (round) => `\nfunc supercovEdited() int { return ${round} }\n`],
     setup: 'go mod download',
     test: 'go test -count=1 ./...',
   },
   'go-gin': {
     native: 'go test -count=1 -coverprofile=cover.out ./...',
     repo: 'https://github.com/gin-gonic/gin', ref: 'v1.10.0',
+    edit: ['binding/binding.go', (round) => `\nfunc supercovEdited() int { return ${round} }\n`],
     setup: 'go mod download',
     test: 'go test -count=1 ./...',
   },
@@ -255,9 +257,24 @@ const variants = ['plain', ...(native ? ['native'] : []), ...binaries.map(({ lab
 // The cold runs fill each clone's caches (Cargo's target, Go's build cache,
 // Supercov's instrumented build) and are reported apart.
 for (const variant of variants) measure(variant, 0, 'cold');
+// The second run in a checkout is the first to keep what a later one reuses
+// (Go's linked binaries, Ruby's compiled files), so it is reported apart too.
+for (const variant of variants) measure(variant, 0, 'second');
 for (let round = 0; round < rounds; round += 1) {
   const order = round % 2 === 0 ? variants : [...variants].reverse();
   for (const variant of order) measure(variant, round, 'warm');
+}
+
+// Right after an edit of one source file, where the project names one: each
+// round's edit is another, so nothing kept from an earlier round fits.
+if (project.edit) {
+  const [file, added] = project.edit;
+  const originals = new Map([plainDir, native, ...Object.values(dirs)].filter(Boolean).map((dir) => [dir, readFileSync(join(dir, file), 'utf8')]));
+  for (let round = 0; round < rounds; round += 1) {
+    for (const [dir, text] of originals) writeFileSync(join(dir, file), text + added(round));
+    for (const variant of round % 2 === 0 ? variants : [...variants].reverse()) measure(variant, round, 'edited');
+  }
+  for (const [dir, text] of originals) writeFileSync(join(dir, file), text);
 }
 
 // Diagnostics, apart from the timed rounds: where the measured run's time goes.
@@ -315,14 +332,18 @@ const median = (values) => {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 };
 const warm = (variant) => all.filter((sample) => sample.kind === 'warm' && sample.variant === variant);
-const cold = (variant) => all.find((sample) => sample.kind === 'cold' && sample.variant === variant);
+const once = (variant, kind) => all.find((sample) => sample.kind === kind && sample.variant === variant)?.seconds.toFixed(2);
+const edited = (variant) => {
+  const runs = all.filter((sample) => sample.kind === 'edited' && sample.variant === variant);
+  return runs.length ? median(runs.map((sample) => sample.seconds)).toFixed(2) : '';
+};
 const plain = median(warm('plain').map((sample) => sample.seconds));
 const lines = [
   `### ${name} (${project.repo} ${project.ref}: \`${project.test}\`)`,
   ...(native ? ['', `native: \`${project.native}\``] : []),
   '',
-  '| Variant | Cold s | Warm s (median) | Ratio | Init | Workspace | Adapter | Build | Test command | Publication | First query |',
-  '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+  '| Variant | Cold s | Second s | After an edit s (median) | Warm s (median) | Ratio | Init | Workspace | Adapter | Build | Test command | Publication | First query |',
+  '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
 ];
 for (const variant of variants) {
   const runs = warm(variant);
@@ -331,7 +352,7 @@ for (const variant of variants) {
     const values = runs.map((sample) => sample.timings?.[key]).filter((value) => typeof value === 'number');
     return values.length ? (median(values) / 1000).toFixed(2) : '';
   };
-  lines.push(`| ${variant} | ${cold(variant)?.seconds.toFixed(2)} | ${seconds.toFixed(2)} | ${(seconds / plain).toFixed(3)} | ${phase('initializationMs')} | ${phase('workspacePreparationMs')} | ${phase('adapterSetupMs')} | ${phase('instrumentedBuildMs')} | ${phase('testCommandMs')} | ${phase('evidencePublicationMs')} | ${runs[0]?.firstQuery === undefined ? '' : median(runs.map((sample) => sample.firstQuery)).toFixed(2)} |`);
+  lines.push(`| ${variant} | ${once(variant, 'cold')} | ${once(variant, 'second')} | ${edited(variant)} | ${seconds.toFixed(3)} | ${(seconds / plain).toFixed(3)} | ${phase('initializationMs')} | ${phase('workspacePreparationMs')} | ${phase('adapterSetupMs')} | ${phase('instrumentedBuildMs')} | ${phase('testCommandMs')} | ${phase('evidencePublicationMs')} | ${runs[0]?.firstQuery === undefined ? '' : median(runs.map((sample) => sample.firstQuery)).toFixed(2)} |`);
 }
 const statuses = all.map((sample) => `${sample.variant}:${sample.status}`);
 lines.push('', `Exit statuses: ${[...new Set(statuses)].join(', ')}`, '');
