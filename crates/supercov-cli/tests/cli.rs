@@ -21210,8 +21210,8 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             // Windows. Name the binary and the completed archive separately.
             "fs.open#rust-build-cache.open-artifact => rust-build-cache.open-artifact",
             "fs.file_type#rust-runtime.region-file-type => rust-runtime.region-file-type",
-            "fs.read@10",
             "fs.read@11",
+            "fs.read@12",
             // The lock and recovery, the inputs captured and digested, the
             // copy recovered, the target directory, the outputs before and
             // after, the archive, the trash; the runner's target, test
@@ -21314,7 +21314,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 "fs.canonicalize#12",
                 "fs.canonicalize#5@2",
                 "fs.read_dir#8",
-                "fs.read#7",
+                "fs.read#8",
                 "fs.read_dir#9",
                 // nextest's version, rustc after initial source discovery,
                 // the test list, Cargo's metadata, the run.

@@ -1614,6 +1614,10 @@ pub fn set_value_probes(on: bool) {
     VALUE_PROBES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub(crate) fn value_probes() -> bool {
+    VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The file as written, parsed with the newest edition it parses under: no
 /// macro is read as code. `None` where no edition parses it.
 pub(crate) fn parse_source(source: &str) -> Option<(SourceFile, Edition)> {
@@ -2989,7 +2993,7 @@ pub(crate) fn numbering_kind(runtime_path: &str) -> String {
         "{} {runtime_path} {:?} {}",
         env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
         crate::metric_selection::selected().names(),
-        VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed),
+        value_probes(),
     )
 }
 
@@ -3010,7 +3014,7 @@ pub(crate) fn file_key(
             test_file,
             cfg,
             crate::metric_selection::selected().names(),
-            VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed),
+            value_probes(),
         ))
         .expect("file instrumentation inputs serialize"),
     );
@@ -3146,7 +3150,7 @@ fn numbered_file(
             .cmp(&right.get("id").and_then(|value| value.as_str()))
     });
 
-    if VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed) && !test_file {
+    if value_probes() && !test_file {
         let skip = |node: &ra_ap_syntax::SyntaxNode| {
             let range = node.text_range();
             in_test_code(&tests, range)
@@ -3513,8 +3517,7 @@ fn probe_insertions(
     // probes below: match arms, short-circuits, loop entries, `?` and
     // decisions record only branch outcomes and conditions. A run that lists
     // its mutants judges them by those probes, so it places them all.
-    let branches = crate::metric_selection::selected().branches
-        || VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed);
+    let branches = crate::metric_selection::selected().branches || value_probes();
     // Match arms. One `const` per match, at the entry of the enclosing block,
     // names every arm's `not selected` and `selected` IDs in source order;
     // each arm then records itself as selected and every arm before it as

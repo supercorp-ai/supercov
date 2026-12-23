@@ -10,7 +10,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{coverage_report::CoverageManifest, lifecycle::atomic_write, run_store::RunIntegrity};
+use crate::{
+    coverage_report::CoverageManifest, lifecycle::atomic_cache_write, run_store::RunIntegrity,
+};
 
 pub const RUST_BUILD_CACHE_SCHEMA_VERSION: u32 = 9;
 const CACHE_FILE: &str = ".supercov/rust-build-cache.json";
@@ -278,7 +280,7 @@ pub(crate) fn read_checked(root: &Path, path: &Path) -> Option<Vec<u8>> {
 pub(crate) fn write_checked(root: &Path, path: &Path, data: &[u8]) {
     let bytes = [&Sha256::digest(data)[..], data].concat();
     // fault-site: rust-build-cache.write-checked
-    let _ = atomic_write(root, path, &bytes);
+    let _ = atomic_cache_write(root, path, &bytes);
 }
 
 // Keep only the most recent workspace's files. This is separate from the
@@ -451,7 +453,7 @@ pub fn write_rust_build_cache(
     let mut bytes = serde_json::to_vec_pretty(&metadata).expect("plain data serializes");
     bytes.push(b'\n');
     // fault-site: rust-build-cache.write
-    atomic_write(project_root, &workspace.join(CACHE_FILE), &bytes)
+    atomic_cache_write(project_root, &workspace.join(CACHE_FILE), &bytes)
         .map_err(|error| error.to_string())?;
     Ok(metadata)
 }

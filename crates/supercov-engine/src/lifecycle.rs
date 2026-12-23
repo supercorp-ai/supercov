@@ -226,6 +226,27 @@ pub(crate) fn atomic_rename(source: &Path, destination: &Path) -> Result<(), Lif
 
 #[track_caller]
 pub(crate) fn atomic_write(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), LifecycleError> {
+    write_in_place_of(root, path, bytes, true)
+}
+
+/// [`atomic_write`] without waiting for the disk, for a cache whose reader
+/// tells a file a crash cut short from a whole one and does the work again.
+#[track_caller]
+pub(crate) fn atomic_cache_write(
+    root: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), LifecycleError> {
+    write_in_place_of(root, path, bytes, false)
+}
+
+#[track_caller]
+fn write_in_place_of(
+    root: &Path,
+    path: &Path,
+    bytes: &[u8],
+    durable: bool,
+) -> Result<(), LifecycleError> {
     let parent = path
         .parent()
         .ok_or_else(|| LifecycleError::UnsafePath(path.into()))?;
@@ -248,7 +269,8 @@ pub(crate) fn atomic_write(root: &Path, path: &Path, bytes: &[u8]) -> Result<(),
                 Err(source) => return Err(io_error(&temporary, source)),
             };
         if let Err(source) = crate::fault::io("atomic-write-sync", io::ErrorKind::Other, || {
-            file.write_all(bytes).and_then(|_| file.sync_all())
+            file.write_all(bytes)?;
+            if durable { file.sync_all() } else { Ok(()) }
         }) {
             let _ = fs::remove_file(&temporary);
             return Err(io_error(&temporary, source));
@@ -258,8 +280,11 @@ pub(crate) fn atomic_write(root: &Path, path: &Path, bytes: &[u8]) -> Result<(),
             let _ = fs::remove_file(&temporary);
             return Err(io_error(path, source));
         }
-        sync_directory(parent)?;
-        return Ok(());
+        return if durable {
+            sync_directory(parent)
+        } else {
+            Ok(())
+        };
     }
     Err(LifecycleError::LockUnavailable)
 }

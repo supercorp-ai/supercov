@@ -142,10 +142,18 @@ pub fn render_rust_region_runtime(
         backend
     };
     let stamp = layout.stamps.get(place).copied().unwrap_or_default();
+    // Every crate compiles what it is given: only a run that places value
+    // probes pays for them.
+    let values = if crate::rust_instrumenter::value_probes() {
+        include_str!("../runtime-assets/rust-value-bindings.rs")
+    } else {
+        ""
+    };
     render(
         &template
             .replace("__SUPERCOV_BACKEND__", &backend)
-            .replace("__SUPERCOV_STAMP__", &format!("({place}, {stamp})")),
+            .replace("__SUPERCOV_STAMP__", &format!("({place}, {stamp})"))
+            .replace("__SUPERCOV_VALUES__", values),
         module_name,
         token,
         crate_key,

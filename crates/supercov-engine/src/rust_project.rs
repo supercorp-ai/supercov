@@ -882,7 +882,11 @@ impl FilePlaces {
                     start = self.end;
                     output = instrument(start)?;
                 }
-                used.map(|used| used + if self.kept { used / 4 + 4 } else { 0 })
+                // A table no file uses may have no room at all.
+                used.map(|used| {
+                    let spare = self.kept && used > 0;
+                    used + if spare { used / 4 + 4 } else { 0 }
+                })
             }
         };
         let placed = FileTransform {
