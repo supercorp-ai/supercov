@@ -95,10 +95,15 @@ public final class SupercovStrongPass {
   public static final class Group {
     private final java.util.Set<Test> passed = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private final java.util.Set<Test> others = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private final Switches switches;
     private boolean spoiled;
     private boolean expired;
     private List<Test> running = new ArrayList<>();
     private long runningSince = System.nanoTime();
+
+    Group(Switches switches) {
+      this.switches = switches;
+    }
 
     public synchronized void started(List<Test> tests) {
       if (tests != running) {
@@ -113,9 +118,17 @@ public final class SupercovStrongPass {
       }
     }
 
-    /** They failed, or did not run to their end. */
+    /**
+     * They failed, or did not run to their end. The first such test is
+     * likely the one that kills the mutant, once it has run alone: the
+     * mutant's next evaluation ends each test after it.
+     */
     public synchronized void notPassed(List<Test> tests) {
       others.addAll(tests);
+      if (!expired) {
+        expired = true;
+        switches.expire();
+      }
     }
 
     /** Something around the tests failed: none of them has an outcome. */
@@ -1079,8 +1092,9 @@ public final class SupercovStrongPass {
         if (together.size() > 1) {
           grouped = candidates.indexOf(together.get(together.size() - 1)) + 1;
           size *= 4;
-          group = new Group();
-          stuck = executeTogether(together, mutant, mutated, group);
+          Switches switches = Switches.of(mutated);
+          group = new Group(switches);
+          stuck = executeTogether(together, mutant, mutated, switches, group);
           if (stuck != null) {
             verdict.untrusted();
           }
@@ -1239,10 +1253,15 @@ public final class SupercovStrongPass {
 
   /** How many tests run together after the first; four times as many each time. */
   private static final int FIRST_GROUP = 8;
-  /** A test that takes longer runs alone: starting the framework is little of it. */
-  private static final long GROUPED_MILLIS = 100L;
+  /**
+   * A test that takes longer runs alone: starting the framework is little of
+   * it, and in a group it may run for nothing, beside one that kills the
+   * mutant (kotlinpoet's pass took 350 s with groups of 100 ms tests, and
+   * 250 s without).
+   */
+  private static final long GROUPED_MILLIS = 10L;
   /** What the tests of one group take at most. */
-  private static final long GROUP_MILLIS = 500L;
+  private static final long GROUP_MILLIS = 50L;
 
   /** The candidates from {@code from} on to run in one execution, at most {@code size}. */
   private List<Test> together(
@@ -1277,13 +1296,16 @@ public final class SupercovStrongPass {
    * its own limit all the same, or null.
    */
   private Test executeTogether(
-      final List<Test> tests, Mutant mutant, ClassLoader loader, final Group group) {
+      final List<Test> tests,
+      Mutant mutant,
+      ClassLoader loader,
+      Switches switches,
+      final Group group) {
     long began = System.nanoTime();
     long expected = 1_000L;
     for (Test test : tests) {
       expected += test.millis() * 3 / 2;
     }
-    Switches switches = Switches.of(loader);
     switches.on(mutant.file, mutant.index);
     Thread worker =
         new Thread(
