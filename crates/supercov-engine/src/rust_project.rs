@@ -604,6 +604,7 @@ fn crate_roots(
             .manifest_path
             .parent()
             .expect("Cargo names a manifest by its absolute path");
+        // fault-site: rust-project.package-directory
         let directory = canonical_directory(directory)?;
         confined_relative(workspace, &directory).or_else(|error| {
             (directory == workspace)
@@ -1069,6 +1070,7 @@ pub(crate) fn prepare_with_compiler(
     let source_roots = roots;
     let elapsed = |started: std::time::Instant| started.elapsed().as_secs_f64() * 1000.0;
     let mut preparation = RustPreparationTimings::default();
+    // fault-site: rust-project.workspace-root
     let workspace = canonical_directory(workspace)?;
     let started = std::time::Instant::now();
     let ((cfg, compiler), metadata) =
@@ -1076,6 +1078,7 @@ pub(crate) fn prepare_with_compiler(
     let cfg = cfg.as_ref();
     let metadata = metadata?;
     preparation.metadata_ms = elapsed(started);
+    // fault-site: rust-project.metadata-root
     let metadata_root = canonical_directory(&metadata.workspace_root)?;
     if metadata_root != workspace {
         return Err(RustProjectError::UnsafePath(

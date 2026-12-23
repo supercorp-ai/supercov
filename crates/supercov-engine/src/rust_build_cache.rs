@@ -267,13 +267,13 @@ fn artifacts_match(target_directory: &Path, expected: &[RustArtifactFingerprint]
 
 /// A file Supercov keeps for the next run behind its own digest: `None` where
 /// it is not a regular file of the project's, or not what was written.
+#[track_caller]
 pub(crate) fn read_checked(root: &Path, path: &Path) -> Option<Vec<u8>> {
     if !regular_directory(&root.join(".supercov/cache"))
         || !fs::symlink_metadata(path).ok()?.file_type().is_file()
     {
         return None;
     }
-    // fault-site: rust-build-cache.read-checked
     let bytes = fs::read(path).ok()?;
     let (digest, data) = bytes.split_at_checked(32)?;
     (digest == &Sha256::digest(data)[..]).then(|| data.to_vec())
@@ -281,9 +281,9 @@ pub(crate) fn read_checked(root: &Path, path: &Path) -> Option<Vec<u8>> {
 
 /// Keeps `data` for [`read_checked`]. Failing only costs the next run the
 /// work of making it again.
+#[track_caller]
 pub(crate) fn write_checked(root: &Path, path: &Path, data: &[u8]) {
     let bytes = [&Sha256::digest(data)[..], data].concat();
-    // fault-site: rust-build-cache.write-checked
     let _ = atomic_cache_write(root, path, &bytes);
 }
 
@@ -309,6 +309,7 @@ pub(crate) struct Numbering {
 }
 
 pub(crate) fn read_transforms(root: &Path) -> Option<(Numbering, Transforms)> {
+    // fault-site: rust-build-cache.read-files
     let data = read_checked(root, &root.join(TRANSFORMS))?;
     let line = data.iter().position(|byte| *byte == b'\n')?;
     let (numbering, files) = data.split_at(line);
@@ -334,6 +335,7 @@ impl TransformWriter {
         let mut data = serde_json::to_vec(numbering).expect("plain data serializes");
         data.push(b'\n');
         data.extend_from_slice(&self.0);
+        // fault-site: rust-build-cache.write-files
         write_checked(root, &root.join(TRANSFORMS), &data);
     }
 }

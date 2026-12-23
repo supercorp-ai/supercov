@@ -212,6 +212,7 @@ pub(crate) fn build_collector(
         kept.map(|(_, build)| Sha256::digest(format!("{command:?}\0{build}\0{code}").as_bytes()));
     let store = |(root, _): (&Path, &str)| root.join(COLLECTOR_STORE);
     let stored = kept
+        // fault-site: rust-runtime.recorder-stored
         .and_then(|kept| crate::rust_build_cache::read_checked(kept.0, &store(kept)))
         .and_then(|bytes| {
             let (of, library) = bytes.split_at_checked(32)?;
@@ -244,6 +245,7 @@ pub(crate) fn build_collector(
         // fault-site: rust-runtime.recorder-keep
         && let Ok(bytes) = fs::read(&library)
     {
+        // fault-site: rust-runtime.recorder-store
         crate::rust_build_cache::write_checked(
             kept.0,
             &store(kept),

@@ -3683,7 +3683,7 @@ fn rust_runs_without_a_file_cache_when_the_write_fails() {
         let project = Project::empty("rust-optional-cache");
         small_crate(&project);
         project.git(&["init", "-q"]);
-        let site = "rust-build-cache.write-checked";
+        let site = "rust-build-cache.write-files";
         let fault = format!("fs.{operation}#{site}");
         let ran = project.supercov_with(
             &["--", "cargo", "test", "--lib"],
@@ -3759,7 +3759,7 @@ fn rust_reuses_unchanged_files_while_the_numbering_holds() {
     project.edit("src/a.rs", "n = 5", "n = 4");
     run(0, "0");
     project.edit("src/a.rs", "n = 4", "n = 5");
-    let site = "rust-build-cache.read-checked";
+    let site = "rust-build-cache.read-files";
     let out = project.supercov_with(
         &["--", "cargo", "test", "--features", "count", "--tests"],
         &[
@@ -21194,10 +21194,10 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.create_dir_all#rust-owned-doctests.packages => rust-owned-doctests.packages",
             "fs.open_with#lifecycle.publish-metadata => lifecycle.publish-metadata",
             "fs.open_with#evidence-archive.write-entries.open-with => evidence-archive.write-entries.open-with",
-            "fs.canonicalize@9",
-            "fs.canonicalize@10",
-            "fs.canonicalize@11",
-            "fs.canonicalize@12",
+            "fs.canonicalize#rust-project.workspace-root => rust-project.workspace-root",
+            "fs.canonicalize#rust-project.metadata-root => rust-project.metadata-root",
+            "fs.canonicalize#rust-project.package-directory => rust-project.package-directory",
+            "fs.canonicalize#rust-project.crate-roots => rust-project.crate-roots",
             "fs.read_to_string@4",
             "fs.read_to_string@5",
             "fs.read_to_string@6",
@@ -21312,7 +21312,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // read, an attempt's evidence listed.
                 "fs.create_dir_all#rust-owned-nextest.attempts => rust-owned-nextest.attempts",
                 "fs.canonicalize#12",
-                "fs.canonicalize#5@2",
+                "fs.canonicalize#rust-cargo-configuration.root@2 => rust-cargo-configuration.root",
                 "fs.read_dir#8",
                 "fs.read#8",
                 "fs.read_dir#9",

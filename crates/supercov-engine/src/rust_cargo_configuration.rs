@@ -1031,6 +1031,7 @@ fn resolve_targets(
     invocation: &CargoTestInvocation,
     model_inputs: &CargoModelInputs,
 ) -> Result<ResolvedTargets, RustCargoConfigurationError> {
+    // fault-site: rust-cargo-configuration.root
     let root = fs::canonicalize(root).map_err(|error| io_error(root, error))?;
     let execution_root =
         fs::canonicalize(execution_root).map_err(|error| io_error(execution_root, error))?;
