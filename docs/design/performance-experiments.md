@@ -137,6 +137,10 @@ On small suites (jinja, cobra, rack) this fixed cost is what keeps Go, Python an
 | Go timeouts: parallel second attempts, or a lower hit limit | Timeouts are most of Go test time (uuid 18.4 of 20.1 s), but either changes what counts as a timeout | Not done (inexact) |
 | Go mutants longest-first across workers | Exact but small | Not done |
 | Trivial compiler equivalence beyond JS | A Go compile per mutant costs about as much as a test run; Python AST equality catches little | Not done (low value) |
+| tree-sitter allocating with mimalloc, the old copy deleted beside the tests, unchanged files' declarations kept (#869) | after an edit that adds an `if`: cobra 1,960 → 1,919 ms, gin 3,104 → 3,040 | Kept |
+| A Go file keeps its probe numbers and instrumented code between runs (#870) | the same edit: gin 3,040 → 2,830 ms (native 2,832), cobra 1,919 → 1,918 (native 1,753) | Kept |
+| Instrumenting Go sources beside the copy instead of after it | cobra 1,290 → 1,291 ms, gin 1,921 → 1,915 | Dropped |
+| What Go's compiler pays for the probes: cobra's package, then with its tests | plain 178 and 613 ms, measured 230 and 699, `go build -cover` 249 and 702; without condition wrappers 204 and 663, without `/*line*/` 223 and 688 | Measured |
 
 ### JavaScript
 
