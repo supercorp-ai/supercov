@@ -1,1 +1,0 @@
-- Go and JVM runs write each test's evidence as one record of its phase, not an event per line and per decision outcome: reading the evidence takes 131 ms instead of 187 ms on gson and 47 ms instead of 59 ms on cobra, with the same results.

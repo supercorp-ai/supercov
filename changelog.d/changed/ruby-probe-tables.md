@@ -1,1 +1,0 @@
-- Ruby's loop and decision probes keep what they have seen per test, then per loop or decision, instead of in one table keyed by both, so a probe allocates no key and a test's end takes only its own pending loops: liquid's measured tests take 3.12 s instead of 3.42 s, with the same results.

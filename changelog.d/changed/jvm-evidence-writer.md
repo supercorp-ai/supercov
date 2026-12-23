@@ -1,1 +1,0 @@
-- A JVM test run writes its evidence through one buffer instead of a byte at a time through a synchronized stream: gson's tests take 2.23 s instead of 2.37 s, with the same results.

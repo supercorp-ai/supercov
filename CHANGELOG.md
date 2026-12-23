@@ -1,5 +1,35 @@
 # Changelog
 
+## 5.2.11
+
+**Changed**
+
+- **Every language: less time around the tests.** Supercov notices at once that the command ended, writes the evidence once instead of twice, lists the project's inputs while the tests run, and no longer reads the published archive back. Setup, reading the evidence and publishing take about 0.15 s less on a small suite. The archive names each obligation once and is several times smaller on suites of many tests.
+- **A run that reuses the last build prepares its copy sooner.** A Maven `target` or the instrumented JavaScript is moved out of the last copy instead of copied file by file. On gson, preparing the copy went from 545 ms to 194 ms.
+- **Ruby: measuring a suite costs about a fifth of what it did.** A probe is one store of a number, and what it proves is worked out after the run. liquid's 800 tests take 0.66 s measured and 0.48 s plain (1.75 s before), and rack's suite 1.1 times its plain time (1.4 before). Tests that run side by side in threads keep their own lines and branches on every Ruby. A process killed with SIGKILL loses the decisions of the test it was in along with its lines, as its run already declares; one that ends through `exit!` loses nothing.
+- **Go: runs start their tests sooner and record decisions cheaper.** Files are parsed once and in parallel, and a decision whose conditions are each reached one way only (`a && b && c`) records how it ended with one store. On gin, preparing the workspace went from 162 ms to 91 ms, with every file written the same.
+- **Java and Kotlin: coverage costs less in tight loops.** A decision records its conditions and its branch with one store, and the evidence goes through one buffer. java-diff-utils' suite went from 25.5 s to 11-17 s under coverage.
+- **Java and Kotlin: mutation testing takes half the time or less.** A test runs without a mutant only once one fails it, short tests run together, the test likeliest to kill a mutant runs first, a mutant with long tests is shared by the JVMs, and one that never ends no longer holds up the others. The time limit is three times the test's time and 5 s. Tests have a duration in the report.
+- **Kotlin: a mutant in a property getter's or a lambda's condition runs only the tests that reach it.** On kotlinpoet the mutation pass takes a third of the time, and 77 mutants no test reaches say `no-coverage` instead of `survived`.
+- **Java: Maven mutation runs of small projects are faster.** The pass leaves the build's own JaCoCo nothing to instrument or report, and keeps Maven's JVM to the JIT's first tier where the project has under 1 MB of Java. typetools' pass went from 3.56 s to 3.20 s, with every verdict and killing test the same.
+- **Python: a run's evidence is read and joined about twice as fast.** On jinja the evidence step went from 350 ms to 290 ms.
+- **Rust: doctests run in as many batches as the machine has cores**, where ten was the most.
+
+**Fixed**
+
+- Mutation testing works on Java projects that build for Java 7. A returned `new Box<>(x)` or generic call was given to a probe as an argument, which Java 7 cannot type, so the instrumented copy did not compile: gson could not be mutation tested at all.
+- A Java or Kotlin mutation run no longer waits forever when a test leaves threads and a security manager behind: gson's run decided every mutant in seconds and never ended.
+- Java: a condition of many `&&` or `||` no longer makes `javac` run for minutes or never finish while the instrumented copy is compiled.
+- Jest projects whose transform comes from a preset run under Supercov: `preset: 'ts-jest'` failed with `Missing semicolon` and recorded no test, because Jest's default `babel-jest` was put ahead of the preset's transform. A preset's reporters run, and its `coverageThreshold` is left unchecked as a project's is. `--preset` on the command line works too.
+- Jest configurations with `projects` are measured: they recorded no test. Projects named by a folder, a configuration file or a pattern, inline ones, their own presets, `--projects` and `--selectProjects` run as Jest runs them, a file in two projects counts as each project's own tests, and mutants run in the project that tests them.
+- Java and Kotlin with Maven: a coverage run after a mutation run no longer fails with "Provider com.supercorp.supercov.SupercovStrong not found".
+- **Java and Kotlin: a slow test no longer turns a surviving mutant into a timeout.** A mutant's time limit comes from how long its test took in the measured run, and a test of several seconds can take several times as long in the mutant pass. The pass now times the test there without the mutant before it calls a timeout, and runs the mutant again where the test is that slow on its own.
+- Kotlin mutants of a `+` or `+=` that calls a function (a list, a `StringBuilder` built by one) are no longer listed: the compiler refused them, and each cost another build.
+- Listing a Ruby project's mutants no longer stops with a panic when a method's
+  whole body is a `!=` comparison, as in `self[key] != nil`. Shopify's liquid
+  has one, so its mutants could not be listed at all.
+- **A type error ts-jest reports fails the suite under Supercov too.** ts-jest was given only the instrumented copy, which is marked `@ts-nocheck`, so a suite that fails to compile without Supercov passed under it. It now checks each file as you wrote it, against your other files as you wrote them, and reports the same errors at the same lines. The check takes the time it takes without Supercov; projects with `diagnostics: false` or `isolatedModules` see no change.
+
 ## 5.2.10
 
 **Fixed**

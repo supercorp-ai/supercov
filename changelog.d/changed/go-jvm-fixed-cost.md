@@ -1,1 +1,0 @@
-- Go, Java and Kotlin: less work around the tests. Source files are parsed in parallel, reading one no longer searches for the parent of every node, and the tests' records are built in parallel.

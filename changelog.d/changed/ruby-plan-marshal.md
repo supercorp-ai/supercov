@@ -1,1 +1,0 @@
-- Ruby runs hand their plan to each Ruby process as Marshal instead of a Ruby literal to evaluate: every process (Bundler, Rake, the tests) starts measuring about 15 ms sooner, and liquid's tests take 1.17 s instead of 1.22 s, with the same results.

@@ -1,1 +1,0 @@
-- Every measured command returns sooner: Supercov notices that the command ended at once rather than at its next look, up to 10 ms later, lists the project's inputs while the tests run, and checks the published evidence while the disk takes it. A project with many earlier runs reads them several at a time.
