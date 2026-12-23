@@ -52,7 +52,12 @@ fi
 mkdir -p "$work"
 source="$work/$project"
 if [ ! -d "$source" ]; then
-  git clone -q --depth 1 --branch "$tag" "$repository" "$source"
+  # GitHub refuses a clone now and then (403, 2026-12-22): three tries.
+  for wait in 10 30 0; do
+    git clone -q --depth 1 --branch "$tag" "$repository" "$source" && break
+    [ "$wait" != 0 ] || exit 128
+    sleep "$wait"
+  done
 fi
 
 # A shard (SHARD=k/n) is the k-th of n shares of the project's source files:
@@ -240,7 +245,18 @@ PY
     fi
     # shellcheck disable=SC2086
     mvn -B -q $(mirror_maven) $flags test-compile org.pitest:pitest-maven:mutationCoverage >&2
-    find . -path '*pit-reports*' -name mutations.xml | head -1
+    # A multi-module build writes a report for each module: all of them, as
+    # one.
+    python3 - <<'PY'
+import pathlib, re
+reports = sorted(p for p in pathlib.Path(".").rglob("mutations.xml") if "pit-reports" in p.parts)
+texts = [p.read_text() for p in reports]
+if texts:
+    head = re.match(r".*?<mutations[^>]*>", texts[0], re.S).group(0)
+    inner = [re.search(r"<mutations[^>]*>(.*)</mutations>", t, re.S) for t in texts]
+    pathlib.Path("pit-all.xml").write_text(head + "".join(m.group(1) for m in inner if m) + "</mutations>\n")
+    print("pit-all.xml")
+PY
   else
     local task="pitest"
     [ -n "$module" ] && task=":$module:pitest"
@@ -296,6 +312,11 @@ case "$scenario" in
     # shellcheck disable=SC2086
     file_options=()
     for f in "${shard_files[@]}"; do file_options+=(--file "$f"); done
+    # Whole, a module's own files: PIT mutates only the module's classes.
+    if [ -n "$module" ] && [ ${#shard_files[@]} = 0 ]; then
+      while read -r f; do shard_files+=("$f"); file_options+=(--file "$f"); done \
+        < <(cd "$source" && find "$module" -path '*/src/main/*' \( -name '*.java' -o -name '*.kt' \) | sort)
+    fi
     # BUDGET (seconds) ends the pass in time, the verdicts reached saved:
     # what it leaves shows as mutants without a verdict.
     budget_options=()

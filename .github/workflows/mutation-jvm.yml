@@ -5,8 +5,9 @@ name: JVM mutation validation
 # with the same parallelism: PIT as a team runs it (it stops at a mutant's
 # first kill) on a shard of each project's source files, Supercov's measured
 # run and strong pass over the same files, then the join of the two
-# (`supercov runs latest mutants pit`) and the times. A project's shards are
-# sized so each job ends within 10 minutes (`shards` in projects.json).
+# (`supercov runs latest mutants pit`) and the times. A project runs whole
+# where that ends within 10 minutes: a shard repeats the build and the
+# measured run, which a team's run does once (`shards` in projects.json).
 
 on:
   workflow_dispatch:
@@ -103,7 +104,7 @@ jobs:
     needs: plan
     if: ${{ needs.plan.outputs.pit != '[]' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -133,7 +134,7 @@ jobs:
           MIRROR: ${{ inputs.mirror && '1' || '' }}
         run: |
           out="out/${{ matrix.project }}/${{ matrix.shard }}"
-          /usr/bin/time -v -o time.txt timeout 540 \
+          /usr/bin/time -v -o time.txt timeout 1680 \
             benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" pit "$out" || echo "exit $?"
           head -12 time.txt
       - uses: actions/upload-artifact@v4
@@ -147,7 +148,7 @@ jobs:
     needs: [plan, build, pit]
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.plan.outputs.supercov != '[]' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -194,7 +195,7 @@ jobs:
           PLAIN: ${{ inputs.plain && '1' || '' }}
         run: |
           out="out/${{ matrix.project }}/${{ matrix.shard }}"
-          /usr/bin/time -v -o time.txt timeout 540 \
+          /usr/bin/time -v -o time.txt timeout 1680 \
             benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" supercov "$out" || echo "exit $?"
           head -12 time.txt
           tail -15 "$out/supercov-strong.log" || true
@@ -235,7 +236,7 @@ jobs:
           HANDCHECK: ${{ matrix.mutant }}
           HANDCHECK_TEST: ${{ matrix.test }}
         run: |
-          timeout 540 benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" handcheck out || echo "exit $?"
+          timeout 1680 benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" handcheck out || echo "exit $?"
           grep -E '^(== |PASSED|FAILED|BUILD ERROR)' out/handcheck-*.log | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
