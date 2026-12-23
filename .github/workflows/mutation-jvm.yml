@@ -1,8 +1,8 @@
 name: JVM mutation validation
 
 # Supercov's strong pass for Java and Kotlin against PIT 1.17.1 on the public
-# projects of benchmarks/mutation-jvm/projects.json, on the same runner type
-# with the same parallelism: PIT as a team runs it (it stops at a mutant's
+# projects of benchmarks/mutation-jvm/projects.json, on the same runner, taking
+# turns, with the same parallelism: PIT as a team runs it (it stops at a mutant's
 # first kill) on a shard of each project's source files, Supercov's measured
 # run and strong pass over the same files, then the join of the two
 # (`supercov runs latest mutants pit`) and the times. A project runs whole
@@ -47,8 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      pit: ${{ steps.plan.outputs.pit }}
-      supercov: ${{ steps.plan.outputs.supercov }}
+      jobs: ${{ steps.plan.outputs.jobs }}
       handchecks: ${{ steps.plan.outputs.handchecks }}
     steps:
       - uses: actions/checkout@v6
@@ -67,11 +66,11 @@ jobs:
                   project: name,
                   shard: index + 1,
                   shards: project.shards ?? 1,
+                  rounds: project.rounds ?? 1,
                   pit: project.pit !== false,
                 })),
               );
-            console.log(`pit=${JSON.stringify(jobs.filter((job) => job.pit))}`);
-            console.log(`supercov=${JSON.stringify(jobs)}`);
+            console.log(`jobs=${JSON.stringify(jobs)}`);
             const checks = (process.env.HANDCHECKS || "").split(";").map((c) => c.trim()).filter(Boolean)
               .map((check, index) => {
                 const [project, mutant, test] = check.split("|");
@@ -84,7 +83,7 @@ jobs:
   # cache it saves brings the next under five.
   build:
     needs: plan
-    if: ${{ needs.plan.outputs.supercov != '[]' }}
+    if: ${{ needs.plan.outputs.jobs != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -99,62 +98,23 @@ jobs:
           name: supercov-bin
           path: target/release/supercov
 
-  pit:
-    name: PIT ${{ matrix.project }} ${{ matrix.shard }}/${{ matrix.shards }}
-    needs: plan
-    if: ${{ needs.plan.outputs.pit != '[]' }}
+  # Both tools on one runner, taking turns: runners of one type differ by half
+  # again and more, which between two jobs passed for a difference between the
+  # tools. A project that ends in a minute takes several rounds (`rounds` in
+  # projects.json), the order turning each round.
+  tools:
+    name: PIT and supercov, ${{ matrix.project }} ${{ matrix.shard }}/${{ matrix.shards }}
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.jobs != '[]' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.pit) }}
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
     steps:
       - uses: actions/checkout@v6
       # Each project's JDK is in JAVA_HOME_<version>_X64 (run.sh).
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: |
-            11
-            17
-            21
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.m2/repository
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: mutation-jvm-${{ matrix.project }}-${{ hashFiles('benchmarks/mutation-jvm/**') }}
-          restore-keys: mutation-jvm-${{ matrix.project }}-
-      - name: PIT
-        env:
-          SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
-          WORK: ${{ runner.temp }}/work
-          MIRROR: ${{ inputs.mirror && '1' || '' }}
-        run: |
-          out="out/${{ matrix.project }}/${{ matrix.shard }}"
-          /usr/bin/time -v -o time.txt timeout 1680 \
-            benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" pit "$out" || echo "exit $?"
-          head -12 time.txt
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: pit-${{ matrix.project }}-${{ matrix.shard }}
-          path: out
-
-  supercov:
-    name: supercov ${{ matrix.project }} ${{ matrix.shard }}/${{ matrix.shards }}
-    needs: [plan, build, pit]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.plan.outputs.supercov != '[]' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.supercov) }}
-    steps:
-      - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -175,14 +135,7 @@ jobs:
           name: supercov-bin
           path: bin
       - run: chmod +x bin/supercov
-      # This shard's PIT report, for the join.
-      - if: ${{ matrix.pit }}
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: pit-${{ matrix.project }}-${{ matrix.shard }}
-          path: out
-      - name: supercov
+      - name: Both tools
         env:
           SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
           WORK: ${{ runner.temp }}/work
@@ -195,19 +148,28 @@ jobs:
           PLAIN: ${{ inputs.plain && '1' || '' }}
         run: |
           out="out/${{ matrix.project }}/${{ matrix.shard }}"
-          /usr/bin/time -v -o time.txt timeout 1680 \
-            benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" supercov "$out" || echo "exit $?"
-          head -12 time.txt
+          for round in $(seq ${{ matrix.rounds }}); do
+            tools="supercov"
+            if [ "${{ matrix.pit }}" = true ]; then
+              tools="pit supercov"
+              [ $((round % 2)) = 0 ] && tools="supercov pit"
+            fi
+            for tool in $tools; do
+              rm -f "$out/$tool.json"
+              timeout 1680 benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" "$tool" "$out" || echo "exit $?"
+              # The time of a run that ended: one that did not wrote none.
+              cat "$out/$tool.json" >> "$out/times.jsonl" || echo "$tool has no time in round $round"
+            done
+            export WARMED=1
+          done
+          cat "$out/times.jsonl"
           tail -15 "$out/supercov-strong.log" || true
           head -40 "$out/supercov-pit.txt" || true
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: supercov-${{ matrix.project }}-${{ matrix.shard }}
-          path: |
-            out/**/*.json
-            out/**/*.txt
-            out/**/*.log
+          name: tools-${{ matrix.project }}-${{ matrix.shard }}
+          path: out
 
   # A disagreement checked by hand (run.sh handcheck): the mutant applied to
   # the source, the test named run alone, then the whole suite.
@@ -245,20 +207,15 @@ jobs:
           path: out
 
   agreement:
-    needs: [plan, pit, supercov]
-    if: ${{ !cancelled() && needs.plan.outputs.supercov != '[]' }}
+    needs: [plan, tools]
+    if: ${{ !cancelled() && needs.plan.outputs.jobs != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
-          pattern: supercov-*-*
-          path: artifacts
-          merge-multiple: true
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: pit-*
+          pattern: tools-*
           path: artifacts
           merge-multiple: true
       - name: Join and summarize

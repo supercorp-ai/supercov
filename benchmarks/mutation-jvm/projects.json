@@ -28,6 +28,7 @@
     "testng": true,
     "jdk": "11",
     "surefire": "2.22.2",
+    "rounds": 5,
     "shards": 1
   },
   "kotlinpoet": {
@@ -51,6 +52,7 @@
     "junit5": false,
     "jdk": "11",
     "gradlePlugin": "1.5.2",
+    "rounds": 5,
     "shards": 1
   },
   "ant": {
