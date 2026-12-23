@@ -11,6 +11,7 @@ each job's files.
 import collections
 import json
 import pathlib
+import statistics
 import sys
 
 root = pathlib.Path(sys.argv[1])
@@ -28,13 +29,7 @@ for path in root.rglob("*.json"):
         continue
     # <project>/<shard>/<file>: a project's shards are summed.
     project = path.relative_to(root).parts[0]
-    if name in ("pit.json", "pit-matrix.json"):
-        times[project][data["scenario"]] += data["ms"]
-    elif name == "supercov.json":
-        times[project]["measure"] += data["measureMs"]
-        profiles[project]["plain ms"] += data.get("plainMs", 0)
-        times[project]["strong"] += data["strongMs"]
-    elif name == "supercov-pit.json":
+    if name == "supercov-pit.json":
         if "pit" not in data:
             rows[project]["join failed"] += 1
             continue
@@ -69,16 +64,34 @@ for path in root.rglob("*.json"):
                     profiles[project]["builds " + kind] += 1
                     profiles[project]["builds " + kind + " ms"] += build.get("ms", 0)
 
+# Every round's times, both tools' on one machine: each shard's median of its
+# rounds, a project's shards summed.
+for path in root.rglob("times.jsonl"):
+    project = path.relative_to(root).parts[0]
+    rounds = collections.defaultdict(list)
+    for line in filter(None, path.read_text().splitlines()):
+        data = json.loads(line)
+        if data["scenario"] == "supercov":
+            rounds["measure"].append(data["measureMs"])
+            rounds["strong"].append(data["strongMs"])
+            rounds["total"].append(data["measureMs"] + data["strongMs"])
+            profiles[project]["plain ms"] += data.get("plainMs", 0)
+        else:
+            rounds[data["scenario"]].append(data["ms"])
+    for name, values in rounds.items():
+        times[project][name] += statistics.median(values)
+        profiles[project][name + " rounds s"] = " ".join(f"{value / 1000:.1f}" for value in values)
+
 columns = ["pit", "supercov", "matched", "agree", "violations", "only PIT", "only Supercov",
            "not compared", "strong ran", "strong killed", "strong survived", "strong timeout",
            "strong error", "join failed"]
-print("| project | " + " | ".join(columns) + " | PIT (s) | PIT matrix (s) | measured run (s) | strong pass (s) |")
-print("|" + " --- |" * (len(columns) + 5))
+print("| project | " + " | ".join(columns) + " | PIT (s) | PIT matrix (s) | Supercov (s) | measured run (s) | strong pass (s) |")
+print("|" + " --- |" * (len(columns) + 6))
 for project in sorted(set(rows) | set(times)):
     row = rows[project]
     t = times[project]
     print(f"| {project} | " + " | ".join(str(row[c]) for c in columns)
-          + f" | {t['pit'] / 1000:.0f} | {t['pit-matrix'] / 1000:.0f} | {t['measure'] / 1000:.0f} | {t['strong'] / 1000:.0f} |")
+          + f" | {t['pit'] / 1000:.0f} | {t['pit-matrix'] / 1000:.0f} | {t['total'] / 1000:.0f} | {t['measure'] / 1000:.0f} | {t['strong'] / 1000:.0f} |")
 print()
 for project, profile in sorted(profiles.items()):
     print("PROFILE", project, dict(profile))

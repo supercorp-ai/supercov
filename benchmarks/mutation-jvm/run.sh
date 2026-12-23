@@ -51,8 +51,9 @@ fi
 
 # What a first run downloads (the build tool, plugins, libraries) is neither
 # tool's time: each scenario runs once untimed before, PIT with no class to
-# mutate and Supercov its measured run alone.
-if [ -z "${WARM:-}" ]; then
+# mutate and Supercov its measured run alone. WARMED=1 says an earlier round
+# of the same job did.
+if [ -z "${WARM:-}" ] && [ -z "${WARMED:-}" ]; then
   if [ "$scenario" = pit ] || [ "$scenario" = pit-matrix ] || [ "$scenario" = supercov ]; then
     WARM=1 WORK="$work/warm" "$0" "$project" "$scenario" "$(mktemp -d)" > /dev/null 2>&1 || true
   fi
