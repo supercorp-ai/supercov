@@ -5635,6 +5635,10 @@ mod tests {
             options("<project/>", &short, &maven, Some("-Xmx1g ")),
             Some(format!("-Xmx1g {first_tier}"))
         );
+        assert_eq!(
+            options("<project/>", &files(&[], &[]), &maven, None).as_deref(),
+            Some(first_tier)
+        );
         // Tests that may run in Maven's own JVM, by the build, the command
         // or the options.
         assert_eq!(
@@ -6604,13 +6608,17 @@ e: /w/copy/src/A.kt: (x, 2): no line
         );
         // Not Maven itself: the property goes through MAVEN_OPTS.
         let again = root.with_extension("again");
-        let request = strong_request(&root, &again, &["sh", "-c", &report], &plan);
-        assert_eq!(run_strong_jvm(&request, &mut Vec::new()), Ok(0));
-        assert!(
-            fs::read_to_string(out.join("opts"))
-                .unwrap()
-                .contains("-Drat.skip=true")
+        // Tests it may run in Maven's own JVM keep that JVM's JIT.
+        let request = strong_request(
+            &root,
+            &again,
+            &["sh", "-c", &report, "sh", "-DforkCount=0"],
+            &plan,
         );
+        assert_eq!(run_strong_jvm(&request, &mut Vec::new()), Ok(0));
+        let opts = fs::read_to_string(out.join("opts")).unwrap();
+        assert!(opts.contains("-Drat.skip=true"), "{opts}");
+        assert!(!opts.contains("TieredStopAtLevel"), "{opts}");
         assert!(
             !fs::read_to_string(out.join("arguments"))
                 .unwrap()
