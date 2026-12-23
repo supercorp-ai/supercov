@@ -370,8 +370,8 @@ fn instrument_sources(
             )
         })?;
         runtime_files().into_iter().try_for_each(|(name, contents)| {
-            // fault-site: go-run.instrument-sources.write-1
             let contents = if name == SIZE_FILE { size.as_str() } else { contents };
+            // fault-site: go-run.instrument-sources.write-1
             write(&at.join(RUNTIME_DIRECTORY).join(name), contents)
         })?;
         runtimes.push((directory.clone(), format!("{module}/{RUNTIME_DIRECTORY}")));
