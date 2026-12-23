@@ -21660,12 +21660,12 @@ fn a_go_run_whose_own_step_fails_says_so() {
             "fs.write@7",
             "fs.read_to_string@7",
             "fs.read_to_string@8",
-            // The module walked and read: a directory, an entry, a source, go.mod.
+            // The module walked and read: a directory, an entry, a test, a source.
             "fs.read_dir@2",
             "fs.file_type@1",
             "fs.read@4",
             "fs.read_to_string@3",
-            "fs.read_to_string@6",
+            "fs.read_to_string@4",
             // The lock and recovery, the inputs captured and digested, the
             // copy recovered, its outputs before and after, the archive, the
             // trash.
@@ -21772,7 +21772,7 @@ fn a_ruby_run_whose_own_step_fails_says_so() {
             "fs.create_dir_all@4",
             "fs.create_dir_all@6",
             "fs.write@2",
-            "fs.write@7",
+            "fs.write@8",
             "fs.rename@1",
             // The project walked and read; the evidence listed and read back.
             "fs.read_dir@2",

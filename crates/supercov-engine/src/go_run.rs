@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     frontend_protocol::validate_frontend_report_request,
     go_instrumenter::{RUNTIME_ALIAS, RUNTIME_IMPORT, rewrite},
-    go_project::{PreparedGoProject, go_integrity_inputs, module_path, prepare_go_project},
+    go_project::{PreparedGoProject, go_integrity_inputs, module_path},
     go_test_harness::{instrument_test_file, probe_array_file, synthesized_harness},
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
@@ -332,10 +332,12 @@ fn runtime_for<'a>(runtimes: &'a [(String, String)], relative: &str) -> &'a str 
 fn instrument_sources(
     project_root: &Path,
     workspace: &Path,
+    files: crate::go_project::GoFiles,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     tags: &str,
 ) -> Result<InstrumentedSources, String> {
-    let project = prepare_go_project(workspace, project_root, roots, tags)?;
+    let project =
+        crate::go_project::prepare_go_project(workspace, project_root, files, roots, tags)?;
 
     // A go.work repository has several modules and no module at its root, so
     // each gets a runtime of its own: an import is resolved against the module
@@ -471,12 +473,49 @@ fn instrument_workspace(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     tags: &str,
 ) -> Result<InstrumentedWorkspace, String> {
+    let files = crate::go_project::discover_go_files(workspace)?;
+    // Each test file's text is instrumented on its own, so all of them are
+    // read first and instrumented side by side, and beside the sources; what
+    // is written stays in order, file by file.
+    let literal_of = |directory: &str| {
+        evidence_directory
+            .join(evidence_name(directory))
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+    };
+    let sources = files
+        .tests
+        .iter()
+        .map(|relative| read(&workspace.join(relative)).map(|source| (relative.clone(), source)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let instrument_tests = || {
+        // A parse apiece is worth a thread: gin has 50 test files.
+        crate::threads::parallel_map_up_to(&sources, sources.len(), |(relative, source)| {
+            let file = package_name(source).map(|_| {
+                instrument_test_file(
+                    source,
+                    RUNTIME_ALIAS,
+                    &literal_of(&directory_of(relative)),
+                    serialised,
+                )
+            });
+            (relative.as_str(), (source, file))
+        })
+        .into_iter()
+        .collect::<BTreeMap<_, _>>()
+    };
+    let (instrumented_sources, mut instrumented_tests) = std::thread::scope(|scope| {
+        let tests = crate::threads::spawn_scoped(scope, instrument_tests);
+        let instrumented = instrument_sources(project_root, workspace, files, roots, tags);
+        let tests = tests.join().unwrap_or_else(crate::threads::rethrow);
+        (instrumented, tests)
+    });
     let InstrumentedSources {
         mut project,
         runtimes,
         probe_count,
         source_packages,
-    } = instrument_sources(project_root, workspace, roots, tags)?;
+    } = instrumented_sources?;
     let import_for = |relative: &str| runtime_for(&runtimes, relative);
     let mut unparseable_tests: Vec<(String, String)> = Vec::new();
 
@@ -487,36 +526,6 @@ fn instrument_workspace(
             .or_default()
             .push(relative);
     }
-
-    // Each test file's text is instrumented on its own, so all of them are
-    // read first and instrumented side by side; what is written stays in
-    // order, file by file.
-    let literal_of = |directory: &str| {
-        evidence_directory
-            .join(evidence_name(directory))
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-    };
-    let sources = project
-        .files
-        .tests
-        .iter()
-        .map(|relative| read(&workspace.join(relative)).map(|source| (relative, source)))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut instrumented_tests = // A parse apiece is worth a thread: gin has 50 test files.
-    crate::threads::parallel_map_up_to(&sources, sources.len(), |(relative, source)| {
-        let file = package_name(source).map(|_| {
-            instrument_test_file(
-                source,
-                RUNTIME_ALIAS,
-                &literal_of(&directory_of(relative)),
-                serialised,
-            )
-        });
-        (relative.as_str(), (source, file))
-    })
-    .into_iter()
-    .collect::<BTreeMap<_, _>>();
 
     let mut packages = Vec::new();
     for (directory, tests) in by_directory {
@@ -1299,8 +1308,15 @@ impl GoServer {
             &FrontendIntegrityInputs::embedded_go(),
         )
         .map_err(|error| error.to_string())?;
-        let sources =
-            instrument_sources(root, workspace, roots.as_ref(), &build_tags(root, command))?;
+        let sources = crate::go_project::discover_go_files(workspace).and_then(|files| {
+            instrument_sources(
+                root,
+                workspace,
+                files,
+                roots.as_ref(),
+                &build_tags(root, command),
+            )
+        })?;
         let widths = sources
             .project
             .decision_widths
@@ -1739,6 +1755,11 @@ mod tests {
             .map(|package| package.directory.as_str())
             .collect::<Vec<_>>();
         assert_eq!(packages, [".", "lib"]);
+        // A workspace that cannot be listed is refused.
+        assert!(
+            instrument_workspace(&root, &root.join("gone"), &root, false, None, "")
+                .is_err_and(|error| error.contains("could not read"))
+        );
         fs::remove_dir_all(&root).ok();
     }
 
@@ -1864,10 +1885,16 @@ mod tests {
             "package m\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {\n\tt.Parallel()\n}\n",
         )
         .unwrap();
-        let probes = crate::go_project::prepare_go_project(&root, &root, None, "")
-            .unwrap()
-            .probes
-            .len();
+        let probes = crate::go_project::prepare_go_project(
+            &root,
+            &root,
+            crate::go_project::discover_go_files(&root).unwrap(),
+            None,
+            "",
+        )
+        .unwrap()
+        .probes
+        .len();
         let prepared = root.with_extension("bin");
         fs::write(&prepared, evidence_reaching_the_first_of(probes)).unwrap();
         let request = go_request(&root, &["cp", "", ""]);

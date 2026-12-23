@@ -61,6 +61,7 @@ Where the time goes:
 |---|---|---|
 | Give `go test` the last run's linked binaries and vet results where every input is the same (`go_tools.rs`) | nothing changed: cobra 197 → 118 ms (plain 124, `-cover` 130), gin 486 → 328 ms (387, 405); evidence identical | Kept |
 | The same after an edit, for the packages it did not touch | gin 1.12 → 1.33–1.43 s: tests ready early wait for their turn to print and hold the places `go test` builds in | Only where test packages are at most half the processors (cobra's `doc` 239 → 223 ms) |
+| Go: test files instrumented beside the sources, from one listing of the copy | preparing cobra 29.2 → 20.6 ms, gin 37.7 → 30.5 ms; cobra run 130 → 112 ms (`-cover` 146), gin 345 → 334 ms (478); evidence identical | Kept |
 | Fixed evidence path, so Go's build cache reuses test packages (#362) | gin 3.5× → 1.84×, cobra 3.5× → 2.25×; test command 2.27 → 1.07 s | Kept |
 
 **Left:** about 0.3 s per run to copy and re-instrument the workspace.
