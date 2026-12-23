@@ -21,6 +21,7 @@ require "coverage"
 # RubyGems loads it, but a process started with `--disable-gems` (test-unit's
 # `assert_separately`) has not: the process record names the interpreter.
 require "rbconfig"
+require_relative "supercov_kept"
 # No `require "json"`: this file loads through RUBYOPT before Bundler sets up,
 # and activating the json default gem here would clash with an application
 # whose Gemfile pins another version. The plan is Ruby's Marshal and the
@@ -37,6 +38,10 @@ module Supercov
   # Set by Supercov's `docker` launcher in a service built from the copy.
   CONTAINER_ENV = "SUPERCOV_CONTAINER"
   SOURCE_ROOT_ENV = "SUPERCOV_RUBY_SOURCE_ROOT"
+  # This runtime's own files.
+  OWN = "#{File.realpath(__dir__)}/"
+  # Where compiled files are kept from run to run.
+  KEPT_ENV = "SUPERCOV_RUBY_COMPILED"
   DEBUG = !ENV["SUPERCOV_RUBY_DEBUG"].to_s.empty?
   # Escape hatch: a comma-separated list of path fragments to measure through
   # Ruby's Coverage module alone, without probe insertions.
@@ -120,30 +125,6 @@ module Supercov
       out << '"'
       out << text.gsub(/["\\\x00-\x1f]/) { |char| ESCAPES[char] || format("\\u%04x", char.ord) }
       out << '"'
-    end
-  end
-
-  module LoadTime
-    module_function
-
-    # Sources are read as bytes; Ruby's default source encoding is UTF-8 and a
-    # magic comment in the file still overrides it when compiling.
-    # The result is UTF-8 whatever the bytes were read as, which is what Ruby
-    # assumes for a file it compiles itself; a magic comment in the source
-    # still wins. Returning the binary string for a file with no insertions
-    # made its literals and regexps ASCII-8BIT under measurement.
-    def apply_edits(source, edits)
-      return source.dup.force_encoding(Encoding::UTF_8) if edits.empty?
-
-      pieces = []
-      cursor = 0
-      edits.each_slice(2) do |offset, text|
-        pieces << source.byteslice(cursor, offset - cursor)
-        pieces << text.b
-        cursor = offset
-      end
-      pieces << source.byteslice(cursor, source.bytesize - cursor)
-      pieces.join.force_encoding(Encoding::UTF_8)
     end
   end
 
@@ -351,6 +332,9 @@ module Supercov
       @seen_hits = {}
       @quoted = {}
       @compiled = {}
+      kept = ENV[KEPT_ENV].to_s
+      checksum = Transport.crc32 unless kept.empty? || @in_container
+      @kept = Kept.new(kept, File.dirname(plan_path), checksum) if checksum
       @unprobed_lines = {}
       @unprobed_files = {}
       @lines_by_file = {}
@@ -439,8 +423,18 @@ module Supercov
     # A planned file's own part of the plan: what loading it with probes
     # needs, or (`detail`) what it takes to report it without them.
     def file_plan(file, detail: false)
+      read_plan(file_plan_text(file, detail: detail))
+    end
+
+    def file_plan_text(file, detail: false)
       offset, size = @files[file].fetch(detail ? 1 : 0)
-      plan = Marshal.load(File.binread(@plan_path, size, @file_plans_at + offset)) # rubocop:disable Security/MarshalLoad
+      File.binread(@plan_path, size, @file_plans_at + offset)
+    end
+
+    def file_plan_at(file) = @file_plans_at + @files[file].first.first
+
+    def read_plan(text)
+      plan = Marshal.load(text) # rubocop:disable Security/MarshalLoad
       # Numbered by line or by probe: written as pairs, a Hash's keys being
       # text there.
       %w[lines unprobed values].each { |name| plan[name] = plan[name].each_slice(2).to_h if plan[name] }
@@ -481,16 +475,19 @@ module Supercov
 
       source = File.binread(path)
       @matched_file = true
-      plan = file_plan(file)
+      text = file_plan_text(file)
+      plan = read_plan(text)
       edits = plan["edits"]
       # Nothing to insert: Ruby's own loader compiles the untouched file, with
       # whatever cache (bootsnap) it keeps, exactly as without Supercov.
       return nil if edits.empty?
 
-      transformed = LoadTime.apply_edits(source, edits)
       @probes.merge!(plan["values"]) if plan["values"]
       left_to_coverage(absolute, plan["unprobed"]) if plan["unprobed"]
-      iseq = RubyVM::InstructionSequence.compile(transformed, path, path, 1)
+      # Ruby's Coverage reads the lines left to it, and a program its own, only
+      # from a file compiled here.
+      iseq = @kept.load(path, source, text, file_plan_at(file)) if @kept && !plan["unprobed"] && !SharedCoverage.program?
+      iseq ||= RubyVM::InstructionSequence.compile(LoadTime.apply_edits(source, edits), path, path, 1)
       @compiled[absolute] = true
       iseq
     rescue SyntaxError, StandardError => error
@@ -500,6 +497,22 @@ module Supercov
         absolute,
         "Supercov could not compile this file with its probes (#{error.class}: #{error.message.to_s.lines.first.to_s.strip}), so it was measured through Ruby's Coverage module alone",
       )
+      nil
+    end
+
+    # A file Supercov puts nothing into, as an earlier run compiled it, or nil
+    # where Ruby is to load it: a measured file is Coverage's to report where
+    # it carries no probes, and a program that started Coverage is to find
+    # every file it would.
+    def kept(path)
+      return nil if @kept.nil? || SharedCoverage.program? || !Loader.kept_here?
+
+      absolute = realpath(path)
+      # The runtime is at another place each run.
+      return nil if absolute.nil? || @planned.key?(absolute) || absolute.start_with?(OWN)
+
+      @kept.load(path, File.binread(path))
+    rescue StandardError
       nil
     end
 
@@ -1538,6 +1551,7 @@ module Supercov
         @sheets.keys.each { |context| flush_keys(context) }
         collect_stdlib(@context, final: true)
         @closed = true
+        @kept&.close(@plan_path)
         record("t" => "exit", "at" => now_ms)
         @transport&.close
         @worker == "main" && @saw_file && !@matched_file
@@ -1731,11 +1745,28 @@ module Supercov
     def load_iseq(path)
       runtime = Supercov.runtime
       if runtime && !runtime.closed
-        compiled = runtime.compile(path)
+        compiled = runtime.compile(path) || runtime.kept(path)
         return compiled if compiled
       end
       defined?(super) ? super : nil
     end
+
+    # Whether a file may be loaded as an earlier run compiled it: not where a
+    # library's own `load_iseq` is in the way, which may rewrite the source.
+    # Bootsnap's only compiles it, and is off here (see `ruby_run.rs`).
+    def self.kept_here?
+      method = RubyVM::InstructionSequence.singleton_class.instance_method(:load_iseq)
+      while method
+        owner = method.owner
+        return false unless owner.equal?(Loader) || @copies.include?(owner) || owner.name.to_s.start_with?("Bootsnap::")
+
+        method = method.super_method
+      end
+      true
+    end
+    @copies = []
+
+    def self.copy = Loader.dup.tap { |copy| @copies << copy }
 
     # Put the hook in front of Ruby's loader and keep it there. A library
     # that prepends its own `load_iseq` later runs before this one, and one
@@ -1751,7 +1782,7 @@ module Supercov
         result = super(*modules)
         # `super`, Module#prepend itself: the copy goes on top without
         # coming back here.
-        super(Loader.dup) if modules.any? { |mod| mod.method_defined?(:load_iseq) || mod.private_method_defined?(:load_iseq) }
+        super(Loader.copy) if modules.any? { |mod| mod.method_defined?(:load_iseq) || mod.private_method_defined?(:load_iseq) }
         result
       end
     end

@@ -141,6 +141,7 @@ const mappings = [
     "supercov_rspec.rb",
     "supercov_runtime.rb",
     "supercov_strong.rb",
+    "supercov_kept.rb",
     "supercov_testunit.rb",
   ]),
 ];

@@ -15579,6 +15579,233 @@ fn imports_that_cannot_add_anything_are_refused() {
     );
 }
 
+/// A Ruby run loads the files an earlier run compiled, a suite's own tests
+/// and gems too, and the program cannot tell: the suite prints what it prints
+/// without Supercov on the first run and on the next, warnings, highlighted
+/// errors and refused files included, and an edit is measured.
+#[cfg(unix)]
+#[test]
+fn a_ruby_run_loads_what_the_last_one_compiled_and_nothing_else_changes() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-kept");
+    project.write(
+        "lib/sign.rb",
+        "def sign(n)\n  if n < 0\n    return -1\n  end\n  1\nend\n",
+    );
+    project.write("test/bom.rb", "\u{feff}BOM = \"é\".encoding.name\n");
+    project.write(
+        "test/latin.rb",
+        "# encoding: iso-8859-1\nLATIN = \"a\".encoding.name\n",
+    );
+    project.write(
+        "test/warned.rb",
+        "def warned\n  unused = 1\n  2\nend\nwarned\n",
+    );
+    project.write("test/refused.rb", "def refused(\n  1 +\nend end\n");
+    project.write(
+        "test/frozen.rb",
+        "# frozen_string_literal: true\nFROZEN = \"a\".frozen?\nBEGIN { puts \"begins\" }\nputs __FILE__, __dir__, __LINE__\n__END__\nnot code (\n",
+    );
+    project.write(
+        "test/shout.rb",
+        "module Shout\n  refine(String) { def shout = upcase + \"!\" }\nend\nusing Shout\nSHOUTED = \"hey\".shout\nBLOCK = proc { |a, b = 2, *c, d:, **e, &f| a }\ndef raises = nil.missing(1)\n",
+    );
+    let tests = |argument: &str| {
+        format!(
+            r##"$stdout.sync = true
+$LOAD_PATH.unshift(File.expand_path("../lib", __dir__))
+require "minitest/autorun"
+require "sign"
+%w[bom latin warned refused frozen shout].each do |name|
+  require_relative name
+rescue SyntaxError => error
+  puts error.message.gsub(__dir__, "")
+end
+2.times {{ load File.expand_path("frozen.rb", __dir__) }}
+puts [BOM, LATIN, FROZEN, SHOUTED, BLOCK.parameters, BLOCK.source_location].inspect
+puts method(:raises).source_location.inspect
+begin
+  raises
+rescue NoMethodError => error
+  puts error.respond_to?(:detailed_message) ? error.detailed_message(highlight: false) : error.message
+  puts error.backtrace_locations.first.absolute_path, error.backtrace.first
+end
+class SignTest < Minitest::Test
+  def test_sign = assert_kind_of(Integer, sign({argument}))
+end
+"##
+        )
+    };
+    project.write("test/sign_test.rb", &tests("1"));
+    // What the files print, up to Minitest's own lines, which name a time.
+    let printed = |text: String| {
+        let text = text.split("Run options:").next().unwrap().to_owned();
+        assert!(text.contains("begins"), "{text}");
+        text
+    };
+    let warnings = |text: String| {
+        text.lines()
+            .filter(|line| line.contains("warning:"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let plain = std::process::Command::new(&ruby)
+        .args(["-w", "test/sign_test.rb"])
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    let said = printed(String::from_utf8_lossy(&plain.stdout).into_owned());
+    let warned = warnings(String::from_utf8_lossy(&plain.stderr).into_owned());
+    assert!(
+        warned.iter().any(|line| line.contains("unused")),
+        "{warned:?}"
+    );
+    let run = || {
+        let ran = project.supercov(&["--", &ruby, "-w", "test/sign_test.rb"]);
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        assert_eq!(printed(ran.stdout()), said);
+        assert_eq!(warnings(ran.stderr()), warned);
+        project
+            .supercov(&["runs", "latest", "file", "lib/sign.rb"])
+            .stdout()
+            .lines()
+            .filter(|line| !line.contains("Inspect: "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let store = project.root.join(".supercov/cache/ruby-compiled");
+    let kept = || {
+        let mut kept = std::fs::read_dir(&store)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let time = path.metadata().unwrap().modified().unwrap();
+                (path, time)
+            })
+            .collect::<Vec<_>>();
+        kept.sort();
+        kept
+    };
+    let first = run();
+    assert!(first.contains("return -1"), "{first}");
+    // Kept from the second run on: a checkout may never see one.
+    assert_eq!(kept(), []);
+    assert_eq!(run(), first);
+    let written = kept();
+    assert!(written.len() > 5, "{written:?}");
+    // The next run compiles nothing it can load, and reports the same.
+    assert_eq!(run(), first);
+    assert_eq!(kept(), written);
+    // A file that changed is compiled again, a kept one that was damaged too.
+    project.write(
+        "lib/sign.rb",
+        "def sign(n)\n  if n < 0\n    return -2\n  end\n  1\nend\n",
+    );
+    for (path, _) in &written {
+        let mut bytes = std::fs::read(path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(path, bytes).unwrap();
+    }
+    let edited = run();
+    assert!(edited.contains("return -2"), "{edited}");
+    // A store that cannot be written keeps nothing and stops nothing.
+    std::fs::remove_dir_all(&store).unwrap();
+    std::fs::write(&store, "").unwrap();
+    assert_eq!(run(), edited);
+}
+
+/// Go links a package's test binary and vets the package on every run. A
+/// run under Supercov takes both from the last run with the same inputs, and
+/// what it reports is what a run that did them again would: an edit is
+/// measured, a finding of vet's is printed each time.
+#[test]
+fn a_go_run_links_and_vets_again_only_what_changed() {
+    let Some(go) = go() else {
+        eprintln!("skipping: no Go toolchain found");
+        return;
+    };
+    let project = Project::empty("go-kept-tools");
+    let write = |name: &str, text: &str| project.write(name, text);
+    write("go.mod", "module kept\n\ngo 1.22\n");
+    write(
+        "a/a.go",
+        "package a\n\nfunc Sign(n int) int {\n\tif n < 0 {\n\t\treturn -1\n\t}\n\treturn 1\n}\n",
+    );
+    let test = |n: i32, want: i32| {
+        format!(
+            "package a\n\nimport \"testing\"\n\nfunc TestSign(t *testing.T) {{\n\tif Sign({n}) != {want} {{\n\t\tt.Fatal(\"sign\")\n\t}}\n}}\n"
+        )
+    };
+    write("a/a_test.go", &test(1, 1));
+    write("b/b.go", "package b\n\nfunc Two() int { return 2 }\n");
+    write(
+        "b/b_test.go",
+        "package b\n\nimport \"testing\"\n\nfunc TestTwo(t *testing.T) {\n\tif Two() != 2 {\n\t\tt.Fatal(\"two\")\n\t}\n}\n",
+    );
+    let run = || project.supercov(&["--", go, "test", "./..."]);
+    let kept = |tool: &str| {
+        std::fs::read_dir(project.root.join(".supercov/cache/go-tools"))
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(tool)
+            })
+            .count()
+    };
+    // All it says but the lines that name the run.
+    let uncovered = || {
+        project
+            .supercov(&["runs", "latest", "file", "a/a.go"])
+            .stdout()
+            .lines()
+            .filter(|line| !line.contains("Inspect: "))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+    };
+    let first = run();
+    assert_eq!(first.code(), 0, "{}", first.stderr());
+    // Kept from the second run on: a checkout may never see one.
+    assert_eq!(kept("link-"), 0);
+    assert_eq!(run().code(), 0);
+    assert_eq!(kept("link-"), 2);
+    // A newer Go keeps vet's results itself: none are kept for it.
+    let vetted = kept("vet-");
+    let before = uncovered();
+    assert!(before.contains("return -1"), "{before}");
+    // Nothing changed: the same answer, and nothing linked or vetted.
+    assert_eq!(run().code(), 0);
+    assert_eq!((kept("link-"), kept("vet-")), (2, vetted));
+    assert_eq!(uncovered(), before);
+    // One package's test changed: that one is linked again and measured.
+    write("a/a_test.go", &test(-1, -1));
+    assert_eq!(run().code(), 0);
+    assert_eq!(kept("link-"), 3);
+    assert!(!uncovered().contains("return -1"));
+    // A test that now fails fails, and one back as it was passes.
+    write("a/a_test.go", &test(-1, 5));
+    assert_eq!(run().code(), 1);
+    write("a/a_test.go", &test(1, 1));
+    assert_eq!(run().code(), 0);
+    assert_eq!(uncovered(), before);
+    // What vet finds is printed by every run.
+    write(
+        "a/a_test.go",
+        "package a\n\nimport \"testing\"\n\nfunc TestSign(t *testing.T) {\n\tt.Logf(\"%d\", \"one\")\n}\n",
+    );
+    for _ in 0..2 {
+        let found = run();
+        assert_eq!(found.code(), 1);
+        let said = format!("{}{}", found.stdout(), found.stderr());
+        assert!(said.contains("Logf format %d"), "{said}");
+    }
+}
+
 /// Go's flags reach `go test` through GOFLAGS, so a suite started from a
 /// Makefile is measured, and a command that is not `go test` is left as
 /// written instead of being handed `-count=1`.
@@ -21433,12 +21660,12 @@ fn a_go_run_whose_own_step_fails_says_so() {
             "fs.write@7",
             "fs.read_to_string@7",
             "fs.read_to_string@8",
-            // The module walked and read: a directory, an entry, a source, go.mod.
+            // The module walked and read: a directory, an entry, a test, a source.
             "fs.read_dir@2",
             "fs.file_type@1",
             "fs.read@4",
             "fs.read_to_string@3",
-            "fs.read_to_string@6",
+            "fs.read_to_string@4",
             // The lock and recovery, the inputs captured and digested, the
             // copy recovered, its outputs before and after, the archive, the
             // trash.
@@ -21448,7 +21675,7 @@ fn a_go_run_whose_own_step_fails_says_so() {
             "fs.open@1",
             "fs.read_dir@3",
             "fs.read_dir@9",
-            "fs.read_dir@13",
+            "fs.read_dir@14",
             "fs.create_dir_all@15",
             // The project's Go listed again as the run prepares it.
             "fs.read_dir#go-project.walk@2 => go-project.walk",
@@ -21543,9 +21770,9 @@ fn a_ruby_run_whose_own_step_fails_says_so() {
             "fs.canonicalize@1",
             "fs.create_dir_all@3",
             "fs.create_dir_all@4",
-            "fs.create_dir_all@5",
+            "fs.create_dir_all@6",
             "fs.write@2",
-            "fs.write@7",
+            "fs.write@8",
             "fs.rename@1",
             // The project walked and read; the evidence listed and read back.
             "fs.read_dir@2",
@@ -21560,7 +21787,7 @@ fn a_ruby_run_whose_own_step_fails_says_so() {
             "fs.create_dir_all@2",
             "fs.open@1",
             "fs.read@7",
-            "fs.create_dir_all@6",
+            "fs.create_dir_all@7",
             "fs.read_dir entry#1 => ruby-project.walk",
             "fs.read_dir entry#2 => ruby-evidence.read-evidence-directory",
             // The report the run built, refused as one Supercov got wrong.
@@ -21584,11 +21811,11 @@ fn a_ruby_run_that_cannot_keep_its_work_says_so() {
     };
     let command = ["--", ruby.as_str(), "-Ilib", "test/w_test.rb"];
     for entry in [
-        "fs.create_dir_all@5 => ruby-run.run-direct-ruby-in",
+        "fs.create_dir_all@6 => ruby-run.run-direct-ruby-in",
         "fs.read_dir@5 => ruby-run.copy-tree.read-dir",
         "fs.read_dir@6 => ruby-run.copy-tree.read-dir",
         "fs.file_type@7 => ruby-run.copy-tree.file-type",
-        "fs.create_dir_all@6 => ruby-run.copy-tree.create-dir-all",
+        "fs.create_dir_all@7 => ruby-run.copy-tree.create-dir-all",
         "fs.copy@1 => ruby-run.copy-tree.copy",
         "fs.read_dir entry#2 => ruby-run.copy-tree.read-dir",
     ] {

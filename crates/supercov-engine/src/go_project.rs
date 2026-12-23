@@ -350,16 +350,16 @@ pub(crate) fn unparseable_limitation(file: &str, reason: &str) -> serde_json::Va
     })
 }
 
-/// `root`'s sources measured; `project` is where the run's caches are (the
-/// project the workspace `root` is a copy of), and `tags` the build tags
-/// the command builds with.
-pub fn prepare_go_project(
+/// `root`'s sources, those of `files` found in it, measured; `project` is
+/// where the run's caches are (the project the workspace `root` is a copy
+/// of), and `tags` the build tags the command builds with.
+pub(crate) fn prepare_go_project(
     root: &Path,
     project: &Path,
+    mut files: GoFiles,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     tags: &str,
 ) -> Result<PreparedGoProject, String> {
-    let mut files = discover_go_files(root)?;
     match roots {
         Some(roots) => {
             roots.narrow(&mut files.sources, &mut files.excluded, String::as_str);
@@ -742,9 +742,14 @@ mod tests {
             "package extra\n\nfunc G() int {\n\treturn 1\n}\n",
         );
 
-        let project =
-            prepare_go_project(&root, &root, Some(&explicit_roots(&root, &["app.go"])), "")
-                .unwrap();
+        let project = prepare_go_project(
+            &root,
+            &root,
+            discover_go_files(&root).unwrap(),
+            Some(&explicit_roots(&root, &["app.go"])),
+            "",
+        )
+        .unwrap();
         assert_eq!(project.files.sources, ["app.go"], "{:?}", project.files);
         assert!(
             project
@@ -805,7 +810,8 @@ mod tests {
             &format!("package lib{function}"),
         );
 
-        let project = prepare_go_project(&root, &root, None, "").unwrap();
+        let project =
+            prepare_go_project(&root, &root, discover_go_files(&root).unwrap(), None, "").unwrap();
         assert_eq!(
             project.files.sources,
             ["app.go", "doc/gen.go", "internal/examples/kept.go"]
@@ -848,6 +854,7 @@ mod tests {
         let named = prepare_go_project(
             &root,
             &root,
+            discover_go_files(&root).unwrap(),
             Some(&explicit_roots(&root, &["examples"])),
             "",
         )
@@ -922,7 +929,8 @@ mod tests {
         );
         write(&root, "broken.go", "package main\n\nfunc f( {\n");
 
-        let project = prepare_go_project(&root, &root, None, "").unwrap();
+        let project =
+            prepare_go_project(&root, &root, discover_go_files(&root).unwrap(), None, "").unwrap();
         assert_eq!(project.unparseable.len(), 1);
         assert_eq!(project.unparseable[0].0, "broken.go");
         // And the hole it leaves is declared, not merely printed: a
@@ -955,7 +963,9 @@ mod tests {
         // measure has to say so instead of reporting success.
         let root = fixture("empty");
         write(&root, "go.mod", "module example.com/app\n");
-        assert!(prepare_go_project(&root, &root, None, "").is_err());
+        assert!(
+            prepare_go_project(&root, &root, discover_go_files(&root).unwrap(), None, "").is_err()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

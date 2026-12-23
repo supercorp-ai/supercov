@@ -11,7 +11,7 @@ use std::{
     ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
@@ -59,11 +59,15 @@ fn elapsed_ms(started: Instant) -> f64 {
     (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
 }
 
-fn embedded_runtime_files() -> [(&'static str, &'static [u8]); 5] {
+fn embedded_runtime_files() -> [(&'static str, &'static [u8]); 6] {
     [
         (
             "supercov_runtime.rb",
             include_bytes!("../runtime-assets/ruby/supercov_runtime.rb"),
+        ),
+        (
+            KEPT_PROGRAM,
+            include_bytes!("../runtime-assets/ruby/supercov_kept.rb"),
         ),
         (
             "supercov_rspec.rb",
@@ -147,6 +151,7 @@ fn environment(
         "SUPERCOV_PROJECT_ROOT",
         "SUPERCOV_CONTEXT",
         "SUPERCOV_RUBY_WORKER",
+        COMPILED_ENV,
     ] {
         take(key);
     }
@@ -177,6 +182,64 @@ fn environment(
 /// against 1.9% with the cache off. Supercov compiles every measured file
 /// itself, so the cache saves nothing here.
 const BOOTSNAP_COMPILE_CACHE: (&str, &str) = ("DISABLE_BOOTSNAP_COMPILE_CACHE", "1");
+
+/// Where the runtime keeps the files Ruby compiled, for the next run to load
+/// instead of compiling them again (`Kept` in `supercov_runtime.rb`).
+const COMPILED_STORE: &str = ".supercov/cache/ruby-compiled";
+const COMPILED_ENV: &str = "SUPERCOV_RUBY_COMPILED";
+const KEPT_PROGRAM: &str = "supercov_kept.rb";
+
+/// Compiles what the run's processes noted they could not find in `store`
+/// (`supercov_kept.rb`), beside the rest of the run: one process for each
+/// Ruby the command started, waited for when the result is dropped.
+fn compile_for_the_next_run(ruby_directory: &Path, runtime: &Path, store: &Path) -> Compiling {
+    let mut notes = std::collections::BTreeMap::<String, Vec<PathBuf>>::new();
+    std::fs::read_dir(ruby_directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("compile-"))
+        .for_each(|entry| {
+            // The interpreter that left it, on a line of its own.
+            let note = std::fs::read(entry.path()).unwrap_or_default();
+            let interpreter = note.split(|byte| *byte == b'\n').next().unwrap_or_default();
+            notes
+                .entry(String::from_utf8_lossy(interpreter).into_owned())
+                .or_default()
+                .push(entry.path());
+        });
+    Compiling(
+        notes
+            .into_iter()
+            .filter_map(|(interpreter, notes)| {
+                std::process::Command::new(interpreter)
+                    .arg("--disable-gems")
+                    .arg(runtime.join(KEPT_PROGRAM))
+                    .arg(store)
+                    .args(notes)
+                    .env_remove("RUBYOPT")
+                    .env_remove("RUBYLIB")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok()
+            })
+            .collect(),
+    )
+}
+
+/// Processes compiling for the next run. They read the run's work, so they
+/// have ended before it is removed.
+struct Compiling(Vec<std::process::Child>);
+
+impl Drop for Compiling {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.wait();
+        }
+    }
+}
 
 /// The fingerprint a later query compares against the stored run: the same
 /// discovery and inputs the run used, without preparing a plan.
@@ -296,7 +359,20 @@ fn run_direct_ruby_in(
         let adapter_setup_ms = elapsed_ms(adapter_started);
 
         let source_inputs = source_inputs.manifest_beside_tests();
+        let mut variables = environment(
+            std::env::vars_os().collect(),
+            &root,
+            &request.run_id,
+            &runtime_directory,
+            &plan_path,
+            &evidence_directory,
+        );
+        let compiled = root.join(COMPILED_STORE);
+        if crate::go_tools::ran_before(&compiled) {
+            variables.push((COMPILED_ENV.into(), compiled.as_os_str().to_owned()));
+        }
         let test_started = Instant::now();
+        let tests_began = SystemTime::now();
         let plan = ExecutionPlan {
             preparation: Vec::new(),
             test: ExecutionPhase {
@@ -306,14 +382,7 @@ fn run_direct_ruby_in(
                     program: request.command[0].clone().into(),
                     arguments: request.command[1..].iter().map(OsString::from).collect(),
                     cwd: root.clone(),
-                    environment: Some(environment(
-                        std::env::vars_os().collect(),
-                        &root,
-                        &request.run_id,
-                        &runtime_directory,
-                        &plan_path,
-                        &evidence_directory,
-                    )),
+                    environment: Some(variables),
                     captured_output: None,
                     keep_failed_output: false,
                     console: None,
@@ -324,6 +393,7 @@ fn run_direct_ruby_in(
         let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
             .map_err(|error| error.to_string())?;
         let test_command_ms = elapsed_ms(test_started);
+        let compiling = compile_for_the_next_run(&ruby_directory, &runtime_directory, &compiled);
         if let Some(signal) = execution.interrupted_signal {
             return Err(format!(
                 "the test command was interrupted by {}; no run was published",
@@ -391,6 +461,7 @@ fn run_direct_ruby_in(
         }
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
         let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
+        drop(compiling);
         remove_scratch_tree_deferred(&root, &ruby_directory).map_err(|error| error.to_string())?;
         crate::lifecycle::sweep_trash_in_background(&root);
         let evidence_publication_ms = elapsed_ms(publication_started);
@@ -433,6 +504,7 @@ fn run_direct_ruby_in(
         };
         let run_directory = publish_archived_run(&root, &metadata, &archive_path, archived)
             .map_err(|error| error.to_string())?;
+        crate::go_tools::drop_unused(&compiled, tests_began);
         // fault-site: ruby-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         let RubyFrontendRun {

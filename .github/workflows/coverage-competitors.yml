@@ -15,6 +15,10 @@ on:
         description: "Space-separated projects of scripts/speed/languages.mjs (default: all)"
         required: false
         default: ""
+      rounds:
+        description: "Timed rounds of each project"
+        required: false
+        default: "3"
       supercov_ref:
         description: "The revision Supercov is built from (default: the one dispatched)"
         required: false
@@ -113,7 +117,7 @@ jobs:
         env:
           SPEED_PROJECT: ${{ matrix.project }}
           SPEED_NATIVE: "1"
-          SPEED_ROUNDS: "3"
+          SPEED_ROUNDS: ${{ inputs.rounds || '3' }}
           SPEED_OUTPUT: ${{ runner.temp }}/results
           SUPERCOV_BINARIES: supercov=${{ runner.temp }}/bin/supercov
         run: |
