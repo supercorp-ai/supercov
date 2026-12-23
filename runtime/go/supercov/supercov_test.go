@@ -54,3 +54,58 @@ func TestOneTestRecordsEachDistinctVectorOnce(t *testing.T) {
 		t.Errorf("recorded %d distinct vectors across 50 evaluations, want 2", got)
 	}
 }
+
+// A decision whose conditions record its ends stores the one it came to and
+// nothing for the conditions before it, and gives back each value with the
+// type it had.
+func TestAConditionStoresTheEndItIs(t *testing.T) {
+	type flag bool
+	Arm(4, []uint8{2})
+
+	reached := func(name string, evaluate func()) map[uint32]uint32 {
+		done := EnterTest(name)
+		evaluate()
+		done()
+		probes := map[uint32]uint32{}
+		for _, record := range records {
+			if record.name == name {
+				for _, hit := range record.probes {
+					probes[hit.index] = hit.value
+				}
+			}
+		}
+		return probes
+	}
+	for _, at := range []struct {
+		name     string
+		evaluate func() bool
+		value    bool
+		end      uint32
+	}{
+		{"T true", func() bool { return T(1, true) }, true, 1},
+		{"T false", func() bool { return T(1, false) }, false, 0},
+		{"F true", func() bool { return F(2, true) }, true, 0},
+		{"F false", func() bool { return F(2, false) }, false, 2},
+		{"TV true", func() bool { var v flag = TV(3, flag(true)); return bool(v) }, true, 3},
+		{"TV false", func() bool { return bool(TV(3, flag(false))) }, false, 0},
+		{"FV true", func() bool { return bool(FV(1, flag(true))) }, true, 0},
+		{"FV false", func() bool { var v flag = FV(1, flag(false)); return bool(v) }, false, 1},
+		{"BV true", func() bool { var v flag = BV(2, 3, flag(true)); return bool(v) }, true, 2},
+		{"BV false", func() bool { return bool(BV(2, 3, flag(false))) }, false, 3},
+		{"T past the array", func() bool { return T(1000, true) }, true, 0},
+		{"F past the array", func() bool { return F(1000, false) }, false, 0},
+	} {
+		var value bool
+		probes := reached(at.name, func() { value = at.evaluate() })
+		if value != at.value {
+			t.Errorf("%s gave %v", at.name, value)
+		}
+		want := 1
+		if at.end == 0 {
+			want = 0
+		}
+		if len(probes) != want || (want == 1 && probes[at.end] != 2) {
+			t.Errorf("%s recorded %v, want end %d", at.name, probes, at.end)
+		}
+	}
+}

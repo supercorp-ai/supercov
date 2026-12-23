@@ -1,0 +1,1 @@
+- Go: a decision whose conditions are each reached one way only (`a && b && c`, `a || b && c`) now records the way it ended with one store, instead of a call for each condition and one for the outcome. gin's suite runs in 0.48 s under Supercov instead of 0.53 s (0.39 s without); the hits and condition vectors recorded are the same, test by test.

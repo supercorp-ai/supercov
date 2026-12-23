@@ -1073,7 +1073,8 @@ pub fn run_direct_go(
                 silent.join(", ")
             );
         }
-        let evidence = merge_evidence(parts);
+        let mut evidence = merge_evidence(parts);
+        crate::owned_evidence::read_ends(&mut evidence, &instrumented.project.probes);
         let unattributed = instrumented
             .packages
             .iter()

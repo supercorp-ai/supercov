@@ -11,9 +11,25 @@ func CV[T ~bool](id uint32, index uint8, value T) T {
 	return value
 }
 
-// BV is BD for a decision used as a value, returning the expression with
+// TV, FV and BV are T, F and B for a condition of such a decision.
+func TV[V ~bool](end uint32, value V) V {
+	T(end, bool(value))
+	return value
+}
+
+func FV[V ~bool](end uint32, value V) V {
+	F(end, bool(value))
+	return value
+}
+
+func BV[V ~bool](whenTrue, whenFalse uint32, value V) V {
+	B(whenTrue, whenFalse, bool(value))
+	return value
+}
+
+// BDV is BD for a decision used as a value, returning the expression with
 // the type it had.
-func BV[T ~bool](whenTrue, whenFalse, id uint32, value T) T {
+func BDV[T ~bool](whenTrue, whenFalse, id uint32, value T) T {
 	BD(whenTrue, whenFalse, id, bool(value))
 	return value
 }
