@@ -1256,8 +1256,7 @@ public final class SupercovStrongPass {
   /**
    * A test that takes longer runs alone: starting the framework is little of
    * it, and in a group it may run for nothing, beside one that kills the
-   * mutant (kotlinpoet's pass took 350 s with groups of 100 ms tests, and
-   * 250 s without).
+   * mutant.
    */
   private static final long GROUPED_MILLIS = 10L;
   /** What the tests of one group take at most. */
