@@ -539,10 +539,7 @@ pub(crate) fn prepare_go_project(
         decision_widths,
         decision_slots,
         // Slots are numbered from 1.
-        probe_slots: match sizes.probes {
-            0 => 0,
-            probes => probes as usize + 1,
-        },
+        probe_slots: sizes.probes as usize + 1,
         keep,
         unparseable,
     })
