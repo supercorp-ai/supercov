@@ -287,6 +287,7 @@ fn stable_evidence_directory(root: &Path, workspace: &Path) -> PathBuf {
 fn fresh_evidence_directory(root: &Path, directory: &Path) -> Result<(), String> {
     crate::lifecycle::remove_scratch_tree_deferred(root, directory)
         .map_err(said)
+        // fault-site: go-run.fresh-evidence-directory
         .and_then(|_| fs::create_dir_all(directory).map_err(said))
 }
 
@@ -575,6 +576,7 @@ fn instrument_workspace(
                 }
                 unattributed.extend(file.unattributed.iter().cloned());
                 // Written also when nothing in it changed, for its name.
+                // fault-site: go-run.instrument-workspace.write-test
                 write(
                     &path,
                     &named_for_the_project(

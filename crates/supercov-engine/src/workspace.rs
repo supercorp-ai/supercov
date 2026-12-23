@@ -14,7 +14,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::fault_fs::{self as fs, OpenOptions};
-use crate::lifecycle::{LifecycleError, ProjectLock, atomic_rename, remove_stored_tree_deferred};
+use crate::lifecycle::{LifecycleError, ProjectLock, remove_scratch_tree_deferred};
 
 pub(crate) const WORKSPACE_MARKER: &str = ".supercov-workspace-store";
 pub(crate) const WORKSPACE_MARKER_CONTENTS: &[u8] =
@@ -581,8 +581,11 @@ impl WorkspaceOperations for SystemWorkspaceOperations {
     }
 
     fn rename(&mut self, source: &Path, destination: &Path) -> Result<(), WorkspaceError> {
+        // Not synced, as no file of the copy is: a copy a power cut left torn
+        // is torn with its directory synced too, and the next run makes it
+        // again. On a busy disk the sync held a run up for half a second.
         // fault-site: workspace.rename
-        atomic_rename(source, destination).map_err(WorkspaceError::from)
+        fs::rename(source, destination).map_err(|error| io_error(destination, error))
     }
 }
 
@@ -1164,7 +1167,7 @@ pub fn prepare_isolated_workspace(
     ensure_container(root)?;
     let mut operations = SystemWorkspaceOperations;
     let workspace = isolated_workspace_path(root, run_id)?;
-    remove_stored_tree_deferred(root, &workspace)?;
+    remove_scratch_tree_deferred(root, &workspace)?;
     let canonical_root = canonicalize_simplified(root).map_err(|error| io_error(root, error))?;
     copy_tree(
         root,
@@ -1252,7 +1255,7 @@ pub fn recover_cached_workspace(
     if fs::symlink_metadata(&workspace).is_err()
         && let Some((_, newest)) = previous.first()
     {
-        atomic_rename(newest, &workspace)?;
+        fs::rename(newest, &workspace).map_err(|error| io_error(&workspace, error))?;
         previous.remove(0);
         restored = true;
     }
@@ -1263,7 +1266,7 @@ pub fn recover_cached_workspace(
         .chain(previous.into_iter().map(|(_, path)| path))
         .chain(invalid_previous)
     {
-        remove_stored_tree_deferred(root, &path)?;
+        remove_scratch_tree_deferred(root, &path)?;
     }
     Ok(CacheRecoveryResult {
         restored_previous: restored,
@@ -1385,7 +1388,7 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
         swapped = true;
         if fs::symlink_metadata(&previous).is_ok() {
             // fault-site: workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1
-            remove_stored_tree_deferred(root, &previous)?;
+            remove_scratch_tree_deferred(root, &previous)?;
         }
         link_repository_around(root, &workspace);
         Ok(workspace.clone())
@@ -1398,7 +1401,7 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
     }
     if fs::symlink_metadata(&staging).is_ok() {
         // fault-site: workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-2
-        remove_stored_tree_deferred(root, &staging)?;
+        remove_scratch_tree_deferred(root, &staging)?;
     }
     result
 }
@@ -2031,6 +2034,7 @@ pub fn sync_outputs_of(
         let to = root.join(relative);
         // A name in the project, never the project itself: validated above.
         let parent = to.parent().expect("a destination in the project");
+        // fault-site: workspace.bring-back.create-dir-all
         fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
         match naming_the_project(&from, &places)? {
             Some(text) => {
@@ -2220,6 +2224,7 @@ pub fn mirror_git_repository(root: &Path, workspace: &Path) -> Result<(), String
         git(workspace, &["read-tree", "HEAD"])?;
         // Supercov's own directories are not the command's untracked files.
         let exclude = target.join("info/exclude");
+        // fault-site: workspace.repository-info.create-dir-all
         fs::create_dir_all(target.join("info")).map_err(|error| error.to_string())?;
         let mut patterns = fs::read_to_string(&exclude).unwrap_or_default();
         patterns.push_str("\n.supercov/\n");
@@ -2357,7 +2362,7 @@ pub fn prune_cached_workspace_sources(
             continue;
         }
         // fault-site: workspace.prune-cached-workspace-sources.remove-scratch-tree-deferred
-        crate::lifecycle::remove_scratch_tree_deferred(root, &entry.path())?;
+        remove_scratch_tree_deferred(root, &entry.path())?;
         removed.push(name);
     }
     // The configurations and helpers each run writes into the copy's
@@ -4271,7 +4276,7 @@ mod tests {
         }
 
         fn rename(&mut self, source: &Path, destination: &Path) -> Result<(), WorkspaceError> {
-            atomic_rename(source, destination).map_err(WorkspaceError::from)
+            fs::rename(source, destination).map_err(|error| io_error(destination, error))
         }
     }
 

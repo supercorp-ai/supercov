@@ -21006,22 +21006,21 @@ fn a_javascript_run_whose_own_step_fails_says_so() {
             "fs.file_type@1",
             "fs.symlink_metadata@9",
             "fs.canonicalize@2",
-            "fs.create_dir_all@14 => /.supercov/frontend-evidence:",
+            "fs.create_dir_all@13 => /.supercov/frontend-evidence:",
             "fs.rename@5",
+            "fs.open@7",
             "fs.open@8",
-            "fs.open@9",
-            "fs.open@11",
-            "fs.open@13",
+            "fs.open@10",
+            "fs.open@12",
             "fs.open@1",
             "fs.read_from@1",
             "fs.read@11",
             "fs.read_dir@16",
             "fs.file_type@15",
-            "fs.open@10",
+            "fs.open@9",
             "fs.open_with@11",
             "fs.create_dir_all@3",
             "fs.create_dir_all@4",
-            "fs.create_dir_all@7",
             "fs.write@2",
             "fs.rename@1",
             "fs.rename@2",
@@ -21679,7 +21678,9 @@ fn a_go_run_whose_own_step_fails_says_so() {
             "fs.create_dir_all@15",
             // The project's Go listed again as the run prepares it.
             "fs.read_dir#go-project.walk@2 => go-project.walk",
-            // The harness a test package is given.
+            // Each test file, then the harness a test package is given.
+            "fs.write#go-run.instrument-workspace.write-test => go-run.instrument-workspace.write-test",
+            "fs.create_dir_all#go-run.fresh-evidence-directory => go-run.fresh-evidence-directory",
             "fs.write#go-run.instrument-workspace => go-run.instrument-workspace",
             // The run's evidence archive.
             "fs.create_dir_all#evidence-archive.write-entries.create-dir-all => evidence-archive.write-entries.create-dir-all",
@@ -21752,6 +21753,8 @@ fn a_maven_run_whose_own_step_fails_says_so() {
             // The run's own evidence and work, moved to the trash once it is
             // published.
             "fs.create_dir_all#jvm-run.finalize-published-run",
+            "fs.create_dir_all#jvm-run.fresh-evidence-directory => jvm-run.fresh-evidence-directory",
+            "fs.create_dir_all#evidence-archive.write-entries.create-dir-all => evidence-archive.write-entries.create-dir-all",
         ],
     );
 }
@@ -22528,7 +22531,10 @@ fn a_workspace_whose_git_repository_cannot_be_made_runs_without_one() {
         ("git@9", "git remote add origin https://example.com/w.git"),
         ("git@10", "git fetch --quiet --no-tags"),
         ("git@11", "git read-tree HEAD"),
-        ("fs.create_dir_all@8", "injected fault at fs"),
+        (
+            "fs.create_dir_all#workspace.repository-info.create-dir-all",
+            "injected fault at fs",
+        ),
         // The objects borrowed, then Supercov's directories excluded.
         ("fs.write@3", "injected fault at fs"),
         ("fs.write@4", "injected fault at fs"),
@@ -22579,7 +22585,10 @@ fn a_run_that_cannot_bring_back_what_its_tests_wrote_says_so() {
         ),
         ("fs.read_dir#workspace.walk-output-files.read-dir@5", "/out"),
         ("fs.read#workspace.naming-the-project.read", "workspaces"),
-        ("fs.create_dir_all@19", "/out: injected fault at fs"),
+        (
+            "fs.create_dir_all#workspace.bring-back.create-dir-all",
+            "/out: injected fault at fs",
+        ),
         ("fs.write@6", "out/note.txt"),
         ("fs.copy@6", "out/data.bin"),
     ] {
@@ -22787,7 +22796,7 @@ fn a_run_that_cannot_reuse_the_last_copy_says_so() {
         // The first is moving the reused artifact out of the last copy.
         "fs.rename@1 => workspace.rename",
         "fs.rename@5 => workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1",
-        "fs.create_dir_all@12 => workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1",
+        "fs.create_dir_all#workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1 => workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1",
     ] {
         let (fault, place) = entry.split_once(" => ").unwrap_or((entry, ""));
         let project = Project::cart("reuse-copy");
@@ -23012,7 +23021,7 @@ fn a_javascript_run_that_cannot_write_its_copy_says_so() {
         ("fs.rename@55", "vitest.config.mjs"),
         ("fs.rename@57", ".layout/src/cart.js.json"),
         ("fs.rename@59", "vitestCommands.mjs"),
-        ("fs.create_dir_all@13", ".authored/test"),
+        ("fs.create_dir_all@12", ".authored/test"),
         ("fs.rename@61", "test/cart.test.js"),
         ("fs.rename@62", "authored-sources.json"),
         ("fs.rename@63", "statement-exclusions.json"),
