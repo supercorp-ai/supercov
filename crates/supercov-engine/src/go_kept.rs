@@ -168,8 +168,10 @@ fn kind() -> String {
 
 impl Kept {
     fn read(project: &Path) -> Option<Self> {
-        // fault-site: go-kept.read
-        let data = crate::rust_build_cache::read_checked(project, &project.join(KEPT))?;
+        let data = crate::fault::aside(|| {
+            // fault-site: go-kept.read
+            crate::rust_build_cache::read_checked(project, &project.join(KEPT))
+        })?;
         let mut start = 0;
         let mut lines = Vec::new();
         for line in data.split_inclusive(|byte| *byte == b'\n') {
@@ -198,8 +200,10 @@ impl Kept {
 
 /// Keep `data`, a [`Project`]'s, for the next run of `project`.
 pub(crate) fn write(project: &Path, data: &[u8]) {
-    // fault-site: go-kept.write
-    crate::rust_build_cache::write_checked(project, &project.join(KEPT), data);
+    crate::fault::aside(|| {
+        // fault-site: go-kept.write
+        crate::rust_build_cache::write_checked(project, &project.join(KEPT), data);
+    });
 }
 
 /// Every source instrumented. `project` is where the last run kept its files,
