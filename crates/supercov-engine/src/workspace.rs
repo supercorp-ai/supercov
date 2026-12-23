@@ -1364,10 +1364,15 @@ fn same_bytes(before: &Path, now: &Path) -> bool {
 }
 
 fn keep_time(before: &Path, now: &Path) -> io::Result<()> {
-    let time = fs::symlink_metadata(before)?.modified()?;
-    // Windows sets the time of a file open for writing; elsewhere a file the
-    // project keeps read-only, or a directory, is opened to be read.
-    fs::open_with(OpenOptions::new().read(true).write(cfg!(windows)), now)?.set_modified(time)
+    fs::symlink_metadata(before)
+        .and_then(|metadata| metadata.modified())
+        .and_then(|time| {
+            // Windows sets the time of a file open for writing; elsewhere a
+            // file the project keeps read-only, or a directory, is opened to
+            // be read.
+            fs::open_with(OpenOptions::new().read(true).write(cfg!(windows)), now)
+                .and_then(|file| file.set_modified(time))
+        })
 }
 
 fn swap_in_copy<Operations: WorkspaceOperations>(

@@ -211,13 +211,11 @@ pub(crate) fn build_collector(
     let identity =
         kept.map(|(_, build)| Sha256::digest(format!("{command:?}\0{build}\0{code}").as_bytes()));
     let store = |(root, _): (&Path, &str)| root.join(COLLECTOR_STORE);
-    let stored = kept
+    let stored = kept.zip(identity.as_ref()).and_then(|(kept, digest)| {
         // fault-site: rust-runtime.recorder-stored
-        .and_then(|kept| crate::rust_build_cache::read_checked(kept.0, &store(kept)))
-        .and_then(|bytes| {
-            let (of, library) = bytes.split_at_checked(32)?;
-            (Some(of) == identity.as_ref().map(|digest| &digest[..])).then(|| library.to_vec())
-        });
+        crate::rust_build_cache::read_checked(kept.0, &store(kept))
+            .and_then(|bytes| bytes.strip_prefix(&digest[..]).map(<[u8]>::to_vec))
+    });
     if let Some(bytes) = stored {
         // fault-site: rust-runtime.recorder-reuse
         return fs::write(&library, bytes).map_err(|e| e.to_string());

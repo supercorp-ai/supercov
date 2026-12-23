@@ -3777,6 +3777,19 @@ fn rust_reuses_unchanged_files_while_the_numbering_holds() {
     project.write(file, &"x".repeat(48));
     project.edit("src/a.rs", "n = 6", "n = 7");
     run(0, "0");
+    // The copy this run replaces cannot be moved away.
+    let site = "rust-run.remove-replaced";
+    project.edit("src/a.rs", "n = 7", "n = 9");
+    let out = project.supercov_with(
+        &["--", "cargo", "test", "--features", "count", "--tests"],
+        &[
+            ("SUPERCOV_TEST_FAULT", &format!("fs.rename#{site}")),
+            ("SUPERCOV_MUTANTS", "0"),
+        ],
+    );
+    assert_eq!(out.code(), 1, "{}", out.stderr());
+    assert!(fired_at(&out.stderr(), site), "{}", out.stderr());
+    project.edit("src/a.rs", "n = 9", "n = 7");
     #[cfg(unix)]
     {
         let outside = Project::empty("rust-reuse-link");
@@ -21222,6 +21235,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.open@1",
             "fs.read_dir@5",
             "fs.create_dir_all#rust-run.target => rust-run.target",
+            "fs.create_dir_all#rust-build-cache.owner-directory => rust-build-cache.owner-directory",
             "fs.read_dir@11",
             "fs.read_dir#7@3",
             "fs.create_dir_all#evidence-archive.write-entries.create-dir-all => evidence-archive.write-entries.create-dir-all",

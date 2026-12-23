@@ -514,6 +514,29 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Another version of Supercov may have written the files kept: whole,
+    /// and not in the form this one reads.
+    #[test]
+    fn files_kept_in_another_form_are_not_read() {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "supercov-rust-files-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let read = |data: &str| {
+            write_checked(&root, &root.join(TRANSFORMS), data.as_bytes());
+            read_transforms(&root)
+        };
+        for other in ["{}", "{}\n[]\n", "[]\n"] {
+            assert!(read(other).is_none(), "{other}");
+        }
+        TransformWriter::default().finish(&root, &Numbering::default());
+        assert_eq!(read_transforms(&root).unwrap().0, Numbering::default());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// Changing a test selection can reuse a build. Preserve all build
     /// arguments, even those with values that look like test selectors.
     #[test]

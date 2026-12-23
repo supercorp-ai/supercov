@@ -2330,6 +2330,24 @@ fn integration_choice() {
         assert_eq!(numbering(&kept, &roots), None);
         let mut refused = |_: [usize; 4]| Err(RustInstrumenterError::Internal("refused".into()));
         assert!(kept.place("a", [0; 4], &mut refused).is_err());
+        // It has outgrown its place, and fails where it goes instead.
+        let mut moved = |start: [usize; 4]| {
+            if start == [0; 4] {
+                hits(500)(start)
+            } else {
+                Err(RustInstrumenterError::Internal("refused".into()))
+            }
+        };
+        assert!(kept.place("a", [0; 4], &mut moved).is_err());
+        // No crate, no stamp but the empty places'.
+        let empty = crate::rust_build_cache::Numbering {
+            places: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            crate_stamps(Path::new(""), &empty, &BTreeMap::new(), &BTreeMap::new()),
+            [0, 0]
+        );
     }
 
     #[test]

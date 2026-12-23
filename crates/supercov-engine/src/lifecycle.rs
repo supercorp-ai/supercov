@@ -266,8 +266,8 @@ fn write_in_place_of(
                 Err(source) => return Err(io_error(&temporary, source)),
             };
         if let Err(source) = crate::fault::io("atomic-write-sync", io::ErrorKind::Other, || {
-            file.write_all(bytes)?;
-            if durable { file.sync_all() } else { Ok(()) }
+            file.write_all(bytes)
+                .and_then(|()| if durable { file.sync_all() } else { Ok(()) })
         }) {
             let _ = fs::remove_file(&temporary);
             return Err(io_error(&temporary, source));

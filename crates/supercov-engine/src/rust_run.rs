@@ -501,6 +501,7 @@ fn run_direct_rust_timed(
                 if owns_target(&replaced, &target_directory) {
                     crate::workspace::keep_times(&replaced, &workspace);
                 }
+                // fault-site: rust-run.remove-replaced
                 crate::lifecycle::remove_scratch_tree_deferred(&root, &replaced)
                     .map_err(|error| error.to_string())?;
             }
