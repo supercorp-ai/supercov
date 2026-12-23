@@ -3683,7 +3683,7 @@ fn rust_runs_without_a_file_cache_when_the_write_fails() {
         let project = Project::empty("rust-optional-cache");
         small_crate(&project);
         project.git(&["init", "-q"]);
-        let site = "rust-build-cache.write-transforms";
+        let site = "rust-build-cache.write-files";
         let fault = format!("fs.{operation}#{site}");
         let ran = project.supercov_with(
             &["--", "cargo", "test", "--lib"],
@@ -3700,7 +3700,7 @@ fn rust_runs_without_a_file_cache_when_the_write_fails() {
 }
 
 #[test]
-fn rust_reuses_unchanged_files_only_at_their_original_probe_positions() {
+fn rust_reuses_unchanged_files_while_the_numbering_holds() {
     let project = Project::empty("rust-reuse-files");
     small_crate(&project);
     project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
@@ -3741,15 +3741,25 @@ fn rust_reuses_unchanged_files_only_at_their_original_probe_positions() {
     run(0, "1");
     project.edit("src/a.rs", "{ 3 }", "{ 5 }");
     run(3, "1");
+    // More probes than the file had: they move, and no other file's do.
     project.edit("src/a.rs", "{ 5 }", "{ let n = 5; n }");
+    run(3, "1");
+    // More than the tables have room for: every file is numbered anew.
+    let many = (0..400)
+        .map(|n| format!("pub fn f{n}() -> u32 {{ let n = {n}; n }}\n"))
+        .collect::<String>();
+    let small = project.read("src/a.rs");
+    project.write("src/a.rs", &format!("{small}{many}"));
     run(0, "1");
+    project.write("src/a.rs", &small);
+    run(3, "1");
     run(0, "0");
     let file = ".supercov/cache/rust-files";
     std::fs::remove_file(project.root.join(file)).unwrap();
     project.edit("src/a.rs", "n = 5", "n = 4");
     run(0, "0");
     project.edit("src/a.rs", "n = 4", "n = 5");
-    let site = "rust-build-cache.read-transforms";
+    let site = "rust-build-cache.read-files";
     let out = project.supercov_with(
         &["--", "cargo", "test", "--features", "count", "--tests"],
         &[
@@ -3767,6 +3777,19 @@ fn rust_reuses_unchanged_files_only_at_their_original_probe_positions() {
     project.write(file, &"x".repeat(48));
     project.edit("src/a.rs", "n = 6", "n = 7");
     run(0, "0");
+    // The copy this run replaces cannot be moved away.
+    let site = "rust-run.remove-replaced";
+    project.edit("src/a.rs", "n = 7", "n = 9");
+    let out = project.supercov_with(
+        &["--", "cargo", "test", "--features", "count", "--tests"],
+        &[
+            ("SUPERCOV_TEST_FAULT", &format!("fs.rename#{site}")),
+            ("SUPERCOV_MUTANTS", "0"),
+        ],
+    );
+    assert_eq!(out.code(), 1, "{}", out.stderr());
+    assert!(fired_at(&out.stderr(), site), "{}", out.stderr());
+    project.edit("src/a.rs", "n = 9", "n = 7");
     #[cfg(unix)]
     {
         let outside = Project::empty("rust-reuse-link");
@@ -3776,6 +3799,92 @@ fn rust_reuses_unchanged_files_only_at_their_original_probe_positions() {
         project.edit("src/a.rs", "n = 7", "n = 8");
         run(0, "0");
         assert_eq!(outside.read("file"), "untouched");
+    }
+}
+
+/// Cargo rebuilds the crate that changed and those that use it. Measured, an
+/// edit rebuilt every crate: the probes were numbered anew across the
+/// workspace, and every file of the copy was newer than the last build.
+#[test]
+fn an_edit_rebuilds_only_its_own_rust_crate() {
+    let project = Project::empty("rust-one-crate");
+    project.write(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"alpha\", \"beta\"]\n",
+    );
+    for name in ["alpha", "beta"] {
+        project.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+        // A build script that names no input runs again for any newer file.
+        project.write(&format!("{name}/build.rs"), "fn main() {}\n");
+        project.write(
+            &format!("{name}/src/lib.rs"),
+            "pub fn sign(n: i32) -> i32 {\n    if n > 0 { 1 } else { -1 }\n}\n#[test]\nfn signs() { assert_eq!(sign(2), 1); }\n",
+        );
+    }
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    let recorder = project.root.join(".supercov/cache/rust-recorder");
+    let deps = project.root.join(".supercov/cache/rust-target/debug/deps");
+    let built = |name: &str| {
+        let times = file_times(&deps)
+            .into_iter()
+            .filter(|(path, _)| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .trim_start_matches("lib")
+                    .starts_with(name)
+            })
+            .collect::<Vec<_>>();
+        assert!(!times.is_empty());
+        times
+    };
+    let run = |environment: &[(&str, &str)]| {
+        let out = project.supercov_with(&["--", "cargo", "test", "--lib"], environment);
+        assert_eq!(out.code(), 0, "{}", out.stderr());
+        for name in ["alpha", "beta"] {
+            let line = project
+                .supercov(&["runs", "latest", "line", &format!("{name}/src/lib.rs:2")])
+                .succeeds();
+            assert!(line.contains("signs"), "{line}");
+            let file = project
+                .supercov(&[
+                    "runs",
+                    "latest",
+                    "file",
+                    &format!("{name}/src/lib.rs"),
+                    "--json",
+                ])
+                .json();
+            assert_eq!(file["data"]["counts"]["coveredLines"], 2, "{name}: {file}");
+        }
+    };
+    run(&[]);
+    let (alpha, beta) = (built("alpha"), built("beta"));
+    let kept = std::fs::read(&recorder).ok();
+    project.edit("alpha/src/lib.rs", "{ 1 }", "{ 2 - 1 }");
+    run(&[]);
+    assert_ne!(built("alpha"), alpha);
+    assert_eq!(built("beta"), beta);
+    assert_eq!(std::fs::read(&recorder).ok(), kept);
+    // A target another copy built into since is compiled whole again.
+    project.write(
+        ".supercov/cache/rust-target/.supercov/rust-target-owner",
+        "another run",
+    );
+    project.edit("alpha/src/lib.rs", "{ 2 - 1 }", "{ 3 - 2 }");
+    run(&[]);
+    assert_ne!(built("beta"), beta);
+    // Keeping the recorder is optional.
+    std::fs::remove_file(&recorder).ok();
+    std::fs::remove_file(project.root.join(".supercov/cache/rust-files")).unwrap();
+    project.edit("alpha/src/lib.rs", "{ 3 - 2 }", "{ 4 - 3 }");
+    run(&[("SUPERCOV_TEST_FAULT", "fs.read#rust-runtime.recorder-keep")]);
+    if kept.is_some() {
+        assert!(!recorder.exists());
     }
 }
 
@@ -21098,10 +21207,10 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.create_dir_all#rust-owned-doctests.packages => rust-owned-doctests.packages",
             "fs.open_with#lifecycle.publish-metadata => lifecycle.publish-metadata",
             "fs.open_with#evidence-archive.write-entries.open-with => evidence-archive.write-entries.open-with",
-            "fs.canonicalize@9",
-            "fs.canonicalize@10",
-            "fs.canonicalize@11",
-            "fs.canonicalize@12",
+            "fs.canonicalize#rust-project.workspace-root => rust-project.workspace-root",
+            "fs.canonicalize#rust-project.metadata-root => rust-project.metadata-root",
+            "fs.canonicalize#rust-project.package-directory => rust-project.package-directory",
+            "fs.canonicalize#rust-project.crate-roots => rust-project.crate-roots",
             "fs.read_to_string@4",
             "fs.read_to_string@5",
             "fs.read_to_string@6",
@@ -21114,8 +21223,8 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             // Windows. Name the binary and the completed archive separately.
             "fs.open#rust-build-cache.open-artifact => rust-build-cache.open-artifact",
             "fs.file_type#rust-runtime.region-file-type => rust-runtime.region-file-type",
-            "fs.read@10",
             "fs.read@11",
+            "fs.read@12",
             // The lock and recovery, the inputs captured and digested, the
             // copy recovered, the target directory, the outputs before and
             // after, the archive, the trash; the runner's target, test
@@ -21129,6 +21238,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.open@1",
             "fs.read_dir@5",
             "fs.create_dir_all#rust-run.target => rust-run.target",
+            "fs.create_dir_all#rust-build-cache.owner-directory => rust-build-cache.owner-directory",
             "fs.read_dir@11",
             "fs.read_dir#7@3",
             "fs.create_dir_all#evidence-archive.write-entries.create-dir-all => evidence-archive.write-entries.create-dir-all",
@@ -21216,9 +21326,9 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // read, an attempt's evidence listed.
                 "fs.create_dir_all#rust-owned-nextest.attempts => rust-owned-nextest.attempts",
                 "fs.canonicalize#12",
-                "fs.canonicalize#5@2",
+                "fs.canonicalize#rust-cargo-configuration.root@2 => rust-cargo-configuration.root",
                 "fs.read_dir#8",
-                "fs.read#7",
+                "fs.read#8",
                 "fs.read_dir#9",
                 // nextest's version, rustc after initial source discovery,
                 // the test list, Cargo's metadata, the run.

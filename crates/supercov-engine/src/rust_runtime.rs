@@ -9,6 +9,7 @@
 use crate::fault_fs as fs;
 use crate::fault_process::Launch;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -117,6 +118,8 @@ pub fn render_rust_region_runtime(
     layout: &crate::rust_instrumenter::RustProbeLayout,
     // The ordinals of the `cfgs` in this crate's own files.
     crate_cfgs: &[usize],
+    // The crate's place among `layout`'s stamps.
+    place: usize,
 ) -> String {
     // Every name here is Supercov's own: the runtime module chosen to clash
     // with none of the crate's, the instrumentation's hex token and a crate
@@ -138,8 +141,19 @@ pub fn render_rust_region_runtime(
     } else {
         backend
     };
+    let stamp = layout.stamps.get(place).copied().unwrap_or_default();
+    // Every crate compiles what it is given: only a run that places value
+    // probes pays for them.
+    let values = if crate::rust_instrumenter::value_probes() {
+        include_str!("../runtime-assets/rust-value-bindings.rs")
+    } else {
+        ""
+    };
     render(
-        &template.replace("__SUPERCOV_BACKEND__", &backend),
+        &template
+            .replace("__SUPERCOV_BACKEND__", &backend)
+            .replace("__SUPERCOV_STAMP__", &format!("({place}, {stamp})"))
+            .replace("__SUPERCOV_VALUES__", values),
         module_name,
         token,
         crate_key,
@@ -155,6 +169,9 @@ pub(crate) const COLLECTOR_CFG: &str = "__supercov_native_collector";
 
 pub(crate) const COLLECTOR_DIR: &str = ".supercov/recorder";
 
+/// Where a project keeps the library it built last.
+const COLLECTOR_STORE: &str = ".supercov/cache/rust-recorder";
+
 pub(crate) fn collector_file(token: &str) -> String {
     format!("{COLLECTOR_DIR}/libsupercov_collector_{token}.rlib")
 }
@@ -167,12 +184,15 @@ pub(crate) fn collector_flags(directory: &Path) -> [String; 2] {
 }
 
 /// The compiler selected for the command builds Supercov's own library
-/// with optimization. The application keeps its own profile.
+/// with optimization. The application keeps its own profile. `kept` is the
+/// project whose last library serves again where the same compiler would
+/// build the same code, and what else says it is the same compiler.
 pub(crate) fn build_collector(
     mut command: std::process::Command,
     workspace: &Path,
     token: &str,
     layout: &crate::rust_instrumenter::RustProbeLayout,
+    kept: Option<(&Path, &str)>,
 ) -> Result<(), String> {
     let dir = workspace.join(COLLECTOR_DIR);
     let name = format!("supercov_collector_{token}");
@@ -186,7 +206,20 @@ pub(crate) fn build_collector(
     // fault-site: rust-runtime.recorder-directory
     fs::create_dir(&dir).map_err(|e| e.to_string())?;
     // fault-site: rust-runtime.recorder-source
-    fs::write(&input, code).map_err(|e| e.to_string())?;
+    fs::write(&input, &code).map_err(|e| e.to_string())?;
+    let library = workspace.join(collector_file(token));
+    let identity =
+        kept.map(|(_, build)| Sha256::digest(format!("{command:?}\0{build}\0{code}").as_bytes()));
+    let store = |(root, _): (&Path, &str)| root.join(COLLECTOR_STORE);
+    let stored = kept.zip(identity.as_ref()).and_then(|(kept, digest)| {
+        // fault-site: rust-runtime.recorder-stored
+        crate::rust_build_cache::read_checked(kept.0, &store(kept))
+            .and_then(|bytes| bytes.strip_prefix(&digest[..]).map(<[u8]>::to_vec))
+    });
+    if let Some(bytes) = stored {
+        // fault-site: rust-runtime.recorder-reuse
+        return fs::write(&library, bytes).map_err(|e| e.to_string());
+    }
     let result = command
         .current_dir(workspace)
         .args([
@@ -204,6 +237,18 @@ pub(crate) fn build_collector(
         .map_err(|e| e.to_string())?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).to_string());
+    }
+    // Keeping it is optional: the next edit then compiles it again.
+    if let (Some(kept), Some(identity)) = (kept, identity)
+        // fault-site: rust-runtime.recorder-keep
+        && let Ok(bytes) = fs::read(&library)
+    {
+        // fault-site: rust-runtime.recorder-store
+        crate::rust_build_cache::write_checked(
+            kept.0,
+            &store(kept),
+            &[&identity[..], &bytes].concat(),
+        );
     }
     Ok(())
 }
@@ -233,6 +278,7 @@ fn render(
             &layout.decisions.len().to_string(),
         )
         .replace("__SUPERCOV_CFGS__", &layout.cfgs.len().to_string())
+        .replace("__SUPERCOV_STAMPS__", &layout.stamps.len().to_string())
         .replace("__SUPERCOV_CFG_TABLE__", &table)
         .replace("__SUPERCOV_TOKEN__", token)
         .replace(
@@ -248,10 +294,16 @@ fn render(
 struct RegionHeader {
     entries_per_decision: usize,
     body_at: usize,
+    /// Where the `cfg` gates' bytes start.
+    cfgs_at: usize,
+    /// Whether every crate that wrote into the region was built from the
+    /// sources this numbering is of. One built before an edit numbers its
+    /// probes as they were then, so nothing in its region can be read.
+    current: bool,
 }
 
-/// A region's header, checked against this instrumentation: its token and
-/// the size of every table.
+/// A region's header, checked against this instrumentation: its token, the
+/// size of every table and each crate's stamp.
 fn region_header(
     bytes: &[u8],
     token: &str,
@@ -276,13 +328,29 @@ fn region_header(
         || u32_at(20) as usize != layout.assertions.len()
         || u32_at(24) as usize != layout.decisions.len()
         || u32_at(72) as usize != layout.cfgs.len()
+        || u32_at(76) as usize != layout.stamps.len()
         || header[56..56 + token.len()] != *token.as_bytes()
     {
         return Err(RustProbeReadError::InvalidHeader);
     }
+    let entries_per_decision = u32_at(28) as usize;
+    let body_at = u32_at(32) as usize;
+    let cfgs_at = body_at
+        + layout.hits.len() * 8
+        + layout.assertions.len() * 8
+        + layout.decisions.len() * entries_per_decision * 32;
+    let stamps = bytes
+        .get(cfgs_at + layout.cfgs.len().next_multiple_of(8)..)
+        .unwrap_or_default()
+        .chunks_exact(8)
+        .map(|stamp| u64::from_le_bytes(stamp.try_into().expect("eight bytes of a stamp")));
     Ok(RegionHeader {
-        entries_per_decision: u32_at(28) as usize,
-        body_at: u32_at(32) as usize,
+        entries_per_decision,
+        body_at,
+        cfgs_at,
+        current: stamps
+            .zip(&layout.stamps)
+            .all(|(wrote, expected)| wrote == 0 || wrote == *expected),
     })
 }
 
@@ -310,7 +378,12 @@ pub fn parse_rust_region(
     let RegionHeader {
         entries_per_decision,
         body_at,
+        current,
+        ..
     } = region_header(bytes, token, layout)?;
+    if !current {
+        return Ok(Vec::new());
+    }
     // Visit only slots that start on marked pages. Tables can start partway
     // through a page, and a decision can span two pages. Round both bounds
     // up so its first byte alone determines which page owns it.
@@ -460,15 +533,11 @@ pub fn parse_rust_region_cfgs(
     layout: &crate::rust_instrumenter::RustProbeLayout,
 ) -> Result<Vec<u8>, RustProbeReadError> {
     let RegionHeader {
-        entries_per_decision,
-        body_at,
+        cfgs_at, current, ..
     } = region_header(bytes, token, layout)?;
-    let cfgs_at = body_at
-        + layout.hits.len() * 8
-        + layout.assertions.len() * 8
-        + layout.decisions.len() * entries_per_decision * 32;
+    let gates = bytes.get(cfgs_at..).filter(|_| current).unwrap_or_default();
     Ok((0..layout.cfgs.len())
-        .map(|ordinal| bytes.get(cfgs_at + ordinal).copied().unwrap_or(0) & 3)
+        .map(|ordinal| gates.get(ordinal).copied().unwrap_or(0) & 3)
         .collect())
 }
 
@@ -656,6 +725,7 @@ mod tests {
             "abcdef012345",
             probes,
             &crate_cfgs,
+            0,
         )
     }
 
@@ -1518,6 +1588,7 @@ fn main() {
             &directory,
             TOKEN,
             &transformed.probes,
+            None,
         )
         .unwrap();
         let mut layout = transformed.probes.clone();
@@ -1766,7 +1837,69 @@ fn main() {
             cfgs: Vec::new(),
             crates: Default::default(),
             workers: Default::default(),
+            stamps: Vec::new(),
         }
+    }
+
+    /// The numbering outlives an edit, so a program built before one writes
+    /// yesterday's numbers under today's token: what it recorded is another
+    /// line's, and none of it is read.
+    #[test]
+    fn a_region_a_crate_built_before_an_edit_wrote_into_says_nothing() {
+        let source = "fn main() {\n    #[cfg(debug_assertions)]\n    println!(\"ran\");\n}\n";
+        let mut probes =
+            instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
+        probes.probes.stamps = vec![41, 0];
+        let directory = temporary_directory("stamps");
+        let input = directory.join("main.rs");
+        let binary = directory.join("program");
+        let evidence = directory.join("evidence");
+        let runtime = region_runtime(&probes.probes);
+        fs::write(&input, format!("{}\n{runtime}", probes.code)).unwrap();
+        let compile = Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(&input)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let output = Command::new(&binary)
+            .env("SUPERCOV_RUST_EVIDENCE_DIR", &evidence)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let read = |stamps: Vec<u64>| {
+            let probes = RustProbeLayout {
+                stamps,
+                ..probes.probes.clone()
+            };
+            let regions = read_rust_region_directory(&evidence, TOKEN, &probes).unwrap();
+            let [(_, entries)] = regions.as_slice() else {
+                panic!("one process, one region: {regions:?}");
+            };
+            let gates = read_rust_cfg_settlement(&evidence, TOKEN, &probes).unwrap();
+            (entries.len(), gates)
+        };
+        let gates = probes.probes.cfgs.len();
+        let (entries, settled) = read(vec![41, 7]);
+        assert!(entries > 0);
+        assert_eq!(settled, vec![2; gates]);
+        assert_eq!(read(vec![43, 7]), (0, vec![0; gates]));
+        // A numbering with other places is another layout.
+        let other = RustProbeLayout {
+            stamps: vec![41],
+            ..probes.probes.clone()
+        };
+        assert_eq!(
+            read_rust_region_directory(&evidence, TOKEN, &other),
+            Err(RustProbeReadError::InvalidHeader)
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

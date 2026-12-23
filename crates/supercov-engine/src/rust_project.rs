@@ -17,7 +17,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     coverage_report::CoverageManifest,
-    rust_instrumenter::{NumberingScope, test_code_path, test_item},
+    rust_instrumenter::{
+        FileTransform, RustInstrumentedSource, RustInstrumenterError, test_code_path, test_item,
+    },
     rust_runtime::render_rust_region_runtime,
 };
 
@@ -602,6 +604,7 @@ fn crate_roots(
             .manifest_path
             .parent()
             .expect("Cargo names a manifest by its absolute path");
+        // fault-site: rust-project.package-directory
         let directory = canonical_directory(directory)?;
         confined_relative(workspace, &directory).or_else(|error| {
             (directory == workspace)
@@ -791,6 +794,8 @@ pub fn manifest_token(manifest: &CoverageManifest) -> String {
     ids.sort_unstable();
     ids.dedup();
     let mut hasher = Sha256::new();
+    // Another version of Supercov lays the same obligations out differently.
+    hasher.update(env!("SUPERCOV_ENGINE_SOURCE_SHA256").as_bytes());
     for id in ids {
         hasher.update(id.as_bytes());
         hasher.update(b"\n");
@@ -804,6 +809,168 @@ pub fn manifest_token(manifest: &CoverageManifest) -> String {
 /// crates of one process write separate files.
 fn crate_key(token: &str, path: &str) -> String {
     format!("{token}{}", hex(&Sha256::digest(path.as_bytes())[..6]))
+}
+
+fn empty_manifest() -> CoverageManifest {
+    CoverageManifest {
+        metrics: None,
+        unmeasured: Vec::new(),
+        decisions: Vec::new(),
+        points: Vec::new(),
+        branches: Vec::new(),
+        limitations: Vec::new(),
+        scope: None,
+        assertion_sites: Vec::new(),
+        probe_tables: Default::default(),
+    }
+}
+
+/// Where each file's probes go in the workspace's tables. A file keeps the
+/// place it had while its probes fit there; one that has outgrown it, or is
+/// new, goes after the last with some room to grow.
+struct FilePlaces {
+    known: BTreeMap<String, ([usize; 4], [usize; 4])>,
+    end: [usize; 4],
+    /// Whether the places are the last run's: laid out anew, files stand one
+    /// after another with nothing between them.
+    kept: bool,
+}
+
+impl FilePlaces {
+    fn after(previous: Option<&crate::rust_build_cache::Transforms>) -> Self {
+        let mut places = Self {
+            known: BTreeMap::new(),
+            end: [0; 4],
+            kept: previous.is_some(),
+        };
+        for file in previous.into_iter().flat_map(BTreeMap::values) {
+            places
+                .known
+                .insert(file.file.clone(), (file.start, file.room));
+            places.took(file);
+        }
+        places
+    }
+
+    /// Where a file starts: its own place, or after the last.
+    fn of(&self, file: &str) -> [usize; 4] {
+        self.known.get(file).map_or(self.end, |(start, _)| *start)
+    }
+
+    fn took(&mut self, file: &FileTransform) {
+        self.end =
+            std::array::from_fn(|table| self.end[table].max(file.start[table] + file.room[table]));
+    }
+
+    fn place(
+        &mut self,
+        file: &str,
+        start: [usize; 4],
+        instrument: &mut dyn FnMut(
+            [usize; 4],
+        )
+            -> Result<RustInstrumentedSource, RustInstrumenterError>,
+    ) -> Result<FileTransform, RustInstrumenterError> {
+        let mut start = start;
+        let mut output = instrument(start)?;
+        let room = self.known.get(file).map(|(_, room)| *room);
+        let used = output.probes.sizes();
+        let fits = |room: &[usize; 4]| used.iter().zip(room).all(|(used, room)| used <= room);
+        let room = match room.filter(fits) {
+            Some(room) => room,
+            None => {
+                if start != self.end {
+                    start = self.end;
+                    output = instrument(start)?;
+                }
+                // A table no file uses may have no room at all.
+                used.map(|used| {
+                    let spare = self.kept && used > 0;
+                    used + if spare { used / 4 + 4 } else { 0 }
+                })
+            }
+        };
+        let placed = FileTransform {
+            file: file.to_owned(),
+            start,
+            room,
+            output,
+        };
+        self.took(&placed);
+        Ok(placed)
+    }
+
+    /// The numbering these places make: the last one where they fit its
+    /// tables, or `None`; a new one otherwise, its tables with room for later
+    /// edits where a later run will read it.
+    fn numbering(
+        &self,
+        last: Option<crate::rust_build_cache::Numbering>,
+        kind: &str,
+        roots: &[String],
+        read_again: bool,
+    ) -> Option<crate::rust_build_cache::Numbering> {
+        if let Some(mut last) = last {
+            // A crate's place is its own for good: another's in its stead
+            // would be told apart from it by nothing but its stamp.
+            let new = roots
+                .iter()
+                .filter(|root| !last.crates.contains(root))
+                .cloned()
+                .collect::<Vec<_>>();
+            last.crates.extend(new);
+            let fits = last.crates.len() <= last.places
+                && self
+                    .end
+                    .iter()
+                    .zip(last.sizes)
+                    .all(|(end, size)| *end <= size);
+            return fits.then_some(last);
+        }
+        // An empty table stays empty: a run skips what no file needs.
+        let spare = |used: usize, least: usize| match used {
+            used if used == 0 || !read_again => used,
+            used => used + (used / 8).max(least),
+        };
+        let [hits, assertions, decisions, cfgs] = self.end;
+        Some(crate::rust_build_cache::Numbering {
+            kind: kind.to_owned(),
+            token: String::new(),
+            sizes: [
+                spare(hits, 256),
+                spare(assertions, 128),
+                spare(decisions, 32),
+                spare(cfgs, 16),
+            ],
+            crates: roots.to_vec(),
+            places: spare(roots.len(), 8),
+        })
+    }
+}
+
+/// What each crate is built from: every file it compiles, with the inputs
+/// its instrumented code was made from and the numbers its probes have.
+fn crate_stamps(
+    workspace: &Path,
+    numbering: &crate::rust_build_cache::Numbering,
+    owners: &BTreeMap<String, BTreeSet<PathBuf>>,
+    placed: &BTreeMap<String, (String, [usize; 4])>,
+) -> Vec<u64> {
+    let mut stamps = vec![0; numbering.places];
+    for (stamp, name) in stamps.iter_mut().zip(&numbering.crates) {
+        let root = workspace.join(name);
+        let files = owners
+            .iter()
+            .filter(|(_, roots)| roots.contains(&root))
+            .map(|(file, _)| (file, placed.get(file)))
+            .collect::<Vec<_>>();
+        let digest =
+            Sha256::digest(serde_json::to_vec(&(name, files)).expect("plain data serializes"));
+        let digest = digest[..8].try_into().expect("eight bytes of a digest");
+        // Zero is a crate that wrote nothing.
+        *stamp = u64::from_le_bytes(digest) | 1;
+    }
+    stamps
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -876,7 +1043,7 @@ pub fn prepare_rust_project_for(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     cfg: Option<&crate::rust_instrumenter::TargetCfg>,
 ) -> Result<PreparedRustProject, RustProjectError> {
-    prepare_with_compiler(workspace, roots, cfg, None, None)
+    prepare_with_compiler(workspace, roots, || (cfg.cloned(), None), None)
 }
 
 impl PreparedRustProject {
@@ -887,11 +1054,15 @@ impl PreparedRustProject {
     }
 }
 
+/// `compilation` asks the compiler for its cfg values, and is it when the
+/// recorder can be built by it: asked while Cargo reads the workspace.
 pub(crate) fn prepare_with_compiler(
     workspace: &Path,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
-    cfg: Option<&crate::rust_instrumenter::TargetCfg>,
-    compiler: Option<std::process::Command>,
+    compilation: impl FnOnce() -> (
+        Option<crate::rust_instrumenter::TargetCfg>,
+        Option<std::process::Command>,
+    ) + Send,
     cache: Option<(&Path, &str)>,
 ) -> Result<PreparedRustProject, RustProjectError> {
     let cache_root = cache.map(|(root, _)| root);
@@ -899,10 +1070,15 @@ pub(crate) fn prepare_with_compiler(
     let source_roots = roots;
     let elapsed = |started: std::time::Instant| started.elapsed().as_secs_f64() * 1000.0;
     let mut preparation = RustPreparationTimings::default();
+    // fault-site: rust-project.workspace-root
     let workspace = canonical_directory(workspace)?;
     let started = std::time::Instant::now();
-    let metadata = cargo_metadata(&workspace)?;
+    let ((cfg, compiler), metadata) =
+        crate::threads::both(compilation, || cargo_metadata(&workspace));
+    let cfg = cfg.as_ref();
+    let metadata = metadata?;
     preparation.metadata_ms = elapsed(started);
+    // fault-site: rust-project.metadata-root
     let metadata_root = canonical_directory(&metadata.workspace_root)?;
     if metadata_root != workspace {
         return Err(RustProjectError::UnsafePath(
@@ -983,124 +1159,152 @@ pub(crate) fn prepare_with_compiler(
             .map_err(RustProjectError::SourceRoots)?;
     }
     let runtime_path = format!("crate::{runtime_module}");
-    let mut manifest = CoverageManifest {
-        metrics: None,
-        unmeasured: Vec::new(),
-        decisions: Vec::new(),
-        points: Vec::new(),
-        branches: Vec::new(),
-        limitations: Vec::new(),
-        scope: None,
-        assertion_sites: Vec::new(),
-        probe_tables: Default::default(),
-    };
+    let mut manifest = empty_manifest();
     // One numbering spans the workspace: a file may be compiled into several
-    // crates, and every crate's runtime maps the same region.
-    let mut probes = crate::rust_instrumenter::RustProbeLayout::default();
-    let mut numbering = NumberingScope::enter(&mut probes);
-    // Limit live syntax trees and return each batch in input order.
-    let mut previous = cache_root
-        .and_then(crate::rust_build_cache::read_transforms)
-        .unwrap_or_default();
-    let mut next = crate::rust_build_cache::TransformWriter::new();
+    // crates, and every crate's runtime maps the same region. It outlives an
+    // edit: the last run's is kept while what changed still fits its tables.
     let ordered = sources.iter().collect::<Vec<_>>();
-    // Source discovery rejects an empty selection. Each batch has at
-    // least one file and analysis returns one result per input.
-    ordered.chunks(16).try_for_each(|batch| {
-        let analyses = crate::threads::parallel_map_up_to(batch, 4, |&(relative, source)| {
-            let test_file = tests.contains(relative) || test_code_path(relative);
-            // A file is compiled as each crate that holds it is built: a Worker's
-            // library by worker-build, the rest for the command's target. Items
-            // are left out only where every one of those builds leaves them out.
-            // A file the module tree reached has the crate it reached it from.
-            let builds = owners[relative]
-                .iter()
-                .map(|root| worker_roots.get(root).or(cfg))
-                .collect::<Vec<_>>();
-            let (first, rest) = builds.split_first().expect("a file has a crate");
-            let file_cfg = rest
-                .iter()
-                .all(|other| other == first)
-                .then_some(*first)
-                .flatten();
-            let key = crate::rust_instrumenter::file_key(
-                relative,
-                source,
-                &runtime_path,
-                test_file,
-                file_cfg,
-            );
-            let fresh = (!previous.contains_key(&key)).then(|| {
-                crate::rust_instrumenter::analyze_file(
+    let root_names = roots
+        .iter()
+        .map(|root| confined_relative(&workspace, root).expect(INSIDE))
+        .collect::<Vec<_>>();
+    let kind = crate::rust_instrumenter::numbering_kind(&runtime_path);
+    let mut probes = crate::rust_instrumenter::RustProbeLayout::default();
+    let mut placed = BTreeMap::new();
+    let mut next = crate::rust_build_cache::TransformWriter::default();
+    let mut numbering = None;
+    let transforms = || {
+        cache_root
+            .and_then(crate::rust_build_cache::read_transforms)
+            .unwrap_or_default()
+    };
+    let mut read = Some(transforms());
+    for keep in [true, false] {
+        // Read again where the first pass took files from it in vain.
+        let (last, mut previous) = read.take().unwrap_or_else(transforms);
+        if keep && last.kind != kind {
+            read = Some((last, previous));
+            continue;
+        }
+        let last = keep.then_some(last);
+        manifest = empty_manifest();
+        probes = Default::default();
+        placed = BTreeMap::new();
+        next = Default::default();
+        preparation.reused_files = 0;
+        let mut places = FilePlaces::after(last.as_ref().map(|_| &previous));
+        // Source discovery rejects an empty selection. Each batch has at
+        // least one file and analysis returns one result per input.
+        ordered.chunks(16).try_for_each(|batch| {
+            let analyses = crate::threads::parallel_map_up_to(batch, 4, |&(relative, source)| {
+                let test_file = tests.contains(relative) || test_code_path(relative);
+                // A file is compiled as each crate that holds it is built: a Worker's
+                // library by worker-build, the rest for the command's target. Items
+                // are left out only where every one of those builds leaves them out.
+                // A file the module tree reached has the crate it reached it from.
+                let builds = owners[relative]
+                    .iter()
+                    .map(|root| worker_roots.get(root).or(cfg))
+                    .collect::<Vec<_>>();
+                let (first, rest) = builds.split_first().expect("a file has a crate");
+                let file_cfg = rest
+                    .iter()
+                    .all(|other| other == first)
+                    .then_some(*first)
+                    .flatten();
+                let key = crate::rust_instrumenter::file_key(
                     relative,
                     source,
                     &runtime_path,
                     test_file,
                     file_cfg,
-                )
+                );
+                let fresh = (!previous.contains_key(&key)).then(|| {
+                    crate::rust_instrumenter::analyze_file(
+                        relative,
+                        source,
+                        &runtime_path,
+                        test_file,
+                        file_cfg,
+                    )
+                });
+                (key, test_file, file_cfg, fresh)
             });
-            (key, test_file, file_cfg, fresh)
-        });
-        batch.iter().zip(analyses).try_for_each(|(&(relative, source), (key, test_file, file_cfg, fresh))| {
-            let start = numbering.position();
-            let transformed = if let Some(cached) = previous
-                .remove(&key)
-                .and_then(|file| numbering.restore(file))
-            {
-                preparation.reused_files += 1;
-                Ok(cached)
-            } else {
-                fresh
-                    .unwrap_or_else(|| {
-                        crate::rust_instrumenter::analyze_file(
+            batch.iter().zip(analyses).try_for_each(|(&(relative, source), (key, test_file, file_cfg, fresh))| {
+                let mut fresh = fresh;
+                let mut instrument = |start| {
+                    let ready = match fresh.take() {
+                        Some(ready) => ready,
+                        None => crate::rust_instrumenter::analyze_file(
                             relative,
                             source,
                             &runtime_path,
                             test_file,
                             file_cfg,
+                        ),
+                    };
+                    ready.and_then(|ready| {
+                        crate::rust_instrumenter::instrument_at(
+                            relative,
+                            source,
+                            &runtime_path,
+                            ready,
+                            start,
                         )
                     })
-                    .and_then(|ready| numbering.instrument(relative, source, &runtime_path, ready))
-                    .map(|output| numbering.save(start, output))
-            };
-            let transformed = match transformed {
-                Ok(transformed) => transformed,
-                // A bug in Supercov, kept to this file: it compiles as written,
-                // and the run says nothing in it is measured.
-                Err(error @ crate::rust_instrumenter::RustInstrumenterError::Internal(_)) => {
-                    manifest.limitations.push(serde_json::json!({
-                        "id": format!("rust-file-not-instrumented#{relative}"),
-                        "kind": "source-scope",
-                        "file": relative,
-                        "line": 1,
-                        "column": 0,
-                        "source": "",
-                        "blocking": false,
-                        "reason": format!("Supercov hit {error} instrumenting this file, a bug to report; it compiles as written and nothing in it is measured"),
-                    }));
-                    return Ok(());
-                }
-                Err(error) => {
-                    return Err(RustProjectError::Instrument {
-                        file: relative.clone(),
+                };
+                let start = places.of(relative);
+                let transformed = match previous.remove(&key).filter(|file| file.start == start) {
+                    Some(cached) => {
+                        preparation.reused_files += 1;
+                        places.took(&cached);
+                        Ok(cached)
+                    }
+                    None => places.place(relative, start, &mut instrument),
+                };
+                let transformed = match transformed {
+                    Ok(transformed) => transformed,
+                    // A bug in Supercov, kept to this file: it compiles as written,
+                    // and the run says nothing in it is measured.
+                    Err(error @ crate::rust_instrumenter::RustInstrumenterError::Internal(_)) => {
+                        manifest.limitations.push(serde_json::json!({
+                            "id": format!("rust-file-not-instrumented#{relative}"),
+                            "kind": "source-scope",
+                            "file": relative,
+                            "line": 1,
+                            "column": 0,
+                            "source": "",
+                            "blocking": false,
+                            "reason": format!("Supercov hit {error} instrumenting this file, a bug to report; it compiles as written and nothing in it is measured"),
+                        }));
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        return Err(RustProjectError::Instrument {
+                            file: relative.clone(),
+                            reason: error.to_string(),
+                        });
+                    }
+                };
+                next.record(&key, &transformed);
+                probes.put(transformed.start, &transformed.output.probes);
+                placed.insert(relative.clone(), (key, transformed.start));
+                merge_manifest(&mut manifest, transformed.output.manifest);
+                fs::write(workspace.join(relative), &transformed.output.code).map_err(|error| {
+                    RustProjectError::Io {
+                        path: workspace.join(relative),
                         reason: error.to_string(),
-                    });
-                }
-            };
-            next.record(&key, &transformed);
-            merge_manifest(&mut manifest, transformed.output.manifest);
-            fs::write(workspace.join(relative), &transformed.output.code).map_err(|error| {
-                RustProjectError::Io {
-                    path: workspace.join(relative),
-                    reason: error.to_string(),
-                }
+                    }
+                })
             })
-        })
-    })?;
-    if let Some(root) = cache_root {
-        next.finish(root);
+        })?;
+        numbering = places.numbering(last, &kind, &root_names, cache_root.is_some());
+        if numbering.is_some() {
+            break;
+        }
     }
-    drop(numbering);
+    let mut numbering = numbering.expect("a numbering of its own holds every file");
+    probes.extend_to(numbering.sizes);
     finish_manifest(&mut manifest)
         .expect("obligation ids carry their file, so files never share one");
     preparation.instrument_ms = elapsed(started);
@@ -1109,13 +1313,22 @@ pub(crate) fn prepare_with_compiler(
 
     // Cargo keeps depinfo for earlier package, feature and target selections.
     // Ask rustc to identify this workspace in every crate's depinfo through
-    // an unset option_env! key. The key stays with a reused build. Reading
-    // the run ID itself in the crate would rebuild it on every test run.
-    let depinfo_key =
-        cache.map(|(_, id)| format!("SUPERCOV_BUILD_{:x}", Sha256::digest(id.as_bytes())));
+    // an unset option_env! key. The key names the selection and the crates
+    // built, so it stays with every crate an edit leaves alone.
+    let depinfo_key = cache.map(|(_, selection)| {
+        let build = format!("{selection}\n{}", root_names.join("\n"));
+        format!("SUPERCOV_BUILD_{:x}", Sha256::digest(build.as_bytes()))
+    });
     probes.depinfo_marker = depinfo_key.as_ref().map(|key| format!("# env-dep:{key}"));
-    let token = manifest_token(&manifest);
+    if numbering.token.is_empty() {
+        numbering.token = manifest_token(&manifest);
+    }
+    let token = numbering.token.clone();
     probes.token = token.clone();
+    probes.stamps = crate_stamps(&workspace, &numbering, &owners, &placed);
+    if let Some(root) = cache_root {
+        next.finish(root, &numbering);
+    }
     // MSVC's linker opens the rlib without the extended path prefix.
     // Once its path and terminator would exceed MAX_PATH, keep recording
     // inside each crate, even if rustc could write the library itself.
@@ -1132,7 +1345,9 @@ pub(crate) fn prepare_with_compiler(
     // A native Cargo build can share its recorder even when an integration
     // test later builds a Worker. The wasm build embeds its own recorder.
     probes.native_collector = compiler
-        .map(|command| crate::rust_runtime::build_collector(command, &workspace, &token, &probes))
+        .map(|command| {
+            crate::rust_runtime::build_collector(command, &workspace, &token, &probes, cache)
+        })
         .transpose()
         .map_err(|reason| RustProjectError::Instrument {
             file: "Rust coverage recorder".into(),
@@ -1162,8 +1377,19 @@ pub(crate) fn prepare_with_compiler(
             if worker_roots.contains_key(&root) {
                 probes.workers.insert(key.clone());
             }
-            let runtime =
-                render_rust_region_runtime(&runtime_module, &token, &key, &probes, &crate_cfgs);
+            let place = numbering
+                .crates
+                .iter()
+                .position(|name| *name == relative)
+                .expect("the numbering has a place for every crate");
+            let runtime = render_rust_region_runtime(
+                &runtime_module,
+                &token,
+                &key,
+                &probes,
+                &crate_cfgs,
+                place,
+            );
             crate_files.push((
                 key,
                 owners
@@ -2048,6 +2274,80 @@ fn integration_choice() {
             String::from_utf8_lossy(&build.stderr)
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An edit moves only its own file's probes, and a numbering is laid out
+    /// anew once a table or the crates' places are full.
+    #[test]
+    fn an_edited_file_keeps_its_place_until_it_outgrows_it() {
+        let hits = |count: usize| {
+            move |_: [usize; 4]| {
+                Ok(RustInstrumentedSource {
+                    code: String::new(),
+                    manifest: empty_manifest(),
+                    probes: crate::rust_instrumenter::RustProbeLayout {
+                        hits: vec!["id".into(); count],
+                        ..Default::default()
+                    },
+                })
+            }
+        };
+        let roots = ["src/lib.rs".to_owned()];
+        let mut places = FilePlaces::after(None);
+        let mut transforms = crate::rust_build_cache::Transforms::new();
+        for (file, count) in [("a", 3), ("b", 2)] {
+            let start = places.of(file);
+            let placed = places.place(file, start, &mut hits(count)).unwrap();
+            transforms.insert(file.into(), placed);
+        }
+        assert_eq!(transforms["b"].start, [3, 0, 0, 0]);
+        let fresh = places.numbering(None, "kind", &roots, true).unwrap();
+        assert_eq!((fresh.sizes, fresh.places), ([261, 0, 0, 0], 9));
+        let exact = places.numbering(None, "kind", &roots, false).unwrap();
+        assert_eq!((exact.sizes, exact.places), ([5, 0, 0, 0], 1));
+
+        let mut kept = FilePlaces::after(Some(&transforms));
+        let smaller = kept.place("a", kept.of("a"), &mut hits(1)).unwrap();
+        assert_eq!((smaller.start, smaller.room), ([0; 4], [3, 0, 0, 0]));
+        let larger = kept.place("a", kept.of("a"), &mut hits(4)).unwrap();
+        assert_eq!((larger.start[0], larger.room[0]), (5, 9));
+        let new = kept.place("c", kept.of("c"), &mut hits(1)).unwrap();
+        assert_eq!((new.start[0], new.room[0]), (14, 5));
+
+        let numbering = |places: &FilePlaces, roots: &[String]| {
+            places.numbering(Some(fresh.clone()), "kind", roots, true)
+        };
+        assert_eq!(numbering(&kept, &roots), Some(fresh.clone()));
+        let crates = |count| {
+            (0..count)
+                .map(|index| format!("tests/{index}.rs"))
+                .collect::<Vec<_>>()
+        };
+        // The crate that is gone keeps its place.
+        assert_eq!(numbering(&kept, &crates(8)).unwrap().crates.len(), 9);
+        assert_eq!(numbering(&kept, &crates(9)), None);
+        kept.place("d", kept.of("d"), &mut hits(400)).unwrap();
+        assert_eq!(numbering(&kept, &roots), None);
+        let mut refused = |_: [usize; 4]| Err(RustInstrumenterError::Internal("refused".into()));
+        assert!(kept.place("a", [0; 4], &mut refused).is_err());
+        // It has outgrown its place, and fails where it goes instead.
+        let mut moved = |start: [usize; 4]| {
+            if start == [0; 4] {
+                hits(500)(start)
+            } else {
+                Err(RustInstrumenterError::Internal("refused".into()))
+            }
+        };
+        assert!(kept.place("a", [0; 4], &mut moved).is_err());
+        // No crate, no stamp but the empty places'.
+        let empty = crate::rust_build_cache::Numbering {
+            places: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            crate_stamps(Path::new(""), &empty, &BTreeMap::new(), &BTreeMap::new()),
+            [0, 0]
+        );
     }
 
     #[test]

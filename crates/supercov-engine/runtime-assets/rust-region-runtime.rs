@@ -25,6 +25,8 @@ pub mod recorder {
     const DECISIONS: usize = __SUPERCOV_DECISIONS__;
     /// `#[cfg]` predicates of the workspace the target alone does not settle.
     const CFGS: usize = __SUPERCOV_CFGS__;
+    /// Places for the workspace's crates' stamps.
+    const STAMPS: usize = __SUPERCOV_STAMPS__;
     const TOKEN: &[u8] = b"__SUPERCOV_TOKEN__";
 
     const MAGIC: u64 = u64::from_le_bytes(*b"SCVRGN01");
@@ -41,7 +43,7 @@ pub mod recorder {
 
     /// A byte per predicate: bit 0 some crate built without it, bit 1 with it.
     const CFG_BYTES: usize = (CFGS + 7) / 8 * 8;
-    const BODY: usize = HITS * 8 + ASSERTIONS * 8 + DECISIONS * DECISION_ENTRIES * ENTRY + CFG_BYTES;
+    const BODY: usize = HITS * 8 + ASSERTIONS * 8 + DECISIONS * DECISION_ENTRIES * ENTRY + CFG_BYTES + STAMPS * 8;
     const BODY_PAGES: usize = (BODY + PAGE - 1) / PAGE;
     /// One bit per body page a first sighting touched, so the reader reads
     /// only those pages of a mostly-empty sparse file.
@@ -51,6 +53,7 @@ pub mod recorder {
     const ASSERTIONS_AT: usize = HITS_AT + HITS * 8;
     const DECISIONS_AT: usize = ASSERTIONS_AT + ASSERTIONS * 8;
     const CFGS_AT: usize = DECISIONS_AT + DECISIONS * DECISION_ENTRIES * ENTRY;
+    const STAMPS_AT: usize = CFGS_AT + CFG_BYTES;
     const REGION_BYTES: usize = ((BODY_AT + BODY + PAGE - 1) / PAGE) * PAGE;
 
     const SEQUENCE_AT: usize = 40;
@@ -59,6 +62,7 @@ pub mod recorder {
     const FLAGS_AT: usize = 52;
     const TOKEN_AT: usize = 56;
     const CFGS_COUNT_AT: usize = 72;
+    const STAMPS_COUNT_AT: usize = 76;
 
     // ------------------------------------------------------------- the region
     //
@@ -85,7 +89,7 @@ pub mod recorder {
     /// process may already be counting in this very file.
     fn initialise(base: *mut u8) -> bool {
         let magic = atomic_u64(base, 0);
-        let fields: [(usize, u32); 9] = [
+        let fields: [(usize, u32); 10] = [
             (8, VERSION),
             (12, HEADER as u32),
             (16, HITS as u32),
@@ -95,6 +99,7 @@ pub mod recorder {
             (32, BODY_AT as u32),
             (36, REGION_BYTES as u32),
             (CFGS_COUNT_AT, CFGS as u32),
+            (STAMPS_COUNT_AT, STAMPS as u32),
         ];
         if magic.load(Ordering::Acquire) == 0 {
             let mut index = 0;
@@ -757,6 +762,9 @@ pub mod recorder {
     pub struct Collector {
         overflow: [overflow::Slot; overflow::SLOTS],
         compiled: &'static [(usize, bool)],
+        /// This crate's place among the workspace's, and what it was built
+        /// from.
+        stamp: (usize, u64),
         region: AtomicPtr<u8>,
         startup: std::sync::Once,
         #[cfg(any(unix, windows))]
@@ -769,9 +777,10 @@ pub mod recorder {
         vectors: [AtomicU32; DECISIONS],
     }
     impl Collector {
-        pub const fn new(compiled: &'static [(usize, bool)]) -> Self {
+        pub const fn new(compiled: &'static [(usize, bool)], stamp: (usize, u64)) -> Self {
             Self {
                 compiled,
+                stamp,
                 overflow: overflow::empty(),
                 region: AtomicPtr::new(std::ptr::null_mut()),
                 startup: std::sync::Once::new(),
@@ -837,6 +846,11 @@ pub mod recorder {
         /// crate writes its own predicates; one file compiled into two crates
         /// may be built by one and not the other, so the bits accumulate.
         fn settle_cfgs(&self, base: *mut u8) {
+            let (place, stamp) = self.stamp;
+            if place < STAMPS {
+                atomic_u64(base, STAMPS_AT + place * 8).store(stamp, Ordering::Relaxed);
+                touched(base, STAMPS_AT + place * 8);
+            }
             let mut index = 0;
             while index < self.compiled.len() {
                 let (ordinal, built) = self.compiled[index];

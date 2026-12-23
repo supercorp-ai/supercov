@@ -1306,6 +1306,81 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
     reuse_paths: &[PathBuf],
     operations: &mut Operations,
 ) -> Result<PathBuf, WorkspaceError> {
+    let (workspace, replaced) = swap_in_copy(root, lock, reuse_paths, operations)?;
+    if let Some(replaced) = replaced {
+        // fault-site: workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1
+        remove_scratch_tree_deferred(root, &replaced)?;
+    }
+    Ok(workspace)
+}
+
+/// [`prepare_cached_workspace`], leaving the copy it replaces to the caller,
+/// who reads it and removes it.
+pub(crate) fn replace_cached_workspace(
+    root: &Path,
+    lock: &ProjectLock,
+) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
+    swap_in_copy(root, lock, &[], &mut SystemWorkspaceOperations)
+        .inspect(|(workspace, _)| let_copy_be_scanned(workspace))
+}
+
+/// Gives what a copy holds unchanged from the one it replaced the time it had
+/// there, as an edit in place would have left it: each file with the same
+/// bytes, and each directory with the same entries. A file that cannot be
+/// read or given a time keeps its own, and a build does its work again.
+pub(crate) fn keep_times(replaced: &Path, workspace: &Path) {
+    let names = |directory: &Path| {
+        // fault-site: workspace.keep-times
+        fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| (entry.file_name(), entry.file_type().ok()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let entries = names(workspace);
+    for (name, kind) in &entries {
+        // Dependencies are linked to the project's own files, and Supercov's
+        // and Git's are no source a build reads.
+        let ours = ["node_modules", ".supercov", ".git"]
+            .iter()
+            .any(|excluded| name == excluded);
+        let (before, now) = (replaced.join(name), workspace.join(name));
+        match kind {
+            Some(kind) if kind.is_dir() && !ours => keep_times(&before, &now),
+            Some(kind) if kind.is_file() && same_bytes(&before, &now) => {
+                let _ = keep_time(&before, &now);
+            }
+            _ => {}
+        }
+    }
+    if entries == names(replaced) {
+        let _ = keep_time(replaced, workspace);
+    }
+}
+
+fn same_bytes(before: &Path, now: &Path) -> bool {
+    fs::read(before).is_ok_and(|before| fs::read(now).is_ok_and(|now| before == now))
+}
+
+fn keep_time(before: &Path, now: &Path) -> io::Result<()> {
+    fs::symlink_metadata(before)
+        .and_then(|metadata| metadata.modified())
+        .and_then(|time| {
+            // Windows sets the time of a file open for writing; elsewhere a
+            // file the project keeps read-only, or a directory, is opened to
+            // be read.
+            fs::open_with(OpenOptions::new().read(true).write(cfg!(windows)), now)
+                .and_then(|file| file.set_modified(time))
+        })
+}
+
+fn swap_in_copy<Operations: WorkspaceOperations>(
+    root: &Path,
+    lock: &ProjectLock,
+    reuse_paths: &[PathBuf],
+    operations: &mut Operations,
+) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
     let workspace = require_lock(root, lock)?;
     ensure_container(root)?;
     recover_cached_workspace(root, lock)?;
@@ -1386,12 +1461,8 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
             return Err(error);
         }
         swapped = true;
-        if fs::symlink_metadata(&previous).is_ok() {
-            // fault-site: workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1
-            remove_scratch_tree_deferred(root, &previous)?;
-        }
         link_repository_around(root, &workspace);
-        Ok(workspace.clone())
+        Ok((workspace.clone(), moved_previous.then(|| previous.clone())))
     })();
     if !swapped {
         // Best effort: an artifact that cannot go back is built again.
@@ -3246,6 +3317,56 @@ mod tests {
     }
 
     use super::*;
+
+    /// A new copy's files are all newer than the last build. What did not
+    /// change takes its old time back; what did, or is new, keeps its own,
+    /// and so does what is no source of a build.
+    #[test]
+    fn only_what_a_new_copy_holds_unchanged_keeps_its_time() {
+        let base = std::env::temp_dir().join(format!("supercov-keep-times-{}", unique()));
+        let (replaced, workspace) = (base.join("replaced"), base.join("workspace"));
+        for (tree, edited) in [(&replaced, "one"), (&workspace, "two")] {
+            for directory in ["same", "grown", "node_modules"] {
+                fs::create_dir_all(tree.join(directory)).unwrap();
+            }
+            for file in ["same/a.rs", "grown/a.rs", "node_modules/a.js"] {
+                fs::write(tree.join(file), "alike").unwrap();
+            }
+            fs::write(tree.join("grown/b.rs"), edited).unwrap();
+        }
+        fs::write(workspace.join("grown/c.rs"), "new").unwrap();
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        for file in ["same/a.rs", "grown/a.rs", "grown/b.rs", "node_modules/a.js"] {
+            fs::open_with(OpenOptions::new().write(true), replaced.join(file))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        #[cfg(unix)]
+        for directory in ["same", "grown"] {
+            fs::open_with(OpenOptions::new().read(true), replaced.join(directory))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        keep_times(&replaced, &workspace);
+        let kept = |path: &str| {
+            fs::symlink_metadata(workspace.join(path))
+                .unwrap()
+                .modified()
+                .unwrap()
+                == old
+        };
+        assert!(kept("same/a.rs") && kept("grown/a.rs"));
+        for path in ["grown", "grown/b.rs", "grown/c.rs", "node_modules/a.js"] {
+            assert!(!kept(path), "{path}");
+        }
+        #[cfg(unix)]
+        assert!(kept("same"));
+        assert!(keep_time(&replaced.join("absent"), &workspace).is_err());
+        assert!(keep_time(&replaced, &workspace.join("absent")).is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
 
     /// A tree that cannot be linked -- its directory, its listing, an
     /// entry's type, a link or a hard link failing -- is not linked, and

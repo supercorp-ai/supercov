@@ -1,0 +1,1 @@
+- Rust: Supercov asks `cargo` and `rustc` about the project side by side, and lists the tests of several test binaries at once, so a run spends less time before its first test.

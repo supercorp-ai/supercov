@@ -1,0 +1,1 @@
+- Rust: a coverage run no longer compiles the code only `SUPERCOV_MUTANTS=1` uses into every crate, which was about 9% of rebuilding bytes and 7% of rebuilding semver.
