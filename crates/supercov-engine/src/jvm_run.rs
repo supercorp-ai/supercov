@@ -2694,6 +2694,7 @@ pub fn run_direct_jvm(
         let before = crate::workspace::workspace_output_baseline(&workspace)
             .map_err(|error| error.to_string())?;
         let source_inputs = source_inputs.manifest_beside_tests();
+        crate::lifecycle::sweep_replaced_beside_tests(&root);
         let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
             .map_err(|error| error.to_string())?;
         let test_command_ms = elapsed_ms(test_started);

@@ -270,7 +270,33 @@ fn hydrate_line_source_from_working_tree(
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// The parser of Go, Java and Kotlin is C and allocates with the system's
+/// `malloc`. glibc's grows a thread's memory a few pages at a time, each with
+/// a system call that stops the other threads: an eighth of the processor
+/// time of a small Go project's preparation. It uses the allocator the rest
+/// of Supercov does.
+#[cfg(not(windows))]
+fn share_allocator() {
+    use std::ffi::c_void;
+    unsafe extern "C" fn zeroed(count: usize, size: usize) -> *mut c_void {
+        // Too much to count is too much to have, and the parser says so.
+        unsafe { libmimalloc_sys::mi_zalloc(count.saturating_mul(size)) }
+    }
+    // SAFETY: called before anything is parsed, so nothing the parser holds
+    // came from another allocator; the four are one allocator's.
+    unsafe {
+        tree_sitter::set_allocator(
+            Some(libmimalloc_sys::mi_malloc),
+            Some(zeroed),
+            Some(libmimalloc_sys::mi_realloc),
+            Some(libmimalloc_sys::mi_free),
+        );
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(not(windows))]
+    share_allocator();
     // The CLI's own fault sites, named before any fault is read.
     supercov_engine::fault::name_sites(include!(concat!(env!("OUT_DIR"), "/fault_sites.rs")));
     let os_arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
