@@ -355,7 +355,10 @@ impl Noted {
 /// and each id they named has been found to prove.
 struct Reading<'a> {
     probes: Probes<'a>,
-    stored: FastMap<Stored, Noted>,
+    /// By number, one more than its place in `numbered`; 0 where no process
+    /// stored it yet. The numbers a run stores lie far apart.
+    numbers: Vec<u32>,
+    numbered: Vec<Noted>,
     ids: FastMap<String, Noted>,
 }
 
@@ -363,31 +366,42 @@ impl<'a> Reading<'a> {
     fn new(plan: &'a RubyProbePlan) -> Self {
         Self {
             probes: Probes::new(plan),
-            stored: FastMap::default(),
+            numbers: Vec::new(),
+            numbered: Vec::new(),
             ids: FastMap::default(),
         }
     }
 
-    /// What storing `stored` proves; `None` when no probe stores it.
-    fn stored(&mut self, stored: Stored, evidence: &mut Evidence) -> Option<&Noted> {
-        if !self.stored.contains_key(&stored) {
-            let proven = self.probes.proven(&stored)?;
-            if let Some(decision) = &proven.inconsistent {
-                let limitation = RuntimeLimitation {
-                    id: INCONSISTENT_LIMITATION.into(),
-                    reason: "observed condition values do not evaluate to the observed outcome"
-                        .into(),
-                    file: None,
-                    obligation: Some(decision.clone()),
-                };
-                if !evidence.limitations.contains(&limitation) {
-                    evidence.limitations.push(limitation);
-                }
+    /// What storing `number` proves; `None` when no probe stores it.
+    fn number(&mut self, number: u32, evidence: &mut Evidence) -> Option<&Noted> {
+        let number = number as usize;
+        if self.numbers.get(number).is_none_or(|place| *place == 0) {
+            // The plan's, so never past its last probe.
+            let noted = self.proven(&Stored::Number(number as u64), evidence)?;
+            if self.numbers.len() <= number {
+                self.numbers.resize(number + 1, 0);
             }
-            let noted = noted(proven, evidence);
-            self.stored.insert(stored.clone(), noted);
+            self.numbered.push(noted);
+            self.numbers[number] = self.numbered.len() as u32;
         }
-        self.stored.get(&stored)
+        Some(&self.numbered[self.numbers[number] as usize - 1])
+    }
+
+    /// What storing `stored` proves; `None` when no probe stores it.
+    fn proven(&self, stored: &Stored, evidence: &mut Evidence) -> Option<Noted> {
+        let proven = self.probes.proven(stored)?;
+        if let Some(decision) = &proven.inconsistent {
+            let limitation = RuntimeLimitation {
+                id: INCONSISTENT_LIMITATION.into(),
+                reason: "observed condition values do not evaluate to the observed outcome".into(),
+                file: None,
+                obligation: Some(decision.clone()),
+            };
+            if !evidence.limitations.contains(&limitation) {
+                evidence.limitations.push(limitation);
+            }
+        }
+        Some(noted(proven, evidence))
     }
 
     /// What observing `id` proves: itself, and all the plan says it implies.
@@ -655,7 +669,7 @@ fn read_evidence_file(
             let mut seen = Observations::default();
             for number in numbers.chunks_exact(4) {
                 reading
-                    .stored(Stored::Number(checked_u32(number, 0).into()), evidence)
+                    .number(checked_u32(number, 0), evidence)
                     .ok_or_else(|| invalid("a number names no probe of the plan"))?
                     .add_to(&mut seen);
             }
@@ -834,7 +848,7 @@ fn read_evidence_file(
                 let mut seen = Observations::default();
                 k.iter().try_for_each(|text| {
                     Stored::read_evaluation(text)
-                        .and_then(|evaluation| reading.stored(evaluation, evidence))
+                        .and_then(|evaluation| reading.proven(&evaluation, evidence))
                         .map(|noted| noted.add_to(&mut seen))
                         .ok_or_else(|| invalid("an evaluation cannot be read"))
                 })?;

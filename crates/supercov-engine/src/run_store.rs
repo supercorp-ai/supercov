@@ -721,6 +721,7 @@ pub fn discover_runs(project_root: &Path) -> Result<RunInventory, RunStoreError>
     }
     let mut runs = Vec::new();
     let mut rejected = Vec::new();
+    let mut entries = Vec::new();
     // fault-site: run-store.discover-runs
     for entry in fs::read_dir(&store)? {
         let entry = match entry {
@@ -733,11 +734,22 @@ pub fn discover_runs(project_root: &Path) -> Result<RunInventory, RunStoreError>
                 continue;
             }
         };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        match load_run(&entry.path(), &name) {
+        entries.push((
+            entry.path(),
+            entry.file_name().to_string_lossy().into_owned(),
+        ));
+    }
+    // Each run's own files are read: a store of a few hundred runs, read one
+    // after another, was most of the time each new run took to publish.
+    let loaded =
+        crate::threads::parallel_map_up_to(&entries, entries.len().div_ceil(16), |(path, name)| {
+            load_run(path, name)
+        });
+    for ((_, entry), loaded) in entries.into_iter().zip(loaded) {
+        match loaded {
             Ok(run) => runs.push(run),
             Err(error) => rejected.push(RejectedRun {
-                entry: name,
+                entry,
                 reason: error.to_string(),
             }),
         }

@@ -26,6 +26,64 @@ use supercov_contracts::{
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Wakes the wait for a command as it ends: only looked at every
+/// [`POLL_INTERVAL`], each command took half of one longer than it ran.
+#[cfg(unix)]
+struct Ended {
+    receiver: std::sync::mpsc::Receiver<()>,
+    /// Kept, so that a wait after the command's end is the interval's.
+    _sender: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(unix)]
+impl Ended {
+    fn watch(child: &Child) -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let ended = sender.clone();
+        let pid = child.id();
+        // Without a thread the wait is the interval's.
+        let _ = crate::threads::background_named("supercov-command-end", move || {
+            // SAFETY: zero is a valid `siginfo_t`, which the call fills in.
+            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            // Left to be reaped (`WNOWAIT`) by the look this wakes. One
+            // reaped before is no child any more, and a signal may cut the
+            // call short: the wait is then looked over early, no more.
+            // SAFETY: `info` is live for the call.
+            unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            let _ = ended.send(());
+        });
+        Self {
+            receiver,
+            _sender: sender,
+        }
+    }
+
+    /// Wait for the command to end, up to `interval`.
+    fn wait(&self, _child: &Child, interval: Duration) {
+        let _ = self.receiver.recv_timeout(interval);
+    }
+}
+
+#[cfg(windows)]
+struct Ended;
+
+#[cfg(windows)]
+impl Ended {
+    fn watch(_child: &Child) -> Self {
+        Self
+    }
+
+    /// Wait for the command to end, up to `interval`.
+    fn wait(&self, child: &Child, interval: Duration) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: the child owns its process handle for the call.
+        unsafe {
+            WaitForSingleObject(child.as_raw_handle(), interval.as_millis() as u32);
+        }
+    }
+}
+
 /// How often a command told to end is looked over again for process groups
 /// its descendants made since (a web server its test runner started all the
 /// same), each of which is told too.
@@ -2097,6 +2155,7 @@ impl ProcessSupervisor {
         writer: &mut dyn Write,
     ) -> Result<SupervisedResult, SupervisionError> {
         let started = Instant::now();
+        let ended = Ended::watch(child);
         let verbose = verbose_output(|name| std::env::var(name).ok());
         let mut next_diagnostic = started + options.diagnostic_interval;
         let timeout_at = options.timeout.map(|timeout| started + timeout);
@@ -2216,7 +2275,7 @@ impl ProcessSupervisor {
                 let _ = child.wait();
                 continue;
             }
-            thread::sleep(POLL_INTERVAL);
+            ended.wait(child, POLL_INTERVAL);
         }
     }
 }
@@ -2287,6 +2346,7 @@ impl ProcessSupervisor {
         writer: &mut dyn Write,
     ) -> Result<SupervisedResult, SupervisionError> {
         let started = Instant::now();
+        let ended = Ended::watch(child);
         let verbose = verbose_output(|name| std::env::var(name).ok());
         let mut next_diagnostic = started + options.diagnostic_interval;
         let timeout_at = options.timeout.map(|timeout| started + timeout);
@@ -2347,7 +2407,7 @@ impl ProcessSupervisor {
                 self.job.terminate();
                 escalated = true;
             }
-            thread::sleep(POLL_INTERVAL);
+            ended.wait(child, POLL_INTERVAL);
         }
     }
 }

@@ -295,6 +295,7 @@ fn run_direct_ruby_in(
         }
         let adapter_setup_ms = elapsed_ms(adapter_started);
 
+        let source_inputs = source_inputs.manifest_beside_tests();
         let test_started = Instant::now();
         let plan = ExecutionPlan {
             preparation: Vec::new(),
@@ -388,9 +389,10 @@ fn run_direct_ruby_in(
                 contents: serde_json::to_vec(mutants.get()).expect("plain data serializes"),
             });
         }
-        let (raw, archived) =
-            crate::lifecycle::archive_entries(entries, source_inputs.manifest(), &archive_path)?;
+        let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
+        let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
         remove_scratch_tree_deferred(&root, &ruby_directory).map_err(|error| error.to_string())?;
+        crate::lifecycle::sweep_trash_in_background(&root);
         let evidence_publication_ms = elapsed_ms(publication_started);
         let timings = RunTimings {
             initialization_ms,

@@ -307,14 +307,14 @@ struct Archive {
 /// Archive a run: the first query analyses the archive.
 fn archive_python_run(
     run: &PythonFrontendRun,
-    source_inputs: &crate::source_manifest::Inputs,
+    source_inputs: &crate::source_manifest::InputManifest,
     archive_path: &Path,
     publication_started: Instant,
     joined_ms: f64,
 ) -> Result<Archive, String> {
     let entries = run.archive_entries();
     let serialized_ms = elapsed_ms(publication_started) - joined_ms;
-    let entries = crate::source_capture::append(entries, source_inputs);
+    let entries = crate::source_capture::append_manifest(entries, source_inputs);
     let raw = write_archive(entries, archive_path).map_err(|error| error.to_string())?;
     let archive_ms = elapsed_ms(publication_started) - joined_ms - serialized_ms;
     Ok(Archive {
@@ -452,6 +452,7 @@ fn run_direct_python_in(
         }
         let adapter_setup_ms = elapsed_ms(adapter_started);
 
+        let source_inputs = source_inputs.manifest_beside_tests();
         let test_started = Instant::now();
         let plan = ExecutionPlan {
             preparation: Vec::new(),
@@ -525,17 +526,12 @@ fn run_direct_python_in(
         let joined_ms = elapsed_ms(publication_started);
         let archive_path = work_directory.join("evidence.raw.gz");
         run.request.integrity = serde_json::to_value(&integrity).ok();
+        let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
         let Archive {
             raw,
             serialized_ms,
             archive_ms,
-        } = archive_python_run(
-            &run,
-            &source_inputs,
-            &archive_path,
-            publication_started,
-            joined_ms,
-        )?;
+        } = archive_python_run(&run, &inputs, &archive_path, publication_started, joined_ms)?;
         // The joined evidence is in the archive now, and publication reads it
         // from there. Held to the end for three counts, it was the largest
         // thing alive while the run was published: 1.4 GB on a
@@ -559,6 +555,7 @@ fn run_direct_python_in(
         }
         remove_scratch_tree_deferred(&root, &python_directory)
             .map_err(|error| error.to_string())?;
+        crate::lifecycle::sweep_trash_in_background(&root);
         let evidence_publication_ms = elapsed_ms(publication_started);
         let timings = RunTimings {
             initialization_ms,
@@ -603,7 +600,7 @@ fn run_direct_python_in(
             &metadata,
             &archive_path,
             Archived {
-                inputs: Some(source_inputs.manifest()),
+                inputs: Some(inputs),
                 statement_exclusions: Ok(Vec::new()),
                 parts: None,
             },
@@ -846,8 +843,9 @@ impl PythonServer {
                     // fault-site: python-run.build-run
                     fs::create_dir_all(&work).map_err(|error| error.to_string())?;
                     let archive_path = work.join("python-evidence.raw.gz");
+                    let inputs = self.source_inputs.manifest();
                     let Archive { raw, .. } =
-                        archive_python_run(&run, &self.source_inputs, &archive_path, started, 0.0)?;
+                        archive_python_run(&run, &inputs, &archive_path, started, 0.0)?;
                     let tests = run.tests;
                     drop(run);
                     let metadata = RunMetadata {
@@ -868,7 +866,7 @@ impl PythonServer {
                         &metadata,
                         &archive_path,
                         Archived {
-                            inputs: Some(self.source_inputs.manifest()),
+                            inputs: Some(inputs),
                             statement_exclusions: Ok(Vec::new()),
                             parts: None,
                         },

@@ -178,14 +178,16 @@ module Supercov
       write_json(Encode.json(record))
     end
 
-    # A record already written as JSON.
-    def write_json(json) = write_payload(json.b, 0)
+    # A record already written as JSON, in a string of its own.
+    def write_json(json) = write_payload(json.force_encoding(Encoding::BINARY), 0)
 
     # The numbers a context's probes stored: no text, so a boundary costs one
     # `pack` whatever a test ran.
     def write_numbers(context, numbers)
-      write_payload([context].pack("Q<") << numbers.pack("L<*"), 1)
+      write_payload(numbers.unshift(context).pack("Q<L<*"), 1)
     end
+
+    PADDING = Array.new(8) { |size| ("\0" * size).b.freeze }.freeze
 
     def write_payload(payload, kind)
       @lock.synchronize do
@@ -200,7 +202,7 @@ module Supercov
           return
         end
         frame = [0, kind, 0, 0, payload.bytesize, checksum(payload), 0].pack("CCCCL<L<L<")
-        put(frame + payload + ("\0" * (next_cursor - payload_end)), @cursor)
+        put(frame << payload << PADDING[next_cursor - payload_end], @cursor)
         commit(@cursor)
         @cursor = next_cursor
       end
@@ -732,9 +734,14 @@ module Supercov
       end
     end
 
+    NO_CONTEXTS = [].freeze
+
     # The phases other threads are in.
     def others_active(thread)
-      @active_threads.filter_map { |other, ctx| ctx if other != thread && ctx != 0 && other.alive? }
+      threads = @active_threads
+      return NO_CONTEXTS if threads.empty? || (threads.size == 1 && threads.key?(thread))
+
+      threads.filter_map { |other, ctx| ctx if other != thread && ctx != 0 && other.alive? }
     end
 
     # What a context's probes stored since its last boundary, its loops under
@@ -748,7 +755,8 @@ module Supercov
     # stand-in that asks which thread stores: each test's probes stay its own
     # either way.
     def route
-      together = @active_threads.all? { |thread, context| context == @context || !thread.alive? }
+      threads = @active_threads
+      together = threads.empty? || (threads.size == 1 && threads.value?(@context)) || threads.all? { |thread, context| context == @context || !thread.alive? }
       $__supercov_hit, $__supercov_loop = together ? sheet(@context) : [@hits_by_thread, @loops_by_thread]
     end
 
@@ -780,7 +788,7 @@ module Supercov
 
         @asserted[context] = true
         sample_stdlib(Thread.current, context)
-        record("t" => "assert", "ctx" => context)
+        record_json(%({"t":"assert","ctx":#{context}}))
       end
     end
 
@@ -889,8 +897,7 @@ module Supercov
     # one from the identity.
     def outcome(worker, test, retry_index, phase, outcome, xfail, runner, file = nil, tags = nil, title = nil)
       @mutex.synchronize do
-        json = +%({"t":"outcome","worker":#{quoted(worker)},"test":#{quoted(test)},"retry":#{retry_index.to_i})
-        json << %(,"phase":#{quoted(phase)},"outcome":#{quoted(outcome)},"xfail":#{xfail ? true : false},"runner":#{quoted(runner)})
+        json = %({"t":"outcome","worker":#{quoted(worker)},"test":#{quoted(test)},"retry":#{retry_index.to_i},"phase":#{quoted(phase)},"outcome":#{quoted(outcome)},"xfail":#{xfail ? true : false},"runner":#{quoted(runner)})
         json << %(,"file":#{quoted(file)}) if file
         json << %(,"tags":#{Encode.json(tags)}) if tags && !tags.empty?
         json << %(,"title":#{quoted(title)}) if title.is_a?(String) && !title.empty?
@@ -916,7 +923,12 @@ module Supercov
         sheet[0] = {}
         $__supercov_hit = sheet[0] if $__supercov_hit.equal?(stored)
         ensure_transport
-        stored.keys.each_slice(NUMBERS_PER_RECORD) { |numbers| @transport.write_numbers(context, numbers) }
+        numbers = stored.keys
+        if numbers.size <= NUMBERS_PER_RECORD
+          @transport.write_numbers(context, numbers)
+        else
+          numbers.each_slice(NUMBERS_PER_RECORD) { |slice| @transport.write_numbers(context, slice) }
+        end
       end
       evaluations = sheet[2]
       return if evaluations.empty?
@@ -996,6 +1008,8 @@ module Supercov
     # The queued hits, one record per context; each id is named once per
     # process and numbered after that.
     def flush_hits
+      return if @pending_hits.empty? && @pending_values.empty?
+
       pending, values = @seen_lock.synchronize do
         taken = [@pending_hits, @pending_values]
         @pending_hits = {}
@@ -1413,6 +1427,8 @@ module Supercov
     # times; nothing reaches it again to say so, so the phase's end does.
     def settle_loops(context)
       hits, loops = sheet(context)
+      return if loops.empty?
+
       # A copy in one step: another thread may still be adding its own.
       loops.to_a.each { |key, state| hits[key + 1] = true if state == PENDING }
       loops.clear
@@ -1449,6 +1465,8 @@ module Supercov
     end
 
     def settle_arrivals(context)
+      return unless @arrivals[context]
+
       arrivals = @settle_lock.synchronize { @arrivals[context]&.dup }
       arrivals&.each do |key, state|
         settle_arrival(context, key, state)
