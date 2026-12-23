@@ -474,23 +474,24 @@ fn run_direct_rust_timed(
             .map_err(|error| error.to_string())?;
             // The target the command builds for decides which `#[cfg]` items
             // exist; when it cannot be read, every item is measured.
-            let (cfg, compiler) = crate::rust_test_runner::cargo_invocation(&workspace, command)
-                .ok()
-                .and_then(|invocation| {
-                    crate::rust_cargo_configuration::test_compilation(&workspace, &invocation)
-                })
-                .map(|(values, compiler)| {
-                    (
-                        Some(crate::rust_instrumenter::TargetCfg::new(&values)),
-                        compiler,
-                    )
-                })
-                .unwrap_or_default();
+            let compilation = || {
+                crate::rust_test_runner::cargo_invocation(&workspace, command)
+                    .ok()
+                    .and_then(|invocation| {
+                        crate::rust_cargo_configuration::test_compilation(&workspace, &invocation)
+                    })
+                    .map(|(values, compiler)| {
+                        (
+                            Some(crate::rust_instrumenter::TargetCfg::new(&values)),
+                            compiler,
+                        )
+                    })
+                    .unwrap_or_default()
+            };
             let project = prepare_with_compiler(
                 &workspace,
                 roots.as_ref(),
-                cfg.as_ref(),
-                compiler,
+                compilation,
                 Some((&root, &selection)),
             )
             .map_err(|error| error.to_string())?;

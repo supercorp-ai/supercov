@@ -99,6 +99,10 @@ pub fn rust_build_keys(
         .unwrap_or_else(|| build_command.join("\0"))
         .into_bytes();
     build_configuration.extend_from_slice(rest);
+    let (rustc, cargo) = crate::threads::both(
+        || tool_version("rustc", &["-vV"]),
+        || tool_version("cargo", &["-Vv"]),
+    );
     let mut identity = RustBuildCacheIdentity {
         schema_version: RUST_BUILD_CACHE_SCHEMA_VERSION,
         source_fingerprint: &integrity.fingerprint.source,
@@ -107,8 +111,8 @@ pub fn rust_build_keys(
         build_configuration: format!("{:x}", Sha256::digest(&build_configuration)),
         instrumenter_fingerprint: &integrity.fingerprint.instrumenter,
         engine_build: env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
-        rustc: tool_version("rustc", &["-vV"]),
-        cargo: tool_version("cargo", &["-Vv"]),
+        rustc,
+        cargo,
         platform: std::env::consts::OS,
         architecture: std::env::consts::ARCH,
     };

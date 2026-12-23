@@ -1042,7 +1042,7 @@ pub fn prepare_rust_project_for(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     cfg: Option<&crate::rust_instrumenter::TargetCfg>,
 ) -> Result<PreparedRustProject, RustProjectError> {
-    prepare_with_compiler(workspace, roots, cfg, None, None)
+    prepare_with_compiler(workspace, roots, || (cfg.cloned(), None), None)
 }
 
 impl PreparedRustProject {
@@ -1053,11 +1053,15 @@ impl PreparedRustProject {
     }
 }
 
+/// `compilation` asks the compiler for its cfg values, and is it when the
+/// recorder can be built by it: asked while Cargo reads the workspace.
 pub(crate) fn prepare_with_compiler(
     workspace: &Path,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
-    cfg: Option<&crate::rust_instrumenter::TargetCfg>,
-    compiler: Option<std::process::Command>,
+    compilation: impl FnOnce() -> (
+        Option<crate::rust_instrumenter::TargetCfg>,
+        Option<std::process::Command>,
+    ) + Send,
     cache: Option<(&Path, &str)>,
 ) -> Result<PreparedRustProject, RustProjectError> {
     let cache_root = cache.map(|(root, _)| root);
@@ -1067,7 +1071,10 @@ pub(crate) fn prepare_with_compiler(
     let mut preparation = RustPreparationTimings::default();
     let workspace = canonical_directory(workspace)?;
     let started = std::time::Instant::now();
-    let metadata = cargo_metadata(&workspace)?;
+    let ((cfg, compiler), metadata) =
+        crate::threads::both(compilation, || cargo_metadata(&workspace));
+    let cfg = cfg.as_ref();
+    let metadata = metadata?;
     preparation.metadata_ms = elapsed(started);
     let metadata_root = canonical_directory(&metadata.workspace_root)?;
     if metadata_root != workspace {
