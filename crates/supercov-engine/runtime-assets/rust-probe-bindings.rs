@@ -48,12 +48,12 @@ mod __SUPERCOV_MODULE__ {
         COLLECTOR.decision(value, frame)
     }
     #[inline(always)]
-    pub fn condition<V: std::ops::Not<Output = bool>>(value: V, frame: &mut DecisionFrame, index: usize) -> bool {
-        native::condition(!!value, frame, index)
+    pub fn condition(value: bool, frame: &mut DecisionFrame, index: usize) -> bool {
+        native::condition(value, frame, index)
     }
     #[inline(always)]
-    pub fn single_condition<V: std::ops::Not<Output = bool>>(value: V, id: u32) -> bool {
-        COLLECTOR.single_condition(!!value, id)
+    pub fn single_condition(value: bool, id: u32) -> bool {
+        COLLECTOR.single_condition(value, id)
     }
     #[inline(always)]
     pub fn decision_chain(frame: &mut DecisionFrame, outcome: bool, operators: &[(usize,u32,u32)]) {

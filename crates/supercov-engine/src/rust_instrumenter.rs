@@ -2470,8 +2470,8 @@ fn instrument_let_guards(
                         *atom,
                         *atom,
                         1,
-                        format!("{runtime_path}::condition("),
-                        format!(", &mut {frame}, {position})"),
+                        condition_opening(runtime_path, "condition"),
+                        format!("), &mut {frame}, {position})"),
                     );
                 } else if position > 0 {
                     push_direct(
@@ -2663,8 +2663,8 @@ fn instrument_let_chain(
                 *atom,
                 *atom,
                 1,
-                format!("{runtime_path}::condition("),
-                format!(", &mut {frame}, {index})"),
+                condition_opening(runtime_path, "condition"),
+                format!("), &mut {frame}, {index})"),
             );
         }
     });
@@ -2727,6 +2727,14 @@ fn plain_block(block: &ast::BlockExpr) -> bool {
         .is_some_and(|token| token.kind() == SyntaxKind::L_CURLY)
 }
 
+/// What goes before a condition handed to `probe`: `assert!` takes whatever
+/// `!` makes a `bool` of, a `&bool` among them. The operator says so for less
+/// than a generic function, which an unoptimized build calls, and calls `Not`
+/// from, each time.
+fn condition_opening(runtime_path: &str, probe: &str) -> String {
+    format!("{runtime_path}::{probe}(!!(")
+}
+
 fn instrument_decision(
     insertions: &mut Vec<Insertion>,
     runtime_path: &str,
@@ -2756,8 +2764,8 @@ fn instrument_decision(
             range,
             range,
             0,
-            format!(" {runtime_path}::single_condition("),
-            format!(", {})", decision_ordinal(&id)),
+            format!(" {}", condition_opening(runtime_path, "single_condition")),
+            format!("), {})", decision_ordinal(&id)),
         );
         return true;
     }
@@ -2793,8 +2801,8 @@ fn instrument_decision(
                 atomic_range,
                 atomic_range,
                 1,
-                format!("{runtime_path}::condition("),
-                format!(", &mut {frame_name}, {index})"),
+                condition_opening(runtime_path, "condition"),
+                format!("), &mut {frame_name}, {index})"),
             );
         });
     true
@@ -4169,8 +4177,8 @@ mod __supercov_runtime_v1 {
         fn probe(self, _: u32, _: u32) -> Self { self }
     }
     impl<T> TryProbe for T {}
-    pub fn condition<V: std::ops::Not<Output = bool>>(value: V, _: &mut DecisionFrame, _: usize) -> bool { !!value }
-    pub fn single_condition<V: std::ops::Not<Output = bool>>(value: V, _: u32) -> bool { !!value }
+    pub fn condition(value: bool, _: &mut DecisionFrame, _: usize) -> bool { value }
+    pub fn single_condition(value: bool, _: u32) -> bool { value }
     pub fn decision(value: bool, _: &mut DecisionFrame) -> bool { value }
     pub fn reached(_: &mut DecisionFrame, _: usize) -> bool { true }
     pub fn decision_chain(_: &mut DecisionFrame, _: bool, _: &[(usize, u32, u32)]) {}
@@ -4937,7 +4945,7 @@ fn classify(value: Option<bool>, fallback: bool) -> bool {
         assert!(
             transformed
                 .code
-                .contains("::condition(inner, &mut __supercov_decision_")
+                .contains("::condition(!!(inner), &mut __supercov_decision_")
         );
         assert!(
             transformed
@@ -4945,7 +4953,7 @@ fn classify(value: Option<bool>, fallback: bool) -> bool {
                 .contains("::decision_chain(&mut __supercov_decision_")
         );
         assert!(transformed.code.contains("&& let Some(inner) = value &&"));
-        assert!(!transformed.code.contains("condition((let"));
+        assert!(!transformed.code.contains("condition(!!((let"));
     }
 
     /// A message supplied for an `assert!` over lines is written on one
