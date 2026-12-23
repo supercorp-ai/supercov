@@ -17,7 +17,7 @@ import { join, resolve } from 'node:path';
 // JaCoCo's agent, and an unmeasured run then stood as the tool's time.
 const reports = {
   rust: { covered: /^TOTAL\s.*\s[1-9][\d.]*%/m },
-  python: { covered: /^TOTAL\s.*\s[1-9]\d*%/m },
+  python: { covered: /^TOTAL\s.*\s[1-9][\d.]*%/m },
   go: { file: 'cover.out', covered: /^\S+:\S+ \d+ [1-9]\d*$/m },
   ruby: { file: 'coverage/.last_run.json', covered: /"line":\s*[1-9]/ },
   // The fifth column is the instructions covered.
