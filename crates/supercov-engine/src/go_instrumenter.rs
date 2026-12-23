@@ -52,8 +52,8 @@ pub enum GoProbeTarget {
         branch: String,
         alternative: String,
     },
-    /// One way a JVM decision can end, where each of its conditions is reached
-    /// by one path only: its packed vector, and the probe of the branch arm it
+    /// One way a Go or JVM decision can end, where each of its conditions is
+    /// reached by one path only: its packed vector, and the probe of the branch arm it
     /// takes (`owned_evidence::read_ends`).
     End {
         decision: u32,
@@ -481,11 +481,89 @@ struct Collector<'a> {
 /// Flag bool`) is not assignable to `bool`, and a condition of one stopped the
 /// package compiling. A condition needs only to be a boolean, so the
 /// conversion changes nothing it decides.
-fn branch_wrapper(alias: &str, when_true: u64, when_false: u64, decision: Option<usize>) -> String {
+///
+/// A decision whose conditions record its ends themselves needs none.
+fn branch_wrapper(alias: &str, arms: &[u64], decision: Observed) -> (String, &'static str) {
+    let (when_true, when_false) = (arms[0], arms[1]);
     match decision {
-        Some(index) => format!("{alias}.BD({when_true}, {when_false}, {index}, bool("),
-        None => format!("{alias}.B({when_true}, {when_false}, bool("),
+        Observed::Ends => (String::new(), ""),
+        Observed::Vector(index) => (
+            format!("{alias}.BD({when_true}, {when_false}, {index}, bool("),
+            "))",
+        ),
+        Observed::Outcome => (format!("{alias}.B({when_true}, {when_false}, bool("), "))"),
     }
+}
+
+/// What a branch's condition records by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Observed {
+    /// Nothing: a single condition, whose value is the branch's outcome.
+    Outcome,
+    /// Each condition's value, for the decision of this index.
+    Vector(usize),
+    /// The way it ended, vector and outcome both (`decision_ends`).
+    Ends,
+}
+
+/// Widest decision whose vector fits the runtime's one word.
+const PACKED_WIDTH: usize = 24;
+
+/// Where a packed vector holds its values and its outcome; the conditions
+/// evaluated take the bits below the values.
+const PACKED_VALUE_SHIFT: u32 = 24;
+const PACKED_OUTCOME_SHIFT: u32 = 48;
+
+/// The conditions evaluated on the way to a point in a decision, and their
+/// values.
+type Path = (u64, u64);
+
+/// The vector each condition ends the decision with, when it is true and
+/// when it is false: `None` where the decision goes on. `None` altogether
+/// for a decision with a condition several paths reach -- `c` in `(a || b)
+/// && c` follows a true `a` and a true `b`: its value does not say which.
+fn decision_ends(node: Node, source: &str) -> Option<Vec<[Option<u64>; 2]>> {
+    /// The paths on which `node` is true, and on which it is false, given
+    /// those that reach it.
+    fn walk(
+        node: Node,
+        source: &str,
+        reached: Vec<Path>,
+        position: &mut u32,
+    ) -> Option<[Vec<Path>; 2]> {
+        let node = unparenthesized(node);
+        if !is_logical(node, source) {
+            let [(evaluated, values)] = reached[..] else {
+                return None;
+            };
+            let bit = 1 << *position;
+            *position += 1;
+            return Some([
+                vec![(evaluated | bit, values | bit)],
+                vec![(evaluated | bit, values)],
+            ]);
+        }
+        let and = &source[field(node, "operator").byte_range()] == "&&";
+        let [mut yes, mut no] = walk(field(node, "left"), source, reached, position)?;
+        let on = std::mem::take(if and { &mut yes } else { &mut no });
+        let [right_yes, right_no] = walk(field(node, "right"), source, on, position)?;
+        yes.extend(right_yes);
+        no.extend(right_no);
+        Some([yes, no])
+    }
+    let mut width = 0;
+    let [yes, no] = walk(node, source, vec![(0, 0)], &mut width)?;
+    let mut ends = vec![[None; 2]; width as usize];
+    // A decision is true on one path at least, and false on one.
+    let yes = yes.into_iter().map(|path| (path, 1));
+    let no = no.into_iter().map(|path| (path, 0));
+    yes.chain(no).for_each(|((evaluated, values), outcome)| {
+        // The condition evaluated last ended it.
+        let last = evaluated.ilog2();
+        ends[last as usize][usize::from(values >> last & 1 == 0)] =
+            Some(evaluated | values << PACKED_VALUE_SHIFT | outcome << PACKED_OUTCOME_SHIFT);
+    });
+    Some(ends)
 }
 
 /// Whether a probe may be placed before this node.
@@ -680,25 +758,35 @@ impl<'a> Collector<'a> {
     /// Record a boolean expression as a decision when it has more than one
     /// condition. A single condition needs no MC/DC obligation: its branch
     /// outcomes already say everything independence could.
-    /// Returns the runtime's index for this decision, or `None` when the
-    /// expression has a single condition and needs no independence obligation.
-    fn add_decision(&mut self, node: Node, kind: &str) -> Option<usize> {
+    /// Returns what the condition then records by itself. `arms` are the
+    /// probes of the branch it decides, true and false.
+    fn add_decision(&mut self, node: Node, kind: &str, arms: &[u64]) -> Observed {
         let mut leaves = Vec::new();
         condition_nodes(node, self.source, &mut leaves);
-        (leaves.len() >= 2).then(|| self.add_decision_wrapping(node, &leaves, kind, false))
+        if leaves.len() < 2 {
+            return Observed::Outcome;
+        }
+        self.add_decision_wrapping(node, &leaves, kind, false, arms)
     }
 
     /// `add_decision` over its two or more `leaves`, with each operand of a
     /// decision used as a value wrapped so it keeps its type: a typed operand
     /// through the generic `CV`, an untyped one (a comparison, `true`) as
     /// `C(...) == true`, which is untyped again.
+    ///
+    /// Where each condition is reached by one path only, the one that ends
+    /// the decision says all of it, so it stores the end it is and the others
+    /// store nothing. Observed one by one (`C`), each condition reads and
+    /// writes what the one before it wrote, and a loop of a few instructions
+    /// waited for that more than it ran.
     fn add_decision_wrapping(
         &mut self,
         node: Node,
         leaves: &[Node],
         kind: &str,
         value: bool,
-    ) -> usize {
+        arms: &[u64],
+    ) -> Observed {
         let conditions = leaves
             .iter()
             .map(|leaf| self.source[leaf.byte_range()].trim().to_owned())
@@ -711,6 +799,9 @@ impl<'a> Collector<'a> {
         let index_of_decision = self.decision_base as usize + self.widths.len();
         self.widths.push(leaves.len().min(64) as u8);
         let alias = self.alias.to_owned();
+        let ends = (leaves.len() <= PACKED_WIDTH)
+            .then(|| decision_ends(node, self.source))
+            .flatten();
         // No probe per condition or outcome. The recorded vector already says
         // which conditions were evaluated and what the decision came to, so a
         // probe beside it would store the same fact twice and charge for it on
@@ -720,18 +811,34 @@ impl<'a> Collector<'a> {
             // Wrapping an operand keeps short-circuiting intact: Go evaluates a
             // call argument only when the call is reached, so the right-hand
             // wrapper runs exactly when the unwrapped operand would have.
+            let (name, slots) = match &ends {
+                None => ("C", format!("{index_of_decision}, {index}")),
+                Some(ends) => {
+                    let mut slot = |outcome: usize| {
+                        ends[index][outcome].map(|vector| {
+                            let target = GoProbeTarget::End {
+                                decision: index_of_decision as u32,
+                                vector,
+                                alternative: arms[usize::from(vector >> PACKED_OUTCOME_SHIFT == 0)]
+                                    as u32,
+                            };
+                            self.probe(target, leaf.start_byte())
+                        })
+                    };
+                    match (slot(0), slot(1)) {
+                        (Some(yes), Some(no)) => ("B", format!("{yes}, {no}")),
+                        (Some(yes), None) => ("T", yes.to_string()),
+                        // A condition ends its decision one way at least.
+                        (None, no) => ("F", no.expect("an end").to_string()),
+                    }
+                }
+            };
             let (open, close) = if !value {
-                (
-                    format!("{alias}.C({index_of_decision}, {index}, bool("),
-                    "))",
-                )
+                (format!("{alias}.{name}({slots}, bool("), "))")
             } else if untyped_boolean(*leaf, self.source) {
-                (
-                    format!("({alias}.C({index_of_decision}, {index}, "),
-                    ") == true)",
-                )
+                (format!("({alias}.{name}({slots}, "), ") == true)")
             } else {
-                (format!("{alias}.CV({index_of_decision}, {index}, "), ")")
+                (format!("{alias}.{name}V({slots}, "), ")")
             };
             self.edit(leaf.start_byte(), 20, open);
             self.edit(leaf.end_byte(), 20, close.to_owned());
@@ -745,7 +852,10 @@ impl<'a> Collector<'a> {
             conditions,
             kind: kind.to_owned(),
         });
-        index_of_decision
+        match ends {
+            Some(_) => Observed::Ends,
+            None => Observed::Vector(index_of_decision),
+        }
     }
 
     /// `a < b` as `(__supercov.Cmp(<slot>, <op>, a, b) == true)`: the
@@ -901,13 +1011,10 @@ impl<'a> Collector<'a> {
                 // records the arm that was *not* taken by never setting its
                 // bit, which is what makes an untested guard visible.
                 let probes = self.add_branch(node, "if", &["true", "false"]);
-                let decision = self.add_decision(condition, "if");
-                self.edit(
-                    condition.start_byte(),
-                    5,
-                    branch_wrapper(&alias, probes[0], probes[1], decision),
-                );
-                self.edit(condition.end_byte(), 5, "))".to_owned());
+                let decision = self.add_decision(condition, "if", &probes);
+                let (open, close) = branch_wrapper(&alias, &probes, decision);
+                self.edit(condition.start_byte(), 5, open);
+                self.edit(condition.end_byte(), 5, close.to_owned());
             }
             "for_statement" => {
                 // A `for` with a condition branches on it. A `range` loop and a
@@ -920,13 +1027,10 @@ impl<'a> Collector<'a> {
                         self.conditions.insert((bare.start_byte(), bare.end_byte()));
                         if self.branches_measured {
                             let probes = self.add_branch(node, "loop", &["true", "false"]);
-                            let decision = self.add_decision(condition, "loop");
-                            self.edit(
-                                condition.start_byte(),
-                                5,
-                                branch_wrapper(&alias, probes[0], probes[1], decision),
-                            );
-                            self.edit(condition.end_byte(), 5, "))".to_owned());
+                            let decision = self.add_decision(condition, "loop", &probes);
+                            let (open, close) = branch_wrapper(&alias, &probes, decision);
+                            self.edit(condition.start_byte(), 5, open);
+                            self.edit(condition.end_byte(), 5, close.to_owned());
                         }
                     }
                     None if is_range_loop(node) && !in_function_with_goto(node) => {
@@ -1105,20 +1209,25 @@ impl<'a> Collector<'a> {
                         .any(|leaf| !untyped_boolean(*leaf, self.source));
                     // A logical has an operand on each side: two leaves at
                     // least.
-                    let index = self.add_decision_wrapping(node, &leaves, "value", true);
-                    let (open, close) = if typed {
-                        (
-                            format!("{alias}.BV({}, {}, {index}, ", probes[0], probes[1]),
-                            ")",
-                        )
-                    } else {
-                        (
-                            format!("({alias}.BD({}, {}, {index}, ", probes[0], probes[1]),
-                            ") == true)",
-                        )
-                    };
-                    self.edit(node.start_byte(), 5, open);
-                    self.edit(node.end_byte(), 5, close.to_owned());
+                    // Where its conditions record its ends, the expression
+                    // keeps the type they give it.
+                    if let Observed::Vector(index) =
+                        self.add_decision_wrapping(node, &leaves, "value", true, &probes)
+                    {
+                        let (open, close) = if typed {
+                            (
+                                format!("{alias}.BDV({}, {}, {index}, ", probes[0], probes[1]),
+                                ")",
+                            )
+                        } else {
+                            (
+                                format!("({alias}.BD({}, {}, {index}, ", probes[0], probes[1]),
+                                ") == true)",
+                            )
+                        };
+                        self.edit(node.start_byte(), 5, open);
+                        self.edit(node.end_byte(), 5, close.to_owned());
+                    }
                 } else {
                     let (line, column) = self.position(node);
                     let id = self.limitation_id(node, "value-decision-before-generics");
@@ -2386,7 +2495,7 @@ mod strong_tests {
             "{plain}"
         );
         assert!(
-            plain.contains("rt.C(0, 0, (rt.Cmp(10, 3, a ,  b) == true))"),
+            plain.contains("rt.F(10, (rt.Cmp(14, 3, a ,  b) == true))"),
             "{plain}"
         );
         parse(&plain).unwrap();
@@ -2647,10 +2756,10 @@ mod strong_tests {
             .map(|part| part.split_once("*/").map_or(part, |(_, rest)| rest))
             .collect::<String>();
         for expected in [
-            "rt.Cmp(5, 1, a ,  b)",
-            "rt.Cmp(6, 2, a ,  b)",
-            "rt.Cmp(7, 0, a ,  b)",
-            "rt.Cmp(9, 3, c ,  1)",
+            "rt.Cmp(9, 1, a ,  b)",
+            "rt.Cmp(10, 2, a ,  b)",
+            "rt.Cmp(11, 0, a ,  b)",
+            "rt.Cmp(13, 3, c ,  1)",
             "rt.AssignShift[int](",
             "rt.Unary[int](",
             ", 1, a)",
@@ -2915,10 +3024,22 @@ func classify(a int, b bool) string {
     fn wrapping_a_condition_preserves_short_circuit_order() {
         // Go evaluates a call argument only when the call is reached, so a
         // wrapped right-hand operand runs exactly when the unwrapped one would
-        // have. The branch wrapper must enclose the conditions, or the decision
-        // would be closed before its operands had been observed.
+        // have.
         let out = rewritten(
             "package main\nfunc f(a int, b bool) bool {\n\tif a > 10 && b {\n\t\treturn true\n\t}\n\treturn false\n}\n",
+        );
+        let condition = out
+            .lines()
+            .find(|line| line.contains("if "))
+            .expect("the if survived");
+        let first = condition.find(".F(").expect("`a > 10` ends it when false");
+        let last = condition.find(".B(").expect("`b` ends it either way");
+        assert!(first < last, "{condition}");
+        // A condition two paths reach does not say which one ran, so each is
+        // observed, and the branch wrapper must enclose them, or the decision
+        // would be closed before its operands had been.
+        let out = rewritten(
+            "package main\nfunc f(a, b, c bool) bool {\n\tif (a || b) && c {\n\t\treturn true\n\t}\n\treturn false\n}\n",
         );
         let condition = out
             .lines()
@@ -2932,13 +3053,97 @@ func classify(a int, b bool) string {
         );
         assert_eq!(
             condition.matches(".C(").count(),
-            2,
+            3,
             "one wrapper per condition: {condition}"
         );
         assert!(
             condition.contains("&&"),
             "the operator itself is untouched: {condition}"
         );
+    }
+
+    /// Each end is the vector and outcome that evaluating the decision as Go
+    /// does gives, over every value its conditions can take, and a decision
+    /// has ends only where the condition evaluated last says all of it.
+    #[test]
+    fn a_decisions_ends_are_what_evaluating_it_gives() {
+        /// The value of `node`, noting each condition evaluated.
+        fn evaluate(node: Node, source: &str, inputs: u64, seen: &mut Path) -> bool {
+            let node = unparenthesized(node);
+            if is_logical(node, source) {
+                let and = &source[field(node, "operator").byte_range()] == "&&";
+                let left = evaluate(field(node, "left"), source, inputs, seen);
+                return if left == and {
+                    evaluate(field(node, "right"), source, inputs, seen)
+                } else {
+                    left
+                };
+            }
+            let bit = 1 << (source.as_bytes()[node.start_byte()] - b'a');
+            seen.0 |= bit;
+            seen.1 |= inputs & bit;
+            inputs & bit != 0
+        }
+        for (decision, width, one_path) in [
+            ("a && b", 2, true),
+            ("a || b", 2, true),
+            ("a && b && c && d", 4, true),
+            ("a || b || c || d", 4, true),
+            ("a || b && c", 3, true),
+            ("a || (b && (c || d))", 4, true),
+            ("(a && (b)) && c", 3, true),
+            ("(a || b) && c", 3, false),
+            ("a && b || c", 3, false),
+            ("a && (b || c) && d", 4, false),
+            ("(a || b) && c && d", 4, false),
+        ] {
+            let source =
+                format!("package p\nfunc f(a, b, c, d bool) bool {{ return {decision} }}\n");
+            let tree = parse(&source).unwrap();
+            let at = source.find("return ").unwrap() + "return ".len();
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(at, at + decision.len())
+                .unwrap();
+            let node = if node.kind() == "expression_list" {
+                node.named_child(0).unwrap()
+            } else {
+                node
+            };
+            let ends = decision_ends(node, &source);
+            assert_eq!(ends.is_some(), one_path, "{decision}");
+            let Some(ends) = ends else { continue };
+            let mut reached = std::collections::BTreeSet::new();
+            for inputs in 0..1 << width {
+                let mut seen = (0, 0);
+                let outcome = evaluate(node, &source, inputs, &mut seen);
+                let last = seen.0.ilog2() as usize;
+                let vector = seen.0 | seen.1 << 24 | u64::from(outcome) << 48;
+                let when = usize::from(seen.1 >> last & 1 == 0);
+                assert_eq!(ends[last][when], Some(vector), "{decision} {inputs:b}");
+                reached.insert(vector);
+            }
+            let named = ends.iter().flatten().flatten().copied().collect();
+            assert_eq!(reached, named, "{decision}");
+        }
+    }
+
+    /// A vector of more conditions than the runtime's word holds is not
+    /// recorded, so its decision has no ends to name.
+    #[test]
+    fn a_decision_too_wide_for_a_vector_has_no_ends() {
+        for (width, ends) in [(24, 25), (25, 0)] {
+            let decision = vec!["a"; width].join(" && ");
+            let go = obligations(&format!(
+                "package p\nfunc f(a bool) int {{\n\tif {decision} {{\n\t\treturn 1\n\t}}\n\treturn 0\n}}\n"
+            ));
+            let named = go
+                .probes
+                .values()
+                .filter(|probe| matches!(probe.target, GoProbeTarget::End { .. }))
+                .count();
+            assert_eq!(named, ends, "{width} conditions");
+        }
     }
 
     #[test]
@@ -3191,10 +3396,17 @@ func classify(a int, b bool) string {
                 .iter()
                 .map(|b| b.alternatives.len())
                 .sum::<usize>();
-        // Points and branch alternatives carry probes. Conditions and outcomes
-        // do not: their vector already says which ran and what the decision
-        // came to, so a probe would be the same fact stored twice.
-        assert_eq!(go.probes.len(), expected);
+        // Points and branch alternatives carry probes, and so does each end of
+        // a decision. Conditions and outcomes have none of their own: an end
+        // already says which ran and what the decision came to, so a probe
+        // would be the same fact stored twice.
+        let ends = go
+            .probes
+            .values()
+            .filter(|probe| matches!(probe.target, GoProbeTarget::End { .. }))
+            .count();
+        assert_eq!(ends, 3 * go.manifest.decisions.len());
+        assert_eq!(go.probes.len() - ends, expected);
         // A decision is still an obligation, answered by the width the runtime
         // sizes its vector from rather than by a probe.
         assert_eq!(go.decision_widths.len(), go.manifest.decisions.len());
@@ -3541,16 +3753,11 @@ func classify(a int, b bool) string {
 
         let referenced = |obligations: &GoFileObligations| {
             obligations
-                .edits
-                .iter()
-                .filter_map(|edit| {
-                    let at = edit.text.find(".C(")?;
-                    edit.text[at + 3..]
-                        .split(',')
-                        .next()?
-                        .trim()
-                        .parse::<u32>()
-                        .ok()
+                .probes
+                .values()
+                .filter_map(|probe| match probe.target {
+                    GoProbeTarget::End { decision, .. } => Some(decision),
+                    _ => None,
                 })
                 .collect::<std::collections::BTreeSet<_>>()
         };

@@ -531,6 +531,25 @@ func B(whenTrue, whenFalse uint32, value bool) bool {
 	return value
 }
 
+// T records an end of a decision that its last condition gives by being true:
+// `a` in `a || b`. The end names the decision's whole vector, so nothing else
+// of it is stored. Its counterpart is F, and a condition that ends its
+// decision either way is a B of its two ends.
+func T(end uint32, value bool) bool {
+	if value && int(end) < len(hits) {
+		hits[end] = 2
+	}
+	return value
+}
+
+// F records an end a condition gives by being false: `a` in `a && b`.
+func F(end uint32, value bool) bool {
+	if !value && int(end) < len(hits) {
+		hits[end] = 2
+	}
+	return value
+}
+
 // BD is B for a branch whose condition has more than one operand: it also
 // closes the decision those operands opened.
 //

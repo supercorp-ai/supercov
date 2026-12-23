@@ -15,7 +15,7 @@ use supercov_engine::go_test_harness::{
 };
 use supercov_engine::owned_evidence::{
     OwnedRunInputs, OwnedTestOutcome, build_frontend_run, go_coverage_model, go_declaration,
-    read_evidence,
+    read_ends, read_evidence,
 };
 
 mod common;
@@ -106,8 +106,7 @@ struct Evidence {
     global: Vec<u64>,
     tests: std::collections::BTreeMap<String, std::collections::BTreeMap<usize, u64>>,
     statuses: std::collections::BTreeMap<String, String>,
-    test_vectors: std::collections::BTreeMap<String, Vec<(usize, Vector)>>,
-    decisions: Vec<(u8, Vec<Vector>)>,
+    widths: Vec<u8>,
 }
 
 struct Cursor<'a> {
@@ -138,7 +137,6 @@ fn decode(bytes: &[u8]) -> Evidence {
     let test_count = cursor.u64() as usize;
     let mut tests = std::collections::BTreeMap::new();
     let mut statuses = std::collections::BTreeMap::new();
-    let mut test_vectors = std::collections::BTreeMap::new();
     for _ in 0..test_count {
         let length = cursor.u64() as usize;
         let name = cursor.text(length);
@@ -162,29 +160,22 @@ fn decode(bytes: &[u8]) -> Evidence {
             let index = cursor.u64() as usize;
             probes.insert(index, cursor.u64());
         }
-        let vector_entries = cursor.u64() as usize;
-        let mut vectors = Vec::new();
-        for _ in 0..vector_entries {
-            let decision = cursor.u64() as usize;
-            vectors.push((decision, unpack(cursor.u64())));
-        }
-        tests.insert(name.clone(), probes);
-        test_vectors.insert(name, vectors);
+        // Each condition here is reached one way, so the decision's ends are
+        // probes, and no vector is written beside them.
+        assert_eq!(cursor.u64(), 0, "vectors");
+        tests.insert(name, probes);
     }
     let decision_count = cursor.u64() as usize;
-    let mut decisions = Vec::new();
+    let mut widths = Vec::new();
     for _ in 0..decision_count {
-        let width = cursor.u64() as u8;
-        let keys = cursor.u64() as usize;
-        let seen = (0..keys).map(|_| unpack(cursor.u64())).collect::<Vec<_>>();
-        decisions.push((width, seen));
+        widths.push(cursor.u64() as u8);
+        assert_eq!(cursor.u64(), 0, "vectors");
     }
     Evidence {
         global,
         tests,
         statuses,
-        test_vectors,
-        decisions,
+        widths,
     }
 }
 
@@ -278,7 +269,10 @@ fn instrumented_go_compiles_and_reports_what_actually_ran() {
         String::from_utf8_lossy(&test.stderr)
     );
 
-    let evidence = decode(&std::fs::read(root.join("evidence.bin")).expect("evidence"));
+    let raw = std::fs::read(root.join("evidence.bin")).expect("evidence");
+    let evidence = decode(&raw);
+    let mut decoded = read_evidence(&raw).expect("decode");
+    read_ends(&mut decoded, &obligations.probes);
 
     // How a test ended travels with what it covered. Without it the report
     // cannot tell a passing test's coverage from a failing one's, and a
@@ -304,8 +298,14 @@ fn instrumented_go_compiles_and_reports_what_actually_ran() {
         [2],
         "one decision of two conditions"
     );
-    let (width, vectors) = &evidence.decisions[0];
-    assert_eq!(*width, 2);
+    assert_eq!(evidence.widths, [2]);
+    let vectors = |name: &str| {
+        let test = decoded.tests.iter().find(|test| test.name == name).unwrap();
+        test.vectors
+            .iter()
+            .map(|vector| (vector.decision, unpack(vector.key)))
+            .collect::<Vec<_>>()
+    };
 
     // TestZero: `a > 10` was false, so `b` was never evaluated. If wrapping had
     // broken short-circuiting, bit 1 would be set here and the instrumented
@@ -321,16 +321,11 @@ fn instrumented_go_compiles_and_reports_what_actually_ran() {
         values: 0b11,
         outcome: true,
     };
-    assert!(vectors.contains(&short_circuited), "{vectors:?}");
-    assert!(vectors.contains(&both_true), "{vectors:?}");
-    // Two evaluations, two distinct vectors: recording de-duplicates rather
-    // than accumulating one entry per loop iteration.
-    assert_eq!(vectors.len(), 2, "{vectors:?}");
 
-    // And each vector belongs to the test that established it. MC/DC evidence
+    // Each vector belongs to the test that established it. MC/DC evidence
     // that cannot name the test which proved independence is far less use.
-    assert_eq!(evidence.test_vectors["TestBig"], [(0, both_true)]);
-    assert_eq!(evidence.test_vectors["TestZero"], [(0, short_circuited)]);
+    assert_eq!(vectors("TestBig"), [(0, both_true)]);
+    assert_eq!(vectors("TestZero"), [(0, short_circuited)]);
 
     // The run-wide totals are the union of the per-test records, so a probe any
     // test reached is reached run-wide, and the union invents nothing of its
@@ -351,8 +346,6 @@ fn instrumented_go_compiles_and_reports_what_actually_ran() {
     // And the engine's own decoder turns that transport into a coverage report
     // whose numbers match the obligations the manifest declared. A frontend
     // that records correctly but cannot be read is not yet a frontend.
-    let raw = std::fs::read(root.join("evidence.bin")).expect("evidence");
-    let decoded = read_evidence(&raw).expect("decode");
     let run = build_frontend_run(OwnedRunInputs {
         declaration: go_declaration(),
         manifest: &obligations.manifest,
