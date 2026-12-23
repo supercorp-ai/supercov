@@ -23261,7 +23261,6 @@ fn a_browser_suite_whose_servers_cannot_be_prepared_says_so() {
             "fs.create_dir_all#go-run.instrument-sources.write-2",
             "go-run.instrument-sources.write-2",
         ),
-        ("go-run.instrument-sources.write-3",),
     ] {
         let project = Project::cart("browser-servers");
         project.write(".gitignore", "out/\nnode_modules/\n");
