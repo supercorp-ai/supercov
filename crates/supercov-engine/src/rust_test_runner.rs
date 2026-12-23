@@ -2904,12 +2904,17 @@ pub(crate) fn run_project_tests(
     // `cargo test --doc` alone builds nothing here: Cargo refuses `--no-run`
     // with `--doc`, and the doctest phase below builds what it runs.
     // nextest builds for itself; Cargo builds the libtest artifacts here.
-    let artifacts = if selection.run_libtests && invocation.kind == RustCargoCommandKind::CargoTest
-    {
-        build_test_artifacts(project, &invocation)?
-    } else {
-        Vec::new()
-    };
+    let (target_libdir, artifacts) =
+        if selection.run_libtests && invocation.kind == RustCargoCommandKind::CargoTest {
+            let (libdir, artifacts) = crate::threads::both(
+                || rustc_target_libdir(project, &invocation),
+                || build_test_artifacts(project, &invocation),
+            );
+            let artifacts = artifacts?;
+            (libdir?, artifacts)
+        } else {
+            (PathBuf::new(), Vec::new())
+        };
     let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     // A signal that reaches the runner alone must not leave the test
     // processes running: on 2026-09-07 an orphaned tokio test spun on two
@@ -3010,28 +3015,34 @@ pub(crate) fn run_project_tests(
             "[supercov] wasm tests run in {browser} are not measured: Supercov reads a browser's wasm through Chrome only (`wasm-pack test --chrome`)"
         );
     }
-    let target_libdir = if artifacts.is_empty() {
-        PathBuf::new()
-    } else {
-        rustc_target_libdir(project, &invocation)?
-    };
-    // A binary none of whose tests were asked for, and how many it has.
+    let requested = libtest_selection.test_threads;
+    // Each binary's tests, and how many it has where none were asked for.
+    let listed = crate::threads::parallel_map_up_to(
+        &artifacts,
+        libtest_parallelism(requested),
+        |artifact| {
+            let list = |arguments: &[String]| {
+                list_tests(
+                    &launcher,
+                    &artifact.executable,
+                    arguments,
+                    &dynamic_library_environment(&target_libdir, &artifact.executable),
+                )
+            };
+            let tests = list(&libtest_selection.list_arguments)?;
+            let all = if tests.is_empty() {
+                Some(list(&["--include-ignored".to_owned()])?.len())
+            } else {
+                None
+            };
+            Ok::<_, RustTestRunnerError>((tests, all))
+        },
+    );
     let mut unasked = Vec::new();
-    for (artifact_index, artifact) in artifacts.iter().enumerate() {
-        let tests = list_tests(
-            &launcher,
-            &artifact.executable,
-            &libtest_selection.list_arguments,
-            &dynamic_library_environment(&target_libdir, &artifact.executable),
-        )?;
-        if tests.is_empty() {
-            let all = list_tests(
-                &launcher,
-                &artifact.executable,
-                &["--include-ignored".to_owned()],
-                &dynamic_library_environment(&target_libdir, &artifact.executable),
-            )?;
-            unasked.push((artifact, all.len()));
+    for ((artifact_index, artifact), listed) in artifacts.iter().enumerate().zip(listed) {
+        let (tests, all) = listed?;
+        if let Some(all) = all {
+            unasked.push((artifact, all));
         }
         preflight_rust_test_contexts(tests.clone())
             .map_err(|error| RustTestRunnerError::Context(error.to_string()))?;
@@ -3052,7 +3063,6 @@ pub(crate) fn run_project_tests(
     }
     // Each child runs just one test. Apply libtest's concurrency setting
     // here, where the independent test processes are actually scheduled.
-    let requested = libtest_selection.test_threads;
     let workers = libtest_parallelism(requested).min(tasks.len());
     schedule(&mut tasks, workers, &request.root);
     let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));

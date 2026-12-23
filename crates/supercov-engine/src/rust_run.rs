@@ -17,11 +17,12 @@ use crate::{
     },
     run_store::{InstrumentedBuildCache, RawEvidenceMetadata, RunMetadata, RunTimings},
     rust_build_cache::{
-        read_rust_build_cache, rust_build_cache_key, rust_target_directory, write_rust_build_cache,
+        RustBuildKeys, claim_target, owns_target, read_rust_build_cache, rust_build_keys,
+        rust_target_directory, write_rust_build_cache,
     },
     rust_project::{PreparedRustProject, prepare_with_compiler},
     rust_test_runner::run_project_tests,
-    workspace::{cached_workspace_path, prepare_cached_workspace, recover_cached_workspace},
+    workspace::{cached_workspace_path, recover_cached_workspace, replace_cached_workspace},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,17 +403,22 @@ fn run_direct_rust_timed(
             Ok("1" | "true")
         );
         crate::rust_instrumenter::set_value_probes(mutants);
-        let mut build_cache_key = rust_build_cache_key(
+        let RustBuildKeys {
+            build: mut build_cache_key,
+            mut selection,
+        } = rust_build_keys(
             &integrity,
             &integrity_inputs.execution_configuration,
             &request.command,
         );
         if mutants {
             build_cache_key.push_str("-mutants");
+            selection.push_str("-mutants");
         } else if !crate::metric_selection::selected().branches {
             // A run that leaves branches out places none of their probes: a
             // build of its own.
             build_cache_key.push_str("-lines");
+            selection.push_str("-lines");
         }
 
         let workspace_started = Instant::now();
@@ -453,8 +459,8 @@ fn run_direct_rust_timed(
             }
         } else {
             let copy_started = Instant::now();
-            let workspace =
-                prepare_cached_workspace(&root, &lock, &[]).map_err(|error| error.to_string())?;
+            let (workspace, replaced) =
+                replace_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
             copy_ms = elapsed_ms(copy_started);
             let _ = writeln!(
                 diagnostics,
@@ -468,27 +474,46 @@ fn run_direct_rust_timed(
             .map_err(|error| error.to_string())?;
             // The target the command builds for decides which `#[cfg]` items
             // exist; when it cannot be read, every item is measured.
-            let (cfg, compiler) = crate::rust_test_runner::cargo_invocation(&workspace, command)
-                .ok()
-                .and_then(|invocation| {
-                    crate::rust_cargo_configuration::test_compilation(&workspace, &invocation)
-                })
-                .map(|(values, compiler)| {
-                    (
-                        Some(crate::rust_instrumenter::TargetCfg::new(&values)),
-                        compiler,
-                    )
-                })
-                .unwrap_or_default();
-            prepare_with_compiler(
+            let compilation = || {
+                crate::rust_test_runner::cargo_invocation(&workspace, command)
+                    .ok()
+                    .and_then(|invocation| {
+                        crate::rust_cargo_configuration::test_compilation(&workspace, &invocation)
+                    })
+                    .map(|(values, compiler)| {
+                        (
+                            Some(crate::rust_instrumenter::TargetCfg::new(&values)),
+                            compiler,
+                        )
+                    })
+                    .unwrap_or_default()
+            };
+            let project = prepare_with_compiler(
                 &workspace,
                 roots.as_ref(),
-                cfg.as_ref(),
-                compiler,
-                Some((&root, &request.run_id)),
+                compilation,
+                Some((&root, &selection)),
             )
-            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+            if let Some(replaced) = replaced {
+                // Cargo builds what is newer than it last built: what is as it
+                // was keeps the time it had.
+                if owns_target(&replaced, &target_directory) {
+                    crate::workspace::keep_times(&replaced, &workspace);
+                }
+                // fault-site: rust-run.remove-replaced
+                crate::lifecycle::remove_scratch_tree_deferred(&root, &replaced)
+                    .map_err(|error| error.to_string())?;
+            }
+            project
         };
+        claim_target(
+            &workspace,
+            &target_directory,
+            &request.run_id,
+            !reused_build,
+        )
+        .map_err(|error| error.to_string())?;
         project.target_directory = target_directory;
         // fault-site: rust-run.target
         fs::create_dir_all(&project.target_directory).map_err(|error| error.to_string())?;

@@ -89,10 +89,17 @@ pub struct RustProbeLayout {
     /// one did.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub workers: BTreeSet<String>,
+    /// What each crate was built from, by the crate's place in the
+    /// numbering; zero where no crate has the place. A numbering outlives an
+    /// edit, so a program built before one would name today's probes by
+    /// yesterday's numbers: each crate writes its stamp into the region, and
+    /// a region with another stamp says nothing.
+    #[serde(default)]
+    pub stamps: Vec<u64>,
 }
 
 /// Code a `#[cfg]` predicate keeps or leaves out, and the obligations in it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RustCfgGate {
     pub file: String,
     /// The predicate as `cfg!` takes it: `feature = "serde"`,
@@ -106,6 +113,9 @@ pub struct RustCfgGate {
 
 #[derive(Default)]
 struct ProbeNumbering {
+    /// Where the first of each table goes: a file is numbered on its own,
+    /// from its own place in the workspace's tables.
+    start: [usize; 4],
     layout: RustProbeLayout,
     hits: std::collections::HashMap<String, u32>,
     assertions: std::collections::HashMap<String, u32>,
@@ -125,6 +135,7 @@ impl ProbeNumbering {
             assertions: index(&layout.assertions),
             decisions: index(&layout.decisions),
             layout,
+            start: [0; 4],
         }
     }
 
@@ -132,11 +143,12 @@ impl ProbeNumbering {
         ids: &mut Vec<String>,
         index: &mut std::collections::HashMap<String, u32>,
         id: &str,
+        start: usize,
     ) -> u32 {
         if let Some(ordinal) = index.get(id) {
             return *ordinal;
         }
-        let ordinal = ids.len() as u32;
+        let ordinal = (start + ids.len()) as u32;
         ids.push(id.to_owned());
         index.insert(id.to_owned(), ordinal);
         ordinal
@@ -154,7 +166,12 @@ thread_local! {
 fn hit_ordinal(id: &str) -> u32 {
     NUMBERING.with(|numbering| {
         let numbering = &mut *numbering.borrow_mut();
-        ProbeNumbering::number(&mut numbering.layout.hits, &mut numbering.hits, id)
+        ProbeNumbering::number(
+            &mut numbering.layout.hits,
+            &mut numbering.hits,
+            id,
+            numbering.start[0],
+        )
     })
 }
 
@@ -165,15 +182,16 @@ fn assertion_ordinal(id: &str) -> u32 {
             &mut numbering.layout.assertions,
             &mut numbering.assertions,
             id,
+            numbering.start[1],
         )
     })
 }
 
 fn cfg_gate_ordinal(gate: RustCfgGate) -> u32 {
     NUMBERING.with(|numbering| {
-        let gates = &mut numbering.borrow_mut().layout.cfgs;
-        gates.push(gate);
-        (gates.len() - 1) as u32
+        let numbering = &mut *numbering.borrow_mut();
+        numbering.layout.cfgs.push(gate);
+        (numbering.start[3] + numbering.layout.cfgs.len() - 1) as u32
     })
 }
 
@@ -184,21 +202,29 @@ fn decision_ordinal(id: &str) -> u32 {
             &mut numbering.layout.decisions,
             &mut numbering.decisions,
             id,
+            numbering.start[2],
         )
     })
 }
 
 /// Hands this thread's numbering back when an instrumentation ends, however
 /// it ends.
-pub(crate) struct NumberingScope<'a> {
+struct NumberingScope<'a> {
     layout: &'a mut RustProbeLayout,
 }
 
 impl<'a> NumberingScope<'a> {
-    pub(crate) fn enter(layout: &'a mut RustProbeLayout) -> Self {
+    fn enter(layout: &'a mut RustProbeLayout) -> Self {
         let taken = std::mem::take(layout);
         NUMBERING.with(|numbering| *numbering.borrow_mut() = ProbeNumbering::from_layout(taken));
         Self { layout }
+    }
+
+    /// Numbers one file from `start` in each table.
+    fn at(layout: &'a mut RustProbeLayout, start: [usize; 4]) -> Self {
+        let scope = Self::enter(layout);
+        NUMBERING.with(|numbering| numbering.borrow_mut().start = start);
+        scope
     }
 }
 
@@ -1588,6 +1614,10 @@ pub fn set_value_probes(on: bool) {
     VALUE_PROBES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub(crate) fn value_probes() -> bool {
+    VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The file as written, parsed with the newest edition it parses under: no
 /// macro is read as code. `None` where no edition parses it.
 pub(crate) fn parse_source(source: &str) -> Option<(SourceFile, Edition)> {
@@ -2717,6 +2747,14 @@ fn instrument_decision(
     let id = stable_id(file, "decision", range, kind);
     let mut condition_ranges = Vec::new();
     RustObligationCollector::atomic_condition_ranges(condition, &mut condition_ranges);
+    // A condition is a `bool` and nothing else, except all that `assert!` is
+    // given: the macro takes whatever `!` makes a `bool` of, a `&bool` among
+    // them. Elsewhere `!` would ask for a type the `bool` had yet to settle.
+    let (open, close) = if kind == "assert" && condition_ranges.len() == 1 {
+        ("!!(", ")")
+    } else {
+        ("", "")
+    };
     // When the condition is the entire expression its value and the
     // decision's outcome coincide. Keep the existing wrappers when the
     // ranges differ so nested probes keep their evaluation order.
@@ -2726,14 +2764,14 @@ fn instrument_decision(
             range,
             range,
             0,
-            format!(" {runtime_path}::single_condition("),
-            format!(", {})", decision_ordinal(&id)),
+            format!(" {runtime_path}::single_condition({open}"),
+            format!("{close}, {})", decision_ordinal(&id)),
         );
         return true;
     }
     // A block is already one condition. In a larger expression keep the
     // grouping so the parser cannot take the block for a whole statement.
-    let (open, close) = if matches!(kind, "if" | "while" | "match-guard") {
+    let (group, end) = if matches!(kind, "if" | "while" | "match-guard") {
         ("", "")
     } else {
         ("(", ")")
@@ -2744,11 +2782,11 @@ fn instrument_decision(
         range,
         0,
         format!(
-            "{open}{{ let mut {frame_name} = {runtime_path}::DecisionFrame::new({}, {}); {runtime_path}::decision(",
+            "{group}{{ let mut {frame_name} = {runtime_path}::DecisionFrame::new({}, {}); {runtime_path}::decision(",
             decision_ordinal(&id),
             condition_ranges.len()
         ),
-        format!(", &mut {frame_name}) }}{close}"),
+        format!(", &mut {frame_name}) }}{end}"),
     );
     // Each condition's scope is the condition itself, so a wrapper that
     // started earlier and ends where this condition ends -- the left operand
@@ -2763,8 +2801,8 @@ fn instrument_decision(
                 atomic_range,
                 atomic_range,
                 1,
-                format!("{runtime_path}::condition("),
-                format!(", &mut {frame_name}, {index})"),
+                format!("{runtime_path}::condition({open}"),
+                format!("{close}, &mut {frame_name}, {index})"),
             );
         });
     true
@@ -2895,12 +2933,76 @@ pub(crate) fn analyze_file(
     })
 }
 
-// Code embeds ordinals, so an unchanged file can reuse its transform
-// only at the same starting slots. No previous test results are cached.
+/// One file's instrumented code and its place in the workspace's numbering.
+/// Code embeds ordinals, so an unchanged file reuses its transform only at
+/// the same place. No previous test results are cached.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct FileTransform {
-    start: [usize; 4],
+    pub(crate) file: String,
+    /// Where its part of each table starts, and how many are kept for it.
+    pub(crate) start: [usize; 4],
+    pub(crate) room: [usize; 4],
     pub(crate) output: RustInstrumentedSource,
+}
+
+impl RustProbeLayout {
+    /// How many of each table are numbered.
+    pub(crate) fn sizes(&self) -> [usize; 4] {
+        [
+            self.hits.len(),
+            self.assertions.len(),
+            self.decisions.len(),
+            self.cfgs.len(),
+        ]
+    }
+
+    /// Make every table at least `sizes` long. A slot no file has names
+    /// nothing.
+    pub(crate) fn extend_to(&mut self, sizes: [usize; 4]) {
+        let [hits, assertions, decisions, cfgs] = sizes;
+        self.hits.resize(hits.max(self.hits.len()), String::new());
+        self.assertions
+            .resize(assertions.max(self.assertions.len()), String::new());
+        self.decisions
+            .resize(decisions.max(self.decisions.len()), String::new());
+        self.cfgs
+            .resize(cfgs.max(self.cfgs.len()), RustCfgGate::default());
+    }
+
+    /// Put a file's probes at its place.
+    pub(crate) fn put(&mut self, start: [usize; 4], file: &Self) {
+        let sizes = file.sizes();
+        self.extend_to(std::array::from_fn(|table| start[table] + sizes[table]));
+        self.hits[start[0]..][..sizes[0]].clone_from_slice(&file.hits);
+        self.assertions[start[1]..][..sizes[1]].clone_from_slice(&file.assertions);
+        self.decisions[start[2]..][..sizes[2]].clone_from_slice(&file.decisions);
+        self.cfgs[start[3]..][..sizes[3]].clone_from_slice(&file.cfgs);
+    }
+}
+
+/// `analysis`'s file instrumented with its probes numbered from `start`; its
+/// own part of each table is in the output's `probes`.
+pub(crate) fn instrument_at(
+    file: &str,
+    source: &str,
+    runtime_path: &str,
+    analysis: FileAnalysis,
+    start: [usize; 4],
+) -> Result<RustInstrumentedSource, RustInstrumenterError> {
+    let mut probes = RustProbeLayout::default();
+    let output =
+        NumberingScope::at(&mut probes, start).instrument(file, source, runtime_path, analysis);
+    output.map(|output| RustInstrumentedSource { probes, ..output })
+}
+
+/// What decides how every file is numbered and probed, whatever it holds.
+pub(crate) fn numbering_kind(runtime_path: &str) -> String {
+    format!(
+        "{} {runtime_path} {:?} {}",
+        env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
+        crate::metric_selection::selected().names(),
+        value_probes(),
+    )
 }
 
 pub(crate) fn file_key(
@@ -2920,7 +3022,7 @@ pub(crate) fn file_key(
             test_file,
             cfg,
             crate::metric_selection::selected().names(),
-            VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed),
+            value_probes(),
         ))
         .expect("file instrumentation inputs serialize"),
     );
@@ -2929,54 +3031,7 @@ pub(crate) fn file_key(
 }
 
 impl NumberingScope<'_> {
-    pub(crate) fn position(&self) -> [usize; 4] {
-        NUMBERING.with(|current| {
-            let layout = &current.borrow().layout;
-            [
-                layout.hits.len(),
-                layout.assertions.len(),
-                layout.decisions.len(),
-                layout.cfgs.len(),
-            ]
-        })
-    }
-
-    pub(crate) fn save(
-        &self,
-        start: [usize; 4],
-        mut output: RustInstrumentedSource,
-    ) -> FileTransform {
-        NUMBERING.with(|current| {
-            let layout = &current.borrow().layout;
-            output.probes.hits = layout.hits[start[0]..].to_vec();
-            output.probes.assertions = layout.assertions[start[1]..].to_vec();
-            output.probes.decisions = layout.decisions[start[2]..].to_vec();
-            output.probes.cfgs = layout.cfgs[start[3]..].to_vec();
-        });
-        FileTransform { start, output }
-    }
-
-    pub(crate) fn restore(&mut self, cached: FileTransform) -> Option<FileTransform> {
-        if self.position() != cached.start {
-            return None;
-        }
-        let probes = &cached.output.probes;
-        for id in &probes.hits {
-            hit_ordinal(id);
-        }
-        for id in &probes.assertions {
-            assertion_ordinal(id);
-        }
-        for id in &probes.decisions {
-            decision_ordinal(id);
-        }
-        for gate in &probes.cfgs {
-            cfg_gate_ordinal(gate.clone());
-        }
-        Some(cached)
-    }
-
-    pub(crate) fn instrument(
+    fn instrument(
         &mut self,
         file: &str,
         source: &str,
@@ -3103,7 +3158,7 @@ fn numbered_file(
             .cmp(&right.get("id").and_then(|value| value.as_str()))
     });
 
-    if VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed) && !test_file {
+    if value_probes() && !test_file {
         let skip = |node: &ra_ap_syntax::SyntaxNode| {
             let range = node.text_range();
             in_test_code(&tests, range)
@@ -3470,8 +3525,7 @@ fn probe_insertions(
     // probes below: match arms, short-circuits, loop entries, `?` and
     // decisions record only branch outcomes and conditions. A run that lists
     // its mutants judges them by those probes, so it places them all.
-    let branches = crate::metric_selection::selected().branches
-        || VALUE_PROBES.load(std::sync::atomic::Ordering::Relaxed);
+    let branches = crate::metric_selection::selected().branches || value_probes();
     // Match arms. One `const` per match, at the entry of the enclosing block,
     // names every arm's `not selected` and `selected` IDs in source order;
     // each arm then records itself as selected and every arm before it as
@@ -4123,8 +4177,8 @@ mod __supercov_runtime_v1 {
         fn probe(self, _: u32, _: u32) -> Self { self }
     }
     impl<T> TryProbe for T {}
-    pub fn condition<V: std::ops::Not<Output = bool>>(value: V, _: &mut DecisionFrame, _: usize) -> bool { !!value }
-    pub fn single_condition<V: std::ops::Not<Output = bool>>(value: V, _: u32) -> bool { !!value }
+    pub fn condition(value: bool, _: &mut DecisionFrame, _: usize) -> bool { value }
+    pub fn single_condition(value: bool, _: u32) -> bool { value }
     pub fn decision(value: bool, _: &mut DecisionFrame) -> bool { value }
     pub fn reached(_: &mut DecisionFrame, _: usize) -> bool { true }
     pub fn decision_chain(_: &mut DecisionFrame, _: bool, _: &[(usize, u32, u32)]) {}
@@ -4164,6 +4218,35 @@ mod __supercov_runtime_v1 {
         let output = Command::new(&binary).output().unwrap();
         fs::remove_dir_all(directory).unwrap();
         output
+    }
+
+    #[test]
+    fn a_condition_settles_the_type_it_did_as_written() {
+        // `if` makes a `bool` of what has no type yet; `assert!` takes
+        // whatever `!` makes one of, in parentheses or not.
+        let source = r#"fn main() {
+    let unsettled = Default::default();
+    if unsettled {
+        println!("on");
+    }
+    let (left, right) = (Default::default(), Default::default());
+    while left && right {}
+    let given = &!unsettled;
+    assert!(given);
+    assert!((given));
+    assert!(*given || left, "one of them");
+    println!("{unsettled} {left} {right} {given}");
+}
+"#;
+        let transformed =
+            instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
+        assert_eq!(transformed.code.matches("(!!(given)").count(), 2);
+        assert_eq!(transformed.code.matches("!!(").count(), 2);
+        let output = compile_and_run(
+            &format!("{}{NOOP_RUNTIME}", transformed.code),
+            "condition-types",
+        );
+        assert_eq!(output.stdout, b"false false false true\n");
     }
 
     #[test]

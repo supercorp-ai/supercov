@@ -49,6 +49,13 @@ Where the time goes:
 | Batch a file's doctests into one rustdoc (#388) | bytes (168 doctests) 4.53× → 3.11×; semver (4 doctests) slightly slower | Kept |
 | Split a large file's doctests into parts across cores | bytes unchanged (10.4–10.6 s) | Dropped |
 | Dropping probes inside straight-line code | Would credit statements a panic skipped | Not done (inexact) |
+| After an edit, number the edited file's probes in the place it had, keep the times of unchanged files, and tell a crate built before the edit by its stamp: only the edited crate is built again | ripgrep after an edit 13.92 → 8.62 s (`cargo llvm-cov` 11.38, plain 6.01) | Kept |
+| Caches (transforms, the compiled recorder, the build's description) written without waiting for the disk; each is checked when read | semver after an edit, with the row above and below, 0.93 → 0.64 s (`cargo llvm-cov` 0.66) | Kept |
+| The code only `SUPERCOV_MUTANTS=1` uses left out of ordinary runs | a rebuild of semver 492 → 459 ms, bytes 1,215 → 1,099 ms | Kept |
+| The embedded copy of the recorder left out where the compiled one is used | nothing (459 → 456 ms, 1,099 → 1,131 ms) | Dropped |
+| A condition handed to its probe as `!!(…)`, not through a generic function | bytes: rebuild 1,190 → 1,124 ms, its hottest test 1,424 → 1,345 ms | Kept |
+| Probes calling the recorder with no wrapper between; a hit's "seen" byte read inline | hottest test 1,425 and 1,379 ms against 1,345, and rebuilds slower | Dropped |
+| What each kind of probe costs bytes' hottest test (one removed at a time; plain 677 ms, measured 1,089) | statements 170 ms, function entries 119, conditions 57, assertions 53; with none it runs as fast as plain | Measured |
 
 **Remaining on bytes:**
 - About 30% is one test running instrumented code in a hot loop.

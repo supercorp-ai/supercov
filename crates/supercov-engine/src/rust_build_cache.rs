@@ -10,9 +10,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{coverage_report::CoverageManifest, lifecycle::atomic_write, run_store::RunIntegrity};
+use crate::{
+    coverage_report::CoverageManifest, lifecycle::atomic_cache_write, run_store::RunIntegrity,
+};
 
-pub const RUST_BUILD_CACHE_SCHEMA_VERSION: u32 = 8;
+pub const RUST_BUILD_CACHE_SCHEMA_VERSION: u32 = 9;
 const CACHE_FILE: &str = ".supercov/rust-build-cache.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,13 +71,22 @@ fn tool_version(program: &str, arguments: &[&str]) -> String {
         .unwrap_or("unavailable".into())
 }
 
+/// What a run's build is known by.
+pub struct RustBuildKeys {
+    /// Everything it is made from.
+    pub build: String,
+    /// Everything but the sources: an edit leaves it as it was, another
+    /// command, feature or toolchain does not.
+    pub selection: String,
+}
+
 /// `execution_configuration` is the run's: its command joined by NULs, then
 /// what else the run's integrity folds in after it.
-pub fn rust_build_cache_key(
+pub fn rust_build_keys(
     integrity: &RunIntegrity,
     execution_configuration: &[u8],
     command: &[String],
-) -> String {
+) -> RustBuildKeys {
     let joined = command.join("\0");
     let rest = execution_configuration
         .strip_prefix(joined.as_bytes())
@@ -88,7 +99,13 @@ pub fn rust_build_cache_key(
         .unwrap_or_else(|| build_command.join("\0"))
         .into_bytes();
     build_configuration.extend_from_slice(rest);
-    let identity = RustBuildCacheIdentity {
+    let (rustc, cargo) = crate::threads::both(
+        || tool_version("rustc", &["-vV"]),
+        // Its version and commit: `-Vv` asks the system for its name as well,
+        // with programs of its own.
+        || tool_version("cargo", &["-V"]),
+    );
+    let mut identity = RustBuildCacheIdentity {
         schema_version: RUST_BUILD_CACHE_SCHEMA_VERSION,
         source_fingerprint: &integrity.fingerprint.source,
         dependencies_fingerprint: &integrity.fingerprint.dependencies,
@@ -96,15 +113,23 @@ pub fn rust_build_cache_key(
         build_configuration: format!("{:x}", Sha256::digest(&build_configuration)),
         instrumenter_fingerprint: &integrity.fingerprint.instrumenter,
         engine_build: env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
-        rustc: tool_version("rustc", &["-vV"]),
-        cargo: tool_version("cargo", &["-Vv"]),
+        rustc,
+        cargo,
         platform: std::env::consts::OS,
         architecture: std::env::consts::ARCH,
     };
-    format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&identity).expect("plain data serializes"))
-    )
+    let digest = |identity: &RustBuildCacheIdentity| {
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(identity).expect("plain data serializes"))
+        )
+    };
+    let build = digest(&identity);
+    identity.source_fingerprint = "";
+    RustBuildKeys {
+        build,
+        selection: digest(&identity),
+    }
 }
 
 fn regular_directory(path: &Path) -> bool {
@@ -242,52 +267,121 @@ fn artifacts_match(target_directory: &Path, expected: &[RustArtifactFingerprint]
     .all(|matches| matches)
 }
 
+/// A file Supercov keeps for the next run behind its own digest: `None` where
+/// it is not a regular file of the project's, or not what was written.
+#[track_caller]
+pub(crate) fn read_checked(root: &Path, path: &Path) -> Option<Vec<u8>> {
+    if !regular_directory(&root.join(".supercov/cache"))
+        || !fs::symlink_metadata(path).ok()?.file_type().is_file()
+    {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let (digest, data) = bytes.split_at_checked(32)?;
+    (digest == &Sha256::digest(data)[..]).then(|| data.to_vec())
+}
+
+/// Keeps `data` for [`read_checked`]. Failing only costs the next run the
+/// work of making it again.
+#[track_caller]
+pub(crate) fn write_checked(root: &Path, path: &Path, data: &[u8]) {
+    let bytes = [&Sha256::digest(data)[..], data].concat();
+    let _ = atomic_cache_write(root, path, &bytes);
+}
+
 // Keep only the most recent workspace's files. This is separate from the
 // authenticated full build: a partial hit never bypasses Cargo or discovery.
 const TRANSFORMS: &str = ".supercov/cache/rust-files";
 pub(crate) type Transforms =
     std::collections::BTreeMap<String, crate::rust_instrumenter::FileTransform>;
 
-pub(crate) fn read_transforms(root: &Path) -> Option<Transforms> {
-    let path = root.join(TRANSFORMS);
-    if !regular_directory(&root.join(".supercov/cache"))
-        || !fs::symlink_metadata(&path).ok()?.file_type().is_file()
-    {
-        return None;
-    }
-    // fault-site: rust-build-cache.read-transforms
-    let bytes = fs::read(path).ok()?;
-    let (digest, data) = bytes.split_at_checked(32)?;
-    if digest != &Sha256::digest(data)[..] {
-        return None;
-    }
-    serde_json::Deserializer::from_slice(data)
+/// The numbering of the workspace's probes, as the last run left it. An edit
+/// changes the numbers of its own file alone, so every other crate compiles
+/// to what it was.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Numbering {
+    /// `rust_instrumenter::numbering_kind`.
+    pub(crate) kind: String,
+    pub(crate) token: String,
+    /// How long each table is, slots no file has yet among them.
+    pub(crate) sizes: [usize; 4],
+    /// The crates' roots, by place, and how many places there are.
+    pub(crate) crates: Vec<String>,
+    pub(crate) places: usize,
+}
+
+pub(crate) fn read_transforms(root: &Path) -> Option<(Numbering, Transforms)> {
+    // fault-site: rust-build-cache.read-files
+    let data = read_checked(root, &root.join(TRANSFORMS))?;
+    let line = data.iter().position(|byte| *byte == b'\n')?;
+    let (numbering, files) = data.split_at(line);
+    let files = serde_json::Deserializer::from_slice(files)
         .into_iter::<(String, crate::rust_instrumenter::FileTransform)>()
         .collect::<Result<_, _>>()
-        .ok()
+        .ok()?;
+    Some((serde_json::from_slice(numbering).ok()?, files))
 }
 
 // Encode one file at a time so the workspace never has to retain a second
 // copy of every manifest and every generated source string.
+#[derive(Default)]
 pub(crate) struct TransformWriter(Vec<u8>);
 
 impl TransformWriter {
-    pub(crate) fn new() -> Self {
-        Self(vec![0; 32])
-    }
-
     pub(crate) fn record(&mut self, key: &str, file: &crate::rust_instrumenter::FileTransform) {
         serde_json::to_writer(&mut self.0, &(key, file)).expect("Rust file transforms serialize");
         self.0.push(b'\n');
     }
 
-    pub(crate) fn finish(mut self, root: &Path) {
-        let digest = Sha256::digest(&self.0[32..]);
-        self.0[..32].copy_from_slice(&digest);
-        // A failed cache write only costs another transform on the next edit.
-        // fault-site: rust-build-cache.write-transforms
-        let _ = atomic_write(root, &root.join(TRANSFORMS), &self.0);
+    pub(crate) fn finish(self, root: &Path, numbering: &Numbering) {
+        let mut data = serde_json::to_vec(numbering).expect("plain data serializes");
+        data.push(b'\n');
+        data.extend_from_slice(&self.0);
+        // fault-site: rust-build-cache.write-files
+        write_checked(root, &root.join(TRANSFORMS), &data);
     }
+}
+
+/// Names the build a prepared copy and the target directory last belonged to.
+/// Several copies of one project build into the same target directory, and
+/// Cargo compares only times: a file may keep the time it had only where
+/// nothing but its own copy has built there since.
+const TARGET_OWNER: &str = ".supercov/rust-target-owner";
+
+fn target_owner(workspace: &Path) -> Option<String> {
+    // fault-site: rust-build-cache.read-owner
+    fs::read_to_string(workspace.join(TARGET_OWNER)).ok()
+}
+
+/// Whether what is in the target directory was last built from `workspace`.
+pub(crate) fn owns_target(workspace: &Path, target_directory: &Path) -> bool {
+    let owner = target_owner(workspace);
+    owner.is_some() && owner == target_owner(target_directory)
+}
+
+/// Say, before Cargo builds from `workspace` as `run_id`, that the target
+/// directory is its own. `prepared` is false where the copy was there before
+/// this run: another copy may have built since its files were written, so
+/// neither may keep a time.
+pub(crate) fn claim_target(
+    workspace: &Path,
+    target_directory: &Path,
+    run_id: &str,
+    prepared: bool,
+) -> std::io::Result<()> {
+    if !prepared && owns_target(workspace, target_directory) {
+        return Ok(());
+    }
+    [(target_directory, true), (workspace, prepared)]
+        .into_iter()
+        .filter(|(_, claims)| *claims)
+        .try_for_each(|(directory, _)| {
+            let file = directory.join(TARGET_OWNER);
+            // fault-site: rust-build-cache.owner-directory
+            fs::create_dir_all(file.parent().expect("the file is in a directory"))?;
+            // fault-site: rust-build-cache.write-owner
+            fs::write(file, run_id)
+        })
 }
 
 pub fn read_rust_build_cache(
@@ -367,7 +461,7 @@ pub fn write_rust_build_cache(
     let mut bytes = serde_json::to_vec_pretty(&metadata).expect("plain data serializes");
     bytes.push(b'\n');
     // fault-site: rust-build-cache.write
-    atomic_write(project_root, &workspace.join(CACHE_FILE), &bytes)
+    atomic_cache_write(project_root, &workspace.join(CACHE_FILE), &bytes)
         .map_err(|error| error.to_string())?;
     Ok(metadata)
 }
@@ -382,6 +476,66 @@ mod tests {
 
     use super::*;
     use crate::{coverage_analysis::PointKind, coverage_report::PointMeta};
+
+    /// Copies of a project build into one target directory, and Cargo goes by
+    /// times: a copy keeps its files' times only while it alone built there.
+    #[test]
+    fn a_copy_owns_the_target_until_another_builds_there() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "supercov-target-owner-{}-{nonce}",
+            std::process::id()
+        ));
+        let [first, second, target] = ["first", "second", "target"].map(|name| root.join(name));
+        assert!(!owns_target(&first, &target));
+        claim_target(&first, &target, "run-1", true).unwrap();
+        assert!(owns_target(&first, &target));
+        // A run that builds from the copy as it is leaves it the owner.
+        claim_target(&first, &target, "run-2", false).unwrap();
+        assert!(owns_target(&first, &target));
+        claim_target(&second, &target, "run-3", true).unwrap();
+        assert!(owns_target(&second, &target) && !owns_target(&first, &target));
+        // Building again from the first copy, neither can tell what is there.
+        claim_target(&first, &target, "run-4", false).unwrap();
+        assert!(!owns_target(&second, &target) && !owns_target(&first, &target));
+        for site in [
+            "fs.create_dir_all#rust-build-cache.owner-directory",
+            "fs.write#rust-build-cache.write-owner",
+        ] {
+            assert!(
+                crate::fault::during(site, || claim_target(&first, &target, "run-5", true))
+                    .is_err(),
+                "{site}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Another version of Supercov may have written the files kept: whole,
+    /// and not in the form this one reads.
+    #[test]
+    fn files_kept_in_another_form_are_not_read() {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "supercov-rust-files-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let read = |data: &str| {
+            write_checked(&root, &root.join(TRANSFORMS), data.as_bytes());
+            read_transforms(&root)
+        };
+        for other in ["{}", "{}\n[]\n", "[]\n"] {
+            assert!(read(other).is_none(), "{other}");
+        }
+        TransformWriter::default().finish(&root, &Numbering::default());
+        assert_eq!(read_transforms(&root).unwrap().0, Numbering::default());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// Changing a test selection can reuse a build. Preserve all build
     /// arguments, even those with values that look like test selectors.
@@ -402,7 +556,7 @@ mod tests {
             let command = command(words);
             let mut configuration = command.join("\0").into_bytes();
             configuration.extend_from_slice(links.as_bytes());
-            rust_build_cache_key(integrity, &configuration, &command)
+            rust_build_keys(integrity, &configuration, &command).build
         };
         let base = key(&integrity, "cargo test -- --exact a", "\0link");
         assert_eq!(base, key(&integrity, "cargo test -- --exact b c", "\0link"));

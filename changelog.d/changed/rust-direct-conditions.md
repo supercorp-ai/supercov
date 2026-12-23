@@ -1,0 +1,1 @@
+- Rust: a condition's probe costs less in an unoptimized build. On bytes, the test with the hottest loop runs 6% faster and a rebuild takes 6% less time. A condition whose type only its `if` settles now compiles: the probe takes a `bool`, as `if` does.

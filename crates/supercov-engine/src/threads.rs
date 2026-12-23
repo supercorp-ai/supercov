@@ -123,6 +123,16 @@ pub fn run_workers(workers: usize, work: impl Fn() + Sync) {
     });
 }
 
+/// What `beside` and `work` return, `beside` on a thread of its own: two
+/// programs started together take the longer one's time.
+pub fn both<A: Send, B>(beside: impl FnOnce() -> A + Send, work: impl FnOnce() -> B) -> (A, B) {
+    std::thread::scope(|scope| {
+        let beside = spawn_scoped(scope, beside);
+        let worked = work();
+        (beside.join().unwrap_or_else(rethrow), worked)
+    })
+}
+
 /// A thread nobody waits for, whatever it returns.
 trait Kept: Send {
     fn has_ended(&self) -> bool;
