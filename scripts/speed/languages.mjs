@@ -24,14 +24,21 @@ const reports = {
   jvm: { file: 'target/site/jacoco/jacoco.csv', covered: /^(?:[^,\n]*,){4}[1-9]/m },
 };
 
-// A function of its own appended to one source file (`edit`), another each
-// round: an edit that compiles anywhere and that no test reaches.
+// A function of its own at the end of one source file (`edit`), another each
+// round: an edit that compiles anywhere and that no test reaches. Java's goes
+// into the file's class: gson builds with warnings as errors, a second class
+// in a file among them.
 const edits = {
   rust: (round) => `\n#[allow(dead_code)]\nfn supercov_edited() -> u32 {\n    ${round}\n}\n`,
   python: (round) => `\n\ndef supercov_edited():\n    return ${round}\n`,
   go: (round) => `\nfunc supercovEdited() int { return ${round} }\n`,
   ruby: (round) => `\nmodule SupercovEdited\n  def self.value\n    ${round}\n  end\nend\n`,
-  jvm: (round) => `\nfinal class SupercovEdited {\n  static int value() {\n    return ${round};\n  }\n}\n`,
+  jvm: (round) => `\n  static int supercovEdited() {\n    return ${round};\n  }\n`,
+};
+
+const editedText = (language, text, round) => {
+  const at = language === 'jvm' ? text.lastIndexOf('}') : text.length;
+  return text.slice(0, at) + edits[language](round) + text.slice(at);
 };
 
 const projects = {
@@ -290,10 +297,10 @@ for (let round = 0; round < rounds; round += 1) {
 // round's edit is another, so nothing kept from an earlier round fits.
 if (project.edit) {
   const file = project.edit;
-  const added = edits[name.split('-')[0]];
+  const language = name.split('-')[0];
   const originals = new Map([plainDir, native, ...Object.values(dirs)].filter(Boolean).map((dir) => [dir, readFileSync(join(dir, file), 'utf8')]));
   for (let round = 0; round < rounds; round += 1) {
-    for (const [dir, text] of originals) writeFileSync(join(dir, file), text + added(round));
+    for (const [dir, text] of originals) writeFileSync(join(dir, file), editedText(language, text, round));
     for (const variant of round % 2 === 0 ? variants : [...variants].reverse()) measure(variant, round, 'edited');
   }
   for (const [dir, text] of originals) writeFileSync(join(dir, file), text);
@@ -313,7 +320,7 @@ if (diagnose) {
     const commands = [['plain', plainDir, project.test], ['native', native, project.native], [diagnose.label, dir, `${diagnose.path} -- ${project.test}`]];
     for (const [label, at, command] of commands.filter(([, at]) => at)) {
       const text = readFileSync(join(at, file), 'utf8');
-      writeFileSync(join(at, file), text + edits.go(1000));
+      writeFileSync(join(at, file), editedText('go', text, 1000));
       shell(at, command.replace('go test', `go test -debug-actiongraph=${join(diag, `actions-${label}.json`)}`), `diag-go-actions-${label}`, true);
       writeFileSync(join(at, file), text);
     }
