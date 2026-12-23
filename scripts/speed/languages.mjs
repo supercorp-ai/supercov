@@ -8,8 +8,21 @@
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+
+// What shows that a native tool measured the run: covered code, in a report
+// the run wrote (`file`, removed before it) or in what it printed. A project
+// can keep a tool from attaching without a word, as gson's own `argLine` kept
+// JaCoCo's agent, and an unmeasured run then stood as the tool's time.
+const reports = {
+  rust: { covered: /^TOTAL\s.*\s[1-9][\d.]*%/m },
+  python: { covered: /^TOTAL\s.*\s[1-9]\d*%/m },
+  go: { file: 'cover.out', covered: /^\S+:\S+ \d+ [1-9]\d*$/m },
+  ruby: { file: 'coverage/.last_run.json', covered: /"line":\s*[1-9]/ },
+  // The fifth column is the instructions covered.
+  jvm: { file: 'target/site/jacoco/jacoco.csv', covered: /^(?:[^,\n]*,){4}[1-9]/m },
+};
 
 const projects = {
   'rust-semver': {
@@ -84,12 +97,15 @@ const projects = {
     test: 'bundle exec rake base_test TESTOPTS=--seed=1',
   },
   'jvm-gson': {
+    // Surefire's `argLine` in its POM replaces the one JaCoCo sets, so its
+    // agent never started: `@{argLine}` is how a project keeps both.
+    nativeSetup: "sed -i 's|<argLine>--illegal-access=deny</argLine>|<argLine>@{argLine} --illegal-access=deny</argLine>|' gson/pom.xml && grep -q '@{argLine}' gson/pom.xml",
+    nativeReport: 'gson/target/site/jacoco/jacoco.csv',
     native: 'mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.13:report -pl gson',
     repo: 'https://github.com/google/gson', ref: 'gson-parent-2.11.0',
     setup: 'mvn -q -B -DskipTests install -pl gson -am && mvn -q -B test -pl gson',
     test: 'mvn -q -B test -pl gson',
   },
-  // Temporary: gson with Maven's own log, to see what the build does under Supercov on Linux.
   'jvm-commons-cli': {
     // Its parent POM runs JaCoCo 0.8.12 in the test phase: plain skips it.
     native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip test org.jacoco:jacoco-maven-plugin:0.8.12:report',
@@ -201,7 +217,12 @@ function measure(variant, round, kind) {
     return;
   }
   if (variant === 'native') {
-    const { seconds, status } = shell(native, project.native, `${kind}-${round}-native`, true);
+    const report = reports[name.split('-')[0]];
+    const file = report.file && join(native, project.nativeReport ?? report.file);
+    if (file) rmSync(file, { force: true });
+    const { seconds, status, text } = shell(native, project.native, `${kind}-${round}-native`, true);
+    const written = file ? (existsSync(file) ? readFileSync(file, 'utf8') : '') : text;
+    assert.match(written, report.covered, `${kind}-${round}-native measured nothing: ${file ?? 'its output'} shows no covered code`);
     record({ project: name, variant, round, kind, seconds, status });
     return;
   }
