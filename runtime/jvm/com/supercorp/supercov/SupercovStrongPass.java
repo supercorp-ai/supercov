@@ -67,6 +67,80 @@ public final class SupercovStrongPass {
 
     /** Runs the test, recording how it ended in {@code outcome}. */
     void execute(Test test, Outcome outcome) throws Throwable;
+
+    /**
+     * What the test is run by: two tests of one unit are the same run (each
+     * invocation of a TestNG data provider). Null where each is its own.
+     */
+    default Object unit(Test test) {
+      return null;
+    }
+
+    /** Whether the test may be run with others in one execution. */
+    default boolean groups(Test test) {
+      return false;
+    }
+
+    /** Runs the tests in one execution, saying of each how it ended. */
+    default void executeTogether(List<Test> tests, Group group) throws Throwable {
+      throw new UnsupportedOperationException();
+    }
+  }
+
+  /**
+   * Tests run with a mutant in one execution of the framework: starting one
+   * costs more than most tests do. Only a test that passed is taken from it.
+   * Every other runs again alone, and that run is what counts.
+   */
+  public static final class Group {
+    private final java.util.Set<Test> passed = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private final java.util.Set<Test> others = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private boolean spoiled;
+    private boolean expired;
+    private List<Test> running = new ArrayList<>();
+    private long runningSince = System.nanoTime();
+
+    public synchronized void started(List<Test> tests) {
+      if (tests != running) {
+        running = tests;
+        runningSince = System.nanoTime();
+      }
+    }
+
+    public synchronized void passed(List<Test> tests) {
+      if (!expired) {
+        passed.addAll(tests);
+      }
+    }
+
+    /** They failed, or did not run to their end. */
+    public synchronized void notPassed(List<Test> tests) {
+      others.addAll(tests);
+    }
+
+    /** Something around the tests failed: none of them has an outcome. */
+    public synchronized void spoil() {
+      spoiled = true;
+    }
+
+    /** The time is up: the tests running now, and those after, did not pass. */
+    synchronized void expire() {
+      expired = true;
+      others.addAll(running);
+    }
+
+    synchronized boolean hasPassed(Test test) {
+      return !spoiled && passed.contains(test) && !others.contains(test);
+    }
+
+    /** The test running now, where one is, and since when. */
+    synchronized Test current() {
+      return running.isEmpty() ? null : running.get(0);
+    }
+
+    synchronized long currentMillis() {
+      return (System.nanoTime() - runningSince) / 1_000_000L;
+    }
   }
 
   public static final class Test {
@@ -523,8 +597,7 @@ public final class SupercovStrongPass {
     try {
       for (String argument :
           java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {
-        // A debugger's agent listens on one port, which a second JVM cannot.
-        if (!argument.startsWith("-agentlib:jdwp") && !argument.startsWith("-Xrunjdwp")) {
+        if (inherited(argument)) {
           command.add(argument);
         }
       }
@@ -585,6 +658,21 @@ public final class SupercovStrongPass {
       System.err.println("supercov: could not start another JVM for the strong pass: " + e);
       return null;
     }
+  }
+
+  /**
+   * Whether another JVM takes this JVM's option. A debugger's agent listens
+   * on one port, which a second JVM cannot. JaCoCo's rewrites each class as
+   * it is loaded, here for every mutant, for a report of this JVM's tests:
+   * those the pass runs are no part of it.
+   */
+  static boolean inherited(String argument) {
+    return !argument.startsWith("-agentlib:jdwp")
+        && !argument.startsWith("-Xrunjdwp")
+        && !(argument.startsWith("-javaagent:")
+            && new File(argument.substring("-javaagent:".length()).split("=", 2)[0])
+                .getName()
+                .matches("(org\\.jacoco\\.agent|jacocoagent).*\\.jar"));
   }
 
   /** The working directories made for the other JVMs, removed once they end. */
@@ -972,7 +1060,36 @@ public final class SupercovStrongPass {
 
   private Verdict runTests(Mutant mutant, List<Test> candidates, Verdict verdict) {
     ClassLoader mutated = fresh();
-    for (Test test : candidates) {
+    java.util.Set<Object> units = new java.util.HashSet<>();
+    Group group = null;
+    Test stuck = null;
+    int grouped = 0;
+    int size = FIRST_GROUP;
+    for (int at = 0; at < candidates.size(); at++) {
+      Test test = candidates.get(at);
+      Object unit = executor.unit(test);
+      if (unit != null && units.contains(unit)) {
+        verdict.ran++;
+        continue;
+      }
+      // The first runs alone: the plan has the likeliest to fail first.
+      if (at > 0 && at >= grouped) {
+        List<Test> together = together(candidates, at, size, units);
+        grouped = at + 1;
+        if (together.size() > 1) {
+          grouped = candidates.indexOf(together.get(together.size() - 1)) + 1;
+          size *= 4;
+          group = new Group();
+          stuck = executeTogether(together, mutant, mutated, group);
+          if (stuck != null) {
+            verdict.untrusted();
+          }
+        }
+      }
+      if (group != null && group.hasPassed(test)) {
+        verdict.ran++;
+        continue;
+      }
       boolean each = baselineIsFirst(test);
       if (test.baseline == null && sharedBaseline(test)) {
         profile.sharedBaselines++;
@@ -1011,7 +1128,15 @@ public final class SupercovStrongPass {
       }
       verdict.ran++;
       long run = System.nanoTime();
-      Outcome outcome = execute(test, true, mutant.file, mutant.index, mutated);
+      Outcome outcome;
+      if (test == stuck) {
+        // It ran to its limit with the others, and has not ended.
+        outcome = new Outcome();
+        outcome.timedOut = true;
+        outcome.endedAt = test.limitMillis();
+      } else {
+        outcome = execute(test, true, mutant.file, mutant.index, mutated);
+      }
       profile.runs++;
       profile.runNanos += System.nanoTime() - run;
       profile.measuredMillis += test.measuredMillis;
@@ -1105,8 +1230,100 @@ public final class SupercovStrongPass {
         }
         return verdict.end("killed", test.name, outcome.reason);
       }
+      if (unit != null) {
+        units.add(unit);
+      }
     }
     return verdict.end(SURVIVED, null, null);
+  }
+
+  /** How many tests run together after the first; four times as many each time. */
+  private static final int FIRST_GROUP = 8;
+  /** A test that takes longer runs alone: starting the framework is little of it. */
+  private static final long GROUPED_MILLIS = 100L;
+  /** What the tests of one group take at most. */
+  private static final long GROUP_MILLIS = 500L;
+
+  /** The candidates from {@code from} on to run in one execution, at most {@code size}. */
+  private List<Test> together(
+      List<Test> candidates, int from, int size, java.util.Set<Object> units) {
+    List<Test> together = new ArrayList<>();
+    long millis = 0;
+    for (int i = from; i < candidates.size() && together.size() < size; i++) {
+      Test test = candidates.get(i);
+      if (test.baseline == null && sharedBaseline(test)) {
+        profile.sharedBaselines++;
+      }
+      if (!executor.groups(test)
+          || test.millis() > GROUPED_MILLIS
+          || baselineIsFirst(test)
+          || Boolean.FALSE.equals(test.baseline)
+          || units.contains(executor.unit(test))) {
+        continue;
+      }
+      millis += test.millis();
+      if (millis > GROUP_MILLIS) {
+        break;
+      }
+      together.add(test);
+    }
+    return together;
+  }
+
+  /**
+   * Runs the tests in one execution with the mutant on, each one's end in
+   * {@code group}. Past what they take together the mutant's next evaluation
+   * ends them, and those it ended run alone. The test that has not ended at
+   * its own limit all the same, or null.
+   */
+  private Test executeTogether(
+      final List<Test> tests, Mutant mutant, ClassLoader loader, final Group group) {
+    long began = System.nanoTime();
+    long expected = 1_000L;
+    for (Test test : tests) {
+      expected += test.millis() * 3 / 2;
+    }
+    Switches switches = Switches.of(loader);
+    switches.on(mutant.file, mutant.index);
+    Thread worker =
+        new Thread(
+            () -> {
+              try {
+                executor.executeTogether(tests, group);
+              } catch (Throwable error) {
+                group.spoil();
+              }
+            },
+            "supercov-strong-group");
+    worker.setDaemon(true);
+    worker.setContextClassLoader(loader);
+    Test stuck = null;
+    try {
+      worker.start();
+      worker.join(expected);
+      if (worker.isAlive()) {
+        group.expire();
+        switches.expire();
+        settle(worker);
+        while (worker.isAlive() && stuck == null) {
+          Test current = group.current();
+          Test waited = current == null ? tests.get(0) : current;
+          if (group.currentMillis() >= waited.limitMillis() * 3 / 2) {
+            stuck = waited;
+          } else {
+            worker.join(20L);
+          }
+        }
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      group.spoil();
+    }
+    switches.off();
+    profile.groups++;
+    profile.groupedRuns += tests.size();
+    profile.groupNanos += System.nanoTime() - began;
+    return stuck;
   }
 
   /** Runs {@code test} without a mutant, and keeps whether it passed, and in what time. */
@@ -1206,6 +1423,10 @@ public final class SupercovStrongPass {
     long firstRunNanos;
     int confirmations;
     long confirmNanos;
+    /** The executions that ran several tests, and how many those were. */
+    int groups;
+    int groupedRuns;
+    long groupNanos;
 
     void begin() {
       began = System.nanoTime();
@@ -1256,6 +1477,9 @@ public final class SupercovStrongPass {
       line.append(",\"measuredMs\":").append(measuredMillis);
       line.append(",\"confirmations\":").append(confirmations);
       line.append(",\"confirmMs\":").append(confirmNanos / 1_000_000L);
+      line.append(",\"groups\":").append(groups);
+      line.append(",\"groupedRuns\":").append(groupedRuns);
+      line.append(",\"groupMs\":").append(groupNanos / 1_000_000L);
       line.append(",\"classesLoaded\":").append(classes);
       line.append(",\"jitMs\":").append(compile);
       line.append("}\n");
@@ -1616,10 +1840,65 @@ public final class SupercovStrongPass {
   private static final java.util.Set<String> LIBRARIES =
       java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+  /** The project's classes as compiled, by name. */
+  private static final Map<String, Compiled> COMPILED =
+      new java.util.concurrent.ConcurrentHashMap<>();
+
+  private static final class Compiled {
+    final byte[] bytes;
+    final java.security.CodeSource source;
+
+    Compiled(byte[] bytes, java.net.URL root) {
+      this.bytes = bytes;
+      this.source = new java.security.CodeSource(root, (java.security.CodeSigner[]) null);
+    }
+
+    /** From the first root that has it; null where none does, or it cannot be read. */
+    static Compiled read(String name, java.net.URL[] roots) {
+      String path = name.replace('.', '/') + ".class";
+      try {
+        for (java.net.URL root : roots) {
+          File file = new File(new File(root.toURI()), path);
+          if (file.isFile()) {
+            return new Compiled(java.nio.file.Files.readAllBytes(file.toPath()), root);
+          }
+        }
+      } catch (IOException | java.net.URISyntaxException | RuntimeException e) {
+        // A test's security manager may refuse it: the loader's own way then.
+      }
+      return null;
+    }
+  }
+
   private static final class Fresh extends java.net.URLClassLoader {
     Fresh(java.net.URL[] roots, ClassLoader parent) {
       super(roots, parent);
       setDefaultAssertionStatus(assertionsOn());
+    }
+
+    /**
+     * The class, defined as {@code URLClassLoader} does, from bytes read once
+     * for all the loaders: no test changes a compiled class.
+     */
+    @Override
+    protected Class<?> findClass(String name) throws ClassNotFoundException {
+      Compiled compiled = COMPILED.get(name);
+      if (compiled == null) {
+        compiled = Compiled.read(name, getURLs());
+        if (compiled == null) {
+          return super.findClass(name);
+        }
+        COMPILED.put(name, compiled);
+      }
+      int dot = name.lastIndexOf('.');
+      if (dot > 0 && getPackage(name.substring(0, dot)) == null) {
+        try {
+          definePackage(name.substring(0, dot), null, null, null, null, null, null, null);
+        } catch (IllegalArgumentException e) {
+          // Another thread defined it.
+        }
+      }
+      return defineClass(name, compiled.bytes, 0, compiled.bytes.length, compiled.source);
     }
 
     @Override

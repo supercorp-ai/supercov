@@ -1846,7 +1846,45 @@ public class Driver implements SupercovStrongPass.Executor {
         .invoke(null);
   }
 
+  @Override
+  public Object unit(SupercovStrongPass.Test test) {
+    return test.name.startsWith("unit") ? test.name : null;
+  }
+
+  @Override
+  public boolean groups(SupercovStrongPass.Test test) {
+    return test.name.startsWith("grouped");
+  }
+
+  @Override
+  public void executeTogether(
+      java.util.List<SupercovStrongPass.Test> tests, SupercovStrongPass.Group group) {
+    for (SupercovStrongPass.Test test : tests) {
+      java.util.List<SupercovStrongPass.Test> one = java.util.Collections.singletonList(test);
+      group.started(one);
+      SupercovStrongPass.Outcome outcome = new SupercovStrongPass.Outcome();
+      try {
+        execute(test, outcome);
+        group.passed(one);
+      } catch (Throwable error) {
+        group.notPassed(one);
+      }
+    }
+  }
+
+  static void check(boolean expected, String argument) {
+    if (SupercovStrongPass.inherited(argument) != expected) {
+      throw new AssertionError(argument);
+    }
+  }
+
   public static void main(String[] args) {
+    check(true, "-Xmx128m");
+    check(true, "-javaagent:/m2/mockito-core-5.12.0.jar");
+    check(true, "-javaagent:/org.jacoco.agent/agent.jar");
+    check(false, "-javaagent:/m2/org.jacoco.agent-0.8.6-runtime.jar=destfile=/a/b.exec");
+    check(false, "-javaagent:jacocoagent.jar");
+    check(false, "-agentlib:jdwp=transport=dt_socket");
     if (args.length == 0) {
       SupercovStrongPass.runEverywhere(new Driver(), "com.supercorp.supercov.Driver");
     } else {
@@ -1988,7 +2026,8 @@ public class Suite {
 /// What a mutant's verdict says when its test never ends, at a switch or
 /// away from one, takes the heap, fails without the mutant or only the first
 /// time it is run, or takes longer here than its limit allows without the
-/// mutant too; and when its tests are run in parts by both JVMs.
+/// mutant too; and when its tests are run in parts by both JVMs, or several
+/// in one execution.
 #[test]
 fn a_mutant_is_judged_by_what_it_does_to_a_test_that_passes_without_it() {
     let _building = common::building();
@@ -2039,6 +2078,40 @@ public class Suite {
     Thread.sleep(on ? 5600 : 5500);
   }
 
+  public static void groupedPasses() {}
+
+  public static void groupedKills() {
+    if (Supercov.on(0, 10)) {
+      throw new AssertionError("killed");
+    }
+  }
+
+  // Its failure in the group says nothing: alone it passes.
+  public static void groupedFailsInAGroup() {
+    if (Thread.currentThread().getName().endsWith("-group")) {
+      throw new AssertionError("in a group");
+    }
+  }
+
+  public static void groupedLoops() {
+    while (Supercov.on(0, 11)) {}
+  }
+
+  public static void groupedNeverEnds() {
+    boolean on = Supercov.on(0, 12);
+    while (on) {
+      Thread.yield();
+    }
+  }
+
+  static int times = 0;
+
+  public static void unitOfTwo() {
+    if (++times > 1) {
+      throw new AssertionError("run twice");
+    }
+  }
+
   public static void failsTheFirstTime() throws Exception {
     // Of all the JVMs: the class path is the build's.
     String here = Suite.class.getProtectionDomain().getCodeSource().getLocation().getPath();
@@ -2057,9 +2130,18 @@ public class Suite {
          T\t3\tSuite\tloopsElsewhere\t1\nT\t4\tSuite\ttakesTheHeap\t1\nT\t5\tSuite\tfails\t1\n\
          T\t6\tSuite\tfailsTheFirstTime\t1\nT\t7\tSuite\tpasses\t3000\n\
          T\t8\tSuite\tisSlowerHere\t1\n\
+         T\t9\tSuite\tgroupedPasses\t1\nT\t10\tSuite\tgroupedFailsInAGroup\t1\n\
+         T\t11\tSuite\tgroupedKills\t1\nT\t12\tSuite\tgroupedLoops\t1\n\
+         T\t13\tSuite\tgroupedNeverEnds\t1\nT\t14\tSuite\tunitOfTwo\t1\n\
+         T\t15\tSuite\tunitOfTwo\t1\n\
          M\t0\tkilled\t0\t1\t.\t0,1,7\nM\t1\tswitch\t0\t2\t.\t2\nM\t2\telsewhere\t0\t3\t.\t3\n\
          M\t3\theap\t0\t4\t.\t4\nM\t4\tfirst\t0\t6\t.\t6\nM\t5\tparts\t0\t7\t.\t0,1,7\n\
-         M\t6\tunpassable\t0\t8\t.\t5\nM\t7\tslower\t0\t9\t.\t8\n",
+         M\t6\tunpassable\t0\t8\t.\t5\nM\t7\tslower\t0\t9\t.\t8\n\
+         M\t8\tgroup killed\t0\t10\t.\t9,10,11,12\n\
+         M\t9\tgroup survived\t0\t13\t.\t9,10,11,12,13\n\
+         M\t10\tgroup switch\t0\t11\t.\t9,10,12,11\n\
+         M\t11\tgroup elsewhere\t0\t12\t.\t9,10,13,11\n\
+         M\t12\tunit\t0\t14\t.\t14,15,0\n",
     );
     run_pass(&java, &root, &["-Xmx128m"]);
     let results = std::fs::read_to_string(root.join("pass/results")).expect("results");
@@ -2071,6 +2153,13 @@ public class Suite {
         assert_eq!(line.len(), 1, "{id}: {results}");
         serde_json::from_str::<serde_json::Value>(line[0]).expect("json")
     };
+    for (id, killer) in [
+        ("group killed", "groupedKills"),
+        ("group switch", "groupedLoops"),
+        ("group elsewhere", "groupedNeverEnds"),
+    ] {
+        assert_eq!(verdict(id)["killedBy"], killer, "{results}");
+    }
     for (id, status, tests, reason) in [
         ("killed", "killed", 2, Some("java.lang.reflect.Invocation")),
         (
@@ -2085,6 +2174,26 @@ public class Suite {
         ("parts", "survived", 3, None),
         ("slower", "survived", 1, None),
         ("unpassable", "survived", 0, Some("no-passing-candidate")),
+        (
+            "group killed",
+            "killed",
+            3,
+            Some("java.lang.reflect.Invocation"),
+        ),
+        ("group survived", "survived", 5, None),
+        (
+            "group switch",
+            "timeout",
+            3,
+            Some("the mutant passed its evaluation limit"),
+        ),
+        (
+            "group elsewhere",
+            "timeout",
+            3,
+            Some("ran past its time limit"),
+        ),
+        ("unit", "survived", 3, None),
     ] {
         let verdict = verdict(id);
         assert_eq!(verdict["status"], status, "{id}: {verdict}");
