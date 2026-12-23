@@ -1663,3 +1663,95 @@ fn a_case_entered_by_fallthrough_is_not_credited_as_selected() {
     assert!(!taken(21, "default"), "reached only by falling through");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A boolean expression used as a value keeps its type and its value, and
+/// records each way it was evaluated: whether each of its conditions is
+/// reached one way (`a && b`), when the last one evaluated records it, or not
+/// (`(a || b) && c`), when each records itself; and whether its operands have
+/// a boolean type of the project's own or are untyped comparisons.
+#[test]
+fn a_decision_used_as_a_value_keeps_its_type_and_records_its_vectors() {
+    let Some(go) = go_binary() else {
+        common::skip("go", "no Go toolchain found");
+        return;
+    };
+    let root = temporary("value-decisions");
+    write(&root, "go.mod", "module example.com/flags\n\ngo 1.22\n");
+    write(
+        &root,
+        "flags.go",
+        "package flags\n\ntype Flag bool\n\nfunc And(a, b Flag) Flag { return a && b }\n\nfunc Or(a, b Flag) Flag { return a || b }\n\nfunc Mixed(a, b, c Flag) Flag { return (a || b) && c }\n\nfunc Between(x, low, high int) Flag { return x > low && x < high }\n\nfunc Outside(x, low, high, step int) Flag { return (x < low || x > high) && step > 0 }\n",
+    );
+    write(
+        &root,
+        "flags_test.go",
+        "package flags\n\nimport \"testing\"\n\nfunc TestValues(t *testing.T) {\n\tfor _, got := range []Flag{And(true, true), Or(false, true), Mixed(false, true, true), Between(2, 1, 3), Outside(0, 1, 3, 1)} {\n\t\tif !got {\n\t\t\tt.Fatal(\"false\")\n\t\t}\n\t}\n\tfor _, got := range []Flag{And(false, true), Or(false, false), Mixed(true, false, false), Between(4, 1, 3), Outside(2, 1, 3, 1)} {\n\t\tif got {\n\t\t\tt.Fatal(\"true\")\n\t\t}\n\t}\n}\n",
+    );
+    let request = DirectGoRunRequest {
+        root: root.to_path_buf(),
+        command: vec![go.display().to_string(), "test".into(), "./...".into()],
+        run_id: "run-go-values".into(),
+        started_at: "2026-01-01T00:00:00.000Z".into(),
+        exact_attribution: false,
+    };
+    let mut diagnostics = Vec::new();
+    let result = run_direct_go(&request, &mut diagnostics).unwrap_or_else(|error| {
+        panic!(
+            "run failed: {error}\n--- diagnostics ---\n{}",
+            String::from_utf8_lossy(&diagnostics)
+        )
+    });
+    let report = supercov_engine::coverage_report::analyze_coverage_archive(
+        &supercov_engine::coverage_report::ArchiveReportRequest {
+            archive_path: result.run_directory.join("evidence.raw.gz"),
+            run_id: "run-go-values".into(),
+            generated_at: "2026-01-01T00:00:00.000Z".into(),
+            integrity: None,
+            test_exit_code: supercov_engine::coverage_report::ExitCodeInput::Present(Some(0)),
+            test_filter: None,
+        },
+    )
+    .expect("report");
+    // Each vector as its conditions and outcome: `-` was not evaluated.
+    let vectors = |line: usize| {
+        let decision = report
+            .view
+            .decisions
+            .iter()
+            .find(|decision| decision.meta.line == line)
+            .unwrap_or_else(|| panic!("no decision on line {line}"));
+        let mut vectors = decision
+            .vectors
+            .iter()
+            .map(|vector| {
+                vector
+                    .values
+                    .iter()
+                    .map(|value| value.map_or('-', |value| if value { 'T' } else { 'F' }))
+                    .chain(['=', if vector.outcome { 'T' } else { 'F' }])
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        vectors.sort_unstable();
+        vectors
+    };
+    assert_eq!(vectors(5), ["F-=F", "TT=T"]);
+    assert_eq!(vectors(7), ["FF=F", "FT=T"]);
+    assert_eq!(vectors(9), ["FTT=T", "T-F=F"]);
+    assert_eq!(vectors(11), ["TF=F", "TT=T"]);
+    assert_eq!(vectors(13), ["FF-=F", "T-T=T"]);
+    // Both arms of every expression ran, as its own branch has them; the
+    // report adds the decision's outcomes, which it takes from the vectors.
+    for line in [5, 7, 9, 11, 13] {
+        let taken = report
+            .view
+            .branches
+            .iter()
+            .filter(|branch| branch.meta.line == line && branch.meta.id.starts_with("go:branch:"))
+            .flat_map(|branch| &branch.alternatives)
+            .map(|alternative| (alternative.label.as_str(), alternative.covered))
+            .collect::<Vec<_>>();
+        assert_eq!(taken, [("true", true), ("false", true)], "line {line}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

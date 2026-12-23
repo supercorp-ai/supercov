@@ -554,14 +554,15 @@ fn decision_ends(node: Node, source: &str) -> Option<Vec<[Option<u64>; 2]>> {
     let mut width = 0;
     let [yes, no] = walk(node, source, vec![(0, 0)], &mut width)?;
     let mut ends = vec![[None; 2]; width as usize];
-    for (paths, outcome) in [(yes, 1), (no, 0)] {
-        for (evaluated, values) in paths {
-            // The condition evaluated last ended it.
-            let last = evaluated.ilog2();
-            ends[last as usize][usize::from(values >> last & 1 == 0)] =
-                Some(evaluated | values << PACKED_VALUE_SHIFT | outcome << PACKED_OUTCOME_SHIFT);
-        }
-    }
+    // A decision is true on one path at least, and false on one.
+    let yes = yes.into_iter().map(|path| (path, 1));
+    let no = no.into_iter().map(|path| (path, 0));
+    yes.chain(no).for_each(|((evaluated, values), outcome)| {
+        // The condition evaluated last ended it.
+        let last = evaluated.ilog2();
+        ends[last as usize][usize::from(values >> last & 1 == 0)] =
+            Some(evaluated | values << PACKED_VALUE_SHIFT | outcome << PACKED_OUTCOME_SHIFT);
+    });
     Some(ends)
 }
 
