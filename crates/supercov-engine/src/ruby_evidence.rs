@@ -359,7 +359,6 @@ struct Reading<'a> {
     /// stored it yet. The numbers a run stores lie far apart.
     numbers: Vec<u32>,
     numbered: Vec<Noted>,
-    evaluations: FastMap<Stored, Noted>,
     ids: FastMap<String, Noted>,
 }
 
@@ -369,7 +368,6 @@ impl<'a> Reading<'a> {
             probes: Probes::new(plan),
             numbers: Vec::new(),
             numbered: Vec::new(),
-            evaluations: FastMap::default(),
             ids: FastMap::default(),
         }
     }
@@ -389,15 +387,7 @@ impl<'a> Reading<'a> {
         Some(&self.numbered[self.numbers[number] as usize - 1])
     }
 
-    /// What storing an evaluation proves; `None` when no probe stores it.
-    fn evaluation(&mut self, stored: Stored, evidence: &mut Evidence) -> Option<&Noted> {
-        if !self.evaluations.contains_key(&stored) {
-            let noted = self.proven(&stored, evidence)?;
-            self.evaluations.insert(stored.clone(), noted);
-        }
-        self.evaluations.get(&stored)
-    }
-
+    /// What storing `stored` proves; `None` when no probe stores it.
     fn proven(&self, stored: &Stored, evidence: &mut Evidence) -> Option<Noted> {
         let proven = self.probes.proven(stored)?;
         if let Some(decision) = &proven.inconsistent {
@@ -858,7 +848,7 @@ fn read_evidence_file(
                 let mut seen = Observations::default();
                 k.iter().try_for_each(|text| {
                     Stored::read_evaluation(text)
-                        .and_then(|evaluation| reading.evaluation(evaluation, evidence))
+                        .and_then(|evaluation| reading.proven(&evaluation, evidence))
                         .map(|noted| noted.add_to(&mut seen))
                         .ok_or_else(|| invalid("an evaluation cannot be read"))
                 })?;

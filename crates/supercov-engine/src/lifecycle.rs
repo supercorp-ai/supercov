@@ -3421,6 +3421,7 @@ mod tests {
             "fs.create_dir_all",
             "fs.open",
             "fs.open@2",
+            "fs.sync_all",
             "fs.open_with",
             "fs.sync_all@2",
             "fs.open@4",
