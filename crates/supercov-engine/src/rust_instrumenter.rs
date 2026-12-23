@@ -2470,8 +2470,8 @@ fn instrument_let_guards(
                         *atom,
                         *atom,
                         1,
-                        condition_opening(runtime_path, "condition"),
-                        format!("), &mut {frame}, {position})"),
+                        format!("{runtime_path}::condition("),
+                        format!(", &mut {frame}, {position})"),
                     );
                 } else if position > 0 {
                     push_direct(
@@ -2663,8 +2663,8 @@ fn instrument_let_chain(
                 *atom,
                 *atom,
                 1,
-                condition_opening(runtime_path, "condition"),
-                format!("), &mut {frame}, {index})"),
+                format!("{runtime_path}::condition("),
+                format!(", &mut {frame}, {index})"),
             );
         }
     });
@@ -2727,14 +2727,6 @@ fn plain_block(block: &ast::BlockExpr) -> bool {
         .is_some_and(|token| token.kind() == SyntaxKind::L_CURLY)
 }
 
-/// What goes before a condition handed to `probe`: `assert!` takes whatever
-/// `!` makes a `bool` of, a `&bool` among them. The operator says so for less
-/// than a generic function, which an unoptimized build calls, and calls `Not`
-/// from, each time.
-fn condition_opening(runtime_path: &str, probe: &str) -> String {
-    format!("{runtime_path}::{probe}(!!(")
-}
-
 fn instrument_decision(
     insertions: &mut Vec<Insertion>,
     runtime_path: &str,
@@ -2755,6 +2747,14 @@ fn instrument_decision(
     let id = stable_id(file, "decision", range, kind);
     let mut condition_ranges = Vec::new();
     RustObligationCollector::atomic_condition_ranges(condition, &mut condition_ranges);
+    // A condition is a `bool` and nothing else, except all that `assert!` is
+    // given: the macro takes whatever `!` makes a `bool` of, a `&bool` among
+    // them. Elsewhere `!` would ask for a type the `bool` had yet to settle.
+    let (open, close) = if kind == "assert" && condition_ranges.len() == 1 {
+        ("!!(", ")")
+    } else {
+        ("", "")
+    };
     // When the condition is the entire expression its value and the
     // decision's outcome coincide. Keep the existing wrappers when the
     // ranges differ so nested probes keep their evaluation order.
@@ -2764,14 +2764,14 @@ fn instrument_decision(
             range,
             range,
             0,
-            format!(" {}", condition_opening(runtime_path, "single_condition")),
-            format!("), {})", decision_ordinal(&id)),
+            format!(" {runtime_path}::single_condition({open}"),
+            format!("{close}, {})", decision_ordinal(&id)),
         );
         return true;
     }
     // A block is already one condition. In a larger expression keep the
     // grouping so the parser cannot take the block for a whole statement.
-    let (open, close) = if matches!(kind, "if" | "while" | "match-guard") {
+    let (group, end) = if matches!(kind, "if" | "while" | "match-guard") {
         ("", "")
     } else {
         ("(", ")")
@@ -2782,11 +2782,11 @@ fn instrument_decision(
         range,
         0,
         format!(
-            "{open}{{ let mut {frame_name} = {runtime_path}::DecisionFrame::new({}, {}); {runtime_path}::decision(",
+            "{group}{{ let mut {frame_name} = {runtime_path}::DecisionFrame::new({}, {}); {runtime_path}::decision(",
             decision_ordinal(&id),
             condition_ranges.len()
         ),
-        format!(", &mut {frame_name}) }}{close}"),
+        format!(", &mut {frame_name}) }}{end}"),
     );
     // Each condition's scope is the condition itself, so a wrapper that
     // started earlier and ends where this condition ends -- the left operand
@@ -2801,8 +2801,8 @@ fn instrument_decision(
                 atomic_range,
                 atomic_range,
                 1,
-                condition_opening(runtime_path, "condition"),
-                format!("), &mut {frame_name}, {index})"),
+                format!("{runtime_path}::condition({open}"),
+                format!("{close}, &mut {frame_name}, {index})"),
             );
         });
     true
@@ -4221,6 +4221,35 @@ mod __supercov_runtime_v1 {
     }
 
     #[test]
+    fn a_condition_settles_the_type_it_did_as_written() {
+        // `if` makes a `bool` of what has no type yet; `assert!` takes
+        // whatever `!` makes one of, in parentheses or not.
+        let source = r#"fn main() {
+    let unsettled = Default::default();
+    if unsettled {
+        println!("on");
+    }
+    let (left, right) = (Default::default(), Default::default());
+    while left && right {}
+    let given = &!unsettled;
+    assert!(given);
+    assert!((given));
+    assert!(*given || left, "one of them");
+    println!("{unsettled} {left} {right} {given}");
+}
+"#;
+        let transformed =
+            instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
+        assert_eq!(transformed.code.matches("(!!(given)").count(), 2);
+        assert_eq!(transformed.code.matches("!!(").count(), 2);
+        let output = compile_and_run(
+            &format!("{}{NOOP_RUNTIME}", transformed.code),
+            "condition-types",
+        );
+        assert_eq!(output.stdout, b"false false false true\n");
+    }
+
+    #[test]
     fn a_match_and_a_loop_take_no_line_of_their_own() {
         // The table of a `match`'s arms, the hit of an arm that is a block,
         // a loop's entry and the two ends of an `if` over `&&` each took a
@@ -4945,7 +4974,7 @@ fn classify(value: Option<bool>, fallback: bool) -> bool {
         assert!(
             transformed
                 .code
-                .contains("::condition(!!(inner), &mut __supercov_decision_")
+                .contains("::condition(inner, &mut __supercov_decision_")
         );
         assert!(
             transformed
@@ -4953,7 +4982,7 @@ fn classify(value: Option<bool>, fallback: bool) -> bool {
                 .contains("::decision_chain(&mut __supercov_decision_")
         );
         assert!(transformed.code.contains("&& let Some(inner) = value &&"));
-        assert!(!transformed.code.contains("condition(!!((let"));
+        assert!(!transformed.code.contains("condition((let"));
     }
 
     /// A message supplied for an `assert!` over lines is written on one

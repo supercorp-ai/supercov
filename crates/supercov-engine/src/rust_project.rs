@@ -1173,14 +1173,20 @@ pub(crate) fn prepare_with_compiler(
     let mut placed = BTreeMap::new();
     let mut next = crate::rust_build_cache::TransformWriter::default();
     let mut numbering = None;
-    for keep in [true, false] {
-        let (last, mut previous) = cache_root
+    let transforms = || {
+        cache_root
             .and_then(crate::rust_build_cache::read_transforms)
-            .unwrap_or_default();
-        let last = Some(last).filter(|last| keep && last.kind == kind);
-        if keep && last.is_none() {
+            .unwrap_or_default()
+    };
+    let mut read = Some(transforms());
+    for keep in [true, false] {
+        // Read again where the first pass took files from it in vain.
+        let (last, mut previous) = read.take().unwrap_or_else(transforms);
+        if keep && last.kind != kind {
+            read = Some((last, previous));
             continue;
         }
+        let last = keep.then_some(last);
         manifest = empty_manifest();
         probes = Default::default();
         placed = BTreeMap::new();

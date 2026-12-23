@@ -3846,10 +3846,7 @@ fn an_edit_rebuilds_only_its_own_rust_crate() {
                     "--json",
                 ])
                 .json();
-            assert_eq!(
-                file["data"]["coverage"]["lines"]["covered"], 2,
-                "{name}: {file}"
-            );
+            assert_eq!(file["data"]["counts"]["coveredLines"], 2, "{name}: {file}");
         }
     };
     run(&[]);
