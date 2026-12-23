@@ -46,10 +46,6 @@ module Supercov
       ::Minitest::Test.prepend(TestHooks)
     end
 
-    def self.identity(test)
-      { worker: @runtime.worker, test: "#{test.class.name}##{test.name}", retry: 0, phase: nil }
-    end
-
     # Where the test method is defined. Minitest's identity is a class and
     # method name, not a path, and an assertion map selects tests by file and
     # name. A method Minitest synthesised has no source location.
@@ -60,12 +56,10 @@ module Supercov
     end
 
     def self.enter(test, phase)
-      state = (@state[test.object_id] ||= { phases: {} })
+      state = (@state[test.object_id] ||= { phases: {}, test: "#{test.class.name}##{test.name}" })
       state[:phase] = phase
       state[:phases][phase] ||= "passed"
-      identity = identity(test)
-      identity[:phase] = phase
-      @runtime.switch(identity)
+      @runtime.switch({ worker: @runtime.worker, test: state[:test], retry: 0, phase: phase })
     end
 
     def self.note_failures(test, new_failures)
@@ -81,13 +75,13 @@ module Supercov
       state = @state.delete(test.object_id)
       return unless state
 
-      identity = identity(test)
+      worker = @runtime.worker
       file = source_file(test)
       %w[setup call teardown].each do |phase|
         status = state[:phases][phase]
         next if status.nil?
 
-        @runtime.outcome(identity[:worker], identity[:test], 0, phase, status, false, RUNNER, file)
+        @runtime.outcome(worker, state[:test], 0, phase, status, false, RUNNER, file)
       end
       @runtime.switch(nil)
     end

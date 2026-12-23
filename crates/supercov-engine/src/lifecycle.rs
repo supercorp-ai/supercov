@@ -475,8 +475,9 @@ impl TrashLock {
             }
             Err(source) => return Err(io_error(&path, source)),
         };
+        // Not synced: a lock a crash left unwritten is stale, as its process
+        // is, and the sync kept every run's end waiting on the disk.
         fs::write_all(&mut file, std::process::id().to_string().as_bytes())
-            .and_then(|_| fs::sync_all(&file))
             .map_err(|source| io_error(&path, source))?;
         Ok(Some(Self { path }))
     }
@@ -906,6 +907,13 @@ impl Drop for ProjectLock {
 }
 
 fn copy_regular_file(source: &Path, destination: &Path) -> Result<u64, LifecycleError> {
+    let (copy, copied) = copy_unsynced(source, destination)?;
+    fs::sync_all(&copy).map_err(|error| io_error(destination, error))?;
+    Ok(copied)
+}
+
+/// The copy, open and not yet synced, and its length.
+fn copy_unsynced(source: &Path, destination: &Path) -> Result<(File, u64), LifecycleError> {
     // fault-site: lifecycle.copy-regular-file
     let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
     if !metadata.file_type().is_file() {
@@ -922,11 +930,10 @@ fn copy_regular_file(source: &Path, destination: &Path) -> Result<u64, Lifecycle
         || reflink_copy::reflink(source, destination).is_ok(),
     );
     if cloned {
-        fs::open(destination)
-            .and_then(|file| fs::sync_all(&file))
-            .map_err(|error| io_error(destination, error))?;
-        return fs::symlink_metadata(destination)
-            .map(|metadata| metadata.len())
+        return fs::open(destination)
+            .and_then(|file| {
+                fs::symlink_metadata(destination).map(|metadata| (file, metadata.len()))
+            })
             .map_err(|error| io_error(destination, error));
     }
     let mut input = fs::open(source).map_err(|error| io_error(source, error))?;
@@ -934,8 +941,7 @@ fn copy_regular_file(source: &Path, destination: &Path) -> Result<u64, Lifecycle
         .map_err(|error| io_error(destination, error))?;
     let copied =
         fs::copy_between(&mut input, &mut output).map_err(|error| io_error(destination, error))?;
-    fs::sync_all(&output).map_err(|error| io_error(destination, error))?;
-    Ok(copied)
+    Ok((output, copied))
 }
 
 fn file_sha256(path: &Path) -> Result<[u8; 32], LifecycleError> {
@@ -1096,8 +1102,11 @@ pub(crate) fn publish_run_with_fault(
     }
     // fault-site: lifecycle.publish-run-with-fault.create-dir-all
     fs::create_dir_all(&staging).map_err(|source| io_error(&staging, source))?;
-    let copied = copy_regular_file(evidence_source, &staging.join("evidence.raw.gz"))?;
+    let evidence_copy = staging.join("evidence.raw.gz");
+    let (copy_file, copied) = copy_unsynced(evidence_source, &evidence_copy)?;
     if copied != metadata.raw_evidence.compressed_bytes {
+        // Closed first: Windows moves no directory that holds an open file.
+        drop(copy_file);
         clear_staging(root, &staging)?;
         return Err(LifecycleError::EvidenceLength {
             expected: metadata.raw_evidence.compressed_bytes,
@@ -1105,17 +1114,26 @@ pub(crate) fn publish_run_with_fault(
         });
     }
     // What is published is the copy: it must be the evidence it was taken
-    // of. Each is hashed on a core of its own.
-    let (evidence, copy) = std::thread::scope(|scope| {
+    // of. Each is hashed on a core of its own, while the disk takes the copy.
+    let differs = crate::fault::injected("published-copy-differs");
+    let (evidence, copy, synced) = std::thread::scope(|scope| {
         let evidence = crate::threads::spawn_scoped(scope, || file_sha256(evidence_source).ok());
-        let copy = crate::fault::or(
-            "published-copy-differs",
-            || Ok([0; 32]),
-            || file_sha256(&staging.join("evidence.raw.gz")),
-        );
-        let evidence = evidence.join().unwrap_or_else(crate::threads::rethrow);
-        (evidence, copy)
+        let copy = crate::threads::spawn_scoped(scope, || {
+            if differs {
+                Ok([0; 32])
+            } else {
+                file_sha256(&evidence_copy)
+            }
+        });
+        let synced = fs::sync_all(&copy_file);
+        (
+            evidence.join().unwrap_or_else(crate::threads::rethrow),
+            copy.join().unwrap_or_else(crate::threads::rethrow),
+            synced,
+        )
     });
+    drop(copy_file);
+    synced.map_err(|source| io_error(&evidence_copy, source))?;
     let evidence_sha256 = copy?;
     if evidence != Some(evidence_sha256) {
         clear_staging(root, &staging)?;
@@ -3392,7 +3410,7 @@ mod tests {
     }
 
     /// A publication refuses each of its own steps that fails, in the
-    /// order it takes them: its staging directory, the copy and its hash,
+    /// order it takes them: its staging directory, the copy and its sync,
     /// `run.json` opened and synced, the staging directory synced, `runs`
     /// made, the move into it, and `runs` synced.
     #[cfg(unix)]
@@ -3403,13 +3421,12 @@ mod tests {
             "fs.create_dir_all",
             "fs.open",
             "fs.open@2",
-            "fs.open@3",
             "fs.open_with",
             "fs.sync_all@2",
-            "fs.open@5",
+            "fs.open@4",
             "fs.create_dir_all@2",
             "fs.rename",
-            "fs.open@6",
+            "fs.open@5",
         ] {
             let root = project();
             let (evidence, metadata) = analysable_evidence(&root, id);
@@ -3422,7 +3439,7 @@ mod tests {
                     .join(id)
                     .join("run.json")
                     .exists()
-                    || fault == "fs.open@6"
+                    || fault == "fs.open@5"
             );
             let _ = sweep_trash(&root);
             fs::remove_dir_all(root).unwrap();

@@ -147,13 +147,17 @@ impl Formatter for References<'_, '_> {
 }
 
 fn write_number<W: ?Sized + Write>(writer: &mut W, mut number: u64) -> io::Result<()> {
-    let mut encoded = Vec::with_capacity(2);
+    // Seven bits a byte, so ten hold any number. A record has a number for
+    // each id it names: a buffer allocated for each was a sixth of its time.
+    let mut encoded = [0; 10];
+    let mut length = 0;
     while number > 0x7f {
-        encoded.push(number as u8 | 0x80);
+        encoded[length] = number as u8 | 0x80;
         number >>= 7;
+        length += 1;
     }
-    encoded.push(number as u8);
-    writer.write_all(&encoded)
+    encoded[length] = number as u8;
+    writer.write_all(&encoded[..=length])
 }
 
 /// The ids an archive's records refer to.

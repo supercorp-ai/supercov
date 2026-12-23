@@ -125,6 +125,13 @@ impl Inputs {
             .collect(),
         }
     }
+
+    /// [`Inputs::manifest`], worked out beside the test command: it depends
+    /// on the captured text alone, and made after the tests it kept the
+    /// command waiting.
+    pub fn manifest_beside_tests(self) -> crate::threads::Thread<InputManifest> {
+        crate::threads::spawn(move || self.manifest())
+    }
 }
 impl InputManifest {
     pub fn with_sources(&self, files: Files) -> Inputs {

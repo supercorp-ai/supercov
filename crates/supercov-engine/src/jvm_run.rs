@@ -2640,6 +2640,7 @@ pub fn run_direct_jvm(
         // it or changes is the command's, and belongs in the project.
         let before = crate::workspace::workspace_output_baseline(&workspace)
             .map_err(|error| error.to_string())?;
+        let source_inputs = source_inputs.manifest_beside_tests();
         let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
             .map_err(|error| error.to_string())?;
         let test_command_ms = elapsed_ms(test_started);
@@ -2811,8 +2812,8 @@ pub fn run_direct_jvm(
                 contents: serde_json::to_vec(&list).expect("plain data serializes"),
             });
         }
-        let (raw, archived) =
-            crate::lifecycle::archive_entries(entries, source_inputs.manifest(), &archive_path)?;
+        let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
+        let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
         let evidence_publication_ms = elapsed_ms(publication_started);
 
         let timings = RunTimings {
