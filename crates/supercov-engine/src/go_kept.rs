@@ -411,6 +411,13 @@ mod tests {
         files.map(|file| file.text.as_str()).collect()
     }
 
+    #[test]
+    fn a_place_holds_what_has_no_more_of_either() {
+        let sizes = |probes, decisions| Sizes { probes, decisions };
+        let held = [sizes(2, 2), sizes(3, 1), sizes(1, 3)].map(|used| sizes(2, 2).holds(used));
+        assert_eq!(held, [true, false, false]);
+    }
+
     /// Without a next run to read them, files are numbered one after another
     /// with nothing between.
     #[test]
