@@ -2344,8 +2344,59 @@ fn source_checks(workspace: &Path) -> Vec<(&'static str, &'static [&'static str]
         .collect()
 }
 
-/// How to skip `properties`, given the user's own `MAVEN_OPTS`; nothing
-/// when the command or those options already skip each.
+/// What leaves a build's JaCoCo nothing to do in a strong pass: its agent
+/// rewrote each class the build's test JVM loaded, and its goals wrote and
+/// checked a report of a JVM that ran no test. Not `jacoco.skip`, which
+/// leaves a build's own `@{argLine}` with no value, and its test JVM with an
+/// option it cannot read.
+const IDLE_JACOCO: &[&str] = &["jacoco.output=none", "jacoco.excludes=*"];
+
+/// The bytes of Java source up to which Maven's own JVM compiles faster with
+/// the JIT's first tier alone. commons-csv's and commons-cli's builds
+/// (0.6 MB) took a seventh less; gson's (1.8 MB, with Error Prone) took a
+/// fifth more, and commons-lang's (7.4 MB) a third.
+const QUICK_BUILD_BYTES: u64 = 1_000_000;
+
+/// The `MAVEN_OPTS` that keep a short build's JVM to the JIT's first tier:
+/// it ends before what the second tier compiles pays for itself. `None` for
+/// a build that is long or not known to be short, one that may run tests in
+/// Maven's own JVM (their times would change with it), and one whose options
+/// already say how the JIT compiles.
+fn quick_build_options(
+    effective: &str,
+    root: &Path,
+    files: &crate::jvm_project::JvmFiles,
+    command: &[String],
+    maven_opts: Option<&str>,
+) -> Option<String> {
+    let in_process = |text: &str| text.contains("forkCount") || text.contains("forkMode");
+    if in_process(effective)
+        || command.iter().any(|argument| in_process(argument))
+        || maven_opts.is_some_and(|opts| in_process(opts) || opts.contains("Tiered"))
+    {
+        return None;
+    }
+    let mut bytes = 0;
+    for (file, language) in files.sources.iter().chain(&files.tests) {
+        // kotlinc is a longer build than javac at the same size.
+        if *language != crate::jvm_instrumenter::JvmLanguage::Java {
+            return None;
+        }
+        bytes += fs::metadata(root.join(file)).map_or(QUICK_BUILD_BYTES, |file| file.len());
+    }
+    (bytes < QUICK_BUILD_BYTES).then(|| {
+        format!(
+            "{} -XX:TieredStopAtLevel=1",
+            maven_opts.unwrap_or_default().trim()
+        )
+        .trim_start()
+        .to_owned()
+    })
+}
+
+/// How to set `properties` (`name`, for `name=true`, or `name=value`),
+/// given the user's own `MAVEN_OPTS`; nothing when the command or those
+/// options already set each.
 fn rat_skip(
     command: &[String],
     maven_opts: Option<String>,
@@ -2353,13 +2404,14 @@ fn rat_skip(
 ) -> Option<RatSkip> {
     let wanted = properties
         .iter()
-        .filter(|property| {
-            !command.iter().any(|a| a.contains(*property))
+        .map(|property| property.split_once('=').unwrap_or((property, "true")))
+        .filter(|(name, _)| {
+            !command.iter().any(|a| a.contains(name))
                 && !maven_opts
                     .as_deref()
-                    .is_some_and(|opts| opts.contains(*property))
+                    .is_some_and(|opts| opts.contains(name))
         })
-        .map(|property| format!("-D{property}=true"))
+        .map(|(name, value)| format!("-D{name}={value}"))
         .collect::<Vec<_>>();
     if wanted.is_empty() {
         return None;
@@ -5526,6 +5578,86 @@ mod tests {
             ]))
         );
         assert_eq!(rat_skip(&command(&["mvn", "test"]), None, &[]), None);
+        // A property with a value of its own, unless the command sets it.
+        assert_eq!(
+            rat_skip(
+                &command(&["mvn", "-Djacoco.excludes=x", "test"]),
+                None,
+                IDLE_JACOCO
+            ),
+            Some(RatSkip::Arguments(vec!["-Djacoco.output=none".into()]))
+        );
+    }
+
+    /// Only a short Java build whose tests run in JVMs of their own.
+    #[test]
+    fn a_short_java_build_keeps_maven_to_the_first_tier() {
+        use crate::jvm_instrumenter::JvmLanguage;
+        let root = temporary_root("jvm-quick-build");
+        let file = |name: &str, bytes: u64| {
+            let path = root.join(name);
+            write(&path, "").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(bytes)
+                .unwrap();
+        };
+        file("A.java", QUICK_BUILD_BYTES / 2);
+        file("ATest.java", QUICK_BUILD_BYTES / 2 - 1);
+        file("BTest.java", 1);
+        let files =
+            |sources: &[(&str, JvmLanguage)], tests: &[&str]| crate::jvm_project::JvmFiles {
+                sources: sources
+                    .iter()
+                    .map(|(file, language)| ((*file).to_owned(), *language))
+                    .collect(),
+                tests: tests
+                    .iter()
+                    .map(|file| ((*file).to_owned(), JvmLanguage::Java))
+                    .collect(),
+                ..Default::default()
+            };
+        let java = [("A.java", JvmLanguage::Java)];
+        let short = files(&java, &["ATest.java"]);
+        let command = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        let maven = command(&["mvn", "test"]);
+        let options = |effective: &str, files: &_, command: &[String], opts: Option<&str>| {
+            quick_build_options(effective, &root, files, command, opts)
+        };
+        let first_tier = "-XX:TieredStopAtLevel=1";
+        assert_eq!(
+            options("<project/>", &short, &maven, None).as_deref(),
+            Some(first_tier)
+        );
+        assert_eq!(
+            options("<project/>", &short, &maven, Some("-Xmx1g ")),
+            Some(format!("-Xmx1g {first_tier}"))
+        );
+        assert_eq!(
+            options("<project/>", &files(&[], &[]), &maven, None).as_deref(),
+            Some(first_tier)
+        );
+        // Tests that may run in Maven's own JVM, by the build, the command
+        // or the options.
+        assert_eq!(
+            options("<forkCount>0</forkCount>", &short, &maven, None),
+            None
+        );
+        let forkless = command(&["mvn", "-DforkMode=never", "test"]);
+        assert_eq!(options("<project/>", &short, &forkless, None), None);
+        for own in ["-DforkCount=0", "-XX:-TieredCompilation"] {
+            assert_eq!(options("<project/>", &short, &maven, Some(own)), None);
+        }
+        // Too long, a size that cannot be read, and Kotlin.
+        let long = files(&java, &["ATest.java", "BTest.java"]);
+        let unread = files(&java, &["Missing.java"]);
+        let kotlin = files(&[("A.java", JvmLanguage::Kotlin)], &[]);
+        for files in [long, unread, kotlin] {
+            assert_eq!(options("<project/>", &files, &maven, None), None);
+        }
+        fs::remove_dir_all(&root).ok();
     }
 
     // Coverage of package C: the strong pass's copy and runs, setups,
@@ -6447,7 +6579,7 @@ e: /w/copy/src/A.kt: (x, 2): no line
         let root = strong_project("strong-rat");
         write(
             &root.join("pom.xml"),
-            "<project><dependencies><dependency><artifactId>junit-jupiter</artifactId><version>5.10.2</version></dependency></dependencies><build><plugins><plugin><artifactId>apache-rat-plugin</artifactId></plugin></plugins></build></project>",
+            "<project><dependencies><dependency><artifactId>junit-jupiter</artifactId><version>5.10.2</version></dependency></dependencies><build><plugins><plugin><artifactId>apache-rat-plugin</artifactId></plugin><plugin><artifactId>jacoco-maven-plugin</artifactId></plugin></plugins></build></project>",
         )
         .unwrap();
         let out = root.with_extension("out");
@@ -6463,20 +6595,30 @@ e: /w/copy/src/A.kt: (x, 2): no line
         write(&root.join("mvnw"), &report).unwrap();
         let request = strong_request(&root, &out, &["sh", "mvnw"], &plan);
         assert_eq!(run_strong_jvm(&request, &mut Vec::new()), Ok(0));
-        assert!(
-            fs::read_to_string(out.join("arguments"))
-                .unwrap()
-                .contains("-Drat.skip=true")
+        // The build's JaCoCo has nothing to do either, and a build this
+        // short keeps Maven to the JIT's first tier.
+        assert_eq!(
+            fs::read_to_string(out.join("arguments")).unwrap(),
+            "-Drat.skip=true\n-Djacoco.output=none\n-Djacoco.excludes=*\n"
         );
-        // Not Maven itself: the property goes through MAVEN_OPTS.
-        let again = root.with_extension("again");
-        let request = strong_request(&root, &again, &["sh", "-c", &report], &plan);
-        assert_eq!(run_strong_jvm(&request, &mut Vec::new()), Ok(0));
         assert!(
             fs::read_to_string(out.join("opts"))
                 .unwrap()
-                .contains("-Drat.skip=true")
+                .ends_with("-XX:TieredStopAtLevel=1")
         );
+        // Not Maven itself: the property goes through MAVEN_OPTS.
+        let again = root.with_extension("again");
+        // Tests it may run in Maven's own JVM keep that JVM's JIT.
+        let request = strong_request(
+            &root,
+            &again,
+            &["sh", "-c", &report, "sh", "-DforkCount=0"],
+            &plan,
+        );
+        assert_eq!(run_strong_jvm(&request, &mut Vec::new()), Ok(0));
+        let opts = fs::read_to_string(out.join("opts")).unwrap();
+        assert!(opts.contains("-Drat.skip=true"), "{opts}");
+        assert!(!opts.contains("TieredStopAtLevel"), "{opts}");
         assert!(
             !fs::read_to_string(out.join("arguments"))
                 .unwrap()
@@ -6841,16 +6983,42 @@ fn run_strong_jvm_with(
         );
         let (mut command, _) = command_with_fresh_results(instrumented.build, &request.command);
         let mut maven_opts = None;
-        let properties = instrumented
+        let mut properties = instrumented
             .source_checks
             .iter()
             .flat_map(|(_, properties)| properties.iter().copied())
             .collect::<Vec<_>>();
-        if let Some(skip) = rat_skip(&command, std::env::var("MAVEN_OPTS").ok(), &properties) {
+        // The build's own file with its parents, then each module's.
+        let mut effective = fs::read_to_string(root.join("pom.xml"))
+            .map(|pom| maven_effective(&root, &pom))
+            .unwrap_or_default();
+        for pom in files
+            .dependency_files
+            .iter()
+            .filter(|file| file.ends_with("pom.xml"))
+        {
+            effective.push_str(&fs::read_to_string(root.join(pom)).unwrap_or_default());
+        }
+        if effective.contains("jacoco-maven-plugin") {
+            properties.extend(IDLE_JACOCO);
+        }
+        let own_opts = variable("MAVEN_OPTS");
+        if let Some(skip) = rat_skip(&command, own_opts.clone(), &properties) {
             match skip {
                 RatSkip::Arguments(arguments) => command.extend(arguments),
                 RatSkip::MavenOpts(opts) => maven_opts = Some(opts),
             }
+        }
+        if !effective.is_empty()
+            && let Some(opts) = quick_build_options(
+                &effective,
+                &root,
+                &files,
+                &command,
+                maven_opts.as_deref().or(own_opts.as_deref()),
+            )
+        {
+            maven_opts = Some(opts);
         }
         let jvm_plan = work.join("plan.jvm.tsv");
         let claims = work.join("claims");
