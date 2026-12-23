@@ -45,6 +45,7 @@ pub mod go_project;
 pub mod go_run;
 pub mod go_strong;
 pub mod go_test_harness;
+pub mod go_tools;
 pub mod indexed_query;
 pub mod integrity;
 pub mod interned;

@@ -102,6 +102,10 @@ pub struct DirectGoRunRequest {
     /// it is asked for rather than assumed.
     #[serde(default)]
     pub exact_attribution: bool,
+    /// Supercov's own program, which `go test` starts its linker and vet
+    /// through (`crate::go_tools`). Without one they run each time.
+    #[serde(default)]
+    pub program: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -877,9 +881,8 @@ pub fn run_direct_go(
         fresh_evidence_directory(&root, &evidence_directory)?;
         // Decided before instrumenting, because whether a parallel test can be
         // announced depends on whether anything will be running beside it.
-        let command = request.command.clone();
         let (go_flags, forced_fresh, serialised) = go_flags(
-            &command,
+            &request.command,
             std::env::var("GOFLAGS").ok().as_deref(),
             request.exact_attribution,
         );
@@ -964,7 +967,20 @@ pub fn run_direct_go(
         let recorder = mutants_requested()
             .then(|| go_recorder(&work_directory))
             .flatten();
+        let kept_tools = root.join(".supercov/cache/go-tools");
+        let command = crate::go_tools::with_kept_tools(
+            &request.command,
+            std::env::var("GOFLAGS").ok().as_deref(),
+            request.program.as_deref(),
+            &kept_tools,
+            crate::go_tools::Kept::for_run(
+                &kept_tools,
+                &serde_json::to_string(&integrity.fingerprint).expect("plain data"),
+                instrumented.packages.len(),
+            ),
+        );
         let test_started = Instant::now();
+        let tests_began = std::time::SystemTime::now();
         let plan = ExecutionPlan {
             preparation: Vec::new(),
             test: ExecutionPhase {
@@ -999,6 +1015,7 @@ pub fn run_direct_go(
         let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
             .map_err(|error| error.to_string())?;
         let test_command_ms = elapsed_ms(test_started);
+        crate::go_tools::drop_unused(&kept_tools, tests_began);
         // `go test -coverprofile=cover.out` left no `cover.out` in the
         // project, a golden file a test rewrote stayed in the copy, and a
         // step after the tests that reads either found the old one or none.
@@ -1659,6 +1676,7 @@ mod tests {
             run_id: "2026-01-02T00-00-00-000Z".into(),
             started_at: "2026-01-02T00:00:00Z".into(),
             exact_attribution: false,
+            program: None,
         }
     }
 

@@ -290,6 +290,10 @@ fn main() -> ExitCode {
     // the test's arguments pass through untouched.
     if let Some(command) = os_arguments.first().and_then(|argument| argument.to_str()) {
         let rest = || os_arguments.iter().skip(1).cloned().collect::<Vec<_>>();
+        // Go's linker and vet, as `go test` starts them under a measured run.
+        if command == supercov_engine::go_tools::TOOL_COMMAND {
+            return ExitCode::from(supercov_engine::go_tools::run_tool(&rest()).clamp(0, 255) as u8);
+        }
         if command == supercov_engine::rust_worker::WRANGLER_COMMAND {
             return ExitCode::from(
                 supercov_engine::rust_worker::launch_wrangler(rest()).clamp(0, 255) as u8,
@@ -2659,6 +2663,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
             run_id,
             started_at,
             exact_attribution: options.exact_attribution,
+            program: std::env::current_exe().ok(),
         };
         let mut diagnostics = supercov_engine::fault::diagnostics();
         let result = supercov_engine::go_run::run_direct_go(&request, &mut diagnostics);
