@@ -15579,6 +15579,92 @@ fn imports_that_cannot_add_anything_are_refused() {
     );
 }
 
+/// Go links a package's test binary and vets the package on every run. A
+/// run under Supercov takes both from the last run with the same inputs, and
+/// what it reports is what a run that did them again would: an edit is
+/// measured, a finding of vet's is printed each time.
+#[test]
+fn a_go_run_links_and_vets_again_only_what_changed() {
+    let Some(go) = go() else {
+        eprintln!("skipping: no Go toolchain found");
+        return;
+    };
+    let project = Project::empty("go-kept-tools");
+    let write = |name: &str, text: &str| project.write(name, text);
+    write("go.mod", "module kept\n\ngo 1.22\n");
+    write(
+        "a/a.go",
+        "package a\n\nfunc Sign(n int) int {\n\tif n < 0 {\n\t\treturn -1\n\t}\n\treturn 1\n}\n",
+    );
+    let test = |n: i32, want: i32| {
+        format!(
+            "package a\n\nimport \"testing\"\n\nfunc TestSign(t *testing.T) {{\n\tif Sign({n}) != {want} {{\n\t\tt.Fatal(\"sign\")\n\t}}\n}}\n"
+        )
+    };
+    write("a/a_test.go", &test(1, 1));
+    write("b/b.go", "package b\n\nfunc Two() int { return 2 }\n");
+    write(
+        "b/b_test.go",
+        "package b\n\nimport \"testing\"\n\nfunc TestTwo(t *testing.T) {\n\tif Two() != 2 {\n\t\tt.Fatal(\"two\")\n\t}\n}\n",
+    );
+    let run = || project.supercov(&["--", go, "test", "./..."]);
+    let kept = |tool: &str| {
+        std::fs::read_dir(project.root.join(".supercov/cache/go-tools"))
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(tool)
+            })
+            .count()
+    };
+    // All it says but the lines that name the run.
+    let uncovered = || {
+        project
+            .supercov(&["runs", "latest", "file", "a/a.go"])
+            .stdout()
+            .lines()
+            .filter(|line| !line.contains("Inspect: "))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+    };
+    let first = run();
+    assert_eq!(first.code(), 0, "{}", first.stderr());
+    assert_eq!(kept("link-"), 2);
+    // A newer Go keeps vet's results itself: none are kept for it.
+    let vetted = kept("vet-");
+    let before = uncovered();
+    assert!(before.contains("return -1"), "{before}");
+    // Nothing changed: the same answer, and nothing linked or vetted.
+    assert_eq!(run().code(), 0);
+    assert_eq!((kept("link-"), kept("vet-")), (2, vetted));
+    assert_eq!(uncovered(), before);
+    // One package's test changed: that one is linked again and measured.
+    write("a/a_test.go", &test(-1, -1));
+    assert_eq!(run().code(), 0);
+    assert_eq!(kept("link-"), 3);
+    assert!(!uncovered().contains("return -1"));
+    // A test that now fails fails, and one back as it was passes.
+    write("a/a_test.go", &test(-1, 5));
+    assert_eq!(run().code(), 1);
+    write("a/a_test.go", &test(1, 1));
+    assert_eq!(run().code(), 0);
+    assert_eq!(uncovered(), before);
+    // What vet finds is printed by every run.
+    write(
+        "a/a_test.go",
+        "package a\n\nimport \"testing\"\n\nfunc TestSign(t *testing.T) {\n\tt.Logf(\"%d\", \"one\")\n}\n",
+    );
+    for _ in 0..2 {
+        let found = run();
+        assert_eq!(found.code(), 1);
+        let said = format!("{}{}", found.stdout(), found.stderr());
+        assert!(said.contains("Logf format %d"), "{said}");
+    }
+}
+
 /// Go's flags reach `go test` through GOFLAGS, so a suite started from a
 /// Makefile is measured, and a command that is not `go test` is left as
 /// written instead of being handed `-count=1`.
@@ -21448,7 +21534,7 @@ fn a_go_run_whose_own_step_fails_says_so() {
             "fs.open@1",
             "fs.read_dir@3",
             "fs.read_dir@9",
-            "fs.read_dir@13",
+            "fs.read_dir@14",
             "fs.create_dir_all@15",
             // The project's Go listed again as the run prepares it.
             "fs.read_dir#go-project.walk@2 => go-project.walk",
