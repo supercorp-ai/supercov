@@ -139,15 +139,10 @@ const (
 )
 
 var (
-	// The array instrumented packages store into. Its contents are reset at
-	// every test boundary; the header never changes after Reserve, so a probe
-	// running on a leaked goroutine cannot see a torn slice.
-	hits    []uint32
 	global  []uint32
 	records []testRecord
 	current int
 	widths  []uint8
-	size    int
 	mu      sync.Mutex
 	// Tests currently between EnterTest and its returned closure. More than
 	// one means the shared probe array has two owners and neither can be
@@ -165,15 +160,22 @@ var (
 	flushComplained bool
 )
 
-// Arm records how many conditions each decision has. The probe array is
-// already in place by then: packages reserve it as they initialise.
+// Hits is the array every probe stores into, reset at each test boundary.
+//
+// This is the shape Go's own cover tool and JaCoCo both settled on: a probe is
+// a single store into an array the code already holds, not a call that has to
+// find the array first. Its size is a constant, so `Hits[5] = 2` is one move
+// with no bounds check and no path that panics: the compiler has that much
+// less to compile in every function a suite's packages have.
+var Hits [size]uint32
+
+// Arm records how many probes the module has and how many conditions each
+// decision has. Probes that fired before it are in the array already.
 func Arm(count int, conditions []uint8) {
 	mu.Lock()
 	defer mu.Unlock()
-	if hits == nil {
-		hits = make([]uint32, count)
+	if global == nil {
 		global = make([]uint32, count)
-		size = count
 	}
 	widths = conditions
 	states = make([]decisionState, len(conditions))
@@ -383,7 +385,8 @@ func harvest() {
 	if !overlapped && current >= 0 && current < len(records) {
 		into = &records[current]
 	}
-	for index, value := range hits {
+	for index := range global {
+		value := Hits[index]
 		// The plain read is the filter and costs what it always did. Only a
 		// slot that actually holds something is swapped, so the atomic is paid
 		// per line that ran rather than per line that exists.
@@ -402,7 +405,7 @@ func harvest() {
 		// A swap cannot lose: it returns either the value the probe stored or
 		// the one before it, and in the second case the slot is left set and
 		// the next sweep takes it.
-		value = atomic.SwapUint32(&hits[index], 0)
+		value = atomic.SwapUint32(&Hits[index], 0)
 		if value == 0 {
 			continue
 		}
@@ -453,33 +456,10 @@ func including(keys []uint64, key uint64) []uint64 {
 	return append(keys, key)
 }
 
-// Reserve hands every instrumented package the one array their probes store
-// into, allocating it on the first call.
-//
-// This is the shape Go's own cover tool and JaCoCo both settled on, and for
-// the same reason: a probe should be a single store into an array the code
-// already holds, not a call that has to find the array first. `hits[5] = 2`
-// compiles to one move; reaching the same word through a function means a
-// global load and a bounds check before anything is written.
-//
-// Package-level variables initialise in dependency order, so this package's
-// own init has run before any generated `var _ = supercov.Reserve(...)`.
-func Reserve(count int) []uint32 {
-	mu.Lock()
-	defer mu.Unlock()
-	if hits == nil {
-		hits = make([]uint32, count)
-		global = make([]uint32, count)
-		size = count
-	}
-	return hits
-}
-
-// P records that a point was reached, for callers that hold no array — the
-// generated harness rather than generated probes.
+// P records that a point was reached, for the generated harness.
 func P(id uint32) {
-	if int(id) < len(hits) {
-		hits[id] = 2
+	if int(id) < len(Hits) {
+		Hits[id] = 2
 	}
 }
 
@@ -522,11 +502,11 @@ func C(id uint32, index uint8, value bool) bool {
 // compiler inlines it into the caller.
 func B(whenTrue, whenFalse uint32, value bool) bool {
 	if value {
-		if int(whenTrue) < len(hits) {
-			hits[whenTrue] = 2
+		if int(whenTrue) < len(Hits) {
+			Hits[whenTrue] = 2
 		}
-	} else if int(whenFalse) < len(hits) {
-		hits[whenFalse] = 2
+	} else if int(whenFalse) < len(Hits) {
+		Hits[whenFalse] = 2
 	}
 	return value
 }
@@ -536,16 +516,16 @@ func B(whenTrue, whenFalse uint32, value bool) bool {
 // of it is stored. Its counterpart is F, and a condition that ends its
 // decision either way is a B of its two ends.
 func T(end uint32, value bool) bool {
-	if value && int(end) < len(hits) {
-		hits[end] = 2
+	if value && int(end) < len(Hits) {
+		Hits[end] = 2
 	}
 	return value
 }
 
 // F records an end a condition gives by being false: `a` in `a && b`.
 func F(end uint32, value bool) bool {
-	if !value && int(end) < len(hits) {
-		hits[end] = 2
+	if !value && int(end) < len(Hits) {
+		Hits[end] = 2
 	}
 	return value
 }
@@ -559,11 +539,11 @@ func F(end uint32, value bool) bool {
 // instrumented tight loop in exactly that second call.
 func BD(whenTrue, whenFalse, id uint32, value bool) bool {
 	if value {
-		if int(whenTrue) < len(hits) {
-			hits[whenTrue] = 2
+		if int(whenTrue) < len(Hits) {
+			Hits[whenTrue] = 2
 		}
-	} else if int(whenFalse) < len(hits) {
-		hits[whenFalse] = 2
+	} else if int(whenFalse) < len(Hits) {
+		Hits[whenFalse] = 2
 	}
 	if uint(id) >= uint(len(states)) {
 		return value
@@ -779,7 +759,7 @@ const serverWindow = 5 * time.Millisecond
 //
 // Called from a generated init in the program's main package. A probe in a
 // dependency's init may run before it; decision probes ignore an unarmed
-// runtime, and point probes store into the array Reserve already made.
+// runtime, and point probes store into the array, which is there from the start.
 func Serve(count int, conditions []uint8) {
 	Arm(count, conditions)
 	directory := os.Getenv(ServerEvidenceEnv)

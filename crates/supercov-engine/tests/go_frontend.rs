@@ -11,7 +11,7 @@ use std::process::Command;
 
 use supercov_engine::go_instrumenter::{RUNTIME_IMPORT, build_go_obligations, rewrite};
 use supercov_engine::go_test_harness::{
-    instrument_test_file, probe_array_file, synthesized_harness,
+    instrument_test_file, probe_size_file, synthesized_harness,
 };
 use supercov_engine::owned_evidence::{
     OwnedRunInputs, OwnedTestOutcome, build_frontend_run, go_coverage_model, go_declaration,
@@ -212,11 +212,7 @@ fn instrumented_go_compiles_and_reports_what_actually_ran() {
     let local = "example.com/probe/supercov";
     let instrumented = rewrite(SOURCE, &obligations.edits).replace(RUNTIME_IMPORT, local);
     write(&root, "classify.go", &instrumented);
-    write(
-        &root,
-        "supercov_probes.go",
-        &probe_array_file("main", "__supercov", local, 256),
-    );
+    write(&root, "supercov/size.go", &probe_size_file(256));
 
     // The test file goes in as the author wrote it and comes out bound to its
     // evidence, which is the whole point of the harness generator.
@@ -581,11 +577,7 @@ fn go_s_own_scoping_survives_instrumentation() {
         "shapes.go",
         &rewrite(SHAPES, &obligations.edits).replace(RUNTIME_IMPORT, local),
     );
-    write(
-        &root,
-        "supercov_probes.go",
-        &probe_array_file("p", "__supercov", local, 512),
-    );
+    write(&root, "supercov/size.go", &probe_size_file(512));
 
     // Each of these is a shape where wrapping could plausibly have gone wrong.
     let measured = |kind: &str| {
@@ -779,11 +771,7 @@ func itoa(n int) string {
     assert_eq!(selects[1].alternatives.len(), 2, "one case and a default");
 
     write(&root, "main.go", &instrumented);
-    write(
-        &root,
-        "supercov_probes.go",
-        &probe_array_file("main", "__supercov", local, 256),
-    );
+    write(&root, "supercov/size.go", &probe_size_file(256));
     let run = Command::new(&go)
         .args(["run", "."])
         .current_dir(&root)

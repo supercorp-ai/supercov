@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use supercov_engine::go_instrumenter::{RUNTIME_IMPORT, build_go_obligations, rewrite};
-use supercov_engine::go_test_harness::{probe_array_file, synthesized_harness};
+use supercov_engine::go_test_harness::{probe_size_file, synthesized_harness};
 
 mod common;
 
@@ -123,8 +123,8 @@ fn measure(go: &Path, label: &str, source: &str, bench_source: &str) -> (f64, f6
     );
     write(
         &instrumented,
-        "supercov_probes.go",
-        &probe_array_file("main", "__supercov", local, obligations.probes.len() + 1),
+        "supercov/size.go",
+        &probe_size_file(obligations.probes.len() + 1),
     );
     write(&instrumented, "bench_test.go", bench_source);
     write(

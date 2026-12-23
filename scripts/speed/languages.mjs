@@ -284,6 +284,21 @@ if (diagnose) {
   const diag = join(output, 'diag');
   mkdirSync(diag, { recursive: true });
   const workspace = join(dir, '.supercov', 'workspaces', 'workspace', `project-${diagnose.label}`);
+  if (name.startsWith('go-') && project.edit) {
+    // Every step of the build after an edit, with its times, for each
+    // variant; and each wait for the disk in an unchanged run.
+    const [file, added] = project.edit;
+    const commands = [['plain', plainDir, project.test], ['native', native, project.native], [diagnose.label, dir, `${diagnose.path} -- ${project.test}`]];
+    for (const [label, at, command] of commands.filter(([, at]) => at)) {
+      const text = readFileSync(join(at, file), 'utf8');
+      writeFileSync(join(at, file), text + added(1000));
+      shell(at, command.replace('go test', `go test -debug-actiongraph=${join(diag, `actions-${label}.json`)}`), `diag-go-actions-${label}`, true);
+      writeFileSync(join(at, file), text);
+    }
+    for (const attempt of [1, 2, 3, 4, 5]) {
+      shell(dir, `strace -f -tt -T -y -e trace=fsync,fdatasync,syncfs,sync_file_range,rename,renameat,renameat2 -o ${join(diag, `disk-${attempt}.txt`)} ${diagnose.path} -- ${project.test}`, `diag-go-disk-${attempt}`, true);
+    }
+  }
   if (name.startsWith('go-')) {
     // The instrumented copy run by plain go: build reuse and probe cost apart
     // from Supercov's own phases.

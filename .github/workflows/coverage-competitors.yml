@@ -19,8 +19,17 @@ on:
         description: "Timed rounds of each project"
         required: false
         default: "3"
+      diagnose:
+        description: "1 also records where the measured run's time goes"
+        required: false
+        default: ""
       supercov_ref:
         description: "The revision Supercov is built from (default: the one dispatched)"
+        required: false
+        default: ""
+
+      before_ref:
+        description: "A second revision, measured in turn on the same machines as `before`"
         required: false
         default: ""
 
@@ -48,11 +57,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: coverage-competitors
-      - run: cargo build --locked --profile measure --bin supercov
+      - run: |
+          cargo build --locked --profile measure --bin supercov
+          mkdir -p binaries
+          cp target/measure/supercov binaries/supercov
+      - if: inputs.before_ref != ''
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.before_ref }}
+          path: before
+          persist-credentials: false
+      - if: inputs.before_ref != ''
+        working-directory: before
+        run: |
+          CARGO_TARGET_DIR=../target cargo build --locked --profile measure --bin supercov
+          cp ../target/measure/supercov ../binaries/before
       - uses: actions/upload-artifact@v4
         with:
           name: supercov
-          path: target/measure/supercov
+          path: binaries
           retention-days: 3
 
   plan:
@@ -118,11 +141,13 @@ jobs:
           SPEED_PROJECT: ${{ matrix.project }}
           SPEED_NATIVE: "1"
           SPEED_ROUNDS: ${{ inputs.rounds || '3' }}
+          SPEED_DIAGNOSE: ${{ inputs.diagnose }}
           SPEED_OUTPUT: ${{ runner.temp }}/results
-          SUPERCOV_BINARIES: supercov=${{ runner.temp }}/bin/supercov
+          SUPERCOV_BINARIES: ${{ inputs.before_ref != '' && format('before={0}/bin/before,', runner.temp) || '' }}supercov=${{ runner.temp }}/bin/supercov
         run: |
-          chmod +x "$RUNNER_TEMP/bin/supercov"
+          chmod +x "$RUNNER_TEMP"/bin/*
           nproc
+          if [ "$SPEED_DIAGNOSE" = 1 ]; then sudo apt-get install -y -qq strace > /dev/null; fi
           node scripts/speed/languages.mjs
       - if: always()
         uses: actions/upload-artifact@v4
