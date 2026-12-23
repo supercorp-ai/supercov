@@ -657,6 +657,33 @@ impl<'a> Collector<'a> {
         self.edits.push(GoEdit { at, rank, text });
     }
 
+    /// The outcome of an `if` with one condition, stored by the arm it
+    /// chooses: the arms are there already, and wrapping the condition made
+    /// the compiler inline a call with two more. One without an else gets one
+    /// that only stores. Not for an `else if`, which has no arm of its own to
+    /// store in, nor where the conditions say more than the outcome.
+    fn store_in_arms(&mut self, node: Node, arms: &[u64], decision: Observed) -> bool {
+        let alternative = node.child_by_field_name("alternative");
+        if decision != Observed::Outcome
+            || alternative.is_some_and(|alternative| alternative.kind() != "block")
+        {
+            return false;
+        }
+        let alias = self.alias;
+        let store = |arm: u64| format!("{alias}.{HITS_VARIABLE}[{arm}] = 2");
+        let body = field(node, "consequence");
+        self.edit(body.start_byte() + 1, 5, format!("{}; ", store(arms[0])));
+        let (at, otherwise) = match alternative {
+            Some(alternative) => (
+                alternative.start_byte() + 1,
+                format!("{}; ", store(arms[1])),
+            ),
+            None => (body.end_byte(), format!(" else {{ {} }}", store(arms[1]))),
+        };
+        self.edit(at, 5, otherwise);
+        true
+    }
+
     /// Insert a statement-position call. Go allows `a(); b()` on one line, so a
     /// probe never changes which line a statement reports as its own.
     fn call_before(&mut self, at: usize, call: String) {
@@ -1008,14 +1035,14 @@ impl<'a> Collector<'a> {
                 let bare = unparenthesized(condition);
                 self.conditions.insert((bare.start_byte(), bare.end_byte()));
                 // An `if` without an else still has two outcomes: the body
-                // ran, or control passed it by. Wrapping the condition
-                // records the arm that was *not* taken by never setting its
-                // bit, which is what makes an untested guard visible.
+                // ran, or control passed it by.
                 let probes = self.add_branch(node, "if", &["true", "false"]);
                 let decision = self.add_decision(condition, "if", &probes);
-                let (open, close) = branch_wrapper(&alias, &probes, decision);
-                self.edit(condition.start_byte(), 5, open);
-                self.edit(condition.end_byte(), 5, close.to_owned());
+                if !self.store_in_arms(node, &probes, decision) {
+                    let (open, close) = branch_wrapper(&alias, &probes, decision);
+                    self.edit(condition.start_byte(), 5, open);
+                    self.edit(condition.end_byte(), 5, close.to_owned());
+                }
             }
             "for_statement" => {
                 // A `for` with a condition branches on it. A `range` loop and a
@@ -2490,7 +2517,8 @@ mod strong_tests {
         // Inside the branch's wrapper and the condition's, the operator a
         // comma between the operands.
         assert!(
-            plain.contains("rt.B(2, 3, bool((rt.Cmp(5, 0, a, b) == true)))"),
+            plain.contains("if (rt.Cmp(5, 0, a, b) == true) {rt.Hits[2] = 2; ")
+                && plain.contains("} else { rt.Hits[3] = 2 }"),
             "{plain}"
         );
         assert!(
@@ -3146,15 +3174,28 @@ func classify(a int, b bool) string {
     }
 
     #[test]
-    fn a_single_condition_branch_uses_the_wrapper_that_inlines() {
+    fn a_single_condition_branch_is_stored_by_the_arm_it_takes() {
         // Most branches in real code have one operand and no independence
-        // obligation. They take the form with no decision argument, which is
-        // the one small enough for the Go compiler to inline.
-        let out = rewritten(
+        // obligation: no call, only a store in each arm.
+        let plain = |source: &str| {
+            rewritten(source)
+                .split("/*line ")
+                .map(|part| part.split_once("*/").map_or(part, |(_, rest)| rest))
+                .collect::<String>()
+        };
+        let out = plain(
             "package main\nfunc f(a int) bool {\n\tif a > 10 {\n\t\treturn true\n\t}\n\treturn false\n}\n",
         );
-        assert!(out.contains(".B("), "{out}");
-        assert!(!out.contains(".BD("), "no decision here to close:\n{out}");
+        assert!(out.contains("if a > 10 {__supercov.Hits["), "{out}");
+        assert!(out.contains("} else { __supercov.Hits["), "{out}");
+        assert!(!out.contains(".B"), "{out}");
+        // An else stores in its own block; an `else if` keeps the wrapper.
+        let out = plain(
+            "package main\nfunc f(a, b bool) int {\n\tif a {\n\t\treturn 1\n\t} else if b {\n\t\treturn 2\n\t} else {\n\t\treturn 3\n\t}\n}\n",
+        );
+        assert!(out.contains("if __supercov.B("), "{out}");
+        assert!(out.contains("else if b {__supercov.Hits["), "{out}");
+        assert!(out.contains("else {__supercov.Hits["), "{out}");
     }
 
     #[test]
@@ -3828,7 +3869,7 @@ func classify(a int, b bool) string {
             rewritten.starts_with("package m; import rt "),
             "{rewritten}"
         );
-        assert!(rewritten.contains("if rt.B("), "{rewritten}");
+        assert!(rewritten.contains("} else { rt.Hits["), "{rewritten}");
         // Before generics the value is declared once for the file instead.
         let declared = build(false);
         assert!(declared.manifest.decisions.is_empty());
