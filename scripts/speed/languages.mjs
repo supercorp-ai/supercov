@@ -24,32 +24,47 @@ const reports = {
   jvm: { file: 'target/site/jacoco/jacoco.csv', covered: /^(?:[^,\n]*,){4}[1-9]/m },
 };
 
+// A function of its own appended to one source file (`edit`), another each
+// round: an edit that compiles anywhere and that no test reaches.
+const edits = {
+  rust: (round) => `\n#[allow(dead_code)]\nfn supercov_edited() -> u32 {\n    ${round}\n}\n`,
+  python: (round) => `\n\ndef supercov_edited():\n    return ${round}\n`,
+  go: (round) => `\nfunc supercovEdited() int { return ${round} }\n`,
+  ruby: (round) => `\nmodule SupercovEdited\n  def self.value\n    ${round}\n  end\nend\n`,
+  jvm: (round) => `\nfinal class SupercovEdited {\n  static int value() {\n    return ${round};\n  }\n}\n`,
+};
+
 const projects = {
   'rust-semver': {
+    edit: 'src/lib.rs',
     native: 'cargo llvm-cov',
     compared: 'cargo test --tests',
     repo: 'https://github.com/dtolnay/semver', ref: '1.0.23',
     test: 'cargo test',
   },
   'rust-ripgrep': {
+    edit: 'crates/core/main.rs',
     native: 'cargo llvm-cov --workspace',
     compared: 'cargo test --workspace --tests',
     repo: 'https://github.com/BurntSushi/ripgrep', ref: '14.1.1',
     test: 'cargo test --workspace',
   },
   'rust-bytes': {
+    edit: 'src/bytes.rs',
     native: 'cargo llvm-cov',
     compared: 'cargo test --tests',
     repo: 'https://github.com/tokio-rs/bytes', ref: 'v1.7.2',
     test: 'cargo test',
   },
   'rust-serde-json': {
+    edit: 'src/value/mod.rs',
     native: 'cargo llvm-cov',
     compared: 'cargo test --tests',
     repo: 'https://github.com/serde-rs/json', ref: 'v1.0.128',
     test: 'cargo test',
   },
   'python-click': {
+    edit: 'src/click/utils.py',
     native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=click --cov-branch',
     nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
     repo: 'https://github.com/pallets/click', ref: '8.1.7',
@@ -57,6 +72,7 @@ const projects = {
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
   },
   'python-h11': {
+    edit: 'h11/_util.py',
     native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=h11 --cov-branch',
     nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
     repo: 'https://github.com/python-hyper/h11', ref: 'v0.14.0',
@@ -64,20 +80,21 @@ const projects = {
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
   },
   'go-cobra': {
+    edit: 'command.go',
     native: 'go test -count=1 -coverprofile=cover.out ./...',
     repo: 'https://github.com/spf13/cobra', ref: 'v1.8.1',
-    edit: ['command.go', (round) => `\nfunc supercovEdited() int { return ${round} }\n`],
     setup: 'go mod download',
     test: 'go test -count=1 ./...',
   },
   'go-gin': {
+    edit: 'binding/binding.go',
     native: 'go test -count=1 -coverprofile=cover.out ./...',
     repo: 'https://github.com/gin-gonic/gin', ref: 'v1.10.0',
-    edit: ['binding/binding.go', (round) => `\nfunc supercovEdited() int { return ${round} }\n`],
     setup: 'go mod download',
     test: 'go test -count=1 ./...',
   },
   'ruby-rack': {
+    edit: 'lib/rack/utils.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
     nativeSetup: '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "bundler/setup"\\nrequire "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb',
     repo: 'https://github.com/rack/rack', ref: 'v3.1.8',
@@ -85,6 +102,7 @@ const projects = {
     test: 'bundle exec rake test TESTOPTS=--seed=1',
   },
   'python-jinja': {
+    edit: 'src/jinja2/utils.py',
     native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=jinja2 --cov-branch',
     nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
     repo: 'https://github.com/pallets/jinja', ref: '3.1.4',
@@ -92,6 +110,7 @@ const projects = {
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
   },
   'ruby-liquid': {
+    edit: 'lib/liquid/utils.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake base_test TESTOPTS=--seed=1',
     nativeSetup: '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "bundler/setup"\\nrequire "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb',
     repo: 'https://github.com/Shopify/liquid', ref: 'v5.5.0',
@@ -99,6 +118,7 @@ const projects = {
     test: 'bundle exec rake base_test TESTOPTS=--seed=1',
   },
   'jvm-gson': {
+    edit: 'gson/src/main/java/com/google/gson/internal/Primitives.java',
     // Surefire's `argLine` in its POM replaces the one JaCoCo sets, so its
     // agent never started: `@{argLine}` is how a project keeps both.
     nativeSetup: "sed -i 's|<argLine>--illegal-access=deny</argLine>|<argLine>@{argLine} --illegal-access=deny</argLine>|' gson/pom.xml && grep -q '@{argLine}' gson/pom.xml",
@@ -109,6 +129,7 @@ const projects = {
     test: 'mvn -q -B test -pl gson',
   },
   'jvm-commons-cli': {
+    edit: 'src/main/java/org/apache/commons/cli/Util.java',
     // Its parent POM runs JaCoCo 0.8.12 in the test phase: plain skips it.
     native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip test org.jacoco:jacoco-maven-plugin:0.8.12:report',
     repo: 'https://github.com/apache/commons-cli', ref: 'rel/commons-cli-1.9.0',
@@ -268,7 +289,8 @@ for (let round = 0; round < rounds; round += 1) {
 // Right after an edit of one source file, where the project names one: each
 // round's edit is another, so nothing kept from an earlier round fits.
 if (project.edit) {
-  const [file, added] = project.edit;
+  const file = project.edit;
+  const added = edits[name.split('-')[0]];
   const originals = new Map([plainDir, native, ...Object.values(dirs)].filter(Boolean).map((dir) => [dir, readFileSync(join(dir, file), 'utf8')]));
   for (let round = 0; round < rounds; round += 1) {
     for (const [dir, text] of originals) writeFileSync(join(dir, file), text + added(round));
@@ -287,11 +309,11 @@ if (diagnose) {
   if (name.startsWith('go-') && project.edit) {
     // Every step of the build after an edit, with its times, for each
     // variant; and each wait for the disk in an unchanged run.
-    const [file, added] = project.edit;
+    const file = project.edit;
     const commands = [['plain', plainDir, project.test], ['native', native, project.native], [diagnose.label, dir, `${diagnose.path} -- ${project.test}`]];
     for (const [label, at, command] of commands.filter(([, at]) => at)) {
       const text = readFileSync(join(at, file), 'utf8');
-      writeFileSync(join(at, file), text + added(1000));
+      writeFileSync(join(at, file), text + edits.go(1000));
       shell(at, command.replace('go test', `go test -debug-actiongraph=${join(diag, `actions-${label}.json`)}`), `diag-go-actions-${label}`, true);
       writeFileSync(join(at, file), text);
     }
