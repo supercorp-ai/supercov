@@ -153,6 +153,10 @@ impl Inputs {
     /// took a third of Supercov's processor time, from the cores its tests
     /// were compiling on.
     pub fn manifest_kept(&self, root: &Path) -> InputManifest {
+        crate::fault::aside(|| self.manifest_kept_in(root))
+    }
+
+    fn manifest_kept_in(&self, root: &Path) -> InputManifest {
         let kept = root.join(format!(".supercov/cache/source-units-{}", self.language));
         // fault-site: source-manifest.read-kept
         let known = crate::rust_build_cache::read_checked(root, &kept)
