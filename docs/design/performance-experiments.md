@@ -73,6 +73,10 @@ Where the time goes:
 | Go: an `if` with one condition stored by its arms instead of through an inlined call | 15 rounds on one machine: cobra after an edit 1.423 → 1.409 s, gin 2.234 → 2.239; unchanged runs the same | Dropped |
 | Go: what the probes cost the compiler, one part removed at a time (13 builds each on Actions) | cobra 220 ms, plain 163: branch and condition calls 23, stores 14, line marks 4; gin 301, plain 234: 36, 10, 7. Perfect probes would save about 40 ms a build of a 300 ms gap after an edit | Measured |
 | Go: tools started through Supercov only where nothing changed; no debug information compiled | `go test` after an edit, 15 rounds on one machine: cobra 1.653 → 1.539 s without the wrapper → 1.478 s without debug information (`-coverprofile` 1.425), gin 2.540 → 2.363 → 2.264 (2.343). The first repeat after an edit links again (cobra 0.42 → 0.55 s), later ones do not | Kept |
+| tree-sitter allocating with mimalloc, the old copy deleted beside the tests, unchanged files' declarations kept (#869) | after an edit that adds an `if`: cobra 1,960 → 1,919 ms, gin 3,104 → 3,040 | Kept |
+| A Go file keeps its probe numbers and instrumented code between runs (#870) | the same edit: gin 3,040 → 2,830 ms (native 2,832), cobra 1,919 → 1,918 (native 1,753) | Kept |
+| Instrumenting Go sources beside the copy instead of after it | cobra 1,290 → 1,291 ms, gin 1,921 → 1,915 | Dropped |
+| What Go's compiler pays for the probes: cobra's package, then with its tests | plain 178 and 613 ms, measured 230 and 699, `go build -cover` 249 and 702; without condition wrappers 204 and 663, without `/*line*/` 223 and 688 | Measured |
 | The project's copy swapped in without syncing its directories | cobra on Actions, 40 rounds: with another process writing to the disk 1.243 → 1.060 s (`go test -cover` 0.847); on a quiet disk the same. With no sync at all, saving the run included, 0.854 s | Kept; saving the run still syncs |
 | Fixed evidence path, so Go's build cache reuses test packages (#362) | gin 3.5× → 1.84×, cobra 3.5× → 2.25×; test command 2.27 → 1.07 s | Kept |
 
@@ -137,10 +141,6 @@ On small suites (jinja, cobra, rack) this fixed cost is what keeps Go, Python an
 | Go timeouts: parallel second attempts, or a lower hit limit | Timeouts are most of Go test time (uuid 18.4 of 20.1 s), but either changes what counts as a timeout | Not done (inexact) |
 | Go mutants longest-first across workers | Exact but small | Not done |
 | Trivial compiler equivalence beyond JS | A Go compile per mutant costs about as much as a test run; Python AST equality catches little | Not done (low value) |
-| tree-sitter allocating with mimalloc, the old copy deleted beside the tests, unchanged files' declarations kept (#869) | after an edit that adds an `if`: cobra 1,960 → 1,919 ms, gin 3,104 → 3,040 | Kept |
-| A Go file keeps its probe numbers and instrumented code between runs (#870) | the same edit: gin 3,040 → 2,830 ms (native 2,832), cobra 1,919 → 1,918 (native 1,753) | Kept |
-| Instrumenting Go sources beside the copy instead of after it | cobra 1,290 → 1,291 ms, gin 1,921 → 1,915 | Dropped |
-| What Go's compiler pays for the probes: cobra's package, then with its tests | plain 178 and 613 ms, measured 230 and 699, `go build -cover` 249 and 702; without condition wrappers 204 and 663, without `/*line*/` 223 and 688 | Measured |
 
 ### JavaScript
 
