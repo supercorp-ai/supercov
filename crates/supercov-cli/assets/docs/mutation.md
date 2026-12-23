@@ -1106,23 +1106,26 @@ mutant joined by file, line, mutator and PIT's description (`supercov runs
 latest mutants pit`): PIT as a team runs it (each mutant until its first
 kill) and Supercov's measured run and strong pass, over the same source
 files, each project whole in one job, on GitHub's `ubuntu-latest` (4 vCPUs),
-4 PIT threads and 4 JVMs for the strong pass, 2026-12-22
-(`.github/workflows/mutation-jvm.yml`). Times are in seconds, from one run;
-the same project varies by a fifth or more between runs.
+4 PIT threads and 4 JVMs for the strong pass, 2026-12-23
+(`.github/workflows/mutation-jvm.yml`). Each tool ran once untimed first, so
+neither's downloads count. Times are in seconds, from one run. The runners
+differ, and the same project varies by up to half between runs: two more runs
+took 295 and 299 s on kotlinpoet, and 52 and 46 s on commons-csv.
 
 | Project | Shape | PIT mutants | Supercov mutants | Joined | Agree | Soundness violations | PIT | Supercov (measured + strong) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| commons-cli 1.9.0 | Java, JUnit 5, Maven | 882 | 882 | 881 | 881 | 0 | 114 | 44 (18 + 27) |
-| commons-csv 1.12.0 | Java, JUnit 5, Maven | 720 | 719 | 717 | 717 | 0 | 120 | 75 (34 + 42) |
-| typetools 0.6.3 | Java, TestNG, Maven | 216 | 216 | 216 | 213 | 3 | 17 | 34 (18 + 16) |
-| java-diff-utils 4.12 | Java, JUnit 5, Maven, multi-module | 922 | 916 | 915 | 914 | 1 | 530 | 282 (33 + 249) |
-| Apache Ant 1.10.15 `util` | Java, JUnit 4 under Ant's `<junit>` | 2,083 | 2,056 | 2,039 | 2,032 | 7 | 87 | 84 (25 + 58) |
-| picnic 0.5.0 | Kotlin, JUnit 4, Gradle | 630 | 333 | 322 | 321 | 1 | 52 | 64 (31 + 33) |
-| kotlinpoet 1.14.2 | Kotlin, JUnit 4, Gradle | 2,172 | 1,188 | 1,167 | 1,163 | 4 | 654 | 344 (69 + 274) |
-| aedile 3.0.4 | Kotlin, Kotest, Gradle | — | 28 | — | — | — | — | 229 (146 + 84) |
+| commons-cli 1.9.0 | Java, JUnit 5, Maven | 882 | 882 | 881 | 881 | 0 | 84 | 26 (6 + 20) |
+| commons-csv 1.12.0 | Java, JUnit 5, Maven | 720 | 719 | 717 | 717 | 0 | 99 | 86 (15 + 71) |
+| typetools 0.6.3 | Java, TestNG, Maven | 216 | 216 | 216 | 213 | 3 | 12 | 18 (7 + 11) |
+| java-diff-utils 4.12 | Java, JUnit 5, Maven, multi-module | 922 | 916 | 915 | 914 | 1 | 656 | 320 (30 + 289) |
+| Apache Ant 1.10.15 `util` | Java, JUnit 4 under Ant's `<junit>` | 2,083 | 2,056 | 2,039 | 2,032 | 7 | 84 | 83 (24 + 59) |
+| picnic 0.5.0 | Kotlin, JUnit 4, Gradle | 630 | 333 | 322 | 321 | 1 | 38 | 49 (20 + 29) |
+| kotlinpoet 1.14.2 | Kotlin, JUnit 4, Gradle | 2,172 | 1,188 | 1,167 | 1,163 | 4 | 483 | 453 (73 + 380) |
+| aedile 3.0.4 | Kotlin, Kotest, Gradle | — | 28 | — | — | — | — | 112 (36 + 76) |
 
-Supercov is slower on typetools and picnic, where about half its time is
-the measured run, before any mutant is tried.
+Supercov is slower on typetools and picnic, where it starts Maven or Gradle
+twice, to measure and to run the mutants, and the mutants themselves take a
+few seconds.
 
 PIT does not run Kotest, so aedile has no join: all 28 of its mutants are
 killed. Every soundness violation was checked, the mutant applied to the

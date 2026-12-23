@@ -49,6 +49,15 @@ if [ -n "$jdk" ] && [ -n "${!jdk_home:-}" ]; then
   export PATH="$JAVA_HOME/bin:$PATH"
 fi
 
+# What a first run downloads (the build tool, plugins, libraries) is neither
+# tool's time: each scenario runs once untimed before, PIT with no class to
+# mutate and Supercov its measured run alone.
+if [ -z "${WARM:-}" ]; then
+  if [ "$scenario" = pit ] || [ "$scenario" = pit-matrix ] || [ "$scenario" = supercov ]; then
+    WARM=1 WORK="$work/warm" "$0" "$project" "$scenario" "$(mktemp -d)" > /dev/null 2>&1 || true
+  fi
+fi
+
 mkdir -p "$work"
 source="$work/$project"
 if [ ! -d "$source" ]; then
@@ -102,6 +111,8 @@ PY
     echo "$class,$class\$*,$file_class,$file_class\$*"
   done | paste -sd, -)"
 fi
+
+[ -n "${WARM:-}" ] && [ "$scenario" != supercov ] && targets="supercov.nothing.to.mutate.*"
 
 copy="$work/$project-$scenario"
 rm -rf "$copy"
@@ -309,6 +320,7 @@ case "$scenario" in
       export MIRROR=1
       command="$(tests_command)"
     done
+    [ -n "${WARM:-}" ] && exit 0
     # shellcheck disable=SC2086
     file_options=()
     for f in "${shard_files[@]}"; do file_options+=(--file "$f"); done

@@ -1,6 +1,8 @@
 package com.supercorp.supercov;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 import org.junit.platform.engine.FilterResult;
@@ -62,7 +64,7 @@ public final class SupercovStrong implements PostDiscoveryFilter, TestExecutionL
 
   /** Runs a test by the unique id its name has in its class's plan. */
   static final class Platform implements SupercovStrongPass.Executor {
-    private final Launcher launcher = LauncherFactory.create();
+    private final Launcher launcher = launcher();
     private final Map<String, Map<String, String>> discovered = new HashMap<>();
 
     @Override
@@ -198,6 +200,103 @@ public final class SupercovStrong implements PostDiscoveryFilter, TestExecutionL
       for (TestIdentifier child : plan.getChildren(identifier)) {
         collect(plan, child, byName);
       }
+    }
+
+    /**
+     * One session's launcher where nothing tells it from a session for each
+     * execution, which reads the service files again each time: only JUnit's
+     * own engines and listeners, and a platform whose sessions keep nothing
+     * (from 1.13 on an extension may store there what another class loader's
+     * would find).
+     */
+    private static Launcher launcher() {
+      try {
+        Class<?> session = Class.forName("org.junit.platform.launcher.LauncherSession");
+        boolean stores = false;
+        for (java.lang.reflect.Method method : session.getMethods()) {
+          stores |= method.getName().equals("getStore");
+        }
+        if (!stores
+            && only("org.junit.platform.engine.TestEngine", "org.junit.")
+            && only("org.junit.platform.launcher.TestExecutionListener", "org.junit.")
+            && only("org.junit.platform.launcher.LauncherDiscoveryListener", "org.junit.")
+            && only("org.junit.platform.launcher.PostDiscoveryFilter", "org.junit.")
+            && only("org.junit.platform.launcher.LauncherSessionListener", null)
+            && only("org.junit.platform.launcher.LauncherInterceptor", null)) {
+          Object opened = LauncherFactory.class.getMethod("openSession").invoke(null);
+          return (Launcher) session.getMethod("getLauncher").invoke(opened);
+        }
+      } catch (Throwable e) {
+        // A platform before 1.8 has no sessions.
+      }
+      return LauncherFactory.create();
+    }
+
+    /** Whether every registered {@code service} is Supercov's or of {@code prefix}. */
+    private static boolean only(String service, String prefix) {
+      Class<?> type;
+      try {
+        type = Class.forName(service);
+      } catch (ClassNotFoundException e) {
+        return true;
+      }
+      for (Object each : java.util.ServiceLoader.load(type, Platform.class.getClassLoader())) {
+        String name = each.getClass().getName();
+        if (!name.startsWith("com.supercorp.supercov.")
+            && (prefix == null || !name.startsWith(prefix))) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    /** A test of JUnit's own engines, selected by its unique id. */
+    @Override
+    public boolean groups(SupercovStrongPass.Test test) {
+      return test.handle instanceof String
+          && (((String) test.handle).startsWith("[engine:junit-jupiter]")
+              || ((String) test.handle).startsWith("[engine:junit-vintage]"));
+    }
+
+    @Override
+    public void executeTogether(
+        List<SupercovStrongPass.Test> tests, final SupercovStrongPass.Group group) {
+      final Map<String, List<SupercovStrongPass.Test>> byId = new HashMap<>();
+      LauncherDiscoveryRequestBuilder request = LauncherDiscoveryRequestBuilder.request();
+      for (SupercovStrongPass.Test test : tests) {
+        String id = (String) test.handle;
+        if (!byId.containsKey(id)) {
+          byId.put(id, new ArrayList<>());
+          request.selectors(DiscoverySelectors.selectUniqueId(id));
+        }
+        byId.get(id).add(test);
+      }
+      launcher.execute(
+          request.build(),
+          new TestExecutionListener() {
+            @Override
+            public void executionStarted(TestIdentifier identifier) {
+              List<SupercovStrongPass.Test> started = byId.get(identifier.getUniqueId());
+              if (started != null) {
+                group.started(started);
+              }
+            }
+
+            @Override
+            public void executionFinished(TestIdentifier identifier, TestExecutionResult result) {
+              boolean passed = result.getStatus() == TestExecutionResult.Status.SUCCESSFUL;
+              List<SupercovStrongPass.Test> finished = byId.get(identifier.getUniqueId());
+              if (finished == null) {
+                if (!passed) {
+                  group.spoil();
+                }
+              } else if (passed) {
+                group.passed(finished);
+              } else {
+                group.notPassed(finished);
+              }
+            }
+          });
     }
 
     @Override
