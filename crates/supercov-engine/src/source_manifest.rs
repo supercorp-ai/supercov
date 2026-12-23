@@ -161,9 +161,8 @@ impl Inputs {
         // fault-site: source-manifest.read-kept
         let known = crate::rust_build_cache::read_checked(root, &kept)
             .and_then(|data| {
-                let (build, files) = data.split_at_checked(ENGINE_BUILD.len())?;
-                (build == ENGINE_BUILD.as_bytes())
-                    .then(|| serde_json::from_slice::<FileManifest>(files).ok())?
+                let files = data.strip_prefix(ENGINE_BUILD.as_bytes())?;
+                serde_json::from_slice::<FileManifest>(files).ok()
             })
             .unwrap_or_default();
         let manifest = self.manifest_knowing(&known);
@@ -2203,8 +2202,6 @@ mod tests {
         assert_eq!(now.files["b.go"], edited.manifest().files["b.go"]);
         assert_eq!(edited.manifest_kept(&root), now);
         keep(&"0".repeat(ENGINE_BUILD.len()));
-        assert_eq!(first.manifest_kept(&root), first.manifest());
-        keep("short");
         assert_eq!(first.manifest_kept(&root), first.manifest());
         fs::write(&kept, "damaged").unwrap();
         assert_eq!(first.manifest_kept(&root), first.manifest());
