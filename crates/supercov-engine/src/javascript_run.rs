@@ -35,7 +35,7 @@ use crate::{
     project_discovery::discover_coverage_project,
     run_store::{RawEvidenceMetadata, RunIntegrity, RunMetadata, RunTimings},
     workspace::{
-        cached_workspace_path, prepare_cached_workspace, prune_cached_workspace_sources,
+        cached_workspace_path, prepare_timed_workspace, prune_cached_workspace_sources,
         sync_command_outputs, workspace_output_baseline,
     },
 };
@@ -794,7 +794,7 @@ fn run_javascript(
 
     let workspace_started = Instant::now();
     let workspace_progress = crate::progress::ProgressLine::start("preparing isolated workspace");
-    let workspace = prepare_cached_workspace(&root, cleanup.lock(), &cached_paths)
+    let (workspace, newest_copied) = prepare_timed_workspace(&root, cleanup.lock(), &cached_paths)
         .map_err(|error| error.to_string())?;
     drop(workspace_progress);
     cleanup.set_workspace(workspace.clone());
@@ -850,7 +850,7 @@ fn run_javascript(
         .as_ref()
         .filter(|cache| cache.images == crate::javascript_frontend::builds_images(&workspace))
     {
-        load_cached_javascript_frontend(&workspace, cache)
+        load_cached_javascript_frontend(&workspace, cache, newest_copied)
     } else {
         prepare_javascript_frontend(&workspace, &project, &collector_id, &frontend_cache_key)
     }
