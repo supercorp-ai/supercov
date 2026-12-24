@@ -392,6 +392,14 @@ pub fn load_cached_javascript_frontend(
                 artifact.cache_file
             )));
         }
+        let destination = workspace.join(&artifact.path);
+        // A file nothing was changed in is there already, as copied from the
+        // project with the time it has there.
+        if fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.file_type().is_file())
+            && fs::read(&destination).is_ok_and(|copied| copied == contents)
+        {
+            return Ok(());
+        }
         // The time it was first written, so a tool that knows a file by its
         // time (ts-jest) finds what it kept for it. Only where that is newer
         // than all that was copied: a build that compares times has to find
@@ -400,7 +408,7 @@ pub fn load_cached_javascript_frontend(
             .and_then(|metadata| metadata.modified())
             .ok()
             .filter(|at| *at > newest_copied);
-        restore_cached_file(&workspace.join(&artifact.path), &contents, at)
+        restore_cached_file(&destination, &contents, at)
     })
     .into_iter()
     .collect::<Result<(), _>>()?;
@@ -2593,6 +2601,10 @@ mod tests {
         prepare_javascript_frontend(workspace, project, "collector", "cache")?;
         let cache = read_javascript_frontend_cache(workspace, "cache")
             .ok_or(JavascriptFrontendError::UnsafeSourcePath("no cache".into()))?;
+        // Each file of a new copy, which none has been restored to.
+        for artifact in &cache.artifacts {
+            std::fs::write(workspace.join(&artifact.path), "as copied").unwrap();
+        }
         load_cached_javascript_frontend(workspace, &cache, UNIX_EPOCH).map(drop)
     }
 
@@ -3857,8 +3869,13 @@ for (const x of [1]) { break; }\n";
                 .set_modified(first)
                 .unwrap();
         }
+        fs::write(workspace.join("src/example.mjs"), &original).unwrap();
         load_cached_javascript_frontend(&workspace, &cache, UNIX_EPOCH).unwrap();
         assert_eq!(modified(&workspace.join("src/example.mjs")), first);
+        // One already there, as a file nothing was changed in is, is left.
+        load_cached_javascript_frontend(&workspace, &cache, first).unwrap();
+        assert_eq!(modified(&workspace.join("src/example.mjs")), first);
+        fs::write(workspace.join("src/example.mjs"), &original).unwrap();
         load_cached_javascript_frontend(&workspace, &cache, first).unwrap();
         assert!(modified(&workspace.join("src/example.mjs")) > first);
         // A cache of nothing restores nothing, and a manifest that is no
