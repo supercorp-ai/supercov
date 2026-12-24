@@ -5,9 +5,14 @@ import vm from "node:vm";
 import { beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, withStackRoom, } from "./runtime.mjs";
 import { callerLocation, registrationLocation, runnerExecutionScope, runnerTestId, stackAsWritten, writeRunnerEvidence, } from "./runnerEvidence.mjs";
 import { strongJob } from "./strongJob.mjs";
-import { ownCrypto } from "./atomic.mjs";
-// Before a test can replace one of its functions.
-ownCrypto();
+
+// Milliseconds, by a clock taken before a test can replace it. Reading the
+// global `performance` would load all of `node:perf_hooks` in every process.
+const { hrtime } = process;
+function clock() {
+    const [seconds, nanoseconds] = hrtime();
+    return seconds * 1e3 + nanoseconds / 1e6;
+}
 function callbackIndex(args) {
     for (let index = args.length - 1; index >= 0; index -= 1)
         if (typeof args[index] === "function")
@@ -202,7 +207,7 @@ function wrappedRegistration(original, parentTestId, forcedStatus) {
             // How long the test took, its t.after callbacks included: a
             // strong pass orders a mutant's test files and sets its limits
             // by it, and took every node:test test for 1 s without it.
-            const begun = performance.now();
+            const begun = clock();
             // A todo test runs, and stays todo whether its body passes or fails.
             let status = marked ?? "passed";
             const job = strongJob();
@@ -241,7 +246,7 @@ function wrappedRegistration(original, parentTestId, forcedStatus) {
                     return;
                 emitted = true;
                 const flushedServerEvidence = flushBufferedServerEvidence(scope, Boolean(evidenceDirectory));
-                writeRunnerEvidence(identity, nextStatus, scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushedServerEvidence, false, performance.now() - begun);
+                writeRunnerEvidence(identity, nextStatus, scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushedServerEvidence, false, clock() - begun);
             };
             const finishBody = () => {
                 // User t.after callbacks run after the body. Register last so

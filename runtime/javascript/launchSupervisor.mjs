@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, statSync } from "node:fs";
 import Module, { syncBuiltinESMExports } from "node:module";
 import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { instanceToken, ownCrypto } from "./atomic.mjs";
+import { instanceToken, sha256Hex } from "./atomic.mjs";
 // A child re-injected with the preload alone has its children's V8 coverage
 // read through the copies too: the hook patches once a process.
 import "./v8CoverageHook.cjs";
@@ -109,7 +109,7 @@ function safeArgument(value) {
         return value;
     return {
         bytes: Buffer.byteLength(value),
-        sha256: ownCrypto().createHash("sha256").update(value).digest("hex"),
+        sha256: sha256Hex(value),
     };
 }
 function commandSummary(argv) {

@@ -7,8 +7,7 @@ import vm from "node:vm";
 
 // Every process of a command loads this file, and Node's cryptography takes
 // about three milliseconds to load, so a process that needs none has none.
-// The functions are kept as they are when first asked for: what runs a
-// project's tests asks as it loads, before a test can replace one.
+// The functions are kept as they are when first asked for.
 let crypto;
 export function ownCrypto() {
     if (!crypto) {
@@ -30,6 +29,70 @@ export function instanceToken(clone = false) {
         ? ownCrypto().randomBytes(3).toString("hex")
         : Math.floor(random() * 16777216).toString(16);
     return `${drawn}${process.hrtime.bigint().toString(36).slice(-5)}`;
+}
+let named = 0;
+/**
+ * A name no other writer has: this process's randomness and time, and a count
+ * of its own. A clone, which shares the first, is told apart as above.
+ */
+function uniqueName(clone = false) {
+    return `${instanceToken(clone)}-${Math.floor(random() * 4294967296).toString(16)}-${(named++).toString(36)}`;
+}
+
+// SHA-256 of a text, as `createHash("sha256").update(text).digest("hex")`
+// has it. Tests are named by it, in every process that runs one, and it is
+// done long before Node's cryptography has loaded.
+let roundConstants;
+export function sha256Hex(text) {
+    roundConstants ??= Uint32Array.from([
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]);
+    const k = roundConstants;
+    const length = Buffer.byteLength(text);
+    const bytes = Buffer.alloc((length + 72) >> 6 << 6);
+    bytes.write(text);
+    bytes[length] = 0x80;
+    bytes.writeUInt32BE(Math.floor(length / 0x20000000), bytes.length - 8);
+    bytes.writeUInt32BE(length * 8 >>> 0, bytes.length - 4);
+    const state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    const w = new Int32Array(64);
+    for (let at = 0; at < bytes.length; at += 64) {
+        let [a, b, c, d, e, f, g, h] = state;
+        for (let i = 0; i < 64; i++) {
+            if (i < 16) {
+                const from = at + i * 4;
+                w[i] = bytes[from] << 24 | bytes[from + 1] << 16 | bytes[from + 2] << 8 | bytes[from + 3];
+            }
+            else {
+                const x = w[i - 15], y = w[i - 2];
+                w[i] = w[i - 16] + w[i - 7] +
+                    ((x >>> 7 | x << 25) ^ (x >>> 18 | x << 14) ^ x >>> 3) +
+                    ((y >>> 17 | y << 15) ^ (y >>> 19 | y << 13) ^ y >>> 10);
+            }
+            const first = h + ((e >>> 6 | e << 26) ^ (e >>> 11 | e << 21) ^ (e >>> 25 | e << 7)) +
+                (e & f ^ ~e & g) + k[i] + w[i] | 0;
+            const second = ((a >>> 2 | a << 30) ^ (a >>> 13 | a << 19) ^ (a >>> 22 | a << 10)) + (a & b ^ a & c ^ b & c) | 0;
+            h = g;
+            g = f;
+            f = e;
+            e = d + first | 0;
+            d = c;
+            c = b;
+            b = a;
+            a = first + second | 0;
+        }
+        const after = [a, b, c, d, e, f, g, h];
+        for (let i = 0; i < 8; i++)
+            state[i] = state[i] + after[i] | 0;
+    }
+    return state.map((word) => (word >>> 0).toString(16).padStart(8, "0")).join("");
 }
 
 // In a container Supercov's `docker` launcher mounts the run's directory
@@ -80,7 +143,7 @@ function fsyncDirectory(path) {
 /** Write a complete sibling file and atomically replace the destination. */
 export function atomicWriteFileSync(path, data, options) {
     makeDirectory(dirname(path));
-    const temporary = `${path}.${process.pid}.${ownCrypto().randomUUID()}.tmp`;
+    const temporary = `${path}.${process.pid}.${uniqueName()}.tmp`;
     let descriptor;
     try {
         descriptor = openSync(temporary, "wx", fileMode());
@@ -107,7 +170,7 @@ export function atomicWriteFileSync(path, data, options) {
  */
 export function writeFileWhole(path, data) {
     makeDirectory(dirname(path));
-    const partial = `${path}.${process.pid}.${ownCrypto().randomUUID()}.tmp`;
+    const partial = `${path}.${process.pid}.${uniqueName()}.tmp`;
     try {
         writeFileSync(partial, data, { mode: fileMode() });
         openToAll(partial);
@@ -219,6 +282,7 @@ export function appendEvidenceRecord(directory, prefix, payload) {
     // Jest, one per job).
     const journalKey = `${directory}\0${prefix}`;
     let journal = journals.get(journalKey);
+    const met = journal !== undefined;
     if (journal) {
         let size = -1;
         try {
@@ -233,12 +297,13 @@ export function appendEvidenceRecord(directory, prefix, payload) {
     if (!journal) {
         const writer = (process.env.SUPERCOV_EXECUTION_LOG_SHARD ?? `pid-${process.pid}`)
             .replace(/[^A-Za-z0-9_-]/g, "_");
-        journal = { path: resolve(directory, `${prefix}-${writer}-${ownCrypto().randomUUID()}.mcdc.jsonl`), size: 0 };
+        journal = { path: resolve(directory, `${prefix}-${writer}-${uniqueName(met)}.mcdc.jsonl`), size: 0 };
         journals.set(journalKey, journal);
     }
+    // A journal just looked at is there, and so is its directory.
     const append = process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1"
         ? appendJsonLineDurableSync
-        : appendJsonLineSync;
+        : journal.size > 0 ? appendFileSync : appendJsonLineSync;
     // A single test with thousands of assertion phases can exceed
     // V8's maximum string length. Keep one JSON line in this writer's
     // journal, with the terminating newline only after the last event.

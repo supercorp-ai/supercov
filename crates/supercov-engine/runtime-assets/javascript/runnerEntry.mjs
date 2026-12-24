@@ -6,11 +6,10 @@
 // adapter does instead.
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { ownCrypto } from "./atomic.mjs";
 
-// Kept before a program can replace the global. Imported from its module, it
-// would load all of `node:perf_hooks` in every process.
-const { performance } = globalThis;
+// Seconds since the process started, kept before a program can replace it.
+// `performance`, the global too, loads all of `node:perf_hooks`.
+const { uptime } = process;
 
 // A project's own coverage tool measures what runs, and under Supercov that is
 // the instrumented copy, whose probes are branches no test was written to
@@ -139,15 +138,10 @@ export async function adaptRunnerEntry(entrypoint) {
         const { writeNodeTestProcessTime } = await import("./runnerEvidence.mjs");
         const { flushBufferedBackgroundEvidence } = await import("./runtime.mjs");
         const runId = process.env.SUPERCOV_RUN_ID;
-        process.once("exit", () => writeNodeTestProcessTime(entrypoint, performance.now(), flushBufferedBackgroundEvidence(runId)));
+        process.once("exit", () => writeNodeTestProcessTime(entrypoint, uptime() * 1e3, flushBufferedBackgroundEvidence(runId)));
     }
     if (process.env.NODE_TEST_CONTEXT && process.env.SUPERCOV_EVIDENCE_DIR && entrypoint) {
         const source = sourceOf(entrypoint);
-        // Hashes name tests. A file that can register one, assert or replace
-        // a hash has them kept before it runs; the programs a test starts
-        // mostly name none of these, and load no cryptography.
-        if (source === undefined || /\btest\b|assert|crypto/.test(source))
-            ownCrypto();
         // A file that does not name node:test can register no test of its own.
         if (source !== undefined && !/\bnode:test\b|["']test["']/.test(source))
             await recordNodeTestTopLevel(entrypoint);
