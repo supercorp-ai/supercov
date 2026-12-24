@@ -1676,16 +1676,18 @@ fn write_vitest_config(
            const supercovVite = 'vite';\n\
            return await import(supercovVite);\n\
          }};\n\
-         const viteNamespace = await supercovLoadVite();\n\
-         import {{ resolve }} from 'node:path';\n\
-         import SupercovVitestReporter from './node_modules/vitestReporter.mjs';\n\
-         import SupercovStrongReporter from './node_modules/vitestStrongReporter.mjs';\n\
          // Strong mutation (`supercov runs <id> mutants test`): the strong\n\
          // setup file switches each test file's mutant on, and the strong\n\
          // reporter runs the plan in stages instead of one run.\n\
          const supercovStrong = Boolean(process.env.SUPERCOV_STRONG_PLAN);\n\
+         // By a URL no bundler reads: Vite bundles a config with all it\n\
+         // imports by name, on every run.\n\
+         const supercovImport = (file) => import(new URL(file, import.meta.url).href);\n\
+         const {{ default: SupercovReporter }} = await supercovImport(supercovStrong ? './node_modules/vitestStrongReporter.mjs' : './node_modules/vitestReporter.mjs');\n\
+         const {{ supercovBrowserCommands }} = await supercovImport('./vitestCommands.mjs');\n\
+         const viteNamespace = await supercovLoadVite();\n\
+         import {{ resolve }} from 'node:path';\n\
          const supercovNodeSetup = supercovStrong ? 'vitestStrong.mjs' : 'vitest.mjs';\n\
-         import {{ supercovBrowserCommands }} from './vitestCommands.mjs';\n\
          const vite = viteNamespace.default ?? viteNamespace;\n\
          const {{ loadConfigFromFile, mergeConfig }} = vite;\n\
          // Browser Mode runs the test file in the browser, so the node setup --\n\
@@ -1747,14 +1749,14 @@ fn write_vitest_config(
            const configuredReporters = loaded?.config?.test?.reporters;\n\
            config.test ??= {{}};\n\
            config.test.reporters = supercovStrong\n\
-             ? [new SupercovStrongReporter(configureProjects)]\n\
+             ? [new SupercovReporter(configureProjects)]\n\
              : configuredReporters\n\
-             ? [...(Array.isArray(configuredReporters) ? configuredReporters : [configuredReporters]), new SupercovVitestReporter(configureProjects)]\n\
+             ? [...(Array.isArray(configuredReporters) ? configuredReporters : [configuredReporters]), new SupercovReporter(configureProjects)]\n\
              : [\n\
                  'default',\n\
                  // Vitest adds this one where the config names no reporter.\n\
                  ...(process.env.GITHUB_ACTIONS === 'true' ? ['github-actions'] : []),\n\
-                 new SupercovVitestReporter(configureProjects),\n\
+                 new SupercovReporter(configureProjects),\n\
                ];\n\
            return config;\n\
          }}\n"
