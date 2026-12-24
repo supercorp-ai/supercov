@@ -1004,7 +1004,9 @@ const keptParse = (library) => `
 })(BasicSourceMapConsumer.prototype._parseMappings, require("vm").runInThisContext("process.__SUPERCOV_PARSED_MAPPINGS__")); } catch {}
 `.replace(/\n\s*/g, " ");
 // Jest loads a test's modules itself: what its runtime reads of a file it
-// then compiles comes from `transformFile`.
+// then compiles comes from `transformFile`, and from 30.4 from the `transform`
+// of a cache each runtime holds, of a class of no name outside it: that one is
+// met on the runtime's first module.
 function jestModule(filename, options, code) {
     if (sendAsProject && SEND.test(filename))
         return `${code}\n${sendAsProject}`;
@@ -1015,10 +1017,23 @@ function jestModule(filename, options, code) {
 }
 const jestRuntime = `
 ;try { ((runtime, read) => {
-    const transform = runtime.transformFile;
-    runtime.transformFile = function transformFile(filename, options) {
-        return read(filename, options, transform.call(this, filename, options));
+    const reads = (reader, name) => {
+        const transform = reader[name];
+        reader[name] = function (filename, options) {
+            return read(filename, options, transform.call(this, filename, options));
+        };
     };
+    if (typeof runtime.transformFile === "function")
+        return reads(runtime, "transformFile");
+    const loads = ["requireInternalModule", "requireModule", "unstable_importModule"].map((name) => [name, runtime[name]]);
+    for (const [name, load] of loads)
+        runtime[name] = function (...args) {
+            for (const [name, load] of loads)
+                runtime[name] = load;
+            if (this.transformCache)
+                reads(Object.getPrototypeOf(this.transformCache), "transform");
+            return load.apply(this, args);
+        };
 })((module.exports.default ?? module.exports).prototype, process.__SUPERCOV_JEST_MODULE__); } catch {}
 `.replace(/\n\s*/g, " ");
 {

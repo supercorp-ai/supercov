@@ -34,6 +34,23 @@ const jestRuntime = (exported) => [
   exported,
 ].join("\n");
 
+// From 30.4 it reads through a cache of its own, of a class it does not export.
+const cachedJestRuntime = [
+  "const { readFileSync } = require('fs');",
+  "class TransformCache { transform(filename, options) { return readFileSync(filename, 'utf8'); } }",
+  "class Runtime {",
+  "  constructor() { this.transformCache = new TransformCache(); }",
+  "  requireInternalModule(filename) { return this.requireModule(filename); }",
+  "  requireModule(filename) {",
+  "    const module = { exports: {} };",
+  "    new Function('module', 'require', this.transformCache.transform(filename, {}))(module, require);",
+  "    return module.exports;",
+  "  }",
+  "  async unstable_importModule(filename) { return this.requireModule(filename); }",
+  "}",
+  "exports.default = Runtime;",
+].join("\n");
+
 function project(t, name = "app") {
   const top = realpathSync(mkdtempSync(resolve(tmpdir(), "supercov-send-")));
   t.after(() => rmSync(top, { recursive: true, force: true }));
@@ -47,11 +64,14 @@ function project(t, name = "app") {
   write("node_modules/send/index.js", SEND);
   write("node_modules/jest-runtime/build/index.js", jestRuntime("exports.default = Runtime;"));
   write("node_modules/jest-runtime-26/node_modules/jest-runtime/build/index.js", jestRuntime("module.exports = Runtime;"));
+  write("node_modules/jest-runtime-30/node_modules/jest-runtime/build/index.js", cachedJestRuntime);
   const loaders = {
     "require.cjs": "const send = require('send');",
     "import.mjs": "import send from 'send';",
     "jest.cjs": "const send = new (require('jest-runtime/build/index.js').default)().requireModule(require.resolve('send'));",
     "jest-26.cjs": "const send = new (require('jest-runtime-26/node_modules/jest-runtime/build/index.js'))().requireModule(require.resolve('send'));",
+    // The second runtime of a worker, and one whose first module is internal.
+    "jest-30.cjs": "const Runtime = require('jest-runtime-30/node_modules/jest-runtime/build/index.js').default; new Runtime().requireInternalModule(require.resolve('send')); const send = new Runtime().requireModule(require.resolve('send'));",
   };
   for (const [file, load] of Object.entries(loaders))
     write(file, `${load}\nconsole.log(JSON.stringify(process.argv.slice(2).map((path) => send(path))));\n`);
