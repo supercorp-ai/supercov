@@ -174,6 +174,13 @@ On small suites (jinja, cobra, rack) this fixed cost is what keeps Go, Python an
 | Resident AVA host (#376) | dot-prop 185 → 116 s, all verdicts matched | Kept |
 | Order a mutant's test files by kill history per (test file, source file) | Upper bound: ufo copies before the kill 728 → 154 | In progress (`perf/js-strong-kill-order`) |
 | Rerun a timed-out Jest or Mocha job as a command | Could move the timeout boundary | Removed; only the new hosts do this |
+| A Vitest worker finds Vitest's modules where the first one did (#894) | Six rounds each on one machine: ufo 103 → 81 s, cookie-es 50.7 → 38.6 s, pathe (with `_glob.ts`) 142 → 126 s, defu 9.1 → 7.3 s. No verdict changed | Kept |
+| A constant's mutants run the tests that use it, and a test that never reached a mutant's own statement is no candidate (#893) | ufo 99.6 → 88.3 s, cookie-es 42.4 → 40.1 s, pathe even. No verdict changed | Kept |
+| The same, with a test that ran only the mutant's function left out of its file's copy too | cookie-es ran half the tests and took as long: 137 second copies to confirm kills, not 86 | Dropped |
+| Node's compile cache for workers started ahead, on top of both | cookie-es 30.77 → 30.79 s, pathe 162.6 → 162.2 s, ufo 68.9 → 69.2 s | Dropped |
+| V8 heap flags, single-threaded GC and `--max-lazy` for a worker's start | Nothing measurable (locally) | Dropped |
+| Confirm kills by a mutant's whole list of tests, so that mutants share them | ufo 158 → 124 second copies, but more of them on cookie-es and scule (counted, not timed) | Not done |
+| A file's cheap earlier tests in each copy, so that kills need no confirmation | Loses kills StrykerJS counts (`strong-mutation.md`, Baselines) | Not done |
 
 **Next:** the Playwright e2e strong pass, which is the most expensive per mutant. The Rallly benchmark splits time into attempts, baselines, controls, gaps and new workers.
 
