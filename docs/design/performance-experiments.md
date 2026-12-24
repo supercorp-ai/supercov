@@ -41,6 +41,11 @@ Where the time goes:
 | Time-stamped phase boundaries (unawaited, retroactive credit) | ≈0 gain | Dropped (earlier) |
 | First runs of ufo and commander beside each project's own coverage, unchanged suite (plain, native, Supercov) | ufo on Vitest with V8 1.19, 1.35, 1.64 s; commander on `node --test` 3.19, 4.03, 6.65 s: Supercov is behind on both | Measured |
 | Preload built-ins with `require` instead of `import`, SHA-256 of short texts and random names without `node:crypto` | 2–3 ms less per process alone; commander's 177 processes 8.71 → 8.72 s, ufo 2.59 → 2.55 s | Dropped |
+| Keep the project's file times in the copy, so ts-jest reuses its cache | commander on Jest 6.11 → 5.48 s unchanged, 6.26 → 5.63 s after an edit; every round faster | Shipped (#879) |
+| Share parsed source maps between the test files of a Jest worker | commander on Jest 6.32 → 5.77 s unchanged, 6.37 → 5.75 s after an edit | Shipped (#881) |
+| Load Supercov's reporters outside Vite's bundling of the Vitest config | ufo 1.568 → 1.548 s, 11 of 15 rounds faster; after an edit 1.60 → 1.57 s, 12 of 15 | Shipped (#882) |
+| Jest and Mocha records as columns, as Vitest's are | Express 3.90 → 3.78 s, commander on Jest 6.30 → 6.18 s; every round faster, decoded records the same | Measured (#884) |
+| Express on Mocha beside nyc (plain, nyc, Supercov) | 2.09, 2.54, 3.03 s unchanged; 2.10, 2.71, 3.05 s after an edit: Supercov is behind. Closed connections of earlier runs slowed the plain suite to 1.8–4.5 s until the kernel dropped them (`tcp_max_tw_buckets=0`) | Measured (#883) |
 | Preload without `fs.promises`, `perf_hooks` or `syncBuiltinESMExports` | ≈0 per process | Dropped |
 
 **Not tried, on purpose: send-but-don't-wait activation.** For element actions, this would wait only until the activation is sent on the page's CDP session, relying on Chrome to process that session in order. It saves about 2 ms per element action, about 3% of e2e test time. It depends on Playwright internals that change between versions, and a wrong ordering assumption would misattribute work. Revisit only if Playwright exposes a supported hook.
