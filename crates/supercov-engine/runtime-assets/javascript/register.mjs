@@ -934,66 +934,122 @@ else {
 // of the project's. The copy lies in `.supercov`, so every file sent this way
 // was a 404. A path in the copy is judged as the project's own, which is
 // refused still where the project itself holds, or lies in, such a directory.
-//
-// Appended to `send` as it is compiled, and, where Jest loads a test's
-// modules itself, to what Jest's runtime reads of it.
-{
+// This is appended to `send` as it is compiled.
+const sendAsProject = (() => {
     const checkout = process.env.SUPERCOV_SOURCE_PROJECT_ROOT;
     const copyRoot = process.env.SUPERCOV_PROJECT_ROOT;
-    if (checkout && copyRoot && checkout !== copyRoot) {
-        const names = (path) => path.replace(/[\\/]$/, "").split(sep);
-        const copies = [copyRoot];
-        try {
-            copies.push(realpathSync(copyRoot));
-        }
-        catch {
-            // As named.
-        }
-        const judged = `
+    if (!checkout || !copyRoot || checkout === copyRoot)
+        return "";
+    const names = (path) => path.replace(/[\\/]$/, "").split(sep);
+    const copies = [copyRoot];
+    try {
+        copies.push(realpathSync(copyRoot));
+    }
+    catch {
+        // As named.
+    }
+    return `
 ;try { containsDotFile = ((dotted) => function containsDotFile(parts) {
     const copies = ${JSON.stringify([...new Set(copies)].map(names))};
     const copy = copies.find((copy) => copy.every((name, at) => name === parts[at]));
     return dotted.call(this, copy ? [...${JSON.stringify(names(checkout))}, ...parts.slice(copy.length)] : parts);
 })(containsDotFile); } catch {}
 `.replace(/\n\s*/g, " ");
-        const send = /[\\/]node_modules[\\/]send[\\/]index\.js$/;
-        // Jest's runtime reads a module through its own `transformFile`, and
-        // from 30.4 through the `transform` of a cache each runtime holds,
-        // of a class of no name outside it: that one is met on the runtime's
-        // first module.
-        const jest = `
-;try { ((runtime) => {
-    const read = (reader, name) => {
+})();
+const SEND = /[\\/]node_modules[\\/]send[\\/]index\.js$/;
+// Jest gives every test file a source-map-support of its own, and
+// `expect(...).toThrow` reads the error's stack: each test file that did
+// parsed the map of each measured file in it again, a fifth of the time a
+// measured run of Commander's suite took. A worker keeps what a map parses
+// to, out of the test files' own environments: held there, one test file's
+// would stay alive for the next. The parser is the library's own, and
+// `_parseMappings` is where it leaves its result.
+const KEPT_MAPPINGS = 2_000_000;
+const keptMappings = new Map();
+let keptLength = 0;
+function parsedMappings(library, mappings, sourceRoot) {
+    const key = `${sourceRoot ?? ""}\0${mappings}`;
+    let parsed = keptMappings.get(key);
+    if (parsed) {
+        // The least recently read goes first.
+        keptMappings.delete(key);
+    }
+    else {
+        const { BasicSourceMapConsumer } = Module.createRequire(library)(library);
+        parsed = Object.create(BasicSourceMapConsumer.prototype);
+        parsed._parseMappings(mappings, sourceRoot);
+        if (!Array.isArray(parsed.__generatedMappings) || !Array.isArray(parsed.__originalMappings))
+            throw new TypeError("a source-map library that keeps its mappings elsewhere");
+        keptLength += key.length;
+    }
+    keptMappings.set(key, parsed);
+    for (const oldest of keptMappings.keys()) {
+        if (keptLength <= KEPT_MAPPINGS || oldest === key)
+            break;
+        keptMappings.delete(oldest);
+        keptLength -= oldest.length;
+    }
+    return parsed;
+}
+const SOURCE_MAP_CONSUMER = /[\\/]node_modules[\\/]source-map[\\/]lib[\\/]source-map-consumer\.js$/;
+const keptParse = (library) => `
+;try { BasicSourceMapConsumer.prototype._parseMappings = ((parse, kept) => function SourceMapConsumer_parseMappings(mappings, sourceRoot) {
+    try {
+        const parsed = kept(${JSON.stringify(library)}, mappings, sourceRoot);
+        this.__generatedMappings = parsed.__generatedMappings;
+        this.__originalMappings = parsed.__originalMappings;
+    } catch {
+        parse.call(this, mappings, sourceRoot);
+    }
+})(BasicSourceMapConsumer.prototype._parseMappings, require("vm").runInThisContext("process.__SUPERCOV_PARSED_MAPPINGS__")); } catch {}
+`.replace(/\n\s*/g, " ");
+// Jest loads a test's modules itself: what its runtime reads of a file it
+// then compiles comes from `transformFile`, and from 30.4 from the `transform`
+// of a cache each runtime holds, of a class of no name outside it: that one is
+// met on the runtime's first module.
+function jestModule(filename, options, code) {
+    if (sendAsProject && SEND.test(filename))
+        return `${code}\n${sendAsProject}`;
+    // Jest's own, not one a test imports.
+    if (options?.isInternalModule && SOURCE_MAP_CONSUMER.test(filename))
+        return `${code}\n${keptParse(filename)}`;
+    return code;
+}
+const jestRuntime = `
+;try { ((runtime, read) => {
+    const reads = (reader, name) => {
         const transform = reader[name];
-        reader[name] = function (filename, ...rest) {
-            const code = transform.call(this, filename, ...rest);
-            return ${send}.test(filename) ? code + ${JSON.stringify(`\n${judged}`)} : code;
+        reader[name] = function (filename, options) {
+            return read(filename, options, transform.call(this, filename, options));
         };
     };
     if (typeof runtime.transformFile === "function")
-        return read(runtime, "transformFile");
+        return reads(runtime, "transformFile");
     const loads = ["requireInternalModule", "requireModule", "unstable_importModule"].map((name) => [name, runtime[name]]);
     for (const [name, load] of loads)
         runtime[name] = function (...args) {
             for (const [name, load] of loads)
                 runtime[name] = load;
             if (this.transformCache)
-                read(Object.getPrototypeOf(this.transformCache), "transform");
+                reads(Object.getPrototypeOf(this.transformCache), "transform");
             return load.apply(this, args);
         };
-})((module.exports.default ?? module.exports).prototype); } catch {}
+})((module.exports.default ?? module.exports).prototype, process.__SUPERCOV_JEST_MODULE__); } catch {}
 `.replace(/\n\s*/g, " ");
-        const compile = Module.prototype._compile;
-        Module.prototype._compile = function _compile(content, filename, ...rest) {
-            if (typeof content === "string" && typeof filename === "string" && filename.endsWith("index.js")) {
-                if (send.test(filename))
-                    content = `${content}\n${judged}`;
-                else if (/[\\/]jest-runtime[\\/]build[\\/]index\.js$/.test(filename))
-                    content = `${content}\n${jest}`;
+{
+    const compile = Module.prototype._compile;
+    Module.prototype._compile = function _compile(content, filename, ...rest) {
+        if (typeof content === "string" && typeof filename === "string" && filename.endsWith("index.js")) {
+            if (sendAsProject && SEND.test(filename))
+                content = `${content}\n${sendAsProject}`;
+            else if (/[\\/]jest-runtime[\\/]build[\\/]index\.js$/.test(filename)) {
+                for (const [name, value] of [["__SUPERCOV_JEST_MODULE__", jestModule], ["__SUPERCOV_PARSED_MAPPINGS__", parsedMappings]])
+                    Object.defineProperty(process, name, { configurable: true, enumerable: false, writable: true, value });
+                content = `${content}\n${jestRuntime}`;
             }
-            return Reflect.apply(compile, this, [content, filename, ...rest]);
-        };
-    }
+        }
+        return Reflect.apply(compile, this, [content, filename, ...rest]);
+    };
 }
 function installAuthoredSourceView() {
     let authored;
