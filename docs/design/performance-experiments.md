@@ -60,6 +60,10 @@ Where the time goes:
 | One call for probes with nothing run between them: an assertion and the next statement, a condition of plain names and the statement each outcome goes to, a statement and the first in the block it opens | after an edit: bytes 3,483 → 3,336 ms on a slower machine (`cargo llvm-cov` 2,711), semver and serde-json unchanged; reports identical | Kept |
 | The hottest test on its own, one test at a time (plain, `cargo llvm-cov`, Supercov) | Intel Xeon 6975P-C: 0.77, 1.38, 1.18 s. How far each tool is from plain depends on the processor: compare them only on one machine | Measured |
 | A probe's "seen" check written as inline assembly | the test about 220 ms faster on x86, and more than that lost compiling it | Dropped |
+| Probes the compiler knows cannot unwind (`extern "C"`) | after an edit, eight machines: bytes unchanged or up to 4% slower; semver, serde-json and ripgrep unchanged | Dropped |
+| A probe's "seen" byte compared in place, as a plain read of a static, with the call made only the first time | after an edit: bytes 1-12% slower on eight machines, ripgrep, semver and serde-json 4-8% slower: more to compile, and the test no faster | Dropped |
+| Probes called directly, not through the linker's table | bytes' hottest test 0-6% faster, nothing on the EPYC 7763; needs an unstable compiler flag | Dropped |
+| Which processors bytes is behind on (plain, `cargo llvm-cov`, Supercov; hottest test) | EPYC 9V45 0.78, 1.39, 1.14 s; Xeon 6975P-C 0.82, 1.42, 1.22; EPYC 9V74 1.02, 1.11, 1.42; EPYC 7763 1.36, 1.42, 1.90. Supercov adds 40-50% on all; `cargo llvm-cov` 5-9% on the last two | Measured |
 
 **Remaining on bytes:**
 - About 30% is one test running instrumented code in a hot loop. Probes are about a fifth of its time. To profile a test binary outside a run, set `SUPERCOV_RUST_EVIDENCE_DIR`: without it every probe tries to open its record again, and the test looks three times slower than plain.
