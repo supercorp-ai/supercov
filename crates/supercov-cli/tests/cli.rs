@@ -8532,6 +8532,45 @@ describe('bounds', () => {
     assert!(!line.contains("bounds > nan ["), "{line}");
 }
 
+/// Bun calls no async hook, so what a test had set at its start was gone once
+/// it awaited: a line several tests reach then was the first one's alone.
+#[cfg(unix)]
+#[test]
+fn bun_tests_that_reach_a_line_after_an_await_are_each_credited() {
+    if !bun_is_available() {
+        return;
+    }
+    let project = bun_project("bun after an await", false);
+    project.write(
+        "src/clamp.test.ts",
+        r#"import { test } from 'bun:test';
+import { clamp } from './clamp';
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const check = (value, wanted) => { if (clamp(value, 0, 10) !== wanted) throw new Error(String(value)); };
+test('awaits a timer', async () => { await pause(2); check(4, 4); });
+test('awaits another', async () => { await pause(2); check(5, 5); });
+test('awaits nothing', async () => { await 0; check(6, 6); });
+test('does not wait', () => { check(7, 7); });
+"#,
+    );
+    project.commit("tests that wait");
+    let ran = project.supercov(&["--", "bun", "test"]);
+    assert_eq!(ran.code(), 0, "{}{}", ran.stdout(), ran.stderr());
+    assert!(!ran.stderr().contains("createHook"), "{}", ran.stderr());
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/clamp.ts:3"])
+        .succeeds();
+    contains_all(
+        &line,
+        &[
+            "awaits a timer [",
+            "awaits another [",
+            "awaits nothing [",
+            "does not wait [",
+        ],
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn bun_configured_preloads_importing_test_keep_exact_test_and_hook_scopes() {

@@ -511,16 +511,61 @@ function withProbeV2Context(context, callback) {
     state.probeV2Clock.e = previous;
   }
 }
+// Where no async hook says that a callback begins, the epoch is worked out
+// where a probe reads it, from the context the storage holds there. The epoch
+// a test's start had set was gone after its first `await`, and the one left
+// was every such test's: a line several of Bun's tests reach after an `await`
+// was the first one's alone. Only code outside any context goes by the epoch
+// that was last set.
+function followStoredContext(storage) {
+  const clock = state.probeV2Clock;
+  let outside = clock.e;
+  let known;
+  let lifetime;
+  let ended = false;
+  let generation;
+  let epoch;
+  Object.defineProperty(clock, "e", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      const context = storage.getStore();
+      if (context === void 0)
+        return outside;
+      if (context !== known || generation !== state.probeV2EpochGeneration || lifetime !== void 0 && lifetime.answered !== ended) {
+        known = context;
+        lifetime = context[REQUEST_LIFETIME];
+        ended = answered(context);
+        epoch = activateProbeV2Context(context);
+        generation = state.probeV2EpochGeneration;
+      }
+      return epoch;
+    },
+    set(value) {
+      if (storage.getStore() === void 0)
+        outside = value;
+    }
+  });
+  state.probeV2HookInstalled = true;
+  clock.fast = true;
+}
 function installProbeV2AsyncHook() {
-  var _a8;
   if (isBrowser || state.probeV2HookInstalled || typeof process === "undefined")
     return;
   try {
     const getBuiltinModule = process.getBuiltinModule;
-    const createHook = (_a8 = getBuiltinModule == null ? void 0 : getBuiltinModule("node:async_hooks")) == null ? void 0 : _a8.createHook;
+    const hooks = getBuiltinModule == null ? void 0 : getBuiltinModule("node:async_hooks");
+    const createHook = hooks == null ? void 0 : hooks.createHook;
+    // Bun makes a hook, says on stderr that it will never call it, and never
+    // does. It need not be asked.
+    if (process.versions && process.versions.bun && serverPhaseStorage) {
+      followStoredContext(serverPhaseStorage);
+      return;
+    }
     if (!createHook)
       return;
     const epochs = [];
+    let called = false;
     createHook({
       // NaN, which no epoch equals: the callback's first probe works out
       // its context. Most callbacks a server or a test runner runs reach no
@@ -528,6 +573,7 @@ function installProbeV2AsyncHook() {
       // environment twice and built a key each time: on a Next app's suite,
       // more of the server's time than any of Supercov's other work.
       before() {
+        called = true;
         if (serverTiming)
           serverTiming.asyncHookCallbacks += 1;
         epochs.push(state.probeV2Clock.e);
@@ -538,6 +584,13 @@ function installProbeV2AsyncHook() {
         state.probeV2Clock.e = (_a9 = epochs.pop()) != null ? _a9 : state.probeV2Clock.e;
       }
     }).enable();
+    // Another host may make hooks it never calls: Node calls one here.
+    new hooks.AsyncResource("SUPERCOV").runInAsyncScope(() => {
+    });
+    if (!called && serverPhaseStorage) {
+      followStoredContext(serverPhaseStorage);
+      return;
+    }
     state.probeV2HookInstalled = true;
     state.probeV2Clock.fast = true;
   } catch (e) {

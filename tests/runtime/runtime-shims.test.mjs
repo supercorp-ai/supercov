@@ -1585,6 +1585,71 @@ test("without an async hook a probe's epoch is NaN, so each request works out it
   assert.equal(hits, 1);
 });
 
+// Bun makes async hooks it never calls: the epoch is worked out where it is
+// read, from the context there, so a point several tests reach after an
+// `await` is each one's.
+for (const host of ["Bun", "a host whose hooks are never called"]) {
+  test(`${host}: a probe after an await is its own test's`, () => {
+    const runtimeUrl = new URL("../../runtime/javascript/runtime.mjs", import.meta.url).href;
+    const script = `
+      const real = process.getBuiltinModule;
+      const { AsyncLocalStorage, AsyncResource } = real("node:async_hooks");
+      let made = 0;
+      process.getBuiltinModule = (name) => name === "node:async_hooks"
+        ? { AsyncLocalStorage, AsyncResource, createHook: () => { made += 1; return { enable() {} }; } }
+        : real(name);
+      if (${host === "Bun"}) Object.defineProperty(process.versions, "bun", { value: "1.4.4" });
+      const runtime = await import(${JSON.stringify(runtimeUrl)});
+      const file = runtime.registerProbeV2({
+        file: "src/late.js", key: "late", points: 1, decisionWidths: [], pointAliases: [], decisionAliases: [],
+      });
+      const scope = (testId) => ({ version: 1, runId: "run", workerId: "w", testId, testKey: testId, retry: 0, attemptId: testId + "-0" });
+      const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+      const seen = {};
+      const reach = (where) => {
+        const before = file.hitEpochs[0] === file.clock.e;
+        before || file.hit(0);
+        (seen[where] ??= []).push(before, file.hitEpochs[0] === file.clock.e);
+      };
+      reach("outside");
+      const one = (name, ms) => runtime.withCoverageCarrier({ scope: scope(name) }, async () => {
+        await pause(ms);
+        reach(name);
+        await pause(ms);
+        reach(name);
+      });
+      await one("alone", 1);
+      await one("next", 1);
+      await Promise.all([one("overlapping", 2), one("other", 3)]);
+      // A new epoch for everything is one for the context at hand too.
+      await runtime.withCoverageCarrier({ scope: scope("reset") }, async () => {
+        await pause(1);
+        reach("before");
+        const state = globalThis.__SUPERCOV_MCDC_STATES__.values().next().value;
+        state.probeV2NextEpoch = 4294967294;
+        runtime.resetCoverage("past the wrap");
+        await pause(1);
+        reach("after");
+      });
+      console.log(JSON.stringify({ seen, made, fast: file.clock.fast }));
+    `;
+    const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+    assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+    const { seen, made, fast } = JSON.parse(ran.stdout.trim().split("\n").at(-1));
+    assert.equal(fast, true);
+    // Bun writes a warning for each hook made.
+    assert.equal(made, host === "Bun" ? 0 : 1);
+    assert.deepEqual(seen.outside, [false, true]);
+    for (const name of ["alone", "next"])
+      assert.deepEqual(seen[name], [false, true, true, true], name);
+    // Two that take turns each record it again: the last epoch is all a point keeps.
+    for (const name of ["overlapping", "other"])
+      assert.deepEqual(seen[name].slice(0, 2), [false, true], name);
+    assert.deepEqual(seen.before, [false, true]);
+    assert.deepEqual(seen.after, [false, true]);
+  });
+}
+
 // Vitest evaluates a module again for every test file, and each evaluation
 // registers its file anew. The runtime keeps no evaluation alive once no
 // module holds its file, and the epochs' wrap still clears every live file.
