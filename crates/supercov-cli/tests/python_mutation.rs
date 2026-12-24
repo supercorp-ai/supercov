@@ -205,12 +205,12 @@ fn a_python_test_past_its_limit_runs_again_alone_before_it_is_a_timeout() {
     );
 }
 
-/// A test a mutant hangs in runs last from then on: the mutant's other tests
-/// run before it is judged, and the mutants after it try them first. Both
-/// tests here reach every mutant, and the one that waits for ever with any of
-/// them is the faster without. Three of the mutants fail the other test: one
-/// wait for the first, none for the rest. The fourth passes it, so it is run
-/// again alone, and is a `timeout`.
+/// A test that holds a mutant up runs last from then on: the mutant's other
+/// tests run first, and the mutants after it try them first. Both tests here
+/// reach every mutant, and the one that waits for ever with any of them is
+/// the faster without. Three of the mutants fail the other test: one wait of a
+/// second for the first, none for the rest. The fourth passes it, so it waits
+/// to its whole limit, beside others and alone, and is a `timeout`.
 #[test]
 fn a_python_test_that_hangs_with_a_mutant_runs_after_the_others() {
     let project = Project::empty("strong-python-hung");
@@ -251,8 +251,7 @@ fn a_python_test_that_hangs_with_a_mutant_runs_after_the_others() {
         "{statuses:?}\n{}",
         ran.stderr()
     );
-    // The first mutant's wait, and the last one's: beside others where it is
-    // the first, and alone.
+    // The first mutant's wait, and the fourth's two.
     let waits = std::fs::read_to_string(&notes).unwrap().len();
     assert!(waits <= 3, "{waits} waits\n{}", ran.stderr());
 }
