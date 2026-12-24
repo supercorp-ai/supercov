@@ -1,0 +1,1 @@
+- Go: after an edit, the unchanged files' instrumented code is read beside the edited file being instrumented, not before it.
