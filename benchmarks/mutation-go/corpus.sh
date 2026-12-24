@@ -6,6 +6,7 @@
 #   go-mutation-corpus.sh clone <project> <dir>
 #   go-mutation-corpus.sh gremlins <dir> <out>
 #   go-mutation-corpus.sh supercov <dir> <out> <supercov binary>
+#   go-mutation-corpus.sh both <dir> <out> <supercov binary> <rounds>
 #
 # Each run writes <out>/time.txt (wall seconds) and its log.
 set -euo pipefail
@@ -35,7 +36,7 @@ case $command in
   gremlins)
     dir=$1 out=$2
     mkdir -p "$out"
-    GOBIN="$out/bin" go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
+    [ -x "$out/bin/gremlins" ] || GOBIN="$out/bin" go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
     start=$(date +%s.%N)
     # -count=1: Gremlins sets each mutant's time limit from its coverage
     # run, and a cached one takes milliseconds, which timed out every mutant.
@@ -55,6 +56,37 @@ case $command in
     echo "supercov $(echo "$(date +%s.%N) - $start" | bc)" > "$out/time.txt"
     cp -R "$dir/.supercov/runs" "$out/runs"
     find "$dir/.supercov/strong" -name 'results.jsonl*' -exec cp {} "$out/" \; || true
+    ;;
+  both)
+    # The two tools in turns on one machine, the order swapped every round:
+    # two jobs of one runner type can differ by more than the tools do. Each
+    # run has a copy of the module and of Go's build cache, which holds the
+    # suite built plain and measured but no mutant.
+    dir=$1 out=$2 binary=$3 rounds=$4
+    self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+    work=$(mktemp -d)
+    mkdir -p "$out/gremlins"
+    GOBIN="$out/gremlins/bin" go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
+    export GOCACHE="$work/warm"
+    (cd "$dir" && go test ./... && go test -cover -coverpkg ./... ./...) > /dev/null 2>&1 || true
+    for round in $(seq "$rounds"); do
+      tools="gremlins supercov"
+      [ $((round % 2)) = 0 ] && tools="supercov gremlins"
+      for tool in $tools; do
+        cp -R "$dir" "$work/module"
+        cp -R "$work/warm" "$work/cache"
+        # The last round's results are the ones joined.
+        mkdir -p "$out/$tool"
+        find "$out/$tool" -mindepth 1 -maxdepth 1 ! -name bin ! -name times.txt -exec rm -rf {} +
+        GOCACHE="$work/cache" bash "$self" "$tool" "$work/module" "$out/$tool" "$binary"
+        sed "s/$/ round $round/" "$out/$tool/time.txt" >> "$out/$tool/times.txt"
+        # Go's module copies are read-only; the build cache is not.
+        chmod -R u+w "$work/module" "$work/cache"
+        rm -rf "${work:?}/module" "${work:?}/cache"
+      done
+    done
+    rm -rf "$out/gremlins/bin"
+    cat "$out"/*/times.txt
     ;;
   probes)
     # What the value probes cost and what they spare: the measured run with

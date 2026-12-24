@@ -14,6 +14,10 @@ on:
         description: "Space-separated crate names (default: the whole corpus)"
         required: false
         default: ""
+      timing:
+        description: "Only time the two tools in turns on one runner: no verdicts are joined"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,6 +40,7 @@ jobs:
     outputs:
       truth: ${{ steps.plan.outputs.truth }}
       supercov: ${{ steps.plan.outputs.supercov }}
+      crates: ${{ steps.plan.outputs.crates }}
     steps:
       - uses: actions/checkout@v6
       - id: plan
@@ -45,7 +50,7 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -58,7 +63,36 @@ jobs:
           name: supercov-bin
           path: target/release/supercov
 
+  paired:
+    name: in turns ${{ matrix.crate }}
+    if: ${{ inputs.timing }}
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ${{ fromJSON(needs.plan.outputs.crates) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0,cargo-nextest@0.9.140
+      - uses: actions/download-artifact@v4
+        with:
+          name: supercov-bin
+          path: bin
+      - run: chmod +x bin/supercov
+      - run: benchmarks/mutation/rust/paired.sh ${{ matrix.crate }} bin/supercov out 3
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: paired-${{ matrix.crate }}
+          path: out
+
   truth:
+    if: ${{ !inputs.timing }}
     name: cargo-mutants ${{ matrix.crate }} ${{ matrix.shard }}/${{ matrix.shards }}
     needs: plan
     runs-on: ubuntu-latest
@@ -99,6 +133,7 @@ jobs:
             out/time.txt
 
   supercov:
+    if: ${{ !inputs.timing }}
     name: supercov ${{ matrix.crate }} ${{ matrix.shard }}/${{ matrix.shards }}
     needs: [plan, build]
     runs-on: ubuntu-latest
@@ -140,7 +175,7 @@ jobs:
 
   agreement:
     needs: [truth, supercov]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.timing }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
