@@ -957,13 +957,30 @@ else {
 })(containsDotFile); } catch {}
 `.replace(/\n\s*/g, " ");
         const send = /[\\/]node_modules[\\/]send[\\/]index\.js$/;
+        // Jest's runtime reads a module through its own `transformFile`, and
+        // from 30.4 through the `transform` of a cache each runtime holds,
+        // of a class of no name outside it: that one is met on the runtime's
+        // first module.
         const jest = `
 ;try { ((runtime) => {
-    const transform = runtime.transformFile;
-    runtime.transformFile = function transformFile(filename, ...rest) {
-        const code = transform.call(this, filename, ...rest);
-        return ${send}.test(filename) ? code + ${JSON.stringify(`\n${judged}`)} : code;
+    const read = (reader, name) => {
+        const transform = reader[name];
+        reader[name] = function (filename, ...rest) {
+            const code = transform.call(this, filename, ...rest);
+            return ${send}.test(filename) ? code + ${JSON.stringify(`\n${judged}`)} : code;
+        };
     };
+    if (typeof runtime.transformFile === "function")
+        return read(runtime, "transformFile");
+    const loads = ["requireInternalModule", "requireModule", "unstable_importModule"].map((name) => [name, runtime[name]]);
+    for (const [name, load] of loads)
+        runtime[name] = function (...args) {
+            for (const [name, load] of loads)
+                runtime[name] = load;
+            if (this.transformCache)
+                read(Object.getPrototypeOf(this.transformCache), "transform");
+            return load.apply(this, args);
+        };
 })((module.exports.default ?? module.exports).prototype); } catch {}
 `.replace(/\n\s*/g, " ");
         const compile = Module.prototype._compile;
