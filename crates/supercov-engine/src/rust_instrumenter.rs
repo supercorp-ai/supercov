@@ -726,14 +726,15 @@ fn apply_insertions(
             place
                 .and_then(|place| {
                     let next = insertions.partition_point(|edit| edit.offset < place);
-                    let edit = insertions.get_mut(next)?;
-                    let InsertionKind::Direct(Probe::Hit(hit)) = edit.kind else {
-                        return None;
-                    };
-                    runs_nothing(&source[place..edit.offset]).then(|| {
-                        edit.text.clear();
-                        edit.kind = InsertionKind::Direct(Probe::Other);
-                        hit
+                    insertions.get_mut(next).and_then(|edit| {
+                        let InsertionKind::Direct(Probe::Hit(hit)) = edit.kind else {
+                            return None;
+                        };
+                        runs_nothing(&source[place..edit.offset]).then(|| {
+                            edit.text.clear();
+                            edit.kind = InsertionKind::Direct(Probe::Other);
+                            hit
+                        })
                     })
                 })
                 .unwrap_or(u32::MAX)
@@ -2865,10 +2866,8 @@ fn numeric_constants(root: &ra_ap_syntax::SyntaxNode) -> BTreeSet<String> {
     let (numbers, others): (Vec<_>, Vec<_>) = root
         .descendants()
         .filter_map(ast::Const::cast)
-        .filter_map(|constant| {
-            let ty = constant.ty()?.syntax().text().to_string();
-            Some((constant.name()?.text().to_string(), ty))
-        })
+        .filter_map(|constant| constant.name().zip(constant.ty()))
+        .map(|(name, ty)| (name.text().to_string(), ty.syntax().text().to_string()))
         .partition(|(_, ty)| NUMBERS.contains(&ty.as_str()));
     let mut numbers = numbers
         .into_iter()
@@ -2893,15 +2892,18 @@ fn straight_branch(
         return None;
     }
     let opened = |block: ast::BlockExpr| plain_block(&block).then(|| block_entry(&block));
-    let parent = condition.syntax().parent()?;
-    let Some(expression) = ast::IfExpr::cast(parent.clone()) else {
+    let parent = condition.syntax().parent();
+    let Some(expression) = parent.clone().and_then(ast::IfExpr::cast) else {
+        let body = parent
+            .and_then(ast::WhileExpr::cast)
+            .and_then(|expression| expression.loop_body());
         return Some(Branch {
             decision,
-            taken: ast::WhileExpr::cast(parent)?.loop_body().and_then(opened),
+            taken: body.and_then(opened),
             passed: None,
         });
     };
-    let block = expression.then_branch()?;
+    let block = expression.then_branch();
     let passed = match expression.else_branch() {
         Some(ast::ElseBranch::Block(other)) => opened(other),
         Some(ast::ElseBranch::IfExpr(_)) => None,
@@ -2911,7 +2913,8 @@ fn straight_branch(
                     .is_some_and(|token| keywords.contains(&token.kind()))
             };
             let leaves = block
-                .stmt_list()
+                .as_ref()
+                .and_then(|block| block.stmt_list())
                 .and_then(|list| list.syntax().children().last())
                 .is_some_and(|last| {
                     use SyntaxKind::{BREAK_KW, CONTINUE_KW, RETURN_KW};
@@ -2927,7 +2930,7 @@ fn straight_branch(
     };
     Some(Branch {
         decision,
-        taken: opened(block),
+        taken: block.and_then(opened),
         passed,
     })
 }
@@ -6901,6 +6904,7 @@ pub fn documented(value: i32) -> i32 {
             "pair.0 >= pair.1",
             "*pair != (*pair)",
             "flag",
+            "_flag",
         ] {
             let body = format!("one(); if {condition} {{ two(); }} else {{ three(); }}");
             assert_eq!(calls(&body, "branch"), 1, "{condition}");
@@ -6914,6 +6918,7 @@ pub fn documented(value: i32) -> i32 {
             "count == other::MOST",
             "one == TWICE",
             "-count == 1",
+            "*ready() == 1",
         ] {
             let body = format!("if {condition} {{ two(); }}");
             assert_eq!(calls(&body, "branch"), 0, "{condition}");
