@@ -197,17 +197,18 @@ function scrub(value, key) {
   if (value?.eventRuns) {
     const { events, ...rest } = eventsOfColumns(value);
     return scrub({ ...rest, events: events.map(({ id, type, phaseId, environment, vector }) =>
-      ({ id, type, phase: phaseId ?? null, environment, vector })) }, key);
+      ({ id, type, phaseId, environment, vector })) }, key);
   }
   if (value && typeof value === 'object' && value.eventColumns && Array.isArray(value.eventColumns.id)) {
     // Columns as one row per event, so sorting keeps each event whole: a
-    // hit's id by name, its phase and kind by name, its time left out.
+    // hit's id by name, its phase and kind by name, its time left out: as an
+    // event written on its own reads, so either form compares with the other.
     const columns = value.eventColumns;
     const { eventColumns: _columns, ...rest } = value;
     const rows = columns.id.map((id, position) => ({
       id: typeof id === 'number' ? value.hits[id] : id,
       type: columns.types[columns.type[position]],
-      phase: columns.phase[position] === -1 ? null : columns.phases[columns.phase[position]],
+      phaseId: columns.phase[position] === -1 ? undefined : columns.phases[columns.phase[position]],
       environment: columns.environments[columns.environment[position]],
       vector: columns.vector?.[position],
     }));

@@ -236,8 +236,9 @@ if (runtime && evidenceDirectory && typeof beforeEach === "function" && typeof a
         if (!emittedSetupFiles.has(testFile)) {
             // Code the test file ran while loading, before its first test.
             emittedSetupFiles.add(testFile);
-            const setupSnapshot = runtime.coverageSnapshot();
-            if (setupSnapshot.hits.length || setupSnapshot.decisions.length) {
+            // Its events as columns, as Vitest's are written (vitest.mjs).
+            const setupSnapshot = runtime.coverageSnapshotColumns(true);
+            if (setupSnapshot.hits.length || (setupSnapshot.eventRuns ?? setupSnapshot).decisions.length) {
                 writeEvidence({
                     testId: `jest:${digest(`${testFile}${inProject}`)}:setup`,
                     test: `${testFile} > module setup`,
@@ -294,7 +295,7 @@ if (runtime && evidenceDirectory && typeof beforeEach === "function" && typeof a
             status: "unknown",
             provenance: provenance(current.testFile, current.fullName),
             phases: runtime.takeNodeAssertionPhases(scope),
-            runtime: [runtime.coverageSnapshot()],
+            runtime: [runtime.coverageSnapshotColumns(true)],
             browser: [],
             server: [],
         });
