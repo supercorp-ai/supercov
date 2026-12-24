@@ -4,7 +4,7 @@
 // native API per file; newer versions share one. Adapt the factory and the
 // existing API so both keep native test registration and execution semantics.
 import * as runtime from "./runtime.mjs";
-import { callerLocation, runnerExecutionScope, runnerTestId, writeRunnerEvidence } from "./runnerEvidence.mjs";
+import { registrationLocation, runnerExecutionScope, runnerTestId, writeRunnerEvidence } from "./runnerEvidence.mjs";
 import { adaptRunnerEntry } from "./runnerEntry.mjs";
 import { strongJob } from "./strongJob.mjs";
 
@@ -46,7 +46,7 @@ function adapt(api) {
             const name = row.name ?? (typeof args[0] === "string" ? args[0] : callback?.name || "anonymous test");
             // Bun gives a Proxy call an `unknown` frame when the target is the
             // boundary. Pass the invoked Proxy itself to omit that frame.
-            const location = row.location ?? callerLocation(registration);
+            const location = row.location ?? registrationLocation(registration).test;
             if (kind === "suite") {
                 if (!callback) return Reflect.apply(original, this, args);
                 const next = [...args];
@@ -151,7 +151,7 @@ function adapt(api) {
                         const nativeEach = Reflect.apply(member, original, [table]);
                         if (!Array.isArray(table) || table.length === 0) return nativeEach;
                         return function supercovBunEach(...args) {
-                            const location = callerLocation(supercovBunEach);
+                            const location = registrationLocation(supercovBunEach).test;
                             for (const [index, value] of table.entries()) {
                                 const bound = Array.isArray(value) ? value.length : 1;
                                 const next = [...args];

@@ -3,7 +3,7 @@ import * as native from "node:test";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, withStackRoom, } from "./runtime.mjs";
-import { callerLocation, runnerExecutionScope, runnerTestId, stackAsWritten, writeRunnerEvidence, } from "./runnerEvidence.mjs";
+import { callerLocation, registrationLocation, runnerExecutionScope, runnerTestId, stackAsWritten, writeRunnerEvidence, } from "./runnerEvidence.mjs";
 import { strongJob } from "./strongJob.mjs";
 function callbackIndex(args) {
     for (let index = args.length - 1; index >= 0; index -= 1)
@@ -142,7 +142,7 @@ function wrappedRegistration(original, parentTestId, forcedStatus) {
         // `test.todo("name")` and `it.todo("name")` have no body and are still
         // tests the runner counts.
         const callback = index < 0 ? {} : args[index];
-        const location = callerLocation(supercovNodeTest);
+        const { caller, test: location } = registrationLocation(supercovNodeTest);
         const identity = {
             runner: "node:test",
             name: parentTestId
@@ -285,7 +285,7 @@ function wrappedRegistration(original, parentTestId, forcedStatus) {
             : function supercovNodeTestCallback(context) {
                 return execute(this, context);
             };
-        const registration = registrationAt(location);
+        const registration = registrationAt(caller);
         if (registration)
             return registration(this === undefined ? original : original.bind(this), next);
         return Reflect.apply(original, this, next);
@@ -309,7 +309,7 @@ function restoringHook(original, scope, hookName = "hook") {
         const index = callbackIndex(args);
         if (index < 0) return Reflect.apply(original, this, args);
         const callback = args[index];
-        const location = callerLocation(supercovNodeTestHook);
+        const { test: location } = registrationLocation(supercovNodeTestHook);
         let invocation = 0;
         const execute = (receiver, context, done) => {
             const identity = { runner: "node:test", role: "setup", name: `[${hookName}] ${callback.name || "anonymous"}`,

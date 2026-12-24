@@ -73,6 +73,12 @@ export function testTags(named, titles) {
     }
     return tags;
 }
+// The spec file a Playwright test is in: the one the runner loaded, not the
+// one that called `test(...)`, which is another where a library or a helper of
+// the project's registers tests. A test case (the runner's) or a test info.
+export function specFile(test) {
+    return test._requireFile || test.file || test.location?.file;
+}
 export function inferTestProvenance({ runner, file, project, explicitKind, tags, }) {
     const carried = tags ?? [];
     const kindTag = explicitKind?.trim()

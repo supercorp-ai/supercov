@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { inferTestProvenance, testTags } from "./provenance.mjs";
+import { inferTestProvenance, specFile, testTags } from "./provenance.mjs";
 import { appendJsonLineDurableSync, appendJsonLineSync } from "./atomic.mjs";
 const GENERATED_EVIDENCE_DIRECTORY = "__SUPERCOV_EVIDENCE_DIRECTORY__";
 const evidenceWriterIdentity = () => (process.env.SUPERCOV_EXECUTION_LOG_SHARD ?? `pid-${process.pid}`)
@@ -78,7 +78,7 @@ export default class SupercovPlaywrightReporter {
                 : GENERATED_EVIDENCE_DIRECTORY);
         if (!evidenceDirectory)
             return;
-        const testFile = relative(process.cwd(), test.location.file)
+        const testFile = relative(process.cwd(), specFile(test))
             .split(sep)
             .join("/");
         const payload = {

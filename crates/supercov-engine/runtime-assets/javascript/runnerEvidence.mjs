@@ -81,6 +81,14 @@ export function runnerExecutionScope(identity) {
 // greedy path would otherwise take `file.ts:2:5` for the file `file.ts:2`.
 const FRAME_WITH_COLUMN = /(?:^at (?:async )?| \()((?:file:\/\/|\/|[A-Za-z]:[\\/]|\\\\).*):(\d+):(\d+)\)?$/;
 const FRAME_WITH_LINE = /(?:^at (?:async )?| \()((?:file:\/\/|\/|[A-Za-z]:[\\/]|\\\\).*):(\d+)\)?$/;
+function frameLocation(entry) {
+    const match = entry && (FRAME_WITH_COLUMN.exec(entry) ?? FRAME_WITH_LINE.exec(entry));
+    return match ? {
+        file: match[1],
+        line: Number(match[2]),
+        ...(match[3] === undefined ? {} : { column: Number(match[3]) }),
+    } : undefined;
+}
 export function callerLocation(boundary = callerLocation) {
     // Omit the registration wrapper by identity. A user file may have the same
     // basename as a runtime adapter. Parse the location suffix, not individual
@@ -90,21 +98,82 @@ export function callerLocation(boundary = callerLocation) {
         Error.captureStackTrace(error, boundary);
         if (typeof error.stack !== "string")
             return {};
-        const entry = error.stack.split("\n")[1]?.trim();
-        const match = entry && (FRAME_WITH_COLUMN.exec(entry) ?? FRAME_WITH_LINE.exec(entry));
-        if (!match)
-            return {};
-        return {
-            file: match[1],
-            line: Number(match[2]),
-            ...(match[3] === undefined ? {} : { column: Number(match[3]) }),
-        };
+        return frameLocation(error.stack.split("\n")[1]?.trim()) ?? {};
     }
     catch {
         // Custom formatters must not prevent registration. Missing provenance
         // is explicit, never replaced with an unrelated deeper caller.
         return {};
     }
+}
+// Where Supercov's own files are: a frame in one of them is no caller.
+const OWN_DIRECTORY = dirname(fileURLToPath(import.meta.url)) + sep;
+// Node loading a module. A frame above one belongs to the file that asked
+// for the module, which registered nothing itself: `test/index.js` that
+// requires `./a.js` is not where a.js's tests are.
+const LOADER_FRAME = /\(node:internal\/modules\/|^at (?:async )?node:internal\/modules\//;
+// The test file this process runs, where its runner says: `node --test`
+// starts a process for each, and Bun names the one it is loading.
+function runningTestFile() {
+    if (typeof Bun !== "undefined")
+        return typeof Bun.main === "string" && isAbsolute(Bun.main) ? Bun.main : undefined;
+    return process.env.NODE_TEST_CONTEXT === "child-v8" ? process.argv[1] : undefined;
+}
+function projectFile(file) {
+    let path = file;
+    try {
+        if (file.startsWith("file:"))
+            path = fileURLToPath(file);
+    }
+    catch {
+        return false;
+    }
+    return !/[\\/]node_modules[\\/]/.test(path) && !path.startsWith(OWN_DIRECTORY);
+}
+/**
+ * Where a test is registered: `caller`, what called the runner, and `test`,
+ * the place in the test file that led to it. They are one for `test(...)` in
+ * a test file. A library that registers tests for its users calls the runner
+ * from node_modules, and a helper of the project's from a file of its own:
+ * the test is the file's that called them. A caller can leave no frame at
+ * all (Bun drops one that ends in `return test(...)`), or only the library's
+ * (a test registered after an await): the test is then the running file's,
+ * with no line.
+ */
+export function registrationLocation(boundary = registrationLocation) {
+    const limit = Error.stackTraceLimit;
+    let lines;
+    try {
+        // Far enough to pass a library's own calls. An author who turned
+        // stack traces off keeps them off.
+        if (typeof limit === "number" && limit > 0 && limit < 100)
+            Error.stackTraceLimit = 100;
+        const error = {};
+        Error.captureStackTrace(error, boundary);
+        lines = typeof error.stack === "string" ? error.stack.split("\n").slice(1) : [];
+    }
+    catch {
+        lines = [];
+    }
+    finally {
+        if (Error.stackTraceLimit !== limit)
+            Error.stackTraceLimit = limit;
+    }
+    const caller = frameLocation(lines[0]?.trim()) ?? {};
+    let test;
+    for (const line of lines) {
+        const entry = line.trim();
+        if (LOADER_FRAME.test(entry))
+            break;
+        const location = frameLocation(entry);
+        if (location && projectFile(location.file) && location.file !== test?.file)
+            test = location;
+    }
+    if (!test) {
+        const running = runningTestFile();
+        test = running ? { file: running } : caller;
+    }
+    return { caller, test };
 }
 /**
  * A compact attempt file names its scope on a writer's first line only; each
