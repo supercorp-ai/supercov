@@ -1,1 +1,0 @@
-- Rust tests that spend their time in small functions run faster under coverage: probes with nothing run between them share one call.

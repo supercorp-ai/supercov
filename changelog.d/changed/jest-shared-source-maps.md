@@ -1,1 +1,0 @@
-- Jest suites with many test files run faster: a worker parses each measured file's source map once, not again for every test file that checks an error with `toThrow`.

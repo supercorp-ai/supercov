@@ -1,1 +1,0 @@
-- Vitest runs start about 30 ms sooner: Vite no longer bundles Supercov's reporters into the configuration on every run.

@@ -1,5 +1,24 @@
 # Changelog
 
+## 5.2.12
+
+**Changed**
+
+- **Go: a run with nothing changed is faster than `go test` itself.** Supercov hands `go test` the test binaries and vet results of an earlier run where the tool, its flags, its environment and every file it reads are the same. cobra's run went from 197 ms to 118 ms (plain `go test` 124 ms, with `-cover` 130 ms) and gin's from 486 ms to 328 ms (387 and 405), with the same coverage. What vet finds is still printed each time. The first run in a checkout keeps nothing, so a CI job that starts from a fresh one pays nothing. The outputs are kept in `.supercov/cache/go-tools`, at most 1 GB.
+- **Go: a run after an edit is faster too.** Only the files that changed are instrumented, and Go compiles only what they reach: each file keeps its own probe numbers, a probe is a store into an array of a constant size, and debug information `go test` leaves out of a test binary is not compiled. cobra's `go test` step went from 1.65 s to 1.48 s and gin's from 2.54 s to 2.26 s (with `-coverprofile` 1.43 and 2.34).
+- **Rust: a run after an edit rebuilds only the crates Cargo would.** Every edit used to rebuild each crate of the workspace and Supercov's recorder. Probes also cost less to compile and to run: on bytes, the test with the hottest loop runs 6% faster. Supercov asks `cargo` and `rustc` about the project side by side, so the first test starts sooner.
+- **Ruby: from the third run in a checkout on, files load as an earlier run compiled them**, as Bootsnap does for a Rails app. On Shopify's liquid a measured run went from 477 ms to 421 ms (465 ms with SimpleCov), with byte-identical evidence. They are kept in `.supercov/cache/ruby-compiled`.
+- **JavaScript: Jest suites with many test files run faster.** A worker parses each measured file's source map once, a test's record takes less time to write, and ts-jest reuses the tests it already compiled. commander's Jest suite went from 7.7 s to 6.1 s (3.7 s plain, 5.6 s with Jest's own coverage). Mocha, Vitest and `node --test` runs spend a little less time as well.
+- **Less time around the tests.** For Go, JavaScript, Java, Kotlin and Rust, making the project's copy no longer waits for the disk: on a busy one, that wait held some runs up for half a second. For every language but JavaScript, a file Supercov read for an earlier run is not parsed again unless it changed.
+
+**Fixed**
+
+- Tests a library starts are recorded and mutation-tested. A library that registers its users' tests (a property-testing one such as `@anomaly/tear`: `propTest("sorts", ...)`) calls the runner from `node_modules`. Under `node:test` and Playwright those tests were not seen: their coverage had no test, and a mutant they catch could be reported as survived or as an error. `supercov mutants` runs them under Bun as well, and those a helper file of the project's registers.
+- Under Bun, code a test reaches after an `await` is always credited to that test. A line that several tests reached after awaiting something was recorded for the first of them only, so `supercov mutants` could skip the test that catches a mutant and report it as survived. Bun's `async_hooks.createHook is not implemented` warning is gone from the output too.
+- A playwright-bdd suite runs under Supercov. It failed with `No tests found`, because the library looked for its generated specs beside Supercov's configuration instead of the project's.
+- Express's `res.sendFile` with a whole path answers as it does without Supercov. It was a 404 for every file of the project: Express takes a directory whose name starts with a dot for a hidden one, and Supercov's copy lies in `.supercov`.
+- Rust: a condition whose type only its `if` settles now compiles under Supercov.
+
 ## 5.2.11
 
 **Changed**

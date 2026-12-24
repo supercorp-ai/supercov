@@ -1,1 +1,0 @@
-- Jest and Mocha runs write each test's record in the compact form Vitest's already use, which takes less time to write and read.

@@ -1,1 +1,0 @@
-- A run in the isolated copy keeps the project's file times, so ts-jest reuses the tests it already compiled instead of compiling them again on every run.
