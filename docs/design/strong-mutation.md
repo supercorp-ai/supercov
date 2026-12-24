@@ -258,6 +258,44 @@ candidatesAfter, escaped }`, and their text a line each:
   2 module-level mutant(s) kept every test that loaded their module: their value was read while a module loaded
 ```
 
+## A module's own constants
+
+`const PROTOCOL = /^[a-z]+:/` at a module's top level changes once, as the
+module loads, so by the rule above each of its mutants ran every test of every
+file that loaded the module. On ufo (489 tests, 13 files) 14 such mutants
+survived, each after 12 or 13 test files. Yet a constant the module does not
+export is read only where its file names it (`js_constant_uses.rs`). Where each
+of those places is in a function's body, the mutant is the same change made at
+each of them, and its candidates are those a mutant at each would have, by the
+same rules: a test that ran one, every test of a file that ran one as its
+modules loaded, every test where work no test is credited with did.
+
+**Which constants.** A top-level `const` with one name, not exported, whose
+value is a string, number, boolean, `null` or regular expression, or operators
+over those: no object, array or function, which others can hold and change, no
+`BigInt`, whose operators can throw, and nothing that runs code. The file is a
+module (a classic script's names are its whole page's) and has no `eval`.
+A use outside a body leaves the constant out: at the top level, an export, a
+parameter's default (it runs before the function's point), a class's field.
+So does a use in a function left without a point of its own.
+
+It needs only coverage, so every run has it, with or without the mutants'
+probes. The plan says `narrowed` for it as for a value read through a literal.
+Like the plan's every rule it takes a test's evidence as its own; a tool that
+reads a module's private names from outside (`rewire`) is not seen.
+
+## A mutant's own statement
+
+A method's body runs with its function, though the statement around the
+function (the export of the object it is on) ran once, as the module loaded,
+in whichever test loaded it first: a test that ran the function is a candidate
+though it did not run that statement. A statement *inside* the function
+(`statementInside`) is another matter: a test that ran the function and
+returned before it never ran the mutant, and is no candidate. Only where each
+record that ran the statement ran the function too: an async function a test
+began can reach a later statement after that test, credited to other work, and
+then the function's run is enough, as before.
+
 ## The continuous pass (Vitest 4 and later)
 
 Where Supercov's spawner forks Vitest's workers (Vitest 4 and later, files

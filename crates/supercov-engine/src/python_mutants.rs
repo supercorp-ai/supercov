@@ -1893,6 +1893,8 @@ fn listed_with(
             }),
             untestable: None,
             reads: None,
+            used_in: None,
+            statement_inside: false,
             is_static: false,
             unplaceable: None,
         })

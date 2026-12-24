@@ -416,6 +416,8 @@ pub(crate) fn candidate(
         is_static: false,
         unplaceable: None,
         reads: None,
+        used_in: None,
+        statement_inside: false,
         log_only: false,
     }
 }

@@ -55,6 +55,7 @@ pub mod javascript_run;
 #[cfg(test)]
 mod js_babel_print;
 pub mod js_compiled_equivalence;
+mod js_constant_uses;
 mod js_copy;
 mod js_edits;
 pub mod js_instrumenter;
