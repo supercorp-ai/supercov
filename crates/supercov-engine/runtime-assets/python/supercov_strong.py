@@ -715,6 +715,8 @@ class Driver:
         # Whether a test fails without a mutant after given tests, by the
         # tests before it and it: what a confirmation found.
         self.confirmed: dict = {}
+        # The tests a mutant hung in, which run last for the mutants after it.
+        self.hung: set = set()
         self.summary = {
             "summary": True,
             "runner": runner.name,
@@ -919,6 +921,8 @@ class Driver:
 
     def _start(self, job):
         job.setdefault("began", time.monotonic())
+        if job["mutant"] is not None and not job.get("alone"):
+            job["places"] = sorted(job["places"], key=self.hung.__contains__)
         if job.get("fresh"):
             return self._spawn_fresh(job, job["places"], job["limit"])
         return self._fork(job, job["places"], job["stop"], job["limit"])
@@ -1073,21 +1077,17 @@ class Driver:
                 return None
             if timed_out:
                 if not job.get("alone"):
-                    # Past its limit beside other forks: the machine may have
-                    # been busier than when the baseline ran. Its tests run
-                    # again alone, first without the mutant, whose time sets
-                    # the limit, then with it.
-                    self.summary["aloneReruns"] += 1
-                    return [
-                        {
-                            "mutant": None,
-                            "rebaseline": job,
-                            "places": job["places"],
-                            "stop": False,
-                            "limit": max(600.0, job["limit"]),
-                            "alone": True,
-                        }
-                    ]
+                    if ran < len(job["places"]):
+                        # The test it hangs in goes last from here on, for
+                        # each mutant: of two tests that take as long without
+                        # a mutant, one can wait ten seconds for a lock where
+                        # the other fails at once.
+                        self.hung.add(job["places"][ran])
+                        if "without" not in job and len(job["places"]) > 1:
+                            # Any test may kill the mutant: the others first.
+                            hung = job["places"][ran]
+                            return [dict(job, places=[p for p in job["places"] if p != hung], without=hung)]
+                    return self._run_alone(job)
                 self._verdict(
                     mutant,
                     "timeout",
@@ -1108,12 +1108,35 @@ class Driver:
                     reason="the test process ended before its tests did",
                 )
                 return None
+            if "without" in job:
+                return self._run_alone(job)
             self._verdict(mutant, "survived", tests=ran, started=job["began"])
             return None
 
         self._run_jobs(jobs, on_mutant)
         self.summary["durationMs"] = int((time.monotonic() - started) * 1000)
         self._write(self.summary)
+
+    def _run_alone(self, job):
+        """A mutant whose tests ran past their limit beside other forks: the
+        machine may have been busier than when the baseline ran. They run
+        again alone, first without the mutant, whose time sets the limit,
+        then with it: the test it hung in too, where the others ran without
+        that one since and let the mutant live."""
+        job = dict(job)
+        if "without" in job:
+            job["places"] = job["places"] + [job.pop("without")]
+        self.summary["aloneReruns"] += 1
+        return [
+            {
+                "mutant": None,
+                "rebaseline": job,
+                "places": job["places"],
+                "stop": False,
+                "limit": max(600.0, job["limit"]),
+                "alone": True,
+            }
+        ]
 
     def _rebaselined(self, job, child, timed_out):
         """The mutant's tests, run alone without it after they ran past their
@@ -1153,6 +1176,8 @@ class Driver:
         self.summary["overturned"] += 1
         rest = [place for place in job["places"] if place != killer]
         if not rest:
+            if "without" in job:
+                return self._run_alone(dict(job, places=[]))
             self._verdict(mutant, "survived", tests=len(job["places"]), started=job["began"], reason="its only killing test fails without it after the same tests")
             return None
         return [dict(job, places=rest)]
