@@ -1,5 +1,14 @@
 # Changelog
 
+## 5.2.13
+
+**Changed**
+
+- **JavaScript and TypeScript: `supercov mutants` is up to a third faster on Vitest 4 and later.** Each worker finds Vitest's own modules where the first worker found them, which was a large part of starting one. ufo's mutants went from 100 s to 69 s and cookie-es's from 42 s to 31 s on the same machine, with every verdict the same.
+- **JavaScript and TypeScript: fewer tests run per mutant, with every runner.** A mutant of a constant its module keeps to itself (`const WORD = /^[a-z]+$/`) runs the tests that use the constant, not every test that loaded the module. A test file whose tests all returned before reaching a mutant's statement no longer runs for it.
+- **Python: `supercov mutants` no longer waits for a test a mutant holds up** (one that waits ten seconds for a lock the mutant removed) while other tests could kill the mutant. Those run first, and the slow test last, for later mutants too. A mutant that no other test kills still gets its whole time limit.
+- **JavaScript: each Node process of a run starts about 2 ms sooner.** Supercov no longer loads Node's cryptography and argument parser in programs that need neither.
+
 ## 5.2.12
 
 **Changed**

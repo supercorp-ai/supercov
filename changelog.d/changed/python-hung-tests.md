@@ -1,1 +1,0 @@
-- `supercov mutants` on Python no longer waits for a test a mutant holds up (one that waits ten seconds for a lock the mutant removed) while other tests could kill the mutant: those run first, and the slow test last, for later mutants too. Each mutant that no other test kills still gets its whole time limit.
