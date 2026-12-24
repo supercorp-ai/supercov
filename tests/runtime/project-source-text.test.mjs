@@ -133,3 +133,45 @@ test("without a compile cache the lengths are worked out in each process", t => 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).sandboxed, "instrumented");
 });
+
+test("a package's read maps no stack, and a test compiled into node_modules is known by its map", t => {
+  const { copy, authored } = project(t);
+  mkdirSync(resolve(copy, "node_modules/.cache/tool"), { recursive: true });
+  // What a tool compiled test/read.cjs to, mapped back to it as source-map-support does.
+  writeFileSync(resolve(copy, "node_modules/.cache/tool/out.cjs"), "const fs = require('node:fs');\nmodule.exports = (file) => fs.readFileSync(file, 'utf8');\n");
+  writeFileSync(resolve(copy, "count.cjs"), `
+    const { resolve } = require("node:path");
+    const file = resolve(__dirname, "assets/widget.js");
+    const bundler = require("./node_modules/bundler/index.cjs");
+    const compiled = require("./node_modules/.cache/tool/out.cjs");
+    let formatted = 0;
+    const mapped = (error, frames) => {
+      formatted += 1;
+      return [error, ...frames.map((frame) => "    at " + String(frame).replace("node_modules/.cache/tool/out.cjs", "test/read.cjs"))].join("\\n");
+    };
+    Error.prepareStackTrace = mapped;
+    const read = (reader, path) => { formatted = 0; const text = reader(path); return { text, formatted }; };
+    const seen = {
+      bundled: read(bundler, file),
+      dotted: read(bundler, resolve(__dirname, "assets") + "/../assets/widget.js"),
+      compiled: read(compiled, file),
+      evaluated: read((path) => eval("require('node:fs').readFileSync(path, 'utf8')"), file),
+      kept: Error.prepareStackTrace === mapped,
+    };
+    delete Error.prepareStackTrace;
+    const own = Object.hasOwn(Error, "prepareStackTrace");
+    bundler(file);
+    seen.absent = Object.hasOwn(Error, "prepareStackTrace") === own;
+    process.stdout.write(JSON.stringify(seen));
+  `);
+  const result = run(copy, ["count.cjs"]);
+  assert.equal(result.status, 0, result.stderr);
+  const seen = JSON.parse(result.stdout);
+  assert.match(seen.bundled.text, /instrumented/);
+  assert.equal(seen.bundled.formatted, 0);
+  assert.match(seen.dotted.text, /instrumented/);
+  assert.equal(seen.compiled.text, authored);
+  assert.match(seen.evaluated.text, /instrumented/);
+  assert.equal(seen.kept, true);
+  assert.equal(seen.absent, true);
+});
