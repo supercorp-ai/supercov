@@ -344,10 +344,11 @@ if (args.variant === 'prof-arena') process.env.MALLOC_ARENA_MAX = '2';
 async function installSupercov() {
   // SUPERCOV_BENCH_VERSION: a published release, run as npm installs it,
   // in place of a binary built from the working tree.
+  // SUPERCOV_BENCH_WRAPPER: the npm release whose launcher runs that binary.
   const published = process.env.SUPERCOV_BENCH_VERSION;
   const binary = process.env.SUPERCOV_BENCH_BINARY;
   if (!published && (!binary || !existsSync(binary))) throw new Error(`SUPERCOV_BENCH_BINARY (${binary}) is not a file`);
-  const wrapper = published || corpus.tools.supercovWrapper;
+  const wrapper = published || process.env.SUPERCOV_BENCH_WRAPPER || corpus.tools.supercovWrapper;
   const prefix = join(workRoot, 'supercov-cli');
   mkdirSync(prefix, { recursive: true });
   await phase('tool-install', `npm i --prefix ${prefix} --no-audit --no-fund supercov@${wrapper} >/dev/null && ls ${prefix}/node_modules/.bin`, { cwd: workRoot });
