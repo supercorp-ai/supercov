@@ -173,7 +173,18 @@ function installProjectSourceText() {
                     return workspace;
                 }
             })()])];
+    // Not through the module's own `relative`, which is patched below: every
+    // read of a measured file, one per module of each test file under Jest,
+    // looked the file up there as well.
+    const relativePath = path.relative;
+    const prefixes = sep === "/" ? roots.map((root) => root.endsWith("/") ? root : `${root}/`) : undefined;
     const local = (file) => {
+        // Absolute and with nothing to resolve: inside a root it starts with it.
+        if (prefixes && typeof file === "string" && file[0] === "/" && !/\/\.{0,2}(?:\/|$)/.test(file)) {
+            for (const prefix of prefixes)
+                if (file.startsWith(prefix))
+                    return file.slice(prefix.length);
+        }
         let absolute;
         try {
             absolute = resolve(file instanceof URL ? fileURLToPath(file) : file);
@@ -182,7 +193,7 @@ function installProjectSourceText() {
             return undefined;
         }
         for (const root of roots) {
-            const inside = relative(root, absolute);
+            const inside = relativePath(root, absolute);
             if (inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside))
                 return inside.split(sep).join("/");
         }
@@ -197,8 +208,56 @@ function installProjectSourceText() {
     };
     const testFile = (file) => /(?:^|\/)(?:tests?|__tests__|specs?|e2e)\//.test(file) ||
         /[._-](?:test|spec)\.[cm]?[jt]sx?$/.test(file);
+    // Whether the first frame above `above` that is not Supercov's or Node's
+    // is an installed package's, by the frames as they ran. A process with
+    // source-map-support maps each frame of a stack it formats, which was
+    // most of what reading a file cost under Jest. A package's own code is no
+    // test, wherever a map says it was written. A directory a tool keeps in
+    // node_modules (`.cache`, `.vite-temp`) can hold a compiled test, and is
+    // left to the mapped frames.
+    const readByPackage = (above) => {
+        const holder = {};
+        const limit = Error.stackTraceLimit;
+        const prepare = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+        let sites;
+        try {
+            Error.stackTraceLimit = 8;
+            Error.prepareStackTrace = (_error, frames) => frames;
+            Error.captureStackTrace(holder, above);
+            sites = holder.stack;
+        }
+        catch {
+            return false;
+        }
+        finally {
+            Error.stackTraceLimit = limit;
+            if (prepare)
+                Object.defineProperty(Error, "prepareStackTrace", prepare);
+            else
+                delete Error.prepareStackTrace;
+        }
+        if (!Array.isArray(sites))
+            return false;
+        for (const site of sites) {
+            if (site.isEval())
+                return false;
+            const file = site.getFileName();
+            if (typeof file !== "string" || file.startsWith("node:"))
+                continue;
+            const segments = file.split(/[\\/]/);
+            const packages = segments.lastIndexOf("node_modules");
+            const own = segments.lastIndexOf(".supercov");
+            // Supercov's runtime is a package of the copy's `.supercov`.
+            if (own >= 0 && packages === own + 1)
+                continue;
+            return packages > own && !(segments[packages + 1] ?? ".").startsWith(".");
+        }
+        return false;
+    };
     // Whether the first project frame above `above` is a test file's.
     const readByTest = (above) => {
+        if (readByPackage(above))
+            return false;
         const holder = {};
         const limit = Error.stackTraceLimit;
         try {
