@@ -58,9 +58,15 @@ Where the time goes:
 | What each kind of probe costs bytes' hottest test (one removed at a time; plain 677 ms, measured 1,089) | statements 170 ms, function entries 119, conditions 57, assertions 53; with none it runs as fast as plain | Measured |
 | Room for an edit in a file's place from the first numbering on (#872) | after an edit that adds an `if`: bytes 2,761 → 2,411 ms (`cargo llvm-cov` 2,338), ripgrep 11,075 → 7,107 (8,866), semver and serde-json unchanged | Kept |
 | One call for probes with nothing run between them: an assertion and the next statement, a condition of plain names and the statement each outcome goes to, a statement and the first in the block it opens | after an edit: bytes 3,483 → 3,336 ms on a slower machine (`cargo llvm-cov` 2,711), semver and serde-json unchanged; reports identical | Kept |
+| The hottest test on its own, one test at a time (plain, `cargo llvm-cov`, Supercov) | Intel Xeon 6975P-C: 0.77, 1.38, 1.18 s. How far each tool is from plain depends on the processor: compare them only on one machine | Measured |
+| A probe's "seen" check written as inline assembly | the test about 220 ms faster on x86, and more than that lost compiling it | Dropped |
+| Probes the compiler knows cannot unwind (`extern "C"`) | after an edit, eight machines: bytes unchanged or up to 4% slower; semver, serde-json and ripgrep unchanged | Dropped |
+| A probe's "seen" byte compared in place, as a plain read of a static, with the call made only the first time | after an edit: bytes 1-12% slower on eight machines, ripgrep, semver and serde-json 4-8% slower: more to compile, and the test no faster | Dropped |
+| Probes called directly, not through the linker's table | bytes' hottest test 0-6% faster, nothing on the EPYC 7763; needs an unstable compiler flag | Dropped |
+| Which processors bytes is behind on (plain, `cargo llvm-cov`, Supercov; hottest test) | EPYC 9V45 0.78, 1.39, 1.14 s; Xeon 6975P-C 0.82, 1.42, 1.22; EPYC 9V74 1.02, 1.11, 1.42; EPYC 7763 1.36, 1.42, 1.90. Supercov adds 40-50% on all; `cargo llvm-cov` 5-9% on the last two | Measured |
 
 **Remaining on bytes:**
-- About 30% is one test running instrumented code in a hot loop.
+- About 30% is one test running instrumented code in a hot loop. Probes are about a fifth of its time. To profile a test binary outside a run, set `SUPERCOV_RUST_EVIDENCE_DIR`: without it every probe tries to open its record again, and the test looks three times slower than plain.
 - About 25% is compiling doctests and about 15% is linking them; plain `cargo test` does that work too.
 - Probes are already a few loads and compares.
 
@@ -81,8 +87,11 @@ Where the time goes:
 | What Go's compiler pays for the probes: cobra's package, then with its tests | plain 178 and 613 ms, measured 230 and 699, `go build -cover` 249 and 702; without condition wrappers 204 and 663, without `/*line*/` 223 and 688 | Measured |
 | The project's copy swapped in without syncing its directories | cobra on Actions, 40 rounds: with another process writing to the disk 1.243 → 1.060 s (`go test -cover` 0.847); on a quiet disk the same. With no sync at all, saving the run included, 0.854 s | Kept; saving the run still syncs |
 | Fixed evidence path, so Go's build cache reuses test packages (#362) | gin 3.5× → 1.84×, cobra 3.5× → 2.25×; test command 2.27 → 1.07 s | Kept |
+| Go's compiler told to grow its heap to 256 or 512 MB before collecting (`-d=gcstart`) | whole runs after an edit, two machines each: cobra 0.4-1.6% and 2.3% faster, gin 1.3% and 0.3-1.4%; up to 512 MB for each package compiling at once, and Go 1.23 has no such setting | Dropped |
+| `go vet` on the instrumented copy | off, it saves cobra 63 ms, and `go test -cover` 46: most of it is not Supercov's | Measured |
+| The same work: `go test -coverpkg=./...` | cobra after an edit, four machines, default `-coverprofile`, `-coverpkg=./...`, Supercov: 1.40, 1.51, 1.55 s; 1.56, 1.69, 1.72; 1.10, 1.20, 1.20; 1.38, 1.50, 1.50 | Measured |
 
-**Left:** about 0.3 s per run to copy and re-instrument the workspace.
+**Left:** on cobra, what Go's default leaves out. Its `doc` tests run code of the main package; `-coverprofile` compiles that package plain for them (145 ms) and does not record those lines. Supercov records them, so it compiles it measured (191 ms), and Go builds nothing of the main test binary until that is done. Beside that, about 0.1 s per run of Supercov's own work.
 
 ### Ruby
 
