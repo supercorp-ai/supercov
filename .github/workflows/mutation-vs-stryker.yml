@@ -1,6 +1,6 @@
 name: Mutation testing, StrykerJS and Supercov
 
-# StrykerJS and a published Supercov release on one project of
+# StrykerJS and a published Supercov release (or one built from a revision) on one project of
 # benchmarks/mutation/corpus.json, each in a job of its own on the same kind
 # of runner: StrykerJS's set-up, dry run and mutants against Supercov's
 # measured run and strong pass (benchmarks/mutation/README.md). Run it from
@@ -19,13 +19,38 @@ on:
         description: "A project of benchmarks/mutation/corpus.json"
         required: false
         default: hono
+      supercov_ref:
+        description: "A revision to build Supercov from, in place of the npm release"
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' && inputs.supercov_ref != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.supercov_ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: coverage-competitors
+      # Optimised as a release is.
+      - run: cargo build --locked --release --bin supercov
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supercov-binary
+          path: target/release/supercov
+
   tool:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'mutation-vs-stryker')
+    needs: build
+    if: ${{ !cancelled() && needs.build.result != 'failure' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'mutation-vs-stryker')) }}
     # Both tools in one job, one after the other, so they share a machine.
     name: ${{ inputs.project || 'hono' }}
     runs-on: ubuntu-latest
@@ -37,9 +62,15 @@ jobs:
           node-version: 24
       - name: GNU time
         run: test -x /usr/bin/time || (sudo apt-get update -qq && sudo apt-get install -y -qq time)
+      - if: ${{ needs.build.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: supercov-binary
+          path: ${{ runner.temp }}/supercov-binary
       - name: Run
         env:
-          SUPERCOV_BENCH_VERSION: ${{ inputs.version || 'latest' }}
+          SUPERCOV_BENCH_VERSION: ${{ inputs.supercov_ref == '' && (inputs.version || 'latest') || '' }}
+          SUPERCOV_BENCH_REF: ${{ inputs.supercov_ref }}
           PROJECT: ${{ inputs.project || 'hono' }}
           npm_config_minimum_release_age: "0"
           pnpm_config_minimum_release_age: "0"
@@ -47,6 +78,12 @@ jobs:
           pnpm_config_strict_dep_builds: "false"
           COREPACK_ENABLE_STRICT: "0"
         run: |
+          if [ -n "$SUPERCOV_BENCH_REF" ]; then
+            chmod +x "$RUNNER_TEMP/supercov-binary/supercov"
+            export SUPERCOV_BENCH_BINARY="$RUNNER_TEMP/supercov-binary/supercov" SUPERCOV_BENCH_BINARY_KEY="$SUPERCOV_BENCH_REF"
+            # Run through the newest release's launcher.
+            export SUPERCOV_BENCH_WRAPPER=latest
+          fi
           # StrykerJS; Supercov's first `supercov mutants` (nothing measured
           # before it); Supercov's strong pass after a measured run, as in CI
           # that already measures coverage.
