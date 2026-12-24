@@ -36,9 +36,14 @@ const edits = {
   jvm: (round) => `\n  static int supercovEdited() {\n    return ${round};\n  }\n`,
 };
 
+// No two runs of this script make the same edit: a build cache that outlives
+// one, as setup-go's did, otherwise has it compiled already, and the "edited"
+// run times an unchanged one.
+const firstEdit = (Math.floor(Date.now() / 1000) % 1_000_000) * 1000;
+
 const editedText = (language, text, round) => {
   const at = language === 'jvm' ? text.lastIndexOf('}') : text.length;
-  return text.slice(0, at) + edits[language](round) + text.slice(at);
+  return text.slice(0, at) + edits[language](firstEdit + round) + text.slice(at);
 };
 
 const projects = {
@@ -320,7 +325,7 @@ if (diagnose) {
     const commands = [['plain', plainDir, project.test], ['native', native, project.native], [diagnose.label, dir, `${diagnose.path} -- ${project.test}`]];
     for (const [label, at, command] of commands.filter(([, at]) => at)) {
       const text = readFileSync(join(at, file), 'utf8');
-      writeFileSync(join(at, file), editedText('go', text, 1000));
+      writeFileSync(join(at, file), editedText('go', text, 999));
       shell(at, command.replace('go test', `go test -debug-actiongraph=${join(diag, `actions-${label}.json`)}`), `diag-go-actions-${label}`, true);
       writeFileSync(join(at, file), text);
     }
