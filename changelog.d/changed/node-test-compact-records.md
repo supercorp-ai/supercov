@@ -1,0 +1,1 @@
+- `node --test` runs write what each test ran as tables rather than an object per event, which only their largest tests did before.

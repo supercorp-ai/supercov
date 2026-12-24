@@ -9332,10 +9332,23 @@ test('positive', t => {
             .find(|entry| entry.path.ends_with(".mcdc.jsonl"))
             .unwrap();
         let record: serde_json::Value = serde_json::from_slice(&result.contents).unwrap();
-        let server = record["server"].as_array().unwrap();
-        assert_eq!(server[0]["scope"], record["scope"]);
-        assert!(server.len() > 2);
-        assert!(server[1..].iter().all(|event| event["scope"] == "previous"));
+        // The normal record holds its events as tables, a durable one as
+        // the journal's records.
+        let events = if durable == "1" {
+            let server = record["server"].as_array().unwrap();
+            assert_eq!(server[0]["scope"], record["scope"]);
+            assert!(server[1..].iter().all(|event| event["scope"] == "previous"));
+            server.len() - 1
+        } else {
+            assert_eq!(record["server"]["scope"], record["scope"]);
+            let blocks = record["server"]["blocks"].as_array().unwrap();
+            assert_eq!(blocks.len(), 1);
+            let rows = blocks[0]["rows"].as_array().unwrap();
+            rows.iter()
+                .map(|row| row[2].as_array().unwrap().len())
+                .sum()
+        };
+        assert!(events > 1);
         let file = format!(
             "server/attempts/{}.jsonl",
             record["scope"]["attemptId"].as_str().unwrap()
@@ -9344,10 +9357,7 @@ test('positive', t => {
             entries.iter().any(|entry| entry.path == file),
             durable == "1"
         );
-        assert_eq!(
-            summary["data"]["transport"]["scopedServerRecords"],
-            server.len() - 1
-        );
+        assert_eq!(summary["data"]["transport"]["scopedServerRecords"], events);
         // The two positive assertions hit the same statement. Both of
         // their phases count, including when a probe repeats in the first.
         let line = project
@@ -9362,7 +9372,7 @@ test('positive', t => {
         assert_eq!(decision["vectors"].as_array().unwrap().len(), 2);
         (
             summary["data"]["coverage"].clone(),
-            server.len(),
+            events,
             decision["conditions"].clone(),
         )
     };
@@ -9557,7 +9567,7 @@ process.on('exit', () => {
   const dir = process.env.SUPERCOV_EVIDENCE_DIR;
   const path = join(dir, readdirSync(dir).find(name => name.endsWith('.mcdc.jsonl')));
   const bytes = readFileSync(path);
-  if (JSON.parse(bytes).server[0].type === 'inline-values') truncateSync(path, bytes.length - 1);
+  if (JSON.parse(bytes).server.blocks) truncateSync(path, bytes.length - 1);
 });
 "#,
     );

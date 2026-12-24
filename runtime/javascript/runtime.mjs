@@ -1183,7 +1183,9 @@ function flushBufferedServerEvidence(scope, inline = false) {
         process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST !== "1" &&
         !fs.existsSync(buffered.path)) {
       const { probes, ids, times, spans } = buffered;
-      if (ids.length >= 16384 && times.every(Number.isSafeInteger))
+      // As tables: an object per event cost a test file more to build and
+      // write than the events themselves.
+      if (times.every(Number.isSafeInteger))
         return { scope, probes, ids, times, spans };
       const records = [{ type: "inline-values", scope }];
       for (let i = 0; i < ids.length; ++i) {
