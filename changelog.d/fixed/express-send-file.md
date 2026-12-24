@@ -1,0 +1,1 @@
+- Express's `res.sendFile` with a whole path answers as it does without Supercov. It was a 404 for every file of the project: Express takes a directory whose name starts with a dot for a hidden one, and Supercov's copy lies in `.supercov`.

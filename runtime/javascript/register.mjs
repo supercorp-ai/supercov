@@ -929,6 +929,55 @@ else {
         return Reflect.apply(compile, this, [content, filename, ...rest]);
     };
 }
+// Express's `res.sendFile` given a whole path refuses one with a name in it
+// that starts with a dot: `send`, which serves it, takes any for a hidden file
+// of the project's. The copy lies in `.supercov`, so every file sent this way
+// was a 404. A path in the copy is judged as the project's own, which is
+// refused still where the project itself holds, or lies in, such a directory.
+//
+// Appended to `send` as it is compiled, and, where Jest loads a test's
+// modules itself, to what Jest's runtime reads of it.
+{
+    const checkout = process.env.SUPERCOV_SOURCE_PROJECT_ROOT;
+    const copyRoot = process.env.SUPERCOV_PROJECT_ROOT;
+    if (checkout && copyRoot && checkout !== copyRoot) {
+        const names = (path) => path.replace(/[\\/]$/, "").split(sep);
+        const copies = [copyRoot];
+        try {
+            copies.push(realpathSync(copyRoot));
+        }
+        catch {
+            // As named.
+        }
+        const judged = `
+;try { containsDotFile = ((dotted) => function containsDotFile(parts) {
+    const copies = ${JSON.stringify([...new Set(copies)].map(names))};
+    const copy = copies.find((copy) => copy.every((name, at) => name === parts[at]));
+    return dotted.call(this, copy ? [...${JSON.stringify(names(checkout))}, ...parts.slice(copy.length)] : parts);
+})(containsDotFile); } catch {}
+`.replace(/\n\s*/g, " ");
+        const send = /[\\/]node_modules[\\/]send[\\/]index\.js$/;
+        const jest = `
+;try { ((runtime) => {
+    const transform = runtime.transformFile;
+    runtime.transformFile = function transformFile(filename, ...rest) {
+        const code = transform.call(this, filename, ...rest);
+        return ${send}.test(filename) ? code + ${JSON.stringify(`\n${judged}`)} : code;
+    };
+})((module.exports.default ?? module.exports).prototype); } catch {}
+`.replace(/\n\s*/g, " ");
+        const compile = Module.prototype._compile;
+        Module.prototype._compile = function _compile(content, filename, ...rest) {
+            if (typeof content === "string" && typeof filename === "string" && filename.endsWith("index.js")) {
+                if (send.test(filename))
+                    content = `${content}\n${judged}`;
+                else if (/[\\/]jest-runtime[\\/]build[\\/]index\.js$/.test(filename))
+                    content = `${content}\n${jest}`;
+            }
+            return Reflect.apply(compile, this, [content, filename, ...rest]);
+        };
+    }
+}
 function installAuthoredSourceView() {
     let authored;
     try {
