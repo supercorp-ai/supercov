@@ -123,6 +123,8 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: "1.23"
+          # An earlier run's compiled packages are not a fresh machine's.
+          cache: false
       - if: startsWith(matrix.project, 'ruby-')
         uses: ruby/setup-ruby@v1
         with:
