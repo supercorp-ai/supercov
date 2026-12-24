@@ -47,6 +47,7 @@ Where the time goes:
 | Jest and Mocha records as columns, as Vitest's are | Express 3.90 → 3.78 s, commander on Jest 6.30 → 6.18 s; every round faster, decoded records the same | Shipped (#884) |
 | Who reads a measured file under Jest: raw frames before mapped ones, a prefix check before `path.relative` | commander on Jest 4.89 → 4.80 s unchanged, 4.88 → 4.75 s after an edit; 14 of 15 rounds faster in each | Shipped (#885) |
 | Where commander on Jest spends the rest (profile) | About 70 child processes a run at 62 ms each where plain takes 25 ms, which its tests wait for; Jest's own coverage does not measure them | Open |
+| #879, #881, #882 and #884 together, before and after, 9 rounds (plain, usual tool, before, after) | commander on Jest 3.66, 5.59, 7.66, 6.12 s; ufo 1.85, 2.11, 2.50, 2.46 s; commander on `node --test` 5.04, 6.44, 10.58, 10.53 s, no change: none of the four reaches what it spends | Measured |
 | Express on Mocha beside nyc (plain, nyc, Supercov) | 2.09, 2.54, 3.03 s unchanged; 2.10, 2.71, 3.05 s after an edit: Supercov is behind. Closed connections of earlier runs slowed the plain suite to 1.8–4.5 s until the kernel dropped them (`tcp_max_tw_buckets=0`) | Measured (#883) |
 | Preload without `fs.promises`, `perf_hooks` or `syncBuiltinESMExports` | ≈0 per process | Dropped |
 
