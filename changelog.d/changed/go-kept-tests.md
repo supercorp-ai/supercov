@@ -1,0 +1,1 @@
+- Go: a test file nobody edited is no longer parsed on every run: its instrumented code is kept, as a source file's already was. Preparing gin's copy went from about 50 to 23 ms, cobra's from 30 to 13 ms with nothing changed.

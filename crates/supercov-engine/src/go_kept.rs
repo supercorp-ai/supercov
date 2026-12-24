@@ -58,27 +58,13 @@ impl Sizes {
     }
 }
 
-/// A file's place in the tables.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct Place {
-    /// The digest of what the file was instrumented from.
+/// One file instrumented, and its place in the tables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Instrumented {
+    /// The digest of what it was made from.
     from: String,
     start: Sizes,
     room: Sizes,
-}
-
-impl Place {
-    fn end(&self) -> Sizes {
-        self.start.plus(self.room)
-    }
-}
-
-/// One file instrumented.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Instrumented {
-    /// Kept in the header, where it is read without the rest.
-    #[serde(skip)]
-    place: Place,
     pub(crate) manifest: CoverageManifest,
     pub(crate) probes: BTreeMap<u64, GoProbe>,
     pub(crate) decision_widths: Vec<u8>,
@@ -123,11 +109,9 @@ impl Instrumented {
             decisions: decision_widths.len() as u32,
         };
         Self {
-            place: Place {
-                from: made_from(source),
-                start,
-                room: used,
-            },
+            from: made_from(source),
+            start,
+            room: used,
             manifest,
             probes,
             decision_widths,
@@ -135,15 +119,13 @@ impl Instrumented {
         }
     }
 
-    fn with_room(mut self, room: Sizes) -> Self {
-        self.place.room = room;
-        self
+    fn end(&self) -> Sizes {
+        self.start.plus(self.room)
     }
 
     /// The slot of each of its decisions.
     pub(crate) fn decision_slots(&self) -> Range<u32> {
-        let start = self.place.start.decisions;
-        start..start + self.decision_widths.len() as u32
+        self.start.decisions..self.start.decisions + self.decision_widths.len() as u32
     }
 }
 
@@ -163,21 +145,17 @@ pub(crate) struct Project {
     pub(crate) keep: Option<Vec<u8>>,
 }
 
-/// What the last run kept: the tables' sizes, and each file's place and line.
-/// A line is read only where its file is unchanged, beside the files that are
-/// instrumented again.
+/// What the last run kept: the tables' sizes, and each file with its line.
 struct Kept {
     sizes: Sizes,
     data: Vec<u8>,
-    files: BTreeMap<String, (Range<usize>, Place)>,
+    files: BTreeMap<String, (Range<usize>, Instrumented)>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Header {
     kind: String,
     sizes: Sizes,
-    /// Each file, in the order of the lines after this one.
-    places: Vec<(String, Place)>,
 }
 
 /// What decides how every file is instrumented, whatever it holds.
@@ -204,15 +182,13 @@ impl Kept {
         if header.kind != kind() {
             return None;
         }
-        if header.places.len() != lines.len() {
-            return None;
-        }
-        let files = header
-            .places
-            .into_iter()
-            .zip(lines)
-            .map(|((file, place), line)| (file, (line.clone(), place)))
-            .collect();
+        let files = crate::threads::parallel_map_up_to(lines, lines.len(), |line| {
+            let (file, instrumented) =
+                serde_json::from_slice::<(String, Instrumented)>(&data[line.clone()]).ok()?;
+            Some((file, (line.clone(), instrumented)))
+        })
+        .into_iter()
+        .collect::<Option<_>>()?;
         Some(Self {
             sizes: header.sizes,
             data,
@@ -321,7 +297,7 @@ pub(crate) fn instrument(
 
 enum Draft {
     /// As kept.
-    Same(Box<Instrumented>),
+    Same,
     /// Instrumented again, in its place.
     InPlace(Box<Instrumented>),
     /// Its place is to be found, for what this used.
@@ -338,37 +314,29 @@ fn place(
     facts: Option<&HashMap<String, HashMap<usize, SiteFacts>>>,
 ) -> Option<Project> {
     let known = |file: &str| Some(&kept.as_ref()?.files.get(file)?.1);
-    let unchanged = |source: &Source<'_>| {
-        let kept = kept.as_ref()?;
-        let (line, place) = kept.files.get(source.file)?;
-        (place.from == made_from(source))
-            .then(|| serde_json::from_slice::<Instrumented>(&kept.data[line.clone()]).ok())?
-            .map(|instrumented| Instrumented {
-                place: place.clone(),
-                ..instrumented
-            })
-    };
     let drafts = crate::threads::parallel_map_up_to(sources, sources.len(), |source| {
-        if let Some(instrumented) = unchanged(source) {
-            return Draft::Same(Box::new(instrumented));
-        }
         let last = known(source.file);
+        if last.is_some_and(|last| last.from == made_from(source)) {
+            return Draft::Same;
+        }
         let tree = match crate::go_instrumenter::parse(source.text) {
             Ok(tree) => tree,
             Err(error) => return Draft::Unparsed(error.to_string()),
         };
         let start = last.map_or_else(Sizes::default, |last| last.start);
         let instrumented = Instrumented::at(source, &tree, start, facts);
-        let used = instrumented.place.room;
-        match last.filter(|last| last.room.holds(used)) {
-            Some(last) => Draft::InPlace(Box::new(instrumented.with_room(last.room))),
-            None => Draft::New(tree, used),
+        match last.filter(|last| last.room.holds(instrumented.room)) {
+            Some(last) => Draft::InPlace(Box::new(Instrumented {
+                room: last.room,
+                ..instrumented
+            })),
+            None => Draft::New(tree, instrumented.room),
         }
     });
     let mut end = sources
         .iter()
         .filter_map(|source| known(source.file))
-        .map(Place::end)
+        .map(Instrumented::end)
         .fold(Sizes::default(), |end, other| Sizes {
             probes: end.probes.max(other.probes),
             decisions: end.decisions.max(other.decisions),
@@ -403,61 +371,60 @@ fn place(
         &numbered,
         numbered.len(),
         |((draft, start, room), source)| match draft {
-            Draft::New(tree, _) => {
-                Some(Instrumented::at(source, tree, *start, facts).with_room(*room))
-            }
+            Draft::New(tree, _) => Some(Instrumented {
+                room: *room,
+                ..Instrumented::at(source, tree, *start, facts)
+            }),
             _ => None,
         },
     );
     let (data, mut last) = kept.map_or_else(Default::default, |kept| (kept.data, kept.files));
     let mut changed = false;
-    let mut places = Vec::new();
-    let mut lines = Vec::new();
+    let mut lines = read_again.then(|| {
+        let header = Header {
+            kind: kind(),
+            sizes,
+        };
+        let mut lines = serde_json::to_vec(&header).expect("plain data serializes");
+        lines.push(b'\n');
+        lines
+    });
     let files = placed
         .into_iter()
         .zip(numbered)
         .zip(sources)
         .map(|(((draft, ..), numbered), source)| {
             let kept = last.remove(source.file);
-            let (instrumented, line) = match (draft, numbered) {
+            let instrumented = match (draft, numbered) {
                 (Draft::Unparsed(error), _) => {
                     changed |= kept.is_some();
                     return Err(error);
                 }
-                (Draft::Same(instrumented), _) => (*instrumented, kept.map(|(line, _)| line)),
-                (Draft::InPlace(instrumented), _) => (*instrumented, None),
-                (Draft::New(..), instrumented) => {
-                    (instrumented.expect("a new file was numbered"), None)
+                (Draft::InPlace(instrumented), _) => *instrumented,
+                (_, Some(instrumented)) => instrumented,
+                _ => {
+                    let (line, instrumented) = kept.expect("a file as kept was kept");
+                    lines.iter_mut().for_each(|lines| {
+                        lines.extend_from_slice(&data[line.clone()]);
+                    });
+                    return Ok(instrumented);
                 }
             };
-            changed |= line.is_none();
-            if read_again {
-                match line {
-                    Some(line) => lines.extend_from_slice(&data[line]),
-                    None => {
-                        serde_json::to_writer(&mut lines, &instrumented)
-                            .expect("plain data serializes");
-                        lines.push(b'\n');
-                    }
-                }
-                places.push((source.file.to_owned(), instrumented.place.clone()));
-            }
+            changed = true;
+            lines.iter_mut().for_each(|lines| {
+                serde_json::to_writer(&mut *lines, &(source.file, &instrumented))
+                    .expect("plain data serializes");
+                lines.push(b'\n');
+            });
             Ok(instrumented)
         })
         .collect();
-    // A file that is gone leaves its line, and its place, to be dropped.
-    let keep = (read_again && (changed || !last.is_empty())).then(|| {
-        let header = Header {
-            kind: kind(),
-            sizes,
-            places,
-        };
-        let mut data = serde_json::to_vec(&header).expect("plain data serializes");
-        data.push(b'\n');
-        data.extend(lines);
-        data
-    });
-    Some(Project { files, sizes, keep })
+    Some(Project {
+        files,
+        sizes,
+        // A file that is gone leaves its line, and its place, to be dropped.
+        keep: lines.filter(|_| changed || !last.is_empty()),
+    })
 }
 
 #[cfg(test)]
@@ -550,23 +517,17 @@ mod tests {
         assert_eq!(texts(&edited)[1], texts(&first)[1]);
         assert_eq!(edited.sizes, first.sizes);
         let (before, after) = (first.files[0].as_ref(), edited.files[0].as_ref());
-        assert_eq!(after.unwrap().place.start, before.unwrap().place.start);
+        assert_eq!(after.unwrap().start, before.unwrap().start);
         assert_eq!(after.unwrap().decision_widths, [2, 2]);
         // More than fits moves to the end, and the others stay.
         let four = text(4);
         let moved = run(Some(&root), &[("a.go", &four), ("b.go", &one)]);
         assert_eq!(texts(&moved)[1], texts(&first)[1]);
-        assert_ne!(
-            moved.files[0].as_ref().unwrap().place.start,
-            Sizes::default()
-        );
+        assert_ne!(moved.files[0].as_ref().unwrap().start, Sizes::default());
         // More than the tables hold numbers every file afresh.
         let grown = run(Some(&root), &[("a.go", &much), ("b.go", &one)]);
         assert!(grown.sizes.probes > first.sizes.probes);
-        assert_eq!(
-            grown.files[0].as_ref().unwrap().place.start,
-            Sizes::default()
-        );
+        assert_eq!(grown.files[0].as_ref().unwrap().start, Sizes::default());
         // A file that is gone, or no longer parses, is not kept.
         let gone = run(Some(&root), &[("b.go", &one)]);
         assert!(gone.keep.is_some());
@@ -574,10 +535,7 @@ mod tests {
         let broken = run(Some(&root), &[("b.go", "func {")]);
         assert!(broken.files[0].is_err() && broken.keep.is_some());
         let fixed = run(Some(&root), &[("b.go", &one)]);
-        assert_eq!(
-            fixed.files[0].as_ref().unwrap().place.start,
-            Sizes::default()
-        );
+        assert_eq!(fixed.files[0].as_ref().unwrap().start, Sizes::default());
     }
 
     /// The Go a file is compiled as decides its probes, and another Supercov
@@ -604,11 +562,6 @@ mod tests {
             assert!(Kept::read(&root).is_none(), "{damaged}");
         }
         assert!(run(Some(&root), &[("a.go", &one)]).keep.is_some());
-        // A line that says nothing of its file has the file instrumented.
-        let header = line.lines().next().unwrap();
-        keep(format!("{header}\n{{}}\n").as_bytes());
-        let again = run(Some(&root), &[("a.go", &one)]);
-        assert!(again.files[0].is_ok() && again.keep.is_some());
     }
 
     /// A test file is kept for the same text, evidence and attribution alone.
