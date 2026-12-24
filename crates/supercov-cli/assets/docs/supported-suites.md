@@ -75,6 +75,10 @@ Supercov reports the level it actually observed. It does not guess.
 | Other Node-based runners | Aggregate when their processes remain visible to Supercov | Weak report only |
 | Browser component runners without an adapter | Aggregate structural coverage | Weak report only |
 
+A test belongs to the test file it was registered from, also when a library in
+`node_modules` or a helper file calls the runner for it: a property-testing
+library's `propTest("sorts", ...)`, or a project's own `defineCases(...)`.
+
 One command may launch several runners. Supercov combines their evidence into
 one run and preserves runner identity wherever the runner exposes it.
 

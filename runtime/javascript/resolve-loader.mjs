@@ -30,6 +30,24 @@ function belongsToProject(parentURL) {
     const generatedURL = `${projectURL}.supercov/`;
     return (parentURL.startsWith(projectURL) && !parentURL.startsWith(generatedURL));
 }
+// Supercov's own files, `nodeTest.mjs` among them, which takes the runner's
+// API as it is. Any other module gets the adapter for `node:test`, a
+// dependency's too: a library can register its users' tests (a property
+// testing one: `propTest("sorts", ...)`), and a test the adapter never saw is
+// one the run does not have.
+const OWN_FILES = new URL("./", import.meta.url).href;
+function registersTests(parentURL) {
+    return Boolean(parentURL) && !parentURL.startsWith("node:") && !parentURL.startsWith(OWN_FILES) &&
+        !parentURL.includes("/.supercov/node_modules/");
+}
+// A dependency that registers Playwright tests, or builds a `test` of its own
+// for specs to use, gets the wrapper as a spec does. Playwright's own packages
+// do not, nor, where the wrapper wraps a package's fixtures, that package.
+function registersPlaywrightTests(parentURL) {
+    return TARGET === "@playwright/test" && registersTests(parentURL) &&
+        parentURL.includes("/node_modules/") &&
+        !/\/node_modules\/(?:@playwright\/[^/]+|playwright|playwright-core)\//.test(parentURL);
+}
 let typescriptRequireHook = false;
 // Where this process notes the project modules it loads (`register.mjs`
 // names it): a mock server a suite starts is reached by the tests it serves,
@@ -217,9 +235,9 @@ function redirected(specifier, context) {
             shortCircuit: true,
         };
     }
-    if ((specifier === "node:test" || specifier === "test") &&
-        on("SUPERCOV_CJS_INTERCEPT") &&
-        belongsToProject(context.parentURL)) {
+    if (((specifier === "test" && belongsToProject(context.parentURL)) ||
+        (specifier === "node:test" && registersTests(context.parentURL))) &&
+        on("SUPERCOV_CJS_INTERCEPT")) {
         return {
             url: new URL("./nodeTest.mjs", import.meta.url).href,
             shortCircuit: true,
@@ -237,7 +255,7 @@ function redirected(specifier, context) {
         specifier === TARGET &&
         REPLACEMENT &&
         on("SUPERCOV_INSIDE_PLAYWRIGHT") &&
-        belongsToProject(context.parentURL)) {
+        (belongsToProject(context.parentURL) || registersPlaywrightTests(context.parentURL))) {
         if (process.env.SUPERCOV_DEBUG === "1") {
             console.error(`[supercov] redirected ${specifier} for ${context.parentURL}`);
         }

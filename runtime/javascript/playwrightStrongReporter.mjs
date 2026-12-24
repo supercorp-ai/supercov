@@ -12,6 +12,7 @@
 import { appendFileSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { specFile } from "./provenance.mjs";
 import { attemptPath, baselineOf, entries, invocation, EVERYWHERE, firstWords, stripAnsi, giveVerdict, key, loadPass, outcomeOf, placeOf, queuedWork, ranByRequests, readJson, reasonOf, serialFile, settleAttempt, strongPass, unreached, verdictOf, withoutCopy, writeJson } from "./playwrightStrong.mjs";
 
 // How often, at most, the status file is written.
@@ -101,7 +102,7 @@ export default class SupercovPlaywrightStrongReporter {
             writeJson(`${this.pass.round}/originals/${key(placeOf(test))}`, test.id);
             if (this.work.tests[test.id]?.jobs) {
                 this.held.push(test.id);
-                if (serialFile(test.location.file))
+                if (serialFile(specFile(test)))
                     this.serial.add(test.id);
             }
         }

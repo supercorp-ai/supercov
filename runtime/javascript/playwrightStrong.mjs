@@ -66,6 +66,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, resolve, sep } from "node:path";
+import { specFile } from "./provenance.mjs";
 
 const TIMEOUT_FACTOR = 1.5;
 const TIMEOUT_CONSTANT_MS = 5_000;
@@ -1233,7 +1234,8 @@ export function installCopies(baseTest) {
     prototype._describe = function (type, location, ...rest) {
         if (type !== "serial" && type !== "serial.only")
             return describe.call(this, type, location, ...rest);
-        declaredSerial(location);
+        const parent = this._currentSuite?.(location, "describe()");
+        declaredSerial(parent?._requireFile ?? location?.file);
         const callback = rest[rest.length - 1];
         // One nested in a group is declared, and copied, with that group.
         if (declaringGroup || typeof callback !== "function")
@@ -1247,7 +1249,6 @@ export function installCopies(baseTest) {
         // poll" found the guest's one open poll already taken, stalled on
         // the dialog that said so, and was taken for a kill.
         const group = { id: `${realFile(location?.file ?? "")}:${location?.line}:${location?.column}`, titles: [], sealed: false };
-        const parent = this._currentSuite?.(location, "describe()");
         declaringGroup = group;
         try {
             describe.call(this, type, location, ...rest);
@@ -1277,7 +1278,7 @@ export function installCopies(baseTest) {
     };
     prototype._configure = function (location, options) {
         if (options?.mode === "serial")
-            declaredSerial(location);
+            declaredSerial(this._currentSuite?.(location, "test.describe.configure()")?._requireFile ?? location?.file);
         // A serial group stays serial: its copies run each in order, and stop at a failure.
         const asDefault = options?.mode === "serial" && !declaringGroup;
         return configure.call(this, location, asDefault ? { ...options, mode: "default" } : options);
@@ -1292,10 +1293,10 @@ export function installCopies(baseTest) {
  * progress lines say what that costs.
  */
 const SERIAL_FILES = Symbol.for("supercov.serialFiles");
-function declaredSerial(location) {
+function declaredSerial(file) {
     globalThis[SERIAL_FILES] ??= new Set();
-    if (location?.file)
-        globalThis[SERIAL_FILES].add(realFile(location.file));
+    if (file)
+        globalThis[SERIAL_FILES].add(realFile(file));
 }
 
 /** Whether this process loaded `file` (a real path) with a serial describe in it. */
@@ -1797,7 +1798,7 @@ function groupClaim(pass, shape, group, testInfo) {
     const at = `${group.id}#${copy}`;
     if (groupClaims.has(at))
         return groupClaims.get(at);
-    const members = membersOf(shape, group, testInfo.file);
+    const members = membersOf(shape, group, specFile(testInfo));
     let claim = { kind: "skip" };
     const unreliable = (member) => entries(`${pass.round}/unreliable/${invocation()}/${key(member)}`).length >= CONTROL_FAILURES;
     if (members.length === 0 || members.some(unreliable))
@@ -1884,7 +1885,7 @@ export async function strongClaim(testInfo) {
         return undefined;
     const original = await originalTestId(pass, testInfo);
     const test = original && shape.tests[original];
-    const group = groupOf(testInfo.file, testInfo.title);
+    const group = groupOf(specFile(testInfo), testInfo.title);
     // A test of a serial group that no mutant needs still runs, as it is:
     // the tests after it lean on what it leaves.
     if (!test)
@@ -1926,7 +1927,7 @@ export async function strongClaim(testInfo) {
         // This copy's number, and the test's copies after it in this
         // invocation: what a copy that waits a sweep may spend.
         const copy = withoutCopy(testInfo.titlePath).copy;
-        const copiesLeft = copiesOf(testInfo.file, testInfo.title) - 1 - copy;
+        const copiesLeft = copiesOf(specFile(testInfo), testInfo.title) - 1 - copy;
         const only = shape.batch ? invocationMutant(pass) ?? null : undefined;
         const again = only === undefined ? takeRetry(pass, original) : undefined;
         const freshOnly = !shape.everywhere && only === undefined && spreadOnly(pass, test.file);

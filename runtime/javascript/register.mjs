@@ -1493,6 +1493,11 @@ if (process.env.SUPERCOV_CJS_INTERCEPT === "1" &&
     // moved it), nor the exports assigned onto the wrapper's `test` (its
     // fixtures then differed between the runner and a worker).
     const commonjsWrapper = { ...wrapper, __esModule: true, default: wrapper.test };
+    // A dependency that registers tests or builds a `test` of its own, as
+    // resolve-loader.mjs tells it for an ES module.
+    const fromDependency = (parentFile) => target === "@playwright/test" &&
+        parentFile.includes("/node_modules/") && !parentFile.includes("/.supercov/node_modules/") &&
+        !/\/node_modules\/(?:@playwright\/[^/]+|playwright|playwright-core)\//.test(parentFile);
     const originalLoad = Module._load;
     Module._load = function supercovLoad(request, parent, isMain) {
         const parentFile = parent?.filename?.replaceAll("\\", "/");
@@ -1503,20 +1508,22 @@ if (process.env.SUPERCOV_CJS_INTERCEPT === "1" &&
             ? `${normalizedRoot}/.supercov/`
             : undefined;
         const belongsToProject = Boolean(parentFile) &&
-            !parentFile.includes("/node_modules/") &&
+            (!parentFile.includes("/node_modules/") || fromDependency(parentFile)) &&
             parentFile !== originalPlaywrightConfig &&
             (!generatedRoot || !parentFile.startsWith(generatedRoot)) &&
-            (normalizedRoot
+            (fromDependency(parentFile) || (normalizedRoot
                 ? parentFile.startsWith(`${normalizedRoot}/`)
-                : parentFile.includes("/tests/"));
+                : parentFile.includes("/tests/")));
         if (request === target && belongsToProject)
             return commonjsWrapper;
         return originalLoad.call(this, request, parent, isMain);
     };
 }
 // CJS test files receive the same node:test adapter as ESM files. The adapter
-// itself imports the native built-in from Supercov's generated directory, so
-// only first-party callers are redirected and recursion is impossible.
+// itself imports the native built-in from Supercov's generated directory,
+// which is never redirected, so recursion is impossible. A dependency gets the
+// node:test adapter too, as it can register its users' tests
+// (resolve-loader.mjs); `assert` is redirected for the project's files only.
 if (process.env.SUPERCOV_CJS_INTERCEPT === "1") {
     const entrypointBelongsToProject = Boolean(projectRoot && entrypoint.startsWith(`${projectRoot}/`));
     const runnerCanLoadProjectCode = entrypointBelongsToProject ||
@@ -1578,7 +1585,8 @@ if (process.env.SUPERCOV_CJS_INTERCEPT === "1") {
         if (process.env.SUPERCOV_DEBUG === "1" &&
             (request === "node:test" || request === "test"))
             console.error("[supercov] node:test CJS request", { parentFile, projectRoot, belongsToProject });
-        if ((request === "node:test" || request === "test") && belongsToProject)
+        if ((request === "test" && belongsToProject) ||
+            (request === "node:test" && parentFile && !parentFile.includes("/.supercov/node_modules/")))
             return adapter("test");
         if (["assert", "node:assert", "assert/strict", "node:assert/strict"].includes(request) &&
             belongsToProject)

@@ -1908,6 +1908,12 @@ fn write_playwright_config(
                  if (dirname(folder) === folder) return false;\n\
                }}\n\
              }})();\n\
+             // A library the config calls can look for the config where the\n\
+             // command says it is (playwright-bdd keeps its generated specs\n\
+             // beside it): Playwright has read its arguments, and they name\n\
+             // the project's own again.\n\
+             const configArgument = process.argv.lastIndexOf(process.env.SUPERCOV_GENERATED_PLAYWRIGHT_CONFIG);\n\
+             if (configArgument > 2 && process.argv[configArgument - 1] === '--config') process.argv[configArgument] = originalFile;\n\
              const original = originalIsModule\n\
                ? (await import(pathToFileURL(originalFile).href)).default\n\
                : createRequire(import.meta.url)(originalFile);\n"
