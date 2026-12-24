@@ -39,6 +39,9 @@ Where the time goes:
 | Cheaper container-SDK export scan (skip listing big arrays) | 4.5 → 4.6 s, slightly slower; the earlier "−1 point" was noise | Dropped |
 | Activation sent as a raw CDP call, still awaited | 4.7 → 6.3 ms, slower | Dropped |
 | Time-stamped phase boundaries (unawaited, retroactive credit) | ≈0 gain | Dropped (earlier) |
+| First runs of ufo and commander beside each project's own coverage, unchanged suite (plain, native, Supercov) | ufo on Vitest with V8 1.19, 1.35, 1.64 s; commander on `node --test` 3.19, 4.03, 6.65 s: Supercov is behind on both | Measured |
+| Preload built-ins with `require` instead of `import`, SHA-256 of short texts and random names without `node:crypto` | 2–3 ms less per process alone; commander's 177 processes 8.71 → 8.72 s, ufo 2.59 → 2.55 s | Dropped |
+| Preload without `fs.promises`, `perf_hooks` or `syncBuiltinESMExports` | ≈0 per process | Dropped |
 
 **Not tried, on purpose: send-but-don't-wait activation.** For element actions, this would wait only until the activation is sent on the page's CDP session, relying on Chrome to process that session in order. It saves about 2 ms per element action, about 3% of e2e test time. It depends on Playwright internals that change between versions, and a wrong ordering assumption would misattribute work. Revisit only if Playwright exposes a supported hook.
 
