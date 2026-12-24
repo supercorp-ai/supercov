@@ -14,7 +14,7 @@ use tree_sitter::Node;
 
 use crate::go_instrumenter::{GoEdit, GoInstrumenterError, RUNTIME_IMPORT, import_edit_in, parse};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GoTestFile {
     /// Test functions this file declares, in source order.
     pub tests: Vec<String>,

@@ -1390,7 +1390,7 @@ fn untyped_boolean(node: Node, source: &str) -> bool {
 /// `rank` orders edits landing on the same offset. Applying right to left, the
 /// edit inserted last ends up leftmost, so an outer wrapper carries a lower
 /// rank than the inner one it encloses.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GoEdit {
     pub at: usize,
     pub rank: i32,

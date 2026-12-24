@@ -32,7 +32,7 @@ use crate::{
     frontend_protocol::validate_frontend_report_request,
     go_instrumenter::{RUNTIME_ALIAS, RUNTIME_IMPORT, rewrite},
     go_project::{PreparedGoProject, go_integrity_inputs, module_path},
-    go_test_harness::{instrument_test_file, probe_size_file, synthesized_harness},
+    go_test_harness::{probe_size_file, synthesized_harness},
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
@@ -160,6 +160,8 @@ struct InstrumentedWorkspace {
     /// Test files that did not parse, with the reason. They cost the tests
     /// they declare their attribution and nothing else.
     unparseable_tests: Vec<(String, String)>,
+    /// What to keep of the test files for the next run (`go_kept`).
+    keep_tests: Option<Vec<u8>>,
 }
 
 fn directory_of(relative: &str) -> String {
@@ -478,26 +480,33 @@ fn instrument_workspace(
         .collect::<Result<Vec<_>, _>>()?;
     let instrument_tests = || {
         // A parse apiece is worth a thread: gin has 50 test files.
-        crate::threads::parallel_map_up_to(&sources, sources.len(), |(relative, source)| {
-            let file = package_name(source).map(|_| {
-                instrument_test_file(
-                    source,
-                    RUNTIME_ALIAS,
-                    &literal_of(&directory_of(relative)),
-                    serialised,
-                )
-            });
-            (relative.as_str(), (source, file))
-        })
-        .into_iter()
-        .collect::<BTreeMap<_, _>>()
+        let named = sources
+            .iter()
+            .filter(|(_, source)| package_name(source).is_some())
+            .collect::<Vec<_>>();
+        let tests = named
+            .iter()
+            .map(|(relative, source)| crate::go_kept::Test {
+                text: source,
+                evidence: literal_of(&directory_of(relative)),
+            })
+            .collect::<Vec<_>>();
+        let (files, keep) = crate::go_kept::instrument_tests(project_root, &tests, serialised);
+        let files = named
+            .into_iter()
+            .zip(files)
+            .map(|((relative, source), file)| (relative.as_str(), (source, file)))
+            .collect::<BTreeMap<_, _>>();
+        (files, keep)
     };
-    let (instrumented_sources, mut instrumented_tests) = std::thread::scope(|scope| {
-        let tests = crate::threads::spawn_scoped(scope, instrument_tests);
-        let instrumented = instrument_sources(project_root, workspace, files, roots, tags, true);
-        let tests = tests.join().unwrap_or_else(crate::threads::rethrow);
-        (instrumented, tests)
-    });
+    let (instrumented_sources, (mut instrumented_tests, keep_tests)) =
+        std::thread::scope(|scope| {
+            let tests = crate::threads::spawn_scoped(scope, instrument_tests);
+            let instrumented =
+                instrument_sources(project_root, workspace, files, roots, tags, true);
+            let tests = tests.join().unwrap_or_else(crate::threads::rethrow);
+            (instrumented, tests)
+        });
     let InstrumentedSources {
         mut project,
         runtimes,
@@ -531,12 +540,11 @@ fn instrument_workspace(
             .into_iter()
             .try_for_each(|relative| -> Result<(), String> {
                 let path = workspace.join(relative);
-                let (source, file) = instrumented_tests
-                    .remove(relative.as_str())
-                    .expect("every test file was read");
-                let (Some(name), Some(file)) = (package_name(source), file) else {
+                // One that names no package joins none.
+                let Some((source, file)) = instrumented_tests.remove(relative.as_str()) else {
                     return Ok(());
                 };
+                let name = package_name(source).expect("it was instrumented for its package");
                 // The package a harness joins is read from the text, so it is
                 // known whether or not the file parses -- and a package whose only
                 // test file is unreadable still needs one.
@@ -611,6 +619,7 @@ fn instrument_workspace(
         project,
         packages,
         unparseable_tests,
+        keep_tests,
     })
 }
 
@@ -1023,9 +1032,15 @@ pub fn run_direct_go(
         let source_inputs = source_inputs.manifest_beside_tests(&root);
         crate::lifecycle::sweep_replaced_beside_tests(&root);
         // Waited for where the run ends, however it does.
-        let _kept = instrumented.project.keep.take().map(|data| {
+        let keep = (
+            instrumented.project.keep.take(),
+            instrumented.keep_tests.take(),
+        );
+        let _kept = (keep != (None, None)).then(|| {
             let root = root.clone();
-            crate::threads::spawn(move || crate::go_kept::write(&root, &data))
+            crate::threads::spawn(move || {
+                crate::go_kept::write(&root, keep.0.as_deref(), keep.1.as_deref())
+            })
         });
         let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
             .map_err(|error| error.to_string())?;

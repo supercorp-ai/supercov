@@ -86,6 +86,8 @@ Where the time goes:
 | Instrumenting Go sources beside the copy instead of after it | cobra 1,290 → 1,291 ms, gin 1,921 → 1,915 | Dropped |
 | What Go's compiler pays for the probes: cobra's package, then with its tests | plain 178 and 613 ms, measured 230 and 699, `go build -cover` 249 and 702; without condition wrappers 204 and 663, without `/*line*/` 223 and 688 | Measured |
 | The project's copy swapped in without syncing its directories | cobra on Actions, 40 rounds: with another process writing to the disk 1.243 → 1.060 s (`go test -cover` 0.847); on a quiet disk the same. With no sync at all, saving the run included, 0.854 s | Kept; saving the run still syncs |
+| Go: test files' instrumented code kept between runs, as source files' was (#877) | preparing the copy, two machines each, after an edit and with nothing changed: gin 45-56 → 20-26 ms and 44-53 → 21-25, cobra 30-36 → 21-26 and 28-32 → 12-13; a whole unchanged gin run 5% faster | Kept |
+| Go: unchanged source files read back beside the edited one being instrumented | with the row above, 1-2 ms on cobra after an edit, gin the same | Dropped |
 | Fixed evidence path, so Go's build cache reuses test packages (#362) | gin 3.5× → 1.84×, cobra 3.5× → 2.25×; test command 2.27 → 1.07 s | Kept |
 | Go's compiler told to grow its heap to 256 or 512 MB before collecting (`-d=gcstart`) | whole runs after an edit, two machines each: cobra 0.4-1.6% and 2.3% faster, gin 1.3% and 0.3-1.4%; up to 512 MB for each package compiling at once, and Go 1.23 has no such setting | Dropped |
 | `go vet` on the instrumented copy | off, it saves cobra 63 ms, and `go test -cover` 46: most of it is not Supercov's | Measured |
