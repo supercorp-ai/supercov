@@ -153,6 +153,7 @@ type CandidateMutant, written and read = closed {
   effects?: boolean
   statement?: string | null
   function?: string | null
+  statementInside?: boolean
   decision?: DecisionLink | null
   branch?: BranchLink | null
   chain?: ChainLink | null
@@ -162,6 +163,7 @@ type CandidateMutant, written and read = closed {
   equivalent?: StaticNote | null
   untestable?: StaticNote | null
   reads?: ReadLink | null
+  usedIn?: [UsePoint] | null
   static?: boolean
   unplaceable?: string | null
   logOnly?: boolean
@@ -935,6 +937,12 @@ type Unit, written and read = closed {
   digest: string
   parent?: uint | null
   inert?: boolean
+}
+
+type UsePoint, written and read = closed {
+  statement?: string | null
+  statementInside?: boolean
+  function: string
 }
 
 type Verdict, written = {

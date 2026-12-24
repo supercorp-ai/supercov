@@ -451,6 +451,12 @@ pub struct CandidateMutant {
     /// The innermost function point containing the mutant (an arrow's own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
+    /// The statement is inside the function (JavaScript): a test that ran
+    /// the function and not the statement never ran the mutant. Unsaid, the
+    /// statement may be one around the function, which ran as the function
+    /// was made.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub statement_inside: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<DecisionLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -483,6 +489,12 @@ pub struct CandidateMutant {
     /// candidates to the tests that read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<ReadLink>,
+    /// A mutant in the value of a constant its module keeps to itself, each
+    /// of whose uses is in a function's body (`js_constant_uses`): the points
+    /// around each use, which narrow its candidates to the tests that ran
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_in: Option<Vec<UsePoint>>,
     /// Strong mode (`js_schemata`): its switch is evaluated while the module
     /// loads, so a strong pass runs whole files for it.
     #[serde(default, rename = "static", skip_serializing_if = "std::ops::Not::not")]
@@ -497,6 +509,19 @@ pub struct CandidateMutant {
     /// A classification for reports and triage; it changes no status.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log_only: bool,
+}
+
+/// The innermost points around one use of a module's constant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UsePoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement: Option<String>,
+    /// As a mutant's: the statement is inside the function.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub statement_inside: bool,
+    pub function: String,
 }
 
 /// The points of a module-level value's reads (`js_value_reads`): `read`

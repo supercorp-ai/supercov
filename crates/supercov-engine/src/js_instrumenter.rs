@@ -5933,6 +5933,11 @@ fn instrument_candidate_with_binding(
         }
         _ => crate::js_value_reads::ValueReads::default(),
     };
+    let constants = if mutant_facts.is_some() {
+        crate::js_constant_uses::constants(&parsed.program, &semantics.scoping)
+    } else {
+        Vec::new()
+    };
     let top_level_awaits =
         probes_enabled() && crate::js_value_reads::awaits_at_top_level(&parsed.program);
     let Analyses {
@@ -6565,6 +6570,7 @@ fn instrument_candidate_with_binding(
                 comparisons: &comparison_transformer.placed,
                 probes: &infection_transformer.placed,
                 reads: &value_reads.links,
+                constants: &constants,
             },
         )
     });
@@ -7009,6 +7015,7 @@ fn instrument_strong<'a>(
             comparisons: &[],
             probes: &[],
             reads: &HashMap::default(),
+            constants: &[],
         },
     );
     for (mutant, strong) in mutants.iter_mut().zip(placed) {

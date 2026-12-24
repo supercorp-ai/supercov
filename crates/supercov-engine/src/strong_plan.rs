@@ -571,6 +571,14 @@ fn may_reach_also_hit(
     mutant.statement.as_ref().is_none_or(hit) && mutant.function.as_ref().is_none_or(hit)
 }
 
+/// The mutant as one whose statement may be around its function.
+fn around(mutant: &CandidateMutant) -> CandidateMutant {
+    CandidateMutant {
+        statement_inside: false,
+        ..mutant.clone()
+    }
+}
+
 /// Whether `seen` could have infected the mutant: its verdict read from
 /// `seen` alone is `infected` or `unknown`.
 fn could_infect(
@@ -578,10 +586,13 @@ fn could_infect(
     seen: &Observations,
     whole: &Observations,
     language: &str,
+    inside: bool,
 ) -> Option<CandidateReason> {
     // A method's body is reached when its function runs, though the
     // statement around the function (the export of the object it is on)
     // ran once, when the module loaded, in whichever test loaded it first.
+    // (A statement `inside` the function is no such one: a test that did not
+    // run it did not run the mutant.)
     // Where this test ran the function and the run ran the statement, the
     // statement counts as run here: it only ever adds a candidate. Only a
     // JavaScript mutant's statement can hold its function: a Python or Ruby
@@ -591,6 +602,7 @@ fn could_infect(
     let widened = match (&mutant.statement, &mutant.function) {
         (Some(statement), Some(function))
             if language == crate::mutant_list::JAVASCRIPT
+                && !inside
                 && seen.hits.contains(function)
                 && !seen.hits.contains(statement)
                 && whole.hits.contains(statement) =>
@@ -1063,17 +1075,28 @@ fn plan_with_workers(
                     language: &planned.language,
                     windows: &windows,
                 };
-                let broad = context.select(mutant, reach_only, None);
+                let mut broad = context.select(mutant, reach_only, None);
+                if mutant.statement_inside {
+                    let loose = context.select(&around(mutant), reach_only, None);
+                    context.beside(&mut broad.chosen, loose.chosen);
+                }
                 // A module-level value read through its literal: the
                 // tests that read it, unless a read while a module loaded
                 // carried it elsewhere.
-                let reads = mutant
-                    .reads
-                    .as_ref()
-                    .filter(|_| mutant.function.is_none() && !reach_only);
+                let module_level = mutant.function.is_none() && !reach_only;
+                let reads = mutant.reads.as_ref().filter(|_| module_level);
                 let tested = !broad.chosen.is_empty();
                 let mut chosen = broad.chosen;
                 let mut whole_files = broad.whole_files;
+                if let Some(uses) = mutant.used_in.as_ref().filter(|_| module_level) {
+                    let from = chosen.keys().filter(|test| runnable[**test]).count();
+                    (chosen, whole_files) = context.select_uses(mutant, uses);
+                    planned.narrowed = Some(Narrowed {
+                        from,
+                        to: chosen.keys().filter(|test| runnable[**test]).count(),
+                        escaped: false,
+                    });
+                }
                 if let Some(reads) = reads {
                     let broad_count = chosen.keys().filter(|test| runnable[**test]).count();
                     if whole.hits.contains(&reads.escape) {
@@ -1262,6 +1285,61 @@ impl Selecting<'_> {
         running_at(self.windows, &moments)
     }
 
+    /// The tests and whole files that a mutant at any of `uses`, a constant's
+    /// places in the program, would run against: the constant's mutant is
+    /// that change made at each of them. A use reached while a module loads,
+    /// or by work no test is credited with, takes what a mutant there does.
+    fn select_uses(
+        &self,
+        mutant: &CandidateMutant,
+        uses: &[crate::mutant_list::UsePoint],
+    ) -> (BTreeMap<usize, CandidateReason>, HashSet<String>) {
+        let mut chosen = BTreeMap::new();
+        let mut whole_files = HashSet::new();
+        let mut loose = BTreeMap::new();
+        for used in uses {
+            let there = CandidateMutant {
+                // Another value wherever it is read: reaching it is enough.
+                mutator: "Regex".to_owned(),
+                statement: used.statement.clone(),
+                statement_inside: used.statement_inside,
+                function: Some(used.function.clone()),
+                ..mutant.clone()
+            };
+            let selected = self.select(&there, false, None);
+            chosen.extend(selected.chosen);
+            whole_files.extend(selected.whole_files);
+            if used.statement_inside {
+                loose.extend(self.select(&around(&there), false, None).chosen);
+            }
+        }
+        self.beside(&mut chosen, loose);
+        (chosen, whole_files)
+    }
+
+    /// Adds the tests of `loose` that ran a mutant's function and not its
+    /// statement where their test file runs for the mutant anyway, under
+    /// Vitest. They cost a copy of the file next to nothing, and a kill in a
+    /// copy that left out a test the file's baseline ran before it needs a
+    /// second copy, with no mutant, to be believed: on cookie-es leaving
+    /// them out halved the tests run, and made 137 second copies of 86.
+    fn beside(
+        &self,
+        chosen: &mut BTreeMap<usize, CandidateReason>,
+        loose: BTreeMap<usize, CandidateReason>,
+    ) {
+        let files = chosen
+            .keys()
+            .filter_map(|test| self.tests[*test].file.as_deref())
+            .collect::<HashSet<_>>();
+        for (test, why) in loose {
+            let PlannedTest { runner, file, .. } = &self.tests[test];
+            if runner == "vitest" && file.as_deref().is_some_and(|file| files.contains(file)) {
+                chosen.entry(test).or_insert(why);
+            }
+        }
+    }
+
     /// The mutant's candidates. With `reads`, those of a module-level value
     /// read through its literal (`docs/design/strong-mutation.md`,
     /// "Module-level values"): its module's loading is not a read, so a
@@ -1297,6 +1375,22 @@ impl Selecting<'_> {
         records.extend(self.unbounded.iter().copied());
         records.sort_unstable();
         records.dedup();
+        // The statement is inside the function, and each record that ran it
+        // ran the function too. Work a test began can run on after it (an
+        // async function's later statements), credited to what ran then: the
+        // test that began it ran the function alone.
+        let inside = mutant.statement_inside
+            && mutant
+                .statement
+                .as_ref()
+                .zip(mutant.function.as_ref())
+                .is_some_and(|(statement, function)| {
+                    self.by_point
+                        .get(statement)
+                        .into_iter()
+                        .flatten()
+                        .all(|at| self.seen[*at].work.0.hits.contains(function))
+                });
         let mut covering = HashSet::<usize>::new();
         for at in records {
             let Seen {
@@ -1326,7 +1420,7 @@ impl Selecting<'_> {
                 // above.
                 Some(CandidateReason::Unknown)
             } else {
-                could_infect(mutant, own, self.whole, self.language)
+                could_infect(mutant, own, self.whole, self.language, inside)
             };
             if why.is_some() && server_wide.is_none() {
                 server_wide = self::server_wide(raw, server, mutant);
@@ -1994,6 +2088,108 @@ mod tests {
         );
     }
 
+    /// A test that ran a mutant's function and not its statement never ran
+    /// the mutant, where the statement is inside the function. Where it is
+    /// around the function, or is not said, the function's run is enough.
+    #[test]
+    fn a_test_that_did_not_run_the_mutant_s_own_statement_is_no_candidate() {
+        let raw = [
+            record("ran", "test", Some("t/a.test.js"), &["f", "s"]),
+            record("returned early", "test", Some("t/b.test.js"), &["f"]),
+        ];
+        for (inside, expected) in [(true, 1), (false, 2)] {
+            let there = mutant(serde_json::json!({
+                "id": "m", "statement": "s", "statementInside": inside, "function": "f"
+            }));
+            let plan = super::plan(&raw, listed(vec![there], &[])).unwrap();
+            assert_eq!(candidates(&plan, "m").len(), expected, "{inside}");
+        }
+        // Beside a test of its own file it runs anyway, under Vitest.
+        let mut beside = raw;
+        beside[1].test_file = Some("t/a.test.js".into());
+        for (runner, expected) in [("vitest", 2), ("jest", 1)] {
+            for raw in &mut beside {
+                raw.provenance.runner = runner.into();
+            }
+            let there = mutant(serde_json::json!({
+                "id": "m", "statement": "s", "statementInside": true, "function": "f"
+            }));
+            let plan = super::plan(&beside, listed(vec![there], &[])).unwrap();
+            assert_eq!(candidates(&plan, "m").len(), expected, "{runner}");
+        }
+    }
+
+    /// A mutant of a constant its module keeps to itself runs against the
+    /// tests that ran one of its uses, not every test that loaded the
+    /// module; a use reached as a file's modules load, or by work no test is
+    /// credited with, takes the tests a mutant there would.
+    #[test]
+    fn a_module_s_constant_s_candidates_are_the_tests_that_ran_its_uses() {
+        let constant = |uses: serde_json::Value| {
+            mutant(serde_json::json!({"id": "m", "statement": "s", "usedIn": uses}))
+        };
+        let uses = serde_json::json!([{"statement": "s1", "statementInside": true, "function": "f1"}, {"function": "f2"}]);
+        let records = |more: Vec<RawTestResult>| {
+            let mut raw = vec![
+                record("load a", "setup", Some("t/a.test.js"), &["s"]),
+                record("load b", "setup", Some("t/b.test.js"), &["s"]),
+                record("load c", "setup", Some("t/c.test.js"), &["s"]),
+                record("first", "test", Some("t/a.test.js"), &["f1", "s1"]),
+                record("early", "test", Some("t/c.test.js"), &["f1"]),
+                record("second", "test", Some("t/b.test.js"), &["f2"]),
+                record("neither", "test", Some("t/b.test.js"), &[]),
+            ];
+            raw.extend(more);
+            super::plan(&raw, listed(vec![constant(uses.clone())], &[])).unwrap()
+        };
+        let names = |plan: &StrongPlan| {
+            let mut names = candidates(plan, "m")
+                .into_iter()
+                .map(|(test, _)| test)
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let plan = records(Vec::new());
+        assert_eq!(names(&plan), ["first", "second"]);
+        assert!(planned(&plan, "m").whole_files.is_empty());
+        assert_eq!(
+            planned(&plan, "m").narrowed,
+            Some(Narrowed {
+                from: 4,
+                to: 2,
+                escaped: false
+            })
+        );
+        // Used while a file's modules load: every test of the file.
+        let plan = records(vec![record(
+            "uses b",
+            "setup",
+            Some("t/b.test.js"),
+            &["f2"],
+        )]);
+        assert_eq!(names(&plan), ["first", "neither", "second"]);
+        assert_eq!(planned(&plan, "m").whole_files, ["t/b.test.js"]);
+        // Used by work no test is credited with: every test.
+        let plan = records(vec![record("later", "background", None, &["f2"])]);
+        assert_eq!(names(&plan), ["early", "first", "neither", "second"]);
+        // A use whose statement ran in other work than its function: the
+        // test that ran the function may have begun it.
+        let plan = records(vec![record("third", "test", Some("t/b.test.js"), &["s1"])]);
+        assert_eq!(names(&plan), ["early", "first", "second"]);
+        // Used nowhere: no test can tell.
+        let raw = [
+            record("load a", "setup", Some("t/a.test.js"), &["s"]),
+            record("first", "test", Some("t/a.test.js"), &["f1"]),
+        ];
+        let plan = super::plan(&raw, listed(vec![constant(serde_json::json!([]))], &[])).unwrap();
+        assert_eq!(planned(&plan, "m").decided, Some(Decided::Survived));
+        assert_eq!(
+            planned(&plan, "m").reason.as_deref(),
+            Some("no-test-read-it")
+        );
+    }
+
     /// In a test runner's own process the module a test loaded serves the
     /// file's later tests, which read it without loading it: the loading
     /// test and its file stay candidates, as do a reading test's. A mutant
@@ -2551,22 +2747,34 @@ mod tests {
         };
         assert!(!may_reach(&method, &hits(&["s"])));
         assert_eq!(
-            could_infect(&method, &hits(&["s"]), &hits(&["s", "f"]), "javascript"),
+            could_infect(
+                &method,
+                &hits(&["s"]),
+                &hits(&["s", "f"]),
+                "javascript",
+                false
+            ),
             None
         );
         assert_eq!(
-            could_infect(&method, &hits(&["f"]), &hits(&["f"]), "javascript"),
+            could_infect(&method, &hits(&["f"]), &hits(&["f"]), "javascript", false),
             None
         );
         assert_eq!(
-            could_infect(&method, &hits(&["f"]), &hits(&["s", "f"]), "javascript"),
+            could_infect(
+                &method,
+                &hits(&["f"]),
+                &hits(&["s", "f"]),
+                "javascript",
+                false
+            ),
             Some(CandidateReason::Infected)
         );
         // A Python mutant's statement is inside its function: a test that
         // called the function without running the statement did not reach
         // it.
         assert_eq!(
-            could_infect(&method, &hits(&["f"]), &hits(&["s", "f"]), "python"),
+            could_infect(&method, &hits(&["f"]), &hits(&["s", "f"]), "python", false),
             None
         );
     }

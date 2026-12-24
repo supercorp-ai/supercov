@@ -747,7 +747,7 @@ impl<'p> Nested<'p> {
 
     /// The last point starting at or before `span`, then its enclosing ones:
     /// every point containing `span` is among them, the innermost first.
-    fn innermost(&self, span: Span) -> Option<&'p str> {
+    fn innermost(&self, span: Span) -> Option<(Span, &'p str)> {
         let last = self
             .items
             .partition_point(|(item, _)| item.start <= span.start);
@@ -757,7 +757,7 @@ impl<'p> Nested<'p> {
             // `span` when it ends at or after it.
             let (item, id) = self.items[at];
             if item.end >= span.end {
-                return Some(id);
+                return Some((item, id));
             }
             index = self.parents[at];
         }
@@ -775,6 +775,8 @@ pub(crate) struct Evidence<'e> {
     /// The read points of module-level mutants, by the mutated span
     /// (`js_value_reads`).
     pub reads: &'e HashMap<SpanKey, crate::mutant_list::ReadLink>,
+    /// The module's constants used only in functions (`js_constant_uses`).
+    pub constants: &'e [crate::js_constant_uses::Constant],
 }
 
 /// The mutants of `file`, each with its links.
@@ -800,6 +802,41 @@ pub(crate) fn link(
     };
     let statements = Nested::new(spanned("statement"));
     let functions = Nested::new(spanned("function"));
+
+    // Whether the statement around a place is inside the function around it.
+    // Both hold the place, so one holds the other: the later to start is
+    // the inner.
+    let inside = |statement: Option<(Span, &str)>, function: Option<(Span, &str)>| {
+        statement
+            .zip(function)
+            .is_some_and(|((statement, _), (function, _))| function.start < statement.start)
+    };
+    // The points around each constant's uses. A function with no point of its
+    // own says nothing of when it ran: the constant's mutants stay as they
+    // were.
+    let used_in = evidence
+        .constants
+        .iter()
+        .filter_map(|constant| {
+            let points = constant
+                .uses
+                .iter()
+                .map(|used| {
+                    let (function, id) = functions.innermost(used.span)?;
+                    let own = used
+                        .around
+                        .is_none_or(|around| around.start <= function.start);
+                    let statement = statements.innermost(used.span);
+                    own.then(|| crate::mutant_list::UsePoint {
+                        statement: statement.map(|(_, id)| id.to_owned()),
+                        statement_inside: inside(statement, Some((function, id))),
+                        function: id.to_owned(),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((constant.value, points))
+        })
+        .collect::<Vec<_>>();
 
     let mut whole_decisions = HashMap::<SpanKey, &str>::default();
     let mut decision_nodes = HashMap::<SpanKey, (&str, usize, usize, bool)>::default();
@@ -938,6 +975,8 @@ pub(crate) fn link(
                 });
             let equivalent = facts.statics.equivalent(&mutant);
             let untestable = facts.statics.untestable(&mutant);
+            let statement = statements.innermost(span);
+            let function = functions.innermost(span);
             CandidateMutant {
                 id: format!(
                     "{file}:{}:{}-{}:{}:{}:{}",
@@ -957,8 +996,9 @@ pub(crate) fn link(
                 end: mutant.end,
                 original: source[span.start as usize..span.end as usize].to_owned(),
                 operator,
-                statement: statements.innermost(span).map(str::to_owned),
-                function: functions.innermost(span).map(str::to_owned),
+                statement: statement.map(|(_, id)| id.to_owned()),
+                function: function.map(|(_, id)| id.to_owned()),
+                statement_inside: inside(statement, function),
                 decision,
                 branch,
                 chain,
@@ -968,6 +1008,10 @@ pub(crate) fn link(
                 equivalent,
                 untestable,
                 reads: evidence.reads.get(&at).cloned(),
+                used_in: used_in
+                    .iter()
+                    .find(|(value, _)| value.start <= span.start && span.end <= value.end)
+                    .map(|(_, points)| points.clone()),
                 is_static: false,
                 unplaceable: None,
                 log_only: facts.log_only(span),
@@ -992,6 +1036,58 @@ mod tests {
         MUTANTS_FOR_TEST.with(|flag| flag.set(None));
         PROBES_FOR_TEST.with(|flag| flag.set(true));
         output.unwrap()
+    }
+
+    /// A constant the module keeps to itself is linked to the points around
+    /// each of its uses, with the probes or without them; one with a use
+    /// whose function has no point of its own is not.
+    #[test]
+    fn a_constant_s_mutants_are_linked_to_its_uses() {
+        let source = "const WORD = /^[a-z]+$/;\nconst SAID = /a+/;\nexport function word(text) {\n  if (!text) return false;\n  return WORD.test(text);\n}\nexport const same = (text) => WORD.test(text);\nexport function outer() {\n  const said = () => SAID.source;\n  return said.toString() + said();\n}\n";
+        for probes in [true, false] {
+            let output = instrumented(source, probes);
+            let point = |kind: &str, start: &str| {
+                output
+                    .points
+                    .iter()
+                    .find(|point| point.kind == kind && point.source.starts_with(start))
+                    .unwrap_or_else(|| panic!("a {kind} `{start}`"))
+                    .id
+                    .clone()
+            };
+            let used_in = |original: &str| {
+                output
+                    .mutants
+                    .iter()
+                    .find(|mutant| mutant.mutator == "Regex" && mutant.original == original)
+                    .unwrap_or_else(|| panic!("a mutant of {original}"))
+                    .used_in
+                    .clone()
+            };
+            let word = used_in("/^[a-z]+$/").expect("linked");
+            assert_eq!(word.len(), 2, "{word:?}");
+            assert_eq!(
+                word[0],
+                crate::mutant_list::UsePoint {
+                    statement: Some(point("statement", "return WORD")),
+                    statement_inside: true,
+                    function: point("function", "function word"),
+                }
+            );
+            assert_eq!(word[1].function, point("function", "(text) =>"));
+            // The statement around an arrow's own expression made the arrow.
+            assert!(!word[1].statement_inside);
+            // `said` is read as text: it is left as written, with no point,
+            // and `outer`'s says nothing of when it ran.
+            assert_eq!(used_in("/a+/"), None);
+        }
+        // Nor does anything where no function of the file has a point.
+        let output = instrumented(
+            "const SAID = /a+/;\nconst said = () => SAID.source;\nexport const all = said.toString() + said();\n",
+            false,
+        );
+        assert!(output.points.iter().all(|point| point.kind != "function"));
+        assert!(output.mutants.iter().all(|mutant| mutant.used_in.is_none()));
     }
 
     fn mutant<'o>(
@@ -1835,6 +1931,7 @@ mod tests {
             comparisons: &[],
             probes: &[],
             reads: &HashMap::default(),
+            constants: &[],
         };
         let decision_of = |linked: &[CandidateMutant], original: &str| {
             linked
