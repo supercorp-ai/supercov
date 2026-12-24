@@ -938,13 +938,17 @@ class Driver:
         second. A test that waits for a lock the mutant took away can wait ten
         seconds where the next one fails at once. Not in a fresh interpreter,
         whose first test waits for its imports."""
+        # Asked of every fork at every look, and nearly every test is shorter.
+        held = time.monotonic() - child.since - 1
+        if held <= 0:
+            return False
         job, ran = child.job, len(child.events)
         return (
             job["mutant"] is not None
             and not (job.get("fresh") or job.get("alone") or job.get("whole"))
             and ran < len(job["places"]) - 1
             and not any(outcome == "failed" for _, outcome, _ in child.events)
-            and time.monotonic() - child.since > 1 + 3 * self.usual.get(job["places"][ran], 0) / 1000
+            and held > 3 * self.usual.get(job["places"][ran], 0) / 1000
         )
 
     def _loop(self, pending, running, workers, on_done) -> None:
