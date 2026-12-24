@@ -15918,6 +15918,66 @@ fn a_go_run_links_and_vets_again_only_what_changed() {
     }
 }
 
+/// A Go file keeps its probes' numbers: an edit that adds some leaves every
+/// other file of the copy as it was, for Go to build no other package again,
+/// and the run answers as one that kept nothing.
+#[test]
+fn a_go_edit_renumbers_its_own_file_alone() {
+    let Some(go) = go() else {
+        eprintln!("skipping: no Go toolchain found");
+        return;
+    };
+    let project = Project::empty("go-kept-files");
+    project.write("go.mod", "module kept\n\ngo 1.22\n");
+    let source = |package: &str, more: &str| {
+        format!(
+            "package {package}\n\nfunc Sign(n int) int {{\n\tif n < 0 && n > -9 {{\n\t\treturn -1\n\t}}\n{more}\treturn 1\n}}\n"
+        )
+    };
+    let more =
+        "\tif n > 5 && n < 9 {\n\t\treturn 2\n\t}\n\tif n > 90 || n == 50 {\n\t\treturn 3\n\t}\n";
+    for package in ["a", "b"] {
+        project.write(&format!("{package}/s.go"), &source(package, ""));
+        project.write(
+            &format!("{package}/s_test.go"),
+            &format!(
+                "package {package}\n\nimport \"testing\"\n\nfunc TestSign(t *testing.T) {{\n\tif Sign(7) == 0 || Sign(-3) != -1 || Sign(50) == 0 {{\n\t\tt.Fatal(\"sign\")\n\t}}\n}}\n"
+            ),
+        );
+    }
+    let run = || project.supercov(&["--", go, "test", "./..."]).succeeds();
+    let copied = || {
+        walkdir(&project.root.join(".supercov/workspaces"))
+            .into_iter()
+            .find(|path| path.ends_with("b/s.go"))
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .expect("the run's copy")
+    };
+    // All it says but the lines that name the run.
+    let answers = || {
+        ["a/s.go", "b/s.go"].map(|file| {
+            project
+                .supercov(&["runs", "latest", "file", file])
+                .stdout()
+                .lines()
+                .filter(|line| !line.contains("Inspect: "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+    };
+    run();
+    for text in [source("a", more), source("a", "")] {
+        let before = copied();
+        project.write("a/s.go", &text);
+        run();
+        assert_eq!(copied(), before);
+        let kept = answers();
+        std::fs::remove_file(project.root.join(".supercov/cache/go-files")).unwrap();
+        run();
+        assert_eq!(answers(), kept);
+    }
+}
+
 /// Go's flags reach `go test` through GOFLAGS, so a suite started from a
 /// Makefile is measured, and a command that is not `go test` is left as
 /// written instead of being handed `-count=1`.

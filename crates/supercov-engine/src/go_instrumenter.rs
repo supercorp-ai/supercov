@@ -34,7 +34,7 @@ impl std::fmt::Display for GoInstrumenterError {
 }
 
 /// Where a probe has to observe, paired with the obligation it answers for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GoProbeTarget {
     Statement {
         id: String,
@@ -76,7 +76,7 @@ pub enum GoProbeTarget {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GoProbe {
     pub id: u64,
     pub target: GoProbeTarget,

@@ -67,6 +67,12 @@ pub struct PreparedGoProject {
     /// Conditions per decision, indexed the way the runtime indexes its
     /// decision state.
     pub decision_widths: Vec<u8>,
+    /// The slot each of the manifest's decisions has in that state.
+    pub decision_slots: Vec<u32>,
+    /// How many slots the probe array needs.
+    pub probe_slots: usize,
+    /// What to keep for the next run (`go_kept`).
+    pub(crate) keep: Option<Vec<u8>>,
     /// Files that did not parse, with the reason. They are reported rather
     /// than skipped silently: a file Supercov cannot read is a hole in the
     /// denominator, and a hole nobody is told about is a wrong number.
@@ -352,13 +358,15 @@ pub(crate) fn unparseable_limitation(file: &str, reason: &str) -> serde_json::Va
 
 /// `root`'s sources, those of `files` found in it, measured; `project` is
 /// where the run's caches are (the project the workspace `root` is a copy
-/// of), and `tags` the build tags the command builds with.
+/// of), and `tags` the build tags the command builds with. `keep` where a
+/// later run of the project reads what this one instrumented.
 pub(crate) fn prepare_go_project(
     root: &Path,
     project: &Path,
     mut files: GoFiles,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     tags: &str,
+    keep: bool,
 ) -> Result<PreparedGoProject, String> {
     match roots {
         Some(roots) => {
@@ -399,99 +407,91 @@ pub(crate) fn prepare_go_project(
     };
     let mut probes = std::collections::BTreeMap::new();
     let mut instrumented = Vec::new();
-    let mut decision_widths = Vec::new();
     let mut unparseable = Vec::new();
-    let mut next_probe = 0_u64;
-    let mut next_decision = 0_u32;
     // A run that lists its mutants probes their values; an operation's probe
     // needs its type, which only the type checker knows.
     let requested = crate::go_run::mutants_requested();
     let mut mutants = std::collections::BTreeMap::new();
-    let facts = requested
-        .then(|| crate::go_strong::site_facts(root, project, &files.sources, tags))
-        .flatten()
-        .unwrap_or_default();
+    let facts = requested.then(|| {
+        crate::go_strong::site_facts(root, project, &files.sources, tags).unwrap_or_default()
+    });
     let texts = files
         .sources
         .iter()
         .map(|relative| crate::fault_fs::read_to_string(root.join(relative)).ok())
         .collect::<Vec<_>>();
-    // Parsed at once; a file's probes are numbered from the last one's, so
-    // the rest goes in order.
-    let trees = crate::threads::parallel_map_up_to(&texts, texts.len(), |text| {
-        text.as_deref().map(crate::go_instrumenter::parse)
-    });
-    for ((relative, text), tree) in files.sources.iter().zip(&texts).zip(trees) {
-        let (Some(source), Some(tree)) = (text, tree) else {
-            let reason = "file could not be read as UTF-8";
-            manifest
-                .limitations
-                .push(unparseable_limitation(relative, reason));
-            unparseable.push((relative.clone(), reason.to_owned()));
-            continue;
+    // Weak mutation's value probes, where the run lists its mutants: a file
+    // that has one is compiled as Go 1.21 at least, whose inference of
+    // untyped operands the probe's generic call leans on.
+    let sources = files
+        .sources
+        .iter()
+        .zip(&texts)
+        .filter_map(|(file, text)| {
+            let text = text.as_deref()?;
+            Some(crate::go_kept::Source {
+                file,
+                text,
+                language: language_minor(root, file, text),
+            })
+        })
+        .collect::<Vec<_>>();
+    let crate::go_kept::Project {
+        files: numbered,
+        sizes,
+        keep,
+    } = crate::go_kept::instrument(&sources, keep.then_some(project), facts.as_ref());
+    let mut decision_slots = Vec::new();
+    // A slot no file has is a decision of one condition nothing evaluates.
+    let mut decision_widths = vec![1; sizes.decisions as usize];
+    let mut numbered = sources.iter().zip(numbered);
+    for (relative, text) in files.sources.iter().zip(&texts) {
+        let (source, file) = match text {
+            Some(_) => {
+                let (source, file) = numbered.next().expect("every text was instrumented");
+                (source.text, file)
+            }
+            None => ("", Err("file could not be read as UTF-8".to_owned())),
         };
-        // Weak mutation's value probes, where the run lists its mutants: a
-        // file that has one is compiled as Go 1.21 at least, whose inference
-        // of untyped operands the probe's generic call leans on.
-        let language = language_minor(root, relative, source);
-        match tree {
-            Ok(tree) => {
-                let obligations = crate::go_instrumenter::build_go_obligations_in(
-                    &tree,
-                    relative,
-                    source,
-                    &mut next_probe,
-                    &mut next_decision,
-                    crate::go_instrumenter::RUNTIME_ALIAS,
-                    language >= 18,
-                    requested,
-                    facts.get(relative),
-                );
-                manifest.decisions.extend(obligations.manifest.decisions);
-                manifest.points.extend(obligations.manifest.points);
-                manifest.branches.extend(obligations.manifest.branches);
-                // What the file could not be measured for travels with what it
-                // could. Dropping these left the manifest silently claiming a
-                // completeness it had not established.
+        let file = match file {
+            Ok(file) => file,
+            Err(reason) => {
                 manifest
                     .limitations
-                    .extend(obligations.manifest.limitations);
-                if requested {
-                    let probed = obligations
-                        .probes
-                        .values()
-                        .filter_map(|probe| match &probe.target {
-                            crate::go_instrumenter::GoProbeTarget::Comparison { site }
-                            | crate::go_instrumenter::GoProbeTarget::Operation { site } => {
-                                Some(site.clone())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    let listed =
-                        crate::go_mutants::candidate_mutants_probed(relative, source, &probed)
-                            .expect("a file that was instrumented parses");
-                    mutants.insert(relative.clone(), listed);
-                }
-                probes.extend(obligations.probes);
-                decision_widths.extend(obligations.decision_widths);
-                let mut text = crate::go_instrumenter::rewrite_removing(
-                    source,
-                    &obligations.edits,
-                    &obligations.removed,
-                );
-                if !obligations.removed.is_empty() && language < 21 {
-                    crate::go_instrumenter::upgrade_to_go_1_21(&mut text);
-                }
-                instrumented.push((relative.clone(), text));
+                    .push(unparseable_limitation(relative, &reason));
+                unparseable.push((relative.clone(), reason));
+                continue;
             }
-            Err(error) => {
-                manifest
-                    .limitations
-                    .push(unparseable_limitation(relative, &error.to_string()));
-                unparseable.push((relative.clone(), error.to_string()));
-            }
+        };
+        let slots = file.decision_slots();
+        decision_widths[slots.start as usize..slots.end as usize]
+            .copy_from_slice(&file.decision_widths);
+        decision_slots.extend(slots);
+        manifest.decisions.extend(file.manifest.decisions);
+        manifest.points.extend(file.manifest.points);
+        manifest.branches.extend(file.manifest.branches);
+        // What the file could not be measured for travels with what it
+        // could. Dropping these left the manifest silently claiming a
+        // completeness it had not established.
+        manifest.limitations.extend(file.manifest.limitations);
+        if requested {
+            let probed = file
+                .probes
+                .values()
+                .filter_map(|probe| match &probe.target {
+                    crate::go_instrumenter::GoProbeTarget::Comparison { site }
+                    | crate::go_instrumenter::GoProbeTarget::Operation { site } => {
+                        Some(site.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let listed = crate::go_mutants::candidate_mutants_probed(relative, source, &probed)
+                .expect("a file that was instrumented parses");
+            mutants.insert(relative.clone(), listed);
         }
+        probes.extend(file.probes);
+        instrumented.push((relative.clone(), file.text));
     }
     let scope = match roots {
         Some(roots) => roots
@@ -537,6 +537,10 @@ pub(crate) fn prepare_go_project(
         probes,
         instrumented,
         decision_widths,
+        decision_slots,
+        // Slots are numbered from 1.
+        probe_slots: sizes.probes as usize + 1,
+        keep,
         unparseable,
     })
 }
@@ -748,6 +752,7 @@ mod tests {
             discover_go_files(&root).unwrap(),
             Some(&explicit_roots(&root, &["app.go"])),
             "",
+            false,
         )
         .unwrap();
         assert_eq!(project.files.sources, ["app.go"], "{:?}", project.files);
@@ -810,8 +815,15 @@ mod tests {
             &format!("package lib{function}"),
         );
 
-        let project =
-            prepare_go_project(&root, &root, discover_go_files(&root).unwrap(), None, "").unwrap();
+        let project = prepare_go_project(
+            &root,
+            &root,
+            discover_go_files(&root).unwrap(),
+            None,
+            "",
+            false,
+        )
+        .unwrap();
         assert_eq!(
             project.files.sources,
             ["app.go", "doc/gen.go", "internal/examples/kept.go"]
@@ -857,6 +869,7 @@ mod tests {
             discover_go_files(&root).unwrap(),
             Some(&explicit_roots(&root, &["examples"])),
             "",
+            false,
         )
         .unwrap();
         assert_eq!(named.files.sources, ["examples/echo/main.go"]);
@@ -929,8 +942,15 @@ mod tests {
         );
         write(&root, "broken.go", "package main\n\nfunc f( {\n");
 
-        let project =
-            prepare_go_project(&root, &root, discover_go_files(&root).unwrap(), None, "").unwrap();
+        let project = prepare_go_project(
+            &root,
+            &root,
+            discover_go_files(&root).unwrap(),
+            None,
+            "",
+            false,
+        )
+        .unwrap();
         assert_eq!(project.unparseable.len(), 1);
         assert_eq!(project.unparseable[0].0, "broken.go");
         // And the hole it leaves is declared, not merely printed: a
@@ -964,7 +984,15 @@ mod tests {
         let root = fixture("empty");
         write(&root, "go.mod", "module example.com/app\n");
         assert!(
-            prepare_go_project(&root, &root, discover_go_files(&root).unwrap(), None, "").is_err()
+            prepare_go_project(
+                &root,
+                &root,
+                discover_go_files(&root).unwrap(),
+                None,
+                "",
+                false
+            )
+            .is_err()
         );
         fs::remove_dir_all(root).unwrap();
     }

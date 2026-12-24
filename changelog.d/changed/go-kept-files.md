@@ -1,0 +1,1 @@
+- A Go run after an edit instruments only the files that changed, and Go compiles only what they reach. A file's probes were numbered after the ones of the files before it, so an edit that added a probe changed every file after it and Go compiled their packages again. Each file now keeps its own numbers, and an unchanged file is neither parsed nor instrumented again.
