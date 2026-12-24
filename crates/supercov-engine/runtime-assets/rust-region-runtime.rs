@@ -940,6 +940,30 @@ pub mod recorder {
             self.asserted[ordinal].store(1, Ordering::Relaxed);
         }
 
+        /// `assertion(ordinal)` and the `hit(next)` right after it. What was
+        /// seen before `next` is told from a hit's predecessor by its top bit.
+        #[inline(__SUPERCOV_INLINE__)]
+        pub fn assertion_hit(&self, ordinal: u32, next: u32) {
+            #[cfg(any(unix, windows))]
+            if (next as usize) < HITS &&
+                self.predecessors[next as usize].load(Ordering::Relaxed) == ordinal | 1 << 31 {
+                return;
+            }
+            self.record_assertion_hit(ordinal, next);
+        }
+
+        #[inline(never)]
+        fn record_assertion_hit(&self, ordinal: u32, next: u32) {
+            self.assertion(ordinal);
+            self.hit(next);
+            #[cfg(any(unix, windows))]
+            if (ordinal as usize) < ASSERTIONS && (next as usize) < HITS &&
+                self.asserted[ordinal as usize].load(Ordering::Relaxed) != 0 &&
+                self.seen[next as usize].load(Ordering::Relaxed) != 0 {
+                self.predecessors[next as usize].store(ordinal | 1 << 31, Ordering::Relaxed);
+            }
+        }
+
         /// One arm of a match was selected. `ids` holds each arm's `not selected`
         /// and `selected` ordinals in source order, so every arm before `selected`
         /// was considered and passed over.
@@ -1043,6 +1067,35 @@ pub mod recorder {
             let mut frame = DecisionFrame::new(id, 1);
             frame.values = if value { 2 } else { 1 };
             self.decision(value, &mut frame);
+        }
+
+        /// A single condition and the statement each outcome goes straight to:
+        /// `taken` when it holds, `passed` when it does not, `u32::MAX` where
+        /// that statement has a probe of its own. An outcome counts as seen
+        /// only once both it and its statement are in the region.
+        #[inline(__SUPERCOV_INLINE__)]
+        pub fn branch(&self, value: bool, id: u32, taken: u32, passed: u32) -> bool {
+            #[cfg(any(unix, windows))]
+            if (id as usize) < DECISIONS {
+                let bit = if value { 1 << 5 } else { 1 << 2 };
+                if self.vectors[id as usize].load(Ordering::Relaxed) & bit != 0 {
+                    return value;
+                }
+            }
+            self.record_branch(value, id, if value { taken } else { passed });
+            value
+        }
+
+        #[inline(never)]
+        fn record_branch(&self, value: bool, id: u32, next: u32) {
+            let mut frame = DecisionFrame::new(id, 1);
+            frame.values = if value { 2 } else { 1 };
+            let recorded = frame.recordable && self.record_decision(value, &frame);
+            self.hit(next);
+            #[cfg(any(unix, windows))]
+            if recorded {
+                self.vectors[id as usize].fetch_or(if value { 1 << 5 } else { 1 << 2 }, Ordering::Relaxed);
+            }
         }
 
         #[inline(__SUPERCOV_INLINE__)]

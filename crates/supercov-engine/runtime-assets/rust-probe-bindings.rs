@@ -38,6 +38,12 @@ mod __SUPERCOV_MODULE__ {
     #[inline(always)]
     pub fn assertion(id: u32) { COLLECTOR.assertion(id); }
     #[inline(always)]
+    pub fn assertion_hit(id: u32, next: u32) { COLLECTOR.assertion_hit(id, next); }
+    #[inline(always)]
+    pub fn branch(value: bool, id: u32, taken: u32, passed: u32) -> bool {
+        COLLECTOR.branch(value, id, taken, passed)
+    }
+    #[inline(always)]
     pub fn arms(ids: &[u32], selected: usize) { COLLECTOR.arms(ids, selected); }
     #[inline(always)]
     pub fn logical(left: bool, short: bool, id: u32, evaluated: u32) -> bool {
