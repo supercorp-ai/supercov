@@ -56,6 +56,8 @@ Where the time goes:
 | A condition handed to its probe as `!!(…)`, not through a generic function | bytes: rebuild 1,190 → 1,124 ms, its hottest test 1,424 → 1,345 ms | Kept |
 | Probes calling the recorder with no wrapper between; a hit's "seen" byte read inline | hottest test 1,425 and 1,379 ms against 1,345, and rebuilds slower | Dropped |
 | What each kind of probe costs bytes' hottest test (one removed at a time; plain 677 ms, measured 1,089) | statements 170 ms, function entries 119, conditions 57, assertions 53; with none it runs as fast as plain | Measured |
+| Room for an edit in a file's place from the first numbering on (#872) | after an edit that adds an `if`: bytes 2,761 → 2,411 ms (`cargo llvm-cov` 2,338), ripgrep 11,075 → 7,107 (8,866), semver and serde-json unchanged | Kept |
+| One call for probes with nothing run between them: an assertion and the next statement, a condition of plain names and the statement each outcome goes to, a statement and the first in the block it opens | after an edit: bytes 3,483 → 3,336 ms on a slower machine (`cargo llvm-cov` 2,711), semver and serde-json unchanged; reports identical | Kept |
 
 **Remaining on bytes:**
 - About 30% is one test running instrumented code in a hot loop.

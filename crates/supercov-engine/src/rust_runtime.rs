@@ -1738,6 +1738,124 @@ fn main() {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// Probes that share a call record what each records alone: the branch
+    /// not taken yet, and what only an outcome leads to, included.
+    #[test]
+    fn probes_that_share_a_call_each_leave_their_own_record() {
+        let source = r#"fn step(count: usize, limit: usize) -> usize {
+    if count == 9 {
+        return 0;
+    }
+    if count < limit {
+        assert!(limit > 0);
+        unsafe { std::hint::black_box(count) };
+    } else {
+        std::hint::black_box(limit);
+    }
+    if let Some(left) = count.checked_sub(3) {
+        return left;
+    }
+    count
+}
+
+fn main() {
+    let most = std::env::args().count() * 5;
+    println!("{}", (0..most).map(|count| step(count, 5)).sum::<usize>());
+}
+"#;
+        let transformed =
+            instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
+        for call in ["::branch(", "::assertion_hit(", "::hit_pair("] {
+            assert!(transformed.code.contains(call), "{}", transformed.code);
+        }
+        let directory = temporary_directory("shared-calls");
+        super::build_collector(
+            Command::new("rustc"),
+            &directory,
+            TOKEN,
+            &transformed.probes,
+            None,
+        )
+        .unwrap();
+        let mut layout = transformed.probes.clone();
+        layout.native_collector = true;
+        let binary = directory.join("program");
+        let input = directory.join("main.rs");
+        fs::write(
+            &input,
+            format!("{}\n{}", transformed.code, region_runtime(&layout)),
+        )
+        .unwrap();
+        for native in [true, false] {
+            let mut compiler = Command::new("rustc");
+            if native {
+                compiler
+                    .arg(format!("--cfg={COLLECTOR_CFG}"))
+                    .args(super::collector_flags(
+                        &directory.join(super::COLLECTOR_DIR),
+                    ));
+            }
+            let compiled = compiler
+                .arg("--edition=2024")
+                .arg(&input)
+                .arg("-o")
+                .arg(&binary)
+                .output()
+                .unwrap();
+            assert!(
+                compiled.status.success(),
+                "{}",
+                String::from_utf8_lossy(&compiled.stderr)
+            );
+            let run = |arguments: &[&str]| {
+                let evidence = directory.join(format!("{native}-{}", arguments.len()));
+                let status = Command::new(&binary)
+                    .args(arguments)
+                    .env("SUPERCOV_RUST_EVIDENCE_DIR", &evidence)
+                    .output()
+                    .unwrap()
+                    .status;
+                assert!(status.success());
+                let entries = read_regions(&evidence, &transformed.probes)
+                    .into_values()
+                    .next()
+                    .unwrap();
+                let lines = transformed
+                    .manifest
+                    .points
+                    .iter()
+                    .filter(|point| {
+                        entries.iter().any(|entry| {
+                            matches!(&entry.observation,
+                                RustProbeObservation::Hit { id } if *id == point.id)
+                        })
+                    })
+                    .map(|point| point.line)
+                    .collect::<std::collections::BTreeSet<_>>();
+                let outcomes = entries
+                    .iter()
+                    .filter(|entry| {
+                        matches!(entry.observation, RustProbeObservation::Decision { .. })
+                    })
+                    .count();
+                let asserted = entries
+                    .iter()
+                    .filter(|entry| {
+                        matches!(entry.observation, RustProbeObservation::Assertion { .. })
+                    })
+                    .count();
+                (lines, outcomes, asserted)
+            };
+            // Counts to 4: never 9, always under the limit.
+            let few = std::collections::BTreeSet::from([1, 2, 5, 6, 7, 11, 12, 14, 17, 18, 19]);
+            assert_eq!(run(&[]), (few.clone(), 5, 2), "native {native}");
+            // Counts to 9, so every line and every outcome.
+            let all = few.into_iter().chain([3, 9]).collect();
+            assert_eq!(run(&["more"]), (all, 7, 2), "native {native}");
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn generated_runtime_survives_a_host_without_the_prelude() {
         // tracing's macro tests carry `#![no_implicit_prelude]` on purpose,

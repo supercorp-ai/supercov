@@ -238,8 +238,28 @@ impl Drop for NumberingScope<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InsertionKind {
     End,
-    Direct(Option<u32>),
+    Direct(Probe),
     Start,
+}
+
+/// What a probe that stands on its own records, where one call can record it
+/// together with the probe next to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Other,
+    Hit(u32),
+    Assertion(u32),
+    /// A lone pattern's outcome, recorded where the outcome leads.
+    Outcome(bool, u32),
+}
+
+/// A single condition's outcomes, and where in the source each goes with
+/// nothing run on the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Branch {
+    decision: u32,
+    taken: Option<usize>,
+    passed: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,6 +269,8 @@ struct Insertion {
     scope_len: usize,
     rank: usize,
     text: String,
+    /// Set on the end of a condition whose probe can record what comes next.
+    branch: Option<Branch>,
 }
 
 fn valid_runtime_path(path: &str) -> bool {
@@ -555,6 +577,7 @@ fn push_wrapper(
         scope_len,
         rank,
         text: prefix,
+        branch: None,
     });
     insertions.push(Insertion {
         offset: end,
@@ -562,6 +585,7 @@ fn push_wrapper(
         scope_len,
         rank,
         text: suffix,
+        branch: None,
     });
 }
 
@@ -592,23 +616,59 @@ fn blank(bytes: &mut [u8]) {
 }
 
 fn push_direct(insertions: &mut Vec<Insertion>, offset: usize, text: String) {
+    push_probe(insertions, offset, Probe::Other, text);
+}
+
+fn push_probe(insertions: &mut Vec<Insertion>, offset: usize, probe: Probe, text: String) {
     insertions.push(Insertion {
         offset,
-        kind: InsertionKind::Direct(None),
+        kind: InsertionKind::Direct(probe),
         scope_len: 0,
         rank: 0,
         text,
+        branch: None,
     });
 }
 
 fn push_hit(insertions: &mut Vec<Insertion>, offset: usize, runtime_path: &str, ordinal: u32) {
-    insertions.push(Insertion {
-        offset,
-        kind: InsertionKind::Direct(Some(ordinal)),
-        scope_len: 0,
-        rank: 0,
-        text: format!("{runtime_path}::hit({ordinal});"),
-    });
+    let text = format!("{runtime_path}::hit({ordinal});");
+    push_probe(insertions, offset, Probe::Hit(ordinal), text);
+}
+
+/// Whether the program does nothing between two places with `text` between
+/// them: it holds only space, comments and the openings of blocks.
+fn runs_nothing(mut text: &str) -> bool {
+    loop {
+        text = text.trim_start();
+        let after = if let Some(comment) = text.strip_prefix("//") {
+            comment.split_once('\n').map(|(_, after)| after)
+        } else if let Some(comment) = text.strip_prefix("/*") {
+            comment.split_once("*/").map(|(_, after)| after)
+        } else {
+            text.strip_prefix('{')
+                .or_else(|| text.strip_prefix("unsafe"))
+        };
+        match after {
+            Some(after) => text = after,
+            None => return text.is_empty(),
+        }
+    }
+}
+
+/// One call for two probes with nothing run between them.
+fn together(runtime_path: &str, first: Probe, second: Probe) -> Option<String> {
+    let call = match (first, second) {
+        (Probe::Hit(first), Probe::Hit(second)) => format!("hit_pair({first}, {second})"),
+        (Probe::Assertion(asserted), Probe::Hit(next)) => {
+            format!("assertion_hit({asserted}, {next})")
+        }
+        (Probe::Outcome(value, decision), Probe::Hit(next))
+        | (Probe::Hit(next), Probe::Outcome(value, decision)) => {
+            format!("branch({value}, {decision}, {next}, {next})")
+        }
+        _ => return None,
+    };
+    Some(format!("{runtime_path}::{call};"))
 }
 
 fn apply_insertions(
@@ -656,20 +716,45 @@ fn apply_insertions(
         .map(|(_, insertion)| insertion)
         .collect::<Vec<_>>();
 
-    // Function entry and the first statement often run together. Only
-    // pair adjacent direct hits after all filtering and nesting, when
-    // nothing but whitespace can occur between them.
+    // A condition's probe records the statement its outcome goes to, where
+    // that statement's own probe is the first thing there.
+    for index in 0..insertions.len() {
+        let Some(branch) = insertions[index].branch else {
+            continue;
+        };
+        let [taken, passed] = [branch.taken, branch.passed].map(|place| {
+            place
+                .and_then(|place| {
+                    let next = insertions.partition_point(|edit| edit.offset < place);
+                    insertions.get_mut(next).and_then(|edit| {
+                        let InsertionKind::Direct(Probe::Hit(hit)) = edit.kind else {
+                            return None;
+                        };
+                        runs_nothing(&source[place..edit.offset]).then(|| {
+                            edit.text.clear();
+                            edit.kind = InsertionKind::Direct(Probe::Other);
+                            hit
+                        })
+                    })
+                })
+                .unwrap_or(u32::MAX)
+        });
+        insertions[index].text = format!(", {}, {taken}, {passed})", branch.decision);
+    }
+    // Function entry and the first statement often run together, and so do
+    // an assertion and the statement after it. Only pair adjacent probes
+    // after all filtering and nesting, when nothing runs between them.
     for index in 1..insertions.len() {
         let (before, after) = insertions.split_at_mut(index);
         let first = &mut before[index - 1];
         let second = &mut after[0];
-        if let (InsertionKind::Direct(Some(a)), InsertionKind::Direct(Some(b))) =
-            (first.kind, second.kind)
-            && source[first.offset..second.offset].trim().is_empty()
+        if let (InsertionKind::Direct(a), InsertionKind::Direct(b)) = (first.kind, second.kind)
+            && let Some(call) = together(runtime_path, a, b)
+            && runs_nothing(&source[first.offset..second.offset])
         {
-            first.text = format!("{runtime_path}::hit_pair({a}, {b});");
+            first.text = call;
             second.text.clear();
-            second.kind = InsertionKind::Direct(None);
+            second.kind = InsertionKind::Direct(Probe::Other);
         }
     }
 
@@ -2673,7 +2758,12 @@ fn instrument_let_chain(
         entry.push_str(&format!(" {mark}"));
     }
     entry.push_str(&format!(" {record_true}"));
-    push_direct(insertions, body_offset, entry);
+    let probe = if matches!(condition, ast::Expr::LetExpr(_)) {
+        Probe::Outcome(true, ordinal)
+    } else {
+        Probe::Other
+    };
+    push_probe(insertions, body_offset, probe, entry);
     if let Some(broke) = &broke {
         for break_range in own_breaks(&body, label) {
             push_wrapper(
@@ -2689,7 +2779,17 @@ fn instrument_let_chain(
     if let ChainHost::If(expression) = &host {
         match expression.else_branch() {
             Some(ast::ElseBranch::Block(block)) => {
-                push_direct(insertions, block_entry(&block), format!(" {record_false}"));
+                let probe = if matches!(condition, ast::Expr::LetExpr(_)) {
+                    Probe::Outcome(false, ordinal)
+                } else {
+                    Probe::Other
+                };
+                push_probe(
+                    insertions,
+                    block_entry(&block),
+                    probe,
+                    format!(" {record_false}"),
+                );
             }
             Some(ast::ElseBranch::IfExpr(nested)) => {
                 let nested_range = nested.syntax().text_range();
@@ -2727,6 +2827,114 @@ fn plain_block(block: &ast::BlockExpr) -> bool {
         .is_some_and(|token| token.kind() == SyntaxKind::L_CURLY)
 }
 
+/// Whether evaluating `expression` leaves nothing behind to drop once its
+/// value is known. A temporary's `drop` runs between a condition and the
+/// block it leads to, and can record, or panic.
+fn leaves_nothing(expression: &ast::Expr, numbers: &BTreeSet<String>) -> bool {
+    let inside = |part: Option<ast::Expr>| part.is_some_and(|part| leaves_nothing(&part, numbers));
+    match expression {
+        ast::Expr::Literal(_) => true,
+        ast::Expr::ParenExpr(inner) => inside(inner.expr()),
+        ast::Expr::FieldExpr(field) => inside(field.expr()),
+        // `-a` and `!a` may make a value of any type.
+        ast::Expr::PrefixExpr(prefix) => {
+            matches!(prefix.op_kind(), Some(ast::UnaryOp::Deref)) && inside(prefix.expr())
+        }
+        ast::Expr::BinExpr(binary) => {
+            matches!(binary.op_kind(), Some(BinaryOp::CmpOp(_)))
+                && inside(binary.lhs())
+                && inside(binary.rhs())
+        }
+        // A name is a place, but a constant is a new value at each use.
+        ast::Expr::PathExpr(path) => {
+            let name = path.syntax().text().to_string();
+            let place = name.starts_with(|first: char| first.is_lowercase() || first == '_')
+                && !name.contains("::");
+            place || numbers.contains(&name)
+        }
+        _ => false,
+    }
+}
+
+/// The constants a file declares as numbers or `bool`s, and never as
+/// anything else.
+fn numeric_constants(root: &ra_ap_syntax::SyntaxNode) -> BTreeSet<String> {
+    const NUMBERS: [&str; 16] = [
+        "bool", "char", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
+        "i128", "isize", "f32", "f64",
+    ];
+    let (numbers, others): (Vec<_>, Vec<_>) = root
+        .descendants()
+        .filter_map(ast::Const::cast)
+        .filter_map(|constant| constant.name().zip(constant.ty()))
+        .map(|(name, ty)| (name.text().to_string(), ty.syntax().text().to_string()))
+        .partition(|(_, ty)| NUMBERS.contains(&ty.as_str()));
+    let mut numbers = numbers
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<BTreeSet<_>>();
+    for (name, _) in others {
+        numbers.remove(&name);
+    }
+    numbers
+}
+
+/// Where an `if`'s or a `while`'s outcomes go with nothing run on the way:
+/// into its block, and into its `else`, or past it where its block always
+/// leaves by a `return`, `break` or `continue`.
+fn straight_branch(
+    condition: &ast::Expr,
+    kind: &str,
+    decision: u32,
+    numbers: &BTreeSet<String>,
+) -> Option<Branch> {
+    if !matches!(kind, "if" | "while") || !leaves_nothing(condition, numbers) {
+        return None;
+    }
+    let opened = |block: ast::BlockExpr| plain_block(&block).then(|| block_entry(&block));
+    let parent = condition.syntax().parent();
+    let Some(expression) = parent.clone().and_then(ast::IfExpr::cast) else {
+        let body = parent
+            .and_then(ast::WhileExpr::cast)
+            .and_then(|expression| expression.loop_body());
+        return Some(Branch {
+            decision,
+            taken: body.and_then(opened),
+            passed: None,
+        });
+    };
+    let block = expression.then_branch();
+    let passed = match expression.else_branch() {
+        Some(ast::ElseBranch::Block(other)) => opened(other),
+        Some(ast::ElseBranch::IfExpr(_)) => None,
+        None => {
+            let starts = |node: ra_ap_syntax::SyntaxNode, keywords: &[SyntaxKind]| {
+                node.first_token()
+                    .is_some_and(|token| keywords.contains(&token.kind()))
+            };
+            let leaves = block
+                .as_ref()
+                .and_then(|block| block.stmt_list())
+                .and_then(|list| list.syntax().children().last())
+                .is_some_and(|last| {
+                    use SyntaxKind::{BREAK_KW, CONTINUE_KW, RETURN_KW};
+                    starts(last, &[RETURN_KW, BREAK_KW, CONTINUE_KW])
+                });
+            // Under an attribute the whole `if` may be left out, and what
+            // follows it is reached all the same.
+            let whole = expression.syntax().parent().is_some_and(|statement| {
+                ast::ExprStmt::can_cast(statement.kind()) && starts(statement, &[SyntaxKind::IF_KW])
+            });
+            (leaves && whole).then(|| usize::from(expression.syntax().text_range().end()))
+        }
+    };
+    Some(Branch {
+        decision,
+        taken: block.and_then(opened),
+        passed,
+    })
+}
+
 fn instrument_decision(
     insertions: &mut Vec<Insertion>,
     runtime_path: &str,
@@ -2734,6 +2942,7 @@ fn instrument_decision(
     condition: &ast::Expr,
     kind: &str,
     frame_name: &str,
+    numbers: &BTreeSet<String>,
 ) -> bool {
     if cannot_carry_probe(condition.syntax())
         || condition
@@ -2759,6 +2968,21 @@ fn instrument_decision(
     // decision's outcome coincide. Keep the existing wrappers when the
     // ranges differ so nested probes keep their evaluation order.
     if condition_ranges.as_slice() == [range] {
+        if let Some(branch) = straight_branch(condition, kind, decision_ordinal(&id), numbers) {
+            push_wrapper(
+                insertions,
+                range,
+                range,
+                0,
+                format!(" {runtime_path}::branch("),
+                String::new(),
+            );
+            insertions
+                .last_mut()
+                .expect("a wrapper was just pushed")
+                .branch = Some(branch);
+            return true;
+        }
         push_wrapper(
             insertions,
             range,
@@ -3199,6 +3423,7 @@ fn numbered_file(
                     scope_len,
                     rank: 0,
                     text: prefix,
+                    branch: None,
                 });
                 insertions.push(Insertion {
                     offset: end,
@@ -3206,6 +3431,7 @@ fn numbered_file(
                     scope_len,
                     rank: 0,
                     text: suffix,
+                    branch: None,
                 });
             }
             crate::rust_value_probes::ValueEdit::At { offset, text } => {
@@ -3252,6 +3478,7 @@ fn probe_insertions(
     } = parsed;
     let tree = parse.tree();
     let root = tree.syntax();
+    let numbers = numeric_constants(root);
     let mut insertions = Vec::new();
     let mut assertion_calls = assertion_calls;
     assertion_calls.sort_unstable_by_key(|call| call.start());
@@ -3414,10 +3641,12 @@ fn probe_insertions(
                     .get(assertion_calls.partition_point(|call| call.start() < range.start()))
                     .is_some_and(|call| range.contains_range(*call))
             {
-                push_direct(
+                let ordinal = assertion_ordinal(&id);
+                push_probe(
                     &mut insertions,
                     usize::from(range.end()),
-                    format!("{runtime_path}::assertion({});", assertion_ordinal(&id)),
+                    Probe::Assertion(ordinal),
+                    format!("{runtime_path}::assertion({ordinal});"),
                 );
             }
             if test_file {
@@ -3809,6 +4038,7 @@ fn probe_insertions(
             &condition,
             "if",
             &frame_name,
+            &numbers,
         );
     }
     for expression in root
@@ -3840,6 +4070,7 @@ fn probe_insertions(
             &condition,
             "while",
             &frame_name,
+            &numbers,
         );
     }
     for guard in root
@@ -3860,6 +4091,7 @@ fn probe_insertions(
             &condition,
             "match-guard",
             &frame_name,
+            &numbers,
         );
     }
     // `assert!(cond, ...)`: the condition decides whether the program goes
@@ -3880,6 +4112,7 @@ fn probe_insertions(
             &condition,
             "assert",
             &frame_name,
+            &numbers,
         ) {
             continue;
         }
@@ -3911,6 +4144,7 @@ fn probe_insertions(
             &expression,
             "matches",
             &frame_name,
+            &numbers,
         );
     }
     for expression in value_decisions(root, &assertions)
@@ -3925,6 +4159,7 @@ fn probe_insertions(
             &expression,
             "value",
             &frame_name,
+            &numbers,
         );
     }
 
@@ -4179,6 +4414,8 @@ mod __supercov_runtime_v1 {
     impl<T> TryProbe for T {}
     pub fn condition(value: bool, _: &mut DecisionFrame, _: usize) -> bool { value }
     pub fn single_condition(value: bool, _: u32) -> bool { value }
+    pub fn branch(value: bool, _: u32, _: u32, _: u32) -> bool { value }
+    pub fn assertion_hit(_: u32, _: u32) {}
     pub fn decision(value: bool, _: &mut DecisionFrame) -> bool { value }
     pub fn reached(_: &mut DecisionFrame, _: usize) -> bool { true }
     pub fn decision_chain(_: &mut DecisionFrame, _: bool, _: &[(usize, u32, u32)]) {}
@@ -5098,13 +5335,13 @@ fn main() {
         assert!(
             transformed
                 .code
-                .contains(", if  crate::__supercov_runtime_v1::single_condition(")
+                .contains(", if  crate::__supercov_runtime_v1::branch(strict, ")
         );
         // `vec![x; n]`: the element takes probes as an array element would.
         assert!(
             transformed
                 .code
-                .contains("vec![if  crate::__supercov_runtime_v1::single_condition(")
+                .contains("vec![if  crate::__supercov_runtime_v1::branch(strict, ")
         );
         // A standalone `matches!` is a decision; one that is already an `if`
         // condition's atom is not doubled.
@@ -5319,7 +5556,7 @@ fn main() {
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
         assert!(!transformed.code.contains("&& let"));
         assert!(!transformed.code.contains("::decision_chain("));
-        assert!(transformed.code.contains("::single_condition(true,"));
+        assert!(transformed.code.contains("::branch(true,"));
         assert!(transformed.code.contains("::single_condition(false,"));
         assert!(transformed.code.contains("__supercov_broke_"));
         assert_eq!(transformed.code.matches("= true; break").count(), 2);
@@ -5556,7 +5793,7 @@ fn main() {
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
         // The runtime `if` in `scaled` is still instrumented -- declining a
         // const initialiser must not decline the whole file.
-        assert!(transformed.code.contains("::single_condition("));
+        assert!(transformed.code.contains("::branch("));
         let ids = transformed
             .manifest
             .limitations
@@ -5760,7 +5997,7 @@ fn main() {
             "probe injected into a GlobalAlloc impl:\n{allocator}"
         );
         // ...while `classify`, right next to it, is still measured.
-        assert!(transformed.code.contains("::single_condition("));
+        assert!(transformed.code.contains("::branch("));
         let ids = transformed
             .manifest
             .limitations
@@ -6643,6 +6880,89 @@ pub fn documented(value: i32) -> i32 {
             .filter_map(limitation_kind_of)
             .map(str::to_owned)
             .collect()
+    }
+
+    /// One call records two probes only where the program does nothing
+    /// between them.
+    #[test]
+    fn probes_with_nothing_run_between_them_share_a_call() {
+        let calls = |body: &str, call: &str| {
+            let source = format!(
+                "const MOST: usize = 4; const NAME: Label = Label; const TWICE: u8 = 1;\n\
+                 mod other {{ const TWICE: super::Label = super::Label; }}\n\
+                 fn body(count: usize, flag: bool, pair: &(usize, usize)) {{\n{body}\n}}\n"
+            );
+            let code = instrument_rust_source("src/lib.rs", &source, "crate::runtime")
+                .unwrap()
+                .code;
+            code.matches(&format!("runtime::{call}(")).count()
+        };
+        // A branch whose block starts with a statement takes its probe along.
+        for condition in [
+            "count == 0",
+            "count < MOST",
+            "pair.0 >= pair.1",
+            "*pair != (*pair)",
+            "flag",
+            "_flag",
+        ] {
+            let body = format!("one(); if {condition} {{ two(); }} else {{ three(); }}");
+            assert_eq!(calls(&body, "branch"), 1, "{condition}");
+            assert_eq!(calls(&body, "hit"), 1, "{condition}");
+        }
+        // What a temporary's `drop` does comes before the block.
+        for condition in [
+            "ready()",
+            "count + 1 == 2",
+            "label == NAME",
+            "count == other::MOST",
+            "one == TWICE",
+            "-count == 1",
+            "*ready() == 1",
+        ] {
+            let body = format!("if {condition} {{ two(); }}");
+            assert_eq!(calls(&body, "branch"), 0, "{condition}");
+        }
+        assert_eq!(calls("while flag { two(); }", "single_condition"), 0);
+        let loops = "loop { if flag { break; } one(); if count == 1 { continue; } two(); }";
+        assert_eq!(calls(loops, "hit"), 2, "each `if` of the loop");
+        // Past an `if` that may not have left, or may not be there, the next
+        // statement keeps its probe; so does one behind other code.
+        for (body, hits) in [
+            ("if flag { return; } one();", 0),
+            ("if flag { return } one();", 0),
+            ("if flag { two(); } one();", 1),
+            ("if flag {} one();", 1),
+            ("#[cfg(unix)] if flag { return; } one();", 1),
+            (
+                "if flag { return; } else if count == 1 { return; } one();",
+                1,
+            ),
+            ("if flag { #[cfg(unix)] two(); return; }", 1),
+        ] {
+            let kept = calls(body, "hit") - calls("one();", "hit");
+            assert!(kept >= hits && (hits > 0 || kept == 0), "{body}: {kept}");
+        }
+        // An assertion and what follows it; a block and its first statement.
+        assert_eq!(calls("assert!(ready()); one();", "assertion_hit"), 1);
+        assert_eq!(calls("assert!(ready());", "assertion_hit"), 0);
+        let nested = "one(); // why\n /* and */ unsafe { two(); } three();";
+        assert_eq!(calls(nested, "hit_pair"), 2);
+        assert_eq!(calls("one(); 'a: { two(); }", "hit_pair"), 1);
+        // A lone pattern's outcome is recorded where it leads.
+        let pattern = "if let Some(value) = next() { two(); } else { three(); }";
+        assert_eq!(calls(pattern, "branch"), 2);
+        assert_eq!(calls("if let Some(value) = next() {}", "branch"), 0);
+    }
+
+    #[test]
+    fn only_space_comments_and_block_openings_run_nothing() {
+        for text in ["", " \n", "// a\n", "/* a */ {", " unsafe {\n// b\n"] {
+            assert!(runs_nothing(text), "{text}");
+        }
+        for text in [";", "a", "// a", "/* a", "}", "const {", "'a: {"] {
+            assert!(!runs_nothing(text), "{text}");
+        }
     }
 
     #[test]
