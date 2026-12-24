@@ -1290,6 +1290,43 @@ fn checked_reuse_path(workspace: &Path, requested: &Path) -> Result<PathBuf, Wor
     Ok(path)
 }
 
+/// Copies as [`SystemWorkspaceOperations`] does, and gives each copy the time
+/// its file has in the project. ts-jest keys a compiled test by the times of
+/// the files it imports, so a copy stamped with the time of the run compiled
+/// it again each run.
+struct TimedOperations {
+    newest: std::time::SystemTime,
+}
+
+impl WorkspaceOperations for TimedOperations {
+    fn copy_file(&mut self, source: &Path, destination: &Path) -> Result<(), WorkspaceError> {
+        SystemWorkspaceOperations.copy_file(source, destination)?;
+        // One that takes no time has the time of the run, and nothing
+        // restored is older than it.
+        let time = keep_time(source, destination).unwrap_or(std::time::SystemTime::now());
+        self.newest = self.newest.max(time);
+        Ok(())
+    }
+
+    fn rename(&mut self, source: &Path, destination: &Path) -> Result<(), WorkspaceError> {
+        SystemWorkspaceOperations.rename(source, destination)
+    }
+}
+
+/// [`prepare_cached_workspace`] with the project's file times, and the newest
+/// of them.
+pub(crate) fn prepare_timed_workspace(
+    root: &Path,
+    lock: &ProjectLock,
+    reuse_paths: &[PathBuf],
+) -> Result<(PathBuf, std::time::SystemTime), WorkspaceError> {
+    let mut operations = TimedOperations { newest: UNIX_EPOCH };
+    let workspace =
+        prepare_cached_workspace_with_operations(root, lock, reuse_paths, &mut operations)?;
+    let_copy_be_scanned(&workspace);
+    Ok((workspace, operations.newest))
+}
+
 pub fn prepare_cached_workspace(
     root: &Path,
     lock: &ProjectLock,
@@ -1363,7 +1400,8 @@ fn same_bytes(before: &Path, now: &Path) -> bool {
     fs::read(before).is_ok_and(|before| fs::read(now).is_ok_and(|now| before == now))
 }
 
-fn keep_time(before: &Path, now: &Path) -> io::Result<()> {
+/// Gives one file the time another has, and says which.
+pub(crate) fn keep_time(before: &Path, now: &Path) -> io::Result<std::time::SystemTime> {
     fs::symlink_metadata(before)
         .and_then(|metadata| metadata.modified())
         .and_then(|time| {
@@ -1372,6 +1410,7 @@ fn keep_time(before: &Path, now: &Path) -> io::Result<()> {
             // be read.
             fs::open_with(OpenOptions::new().read(true).write(cfg!(windows)), now)
                 .and_then(|file| file.set_modified(time))
+                .map(|()| time)
         })
 }
 
@@ -4935,6 +4974,39 @@ mod tests {
             let _ = crate::lifecycle::sweep_trash(&root);
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    /// A copied file has the time it has in the project, and the newest of
+    /// them is known.
+    #[test]
+    fn a_timed_copy_keeps_the_projects_times() {
+        let root = project();
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        let edited = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(root.join("src/index.js"))
+            .unwrap()
+            .set_modified(edited)
+            .unwrap();
+        let (workspace, newest) = prepare_timed_workspace(&root, &lock, &[]).unwrap();
+        let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+        assert_eq!(modified(&workspace.join("src/index.js")), edited);
+        assert!(newest >= edited);
+        let mut operations = TimedOperations { newest: UNIX_EPOCH };
+        operations
+            .copy_file(&root.join("src/index.js"), &root.join("copy.js"))
+            .unwrap();
+        assert_eq!(operations.newest, edited);
+        assert!(
+            operations
+                .copy_file(&root.join("absent"), &root.join("copy.js"))
+                .is_err()
+        );
+        // An artifact the last copy does not have stops the preparation.
+        assert!(prepare_timed_workspace(&root, &lock, &[PathBuf::from("absent")]).is_err());
+        lock.release().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A reused artifact keeps each file's time, as the build left it: a

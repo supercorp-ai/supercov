@@ -335,7 +335,12 @@ pub fn javascript_frontend_reuse_paths(cache: &JavascriptFrontendCache) -> Vec<P
     ]
 }
 
-fn restore_cached_file(path: &Path, contents: &[u8]) -> Result<(), JavascriptFrontendError> {
+/// Restores a file, with the time its cached copy has where that is `at`.
+fn restore_cached_file(
+    path: &Path,
+    contents: &[u8],
+    at: Option<SystemTime>,
+) -> Result<(), JavascriptFrontendError> {
     // A path read back from the cache is checked, not trusted.
     let parent = path
         .parent()
@@ -343,7 +348,14 @@ fn restore_cached_file(path: &Path, contents: &[u8]) -> Result<(), JavascriptFro
     create_directory_all(parent)?;
     let temporary = parent.join(format!(".supercov-restore-{}", unique()));
     let result = (|| {
-        fs::write(&temporary, contents).map_err(|source| io_error(&temporary, source))?;
+        let mut file = fs::open_with(OpenOptions::new().write(true).create_new(true), &temporary)
+            .map_err(|source| io_error(&temporary, source))?;
+        fs::write_all(&mut file, contents).map_err(|source| io_error(&temporary, source))?;
+        if let Some(at) = at {
+            // One that takes no time keeps that of the run.
+            let _ = file.set_modified(at);
+        }
+        drop(file);
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
                 fs::remove_file(path).map_err(|source| io_error(path, source))?;
@@ -367,6 +379,7 @@ fn restore_cached_file(path: &Path, contents: &[u8]) -> Result<(), JavascriptFro
 pub fn load_cached_javascript_frontend(
     workspace: &Path,
     cache: &JavascriptFrontendCache,
+    newest_copied: SystemTime,
 ) -> Result<PreparedJavascriptFrontend, JavascriptFrontendError> {
     // Restored side by side, as they were written: one after another, the
     // copy of a large project restored from the cache took longer than
@@ -381,7 +394,15 @@ pub fn load_cached_javascript_frontend(
                 artifact.cache_file
             )));
         }
-        restore_cached_file(&workspace.join(&artifact.path), &contents)
+        // The time it was first written, so a tool that knows a file by its
+        // time (ts-jest) finds what it kept for it. Only where that is newer
+        // than all that was copied: a build that compares times has to find
+        // an instrumented source newer than the output it already has.
+        let at = fs::metadata(&cache_path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .filter(|at| *at > newest_copied);
+        restore_cached_file(&workspace.join(&artifact.path), &contents, at)
     })
     .into_iter()
     .collect::<Result<(), _>>()?;
@@ -594,6 +615,8 @@ fn write_javascript_frontend_cache(
         let destination = workspace.join(&cache_file);
         if !destination.is_file() {
             atomic_write(&destination, &contents)?;
+            // The next run restores the file with this one's time.
+            let _ = crate::workspace::keep_time(&workspace.join(path), &destination);
         }
         Ok(JavascriptFrontendCacheArtifact {
             path: path.clone(),
@@ -2572,7 +2595,7 @@ mod tests {
         prepare_javascript_frontend(workspace, project, "collector", "cache")?;
         let cache = read_javascript_frontend_cache(workspace, "cache")
             .ok_or(JavascriptFrontendError::UnsafeSourcePath("no cache".into()))?;
-        load_cached_javascript_frontend(workspace, &cache).map(drop)
+        load_cached_javascript_frontend(workspace, &cache, UNIX_EPOCH).map(drop)
     }
 
     /// Preparing the frontend, and loading it back from its cache, refuse
@@ -2686,7 +2709,7 @@ mod tests {
         prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
         fs::write(workspace.join("bunfig.toml"), configs[0].1).unwrap();
         let cache = read_javascript_frontend_cache(&workspace, "cache").unwrap();
-        load_cached_javascript_frontend(&workspace, &cache).unwrap();
+        load_cached_javascript_frontend(&workspace, &cache, UNIX_EPOCH).unwrap();
         let adapter = workspace
             .join(".supercov/node_modules/bunTest.mjs")
             .to_string_lossy()
@@ -2931,11 +2954,11 @@ mod tests {
         assert!(read_javascript_frontend_cache(&workspace.join("absent"), "k").is_none());
         fs::create_dir_all(workspace.join("src/dir")).unwrap();
         assert!(matches!(
-            restore_cached_file(&workspace.join("src/dir"), contents),
+            restore_cached_file(&workspace.join("src/dir"), contents, None),
             Err(JavascriptFrontendError::UnsafeSourcePath(_))
         ));
-        restore_cached_file(&workspace.join("src/new.js"), contents).unwrap();
-        restore_cached_file(&workspace.join("src/new.js"), b"again").unwrap();
+        restore_cached_file(&workspace.join("src/new.js"), contents, None).unwrap();
+        restore_cached_file(&workspace.join("src/new.js"), b"again", None).unwrap();
         assert_eq!(fs::read(workspace.join("src/new.js")).unwrap(), b"again");
     }
 
@@ -3818,20 +3841,36 @@ for (const x of [1]) { break; }\n";
         );
         fs::write(workspace.join("src/example.mjs"), &original).unwrap();
         fs::remove_file(&prepared.manifest_path).unwrap();
-        let restored = load_cached_javascript_frontend(&workspace, &cache).unwrap();
+        let restored = load_cached_javascript_frontend(&workspace, &cache, UNIX_EPOCH).unwrap();
         assert_eq!(restored.manifest, prepared.manifest);
         assert_eq!(
             fs::read_to_string(workspace.join("src/example.mjs")).unwrap(),
             transformed
         );
+        // It has the time it was first written, unless a copied file is as
+        // new: a build then has to find it newer than its output.
+        let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+        let first = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for artifact in &cache.artifacts {
+            fs::File::options()
+                .write(true)
+                .open(workspace.join(&artifact.cache_file))
+                .unwrap()
+                .set_modified(first)
+                .unwrap();
+        }
+        load_cached_javascript_frontend(&workspace, &cache, UNIX_EPOCH).unwrap();
+        assert_eq!(modified(&workspace.join("src/example.mjs")), first);
+        load_cached_javascript_frontend(&workspace, &cache, first).unwrap();
+        assert!(modified(&workspace.join("src/example.mjs")) > first);
         // A cache of nothing restores nothing, and a manifest that is no
         // JSON is no frontend to load.
         let mut nothing = cache.clone();
         nothing.artifacts.clear();
-        assert!(load_cached_javascript_frontend(&workspace, &nothing).is_ok());
+        assert!(load_cached_javascript_frontend(&workspace, &nothing, UNIX_EPOCH).is_ok());
         fs::write(&prepared.manifest_path, "{").unwrap();
         assert!(matches!(
-            load_cached_javascript_frontend(&workspace, &nothing),
+            load_cached_javascript_frontend(&workspace, &nothing, UNIX_EPOCH),
             Err(JavascriptFrontendError::Serialize(_))
         ));
         fs::write(workspace.join(&cache.artifacts[0].cache_file), "corrupt").unwrap();
@@ -3866,7 +3905,7 @@ for (const x of [1]) { break; }\n";
         let root = temporary("restore-link");
         fs::write(root.join("target.txt"), "the project's own\n").unwrap();
         std::os::unix::fs::symlink(root.join("target.txt"), root.join("a.js")).unwrap();
-        restore_cached_file(&root.join("a.js"), b"cached\n").unwrap();
+        restore_cached_file(&root.join("a.js"), b"cached\n", None).unwrap();
         assert!(fs::symlink_metadata(root.join("a.js")).unwrap().is_file());
         assert_eq!(fs::read_to_string(root.join("a.js")).unwrap(), "cached\n");
         assert_eq!(
@@ -3913,10 +3952,10 @@ for (const x of [1]) { break; }\n";
     #[test]
     fn a_file_that_cannot_be_restored_or_written_leaves_no_temporary_behind() {
         let root = temporary("unwritable");
-        assert!(restore_cached_file(&root.join(too_long()), b"cached\n").is_err());
+        assert!(restore_cached_file(&root.join(too_long()), b"cached\n", None).is_err());
         // A cache naming the root names nowhere a file can go.
         assert!(matches!(
-            restore_cached_file(Path::new("/"), b"cached\n"),
+            restore_cached_file(Path::new("/"), b"cached\n", None),
             Err(JavascriptFrontendError::UnsafeSourcePath(path)) if path == "/"
         ));
         assert!(atomic_write(&root.join(too_long()).join("a.js"), b"x").is_err());
@@ -3926,7 +3965,7 @@ for (const x of [1]) { break; }\n";
         assert_eq!(fs::read_to_string(root.join("new/a.js")).unwrap(), "x");
         // One under a file cannot be.
         fs::write(root.join("file"), "a file").unwrap();
-        assert!(restore_cached_file(&root.join("file/dir/a.js"), b"cached\n").is_err());
+        assert!(restore_cached_file(&root.join("file/dir/a.js"), b"cached\n", None).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4012,7 +4051,7 @@ for (const x of [1]) { break; }\n";
             }],
         };
         assert!(matches!(
-            load_cached_javascript_frontend(&workspace, &cache),
+            load_cached_javascript_frontend(&workspace, &cache, UNIX_EPOCH),
             Err(JavascriptFrontendError::UnsafeSourcePath(message))
                 if message == "corrupt frontend cache artifact artifact"
         ));
@@ -4541,7 +4580,7 @@ for (const x of [1]) { break; }\n";
         let written = fs::read(&runtime).unwrap();
         fs::remove_file(&runtime).unwrap();
         let cache = read_javascript_frontend_cache(&workspace, "cache").unwrap();
-        load_cached_javascript_frontend(&workspace, &cache).unwrap();
+        load_cached_javascript_frontend(&workspace, &cache, UNIX_EPOCH).unwrap();
         assert_eq!(fs::read(&runtime).unwrap(), written);
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(workspace);
