@@ -8,7 +8,8 @@
 //! file nobody edited is neither parsed nor instrumented again.
 use crate::{
     coverage_report::CoverageManifest,
-    go_instrumenter::{GoFileObligations, GoProbe, RUNTIME_ALIAS, SiteFacts},
+    go_instrumenter::{GoFileObligations, GoInstrumenterError, GoProbe, RUNTIME_ALIAS, SiteFacts},
+    go_test_harness::{GoTestFile, instrument_test_file},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,7 @@ use std::{
 };
 
 const KEPT: &str = ".supercov/cache/go-files";
+const TESTS: &str = ".supercov/cache/go-tests";
 
 /// A file to instrument, and the Go version it is compiled as.
 pub(crate) struct Source<'a> {
@@ -168,10 +170,7 @@ fn kind() -> String {
 
 impl Kept {
     fn read(project: &Path) -> Option<Self> {
-        let data = crate::fault::aside(|| {
-            // fault-site: go-kept.read
-            crate::rust_build_cache::read_checked(project, &project.join(KEPT))
-        })?;
+        let data = read(project, KEPT)?;
         let mut start = 0;
         let mut lines = Vec::new();
         for line in data.split_inclusive(|byte| *byte == b'\n') {
@@ -198,12 +197,84 @@ impl Kept {
     }
 }
 
-/// Keep `data`, a [`Project`]'s, for the next run of `project`.
-pub(crate) fn write(project: &Path, data: &[u8]) {
+fn read(project: &Path, name: &str) -> Option<Vec<u8>> {
     crate::fault::aside(|| {
-        // fault-site: go-kept.write
-        crate::rust_build_cache::write_checked(project, &project.join(KEPT), data);
+        // fault-site: go-kept.read
+        crate::rust_build_cache::read_checked(project, &project.join(name))
+    })
+}
+
+/// Keep `files`, a [`Project`]'s, and `tests`, [`instrument_tests`]'s, for
+/// the next run of `project`, where they are not what was kept.
+pub(crate) fn write(project: &Path, files: Option<&[u8]>, tests: Option<&[u8]>) {
+    for (name, data) in [(KEPT, files), (TESTS, tests)] {
+        data.into_iter().for_each(|data| {
+            crate::fault::aside(|| {
+                // fault-site: go-kept.write
+                crate::rust_build_cache::write_checked(project, &project.join(name), data);
+            });
+        });
+    }
+}
+
+/// A test file to instrument, and where its package writes its evidence.
+pub(crate) struct Test<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) evidence: String,
+}
+
+/// The test files the last run instrumented, by the digest of what each was
+/// made from.
+#[derive(Default, Serialize, Deserialize)]
+struct KeptTests {
+    kind: String,
+    files: BTreeMap<String, GoTestFile>,
+}
+
+/// Every test file instrumented, in the order given, and what to keep for the
+/// next run where it is not what was kept. A file nobody edited is not parsed
+/// again.
+pub(crate) fn instrument_tests(
+    project: &Path,
+    tests: &[Test<'_>],
+    serialised: bool,
+) -> (
+    Vec<Result<GoTestFile, GoInstrumenterError>>,
+    Option<Vec<u8>>,
+) {
+    let kept = read(project, TESTS)
+        .and_then(|data| serde_json::from_slice::<KeptTests>(&data).ok())
+        .filter(|kept| kept.kind == kind())
+        .unwrap_or_default();
+    let (names, files): (Vec<_>, Vec<_>) =
+        crate::threads::parallel_map_up_to(tests, tests.len(), |test| {
+            let mut digest = Sha256::new();
+            digest.update([u8::from(serialised)]);
+            digest.update((test.evidence.len() as u64).to_le_bytes());
+            digest.update(test.evidence.as_bytes());
+            digest.update(test.text.as_bytes());
+            let name = format!("{:x}", digest.finalize());
+            let file = kept.files.get(&name).cloned().map_or_else(
+                || instrument_test_file(test.text, RUNTIME_ALIAS, &test.evidence, serialised),
+                Ok,
+            );
+            (name, file)
+        })
+        .into_iter()
+        .unzip();
+    let now = names
+        .into_iter()
+        .zip(&files)
+        .filter_map(|(name, file)| Some((name, file.as_ref().ok()?.clone())))
+        .collect::<BTreeMap<_, _>>();
+    let keep = (!now.keys().eq(kept.files.keys())).then(|| {
+        serde_json::to_vec(&KeptTests {
+            kind: kind(),
+            files: now,
+        })
+        .expect("plain data serializes")
     });
+    (files, keep)
 }
 
 /// Every source instrumented. `project` is where the last run kept its files,
@@ -392,7 +463,7 @@ mod tests {
         let project = instrument(&sources, root, None);
         root.zip(project.keep.as_deref())
             .into_iter()
-            .for_each(|(root, data)| write(root, data));
+            .for_each(|(root, data)| write(root, Some(data), None));
         // Whatever was kept, no two files share a slot and none passes the
         // tables' ends.
         let mut probes = std::collections::BTreeSet::new();
@@ -478,17 +549,58 @@ mod tests {
             text: &one,
             language: 17,
         }];
-        write(&root, &instrument(&older, Some(&root), None).keep.unwrap());
+        let keep = |data: &[u8]| write(&root, Some(data), None);
+        keep(&instrument(&older, Some(&root), None).keep.unwrap());
         assert!(instrument(&older, Some(&root), None).keep.is_none());
         assert!(run(Some(&root), &[("a.go", &one)]).keep.is_some());
         let kept = Kept::read(&root).unwrap();
         let line = String::from_utf8(kept.data.clone()).unwrap();
-        write(&root, line.replacen(&kind(), "another", 1).as_bytes());
+        keep(line.replacen(&kind(), "another", 1).as_bytes());
         assert!(Kept::read(&root).is_none());
         for damaged in ["", "{", &format!("{line}{{\n")] {
-            write(&root, damaged.as_bytes());
+            keep(damaged.as_bytes());
             assert!(Kept::read(&root).is_none(), "{damaged}");
         }
         assert!(run(Some(&root), &[("a.go", &one)]).keep.is_some());
+    }
+
+    /// A test file is kept for the same text, evidence and attribution alone.
+    #[test]
+    fn a_test_file_is_instrumented_again_only_where_it_changed() {
+        let root = project("tests");
+        let text = |name: &str| {
+            format!("package p\n\nimport \"testing\"\n\nfunc {name}(t *testing.T) {{}}\n")
+        };
+        let (one, two) = (text("TestOne"), text("TestTwo"));
+        let run = |texts: &[&str], evidence: &str, serialised| {
+            let tests = texts
+                .iter()
+                .map(|text| Test {
+                    text,
+                    evidence: evidence.to_owned(),
+                })
+                .collect::<Vec<_>>();
+            let (files, keep) = instrument_tests(&root, &tests, serialised);
+            write(&root, None, keep.as_deref());
+            for (test, file) in tests.iter().zip(&files) {
+                let fresh = instrument_test_file(test.text, RUNTIME_ALIAS, evidence, serialised);
+                assert_eq!(file.as_ref().ok(), fresh.as_ref().ok());
+            }
+            keep.is_some()
+        };
+        assert!(run(&[&one, &two], "/a", false));
+        assert!(!run(&[&one, &two], "/a", false));
+        assert!(run(&[&one, &two], "/b", false));
+        assert!(run(&[&one, &two], "/b", true));
+        // An edited file, one that is gone and one that no longer parses.
+        assert!(run(&[&one, &one], "/b", true));
+        assert!(run(&["func {"], "/b", true));
+        // Another Supercov's, and what is not a list of files.
+        assert!(run(&[&one], "/b", true));
+        let data = String::from_utf8(read(&root, TESTS).unwrap()).unwrap();
+        for damaged in [&data.replacen(&kind(), "another", 1), "{"] {
+            write(&root, None, Some(damaged.as_bytes()));
+            assert!(run(&[&one], "/b", true), "{damaged}");
+        }
     }
 }
