@@ -1,1 +1,0 @@
-- Rust: a run after an edit rebuilds only the crates Cargo would. Every edit used to rebuild each crate of the workspace, because the probes were numbered anew and every file of Supercov's copy was newer than the last build. The recorder is compiled once, too, not after every edit.

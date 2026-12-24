@@ -1,1 +1,0 @@
-- A Go, Java or Kotlin run does less work of its own once the tests have ended.

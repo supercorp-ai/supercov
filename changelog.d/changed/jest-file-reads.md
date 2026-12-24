@@ -1,1 +1,0 @@
-- Jest runs spend less time per test file: finding out whether a test or Jest itself reads a measured file no longer maps a stack trace.

@@ -1,1 +1,0 @@
-- A Rust run after an edit that adds code to a large file no longer renumbers every probe of the workspace, which recompiled Supercov's recorder and every crate each time.
