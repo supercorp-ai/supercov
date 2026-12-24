@@ -1209,7 +1209,7 @@ pub fn run_direct_go(
             .map_err(|error| error.to_string())?;
         // fault-site: go-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
-        Ok(DirectGoRunResult {
+        let result = DirectGoRunResult {
             run_id: request.run_id.clone(),
             run_directory,
             exit_code,
@@ -1225,7 +1225,11 @@ pub fn run_direct_go(
             packages: instrumented.packages.len(),
             recovered_runs,
             metadata,
-        })
+        };
+        // Freeing each name and probe one by one was a tenth of what a run
+        // took of its own: the process that made them ends here.
+        std::mem::forget((instrumented.project, evidence, run));
+        Ok(result)
     })();
     let result = result.map_err(|error| {
         if !measured.get() {
