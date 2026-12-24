@@ -804,12 +804,12 @@ pub(crate) fn link(
     let functions = Nested::new(spanned("function"));
 
     // Whether the statement around a place is inside the function around it.
+    // Both hold the place, so one holds the other: the later to start is
+    // the inner.
     let inside = |statement: Option<(Span, &str)>, function: Option<(Span, &str)>| {
         statement
             .zip(function)
-            .is_some_and(|((statement, _), (function, _))| {
-                function.start < statement.start && statement.end <= function.end
-            })
+            .is_some_and(|((statement, _), (function, _))| function.start < statement.start)
     };
     // The points around each constant's uses. A function with no point of its
     // own says nothing of when it ran: the constant's mutants stay as they
@@ -823,9 +823,9 @@ pub(crate) fn link(
                 .iter()
                 .map(|used| {
                     let (function, id) = functions.innermost(used.span)?;
-                    let own = used.around.is_none_or(|around| {
-                        around.start <= function.start && function.end <= around.end
-                    });
+                    let own = used
+                        .around
+                        .is_none_or(|around| around.start <= function.start);
                     let statement = statements.innermost(used.span);
                     own.then(|| crate::mutant_list::UsePoint {
                         statement: statement.map(|(_, id)| id.to_owned()),
@@ -1081,6 +1081,13 @@ mod tests {
             // and `outer`'s says nothing of when it ran.
             assert_eq!(used_in("/a+/"), None);
         }
+        // Nor does anything where no function of the file has a point.
+        let output = instrumented(
+            "const SAID = /a+/;\nconst said = () => SAID.source;\nexport const all = said.toString() + said();\n",
+            false,
+        );
+        assert!(output.points.iter().all(|point| point.kind != "function"));
+        assert!(output.mutants.iter().all(|mutant| mutant.used_in.is_none()));
     }
 
     fn mutant<'o>(

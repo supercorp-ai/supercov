@@ -1083,18 +1083,12 @@ fn plan_with_workers(
                 // A module-level value read through its literal: the
                 // tests that read it, unless a read while a module loaded
                 // carried it elsewhere.
-                let reads = mutant
-                    .reads
-                    .as_ref()
-                    .filter(|_| mutant.function.is_none() && !reach_only);
+                let module_level = mutant.function.is_none() && !reach_only;
+                let reads = mutant.reads.as_ref().filter(|_| module_level);
                 let tested = !broad.chosen.is_empty();
                 let mut chosen = broad.chosen;
                 let mut whole_files = broad.whole_files;
-                if let Some(uses) = mutant
-                    .used_in
-                    .as_ref()
-                    .filter(|_| mutant.function.is_none() && !reach_only)
-                {
+                if let Some(uses) = mutant.used_in.as_ref().filter(|_| module_level) {
                     let from = chosen.keys().filter(|test| runnable[**test]).count();
                     (chosen, whole_files) = context.select_uses(mutant, uses);
                     planned.narrowed = Some(Narrowed {

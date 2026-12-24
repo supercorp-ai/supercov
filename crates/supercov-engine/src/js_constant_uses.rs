@@ -188,15 +188,11 @@ pub(crate) fn constants(program: &Program<'_>, scoping: &Scoping) -> Vec<Constan
         if declaration.kind != VariableDeclarationKind::Const {
             continue;
         }
-        for declarator in &declaration.declarations {
-            if let (Some(name), Some(value)) = (
-                declarator.id.get_binding_identifier(),
-                declarator.init.as_ref().filter(|value| fixed(value)),
-            ) && let Some(symbol) = name.symbol_id.get()
-            {
-                values.push((symbol, value.span()));
-            }
-        }
+        values.extend(declaration.declarations.iter().filter_map(|declarator| {
+            let name = declarator.id.get_binding_identifier()?;
+            let value = declarator.init.as_ref().filter(|value| fixed(value))?;
+            Some((name.symbol_id(), value.span()))
+        }));
     }
     // `eval` reads names no walk sees.
     if values.is_empty() || !is_module(program, scoping) || reads_global(scoping, &["eval"]) {
@@ -214,7 +210,7 @@ pub(crate) fn constants(program: &Program<'_>, scoping: &Scoping) -> Vec<Constan
     values
         .into_iter()
         .filter_map(|(symbol, value)| {
-            let uses = uses.constants.remove(&symbol)??;
+            let uses = uses.constants.remove(&symbol).flatten()?;
             // Every reference the bindings know of was walked.
             (uses.len() == scoping.get_resolved_references(symbol).count())
                 .then_some(Constant { value, uses })
@@ -272,6 +268,15 @@ mod tests {
             .len(),
             3
         );
+        // An overload has no body.
+        assert_eq!(
+            found(
+                "const N = 1;\nexport function f(a: string): number;\nexport function f(a: unknown) { return N; }"
+            )[0]
+            .1
+            .len(),
+            1
+        );
         // Another binding of the name is another's.
         assert_eq!(
             found("const N = 1;\nexport function f(N) { return N; }"),
@@ -322,6 +327,9 @@ mod tests {
             "const N = 1; export class A { [N]() {} }",
             // Values that are made by running code, or that change.
             "const N = f(); export function f() { return N; }",
+            "const N = 1 && f(); export function f() { return N; }",
+            "const N = 1 ? f() : 2; export function f() { return N; }",
+            "const N = 1 ? 2 : f(); export function f() { return N; }",
             "const N = [1]; export function f() { return N; }",
             "const N = { a: 1 }; export function f() { return N; }",
             "const N = () => 1; export function f() { return N; }",
