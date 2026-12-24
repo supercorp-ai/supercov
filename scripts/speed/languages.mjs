@@ -159,7 +159,10 @@ const projects = {
     edit: 'lib/utils.js',
     native: 'npx nyc --exclude examples --exclude test --exclude benchmarks --reporter=text npm test',
     repo: 'https://github.com/expressjs/express', ref: 'v5.1.0',
-    setup: 'npm install --no-audit --no-fund',
+    // Its tests open thousands of servers. The closed connections of the runs
+    // before hold their ports for a minute and slow each search for a free one:
+    // the plain suite took 1.8 to 4.5 s. The kernel is told to keep none.
+    setup: 'npm install --no-audit --no-fund && sudo sysctl -q -w net.ipv4.tcp_max_tw_buckets=0',
     test: 'npm test',
   },
   'jvm-gson': {
