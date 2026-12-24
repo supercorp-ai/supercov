@@ -88,7 +88,7 @@ jobs:
         env:
           ASKED: ${{ inputs.projects }}
         run: |
-          all="rust-semver rust-bytes rust-serde-json rust-ripgrep python-click python-h11 python-jinja go-cobra go-gin ruby-rack ruby-liquid jvm-gson jvm-commons-cli"
+          all="rust-semver rust-bytes rust-serde-json rust-ripgrep python-click python-h11 python-jinja go-cobra go-gin ruby-rack ruby-liquid jvm-gson jvm-commons-cli js-ufo js-commander-jest js-commander-node js-express"
           echo "projects=$(printf '%s\n' ${ASKED:-$all} | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
 
   measure:
