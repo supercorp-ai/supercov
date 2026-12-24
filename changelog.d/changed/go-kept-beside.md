@@ -1,1 +1,1 @@
-- Go: after an edit, the unchanged files' instrumented code is read beside the edited file being instrumented, not before it.
+- Go: a test file nobody edited is not parsed again: its instrumented code is kept between runs, as a source file's already was.
