@@ -348,14 +348,12 @@ fn restore_cached_file(
     create_directory_all(parent)?;
     let temporary = parent.join(format!(".supercov-restore-{}", unique()));
     let result = (|| {
-        let mut file = fs::open_with(OpenOptions::new().write(true).create_new(true), &temporary)
-            .map_err(|source| io_error(&temporary, source))?;
-        fs::write_all(&mut file, contents).map_err(|source| io_error(&temporary, source))?;
+        fs::write(&temporary, contents).map_err(|source| io_error(&temporary, source))?;
         if let Some(at) = at {
             // One that takes no time keeps that of the run.
-            let _ = file.set_modified(at);
+            let _ = fs::open_with(OpenOptions::new().write(true), &temporary)
+                .and_then(|file| file.set_modified(at));
         }
-        drop(file);
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
                 fs::remove_file(path).map_err(|source| io_error(path, source))?;
