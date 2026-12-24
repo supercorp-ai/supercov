@@ -18,6 +18,10 @@ on:
         description: "Space-separated projects to run (empty: all six)"
         type: string
         default: ""
+      timing:
+        description: "Only time the two tools in turns on one runner: no verdicts are joined"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -94,7 +98,33 @@ jobs:
           path: target/release/supercov
           retention-days: 3
 
+  paired:
+    if: ${{ inputs.timing }}
+    needs: [plan, build]
+    name: In turns ${{ matrix.project }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.plan.outputs.projects) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: supercov
+          path: ${{ runner.temp }}/bin
+      - run: chmod +x "$RUNNER_TEMP/bin/supercov"
+      - run: benchmarks/mutation-python/paired.sh ${{ matrix.project }} "$RUNNER_TEMP/corpus" "$RUNNER_TEMP/bin/supercov" out 5
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: paired-${{ matrix.project }}
+          path: out
+
   supercov:
+    if: ${{ !inputs.timing }}
     needs: [plan, build]
     name: Supercov ${{ matrix.project }} ${{ matrix.runner }} ${{ matrix.values }}
     runs-on: ubuntu-24.04
@@ -119,6 +149,7 @@ jobs:
           path: out
 
   overhead:
+    if: ${{ !inputs.timing }}
     needs: [plan, build]
     name: Overhead ${{ matrix.project }}
     runs-on: ubuntu-24.04
@@ -145,6 +176,7 @@ jobs:
           path: out
 
   mutmut:
+    if: ${{ !inputs.timing }}
     needs: plan
     name: mutmut ${{ matrix.project }}
     runs-on: ubuntu-24.04
@@ -165,6 +197,7 @@ jobs:
           path: out
 
   matrix:
+    if: ${{ !inputs.timing }}
     needs: plan
     name: Kill matrix ${{ matrix.project }} ${{ matrix.shard }}
     runs-on: ubuntu-24.04
@@ -190,7 +223,7 @@ jobs:
 
   variants:
     needs: [plan, build]
-    if: ${{ fromJSON(needs.plan.outputs.variants).include[0].project != 'none' }}
+    if: ${{ !inputs.timing && fromJSON(needs.plan.outputs.variants).include[0].project != 'none' }}
     name: Supercov ${{ matrix.project }} ${{ matrix.variant }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -222,7 +255,7 @@ jobs:
 
   compare:
     needs: [supercov, overhead, mutmut, matrix, variants]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.timing }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

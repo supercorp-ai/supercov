@@ -49,6 +49,7 @@ if (mode === "plan") {
   );
   console.log(`truth=${JSON.stringify(truth)}`);
   console.log(`supercov=${JSON.stringify(supercov)}`);
+  console.log(`crates=${JSON.stringify(crates.map((crate) => crate.name))}`);
 } else if (mode === "report") {
   report(path.resolve(artifacts), path.resolve(out));
 } else {
