@@ -571,6 +571,14 @@ fn may_reach_also_hit(
     mutant.statement.as_ref().is_none_or(hit) && mutant.function.as_ref().is_none_or(hit)
 }
 
+/// The mutant as one whose statement may be around its function.
+fn around(mutant: &CandidateMutant) -> CandidateMutant {
+    CandidateMutant {
+        statement_inside: false,
+        ..mutant.clone()
+    }
+}
+
 /// Whether `seen` could have infected the mutant: its verdict read from
 /// `seen` alone is `infected` or `unknown`.
 fn could_infect(
@@ -1067,7 +1075,11 @@ fn plan_with_workers(
                     language: &planned.language,
                     windows: &windows,
                 };
-                let broad = context.select(mutant, reach_only, None);
+                let mut broad = context.select(mutant, reach_only, None);
+                if mutant.statement_inside {
+                    let loose = context.select(&around(mutant), reach_only, None);
+                    context.beside(&mut broad.chosen, loose.chosen);
+                }
                 // A module-level value read through its literal: the
                 // tests that read it, unless a read while a module loaded
                 // carried it elsewhere.
@@ -1290,6 +1302,7 @@ impl Selecting<'_> {
     ) -> (BTreeMap<usize, CandidateReason>, HashSet<String>) {
         let mut chosen = BTreeMap::new();
         let mut whole_files = HashSet::new();
+        let mut loose = BTreeMap::new();
         for used in uses {
             let there = CandidateMutant {
                 // Another value wherever it is read: reaching it is enough.
@@ -1302,8 +1315,35 @@ impl Selecting<'_> {
             let selected = self.select(&there, false, None);
             chosen.extend(selected.chosen);
             whole_files.extend(selected.whole_files);
+            if used.statement_inside {
+                loose.extend(self.select(&around(&there), false, None).chosen);
+            }
         }
+        self.beside(&mut chosen, loose);
         (chosen, whole_files)
+    }
+
+    /// Adds the tests of `loose` that ran a mutant's function and not its
+    /// statement where their test file runs for the mutant anyway, under
+    /// Vitest. They cost a copy of the file next to nothing, and a kill in a
+    /// copy that left out a test the file's baseline ran before it needs a
+    /// second copy, with no mutant, to be believed: on cookie-es leaving
+    /// them out halved the tests run, and made 137 second copies of 86.
+    fn beside(
+        &self,
+        chosen: &mut BTreeMap<usize, CandidateReason>,
+        loose: BTreeMap<usize, CandidateReason>,
+    ) {
+        let files = chosen
+            .keys()
+            .filter_map(|test| self.tests[*test].file.as_deref())
+            .collect::<HashSet<_>>();
+        for (test, why) in loose {
+            let PlannedTest { runner, file, .. } = &self.tests[test];
+            if runner == "vitest" && file.as_deref().is_some_and(|file| files.contains(file)) {
+                chosen.entry(test).or_insert(why);
+            }
+        }
     }
 
     /// The mutant's candidates. With `reads`, those of a module-level value
@@ -2061,7 +2101,7 @@ mod tests {
     fn a_test_that_did_not_run_the_mutant_s_own_statement_is_no_candidate() {
         let raw = [
             record("ran", "test", Some("t/a.test.js"), &["f", "s"]),
-            record("returned early", "test", Some("t/a.test.js"), &["f"]),
+            record("returned early", "test", Some("t/b.test.js"), &["f"]),
         ];
         for (inside, expected) in [(true, 1), (false, 2)] {
             let there = mutant(serde_json::json!({
@@ -2069,6 +2109,19 @@ mod tests {
             }));
             let plan = super::plan(&raw, listed(vec![there], &[])).unwrap();
             assert_eq!(candidates(&plan, "m").len(), expected, "{inside}");
+        }
+        // Beside a test of its own file it runs anyway, under Vitest.
+        let mut beside = raw;
+        beside[1].test_file = Some("t/a.test.js".into());
+        for (runner, expected) in [("vitest", 2), ("jest", 1)] {
+            for raw in &mut beside {
+                raw.provenance.runner = runner.into();
+            }
+            let there = mutant(serde_json::json!({
+                "id": "m", "statement": "s", "statementInside": true, "function": "f"
+            }));
+            let plan = super::plan(&beside, listed(vec![there], &[])).unwrap();
+            assert_eq!(candidates(&plan, "m").len(), expected, "{runner}");
         }
     }
 
@@ -2086,8 +2139,9 @@ mod tests {
             let mut raw = vec![
                 record("load a", "setup", Some("t/a.test.js"), &["s"]),
                 record("load b", "setup", Some("t/b.test.js"), &["s"]),
+                record("load c", "setup", Some("t/c.test.js"), &["s"]),
                 record("first", "test", Some("t/a.test.js"), &["f1", "s1"]),
-                record("early", "test", Some("t/a.test.js"), &["f1"]),
+                record("early", "test", Some("t/c.test.js"), &["f1"]),
                 record("second", "test", Some("t/b.test.js"), &["f2"]),
                 record("neither", "test", Some("t/b.test.js"), &[]),
             ];

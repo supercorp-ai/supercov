@@ -296,6 +296,12 @@ record that ran the statement ran the function too: an async function a test
 began can reach a later statement after that test, credited to other work, and
 then the function's run is enough, as before.
 
+Under Vitest such a test still runs in a copy of its file that runs for the
+mutant anyway. It costs next to nothing there, and a kill in a copy that left
+out a test its file's baseline ran before the failure needs a second copy to be
+believed (see Baselines): on cookie-es leaving them out ran half the tests and
+took as long, 137 second copies where there were 86.
+
 ## The continuous pass (Vitest 4 and later)
 
 Where Supercov's spawner forks Vitest's workers (Vitest 4 and later, files
