@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
+import { createHash } from "node:crypto";
+import { sha256Hex } from "../../runtime/javascript/atomic.mjs";
 
 const EVIDENCE = ".supercov/evidence";
 // Lists what Node loaded, and leaves the process as it was.
@@ -70,4 +72,35 @@ test("a test file whose top level stubs Node's cryptography is recorded as itsel
   const [record] = records(root);
   assert.match(record.testId ?? record.scope?.testId, UNSTUBBED);
   assert.ok(readdirSync(resolve(root, EVIDENCE)).every((name) => !name.includes("stubbed")));
+});
+
+test("a file of tests loads neither Node's cryptography nor its timers' module", t => {
+  const root = project(t, {
+    "tests.cjs": `
+      const test = require("node:test");
+      test("one", () => {});
+      test("two", () => {});
+      process.once("exit", () => { ${LISTED} });
+    `,
+  });
+  run(root, "tests.cjs");
+  const loaded = JSON.parse(readFileSync(resolve(root, "loaded.json"), "utf8"));
+  assert.deepEqual(loaded.filter((name) => /^NativeModule (?:crypto|perf_hooks)$/.test(name)), []);
+  const found = records(root);
+  assert.deepEqual(found.map((record) => record.test), ["one", "two"]);
+  assert.equal(new Set(found.map((record) => record.testId)).size, 2);
+  for (const record of found) {
+    assert.match(record.testId, UNSTUBBED);
+    assert.ok(Number.isInteger(record.durationMs));
+  }
+});
+
+test("a text is hashed as Node hashes it", () => {
+  // Every length around a block's end, and characters of one to four bytes.
+  for (const text of ["", "a\0b", "\ud800", "é漢😀".repeat(50)])
+    assert.equal(sha256Hex(text), createHash("sha256").update(text).digest("hex"));
+  for (let length = 0; length < 200; length += 1) {
+    const text = "x".repeat(length);
+    assert.equal(sha256Hex(text), createHash("sha256").update(text).digest("hex"));
+  }
 });

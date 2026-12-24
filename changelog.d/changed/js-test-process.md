@@ -1,0 +1,1 @@
+- JavaScript: a process that runs tests starts sooner. Supercov no longer loads Node's cryptography and performance modules to name and time them, under `node --test`, Mocha, AVA and tap, and works out what it records of a test file once for all its tests.

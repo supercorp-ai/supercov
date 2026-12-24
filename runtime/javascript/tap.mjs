@@ -15,9 +15,6 @@ import { pathToFileURL } from "node:url";
 import { activateCoverageScope, beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, } from "./runtime.mjs";
 import { runnerExecutionScope, writeRunnerEvidence } from "./runnerEvidence.mjs";
 import { strongJob } from "./strongJob.mjs";
-import { ownCrypto } from "./atomic.mjs";
-// Before a test can replace one of its functions.
-ownCrypto();
 
 // The classes that make subtests in the project's tap.
 async function subtestClasses() {

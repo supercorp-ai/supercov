@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { appendEvidenceRecord, appendJsonLineSync, atomicWriteFileSync, instanceToken, ownCrypto } from "./atomic.mjs";
+import { appendEvidenceRecord, appendJsonLineSync, atomicWriteFileSync, instanceToken, sha256Hex } from "./atomic.mjs";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
 import { serverEvidencePath } from "./transport.mjs";
 
@@ -9,11 +9,36 @@ let cachedProcessInstanceToken;
 function processInstanceToken() {
     return cachedProcessInstanceToken ??= instanceToken();
 }
+let lastFile = {};
 function localFile(file) {
     if (!file)
         return undefined;
-    const absolute = file.startsWith("file:") ? fileURLToPath(file) : file;
-    return relative(process.cwd(), absolute).split(sep).join("/");
+    // A process mostly names one file, for each of its tests.
+    const directory = process.cwd();
+    if (file !== lastFile.file || directory !== lastFile.directory) {
+        const absolute = file.startsWith("file:") ? fileURLToPath(file) : file;
+        lastFile = { file, directory, local: relative(directory, absolute).split(sep).join("/") };
+    }
+    return lastFile.local;
+}
+// What a test's record says of its file, the same for each of its tests.
+let lastRecorded = {};
+function recordedFile(runner, file, kind) {
+    if (lastRecorded.runner !== runner || lastRecorded.file !== file || lastRecorded.kind !== kind)
+        lastRecorded = {
+            runner,
+            file,
+            kind,
+            provenance: inferTestProvenance({ runner, file, explicitKind: kind }),
+            // A node:test worker owns a test file. Journals are read in path
+            // order, and the first vectors read decide which witnesses a query
+            // shows. Order files independently of the workers' names, keeping
+            // the writer token and the observations in each file intact.
+            journal: runner === "node:test" && file
+                ? `node_test-${sha256Hex(file).slice(0, 24)}`
+                : runner.replace(/[^A-Za-z0-9_-]/g, "_"),
+        };
+    return lastRecorded;
 }
 // A node:test child owns one test file. Its lifetime includes loading and
 // the time after the last test while teardown or open handles keep it alive.
@@ -44,7 +69,7 @@ export function runnerTestId(identity) {
     const key = identity.role === "setup" || identity.parentTestId || identity.registrationOrdinal
         ? JSON.stringify(["registration-v2", ...parts])
         : parts.join("\0");
-    return `${identity.runner}:${ownCrypto().createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
+    return `${identity.runner}:${sha256Hex(key).slice(0, 24)}`;
 }
 export function runnerExecutionScope(identity) {
     const testId = runnerTestId(identity);
@@ -52,7 +77,7 @@ export function runnerExecutionScope(identity) {
     // Same hazard as the Playwright shim: a pooled runner's fresh workers can
     // share a pid, so the worker identity carries a per-process token.
     const workerId = `${identity.runner}-${process.env["JEST_WORKER_ID"] ?? process.pid}-${processInstanceToken()}`;
-    const testKey = ownCrypto().createHash("sha256").update(testId).digest("hex").slice(0, 24);
+    const testKey = sha256Hex(testId).slice(0, 24);
     return {
         version: 1,
         runId: process.env["SUPERCOV_RUN_ID"] ?? "unscoped",
@@ -196,6 +221,9 @@ export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOv
     if (!evidenceDirectory)
         return;
     const testFile = localFile(identity.file);
+    const kind = process.env["SUPERCOV_TEST_KIND"];
+    const recorded = recordedFile(identity.runner, testFile, kind);
+    const tags = identity.role ? [] : testTags(identity.tags, [identity.name]);
     const payload = {
         testId: scope.testId,
         scope,
@@ -206,12 +234,9 @@ export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOv
         status,
         ...(typeof durationMs === "number" ? { durationMs: Math.round(durationMs) } : {}),
         ...(identity.role ? { role: identity.role } : {}),
-        provenance: inferTestProvenance({
-            runner: identity.runner,
-            file: testFile,
-            explicitKind: process.env["SUPERCOV_TEST_KIND"],
-            tags: identity.role ? [] : testTags(identity.tags, [identity.name]),
-        }),
+        provenance: tags.length === 0
+            ? recorded.provenance
+            : inferTestProvenance({ runner: identity.runner, file: testFile, explicitKind: kind, tags }),
         ...(phases.length > 0 ? { phases } : {}),
         runtime: [],
         browser: [],
@@ -234,14 +259,7 @@ export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOv
     if (snapshot) {
         atomicWriteFileSync(resolve(process.cwd(), evidenceDirectory, `attempt-${scope.attemptId}`, "mcdc.json"), JSON.stringify(payload));
     } else {
-        // A node:test worker owns a test file. Journals are read in path
-        // order, and the first vectors read decide which witnesses a query
-        // shows. Order files independently of the workers' names, keeping
-        // the writer token and the observations in each file intact.
-        const prefix = identity.runner === "node:test" && testFile
-            ? "node_test-" + ownCrypto().createHash("sha256").update(testFile).digest("hex").slice(0, 24)
-            : identity.runner.replace(/[^A-Za-z0-9_-]/g, "_");
-        appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), prefix, payload);
+        appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), recorded.journal, payload);
     }
 }
 
