@@ -3,8 +3,9 @@ name: Coverage against each language's own tool
 # Plain tests, the language's own coverage tool, and Supercov, taking turns on
 # one runner per public project (scripts/speed/languages.mjs with
 # SPEED_NATIVE=1): cargo-llvm-cov, coverage.py (pytest-cov, branch), go test
-# -coverprofile, SimpleCov (branch) and JaCoCo. Supercov is built from the
-# ref the run is dispatched on.
+# -coverprofile, SimpleCov (branch), JaCoCo, and for JavaScript each runner's
+# own (V8's in Vitest and Node, Istanbul's in Jest and nyc). Supercov is built
+# from the ref the run is dispatched on.
 
 on:
   pull_request:
@@ -88,7 +89,7 @@ jobs:
         env:
           ASKED: ${{ inputs.projects }}
         run: |
-          all="rust-semver rust-bytes rust-serde-json rust-ripgrep python-click python-h11 python-jinja go-cobra go-gin ruby-rack ruby-liquid jvm-gson jvm-commons-cli"
+          all="rust-semver rust-bytes rust-serde-json rust-ripgrep python-click python-h11 python-jinja go-cobra go-gin ruby-rack ruby-liquid jvm-gson jvm-commons-cli js-ufo js-commander-jest js-commander-node js-express"
           echo "projects=$(printf '%s\n' ${ASKED:-$all} | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
 
   measure:

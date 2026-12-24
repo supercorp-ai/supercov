@@ -1,5 +1,5 @@
 // How much longer a public project's tests take under Supercov than without
-// it, for one non-JavaScript project (SPEED_PROJECT names one of `projects`).
+// it, for one project (SPEED_PROJECT names one of `projects`).
 // Plain and each binary of SUPERCOV_BINARIES (`name=path,...`) take turns,
 // in an order that turns each round (ABBA), after one cold run of each that
 // fills the caches. The project's `.supercov` is kept between runs, as an
@@ -20,6 +20,8 @@ const reports = {
   python: { covered: /^TOTAL\s.*\s[1-9][\d.]*%/m },
   go: { file: 'cover.out', covered: /^\S+:\S+ \d+ [1-9]\d*$/m },
   ruby: { file: 'coverage/.last_run.json', covered: /"line":\s*[1-9]/ },
+  // Istanbul's, V8's and Node's own table.
+  js: { covered: /^\W*all files\s*\|\s*[1-9]/im },
   // The fifth column is the instructions covered.
   jvm: { file: 'target/site/jacoco/jacoco.csv', covered: /^(?:[^,\n]*,){4}[1-9]/m },
 };
@@ -33,6 +35,7 @@ const edits = {
   python: (round) => `\n\ndef supercov_edited():\n    return ${round}\n`,
   go: (round) => `\nfunc supercovEdited() int { return ${round} }\n`,
   ruby: (round) => `\nmodule SupercovEdited\n  def self.value\n    ${round}\n  end\nend\n`,
+  js: (round) => `\nfunction supercovEdited() {\n  return ${round};\n}\n`,
   jvm: (round) => `\n  static int supercovEdited() {\n    return ${round};\n  }\n`,
 };
 
@@ -128,6 +131,36 @@ const projects = {
     repo: 'https://github.com/Shopify/liquid', ref: 'v5.5.0',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rake base_test TESTOPTS=--seed=1',
+  },
+  // One project per runner: Vitest, Jest, node:test and Mocha.
+  'js-ufo': {
+    edit: 'src/utils.ts',
+    native: 'npx vitest run --coverage --coverage.provider=v8 --coverage.reporter=text',
+    repo: 'https://github.com/unjs/ufo', ref: 'v1.6.4',
+    setup: 'corepack enable && pnpm install --frozen-lockfile',
+    test: 'npx vitest run',
+  },
+  'js-commander-jest': {
+    edit: 'lib/help.js',
+    native: 'npx jest --coverage --coverageReporters=text',
+    repo: 'https://github.com/tj/commander.js', ref: 'v12.1.0',
+    setup: 'npm ci --no-audit --no-fund',
+    // Its configuration turns Jest's own coverage on for every run.
+    test: 'npx jest --coverage=false',
+  },
+  'js-commander-node': {
+    edit: 'lib/help.js',
+    native: 'node --test --experimental-test-coverage',
+    repo: 'https://github.com/tj/commander.js', ref: 'v15.1.0',
+    setup: 'npm ci --no-audit --no-fund',
+    test: 'node --test',
+  },
+  'js-express': {
+    edit: 'lib/utils.js',
+    native: 'npx nyc --exclude examples --exclude test --exclude benchmarks --reporter=text npm test',
+    repo: 'https://github.com/expressjs/express', ref: 'v5.1.0',
+    setup: 'npm install --no-audit --no-fund',
+    test: 'npm test',
   },
   'jvm-gson': {
     edit: 'gson/src/main/java/com/google/gson/internal/Primitives.java',
