@@ -673,6 +673,22 @@ tRPC; no mutant changed between detected and not (one hono and one tRPC
 mutant went from timeout to killed, which flips between runs). The five
 libraries took the same time (14-26 ms a mutant) with the same verdicts.
 
+A worker also spends much of its start finding files: it loads some 270 of
+Vitest's modules, and Node resolves each import by its package's `exports`, the
+file's real path and its package's type. The first worker writes where it found
+each (`rememberStart` in `resolve-loader.mjs`, a file in the pass's own
+directory, one per kind of worker), and the others read it. Only an import of
+one dependency by another or by itself, or of a built-in, is written, and only
+until the copy takes its assignment, before its test file loads: up to then
+every worker does the same, and from then on Node answers each import, as a
+test may change what one finds. Six rounds each, in turns on one machine:
+cookie-es 50.7 to 38.6 s, defu 9.1 to 7.3 s, ufo 103 to 81 s, with the same
+verdicts.
+
+How long each test takes without a mutant orders a mutant's files. Vitest 4
+sets a test's duration after its `afterEach` hooks, so the baselines had noted
+every test as taking no time; the copy now times each itself.
+
 Warm workers were tried and dropped. Each copy ran in a worker Vitest kept
 between test files (`isolate: false` for the pass), and the copy's setup file
 reset the modules and mocks Vitest had evaluated, so only the packages Node

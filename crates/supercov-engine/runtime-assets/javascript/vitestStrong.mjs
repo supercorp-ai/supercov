@@ -82,6 +82,8 @@ function claim() {
 if (globalThis.__vitest_worker__)
     globalThis.__vitest_worker__.supercovReport = undefined;
 const claimed = claim();
+// What every worker loads as it starts has loaded (resolve-loader.mjs).
+globalThis[Symbol.for("supercov.resolvedStart")]?.();
 // A copy with nothing to run -- beyond its file's assignments, or one whose
 // mutant another copy has decided -- ends here, before its test file loads.
 if (claimed?.surplus || claimed?.skip) {
@@ -214,7 +216,12 @@ beforeAll(() => {
         report({ started: true, at: realNow() });
 });
 
+// When each test running now started. Vitest says how long a test took only
+// once the hooks after it are done.
+const startedAt = new Map();
+const monotonicNow = performance.now.bind(performance);
 beforeEach((context) => {
+    startedAt.set(context.task.id, monotonicNow());
     if (!assignment) {
         // Outside a strong pass's stage.
         context.skip();
@@ -229,6 +236,8 @@ afterEach((context) => {
     if (!assignment)
         return;
     const result = context.task.result;
+    const ms = monotonicNow() - (startedAt.get(context.task.id) ?? NaN);
+    startedAt.delete(context.task.id);
     if (result?.state === "skip")
         return;
     // `state` is not final before the hooks after a test are done; an error
@@ -241,7 +250,7 @@ afterEach((context) => {
     const timeout = limitNow || errors.some((error) => runtime.isMutantTimeout?.(error) ||
         /SUPERCOV_MUTANT_TIMEOUT|MutantTimeout/.test(`${error?.name} ${error?.code} ${error?.message}`) ||
         /Test timed out in \d+ms/.test(`${error?.message}`));
-    report({ test: `vitest:${context.task.id}`, failed: failed || limitNow, timeout, ms: result?.duration, hits: hitsNow() });
+    report({ test: `vitest:${context.task.id}`, failed: failed || limitNow, timeout, ms: Number.isNaN(ms) ? result?.duration : Math.round(ms * 100) / 100, hits: hitsNow() });
     // A test that fails without the mutant too (its file's baseline says)
     // decides nothing: the copy goes on past it.
     const failsWithout = !limitNow && assignment.continueAfter?.includes(`vitest:${context.task.id}`);
@@ -276,7 +285,6 @@ const LEFT_RUNNING_PROBE_EVALUATIONS = Math.ceil(LEFT_RUNNING_EVALUATIONS * LEFT
 const realSetTimeout = globalThis.setTimeout;
 const pause = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms));
 const nextTurn = scheduleTurn;
-const monotonicNow = performance.now.bind(performance);
 // A worker can lose its time slice during either check. Even the
 // whole window can elapse by the time the short check has had six
 // turns. Let a re-arming immediate run once per evaluation we require,
