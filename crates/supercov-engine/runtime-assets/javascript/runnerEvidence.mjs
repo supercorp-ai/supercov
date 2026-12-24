@@ -1,24 +1,13 @@
-import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { appendEvidenceRecord, appendJsonLineSync, atomicWriteFileSync } from "./atomic.mjs";
+import { appendEvidenceRecord, appendJsonLineSync, atomicWriteFileSync, instanceToken, ownCrypto } from "./atomic.mjs";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
 import { serverEvidencePath } from "./transport.mjs";
 
 let cachedProcessInstanceToken;
 function processInstanceToken() {
-    if (cachedProcessInstanceToken)
-        return cachedProcessInstanceToken;
-    let random = "";
-    try {
-        random = randomBytes(3).toString("hex");
-    }
-    catch {
-        random = Math.floor(Math.random() * 16777215).toString(16);
-    }
-    cachedProcessInstanceToken = `${random}${process.hrtime.bigint().toString(36).slice(-5)}`;
-    return cachedProcessInstanceToken;
+    return cachedProcessInstanceToken ??= instanceToken();
 }
 function localFile(file) {
     if (!file)
@@ -55,7 +44,7 @@ export function runnerTestId(identity) {
     const key = identity.role === "setup" || identity.parentTestId || identity.registrationOrdinal
         ? JSON.stringify(["registration-v2", ...parts])
         : parts.join("\0");
-    return `${identity.runner}:${createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
+    return `${identity.runner}:${ownCrypto().createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
 }
 export function runnerExecutionScope(identity) {
     const testId = runnerTestId(identity);
@@ -63,7 +52,7 @@ export function runnerExecutionScope(identity) {
     // Same hazard as the Playwright shim: a pooled runner's fresh workers can
     // share a pid, so the worker identity carries a per-process token.
     const workerId = `${identity.runner}-${process.env["JEST_WORKER_ID"] ?? process.pid}-${processInstanceToken()}`;
-    const testKey = createHash("sha256").update(testId).digest("hex").slice(0, 24);
+    const testKey = ownCrypto().createHash("sha256").update(testId).digest("hex").slice(0, 24);
     return {
         version: 1,
         runId: process.env["SUPERCOV_RUN_ID"] ?? "unscoped",
@@ -250,7 +239,7 @@ export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOv
         // shows. Order files independently of the workers' names, keeping
         // the writer token and the observations in each file intact.
         const prefix = identity.runner === "node:test" && testFile
-            ? "node_test-" + createHash("sha256").update(testFile).digest("hex").slice(0, 24)
+            ? "node_test-" + ownCrypto().createHash("sha256").update(testFile).digest("hex").slice(0, 24)
             : identity.runner.replace(/[^A-Za-z0-9_-]/g, "_");
         appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), prefix, payload);
     }

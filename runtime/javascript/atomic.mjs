@@ -1,10 +1,36 @@
 import fs, { appendFileSync, chmodSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, fsyncSync, renameSync, rmSync, statSync, writeFileSync, } from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
-import { syncBuiltinESMExports } from "node:module";
+import Module, { syncBuiltinESMExports } from "node:module";
 import { threadId } from "node:worker_threads";
 import { basename, dirname, resolve, sep } from "node:path";
 import { Buffer } from "node:buffer";
 import vm from "node:vm";
+
+// Every process of a command loads this file, and Node's cryptography takes
+// about three milliseconds to load, so a process that needs none has none.
+// The functions are kept as they are when first asked for: what runs a
+// project's tests asks as it loads, before a test can replace one.
+let crypto;
+export function ownCrypto() {
+    if (!crypto) {
+        const { createHash, randomBytes, randomUUID } = Module.createRequire(import.meta.url)("node:crypto");
+        crypto = { createHash, randomBytes, randomUUID };
+    }
+    return crypto;
+}
+
+const { random } = Math;
+/**
+ * What tells this process from others of its pid: randomness and the time.
+ * V8 seeds each process's `Math.random` from the system. Clones of one
+ * process, restored from a snapshot of a remote guest, share that state: a
+ * guest, and a writer that met a `clone`, ask the system itself.
+ */
+export function instanceToken(clone = false) {
+    const drawn = clone || process.env.SUPERCOV_EXECUTION_LOG_SHARD
+        ? ownCrypto().randomBytes(3).toString("hex")
+        : Math.floor(random() * 16777216).toString(16);
+    return `${drawn}${process.hrtime.bigint().toString(36).slice(-5)}`;
+}
 
 // In a container Supercov's `docker` launcher mounts the run's directory
 // into, its user (root) owns what it creates there; a directory made with
@@ -54,7 +80,7 @@ function fsyncDirectory(path) {
 /** Write a complete sibling file and atomically replace the destination. */
 export function atomicWriteFileSync(path, data, options) {
     makeDirectory(dirname(path));
-    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    const temporary = `${path}.${process.pid}.${ownCrypto().randomUUID()}.tmp`;
     let descriptor;
     try {
         descriptor = openSync(temporary, "wx", fileMode());
@@ -81,7 +107,7 @@ export function atomicWriteFileSync(path, data, options) {
  */
 export function writeFileWhole(path, data) {
     makeDirectory(dirname(path));
-    const partial = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    const partial = `${path}.${process.pid}.${ownCrypto().randomUUID()}.tmp`;
     try {
         writeFileSync(partial, data, { mode: fileMode() });
         openToAll(partial);
@@ -207,7 +233,7 @@ export function appendEvidenceRecord(directory, prefix, payload) {
     if (!journal) {
         const writer = (process.env.SUPERCOV_EXECUTION_LOG_SHARD ?? `pid-${process.pid}`)
             .replace(/[^A-Za-z0-9_-]/g, "_");
-        journal = { path: resolve(directory, `${prefix}-${writer}-${randomUUID()}.mcdc.jsonl`), size: 0 };
+        journal = { path: resolve(directory, `${prefix}-${writer}-${ownCrypto().randomUUID()}.mcdc.jsonl`), size: 0 };
         journals.set(journalKey, journal);
     }
     const append = process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1"
@@ -307,7 +333,7 @@ export function writePlaywrightCacheWhole() {
     fs.writeFileSync = function (file, ...rest) {
         if (!inCache(file))
             return writeFileSync.call(this, file, ...rest);
-        const partial = resolve(transformCache, `.writing-${process.pid}-${threadId}-${randomUUID()}`);
+        const partial = resolve(transformCache, `.writing-${process.pid}-${threadId}-${ownCrypto().randomUUID()}`);
         try {
             writeFileSync.call(this, partial, ...rest);
             fs.renameSync(partial, file);
@@ -349,6 +375,7 @@ export function installCompileCache(directory, strong = false) {
     if (!directory || vm.runInThisContext[STATE])
         return;
     const original = vm.runInThisContext;
+    const { createHash } = ownCrypto();
     const state = { directory, unsaved: [] };
     const cached = function runInThisContext(code, options) {
         // A strong pass runs the test module itself once per mutant. Keep

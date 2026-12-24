@@ -5,6 +5,9 @@ import vm from "node:vm";
 import { beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, withStackRoom, } from "./runtime.mjs";
 import { callerLocation, registrationLocation, runnerExecutionScope, runnerTestId, stackAsWritten, writeRunnerEvidence, } from "./runnerEvidence.mjs";
 import { strongJob } from "./strongJob.mjs";
+import { ownCrypto } from "./atomic.mjs";
+// Before a test can replace one of its functions.
+ownCrypto();
 function callbackIndex(args) {
     for (let index = args.length - 1; index >= 0; index -= 1)
         if (typeof args[index] === "function")

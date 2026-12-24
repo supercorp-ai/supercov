@@ -6,7 +6,11 @@
 // adapter does instead.
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
+import { ownCrypto } from "./atomic.mjs";
+
+// Kept before a program can replace the global. Imported from its module, it
+// would load all of `node:perf_hooks` in every process.
+const { performance } = globalThis;
 
 // A project's own coverage tool measures what runs, and under Supercov that is
 // the instrumented copy, whose probes are branches no test was written to
@@ -137,8 +141,17 @@ export async function adaptRunnerEntry(entrypoint) {
         const runId = process.env.SUPERCOV_RUN_ID;
         process.once("exit", () => writeNodeTestProcessTime(entrypoint, performance.now(), flushBufferedBackgroundEvidence(runId)));
     }
-    if (process.env.NODE_TEST_CONTEXT && process.env.SUPERCOV_EVIDENCE_DIR && entrypoint && !namesNodeTest(entrypoint))
-        await recordNodeTestTopLevel(entrypoint);
+    if (process.env.NODE_TEST_CONTEXT && process.env.SUPERCOV_EVIDENCE_DIR && entrypoint) {
+        const source = sourceOf(entrypoint);
+        // Hashes name tests. A file that can register one, assert or replace
+        // a hash has them kept before it runs; the programs a test starts
+        // mostly name none of these, and load no cryptography.
+        if (source === undefined || /\btest\b|assert|crypto/.test(source))
+            ownCrypto();
+        // A file that does not name node:test can register no test of its own.
+        if (source !== undefined && !/\bnode:test\b|["']test["']/.test(source))
+            await recordNodeTestTopLevel(entrypoint);
+    }
     useGeneratedVitestConfig(entrypoint);
     // The Mocha CLI, the child it forks for Node options, and each --parallel
     // worker run tests through Mocha's Runner, which the adapter patches before
@@ -168,14 +181,12 @@ export async function adaptRunnerEntry(entrypoint) {
     }
 }
 
-// Whether a test file's source names node:test: a file that does not can
-// register no test of its own.
-function namesNodeTest(file) {
+function sourceOf(file) {
     try {
-        return /\bnode:test\b|["']test["']/.test(readFileSync(file.startsWith("file:") ? new URL(file) : file, "utf8"));
+        return readFileSync(file.startsWith("file:") ? new URL(file) : file, "utf8");
     }
     catch {
-        return true;
+        return undefined;
     }
 }
 
@@ -185,7 +196,8 @@ async function recordNodeTestTopLevel(file) {
     const runtime = globalThis.__SUPERCOV_DIRECT_RUNTIME__;
     const { runnerExecutionScope, writeRunnerEvidence } = await import(new URL("./runnerEvidence.mjs", import.meta.url).href);
     const identity = { runner: "node:test", file, name: "(top level)" };
-    const scope = runnerExecutionScope(identity);
+    // Named by the first assertion: most programs a test starts make none.
+    let scope;
     // From the file's first assertion outside any test on, what runs is the
     // file's test. What ran before it (loading its modules) counts for the
     // run, as in any file; a file that asserts nothing is no test.
@@ -194,6 +206,7 @@ async function recordNodeTestTopLevel(file) {
         if (asserted || (globalThis[Symbol.for("supercov.nodeTestRegistrations")] ?? 0) > 0)
             return;
         asserted = true;
+        scope = runnerExecutionScope(identity);
         runtime.beginBufferedServerEvidence(scope);
         runtime.activateCoverageScope(scope);
     };

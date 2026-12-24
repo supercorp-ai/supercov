@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { relative, resolve, sep } from "node:path";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
-import { appendEvidenceRecord } from "./atomic.mjs";
+import { appendEvidenceRecord, ownCrypto } from "./atomic.mjs";
+// Before a test can replace one of its functions.
+ownCrypto();
 function digest(value) {
     return createHash("sha256").update(value).digest("hex").slice(0, 24);
 }

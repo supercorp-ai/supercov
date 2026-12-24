@@ -4,7 +4,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
-import { appendEvidenceRecord, writeFileWhole } from "./atomic.mjs";
+import { appendEvidenceRecord, writeFileWhole, ownCrypto } from "./atomic.mjs";
+// Before a test can replace one of its functions.
+ownCrypto();
 function sourcePath(moduleId) {
     const absolute = moduleId.startsWith("file:")
         ? fileURLToPath(moduleId)
