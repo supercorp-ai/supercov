@@ -8,7 +8,7 @@ description: >
   and Gradle fetch it from Google's mirror of it.
 inputs:
   java-version:
-    description: Optional Temurin version to install after configuring Maven.
+    description: Optional JDK version to install after configuring Maven.
     required: false
   step:
     description: "`restore` or `save`."
@@ -115,12 +115,29 @@ runs:
         systemProp.org.gradle.internal.http.connectionTimeout=60000
         systemProp.org.gradle.internal.http.socketTimeout=60000
         EOF
+    # The runner's own Temurin, which setup-java takes without a request.
+    # Runners without one (Linux and Windows on ARM) take Azul's Zulu:
+    # Temurin's download API was taken offline on 2026-12-24, which failed
+    # every ARM JDK job, and its page asked for no retries.
+    - if: inputs.step == 'restore' && inputs.java-version != ''
+      id: jdk
+      shell: bash
+      env:
+        VERSION: ${{ inputs.java-version }}
+      run: |
+        arch=$(tr '[:upper:]' '[:lower:]' <<< "$RUNNER_ARCH")
+        distribution=zulu
+        for home in "${RUNNER_TOOL_CACHE//\\//}/Java_Temurin-Hotspot_jdk/$VERSION".*/"$arch"; do
+          [ -d "$home" ] && distribution=temurin
+        done
+        echo "JDK $VERSION for $arch: $distribution"
+        echo "distribution=$distribution" >> "$GITHUB_OUTPUT"
     # setup-java normally writes its own settings.xml. Install the JDK
     # after the mirror and keep that file even on runners with a cold cache.
     - if: inputs.step == 'restore' && inputs.java-version != ''
       uses: actions/setup-java@v5
       with:
-        distribution: temurin
+        distribution: ${{ steps.jdk.outputs.distribution }}
         java-version: ${{ inputs.java-version }}
         overwrite-settings: false
     - if: inputs.step == 'save'
