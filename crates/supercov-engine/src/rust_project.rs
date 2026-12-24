@@ -831,17 +831,19 @@ fn empty_manifest() -> CoverageManifest {
 struct FilePlaces {
     known: BTreeMap<String, ([usize; 4], [usize; 4])>,
     end: [usize; 4],
-    /// Whether the places are the last run's: laid out anew, files stand one
-    /// after another with nothing between them.
-    kept: bool,
+    /// Whether a later run reads the places: each file then has room for an
+    /// edit, and otherwise they stand with nothing between them. Without it
+    /// the first edit after a numbering laid out anew moved its file to the
+    /// end, where a large one did not fit, and the next was anew again.
+    read_again: bool,
 }
 
 impl FilePlaces {
-    fn after(previous: Option<&crate::rust_build_cache::Transforms>) -> Self {
+    fn after(previous: Option<&crate::rust_build_cache::Transforms>, read_again: bool) -> Self {
         let mut places = Self {
             known: BTreeMap::new(),
             end: [0; 4],
-            kept: previous.is_some(),
+            read_again,
         };
         for file in previous.into_iter().flat_map(BTreeMap::values) {
             places
@@ -885,7 +887,7 @@ impl FilePlaces {
                 }
                 // A table no file uses may have no room at all.
                 used.map(|used| {
-                    let spare = self.kept && used > 0;
+                    let spare = self.read_again && used > 0;
                     used + if spare { used / 4 + 4 } else { 0 }
                 })
             }
@@ -1192,7 +1194,7 @@ pub(crate) fn prepare_with_compiler(
         placed = BTreeMap::new();
         next = Default::default();
         preparation.reused_files = 0;
-        let mut places = FilePlaces::after(last.as_ref().map(|_| &previous));
+        let mut places = FilePlaces::after(last.as_ref().map(|_| &previous), cache_root.is_some());
         // Source discovery rejects an empty selection. Each batch has at
         // least one file and analysis returns one result per input.
         ordered.chunks(16).try_for_each(|batch| {
@@ -2293,7 +2295,7 @@ fn integration_choice() {
             }
         };
         let roots = ["src/lib.rs".to_owned()];
-        let mut places = FilePlaces::after(None);
+        let mut places = FilePlaces::after(None, false);
         let mut transforms = crate::rust_build_cache::Transforms::new();
         for (file, count) in [("a", 3), ("b", 2)] {
             let start = places.of(file);
@@ -2306,7 +2308,7 @@ fn integration_choice() {
         let exact = places.numbering(None, "kind", &roots, false).unwrap();
         assert_eq!((exact.sizes, exact.places), ([5, 0, 0, 0], 1));
 
-        let mut kept = FilePlaces::after(Some(&transforms));
+        let mut kept = FilePlaces::after(Some(&transforms), true);
         let smaller = kept.place("a", kept.of("a"), &mut hits(1)).unwrap();
         assert_eq!((smaller.start, smaller.room), ([0; 4], [3, 0, 0, 0]));
         let larger = kept.place("a", kept.of("a"), &mut hits(4)).unwrap();
@@ -2339,6 +2341,15 @@ fn integration_choice() {
             }
         };
         assert!(kept.place("a", [0; 4], &mut moved).is_err());
+        // A large file has room for an edit from the first numbering on.
+        let mut places = FilePlaces::after(None, true);
+        let large = places.place("large", [0; 4], &mut hits(4000)).unwrap();
+        let first = places.numbering(None, "kind", &roots, true).unwrap();
+        let transforms = [("large".to_owned(), large)].into();
+        let mut places = FilePlaces::after(Some(&transforms), true);
+        places.place("large", [0; 4], &mut hits(4005)).unwrap();
+        let next = places.numbering(Some(first.clone()), "kind", &roots, true);
+        assert_eq!(next, Some(first));
         // No crate, no stamp but the empty places'.
         let empty = crate::rust_build_cache::Numbering {
             places: 2,
