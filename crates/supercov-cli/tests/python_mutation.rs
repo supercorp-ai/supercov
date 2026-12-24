@@ -204,3 +204,54 @@ fn a_python_test_past_its_limit_runs_again_alone_before_it_is_a_timeout() {
         ran.stderr()
     );
 }
+
+/// A test that holds a mutant up runs last from then on: the mutant's other
+/// tests run first, and the mutants after it try them first. Both tests here
+/// reach every mutant, and the one that waits for ever with any of them is
+/// the faster without. Three of the mutants fail the other test: one wait of a
+/// second for the first, none for the rest. The fourth passes it, so it waits
+/// to its whole limit, beside others and alone, and is a `timeout`.
+#[test]
+fn a_python_test_that_hangs_with_a_mutant_runs_after_the_others() {
+    let project = Project::empty("strong-python-hung");
+    project.write(".gitignore", ".supercov\n__pycache__\n");
+    project.write("names/__init__.py", "");
+    // One mutant each: `XX` for the string.
+    let tags = (0..4)
+        .map(|at| format!("def tag_{at}():\n    return '1'\n"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    project.write("names/tag.py", &tags);
+    project.write("tests/__init__.py", "");
+    project.write(
+        "tests/test_tag.py",
+        "import os\nimport time\nimport unittest\nfrom names import tag\n\n\nclass Tag(unittest.TestCase):\n    def test_a_waits(self):\n        if any(tagged() != '1' for tagged in (tag.tag_0, tag.tag_1, tag.tag_2, tag.tag_3)):\n            with open(os.environ['NOTES'], 'a') as stream:\n                stream.write('.')\n            time.sleep(600)\n\n    def test_b_looks(self):\n        time.sleep(0.05)\n        tag.tag_3()\n        self.assertEqual([tag.tag_0(), tag.tag_1(), tag.tag_2()], ['1', '1', '1'])\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("tags");
+    project
+        .supercov(&[
+            "--", "python3", "-m", "unittest", "discover", "-s", "tests", "-t", ".",
+        ])
+        .succeeds();
+    let notes = project.root.join(".supercov/notes");
+    let ran = project.supercov_with(
+        &["runs", "latest", "mutants", "test", "--json"],
+        &[
+            ("SUPERCOV_STRONG_WORKERS", "1"),
+            ("NOTES", notes.to_str().unwrap()),
+        ],
+    );
+    let reply = ran.json();
+    let statuses = verdicts(&project, reply["run"].as_str().unwrap());
+    let of = |wanted: &str| statuses.values().filter(|s| *s == wanted).count();
+    assert_eq!(
+        (of("killed"), of("timeout"), statuses.len()),
+        (3, 1, 4),
+        "{statuses:?}\n{}",
+        ran.stderr()
+    );
+    // The first mutant's wait, and the fourth's two.
+    let waits = std::fs::read_to_string(&notes).unwrap().len();
+    assert!(waits <= 3, "{waits} waits\n{}", ran.stderr());
+}

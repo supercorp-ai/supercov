@@ -207,7 +207,14 @@ stays Supercov's alone.
    import with the mutant) is a kill.
 6. A mutant's time limit is three times its tests' baseline time and 10 s (5 s
    more in a fresh interpreter); past it the fork is killed, unless a test
-   had already failed. Its tests then run again alone, once every other fork
+   had already failed. A test that holds a mutant up (past three times what
+   it takes without one, and a second) stops there while others are left: it
+   runs last from then on, for every mutant, and the mutant's other tests run
+   first, as any of them may kill it. One they let live runs all its tests
+   again, to its whole limit. (With a lock removed, one of cachetools' tests
+   fails in 20 ms and another that is as fast waits 10 s; which came first
+   was chance: 46 s for the pass or 138 s.) Past the whole limit, a mutant's
+   tests run again alone, once every other fork
    has ended: first without the mutant, whose time sets a new limit (three
    times it and 10 s, never less than the first), then with it. Only past
    that limit is the mutant a `timeout`, so a machine busier than when the

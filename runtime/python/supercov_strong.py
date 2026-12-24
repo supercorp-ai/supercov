@@ -679,6 +679,8 @@ class _Child:
         self.buffer = b""
         self.events: list = []
         self.ended = False
+        # When it started the test it is in: as the one before it ended.
+        self.since = self.started
         # It heard the pass's stop (an interrupt, a SIGTERM) and ended.
         self.stopped = False
         self.status = None
@@ -694,6 +696,7 @@ class _Child:
             elif line:
                 place, outcome, ms = line.decode().split(" ")
                 self.events.append((int(place), outcome, int(ms)))
+                self.since = time.monotonic()
 
 
 class Driver:
@@ -715,6 +718,10 @@ class Driver:
         # Whether a test fails without a mutant after given tests, by the
         # tests before it and it: what a confirmation found.
         self.confirmed: dict = {}
+        # What each test took without a mutant, in milliseconds.
+        self.usual: dict = {}
+        # The tests a mutant held up, which run last for the mutants after it.
+        self.hung: set = set()
         self.summary = {
             "summary": True,
             "runner": runner.name,
@@ -919,9 +926,30 @@ class Driver:
 
     def _start(self, job):
         job.setdefault("began", time.monotonic())
+        if job["mutant"] is not None and not job.get("alone"):
+            job["places"] = sorted(job["places"], key=self.hung.__contains__)
         if job.get("fresh"):
             return self._spawn_fresh(job, job["places"], job["limit"])
         return self._fork(job, job["places"], job["stop"], job["limit"])
+
+    def _holds(self, child) -> bool:
+        """Whether a mutant's fork is held up in a test it could run after
+        others: past three times what the test takes without a mutant, and a
+        second. A test that waits for a lock the mutant took away can wait ten
+        seconds where the next one fails at once. Not in a fresh interpreter,
+        whose first test waits for its imports."""
+        # Asked of every fork at every look, and nearly every test is shorter.
+        held = time.monotonic() - child.since - 1
+        if held <= 0:
+            return False
+        job, ran = child.job, len(child.events)
+        return (
+            job["mutant"] is not None
+            and not (job.get("fresh") or job.get("alone") or job.get("whole"))
+            and ran < len(job["places"]) - 1
+            and not any(outcome == "failed" for _, outcome, _ in child.events)
+            and held > 3 * self.usual.get(job["places"][ran], 0) / 1000
+        )
 
     def _loop(self, pending, running, workers, on_done) -> None:
         # Jobs that run with nothing beside them (`alone`), once every other
@@ -945,7 +973,7 @@ class Driver:
             for at, child in enumerate(running):
                 if self._poll(child):
                     ended = True
-                elif time.monotonic() - child.started > child.limit_s:
+                elif time.monotonic() - child.started > child.limit_s or self._holds(child):
                     self._kill(child)
                     ended = False
                 else:
@@ -991,6 +1019,7 @@ class Driver:
             self._run_jobs([{"mutant": None, "places": union, "stop": False, "limit": limit}], on_baseline)
             for place, outcome, ms in done["child"].events:
                 baseline[place] = (outcome, ms)
+                self.usual[place] = ms
         self.summary["baselineMs"] = int((time.monotonic() - started) * 1000)
         failing = {place for place, (outcome, _) in baseline.items() if outcome == "failed"}
         jobs = []
@@ -1073,21 +1102,14 @@ class Driver:
                 return None
             if timed_out:
                 if not job.get("alone"):
-                    # Past its limit beside other forks: the machine may have
-                    # been busier than when the baseline ran. Its tests run
-                    # again alone, first without the mutant, whose time sets
-                    # the limit, then with it.
-                    self.summary["aloneReruns"] += 1
-                    return [
-                        {
-                            "mutant": None,
-                            "rebaseline": job,
-                            "places": job["places"],
-                            "stop": False,
-                            "limit": max(600.0, job["limit"]),
-                            "alone": True,
-                        }
-                    ]
+                    if ran < len(job["places"]):
+                        held = job["places"][ran]
+                        self.hung.add(held)
+                        if ran < len(job["places"]) - 1 and not job.get("whole"):
+                            # Any test may kill the mutant: the others first.
+                            others = [place for place in job["places"] if place != held]
+                            return [dict(job, places=others, without=[*job.get("without", ()), held])]
+                    return self._run_alone(job)
                 self._verdict(
                     mutant,
                     "timeout",
@@ -1108,12 +1130,47 @@ class Driver:
                     reason="the test process ended before its tests did",
                 )
                 return None
+            if "without" in job:
+                return self._run_whole(job)
             self._verdict(mutant, "survived", tests=ran, started=job["began"])
             return None
 
         self._run_jobs(jobs, on_mutant)
         self.summary["durationMs"] = int((time.monotonic() - started) * 1000)
         self._write(self.summary)
+
+    @staticmethod
+    def _whole(job):
+        """The job with the tests that held it up again, after the others."""
+        job = dict(job, whole=True)
+        job["places"] = [*job["places"], *job.pop("without", ())]
+        return job
+
+    def _run_whole(self, job):
+        """A mutant that lives through its other tests: every one again, those
+        that held it up last, to its whole limit. What it did in the second
+        it had with them decides nothing."""
+        job = self._whole(job)
+        # A fresh interpreter was held to its whole limit already.
+        return self._run_alone(job) if job.get("fresh") else [job]
+
+    def _run_alone(self, job):
+        """A mutant whose tests ran past their limit beside other forks: the
+        machine may have been busier than when the baseline ran. They run
+        again alone, first without the mutant, whose time sets the limit,
+        then with it."""
+        job = self._whole(job)
+        self.summary["aloneReruns"] += 1
+        return [
+            {
+                "mutant": None,
+                "rebaseline": job,
+                "places": job["places"],
+                "stop": False,
+                "limit": max(600.0, job["limit"]),
+                "alone": True,
+            }
+        ]
 
     def _rebaselined(self, job, child, timed_out):
         """The mutant's tests, run alone without it after they ran past their
@@ -1153,6 +1210,8 @@ class Driver:
         self.summary["overturned"] += 1
         rest = [place for place in job["places"] if place != killer]
         if not rest:
+            if "without" in job:
+                return self._run_whole(dict(job, places=[]))
             self._verdict(mutant, "survived", tests=len(job["places"]), started=job["began"], reason="its only killing test fails without it after the same tests")
             return None
         return [dict(job, places=rest)]
