@@ -145,7 +145,8 @@ const projects = {
     native: 'npx jest --coverage --coverageReporters=text',
     repo: 'https://github.com/tj/commander.js', ref: 'v12.1.0',
     setup: 'npm ci --no-audit --no-fund',
-    test: 'npx jest',
+    // Its configuration turns Jest's own coverage on for every run.
+    test: 'npx jest --coverage=false',
   },
   'js-commander-node': {
     edit: 'lib/help.js',

@@ -3,8 +3,9 @@ name: Coverage against each language's own tool
 # Plain tests, the language's own coverage tool, and Supercov, taking turns on
 # one runner per public project (scripts/speed/languages.mjs with
 # SPEED_NATIVE=1): cargo-llvm-cov, coverage.py (pytest-cov, branch), go test
-# -coverprofile, SimpleCov (branch) and JaCoCo. Supercov is built from the
-# ref the run is dispatched on.
+# -coverprofile, SimpleCov (branch), JaCoCo, and for JavaScript each runner's
+# own (V8's in Vitest and Node, Istanbul's in Jest and nyc). Supercov is built
+# from the ref the run is dispatched on.
 
 on:
   pull_request:
