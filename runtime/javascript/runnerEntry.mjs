@@ -6,7 +6,6 @@
 // adapter does instead.
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
 
 // A project's own coverage tool measures what runs, and under Supercov that is
 // the instrumented copy, whose probes are branches no test was written to
