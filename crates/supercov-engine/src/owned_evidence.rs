@@ -1062,6 +1062,45 @@ mod tests {
         assert_eq!(evidence.tests[0].vectors, [vector(1), vector(0)]);
     }
 
+    /// Two probes of one obligation name it once, in the ids' order whatever
+    /// the probes' is, and a decision the manifest has not is left out.
+    #[test]
+    fn a_snapshot_names_each_obligation_once_and_only_known_decisions() {
+        let probe = |id, name: &str| {
+            let target = GoProbeTarget::Statement { id: name.into() };
+            (id, GoProbe { id, target, at: 0 })
+        };
+        let probes = BTreeMap::from([probe(1, "s.b"), probe(2, "s.a"), probe(3, "s.b")]);
+        let evidence = OwnedTestEvidence {
+            probes: BTreeMap::from([(1, 2), (2, 2), (3, 2)]),
+            vectors: vec![PackedVector {
+                decision: 7,
+                key: 5,
+            }],
+            ..Default::default()
+        };
+        let manifest = CoverageManifest {
+            metrics: None,
+            unmeasured: Vec::new(),
+            decisions: Vec::new(),
+            points: Vec::new(),
+            branches: Vec::new(),
+            limitations: Vec::new(),
+            scope: None,
+            assertion_sites: Vec::new(),
+            probe_tables: Default::default(),
+        };
+        let read = snapshot(
+            &evidence,
+            &manifest,
+            &obligations(&probes),
+            &BTreeMap::new(),
+            "phase",
+        );
+        assert_eq!(read.hits, ["s.a", "s.b"]);
+        assert!(read.decisions.is_empty());
+    }
+
     #[test]
     fn an_end_reached_is_its_vector_and_the_arm_it_took() {
         let probe = |id, target| (id, GoProbe { id, target, at: 0 });
