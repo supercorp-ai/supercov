@@ -565,9 +565,9 @@ mod tests {
             site: "one-write",
             inner: Writes(Vec::new()),
         };
-        writeln!(writer, "[supercov] {} after {}", "running", 7).unwrap();
+        writeln!(writer, "[supercov] running after {}", writer.site.len()).unwrap();
         writer.flush().unwrap();
-        assert_eq!(writer.inner.0, [b"[supercov] running after 7\n".to_vec()]);
+        assert_eq!(writer.inner.0, [b"[supercov] running after 9\n".to_vec()]);
     }
 
     #[test]
