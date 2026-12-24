@@ -31,8 +31,10 @@ else
 
 // A worker started ahead: from here on the process is the one Vitest would
 // have forked, waiting for its first message.
-async function startAhead({ entry, args, preload }) {
+async function startAhead({ entry, args, preload, resolved }) {
     delete process.env["SUPERCOV_STRONG_WORKER"];
+    if (resolved)
+        (await import("./resolve-loader.mjs")).rememberStart(resolved);
     process.argv.splice(1, process.argv.length - 1, entry, ...args);
     await import(pathToFileURL(entry).href);
     // A fresh worker loads its environment's package once Vitest has told it
@@ -74,6 +76,9 @@ function spawn() {
     // Workers started ahead, by what Vitest forks them with: its worker entry,
     // arguments and options (every worker of a project gets the same).
     const pools = new Map();
+    // Where each pool's workers note what they load as they start
+    // (resolve-loader.mjs): the pass's own directory (the reporter says).
+    let notes;
     // How many workers each pool keeps started (the reporter says).
     let poolSize = 0;
     let startedAhead = 0;
@@ -102,7 +107,7 @@ function spawn() {
                     ...options,
                     env: {
                         ...(options.env ?? process.env),
-                        SUPERCOV_STRONG_WORKER: JSON.stringify({ entry: modulePath, args, preload: [...pool.preload] }),
+                        SUPERCOV_STRONG_WORKER: JSON.stringify({ entry: modulePath, args, preload: [...pool.preload], resolved: pool.resolved }),
                     },
                 });
             }
@@ -152,6 +157,8 @@ function spawn() {
         let pool = pools.get(key);
         if (!pool) {
             pool = { request, ready: [], starting: new Set(), preload: new Set(), asked: 0 };
+            if (notes)
+                pool.resolved = `${notes}/start-${process.pid}-${pools.size}`;
             pools.set(key, pool);
         }
         pool.asked += 1;
@@ -200,6 +207,7 @@ function spawn() {
         }
         if (request.pool !== undefined) {
             poolSize = request.pool;
+            notes ??= request.notes;
             if (!poolSize)
                 stopAhead();
             for (const pool of pools.values())

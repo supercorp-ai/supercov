@@ -82,6 +82,8 @@ function claim() {
 if (globalThis.__vitest_worker__)
     globalThis.__vitest_worker__.supercovReport = undefined;
 const claimed = claim();
+// What every worker loads as it starts has loaded (resolve-loader.mjs).
+globalThis[Symbol.for("supercov.resolvedStart")]?.();
 // A copy with nothing to run -- beyond its file's assignments, or one whose
 // mutant another copy has decided -- ends here, before its test file loads.
 if (claimed?.surplus || claimed?.skip) {

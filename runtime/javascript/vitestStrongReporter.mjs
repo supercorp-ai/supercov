@@ -183,6 +183,8 @@ function alive(pid) {
 // Vitest 4 and later fork each worker from `dist/workers/forks.js` (or
 // `vmForks.js`); Vitest 1-3 fork through tinypool, and are left as they are.
 const VITEST_WORKER = /[\\/]vitest[\\/]dist[\\/]workers[\\/](?:forks|vmForks)\.js$/;
+// The pass's own directory, removed at its end.
+let passDirectory;
 // The spawner's process id while it runs (vitestStrongSpawner.mjs), and the
 // workers it forked.
 const spawnerPids = new Set();
@@ -276,7 +278,7 @@ function forkThroughSpawner(ahead) {
         });
         spawner.process = child;
         spawnerPids.add(child.pid);
-        child.send({ pool: ahead });
+        child.send({ pool: ahead, notes: passDirectory });
         child.on("message", (record) => {
             if (record.stats) {
                 spawnerStats = record.stats;
@@ -834,6 +836,7 @@ async function drive(vitest, runFiles, specs, plan, resultsPath) {
     // directory, and each copy of a test file Vitest runs takes the next one
     // for its file (vitestStrong.mjs) and reports its tests' outcomes beside it.
     const stagesDirectory = `${root}/.supercov/strong-stages`;
+    passDirectory = stagesDirectory;
     rmSync(stagesDirectory, { recursive: true, force: true });
     const keyOf = (file) => createHash("sha256").update(file).digest("hex").slice(0, 24);
     keepOrder(vitest);

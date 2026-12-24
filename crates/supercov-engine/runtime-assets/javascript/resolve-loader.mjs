@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { writePlaywrightCacheWhole } from "./atomic.mjs";
@@ -290,6 +290,49 @@ export async function resolve(specifier, context, nextResolve) {
         throw error;
     }
 }
+// A strong pass starts a worker process for every copy of a test file, and
+// until a copy takes its assignment each does the same: it loads Vitest, some
+// 270 modules, and a fifth of its start was Node finding their files again.
+// The first worker writes where each was found (`path`), and the others read
+// it. Only a dependency's import of a dependency or a built-in is written,
+// and only up to the copy's assignment (`resolvedStart`): from there on Node
+// answers, as a test may change what a specifier finds.
+let start;
+const START_ENDED = Symbol.for("supercov.resolvedStart");
+export function rememberStart(path) {
+    let found;
+    try {
+        found = JSON.parse(readFileSync(path, "utf8"));
+    }
+    catch {
+        // The first of them: it finds each file itself.
+    }
+    start = { found, noted: found ? undefined : {} };
+    globalThis[START_ENDED] = () => {
+        const noted = start?.noted;
+        start = undefined;
+        delete globalThis[START_ENDED];
+        if (!noted || existsSync(path))
+            return;
+        try {
+            writeFileSync(`${path}.${process.pid}`, JSON.stringify(noted));
+            renameSync(`${path}.${process.pid}`, path);
+        }
+        catch {
+            // The next worker finds each file itself too.
+        }
+    };
+}
+function startKey(context) {
+    const parent = context.parentURL;
+    if (!parent?.includes("/node_modules/") || Object.keys(context.importAttributes ?? {}).length)
+        return undefined;
+    return `${context.conditions?.join() ?? ""} ${parent}`;
+}
+function noteStart(key, specifier, resolved) {
+    if (resolved.url.startsWith("node:") || resolved.url.includes("/node_modules/"))
+        (start.noted[key] ??= {})[specifier] = [resolved.url, resolved.format];
+}
 // The same hooks run in the loading thread (`module.registerHooks`), where
 // the next hook answers at once. There they see `require` calls too, which
 // the hooks off the thread never did, and the CommonJS loader routes itself:
@@ -303,8 +346,15 @@ export function resolveSync(specifier, context, nextResolve) {
         return redirect;
     if (redirect?.next)
         return nextResolve(redirect.next, context);
+    const key = start && startKey(context);
+    const known = key && start.found?.[key]?.[specifier];
+    if (known)
+        return { url: known[0], format: known[1] ?? undefined, shortCircuit: true };
     try {
-        return intoCopy(throughRequireHook(nextResolve(specifier, context)));
+        const resolved = intoCopy(throughRequireHook(nextResolve(specifier, context)));
+        if (key && start?.noted)
+            noteStart(key, specifier, resolved);
+        return resolved;
     }
     catch (error) {
         if (error?.code === "ERR_MODULE_NOT_FOUND")
