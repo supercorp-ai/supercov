@@ -130,6 +130,17 @@ function largeEntry(entries, path, bytes) {
     assert.ok(end > start);
     const line = bytes.subarray(start, end);
     const compact = line.includes(compactField);
+    if (compact && line.length <= 1024 * 1024) {
+      // A small result as the array of events older writers kept.
+      const result = JSON.parse(line.toString());
+      const { scope, blocks } = result.server;
+      const server = [...blockBatches(Buffer.from(`${JSON.stringify(scope)},"blocks":[${blocks.map((block) => JSON.stringify(block)).join(',')}`))].flat();
+      if (server.length <= 16384) {
+        entries.push({ path, text: JSON.stringify({ ...result, server }) });
+        start = end + 1;
+        continue;
+      }
+    }
     if (!compact && line.length <= bufferConstants.MAX_STRING_LENGTH) {
       entries.push({ path, text: line.toString() });
     } else {

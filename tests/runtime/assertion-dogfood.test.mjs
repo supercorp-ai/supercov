@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { attemptEvents, writtenEvents } from './fixtures/attempt-events.mjs';
 import { inferTestProvenance } from '../../runtime/javascript/provenance.mjs';
 
 test('async connection ownership, shared HTTP requests and teardown keep exact attempts', t => {
@@ -67,6 +68,7 @@ test('async connection ownership, shared HTTP requests and teardown keep exact a
     const row = records.find(r => r.test === id);
     assert.equal(row.status, 'passed');
     assert.equal(row.phases.length, 4, 'includes t.after assertion');
+    // Requests reached the shared server, so its journal's events are here.
     assert.deepEqual(row.server[0].scope, row.scope);
     assert.ok(row.server.some(event => event.scope === 'previous'));
     const hits = row.server.filter(r => r.type === 'hit').map(r => r.id).sort();
@@ -75,7 +77,7 @@ test('async connection ownership, shared HTTP requests and teardown keep exact a
   }
   const setup = records.find(r => r.test.startsWith('[before]'));
   assert.equal(setup.role, 'setup');
-  assert.deepEqual(setup.server.filter(r => r.type === 'hit').map(r => r.id), ['shared-setup']);
+  assert.deepEqual(writtenEvents(setup.server).filter(r => r.type === 'hit').map(r => r.id), ['shared-setup']);
   assert.equal(records.find(r => r.test === 'skipped declaration').status, 'skipped');
   // A todo test runs and is counted todo, as node:test counts it.
   assert.equal(records.find(r => r.test === 'todo declaration').status, 'todo');
@@ -137,10 +139,10 @@ test('node:test keeps a local attempt inline and reads a shared journal in order
   const id = 'a "quoted" id}\nwith a newline';
   const { serverEvidencePath } = await import('../../runtime/javascript/transport.mjs');
   const path = serverEvidencePath(scope);
-  const local = flush(id);
-  assert.deepEqual(local.map(r => r.type), ['inline-values', 'hit']);
-  assert.equal(local[1].id, id);
-  assert.deepEqual(local[1].scope, scope);
+  const flushed = flush(id);
+  assert.equal(flushed.scope, scope);
+  const local = attemptEvents(flushed);
+  assert.deepEqual(local.map(r => [r.type, r.id]), [['hit', id]]);
   assert.equal(existsSync(path), false);
 
   const other = { ...scope, workerId: 'peer' };
@@ -187,8 +189,8 @@ test('buffered events keep their first position when an earlier assertion resume
     decide(false);
     runtime.coverageHit('end');
   });
-  const records = runtime.flushBufferedServerEvidence(scope, true);
-  assert.deepEqual(records.slice(1).map(r => [r.phaseId, r.type, r.id, r.vector?.values]), [
+  const records = attemptEvents(runtime.flushBufferedServerEvidence(scope, true));
+  assert.deepEqual(records.map(r => [r.phaseId, r.type, r.id, r.vector?.values]), [
     ['first', 'hit', 'decision:choice:T-:T', undefined],
     ['first', 'decision', 'choice', [true, null]],
     ['second', 'hit', 'decision:choice:T-:T', undefined],

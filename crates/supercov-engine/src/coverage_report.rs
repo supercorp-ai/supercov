@@ -840,12 +840,12 @@ pub struct TestResultRecord<S> {
     pub duration_ms: Option<u64>,
 }
 
-// The local Node writer switches to probe tables at this many events.
+// What counts as a large result here, and as one block in the Node writer.
 // A small result can share probes with other tests without repeating a
 // single one itself. Avoid building a second index for those tests.
 const SERVER_BLOCK_SIZE: usize = 16_384;
 
-/// A large local Node result records each probe and phase once per
+/// A local Node result records each probe and phase once per
 /// block. Only the repeated names are shared. Each occurrence keeps its
 /// own time and position, even on a return to a previous phase.
 #[derive(Deserialize)]

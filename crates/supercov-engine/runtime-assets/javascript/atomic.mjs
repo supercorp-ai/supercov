@@ -217,6 +217,16 @@ export function appendEvidenceRecord(directory, prefix, payload) {
     // V8's maximum string length. Keep one JSON line in this writer's
     // journal, with the terminating newline only after the last event.
     const batch = 16384;
+    if (payload.server?.probes && payload.server.ids.length < batch) {
+        const { server, ...rest } = payload;
+        const blocks = [];
+        writeServerBlocks(server, (text) => blocks.push(text));
+        const head = JSON.stringify(rest);
+        const line = `${head.slice(0, -1)}${head === "{}" ? "" : ","}"server":{"scope":${JSON.stringify(server.scope)},"blocks":[${blocks.join("")}]}}\n`;
+        append(journal.path, line);
+        journal.size += Buffer.byteLength(line);
+        return;
+    }
     if (payload.server?.probes || (Array.isArray(payload.server) && payload.server.length > batch)) {
         const { server, ...rest } = payload;
         makeDirectory(directory);

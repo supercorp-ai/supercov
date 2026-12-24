@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { attemptEvents } from './fixtures/attempt-events.mjs';
 
 const reporter = new URL('../../runtime/javascript/vitestReporter.mjs', import.meta.url).href;
 const atomic = new URL('../../runtime/javascript/atomic.mjs', import.meta.url).href;
@@ -148,6 +149,24 @@ test('a large local attempt preserves every timestamp, phase and vector across b
     })))), events);
 });
 
+test('a small local attempt is one line of its journal, as tables', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-small-attempt-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const { appendEvidenceRecord } = await import(atomic);
+  const scope = { attemptId: 'owner' };
+  const probes = [{ type: 'hit', id: 'hit "\nλ' }, { type: 'logical', id: 'logical', outcome: 'RF' }];
+  const server = { scope, probes, ids: [0, 1, 0], times: [5, 5, 6], spans: [{ start: 0 }, { start: 2, phaseId: 'later' }] };
+  const blocks = [{ probes, phases: [null, 'later'], rows: [[0, 5, [0, 1]], [1, 6, [0]]] }];
+  appendEvidenceRecord(directory, 'node_test', { test: 'first', server });
+  appendEvidenceRecord(directory, 'node_test', { server });
+  appendEvidenceRecord(directory, 'node_test', { test: 'last', server: [] });
+  // One journal: the size kept for it is what the lines took.
+  assert.equal(fs.readdirSync(directory).length, 1);
+  assert.deepEqual(records(directory), [
+    { test: 'first', server: { scope, blocks } }, { server: { scope, blocks } }, { test: 'last', server: [] },
+  ]);
+});
+
 test('large Node attempts match durable journals when an earlier assertion resumes', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-probe-table-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -232,7 +251,7 @@ test('a returning assertion updates its original decisions even after adding a n
     visit('third', 15, true);
     visit('first', 16, true);
   } finally { Date.now = original; }
-  const events = runtime.flushBufferedServerEvidence(scope, true).slice(1);
+  const events = attemptEvents(runtime.flushBufferedServerEvidence(scope, true));
   assert.deepEqual(events, [
     ['first', 16, true], ['second', 13, true], ['first', 14, false], ['third', 15, true],
   ].flatMap(([phaseId, timestampMs, outcome]) => [2, 31].map((width, i) => ({
@@ -306,7 +325,7 @@ test('repeated probes stay with the attempt that is active when they run', async
   reach(b, 'after', 34);
   reach(a, 'before', 20);
   const check = (scope, before, after) => {
-    const events = runtime.flushBufferedServerEvidence(scope, true).slice(1);
+    const events = attemptEvents(runtime.flushBufferedServerEvidence(scope, true));
     assert.deepEqual(events, [['before', before], ['after', after]].flatMap(([phaseId, timestampMs]) => [
       { type: 'hit', id: '~poverlap.0', timestampMs, phaseId, scope },
       { type: 'decision', id: '~doverlap.0', vector: { values: [true, null], outcome: true }, timestampMs, phaseId, scope },
