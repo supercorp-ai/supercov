@@ -1,0 +1,1 @@
+- Each Node process of a JavaScript run starts about 2 ms sooner: Supercov no longer loads Node's cryptography and argument parser in programs that need neither. Suites that start many processes gain the most.

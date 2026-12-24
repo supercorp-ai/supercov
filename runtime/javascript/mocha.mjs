@@ -10,10 +10,12 @@
 import { realpathSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { appendEvidenceRecord } from "./atomic.mjs";
+import { appendEvidenceRecord, ownCrypto } from "./atomic.mjs";
 import { inferTestProvenance, testTags } from "./provenance.mjs";
 import { runnerExecutionScope, runnerTestId } from "./runnerEvidence.mjs";
 import { strongJob } from "./strongJob.mjs";
+// Before a test can replace one of its functions.
+ownCrypto();
 
 const SETUP_HOOK = /^"(?:before|after) all" hook/;
 

@@ -10,7 +10,6 @@ import Module, { register, syncBuiltinESMExports } from "node:module";
 import fs, { closeSync, openSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import path, { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createHash } from "node:crypto";
 import { installLaunchSupervisor, wrapImportedCapability } from "./launchSupervisor.mjs";
 import { __supercovBindCapabilityWrapper } from "./capability.mjs";
 import { adaptRunnerEntry, noteSkippedCoverageThresholds } from "./runnerEntry.mjs";
@@ -152,6 +151,15 @@ virtualMachine.createContext = function createContextWithRuntime(...parameters) 
 // context that is a measured file, as written or as the copy, runs as the
 // copy with the process's runtime there, so a sandboxed script is measured.
 installProjectSourceText();
+// Tells the lists of measured files of one run apart, a workspace each: their
+// length and FNV-1a. Not Node's hashes, which every process would load for it.
+function listName(files) {
+    const text = JSON.stringify([...files]);
+    let hash = 0x811c9dc5;
+    for (let at = 0; at < text.length; at++)
+        hash = Math.imul(hash ^ text.charCodeAt(at), 0x01000193);
+    return `${text.length}-${(hash >>> 0).toString(16)}`;
+}
 function installProjectSourceText() {
     const workspace = fileURLToPath(new URL("../../", import.meta.url));
     let authored;
@@ -329,7 +337,7 @@ function installProjectSourceText() {
     const lengths = (() => {
         const directory = process.env.SUPERCOV_COMPILE_CACHE;
         const kept = directory
-            ? resolve(directory, `authored-lengths-${createHash("sha256").update(JSON.stringify([...authored])).digest("hex").slice(0, 32)}.json`)
+            ? resolve(directory, `authored-lengths-${listName(authored)}.json`)
             : undefined;
         const changed = exists(changedRoot);
         if (!changed && kept !== undefined) {

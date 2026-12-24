@@ -3,7 +3,6 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import test from "node:test";
 
 // A copy as a run lays it out: a measured browser script rewritten with its
@@ -111,9 +110,9 @@ test("the measured files' lengths are worked out once a run and read by later pr
 test("a file a tool of the command wrote to is looked at as it is now", t => {
   const { copy } = project(t);
   const cache = resolve(copy, ".supercov/evidence/compile-cache-run_test");
-  mkdirSync(cache, { recursive: true });
+  assert.equal(run(copy, ["test/read.cjs"], { SUPERCOV_COMPILE_CACHE: cache }).status, 0);
+  const [kept] = readdirSync(cache).filter((name) => name.startsWith("authored-lengths-"));
   // Kept lengths say nothing of a file written since.
-  const kept = `authored-lengths-${createHash("sha256").update(JSON.stringify(["assets/widget.js"])).digest("hex").slice(0, 32)}.json`;
   writeFileSync(resolve(cache, kept), "[]");
   const changed = "window.label = 'changed by a tool';\n";
   mkdirSync(resolve(copy, ".supercov/node_modules/.changed/assets"), { recursive: true });

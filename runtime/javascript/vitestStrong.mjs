@@ -15,8 +15,10 @@ import { appendFileSync, readFileSync, existsSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { setImmediate as scheduleTurn } from "node:timers";
 import { isMainThread } from "node:worker_threads";
-import { installCompileCache, saveCompileCache } from "./atomic.mjs";
+import { installCompileCache, saveCompileCache, ownCrypto } from "./atomic.mjs";
 import { afterAll, afterEach, beforeAll, beforeEach, inject, vi } from "vitest";
+// Before a test can replace one of its functions.
+ownCrypto();
 
 /** The test file's path from the project root, as the plan names it. */
 function thisFile(root) {

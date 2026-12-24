@@ -13,6 +13,9 @@ import { pathToFileURL } from "node:url";
 import { beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, } from "./runtime.mjs";
 import { runnerExecutionScope, stackAsWritten, writeRunnerEvidence } from "./runnerEvidence.mjs";
 import { strongJob } from "./strongJob.mjs";
+import { ownCrypto } from "./atomic.mjs";
+// Before a test can replace one of its functions.
+ownCrypto();
 
 // The installed ava package the entrypoint belongs to.
 function avaRoot(entrypoint) {

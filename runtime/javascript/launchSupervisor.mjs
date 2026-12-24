@@ -3,17 +3,14 @@ import { appendFileSync, mkdirSync, statSync } from "node:fs";
 import Module, { syncBuiltinESMExports } from "node:module";
 import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { instanceToken, ownCrypto } from "./atomic.mjs";
 // A child re-injected with the preload alone has its children's V8 coverage
 // read through the copies too: the hook patches once a process.
 import "./v8CoverageHook.cjs";
 
-// Every process of a command loads this file. Importing `node:util` as a
-// module makes each of its lazy exports, the argument parser among them, and
-// `node:crypto` loads all of Node's cryptography: about a millisecond and
-// three, for one function each.
-const require = Module.createRequire(import.meta.url);
-const { types } = require("node:util");
-const { random } = Math;
+// Imported as a module, `node:util` would make each of its lazy exports, the
+// argument parser among them, in every process.
+const { types } = Module.createRequire(import.meta.url)("node:util");
 
 // In a container Supercov's `docker` launcher mounts the run's directory
 // into, its user (root) owns what it creates there; a directory made with
@@ -62,11 +59,7 @@ function isClassConstructor(value) {
 // an append that finds the file a different size than this writer left it
 // has met a clone and rotates to a fresh file. The token mixes time in as
 // well as randomness because clones may also share their entropy state.
-function writerToken() {
-    // V8 seeds each process's `Math.random` from the system's entropy.
-    return `${Math.floor(random() * 16777216).toString(16)}${process.hrtime.bigint().toString(36).slice(-5)}`;
-}
-let executionLog = { token: writerToken(), path: undefined, size: 0 };
+let executionLog = { token: instanceToken(), path: undefined, size: 0 };
 function executionLogPath(path, token = executionLog.token) {
     const shard = (process.env["SUPERCOV_EXECUTION_LOG_SHARD"] ?? "host").replace(/[^A-Za-z0-9_.-]/g, "_");
     const suffix = `.${shard}.${process.pid}-${token}.jsonl`;
@@ -93,7 +86,7 @@ function record(value) {
                 currentSize = 0;
             }
             if (currentSize !== executionLog.size) {
-                executionLog = { token: writerToken(), path: undefined, size: 0 };
+                executionLog = { token: instanceToken(true), path: undefined, size: 0 };
                 path = executionLogPath(configuredPath);
             }
         }
@@ -116,7 +109,7 @@ function safeArgument(value) {
         return value;
     return {
         bytes: Buffer.byteLength(value),
-        sha256: require("node:crypto").createHash("sha256").update(value).digest("hex"),
+        sha256: ownCrypto().createHash("sha256").update(value).digest("hex"),
     };
 }
 function commandSummary(argv) {

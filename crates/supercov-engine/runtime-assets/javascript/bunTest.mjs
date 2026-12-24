@@ -7,6 +7,9 @@ import * as runtime from "./runtime.mjs";
 import { registrationLocation, runnerExecutionScope, runnerTestId, writeRunnerEvidence } from "./runnerEvidence.mjs";
 import { adaptRunnerEntry } from "./runnerEntry.mjs";
 import { strongJob } from "./strongJob.mjs";
+import { ownCrypto } from "./atomic.mjs";
+// Before a test can replace one of its functions.
+ownCrypto();
 
 // Bun runs no Node preload: a runner it starts is adapted here.
 await adaptRunnerEntry(process.argv[1]?.replaceAll("\\", "/") ?? "");

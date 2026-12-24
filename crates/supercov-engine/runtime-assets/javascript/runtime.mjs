@@ -1251,7 +1251,13 @@ function writeExclusiveBackgroundRecord(fs, runId, writer, initialSequence, payl
   }
   throw Object.assign(new Error("Could not allocate a collision-free Supercov background evidence record"), { code: "SUPERCOV_BACKGROUND_COLLISION_LIMIT" });
 }
-function backgroundWriterToken() {
+var systemRandom = Math.random;
+function backgroundWriterToken(clone) {
+  // V8 seeds each process's `Math.random` from the system, and Node's
+  // cryptography takes milliseconds to load. Clones of one process share that
+  // state: a remote guest, and a writer that met one, ask the system.
+  if (!clone && !process.env["SUPERCOV_EXECUTION_LOG_SHARD"])
+    return Math.floor(systemRandom() * 4294967296).toString(16);
   try {
     const getBuiltinModule = process.getBuiltinModule;
     const crypto = getBuiltinModule == null ? void 0 : getBuiltinModule("node:crypto");
@@ -1347,6 +1353,7 @@ function writeBackgroundLines(fs, runId, payload) {
     state.createdEvidenceDirectories.add(directory);
   }
   let path = state.backgroundWriters.get(runId);
+  let clone = false;
   // A pid is not an identity: pool VMs restored from one snapshot run clones
   // of this very process, same pid and same cached shard path, and their
   // appends over a shared mount tear each other's lines. The shard name gets
@@ -1361,11 +1368,12 @@ function writeBackgroundLines(fs, runId, payload) {
     if (currentSize !== (state.backgroundShardSizes.has(path) ? state.backgroundShardSizes.get(path) : -1)) {
       closeBackgroundShard(fs, path);
       path = void 0;
+      clone = true;
     }
   }
   if (!path) {
     const shard = (_a8 = process.env["SUPERCOV_EXECUTION_LOG_SHARD"]) != null ? _a8 : "process";
-    const writer = `${shard}-${process.pid}-${backgroundWriterToken()}`;
+    const writer = `${shard}-${process.pid}-${backgroundWriterToken(clone)}`;
     // A writer's records are read together, by its name: its first says it
     // records values.
     payload = JSON.stringify(valuesRecord) + "\n" + payload;
