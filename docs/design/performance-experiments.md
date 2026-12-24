@@ -58,9 +58,11 @@ Where the time goes:
 | What each kind of probe costs bytes' hottest test (one removed at a time; plain 677 ms, measured 1,089) | statements 170 ms, function entries 119, conditions 57, assertions 53; with none it runs as fast as plain | Measured |
 | Room for an edit in a file's place from the first numbering on (#872) | after an edit that adds an `if`: bytes 2,761 → 2,411 ms (`cargo llvm-cov` 2,338), ripgrep 11,075 → 7,107 (8,866), semver and serde-json unchanged | Kept |
 | One call for probes with nothing run between them: an assertion and the next statement, a condition of plain names and the statement each outcome goes to, a statement and the first in the block it opens | after an edit: bytes 3,483 → 3,336 ms on a slower machine (`cargo llvm-cov` 2,711), semver and serde-json unchanged; reports identical | Kept |
+| The hottest test on its own, one test at a time (plain, `cargo llvm-cov`, Supercov) | Intel Xeon 6975P-C: 0.77, 1.38, 1.18 s. How far each tool is from plain depends on the processor: compare them only on one machine | Measured |
+| A probe's "seen" check written as inline assembly | the test about 220 ms faster on x86, and more than that lost compiling it | Dropped |
 
 **Remaining on bytes:**
-- About 30% is one test running instrumented code in a hot loop.
+- About 30% is one test running instrumented code in a hot loop. Probes are about a fifth of its time. To profile a test binary outside a run, set `SUPERCOV_RUST_EVIDENCE_DIR`: without it every probe tries to open its record again, and the test looks three times slower than plain.
 - About 25% is compiling doctests and about 15% is linking them; plain `cargo test` does that work too.
 - Probes are already a few loads and compares.
 
