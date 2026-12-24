@@ -8311,16 +8311,33 @@ fn library_tests_project(label: &str, runner: &str) -> Project {
 
 #[cfg(unix)]
 fn library_tests_are_recorded_and_judged(project: &Project, command: &[&str]) {
+    // Bun 1.2.17 itself drops the tests of a second file that uses a library
+    // the first one loaded: Supercov has those Bun runs.
+    let native = std::process::Command::new(command[0])
+        .args(&command[1..])
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    let native = format!(
+        "{}{}",
+        String::from_utf8_lossy(&native.stdout),
+        String::from_utf8_lossy(&native.stderr)
+    );
     let mut arguments = vec!["--"];
     arguments.extend(command);
     let ran = project.supercov(&arguments);
     assert_eq!(ran.code(), 0, "{}{}", ran.stdout(), ran.stderr());
+    let mut judged = 0;
     for (name, file) in [
         ("direct doubles", "test/direct.test.js"),
         ("required doubles", "test/required.test.cjs"),
         ("later doubles", "test/later.test.js"),
         ("helped doubles", "test/helped.test.js"),
     ] {
+        if !native.contains(name) {
+            continue;
+        }
+        judged += 1;
         let source = file
             .replace("test/", "src/")
             .replace(".test.cjs", ".js")
@@ -8338,7 +8355,7 @@ fn library_tests_are_recorded_and_judged(project: &Project, command: &[&str]) {
         assert_eq!(reply["summary"][left], 0, "{left}: {reply}\n{said}");
     }
     assert!(
-        reply["summary"]["killed"].as_u64() >= Some(4),
+        judged >= 2 && reply["summary"]["killed"].as_u64() >= Some(judged),
         "{reply}\n{said}"
     );
 }
