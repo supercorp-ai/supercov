@@ -339,35 +339,49 @@ fn mutant_id(file: &str, mutant: &CandidateMutant) -> String {
     )
 }
 
+/// The mutants of the file at `path` as they are stored.
+pub(crate) fn stored(path: &str, mutants: Vec<CandidateMutant>) -> Vec<CandidateMutant> {
+    mutants
+        .into_iter()
+        .map(|mutant| {
+            let mut stored = crate::js_weak_mutation::abbreviated(&mutant).unwrap_or(mutant);
+            if stored.id == mutant_id(path, &stored) {
+                stored.id.clear();
+            }
+            for site in [&mut stored.compare, &mut stored.probe]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(local) = site
+                    .strip_prefix(path)
+                    .filter(|local| local.starts_with(':'))
+                {
+                    *site = local.to_owned();
+                }
+            }
+            stored
+        })
+        .collect()
+}
+
+/// `mutants.json` of a run that lists JavaScript's mutants alone: `files` is
+/// the members of its `files`, each file's mutants as they are [`stored`].
+pub(crate) fn javascript_list(mutant_set: Option<&str>, files: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "{{\"schemaVersion\":{MUTANTS_SCHEMA_VERSION},\"mutantSet\":{},\"files\":{{",
+        serde_json::json!(mutant_set)
+    );
+    [head.as_bytes(), files, b"}}"].concat()
+}
+
 impl From<MutantsFile> for StoredMutants {
     fn from(file: MutantsFile) -> Self {
         let files = file
             .files
             .into_iter()
             .map(|(path, mutants)| {
-                let stored = mutants
-                    .into_iter()
-                    .map(|mutant| {
-                        let mut stored =
-                            crate::js_weak_mutation::abbreviated(&mutant).unwrap_or(mutant);
-                        if stored.id == mutant_id(&path, &stored) {
-                            stored.id.clear();
-                        }
-                        for site in [&mut stored.compare, &mut stored.probe]
-                            .into_iter()
-                            .flatten()
-                        {
-                            if let Some(local) = site
-                                .strip_prefix(path.as_str())
-                                .filter(|local| local.starts_with(':'))
-                            {
-                                *site = local.to_owned();
-                            }
-                        }
-                        stored
-                    })
-                    .collect();
-                (path, stored)
+                let mutants = stored(&path, mutants);
+                (path, mutants)
             })
             .collect();
         Self {

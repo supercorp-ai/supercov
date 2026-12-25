@@ -20,10 +20,8 @@ use crate::{
     },
     evidence_archive::{EvidenceArchiveEntry, EvidenceArchiveSource, collect_sources},
     integrity::{FrontendIntegrityInputs, create_run_integrity},
-    javascript_frontend::{
-        javascript_frontend_reuse_paths, load_cached_javascript_frontend,
-        prepare_javascript_frontend, read_javascript_frontend_cache,
-    },
+    javascript_frontend::{JavascriptFrontend, kept_path},
+    js_kept::Kept,
     lifecycle::{
         ProjectLock, RunState, RunStateStatus, finalize_published_run, interrupt_run_state,
         recover_abandoned_runs, remove_stored_tree_deferred, update_run_state, write_run_state,
@@ -227,7 +225,7 @@ fn parse_records_in_order<R: Sync, T: Send>(
 
 fn javascript_archive_entries(
     mut entries: Vec<EvidenceArchiveEntry>,
-    manifest: &crate::javascript_frontend::JavascriptManifest,
+    limitations: &[String],
     run_id: &str,
     exit_code: i32,
 ) -> Result<(Vec<EvidenceArchiveEntry>, Vec<CheckedTestResult>), String> {
@@ -325,11 +323,7 @@ fn javascript_archive_entries(
             .into_iter()
             .map(|(runner, results)| javascript_runner_declaration(runner, &results))
             .collect(),
-        structural_limitations: manifest
-            .limitations
-            .iter()
-            .map(|limitation| limitation.id.clone())
-            .collect(),
+        structural_limitations: limitations.to_vec(),
     };
     entries.push(EvidenceArchiveEntry {
         path: "coverage-model.json".into(),
@@ -347,6 +341,8 @@ fn javascript_archive_entries(
 }
 
 struct RunCleanup {
+    /// What the next run takes from this one, while it is written.
+    keeping: Option<crate::threads::Thread<()>>,
     root: PathBuf,
     run_id: String,
     started_at: String,
@@ -376,6 +372,9 @@ impl RunCleanup {
 
 impl Drop for RunCleanup {
     fn drop(&mut self) {
+        if let Some(keeping) = self.keeping.take() {
+            keeping.join().unwrap_or_else(crate::threads::rethrow);
+        }
         if self.state_written && !self.terminal_recorded {
             let _ = update_run_state(
                 &self.root,
@@ -645,6 +644,7 @@ fn run_javascript(
     let lock =
         ProjectLock::acquire(&root, &run_id, &started_at).map_err(|error| error.to_string())?;
     let mut cleanup = RunCleanup {
+        keeping: None,
         root: root.clone(),
         run_id: run_id.clone(),
         started_at: started_at.clone(),
@@ -652,6 +652,13 @@ fn run_javascript(
         workspace: None,
         state_written: false,
         terminal_recorded: false,
+    };
+    // What the run before this one made of the project's files is read while
+    // this one looks which files there are.
+    let prior_workspace = cached_workspace_path(&root, cleanup.lock());
+    let kept = {
+        let path = kept_path(&prior_workspace);
+        crate::threads::spawn(move || crate::fault::aside(|| Kept::read(&path)))
     };
     // Git makes the copy's repository, and Docker's own command says where
     // its daemon listens, while the project is read and copied.
@@ -726,44 +733,15 @@ fn run_javascript(
         "javascript",
         crate::integrity::javascript_assertion_paths(&root, &project).map_err(|e| e.to_string())?,
     )?;
-    // Cache what prepare_javascript_frontend writes. A different test
-    // filter can use the same copy, but a different runner configuration
-    // or adapter can change the code even with the same source files.
-    let configs = [
-        project.playwright_config.as_deref(),
-        project.vitest_config.as_deref(),
-        project.jest_config.as_deref(),
-    ]
-    .map(|path| {
-        path.map(Path::as_os_str)
-            .map(std::ffi::OsStr::as_encoded_bytes)
-    });
-    let frontend_cache_key = crate::source_manifest::digest(&(
-        &integrity.fingerprint.combined,
-        &integrity.fingerprint.execution,
-        project.root.as_os_str().as_encoded_bytes(),
-        &project.source_files,
-        &source_roots,
-        crate::js_instrumenter::probe_options(),
-        configs,
-        project.uses_jest,
-        project.browser_runner,
-        &project.playwright_module,
-        &project.playwright_test_export,
-        &project.playwright_exports,
-    ));
-    // A copy made for some coverage kinds holds only their probes: another
-    // set instruments again. Every kind keeps the key it had.
-    let frontend_cache_key = match crate::metric_selection::selected().names() {
-        Some(names) => format!("{frontend_cache_key}:{}", names.join(",")),
-        None => frontend_cache_key,
-    };
-    let prior_workspace = cached_workspace_path(&root, cleanup.lock());
-    let reusable_frontend = read_javascript_frontend_cache(&prior_workspace, &frontend_cache_key);
-    let cached_paths = reusable_frontend
-        .as_ref()
-        .map(javascript_frontend_reuse_paths)
-        .unwrap_or_default();
+    // Two copies' runtimes in one process, where a suite runs Supercov, keep
+    // apart by this name.
+    let collector_id = format!(
+        "collector-{}",
+        crate::source_manifest::digest(&root.as_os_str().as_encoded_bytes())
+    );
+    let frontend = JavascriptFrontend::of(&project, &source_inputs.files, &collector_id)
+        .map_err(|error| error.to_string())?;
+    let placed = frontend.placed();
     let initialization_ms = elapsed_ms(initialization_started);
     // A server's plan is prepared while the workspace is copied and the
     // JavaScript instrumented: parsing a large Python tree took a third of a
@@ -797,74 +775,75 @@ fn run_javascript(
     let preparing_servers = crate::threads::spawn(prepare_servers(prepared_for.clone()));
 
     let workspace_started = Instant::now();
-    let workspace_progress = crate::progress::ProgressLine::start("preparing isolated workspace");
-    let (workspace, newest_copied) = prepare_timed_workspace(&root, cleanup.lock(), &cached_paths)
-        .map_err(|error| error.to_string())?;
-    drop(workspace_progress);
-    cleanup.set_workspace(workspace.clone());
-    // The workspace this one replaced is in the trash now.
-    crate::lifecycle::sweep_trash_in_background(&root);
-    if let Err(error) = repository.place(&workspace)
-        && std::env::var_os("SUPERCOV_DEBUG").is_some()
-    {
-        eprintln!("[supercov] the workspace has no git repository of its own: {error}");
-    }
-    let workspace_preparation_ms = elapsed_ms(workspace_started);
-    let _ = writeln!(
-        diagnostics,
-        "[supercov] instrumenting isolated workspace {}",
-        workspace.display()
-    );
-    // Build output this checkout holds and the copy starts without, where the
-    // command does not build: said before the suite runs. Said only after a
-    // failed run, it came at the end of a nine-minute suite that never had a
-    // chance.
-    let missing = missing_build_output(&root, &workspace);
-    if !project.unrun_build.is_empty() && !missing.is_empty() {
-        let _ = writeln!(
-            diagnostics,
-            "{}",
-            missing_build_output_note(&missing, &project.unrun_build, &request.command)
-        );
-    }
-    cleanup.mark_state_written();
-    // fault-site: javascript-run.run-javascript.write-run-state
-    write_run_state(
-        &root,
-        &RunState {
-            id: run_id.clone(),
-            pid: std::process::id(),
-            root: root.display().to_string(),
-            workspace: workspace.display().to_string(),
-            started_at: started_at.clone(),
-            updated_at: started_at.clone(),
-            status: RunStateStatus::Preparing,
-            signal: None,
-            error: None,
+    // What the copy gets of a source depends on its text and not on the copy,
+    // so both are made at once.
+    let (made, copied) = crate::threads::both(
+        || frontend.make(kept.join().unwrap_or_else(crate::threads::rethrow)),
+        || -> Result<_, String> {
+            let progress = crate::progress::ProgressLine::start("preparing isolated workspace");
+            let copy = prepare_timed_workspace(&root, cleanup.lock(), &placed)
+                .map_err(|error| error.to_string())?;
+            drop(progress);
+            let workspace = &copy.workspace;
+            cleanup.set_workspace(workspace.clone());
+            // The workspace this one replaced is in the trash now.
+            crate::lifecycle::sweep_trash_in_background(&root);
+            if let Err(error) = repository.place(workspace)
+                && std::env::var_os("SUPERCOV_DEBUG").is_some()
+            {
+                eprintln!("[supercov] the workspace has no git repository of its own: {error}");
+            }
+            let workspace_preparation_ms = elapsed_ms(workspace_started);
+            let _ = writeln!(
+                diagnostics,
+                "[supercov] instrumenting isolated workspace {}",
+                workspace.display()
+            );
+            // Build output this checkout holds and the copy starts without,
+            // where the command does not build: said before the suite runs.
+            // Said only after a failed run, it came at the end of a
+            // nine-minute suite that never had a chance.
+            let missing = missing_build_output(&root, workspace);
+            if !project.unrun_build.is_empty() && !missing.is_empty() {
+                let _ = writeln!(
+                    diagnostics,
+                    "{}",
+                    missing_build_output_note(&missing, &project.unrun_build, &request.command)
+                );
+            }
+            cleanup.mark_state_written();
+            // fault-site: javascript-run.run-javascript.write-run-state
+            write_run_state(
+                &root,
+                &RunState {
+                    id: run_id.clone(),
+                    pid: std::process::id(),
+                    root: root.display().to_string(),
+                    workspace: workspace.display().to_string(),
+                    started_at: started_at.clone(),
+                    updated_at: started_at.clone(),
+                    status: RunStateStatus::Preparing,
+                    signal: None,
+                    error: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            let progress = crate::progress::ProgressLine::start("instrumenting sources");
+            Ok((copy, workspace_preparation_ms, Instant::now(), progress))
         },
-    )
-    .map_err(|error| error.to_string())?;
-
-    let adapter_started = Instant::now();
-    let instrumentation_progress = crate::progress::ProgressLine::start("instrumenting sources");
-    let collector_id = format!("collector-{}", integrity.fingerprint.execution);
-    // A Dockerfile or compose file in the new copy affects how a
-    // standalone source loads the runtime. Check the same tree as a fresh build.
-    let frontend = if let Some(cache) = reusable_frontend
-        .as_ref()
-        .filter(|cache| cache.images == crate::javascript_frontend::builds_images(&workspace))
-    {
-        load_cached_javascript_frontend(&workspace, cache, newest_copied)
-    } else {
-        prepare_javascript_frontend(&workspace, &project, &collector_id, &frontend_cache_key)
-    }
-    .map_err(|error| error.to_string())?;
-    crate::workspace::hide_rewritten_files(
-        &workspace,
-        &crate::javascript_frontend::rewritten_files(&workspace),
     );
+    let (copy, workspace_preparation_ms, adapter_started, instrumentation_progress) = copied?;
+    let mut frontend = made
+        .and_then(|made| made.place(&copy))
+        .map_err(|error| error.to_string())?;
+    let workspace = copy.workspace;
     crate::workspace::keep_supercov_out_of_scans(&workspace);
     drop(instrumentation_progress);
+    cleanup.keeping = frontend.to_keep.take().map(|to_keep| {
+        let path = kept_path(&workspace);
+        // One that cannot be kept is made again.
+        crate::threads::spawn(move || crate::fault::aside(|| drop(to_keep.keep(&path))))
+    });
     let adapter_setup_ms = elapsed_ms(adapter_started);
     if let Some(detail) = crate::javascript_frontend::setup_timing_detail() {
         let _ = writeln!(diagnostics, "[supercov] {detail}");
@@ -1037,10 +1016,6 @@ fn run_javascript(
                 .join("execution.jsonl")
                 .display()
                 .to_string(),
-        ),
-        (
-            "SUPERCOV_MANIFEST".into(),
-            frontend.manifest_path.display().to_string(),
         ),
         (
             "SUPERCOV_MISSING_LOADS".into(),
@@ -1780,27 +1755,22 @@ fn run_javascript(
         .join(".supercov/work")
         .join(&run_id)
         .join("evidence.raw.gz");
-    let entries = collect_sources(&[
-        EvidenceArchiveSource::File {
-            file: frontend.manifest_path,
-            path: "manifest.json".into(),
-        },
-        EvidenceArchiveSource::Directory {
-            directory: workspace.join(".supercov/frontend-evidence"),
-            prefix: None,
-        },
-        EvidenceArchiveSource::Directory {
-            directory: evidence_directory,
-            prefix: None,
-        },
-        EvidenceArchiveSource::Directory {
-            directory: server_evidence_root.join(&run_id),
-            prefix: Some("server".into()),
-        },
-    ])
-    .map_err(|error| error.to_string())?;
+    let mut entries = frontend.evidence;
+    entries.extend(
+        collect_sources(&[
+            EvidenceArchiveSource::Directory {
+                directory: evidence_directory,
+                prefix: None,
+            },
+            EvidenceArchiveSource::Directory {
+                directory: server_evidence_root.join(&run_id),
+                prefix: Some("server".into()),
+            },
+        ])
+        .map_err(|error| error.to_string())?,
+    );
     let (mut entries, results) =
-        javascript_archive_entries(entries, &frontend.manifest, &run_id, execution.exit_code)?;
+        javascript_archive_entries(entries, &frontend.limitations, &run_id, execution.exit_code)?;
     // What a splitter balances parts by, worked out now from the results
     // parsed above, and kept with the run once it is published.
     let times = crate::coverage_report::test_times(&results);
@@ -2564,14 +2534,6 @@ mod environment_tests {
         })
     }
 
-    fn manifest() -> crate::javascript_frontend::JavascriptManifest {
-        serde_json::from_value(serde_json::json!({
-            "decisions": [], "points": [], "branches": [], "limitations": [],
-            "scope": { "version": 1, "mode": "automatic", "roots": [], "entries": [] }
-        }))
-        .unwrap()
-    }
-
     // A worker matters only to a result that observed something in it.
     #[test]
     fn a_result_that_observed_nothing_needs_no_worker() {
@@ -2611,7 +2573,8 @@ mod environment_tests {
                 contents: b"x".to_vec(),
             },
         ];
-        let (entries, _) = javascript_archive_entries(entries, &manifest(), "run_1", 0).unwrap();
+        let limitations = ["a-source-not-parsed".to_owned()];
+        let (entries, _) = javascript_archive_entries(entries, &limitations, "run_1", 0).unwrap();
         let declaration: supercov_contracts::FrontendRunDeclaration = serde_json::from_slice(
             &entries
                 .iter()
@@ -2628,6 +2591,7 @@ mod environment_tests {
                 .collect::<Vec<_>>(),
             ["jest", "node:test"]
         );
+        assert_eq!(declaration.structural_limitations, limitations);
     }
 
     #[test]
@@ -3096,7 +3060,8 @@ mod tests {
     }
 
     /// A run that stops between writing its state and finishing is marked
-    /// failed, in words about the run it was, and releases its lock.
+    /// failed, in words about the run it was, and releases its lock, once
+    /// what it keeps for the next one is written.
     #[test]
     fn a_run_that_stops_early_is_marked_failed_as_itself() {
         let root = std::env::temp_dir().join(format!(
@@ -3123,7 +3088,16 @@ mod tests {
             },
         )
         .unwrap();
+        let kept = root.join("kept");
+        let keeping = {
+            let kept = kept.clone();
+            crate::threads::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::fs::write(kept, "").unwrap();
+            })
+        };
         let mut cleanup = RunCleanup {
+            keeping: Some(keeping),
             root: root.to_path_buf(),
             run_id: "run-early".into(),
             started_at,
@@ -3134,6 +3108,7 @@ mod tests {
         };
         cleanup.mark_state_written();
         drop(cleanup);
+        assert!(kept.exists());
         let state: serde_json::Value = serde_json::from_slice(
             &std::fs::read(root.join(".supercov/work/run-early/state.json")).unwrap(),
         )
@@ -3297,18 +3272,12 @@ mod tests {
 
     #[test]
     fn javascript_archive_entries_are_read_or_refused_by_name() {
-        let manifest: crate::javascript_frontend::JavascriptManifest =
-            serde_json::from_value(serde_json::json!({
-                "decisions": [], "points": [], "branches": [], "limitations": [],
-                "scope": {"version": 1, "mode": "automatic", "roots": [], "entries": []}
-            }))
-            .unwrap();
         let entry = |path: &str, contents: &[u8]| EvidenceArchiveEntry {
             path: path.into(),
             contents: contents.to_vec(),
         };
         let read = |entries: Vec<EvidenceArchiveEntry>, exit: i32| {
-            javascript_archive_entries(entries, &manifest, "run", exit).map(|(entries, _)| entries)
+            javascript_archive_entries(entries, &[], "run", exit).map(|(entries, _)| entries)
         };
         let good =
             serde_json::to_vec(&result(Some("a"), Some(0), Some(("w1", "a", 0)), true)).unwrap();

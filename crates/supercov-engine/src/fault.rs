@@ -248,14 +248,15 @@ pub fn during<R>(faults: &str, body: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Whether [`during`] named faults for this thread. It does then itself what
-/// it would share with others, whose calls the faults would not count.
-pub(crate) fn on_this_thread() -> bool {
+/// Whether a fault is set, for this thread or for the process. What several
+/// threads would share is then done by one, a thing after another: the faults
+/// of [`during`] count its calls alone, and the Nth is the same one each time.
+pub(crate) fn in_turn() -> bool {
     #[cfg(any(test, debug_assertions))]
-    let named = DURING.with(|during| !during.borrow().is_empty());
+    let set = DURING.with(|during| !during.borrow().is_empty()) || !FAULTS.is_empty();
     #[cfg(not(any(test, debug_assertions)))]
-    let named = false;
-    named
+    let set = false;
+    set
 }
 
 /// When the call at `site` fails this time, the errno the test chose for

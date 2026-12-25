@@ -13,13 +13,13 @@ function project(t) {
   cpSync(resolve(import.meta.dirname, "../../runtime/javascript"), preload, { recursive: true });
   const files = [];
   const write = (file, source) => {
-    files.push({ path: file });
+    if (/\.m?ts$/.test(file)) files.push(file);
     writeFileSync(resolve(root, file), source);
   };
   mkdirSync(resolve(root, "test"));
   write("package.json", '{"type":"module"}');
   const run = (mode, flags = []) => {
-    writeFileSync(resolve(root, ".supercov/frontend-cache.json"), JSON.stringify({ artifacts: files }));
+    writeFileSync(resolve(preload, "typescript-sources.json"), JSON.stringify(files));
     const args = ["--experimental-" + mode + "-types", ...flags, "--test", "--test-concurrency=1"];
     const env = {
       ...process.env,

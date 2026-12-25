@@ -862,6 +862,9 @@ pub(crate) fn ignored_by_enclosing_repository(root: &Path) -> bool {
 /// instrumented it. Only the project's `.gitignore` files are read, and only
 /// inside a git repository; a user's global excludes and `.git/info/exclude`
 /// differ between machines, and a run must count the same files on each.
+///
+/// Nor is what a Python virtual environment holds, as Django's own scripts:
+/// the copy a run measures has the environment as a link to the project's.
 fn files_under(
     root: &Path,
     directory: &Path,
@@ -887,6 +890,7 @@ fn files_under(
                     !generated_directory(name)
                         && !owned_workspace_store(entry.path())
                         && !nested_checkout(entry.path())
+                        && !entry.path().join("pyvenv.cfg").is_file()
                         && !root_tool_directory(&project, entry.path())
                 })
         })

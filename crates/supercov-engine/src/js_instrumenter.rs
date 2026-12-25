@@ -3844,17 +3844,16 @@ thread_local! {
     pub(crate) static STRONG_FILES_FOR_TEST: std::cell::RefCell<Option<std::collections::HashSet<String>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The probe and strong switches, for the frontend cache key:
-/// instrumentation cached with the probes off must not be reused once they
-/// are on, or the reverse, and a strong copy is never a measured one, nor
-/// one that switched other files.
-pub(crate) fn probe_options() -> (bool, bool, Option<Vec<String>>) {
-    let files = strong_enabled().then(strong_files).flatten().map(|files| {
-        let mut files = files.iter().cloned().collect::<Vec<_>>();
-        files.sort();
-        files
-    });
-    (mutants_enabled(), strong_enabled(), files)
+/// The probe and strong switches, for what is kept of a run's sources: those
+/// instrumented with the probes off are of no use once they are on, or the
+/// reverse, and a strong copy is never a measured one.
+pub(crate) fn probe_options() -> (bool, bool) {
+    (mutants_enabled(), strong_enabled())
+}
+
+/// Whether this is a strong pass, and `file` one it writes switches into.
+pub(crate) fn is_switched(file: &str) -> bool {
+    strong_enabled() && strong_files().is_none_or(|files| files.contains(file))
 }
 
 /// The files a strong pass writes switches into, set by the engine for
@@ -7075,7 +7074,7 @@ fn instrument_strong<'a>(
 ) -> Result<CandidateOutput, CandidateError> {
     // A file with no mutant to run in this pass runs as written: a strong
     // build of a large app instruments the few files the pass needs.
-    if strong_files().is_some_and(|files| !files.contains(file)) {
+    if !is_switched(file) {
         return Ok(written_as_is(source, file, Vec::new()));
     }
     let semantics = file_semantics(program);
@@ -19330,7 +19329,7 @@ export function shapes(n: number): unknown {
     }
 
     #[test]
-    fn the_cache_key_follows_the_probe_switch() {
+    fn what_is_kept_of_the_sources_follows_the_probe_switches() {
         MUTANTS_FOR_TEST.with(|flag| flag.set(Some(true)));
         let on = probe_options();
         MUTANTS_FOR_TEST.with(|flag| flag.set(Some(false)));
@@ -19339,16 +19338,18 @@ export function shapes(n: number): unknown {
         let strong = probe_options();
         STRONG_FOR_TEST.with(|flag| flag.set(None));
         MUTANTS_FOR_TEST.with(|flag| flag.set(None));
-        assert_eq!(on, (true, false, None));
-        assert_eq!(off, (false, false, None));
-        assert_ne!(strong, off);
-        // A strong copy that switches other files is another copy.
+        assert_eq!([on, off], [(true, false), (false, false)]);
+        assert!(strong.1);
+        // A strong pass switches the files it was given, or every one.
+        assert!(!is_switched("a.js"));
         STRONG_FOR_TEST.with(|flag| flag.set(Some(true)));
+        let every = is_switched("a.js");
         STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = Some(["a.js".to_owned()].into()));
-        let some = probe_options();
+        let named = ["a.js", "b.js"].map(is_switched);
         STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = None);
         STRONG_FOR_TEST.with(|flag| flag.set(None));
-        assert_eq!(some.2, Some(vec!["a.js".to_owned()]));
+        assert!(every);
+        assert_eq!(named, [true, false]);
     }
 
     /// `SUPERCOV_MUTANTS=0` turns the probes and the mutants off; they are

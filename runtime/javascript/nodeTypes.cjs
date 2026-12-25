@@ -85,12 +85,8 @@ function prepare() {
     if (process.argv.length === 2 && /\.m?ts$/.test(process.argv[1]) && !/[?*{\[]/.test(process.argv[1]))
         return;
     const root = resolve(__dirname, "../..");
-    const { artifacts } = JSON.parse(readFileSync(resolve(__dirname, "../frontend-cache.json"), "utf8"));
-    const files = artifacts.map(entry => entry.path).filter(file =>
-        /\.m?ts$/.test(file) && !/\.d\.m?ts$/.test(file) &&
-        !/(^|\/)(?:node_modules|\.supercov|\.\.)(\/|$)/.test(file));
-    if (files.length < 3 || files.length > 256)
-        return;
+    // Missing where they are too few or too many for this.
+    const files = JSON.parse(readFileSync(resolve(__dirname, "typescript-sources.json"), "utf8"));
     mkdirSync(directory, { recursive: true });
     let remaining = 4 * 1024 * 1024;
     const translations = [];
@@ -128,7 +124,7 @@ exports.forWorker = function (options) {
                 prepared = prepare() ?? null;
         }
         catch {
-            // A missing manifest or unavailable scratch directory is a miss.
+            // A missing list or unavailable scratch directory is a miss.
         }
     }
     if (prepared)

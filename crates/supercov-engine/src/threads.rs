@@ -126,6 +126,9 @@ pub fn run_workers(workers: usize, work: impl Fn() + Sync) {
 /// What `beside` and `work` return, `beside` on a thread of its own: two
 /// programs started together take the longer one's time.
 pub fn both<A: Send, B>(beside: impl FnOnce() -> A + Send, work: impl FnOnce() -> B) -> (A, B) {
+    if crate::fault::in_turn() {
+        return (beside(), work());
+    }
     std::thread::scope(|scope| {
         let beside = spawn_scoped(scope, beside);
         let worked = work();
@@ -196,7 +199,7 @@ pub(crate) fn parallel_map_up_to<'a, T: Sync, R: Send>(
         .map_or(1, std::num::NonZeroUsize::get)
         .min(items.len())
         .min(limit);
-    if threads <= 1 || crate::fault::on_this_thread() {
+    if threads <= 1 || crate::fault::in_turn() {
         return items.iter().map(work).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -269,6 +272,21 @@ mod tests {
         assert!(format!("{held:?}").starts_with("Thread("));
         drop(held);
         drop(release);
+    }
+
+    /// With a fault set, what threads would share is done in turn, on this
+    /// one: the fault's Nth call is then the same one each time.
+    #[test]
+    fn a_fault_set_makes_threads_work_in_turn() {
+        let here = || std::thread::current().id();
+        let apart = super::both(here, here);
+        assert!(apart.0 != apart.1 && apart.1 == here());
+        let items = [(); 200];
+        let threads = |_: &()| here();
+        crate::fault::during("elsewhere", || {
+            assert_eq!(super::both(here, here), (here(), here()));
+            assert_eq!(super::parallel_map(&items, threads), [here(); 200]);
+        });
     }
 
     #[test]
