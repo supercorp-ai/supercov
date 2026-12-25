@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import Module from "node:module";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -20,6 +20,7 @@ import {
   wrapCapabilityObject,
   wrapImportedCapability,
 } from "../../runtime/javascript/launchSupervisor.cjs";
+import { journalEvents } from "./fixtures/attempt-events.mjs";
 
 test("a test is in the file that led to it, past a library, a helper and the module loader", () => {
   const original = Error.prepareStackTrace;
@@ -613,9 +614,7 @@ test("a background writer that meets a clone of itself moves to a fresh shard", 
     const directory = resolve(root, "run-clone", "background");
     const files = readdirSync(directory).sort();
     assert.equal(files.length, 2, `expected a second shard after the clone, saw ${files}`);
-    const shards = files.map((file) =>
-      readFileSync(resolve(directory, file), "utf8").trim().split("\n").map((line) => JSON.parse(line)),
-    );
+    const shards = files.map((file) => journalEvents(resolve(directory, file)));
     // Each shard is a writer of its own, and says first that it records
     // values; the clone's line is not that writer's first.
     assert.ok(shards.every((records) => records[0].type === "values"), JSON.stringify(shards));
@@ -656,10 +655,7 @@ test("background evidence is on disk once its turn ends, before an uncatchable p
     const directory = resolve(root, "run-kill-safe", "background");
     const files = readdirSync(directory);
     assert.equal(files.length, 1);
-    const records = readFileSync(resolve(directory, files[0]), "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
+    const records = journalEvents(resolve(directory, files[0]));
     assert.deepEqual(records.map((record) => record.type), ["values", "hit"]);
     assert.equal(records[1].id, "kill-safe-hit");
   } finally {
@@ -718,9 +714,7 @@ test("background records are written once per turn through one open shard", () =
     assert.equal(calls.appendFileSync, undefined, child.stdout);
     assert.equal(calls.writeSync, 9, child.stdout);
     const directory = resolve(root, "run-descriptor", "background");
-    const records = readdirSync(directory).flatMap((file) =>
-      readFileSync(resolve(directory, file), "utf8").trim().split("\n").map((line) => JSON.parse(line)),
-    );
+    const records = readdirSync(directory).flatMap((file) => journalEvents(resolve(directory, file)));
     // The writer's first record says it records values.
     assert.equal(records[0].type, "values");
     const ids = records.slice(1).map((record) => record.id);
@@ -794,25 +788,12 @@ test("a loopback request that loses its carrier is retained as background eviden
     assert.equal(child.status, 0, child.stderr);
     const runDirectory = resolve(root, "run-loopback");
     const backgroundDirectory = resolve(runDirectory, "background");
-    const background = readdirSync(backgroundDirectory).flatMap((file) =>
-      readFileSync(resolve(backgroundDirectory, file), "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line)),
-    );
+    const background = readdirSync(backgroundDirectory).flatMap((file) => journalEvents(resolve(backgroundDirectory, file)));
     assert.ok(background.some((record) => record.id === "inner-background-hit"));
     const attemptsDirectory = resolve(runDirectory, "attempts");
     const scoped = readdirSync(attemptsDirectory)
       .filter((file) => file.endsWith(".jsonl"))
-      .flatMap((file) =>
-        readFileSync(
-          resolve(attemptsDirectory, file),
-          "utf8",
-        )
-          .trim()
-          .split("\n")
-          .map((line) => JSON.parse(line)),
-      );
+      .flatMap((file) => journalEvents(resolve(attemptsDirectory, file)));
     assert.ok(scoped.some((record) => record.id === "outer-scoped-hit"));
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -909,12 +890,7 @@ test("work a request leaves running after its answer is no test's, and runs the 
     const records = (directory) =>
       readdirSync(directory)
         .filter((file) => file.endsWith(".jsonl"))
-        .flatMap((file) =>
-          readFileSync(resolve(directory, file), "utf8")
-            .trim()
-            .split("\n")
-            .map((line) => JSON.parse(line)),
-        );
+        .flatMap((file) => journalEvents(resolve(directory, file)));
     const runDirectory = resolve(root, "run-after-answer");
     const scoped = records(resolve(runDirectory, "attempts"));
     assert.ok(scoped.some((record) => record.id === "in-request"), JSON.stringify(scoped));
@@ -1268,6 +1244,14 @@ test("assertion callee binding preserves receivers, await order and synchronous 
   assert.deepEqual(phases.map(p => [p.source, p.status]), [['test.js:1:1', 'passed'], ['test.js:2:1', 'failed']], 'rejected arguments do not create an assertion occurrence');
 });
 
+// The runtime of a process whose evidence is its snapshot, as a page's or a
+// Vitest worker's is.
+async function snapshotRuntime() {
+  const runtime = await import("../../runtime/javascript/runtime.mjs");
+  runtime.enableRuntimeSnapshotEvidence();
+  return runtime;
+}
+
 // A module as the instrumenter registers it: the key of its table of ids, how
 // many points it numbers, and the places that repeat an earlier id. The table
 // stays here, as the manifest keeps it, and a snapshot's names are read back
@@ -1324,9 +1308,7 @@ function resolvedSnapshot(snapshot) {
 }
 
 test("a default records whether it was taken or a value was provided, per slot", async () => {
-  const { registerProbeV2, defaultSelectedV2, defaultEnteredV2, resetCoverage, coverageSnapshot } = await import(
-    "../../runtime/javascript/runtime.mjs"
-  );
+  const { registerProbeV2, defaultSelectedV2, defaultEnteredV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
   const file = registerProbeV2(probeDefinition({
     file: "src/cache.js",
     pointIds: ["statement", "ttl:default", "ttl:provided", "cb:default", "cb:provided"],
@@ -1359,9 +1341,7 @@ test("a default records whether it was taken or a value was provided, per slot",
 });
 
 test("V2 selections and optional chains record what their frame-based forms recorded", async () => {
-  const { registerProbeV2, selectShortV2, selectRightV2, optionalSelectV2, optionalCallEndV2, resetCoverage, coverageSnapshot } = await import(
-    "../../runtime/javascript/runtime.mjs"
-  );
+  const { registerProbeV2, selectShortV2, selectRightV2, optionalSelectV2, optionalCallEndV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
   // One selection (points 0-3: short falsy, short truthy, right falsy, right
   // truthy), one optional member (4-5) and one optional call (6-7).
   const file = registerProbeV2(probeDefinition({
@@ -1396,9 +1376,7 @@ test("V2 selections and optional chains record what their frame-based forms reco
 });
 
 test("a nested selection's leaves record every selection their value decides", async () => {
-  const { registerProbeV2, selectPathV2, selectRightV2, resetCoverage, coverageSnapshot } = await import(
-    "../../runtime/javascript/runtime.mjs"
-  );
+  const { registerProbeV2, selectPathV2, selectRightV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
   // `(a && b) || c`: the `||` is points 0-3, the `&&` points 4-7. A step is
   // `first * 4 + code`: 3 on a right side, the operator's kind on a left one.
   const file = registerProbeV2(probeDefinition({
@@ -1429,9 +1407,7 @@ test("a nested selection's leaves record every selection their value decides", a
 });
 
 test("a tree recorded around itself records what a call around each leaf did", async () => {
-  const { registerProbeV2, selectPathV2, selectRightV2, selectShortV2, selectEnd2V2, selectEndV2, selectNextV2, resetCoverage, coverageSnapshot } = await import(
-    "../../runtime/javascript/runtime.mjs"
-  );
+  const { registerProbeV2, selectPathV2, selectRightV2, selectShortV2, selectEnd2V2, selectEndV2, selectNextV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
   // `(a && b) || c` again, and `a ?? b`, points 8-11. The leaves are the
   // program's own expressions in a comma that names them in a frame; the
   // call around the tree records for the leaf that produced its value, and
@@ -1480,9 +1456,7 @@ test("a tree recorded around itself records what a call around each leaf did", a
 });
 
 test("V2 logical assignments record the outcomes their frame-based form recorded", async () => {
-  const { registerProbeV2, selectRightV2, selectNamedRightV2, selectAssignEndV2, resetCoverage, coverageSnapshot } = await import(
-    "../../runtime/javascript/runtime.mjs"
-  );
+  const { registerProbeV2, selectRightV2, selectNamedRightV2, selectAssignEndV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
   const file = registerProbeV2(probeDefinition({
     file: "src/fill.js",
     pointIds: ["fill:short", "fill:short", "fill:right", "fill:right"],
@@ -1512,9 +1486,7 @@ test("V2 logical assignments record the outcomes their frame-based form recorded
 });
 
 test("a rendered JSX expression records its own evaluation and passes the value through", async () => {
-  const { registerProbeV2, renderedValueV2, resetCoverage, coverageSnapshot } = await import(
-    "../../runtime/javascript/runtime.mjs"
-  );
+  const { registerProbeV2, renderedValueV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
   const file = registerProbeV2(probeDefinition({
     file: "src/button.tsx",
     pointIds: ["attribute", "child"],
@@ -1539,49 +1511,95 @@ test("a rendered JSX expression records its own evaluation and passes the value 
 // wherever instrumented code can run -- after registration, after a reset,
 // inside a request's carrier -- so every probe still takes the slow path and
 // works out its own context, and each request's scope still gets its hit.
-test("without an async hook a probe's epoch is NaN, so each request works out its own context", () => {
+for (const kind of ["records", "a snapshot"]) {
+  test(`without an async hook a probe's epoch is NaN, so each request works out its own context (${kind})`, () => {
+    const root = mkdtempSync(resolve(tmpdir(), "supercov-no-hook-"));
+    const runtimeUrl = new URL("../../runtime/javascript/runtime.mjs", import.meta.url).href;
+    const script = `
+      const real = process.getBuiltinModule;
+      process.getBuiltinModule = (name) => name === "node:async_hooks"
+        ? { AsyncLocalStorage: real("node:async_hooks").AsyncLocalStorage }
+        : real(name);
+      const runtime = await import(${JSON.stringify(runtimeUrl)});
+      if (${kind === "a snapshot"}) runtime.enableRuntimeSnapshotEvidence();
+      const file = runtime.registerProbeV2({
+        file: "src/served.js", key: "served", points: 1, decisionWidths: [], pointAliases: [], decisionAliases: [],
+      });
+      const seen = [];
+      const look = (where) => seen.push([where, file.clock.fast, Number.isNaN(file.clock.e)]);
+      look("registered");
+      runtime.resetCoverage("no-hook");
+      look("reset");
+      const probe = () => file.hitEpochs[0] === file.clock.e || runtime.coverageHitV2(file, 0);
+      const scope = (testId) => ({ version: 1, runId: "run", workerId: "w", testId, testKey: testId, retry: 0, attemptId: testId + "-0" });
+      let slowPaths = 0;
+      const counted = () => { slowPaths += 1; };
+      for (const testId of ["first", "second"]) {
+        runtime.withCoverageCarrier({ scope: scope(testId), phaseId: testId + "-phase" }, () => {
+          look("carrier " + testId);
+          if (!(file.hitEpochs[0] === file.clock.e)) counted();
+          probe();
+          if (!(file.hitEpochs[0] === file.clock.e)) counted();
+          probe();
+        });
+      }
+      look("after");
+      console.log(JSON.stringify({ seen, slowPaths, hits: runtime.coverageSnapshot().hits.length }));
+    `;
+    try {
+      const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+        encoding: "utf8", timeout: 15000, env: { ...process.env, SUPERCOV_SERVER_EVIDENCE_ROOT: root },
+      });
+      assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+      const { seen, slowPaths, hits } = JSON.parse(ran.stdout.trim().split("\n").at(-1));
+      for (const [where, fast, isNaN] of seen) {
+        assert.equal(fast, false, where);
+        assert.equal(isNaN, true, where);
+      }
+      // Every probe went to the runtime, as with the `fast` check: none was
+      // taken for already seen in another request's context.
+      assert.equal(slowPaths, 4);
+      const attempts = resolve(root, "run", "attempts");
+      if (kind === "a snapshot") {
+        assert.equal(hits, 1);
+        assert.equal(existsSync(attempts), false);
+      } else {
+        assert.equal(hits, 0);
+        for (const testId of ["first", "second"]) {
+          assert.deepEqual(
+            journalEvents(resolve(attempts, `${testId}-0.jsonl`)).map(({ type, id, phaseId }) => [type, id, phaseId]),
+            [["values", undefined, undefined], ["hit", "~pserved.0", `${testId}-phase`]],
+          );
+        }
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+// A bundler gives a page a `process` of its own, some with a version of Node.
+// Nothing there can write a file: what a page reaches is read from it.
+test("a page whose `process` names a version of Node keeps what it reaches", () => {
   const runtimeUrl = new URL("../../runtime/javascript/runtime.mjs", import.meta.url).href;
   const script = `
-    const real = process.getBuiltinModule;
-    process.getBuiltinModule = (name) => name === "node:async_hooks"
-      ? { AsyncLocalStorage: real("node:async_hooks").AsyncLocalStorage }
-      : real(name);
+    Object.defineProperty(globalThis, "process", { configurable: true, value: { versions: { node: "16.0.0" }, env: { SUPERCOV_RUN_ID: "run" } } });
     const runtime = await import(${JSON.stringify(runtimeUrl)});
-    const file = runtime.registerProbeV2({
-      file: "src/served.js", key: "served", points: 1, decisionWidths: [], pointAliases: [], decisionAliases: [],
-    });
-    const seen = [];
-    const look = (where) => seen.push([where, file.clock.fast, Number.isNaN(file.clock.e)]);
-    look("registered");
-    runtime.resetCoverage("no-hook");
-    look("reset");
-    const probe = () => file.hitEpochs[0] === file.clock.e || runtime.coverageHitV2(file, 0);
-    const scope = (testId) => ({ version: 1, runId: "run", workerId: "w", testId, testKey: testId, retry: 0, attemptId: testId + "-0" });
-    let slowPaths = 0;
-    const counted = () => { slowPaths += 1; };
-    for (const testId of ["first", "second"]) {
-      runtime.withCoverageCarrier({ scope: scope(testId), phaseId: testId + "-phase" }, () => {
-        look("carrier " + testId);
-        if (!(file.hitEpochs[0] === file.clock.e)) counted();
-        probe();
-        if (!(file.hitEpochs[0] === file.clock.e)) counted();
-        probe();
-      });
-    }
-    look("after");
-    console.log(JSON.stringify({ seen, slowPaths, hits: runtime.coverageSnapshot().hits.length }));
+    const file = runtime.registerProbeV2({ key: "page", points: 2, decisionWidths: [1] });
+    file.hit(1);
+    file.end(0, 2, true);
+    runtime.compareV2("site", 1, 2, 0);
+    const { hits, decisions, comparisons, events } = runtime.coverageSnapshot();
+    console.log(JSON.stringify({ hits, decisions, comparisons, where: events.map(({ environment }) => environment) }));
   `;
   const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
   assert.equal(ran.status, 0, ran.stdout + ran.stderr);
-  const { seen, slowPaths, hits } = JSON.parse(ran.stdout.trim().split("\n").at(-1));
-  for (const [where, fast, isNaN] of seen) {
-    assert.equal(fast, false, where);
-    assert.equal(isNaN, true, where);
-  }
-  // Every probe went to the runtime, as with the `fast` check: none was
-  // taken for already seen in another request's context.
-  assert.equal(slowPaths, 4);
-  assert.equal(hits, 1);
+  assert.deepEqual(JSON.parse(ran.stdout.trim().split("\n").at(-1)), {
+    hits: ["~ppage.1"],
+    decisions: [{ id: "~dpage.0", vectors: [{ values: [true], outcome: true }] }],
+    comparisons: [{ id: "site", outcomes: ["lt"] }],
+    where: ["browser", "browser"],
+  });
 });
 
 // Bun makes async hooks it never calls: the epoch is worked out where it is
@@ -1650,9 +1668,10 @@ for (const host of ["Bun", "a host whose hooks are never called"]) {
 }
 
 // Vitest evaluates a module again for every test file, and each evaluation
-// registers its file anew. The runtime keeps no evaluation alive once no
-// module holds its file, and the epochs' wrap still clears every live file.
-test("a registered file no module holds is collected, and the epochs' wrap clears the live ones", () => {
+// registers its file anew. The runtime keeps the module once, whatever its
+// evaluations, and none of those alive once no module holds its file; and the
+// epochs' wrap clears what it keeps.
+test("a registered file no module holds is collected, and the epochs' wrap clears each module's", () => {
   const runtimeUrl = new URL("../../runtime/javascript/runtime.mjs", import.meta.url).href;
   const script = `
     const runtime = await import(${JSON.stringify(runtimeUrl)});
@@ -1664,32 +1683,33 @@ test("a registered file no module holds is collected, and the epochs' wrap clear
       registry.register(runtime.registerProbeV2(definition("dropped")), index);
     const live = runtime.registerProbeV2(definition("live"));
     runtime.resetCoverage("wrap");
-    live.hitEpochs[0] === live.clock.e || live.hit(0);
-    const before = live.hitEpochs[0];
+    const reach = () => { live.hit(0); live.end(0, 2, true); };
+    const epochs = () => [live.hitEpochs[0], live.module.pointEpochs[0], Math.max(...live.module.vectorEpochs)];
+    reach();
+    const before = epochs();
     for (let round = 0; round < 20 && collected.size < evaluations; round += 1) {
       globalThis.gc();
       await new Promise((done) => setTimeout(done, 10));
     }
     const state = globalThis.__SUPERCOV_MCDC_STATES__.values().next().value;
-    // The next registration sweeps.
-    state.probeV2FilesSweepAt = 0;
-    const later = runtime.registerProbeV2(definition("later"));
-    const held = [...state.probeV2Files].map((entry) => entry.deref()?.key);
     state.probeV2NextEpoch = 4294967294;
     runtime.resetCoverage("past the wrap");
-    console.log(JSON.stringify({ collected: collected.size, held, before, after: live.hitEpochs[0], epoch: live.clock.e, later: later.key }));
+    const after = epochs();
+    reach();
+    console.log(JSON.stringify({ collected: collected.size, kept: [...state.modules.keys()], before, after, epoch: live.clock.e, again: epochs() }));
   `;
   const ran = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], { encoding: "utf8", timeout: 30000 });
   assert.equal(ran.status, 0, ran.stdout + ran.stderr);
-  const { collected, held, before, after, epoch } = JSON.parse(ran.stdout.trim().split("\n").at(-1));
+  const { collected, kept, before, after, epoch, again } = JSON.parse(ran.stdout.trim().split("\n").at(-1));
   assert.equal(collected, 5000);
-  // A sweep keeps the files modules still hold, and no other.
-  assert.deepEqual(held.sort(), ["later", "live"]);
-  assert.ok(before > 0);
-  // The wrap cleared the live file's epochs, and the next context is the
-  // first epoch again.
-  assert.equal(after, 0);
+  assert.deepEqual(kept.sort(), ["dropped", "live"]);
+  assert.ok(before[0] > 0);
+  assert.deepEqual(before, before.map(() => before[0]));
+  // The wrap cleared the module's epochs, and the next context is the first
+  // epoch again.
+  assert.deepEqual(after, [0, 0, 0]);
   assert.equal(epoch, 1);
+  assert.deepEqual(again, [1, 1, 1]);
 });
 
 test("Vitest strong workers reuse compiled code while evaluating each copy in isolation", () => {
@@ -1770,7 +1790,7 @@ test("a worker compiles instrumented modules from the code the worker before it 
 });
 
 test("every and some that stop at the first of several elements are decided by a pure callback's copy", async () => {
-  const { methodV2, resetCoverage, coverageSnapshot } = await import("../../runtime/javascript/runtime.mjs");
+  const { methodV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
   resetCoverage("pure-callbacks");
   const outcomes = () =>
     Object.fromEntries((coverageSnapshot().comparisons ?? []).map(({ id, outcomes }) => [id, [...outcomes].sort()]));
@@ -1798,9 +1818,7 @@ test("every and some that stop at the first of several elements are decided by a
 });
 
 test("the mutants' probes record whether Stryker's replacement would differ, running the program's code once", async () => {
-  const { arithV2, assignV2, methodV2, valueV2, resetCoverage, coverageSnapshot } = await import(
-    "../../runtime/javascript/runtime.mjs"
-  );
+  const { arithV2, assignV2, methodV2, valueV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
   resetCoverage("infection-probes");
   const outcomes = () =>
     Object.fromEntries((coverageSnapshot().comparisons ?? []).map(({ id, outcomes }) => [id, [...outcomes].sort()]));
@@ -2174,7 +2192,7 @@ test("a process writing records writes each value its probes see once per contex
            });
          }
          await new Promise((done) => setImmediate(done));
-         // A snapshot keeps its values itself: nothing more is written.
+         // From here on its values are in its snapshot: nothing more is written.
          runtime.enableRuntimeSnapshotEvidence();
          runtime.compareV2("src/a.js:1:1", 3, 2, 0);
          process.stdout.write(JSON.stringify(runtime.coverageSnapshot().comparisons));`,
@@ -2186,15 +2204,12 @@ test("a process writing records writes each value its probes see once per contex
       },
     );
     assert.equal(child.status, 0, child.stderr);
-    assert.deepEqual(JSON.parse(child.stdout), [
-      { id: "src/a.js:1:1", outcomes: ["lt", "eq", "gt"] },
-      { id: "src/a.js:2:1-2:6#arith", outcomes: ["same"] },
-    ]);
+    assert.deepEqual(JSON.parse(child.stdout), [{ id: "src/a.js:1:1", outcomes: ["gt"] }]);
     const read = (directory) =>
       readdirSync(directory)
         .filter((file) => file.endsWith(".jsonl"))
         .sort()
-        .map((file) => readFileSync(resolve(directory, file), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
+        .map((file) => journalEvents(resolve(directory, file)));
     const values = (records) =>
       records
         .filter((record) => record.type !== "hit")
@@ -2206,7 +2221,7 @@ test("a process writing records writes each value its probes see once per contex
     for (const records of attempts) {
       // The note comes first, and names the attempt the lines after it are.
       assert.equal(records[0].type, "values");
-      assert.equal(records.filter((record) => record.scope).length, 1);
+      assert.ok(records.every((record) => record.scope.attemptId === records[0].scope.attemptId));
       assert.deepEqual(values(records), [
         "values",
         "comparison src/a.js:1:1 lt",
@@ -2290,10 +2305,11 @@ test("a forked worker publishes scoped evidence before sending its reply", () =>
   const root = mkdtempSync(resolve(tmpdir(), "supercov-ipc-"));
   const runtime = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href;
   const transport = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/transport.cjs")).href;
+  const fixture = pathToFileURL(resolve(import.meta.dirname, "fixtures/attempt-events.mjs")).href;
   try {
     const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
       import assert from "node:assert/strict";
-      import { readFileSync } from "node:fs";
+      import { journalEvents } from ${JSON.stringify(fixture)};
       import { serverEvidencePath } from ${JSON.stringify(transport)};
       const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
       const path = serverEvidencePath(scope);
@@ -2305,8 +2321,7 @@ test("a forked worker publishes scoped evidence before sending its reply", () =>
         assert.equal(this, process);
         assert.equal(message, reply);
         assert.equal(done, callback);
-        const records = readFileSync(path, "utf8").trim().split("\\n").map(line => JSON.parse(line));
-        const hits = records.filter(record => record.type === "hit");
+        const hits = journalEvents(path).filter(record => record.type === "hit");
         assert.deepEqual(hits.map(record => [record.id, record.phaseId]), [["double", "t-0:phase:0"]]);
         return false;
       };

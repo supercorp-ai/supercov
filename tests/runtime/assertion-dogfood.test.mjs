@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { attemptEvents, writtenEvents } from './fixtures/attempt-events.mjs';
+import { attemptEvents, journalEvents } from './fixtures/attempt-events.mjs';
 import { inferTestProvenance } from '../../runtime/javascript/provenance.cjs';
 
 test('async connection ownership, shared HTTP requests and teardown keep exact attempts', t => {
@@ -58,7 +58,7 @@ test('async connection ownership, shared HTTP requests and teardown keep exact a
     test('todo declaration', { todo: true }, () => assert.equal(1, 1));
   `;
   const env = { ...process.env, SUPERCOV_RUN_ID: 'dogfood', SUPERCOV_EVIDENCE_DIR: directory,
-    SUPERCOV_SERVER_EVIDENCE_DIR: resolve(directory, 'server') };
+    SUPERCOV_SERVER_EVIDENCE_ROOT: resolve(directory, 'server') };
   delete env.NODE_TEST_CONTEXT;
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], { env, encoding: 'utf8', timeout: 15000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -68,19 +68,20 @@ test('async connection ownership, shared HTTP requests and teardown keep exact a
     const row = records.find(r => r.test === id);
     assert.equal(row.status, 'passed');
     assert.equal(row.phases.length, 4, 'includes t.after assertion');
-    // Requests reached the shared server, so its journal's events are here.
-    assert.deepEqual(row.server[0].scope, row.scope);
-    assert.ok(row.server.some(event => event.scope === 'previous'));
-    const hits = row.server.filter(r => r.type === 'hit').map(r => r.id).sort();
+    // What its request had the shared server do is here too.
+    assert.deepEqual(row.server.scope, row.scope);
+    const hits = attemptEvents(row.server).filter(r => r.type === 'hit').map(r => r.id).sort();
     assert.deepEqual(hits, ['message-' + id, 'request-' + id, 'teardown-' + id]);
     assert.ok(row.phases.every(p => p.id.startsWith(row.scope.attemptId + ':')));
   }
   const setup = records.find(r => r.test.startsWith('[before]'));
   assert.equal(setup.role, 'setup');
-  assert.deepEqual(writtenEvents(setup.server).filter(r => r.type === 'hit').map(r => r.id), ['shared-setup']);
+  assert.deepEqual(attemptEvents(setup.server).filter(r => r.type === 'hit').map(r => r.id), ['shared-setup']);
   assert.equal(records.find(r => r.test === 'skipped declaration').status, 'skipped');
   // A todo test runs and is counted todo, as node:test counts it.
   assert.equal(records.find(r => r.test === 'todo declaration').status, 'todo');
+  // All ran in the process that wrote the results: nothing is left for a journal.
+  assert.equal(existsSync(resolve(directory, 'server', 'dogfood', 'attempts')), false);
 });
 
 test('camel-case test paths have explicit provenance while ambiguous paths keep runner defaults', () => {
@@ -129,7 +130,7 @@ test('node:test keeps a local attempt inline and reads a shared journal in order
     else process.env.SUPERCOV_SERVER_EVIDENCE_ROOT = previous;
   });
   const runtime = await import('../../runtime/javascript/runtime.mjs');
-  const { readScopedServerEvidence, runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.cjs');
+  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.cjs');
   const scope = runnerExecutionScope({ runner: 'node:test', name: 'journal' });
   const flush = id => {
     runtime.beginBufferedServerEvidence(scope);
@@ -149,20 +150,20 @@ test('node:test keeps a local attempt inline and reads a shared journal in order
   const peer = [{ type: 'values', scope: other }, { type: 'hit', id: 'peer' }];
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, peer.map(r => JSON.stringify(r)).join('\n') + '\n');
-  assert.equal(flush('later'), path);
-  const shared = readScopedServerEvidence(scope, path);
+  assert.equal(flush('later'), undefined);
+  const shared = journalEvents(path);
   assert.deepEqual(shared.map(r => r.id), [undefined, 'peer', undefined, 'later']);
   assert.deepEqual(shared[1].scope, other);
   assert.deepEqual(shared[3].scope, scope);
 
   // An inherited carrier can name the same attempt through a new
-  // scope object. It still goes through the journal writer.
+  // scope object: what runs under it is the attempt's too.
   const owner = runnerExecutionScope({ runner: 'node:test', name: 'inherited' });
   runtime.beginBufferedServerEvidence(owner);
   runtime.withCoverageCarrier({ version: 1, scope: { ...owner } }, () => runtime.coverageHit('inherited'));
   const inherited = runtime.flushBufferedServerEvidence(owner, true);
-  assert.equal(inherited, serverEvidencePath(owner));
-  assert.equal(readScopedServerEvidence(owner, inherited)[1].id, 'inherited');
+  assert.deepEqual(attemptEvents(inherited).map(r => [r.id, r.scope]), [['inherited', owner]]);
+  assert.equal(existsSync(serverEvidencePath(owner)), false);
 });
 
 test('buffered events keep their first position when an earlier assertion resumes', async () => {

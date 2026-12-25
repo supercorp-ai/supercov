@@ -14,8 +14,8 @@ await adaptRunnerEntry(process.argv[1]?.replaceAll("\\", "/") ?? "");
 const adapted = new WeakSet();
 const nativeJest = Bun.jest;
 const attempts = new Map();
-function writeEvidence(identity, status, scope, directory, phases = [], source) {
-    return writeRunnerEvidence(identity, status, scope, directory, phases, source, true);
+function writeEvidence(identity, status, scope, directory, phases = []) {
+    return writeRunnerEvidence(identity, status, scope, directory, phases, [], true);
 }
 const previousPhaseObserver = globalThis.__SUPERCOV_ASSERTION_PHASE_STARTED__;
 globalThis.__SUPERCOV_ASSERTION_PHASE_STARTED__ = (scope, phase) => {
