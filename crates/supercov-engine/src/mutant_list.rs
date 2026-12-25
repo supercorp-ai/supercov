@@ -723,6 +723,41 @@ mod tests {
         )
     }
 
+    /// A JavaScript run puts its list together from what it kept of each
+    /// file: byte for byte what the whole list is stored as.
+    #[test]
+    fn a_javascript_run_s_list_is_the_one_stored_whole() {
+        let files = ["src/a.js", "src/b \"quoted\".ts"];
+        let listed = MutantsFile::listed(
+            JAVASCRIPT,
+            "stryker-js@10.1.1",
+            files
+                .iter()
+                .map(|file| ((*file).to_owned(), vec![mutant(file), mutant(file)]))
+                .collect(),
+        );
+        let kept = files
+            .iter()
+            .map(|file| {
+                let mutants = stored(file, vec![mutant(file), mutant(file)]);
+                format!(
+                    "{}:{}",
+                    serde_json::to_string(file).unwrap(),
+                    serde_json::to_string(&mutants).unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            javascript_list(listed.mutant_set.as_deref(), kept.as_bytes()),
+            serde_json::to_vec(&listed).unwrap()
+        );
+        assert_eq!(
+            javascript_list(None, b""),
+            serde_json::to_vec(&MutantsFile::unlisted()).unwrap()
+        );
+    }
+
     /// A JavaScript list is stored as every list was before languages: no
     /// language and no sets. Another language's names both, and reads back.
     #[test]

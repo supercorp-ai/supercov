@@ -200,16 +200,12 @@ pub struct EvidenceArchiveMetadata {
     pub compressed_bytes: u64,
 }
 
+/// A directory whose files an archive holds, each under `prefix` where there
+/// is one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EvidenceArchiveSource {
-    Directory {
-        directory: PathBuf,
-        prefix: Option<String>,
-    },
-    File {
-        file: PathBuf,
-        path: String,
-    },
+pub struct EvidenceDirectory {
+    pub directory: PathBuf,
+    pub prefix: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -328,23 +324,23 @@ fn path_from_relative(path: &Path) -> Result<String, EvidenceArchiveError> {
     Ok(archive_path)
 }
 
-fn collect_directory(
+/// Lists the files below `current`, each with the path the archive gives it.
+fn list_files(
     root: &Path,
     current: &Path,
     prefix: Option<&str>,
-    entries: &mut Vec<EvidenceArchiveEntry>,
+    files: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), EvidenceArchiveError> {
-    // fault-site: evidence-archive.collect-directory
-    let mut children = fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
-    children.sort_by_key(|entry| entry.file_name());
-    for child in children {
+    // fault-site: evidence-archive.list-files
+    for child in fs::read_dir(current)? {
+        let child = child?;
         let path = child.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_dir() {
-            collect_directory(root, &path, prefix, entries)?;
+        let kind = fs::file_type(&child)?;
+        if kind.is_dir() {
+            list_files(root, &path, prefix, files)?;
             continue;
         }
-        if !metadata.is_file() {
+        if !kind.is_file() {
             return Err(EvidenceArchiveError::UnsupportedSource(path));
         }
         let relative = path_from_relative(
@@ -356,47 +352,41 @@ fn collect_directory(
             Some(prefix) => format!("{prefix}/{relative}"),
             None => relative,
         };
-        entries.push(EvidenceArchiveEntry {
-            path: archive_path,
-            contents: fs::read(path)?,
-        });
+        files.push((archive_path, path));
     }
     Ok(())
 }
 
+/// What a run already has of its evidence, and every file below
+/// `directories`, in the order an archive holds them. A directory that is not
+/// there adds nothing.
 pub fn collect_sources(
-    sources: &[EvidenceArchiveSource],
+    held: Vec<EvidenceArchiveEntry>,
+    directories: &[EvidenceDirectory],
 ) -> Result<Vec<EvidenceArchiveEntry>, EvidenceArchiveError> {
-    let mut entries = Vec::new();
-    for source in sources {
-        match source {
-            EvidenceArchiveSource::Directory { directory, prefix } => {
-                if let Some(prefix) = prefix {
-                    validate_prefix(prefix)?;
-                }
-                match fs::symlink_metadata(directory) {
-                    Ok(metadata) if metadata.is_dir() => {
-                        collect_directory(directory, directory, prefix.as_deref(), &mut entries)?
-                    }
-                    Ok(_) => {
-                        return Err(EvidenceArchiveError::UnsupportedSource(directory.clone()));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            EvidenceArchiveSource::File { file, path } => {
-                validate_archive_path(path)?;
-                let metadata = fs::symlink_metadata(file)?;
-                if !metadata.is_file() {
-                    return Err(EvidenceArchiveError::UnsupportedSource(file.clone()));
-                }
-                entries.push(EvidenceArchiveEntry {
-                    path: path.clone(),
-                    contents: fs::read(file)?,
-                });
-            }
+    let mut files = Vec::new();
+    for EvidenceDirectory { directory, prefix } in directories {
+        if let Some(prefix) = prefix {
+            validate_prefix(prefix)?;
         }
+        match fs::symlink_metadata(directory) {
+            Ok(metadata) if metadata.is_dir() => {
+                list_files(directory, directory, prefix.as_deref(), &mut files)?
+            }
+            Ok(_) => return Err(EvidenceArchiveError::UnsupportedSource(directory.clone())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // Each process a run started left a file or two: read side by side.
+    let read = crate::threads::parallel_map_up_to(&files, files.len().div_ceil(16), |(_, file)| {
+        // fault-site: evidence-archive.read-source
+        fs::read(file)
+    });
+    let mut entries = held;
+    for ((path, _), contents) in files.into_iter().zip(read) {
+        let contents = contents?;
+        entries.push(EvidenceArchiveEntry { path, contents });
     }
     canonicalize_entries(entries)
 }
@@ -1080,7 +1070,7 @@ mod tests {
     #[test]
     fn no_sources_are_refused_for_the_manifest_they_lack() {
         assert!(matches!(
-            collect_sources(&[]),
+            collect_sources(Vec::new(), &[]),
             Err(EvidenceArchiveError::MissingManifest)
         ));
     }
@@ -1575,41 +1565,31 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// A directory source that is a file, or a file source that is a
-    /// directory, is refused; one that is missing adds nothing; one that
-    /// cannot be looked at is an error.
+    /// A directory that is a file is refused; one that is missing adds
+    /// nothing; one that cannot be looked at is an error.
     #[cfg(unix)]
     #[test]
     fn a_source_of_the_wrong_kind_is_refused() {
         let root = temporary_directory("archive-kinds");
-        let manifest = root.join("manifest.json");
-        fs::write(&manifest, b"{}").unwrap();
-        let file = |file: &Path| EvidenceArchiveSource::File {
-            file: file.to_owned(),
-            path: "manifest.json".to_owned(),
-        };
-        let directory = |directory: PathBuf| EvidenceArchiveSource::Directory {
-            directory,
-            prefix: None,
+        let file = root.join("file");
+        fs::write(&file, b"{}").unwrap();
+        let collect = |directory: PathBuf| {
+            let held = vec![entry("manifest.json", b"{}")];
+            let prefix = None;
+            collect_sources(held, &[EvidenceDirectory { directory, prefix }])
         };
         assert!(matches!(
-            collect_sources(&[directory(manifest.clone()), file(&manifest)]),
+            collect(file.clone()),
             Err(EvidenceArchiveError::UnsupportedSource(_))
         ));
         assert!(matches!(
-            collect_sources(&[directory(manifest.join("below")), file(&manifest)]),
+            collect(file.join("below")),
             Err(EvidenceArchiveError::Io(_))
         ));
         assert_eq!(
-            collect_sources(&[directory(root.join("missing")), file(&manifest)])
-                .unwrap()
-                .len(),
-            1
+            collect(root.join("missing")).unwrap(),
+            [entry("manifest.json", b"{}")]
         );
-        assert!(matches!(
-            collect_sources(&[file(&root)]),
-            Err(EvidenceArchiveError::UnsupportedSource(_))
-        ));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1639,72 +1619,51 @@ mod tests {
         let root = temporary_directory("archive-sources");
         let evidence = root.join("evidence");
         fs::create_dir_all(evidence.join("worker")).unwrap();
-        fs::write(evidence.join("worker/result.jsonl"), b"{}\n").unwrap();
-        let manifest = root.join("manifest.json");
-        fs::write(&manifest, b"{}\n").unwrap();
-        let entries = collect_sources(&[
-            EvidenceArchiveSource::Directory {
-                directory: evidence,
-                prefix: Some("server".to_owned()),
-            },
-            EvidenceArchiveSource::File {
-                file: manifest,
-                path: "manifest.json".to_owned(),
-            },
-        ])
-        .unwrap();
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.path.as_str())
-                .collect::<Vec<_>>(),
-            ["manifest.json", "server/worker/result.jsonl"],
-        );
-        // Each read failing fails the collection: the directory listed, an
-        // entry of it, a child's kind, one below it, a file in it, and the
-        // named file's kind and bytes.
-        let sources = [
-            EvidenceArchiveSource::Directory {
-                directory: root.join("evidence"),
-                prefix: Some("server".to_owned()),
-            },
-            EvidenceArchiveSource::File {
-                file: root.join("manifest.json"),
-                path: "manifest.json".to_owned(),
-            },
-        ];
-        for fault in [
-            "fs.read_dir",
-            "fs.read_dir entry",
-            "fs.symlink_metadata@2",
-            "fs.symlink_metadata@3",
-            "fs.read",
-            "fs.symlink_metadata@4",
-            "fs.read@2",
-        ] {
-            assert!(
-                crate::fault::during(fault, || collect_sources(&sources)).is_err(),
-                "{fault}"
-            );
+        // More than one reader's share, and no two with the same bytes.
+        let names = (0..40).map(|n| format!("worker/{n:02}.jsonl"));
+        let names = names.collect::<Vec<_>>();
+        for name in &names {
+            fs::write(evidence.join(name), format!("{{\"n\":\"{name}\"}}\n")).unwrap();
         }
-        // A prefix or a file's path the archive cannot carry is refused.
-        for (prefix, path) in [
-            ("../server", "manifest.json"),
-            ("server", "../manifest.json"),
+        let collect = |held: &str, prefix: &str| {
+            let held = vec![entry(held, b"{}\n")];
+            let directory = EvidenceDirectory {
+                directory: evidence.clone(),
+                prefix: Some(prefix.to_owned()),
+            };
+            collect_sources(held, &[directory])
+        };
+        let collected = collect("manifest.json", "server").unwrap();
+        let mut expected = vec![entry("manifest.json", b"{}\n")];
+        expected.extend(names.iter().map(|name| {
+            let contents = format!("{{\"n\":\"{name}\"}}\n");
+            entry(&format!("server/{name}"), contents.as_bytes())
+        }));
+        assert_eq!(collected, expected);
+        // Each read failing fails the collection: the directory listed, an
+        // entry of it, a child's kind, one below it, and a file in it.
+        for fault in [
+            "fs.symlink_metadata",
+            "fs.read_dir#evidence-archive.list-files",
+            "fs.read_dir entry#evidence-archive.list-files",
+            "fs.file_type",
+            "fs.file_type@2",
+            "fs.read#evidence-archive.read-source@2",
         ] {
-            let refused = collect_sources(&[
-                EvidenceArchiveSource::Directory {
-                    directory: root.join("evidence"),
-                    prefix: Some(prefix.to_owned()),
-                },
-                EvidenceArchiveSource::File {
-                    file: root.join("manifest.json"),
-                    path: path.to_owned(),
-                },
-            ]);
+            let failed = crate::fault::during(fault, || collect("manifest.json", "server"));
+            assert!(failed.is_err(), "{fault}");
+        }
+        // A prefix or a path the archive cannot carry is refused.
+        for (held, prefix) in [
+            ("manifest.json", "../server"),
+            ("../manifest.json", "server"),
+        ] {
             assert!(
-                matches!(refused, Err(EvidenceArchiveError::InvalidPath(_))),
-                "{prefix} {path}"
+                matches!(
+                    collect(held, prefix),
+                    Err(EvidenceArchiveError::InvalidPath(_))
+                ),
+                "{prefix} {held}"
             );
         }
         fs::remove_dir_all(root).unwrap();
@@ -1721,10 +1680,13 @@ mod tests {
         fs::write(root.join("outside"), b"secret").unwrap();
         symlink(root.join("outside"), evidence.join("linked")).unwrap();
         assert!(matches!(
-            collect_sources(&[EvidenceArchiveSource::Directory {
-                directory: evidence,
-                prefix: None,
-            }]),
+            collect_sources(
+                Vec::new(),
+                &[EvidenceDirectory {
+                    directory: evidence,
+                    prefix: None,
+                }]
+            ),
             Err(EvidenceArchiveError::UnsupportedSource(_))
         ));
         fs::remove_dir_all(root).unwrap();
@@ -1740,10 +1702,11 @@ mod tests {
             let evidence = root.join("evidence");
             fs::create_dir_all(&evidence).unwrap();
             fs::write(evidence.join(name), b"{}\n").unwrap();
-            let collected = collect_sources(&[EvidenceArchiveSource::Directory {
+            let directory = EvidenceDirectory {
                 directory: evidence,
                 prefix: None,
-            }]);
+            };
+            let collected = collect_sources(Vec::new(), &[directory]);
             fs::remove_dir_all(root).unwrap();
             collected
         };

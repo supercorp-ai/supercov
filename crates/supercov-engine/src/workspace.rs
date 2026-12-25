@@ -489,8 +489,10 @@ fn ensure_container(root: &Path) -> Result<PathBuf, WorkspaceError> {
             // another, and then could not find it.
             let made = store.join(format!(".workspaces-{}", unique()));
             fs::create_dir(&made).map_err(|source| io_error(&made, source))?;
+            // fault-site: workspace.ensure-container.write-marker
             fs::write(made.join(WORKSPACE_MARKER), WORKSPACE_MARKER_CONTENTS)
                 .map_err(|source| io_error(&made, source))?;
+            // fault-site: workspace.ensure-container.name
             match fs::rename(&made, &container) {
                 Ok(()) => created = true,
                 // Another run named its own first.
@@ -2285,6 +2287,7 @@ pub fn sync_outputs_of(
         fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
         match naming_the_project(&from, &places)? {
             Some(text) => {
+                // fault-site: workspace.bring-back.write
                 once_unshared(|| fs::write(&to, &text)).map_err(|error| io_error(&to, error))?;
                 if let Ok(metadata) =
                     crate::fault::io("writeback-mode", io::ErrorKind::NotFound, || {
@@ -2295,6 +2298,7 @@ pub fn sync_outputs_of(
                 }
             }
             None => {
+                // fault-site: workspace.bring-back.copy
                 once_unshared(|| fs::copy(&from, &to)).map_err(|error| io_error(&to, error))?;
             }
         }
@@ -5445,36 +5449,24 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A copy whose run is over has nothing a runner or a linter started over
+    /// `.` would take for the project's: none of its files, and no script.
     #[test]
-    fn terminal_workspace_keeps_flat_frontend_cache_without_discoverable_test_sources() {
+    fn a_finished_copy_has_no_sources_and_no_scripts() {
         let root = project();
         fs::create_dir_all(root.join("tests/e2e")).unwrap();
         fs::write(root.join("tests/e2e/app.spec.js"), "test source").unwrap();
         let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
         let workspace = prepare_cached_workspace(&root, &lock, &[]).unwrap();
-        let artifacts = workspace.join(".supercov/frontend-cache-artifacts");
-        fs::create_dir_all(&artifacts).unwrap();
-        fs::write(artifacts.join("digest"), "instrumented test").unwrap();
-        fs::write(
-            workspace.join(".supercov/frontend-cache.json"),
-            "{\"schemaVersion\":2}",
-        )
-        .unwrap();
-        fs::write(
-            workspace.join(".supercov/vitest.config.mjs"),
-            "export default {}",
-        )
-        .unwrap();
-        fs::write(workspace.join(".supercov/manifest.json"), "{}").unwrap();
+        let generated = workspace.join(".supercov");
+        fs::create_dir_all(generated.join("node_modules")).unwrap();
+        fs::write(generated.join("vitest.config.mjs"), "export default {}").unwrap();
+        fs::write(generated.join("run.json"), "{}").unwrap();
         prune_cached_workspace_sources(&root, &lock).unwrap();
-        assert!(!workspace.join("tests/e2e/app.spec.js").exists());
-        assert_eq!(
-            fs::read_to_string(artifacts.join("digest")).unwrap(),
-            "instrumented test"
-        );
-        // A script a linter over `.` would read is gone; caches stay.
-        assert!(!workspace.join(".supercov/vitest.config.mjs").exists());
-        assert!(workspace.join(".supercov/manifest.json").exists());
+        assert!(!workspace.join("tests").exists());
+        assert!(!generated.join("vitest.config.mjs").exists());
+        assert!(generated.join("run.json").exists());
+        assert!(generated.join("node_modules").exists());
         lock.release().unwrap();
         fs::remove_dir_all(root).unwrap();
     }

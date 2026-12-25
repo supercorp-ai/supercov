@@ -1,0 +1,1 @@
+- **JavaScript: less time before and after the tests.** The sources are instrumented while the project is copied, what is made of them is kept in one file for the next run, and a run's evidence is packed while its tests still run.

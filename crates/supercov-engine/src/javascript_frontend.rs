@@ -313,6 +313,7 @@ fn with_bun_adapter(source: &str, adapter: &str) -> Option<String> {
 fn create_directory_all(path: &Path) -> Result<(), JavascriptFrontendError> {
     SETUP.directories.fetch_add(1, Ordering::Relaxed);
     timed(&SETUP.directory_ns, || {
+        // fault-site: javascript-frontend.create-directory-all
         fs::create_dir_all(path).map_err(|source| io_error(path, source))
     })
 }
@@ -3797,25 +3798,19 @@ for (const x of [1]) { break; }\n";
     /// guard for the tests above must not simply remove the condition.
     #[test]
     fn a_unit_test_project_keeps_the_loader_without_a_browser_config() {
-        let workspace = temporary("no-browser-config");
-        fs::create_dir_all(workspace.join("src")).unwrap();
-        fs::create_dir_all(workspace.join(".supercov")).unwrap();
+        let (source_root, workspace, _) = frontend_fixture();
         fs::write(
-            workspace.join("src/example.ts"),
+            source_root.join("src/typed.ts"),
             "export function value(a: boolean, b: boolean): number {\n  if (a || b) return 1;\n  return 0;\n}\n",
         )
         .unwrap();
-        fs::write(workspace.join("package.json"), "{\"type\":\"module\"}\n").unwrap();
-        let project = discover_coverage_project(
-            &workspace,
-            &BTreeMap::new(),
-            &["node".into(), "--test".into()],
-        )
-        .unwrap();
+        let project = project_at(&source_root);
         assert!(project.playwright_config.is_none());
         prepare_javascript_frontend(&workspace, &project).unwrap();
-        let transformed = fs::read_to_string(workspace.join("src/example.ts")).unwrap();
+        let transformed = fs::read_to_string(workspace.join("src/typed.ts")).unwrap();
         assert!(transformed.contains(crate::js_instrumenter::RUNTIME_LOADER_START));
+        fs::remove_dir_all(source_root).unwrap();
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     #[test]
@@ -3847,7 +3842,7 @@ for (const x of [1]) { break; }\n";
             ),
             (
                 "src/b.ts",
-                "export type B = number;\nexport const b = (x: B) => { if (x && x > 1) { return 1; } return 2; };\n",
+                "export type B = number;\nexport const b = (x: B) => { if (x && x > 1) { return 1; } return x < 0 && x > -9 ? 2 : 3; };\nexport const c = (x?: B) => (x ?? 1) + (x ? 1 : 2);\n",
             ),
             ("src/broken.mjs", "export const = 1;\n"),
             ("src/worse.mjs", "export const = 2;\n"),
@@ -3889,7 +3884,6 @@ for (const x of [1]) { break; }\n";
         );
         assert_eq!(manifest.scope, project.source_scope);
         assert_eq!(manifest.probe_tables.len(), 3);
-        assert!(manifest.decisions.len() > 1 && manifest.branches.len() > 1);
         let is_sorted = |places: Vec<(&String, usize, usize, &String)>| {
             assert!(places.len() > 1 && places.is_sorted(), "{places:?}");
         };
@@ -3958,11 +3952,6 @@ for (const x of [1]) { break; }\n";
         fs::remove_dir_all(workspace).unwrap();
     }
 
-    /// A file name longer than any filesystem takes.
-    fn too_long() -> String {
-        "n".repeat(300)
-    }
-
     /// A source a strong pass gives no switch runs as written, but for the
     /// assertions it makes: those are tracked as a test file's are. Its runs
     /// read the mutants they take turns with in the copy.
@@ -4015,7 +4004,8 @@ for (const x of [1]) { break; }\n";
         std::os::unix::fs::symlink(&root, root.join("link")).unwrap();
         let described = describe_ancestors(&root.join("link/child"));
         assert!(described.contains("link=link"), "{described}");
-        let described = describe_ancestors(&root.join(too_long()));
+        // A name longer than any file system takes.
+        let described = describe_ancestors(&root.join("n".repeat(300)));
         assert!(described.contains(" -> "), "{described}");
         fs::remove_dir_all(root).unwrap();
     }

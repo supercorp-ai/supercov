@@ -6585,11 +6585,9 @@ fn the_html_report_says_what_it_could_not_embed() {
     );
 }
 
-/// The data a report page renders from: gzip-compressed JSON, base64-encoded
-/// into its `report-data` script.
 /// Whether a fault announced firing at `place`: a named site, or the path
-/// a call through an unnamed helper failed at (`.../frontend-evidence:
-/// injected fault at fs`); any place when `place` is empty.
+/// a call through an unnamed helper failed at (`.../out: injected fault at
+/// fs`); any place when `place` is empty.
 fn fired_at(stderr: &str, place: &str) -> bool {
     stderr.lines().any(|line| {
         (line.contains("test fault at") || line.contains(": injected fault at"))
@@ -6597,6 +6595,8 @@ fn fired_at(stderr: &str, place: &str) -> bool {
     })
 }
 
+/// The data a report page renders from: gzip-compressed JSON, base64-encoded
+/// into its `report-data` script.
 fn report_data(html: &str) -> serde_json::Value {
     use base64::Engine;
     use std::io::Read;
@@ -6807,22 +6807,16 @@ fn javascript_filters_reuse_only_the_prepared_sources() {
     let missed = measure("adds prices", true, &[]);
     assert!(missed.contains("NOT COVERED"), "{missed}");
 
+    // The adapter a test API of the project's needs is made for each run, and
+    // changes nothing of the sources.
+    let scenario = [("SUPERCOV_PLAYWRIGHT_TEST_EXPORT", "scenario")];
+    measure("adds prices", true, &scenario);
+    // Nor does a file no source is made from.
     project.write("Dockerfile", "FROM scratch\n");
+    measure("adds prices", true, &[]);
+    project.write("src/cart.js", &format!("{}\n", project.read("src/cart.js")));
     measure("adds prices", false, &[]);
     measure("applies a coupon", true, &[]);
-
-    // Even an identical command needs a fresh copy if the adapter changes.
-    measure(
-        "adds prices",
-        false,
-        &[("SUPERCOV_PLAYWRIGHT_TEST_EXPORT", "scenario")],
-    );
-    project.write("src/cart.js", &format!("{}\n", project.read("src/cart.js")));
-    measure(
-        "adds prices",
-        false,
-        &[("SUPERCOV_PLAYWRIGHT_TEST_EXPORT", "scenario")],
-    );
 }
 
 #[test]
@@ -6834,7 +6828,7 @@ fn phase_timing_says_where_setup_went_when_asked() {
     contains_all(
         &timed,
         &[
-            "[supercov] setup detail runtime=",
+            "[supercov] setup detail instrument=",
             "| files=",
             "[supercov] timings initialization=",
         ],
@@ -21801,41 +21795,43 @@ fn a_javascript_run_whose_own_step_fails_says_so() {
         javascript_project,
         &["--", "node", "--test"],
         &[
-            // The project's packages looked for: a directory, one below it,
-            // an entry's type; then the source walk's root.
-            "fs.read_dir@2",
-            "fs.read_dir@3",
-            "fs.file_type@1",
-            "fs.symlink_metadata@9",
-            "fs.canonicalize@2",
-            "fs.create_dir_all@13 => /.supercov/frontend-evidence:",
-            "fs.rename@5",
-            "fs.open@7",
-            "fs.open@8",
-            "fs.open@10",
-            "fs.open@12",
-            "fs.open@1",
-            "fs.read_from@1",
-            "fs.read@11",
-            "fs.read_dir@16",
-            "fs.file_type@15",
-            "fs.open@9",
-            "fs.open_with@11",
-            "fs.create_dir_all@3",
-            "fs.create_dir_all@4",
-            "fs.write@2",
-            "fs.rename@1",
-            "fs.rename@2",
-            "fs.copy@1",
-            "fs.read_dir@36 => workspace.recover-cached-workspace",
-            "fs.read_dir@37 => workspace.copy-tree.read-dir-1",
-            "fs.read_dir@51 => workspace.walk-output-files.read-dir",
+            // The project found and its packages looked for: a directory, one
+            // below it, an entry's type; then the source walk's root.
+            "fs.canonicalize#javascript-run.root => javascript-run.root",
+            "fs.read_dir#source-discovery.read-directory => source-discovery.read-directory",
+            "fs.read_dir#source-discovery.read-directory@2 => source-discovery.read-directory",
+            "fs.file_type#source-discovery.package-directories => source-discovery.package-directories",
+            "fs.symlink_metadata#source-discovery.root => source-discovery.root",
+            // What the run was given, digested and captured.
+            "fs.read_dir#integrity.walk-files => integrity.walk-files",
+            "fs.file_type#integrity.walk-files.file-type => integrity.walk-files.file-type",
+            "fs.open#integrity.digest-paths => integrity.digest-paths",
+            "fs.read_from#integrity.digest-paths.read => integrity.digest-paths.read",
+            "fs.read#source-capture.capture.read => source-capture.capture.read",
+            // The copy: where it goes, the last one, its directories and
+            // files, and its place.
+            "fs.create_dir_all#workspace.ensure-container => workspace.ensure-container",
+            "fs.write#workspace.ensure-container.write-marker => workspace.ensure-container.write-marker",
+            "fs.rename#workspace.ensure-container.name => workspace.ensure-container.name",
+            "fs.read_dir#workspace.recover-cached-workspace => workspace.recover-cached-workspace",
+            "fs.read_dir#workspace.walk.read-dir => workspace.walk.read-dir",
+            "fs.create_dir_all#workspace.walk.create-dir-all => workspace.walk.create-dir-all",
+            "fs.copy#workspace.copy-file => workspace.copy-file",
+            "fs.rename#workspace.rename => workspace.rename",
+            // What the run places in it, and what it had before the tests.
+            "fs.create_dir_all#javascript-frontend.create-directory-all => /.supercov:",
+            "fs.open_with#javascript-frontend.write.open => /src/cart.js:",
+            "fs.read_dir#workspace.walk-output-files.read-dir => workspace.walk-output-files.read-dir",
             "spawn",
+            // The evidence set aside, and the archive published.
+            "fs.open#javascript-run.run-javascript.remove-stored-tree-deferred-3@2 => remove-stored-tree-deferred-3",
+            "fs.open#javascript-run.run-javascript.remove-stored-tree-deferred-4 => remove-stored-tree-deferred-4",
+            "fs.open#javascript-run.run-javascript.remove-stored-tree-deferred-4@2 => remove-stored-tree-deferred-4",
+            "clone,fs.open#lifecycle.copy-unsynced.cloned => lifecycle.copy-unsynced.cloned",
+            "fs.open#lifecycle.hash-evidence => lifecycle.hash-evidence",
             // Supercov's own executable unresolved: no watchdog to contain
             // a crash.
             "fs.canonicalize#main.public-coverage-run => main.public-coverage-run",
-            // The runtime the copy's sources load, read back to inline.
-            "fs.read_to_string#javascript-frontend.prepare-javascript-frontend => javascript-frontend.prepare-javascript-frontend",
         ],
     );
 }
@@ -23383,8 +23379,8 @@ fn a_run_that_cannot_bring_back_what_its_tests_wrote_says_so() {
             "fs.create_dir_all#workspace.bring-back.create-dir-all",
             "/out: injected fault at fs",
         ),
-        ("fs.write@6", "out/note.txt"),
-        ("fs.copy@6", "out/data.bin"),
+        ("fs.write#workspace.bring-back.write", "out/note.txt"),
+        ("fs.copy#workspace.bring-back.copy", "out/data.bin"),
     ] {
         let project = Project::cart("outputs-back");
         project.write(
@@ -23415,122 +23411,103 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
     let linked = [
         // A listing's first entry unreadable: the copy's tree, the
         // project's dependencies, their tools, a scope, the outputs.
+        ("fs.read_dir entry", "workspace.walk.read-dir", ""),
         (
-            "fs.read_dir entry#6",
-            "injected fault at fs",
-            "workspace.copy-tree.read-dir-1",
-        ),
-        (
-            "fs.read_dir entry#9",
-            "injected fault at fs",
+            "fs.read_dir entry",
             "workspace.link-node-modules.read-dir",
+            "",
         ),
+        ("fs.read_dir entry", "workspace.link-tools.read-dir", ""),
+        ("fs.read_dir entry", "workspace.link-package.read-dir", ""),
         (
-            "fs.read_dir entry#10",
-            "injected fault at fs",
-            "workspace.link-tools.read-dir",
-        ),
-        (
-            "fs.read_dir entry#11",
-            "injected fault at fs",
-            "workspace.link-package.read-dir",
-        ),
-        (
-            "fs.read_dir entry#15",
-            "injected fault at fs",
+            "fs.read_dir entry",
             "workspace.walk-output-files.read-dir",
+            "",
         ),
+        ("fs.read_dir", "workspace.walk.read-dir", ""),
         (
-            "fs.read_dir@53",
-            "injected fault at fs",
-            "workspace.copy-tree.read-dir-1",
-        ),
-        (
-            "fs.read_dir@62",
-            "/node_modules: injected",
+            "fs.read_dir",
             "workspace.link-node-modules.read-dir",
-        ),
-        (
-            "fs.read_dir@63",
-            "node_modules/.bin: injected",
-            "workspace.link-tools.read-dir",
-        ),
-        (
-            "fs.read_dir@64",
-            "node_modules/@scope: injected",
-            "workspace.link-package.read-dir",
-        ),
-        (
-            "fs.create_dir_all@4",
-            "staging",
-            "workspace.copy-tree.create-dir-all-1",
-        ),
-        (
-            "fs.create_dir_all@9",
             "/node_modules: injected",
+        ),
+        (
+            "fs.read_dir",
+            "workspace.link-tools.read-dir",
+            "/node_modules/.bin: injected",
+        ),
+        (
+            "fs.read_dir",
+            "workspace.link-package.read-dir",
+            "/node_modules/@scope: injected",
+        ),
+        (
+            "fs.create_dir_all",
+            "workspace.walk.create-dir-all",
+            "staging",
+        ),
+        (
+            "fs.create_dir_all",
             "workspace.link-node-modules.create-dir-all",
+            "/node_modules: injected",
         ),
         (
-            "fs.create_dir_all@10",
-            "node_modules/.bin: injected",
+            "fs.create_dir_all",
             "workspace.link-tools.create-dir-all",
+            "/node_modules/.bin: injected",
         ),
         (
-            "fs.create_dir_all@11",
-            "node_modules/@scope: injected",
+            "fs.create_dir_all",
             "workspace.link-package.create-dir-all",
+            "/node_modules/@scope: injected",
         ),
     ];
+    // The root, `packages`, `packages/web` and then its `node_modules`.
     let unlinkable = [
+        ("fs.read_dir entry", "workspace.walk.read-dir@4", ""),
         (
-            "fs.read_dir entry#8",
-            "injected fault at fs",
-            "workspace.copy-tree.read-dir-2",
+            "fs.read_dir",
+            "workspace.walk.read-dir@4",
+            "/packages/web/node_modules: injected",
         ),
         (
-            "fs.read_dir@58",
-            "packages/web/node_modules: injected",
-            "workspace.copy-tree.read-dir-2",
+            "fs.create_dir_all",
+            "workspace.link-nested-node-modules.create-dir-all",
+            "/packages/web/node_modules: injected",
         ),
         (
-            "fs.read_dir@59",
-            "packages/web/node_modules/.bin: injected",
+            "fs.symlink",
+            "workspace.link-nested-node-modules.create-link",
+            "/packages/web/node_modules/dep: injected",
+        ),
+        (
+            "fs.read_dir",
             "workspace.link-tools.read-dir",
+            "/packages/web/node_modules/.bin: injected",
         ),
         (
-            "fs.create_dir_all@7",
-            "packages/web/node_modules: injected",
-            "workspace.copy-tree.create-dir-all-2",
-        ),
-        (
-            "fs.create_dir_all@8",
-            "packages/web/node_modules/.bin: injected",
+            "fs.create_dir_all",
             "workspace.link-tools.create-dir-all",
+            "/packages/web/node_modules/.bin: injected",
         ),
         (
-            "fs.symlink@1",
-            "packages/web/node_modules/.bin/webtool",
+            "fs.symlink",
             "workspace.link-tools.create-link",
+            "/packages/web/node_modules/.bin/webtool: injected",
         ),
         (
-            "fs.symlink@2",
-            "packages/web/node_modules/dep",
-            "workspace.copy-tree.create-link",
+            "fs.symlink",
+            "workspace.link-tools.create-link@2",
+            "/node_modules/.bin/tool: injected",
         ),
         (
-            "fs.symlink@3",
-            "node_modules/.bin/tool",
-            "workspace.link-tools.create-link",
-        ),
-        (
-            "fs.symlink@4",
-            "node_modules/@scope/pkg",
+            "fs.symlink",
             "workspace.link-package.create-link-2",
+            "/node_modules/@scope/pkg: injected",
         ),
         (
-            "fs.symlink@5",
-            "node_modules/plain",
-            "workspace.link-package.create-link-2",
+            "fs.symlink",
+            "workspace.link-package.create-link-2@2",
+            "/node_modules/plain: injected",
         ),
     ];
     // A directory is never cloned, so every system links the same way:
@@ -23539,7 +23516,7 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         ("directory-clone,", &linked[..]),
         ("directory-clone,fs.hard_link,", &unlinkable[..]),
     ] {
-        for (fault, said, place) in cases {
+        for (operation, place, said) in cases {
             let project = Project::cart("dependencies-linked");
             project.write(
                 "node_modules/@scope/pkg/package.json",
@@ -23562,7 +23539,8 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
             );
             project.write(".gitignore", "out/\nnode_modules/\n");
             project.commit("dependencies");
-            let faults = format!("{prefix}{fault}");
+            let faults = format!("{prefix}{operation}#{place}");
+            let place = place.split('@').next().unwrap();
             let ran = project.supercov_with(
                 &["--", "node", "--test"],
                 &[("SUPERCOV_TEST_FAULT", &faults)],
@@ -23578,18 +23556,17 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
     }
 }
 
-/// A run of an unchanged project reuses what the last one instrumented: a
-/// new copy is made beside the old, the instrumented files are carried into
-/// it, and the old copy goes to the trash. A step of that failing ends the
-/// run, and the next run is a clean one.
+/// A run's copy is made beside the last one, takes its place, and the last
+/// goes to the trash. A step of that failing ends the run, and the next run
+/// is a clean one.
 #[test]
-fn a_run_that_cannot_reuse_the_last_copy_says_so() {
+fn a_run_that_cannot_replace_the_last_copy_says_so() {
     for entry in [
-        "fs.create_dir_all#workspace.prepare-cached-workspace-with-operations.create-dir-all => workspace.prepare-cached-workspace-with-operations.create-dir-all",
-        "fs.copy@1 => workspace.copy-file",
-        // The first is moving the reused artifact out of the last copy.
-        "fs.rename@1 => workspace.rename",
-        "fs.rename@5 => workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1",
+        "fs.copy#workspace.copy-file => workspace.copy-file",
+        // The last copy set aside, and the new one in its place.
+        "fs.rename#workspace.rename => workspace.rename",
+        "fs.rename#workspace.rename@2 => workspace.rename",
+        "fs.rename#workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1 => workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1",
         "fs.create_dir_all#workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1 => workspace.prepare-cached-workspace-with-operations.remove-stored-tree-deferred-1",
     ] {
         let (fault, place) = entry.split_once(" => ").unwrap_or((entry, ""));
@@ -23623,7 +23600,7 @@ fn a_javascript_run_whose_record_step_fails_says_so() {
         "fs.canonicalize#process-supervision.new-crash-safe",
         "fs.create_dir_all#javascript-run.run-javascript.update-run-state-1",
         "fs.create_dir_all#javascript-run.run-javascript.update-run-state-3",
-        "fs.read_dir#evidence-archive.collect-directory",
+        "fs.read_dir#evidence-archive.list-files",
         "fs.create_dir_all#evidence-archive.write-entries.create-dir-all",
         "fs.create_dir_all#javascript-run.run-javascript.remove-stored-tree-deferred-3",
         "fs.create_dir_all#javascript-run.run-javascript.remove-stored-tree-deferred-4",
@@ -23791,32 +23768,30 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
     }
 }
 
-/// What a JavaScript run writes into its copy before the command starts --
-/// the runtime's types, the Playwright adapter, the Playwright and Vitest
-/// configurations, Vitest's commands, a source's layout, an authored test
-/// kept and its instrumented form, the authored-source map, the statement exclusions, the
-/// manifest, the completion mark, a cached artifact -- each failing ends the
-/// run naming the file, and the next run is clean.
+/// What a JavaScript run places in its copy before the command starts -- the
+/// instrumented sources and tests, what the runtime reads beside them, and
+/// the files as their author wrote them -- each failing ends the run naming
+/// the file, and the next run is clean.
 #[cfg(unix)]
 #[test]
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
-        ("fs.rename@33", "nodeTypes.cjs"),
-        ("fs.rename@68", "vitestStrongSpawner.mjs"),
-        ("fs.rename@70", "runtime.d.mts"),
-        ("fs.rename@71", "playwright.mjs"),
-        ("fs.rename@73", "playwright.config.mjs"),
-        ("fs.rename@74", "vitest.config.mjs"),
-        ("fs.rename@76", ".layout/src/cart.js.json"),
-        ("fs.rename@78", "vitestCommands.mjs"),
-        ("fs.create_dir_all@12", ".authored/test"),
-        ("fs.rename@80", "test/cart.test.js"),
-        ("fs.rename@81", "authored-sources.json"),
-        ("fs.rename@82", "statement-exclusions.json"),
-        ("fs.rename@83", "mutants.json"),
-        ("fs.rename@84", "manifest.json"),
-        ("fs.rename@85", "instrumentation-complete"),
-        ("fs.rename@86", "injected fault at fs"),
+        (
+            "fs.create_dir_all#javascript-frontend.create-directory-all@3",
+            "/.supercov/node_modules/.authored/src",
+        ),
+        (
+            "fs.open_with#javascript-frontend.write.open",
+            "/src/cart.js",
+        ),
+        (
+            "fs.write_all#javascript-frontend.write.contents@2",
+            "/test/cart.test.js",
+        ),
+        (
+            "fs.write_all#javascript-frontend.write.contents@3",
+            "/.supercov/node_modules/authored-sources.json",
+        ),
     ] {
         let project = Project::cart("js-copy-writes");
         project.write(".gitignore", "out/\nnode_modules/\n");
@@ -24170,65 +24145,85 @@ fn a_browser_suite_whose_java_server_cannot_be_prepared_says_so() {
     }
 }
 
-/// A second run reuses the first's instrumented frontend from its cache: a
-/// cached file or the cached manifest that cannot be read, or a cached
-/// path that cannot be looked at as the copy takes it over, ends the run,
-/// naming where.
+/// What a run made of the sources is kept for the next one, which makes it
+/// again where it cannot be read, or was never kept: the run is the same.
 #[test]
-fn a_cached_frontend_that_cannot_be_read_ends_the_run() {
-    for (fault, place) in [
-        (
-            "fs.read#javascript-frontend.load-cached-javascript-frontend.read-1",
-            "javascript-frontend.load-cached-javascript-frontend.read-1",
-        ),
-        (
-            "fs.read#javascript-frontend.load-cached-javascript-frontend.read-2",
-            "javascript-frontend.load-cached-javascript-frontend.read-2",
-        ),
-        (
-            "fs.symlink_metadata#workspace.prepare-cached-workspace-with-operations.symlink-metadata",
-            "workspace.prepare-cached-workspace-with-operations.symlink-metadata",
-        ),
+fn sources_that_cannot_be_kept_or_read_again_are_made_again() {
+    let project = Project::cart("sources-kept");
+    let run = |fault: &str, made: &str| {
+        let ran = project.supercov_with(
+            &["--", "node", "--test"],
+            &[
+                ("SUPERCOV_TEST_FAULT", fault),
+                ("SUPERCOV_PHASE_TIMING", "1"),
+            ],
+        );
+        let stderr = ran.exits(0);
+        assert!(
+            stderr.contains(&format!("| files={made} ")),
+            "{fault}: {stderr}"
+        );
+        assert!(stderr.contains("attributed 3 native"), "{fault}: {stderr}");
+        assert_eq!(fired_at(&stderr, "js-kept"), !fault.is_empty(), "{stderr}");
+        project.supercov(&["runs", "latest"]).succeeds()
+    };
+    let covered = |summary: String| {
+        let line = summary.lines().find(|line| line.contains("Lines"));
+        line.unwrap_or_else(|| panic!("{summary}")).to_owned()
+    };
+    let first = covered(run("fs.open_with#js-kept.keep.open", "2"));
+    for (fault, made) in [
+        ("", "2"),
+        ("", "0"),
+        ("fs.read#js-kept.read", "2"),
+        ("", "0"),
     ] {
-        let project = Project::cart("frontend-cache-unread");
-        project.supercov(&["--", "node", "--test"]).succeeds();
-        let ran =
-            project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
-        let stderr = ran.stderr();
-        assert_ne!(ran.code(), 0, "{fault}: {stderr}");
-        assert!(fired_at(&stderr, place), "{fault}: {stderr}");
-        project.supercov(&["--", "node", "--test"]).succeeds();
+        assert_eq!(covered(run(fault, made)), first);
     }
 }
 
-/// A test file the run cannot read to mark its assertions is run as it is:
-/// the run goes on, and its assertions are not attributed.
+/// A test file that is not UTF-8 has no text to mark its assertions in: it
+/// runs as it is, and theirs are not attributed.
 #[test]
 fn a_test_file_whose_assertions_cannot_be_read_runs_unattributed() {
     let project = Project::cart("assertions-unread");
+    let mut test = b"// caf\xe9\n".to_vec();
+    test.extend_from_slice(
+        b"import test from \"node:test\";\nimport assert from \"node:assert/strict\";\ntest(\"latin\", () => assert.equal(1, 1));\n",
+    );
+    std::fs::write(project.root.join("test/latin.test.js"), &test).unwrap();
     let read = project.supercov(&["--", "node", "--test"]).exits(0);
     assert!(
         read.contains("attributed 3 native node:assert call(s)"),
         "{read}"
     );
-    let project = Project::cart("assertions-unread-fault");
-    let ran = project.supercov_with(
-        &["--", "node", "--test"],
-        &[(
-            "SUPERCOV_TEST_FAULT",
-            "fs.read_to_string#javascript-frontend.track-assertions.read-to-string",
-        )],
+    let tests = project
+        .supercov(&["runs", "latest", "tests", "list"])
+        .succeeds();
+    assert!(tests.contains("latin"), "{tests}");
+}
+
+/// A file keeps the permissions it has in the project: a test that starts a
+/// measured script by its name could not, since its copy could not be run.
+#[cfg(unix)]
+#[test]
+fn a_measured_script_can_be_started_by_its_name() {
+    let project = Project::cart("script-by-name");
+    project.write_script(
+        "src/cli.js",
+        "#!/usr/bin/env node\nimport { total } from \"./cart.js\";\nconsole.log(total([{ price: 2, quantity: 2 }]));\n",
     );
-    let stderr = ran.stderr();
-    assert_eq!(ran.code(), 0, "{stderr}");
-    assert!(
-        fired_at(
-            &stderr,
-            "javascript-frontend.track-assertions.read-to-string"
-        ),
-        "{stderr}"
+    project.write(
+        "test/cli.test.js",
+        "import test from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { execFileSync } from \"node:child_process\";\ntest(\"the script starts\", () => {\n  assert.equal(execFileSync(\"./src/cli.js\", { encoding: \"utf8\" }), \"4\\n\");\n});\n",
     );
-    assert!(!stderr.contains("attributed 3"), "{stderr}");
+    // Made for the run, and then taken from what it kept.
+    for _ in 0..2 {
+        project.supercov(&["--", "node", "--test"]).exits(0);
+        project
+            .supercov(&["runs", "latest", "line", "src/cli.js:3"])
+            .succeeds();
+    }
 }
 
 /// A JavaScript run whose diagnostics cannot be written once its command is

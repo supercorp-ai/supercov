@@ -960,12 +960,14 @@ fn copy_unsynced(source: &Path, destination: &Path) -> Result<(File, u64), Lifec
         || reflink_copy::reflink(source, destination).is_ok(),
     );
     if cloned {
+        // fault-site: lifecycle.copy-unsynced.cloned
         return fs::open(destination)
             .and_then(|file| {
                 fs::symlink_metadata(destination).map(|metadata| (file, metadata.len()))
             })
             .map_err(|error| io_error(destination, error));
     }
+    // fault-site: lifecycle.copy-unsynced.open
     let mut input = fs::open(source).map_err(|error| io_error(source, error))?;
     let mut output = fs::open_with(OpenOptions::new().write(true).create_new(true), destination)
         .map_err(|error| io_error(destination, error))?;

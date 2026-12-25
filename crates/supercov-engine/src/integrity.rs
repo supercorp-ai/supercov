@@ -427,6 +427,7 @@ fn digest_paths(
             // fault-site: integrity.digest-paths
             let mut file = fs::open(&path).map_err(|source| io_error(&path, source))?;
             loop {
+                // fault-site: integrity.digest-paths.read
                 let read = fs::read_from(&mut file, &mut buffer)
                     .map_err(|source| io_error(&path, source))?;
                 if read == 0 {
@@ -514,6 +515,7 @@ fn walk_files(
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
         let path = entry.path();
+        // fault-site: integrity.walk-files.file-type
         let file_type = fs::file_type(&entry).map_err(|source| io_error(&path, source))?;
         if file_type.is_symlink() {
             continue;

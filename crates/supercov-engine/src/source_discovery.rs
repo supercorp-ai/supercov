@@ -814,6 +814,7 @@ fn config_file(file: &str) -> bool {
 }
 
 fn read_directory(path: &Path) -> Result<Vec<fs::DirEntry>, SourceDiscoveryError> {
+    // fault-site: source-discovery.read-directory
     let mut entries = fs::read_dir(path)
         .map_err(|error| io_error(path, error))?
         .collect::<Result<Vec<_>, _>>()
@@ -938,6 +939,7 @@ fn package_directories(root: &Path) -> Result<Vec<PathBuf>, SourceDiscoveryError
                 .into_string()
                 .map_err(|name| SourceDiscoveryError::NonUtf8Path(directory.join(name)))?;
             let path = entry.path();
+            // fault-site: source-discovery.package-directories
             let file_type = fs::file_type(&entry).map_err(|error| io_error(&path, error))?;
             // An entry's type is the link's own, never its target's: a link
             // to a directory is no directory here.
@@ -1340,6 +1342,7 @@ pub fn discover_source_scope(
     configured_roots: Option<&[String]>,
 ) -> Result<DiscoveredSourceScope, SourceDiscoveryError> {
     let root = lexical_normalize(root);
+    // fault-site: source-discovery.root
     let root_metadata = fs::symlink_metadata(&root).map_err(|error| io_error(&root, error))?;
     if !root_metadata.file_type().is_dir() {
         return Err(SourceDiscoveryError::InvalidRoot(root));
@@ -2315,6 +2318,35 @@ mod tests {
                 .all(|entry| !entry.file.starts_with(".claude/")
                     && !entry.file.starts_with("vendor-fork/")),
             "nested checkout files must not appear in scope at all"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A Python virtual environment brings scripts of its own packages', none
+    /// of them the project's, whatever its directory is called. A directory
+    /// that only has the name of one is the project's.
+    #[test]
+    fn a_virtual_environment_holds_no_source() {
+        let root = repository(
+            "virtual-environment",
+            &[
+                ("package.json", "{}"),
+                ("app/main.ts", "product"),
+                ("tools/py/pyvenv.cfg", "home = /usr/bin"),
+                ("tools/py/lib/site-packages/docs/searchtools.js", "copy"),
+                ("env/main.js", "product"),
+            ],
+        );
+        let discovered = discover_source_scope(&root, None).unwrap();
+        assert_eq!(discovered.source_files, ["app/main.ts", "env/main.js"]);
+        assert!(
+            discovered
+                .scope
+                .entries
+                .iter()
+                .all(|entry| !entry.file.starts_with("tools/")),
+            "{:?}",
+            discovered.scope.entries
         );
         fs::remove_dir_all(root).unwrap();
     }

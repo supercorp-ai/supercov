@@ -18,7 +18,7 @@ use crate::{
     coverage_report::{
         CheckedTestResult, PersistedCoverageModel, RawTestResult, javascript_coverage_model,
     },
-    evidence_archive::{EvidenceArchiveEntry, EvidenceArchiveSource, collect_sources},
+    evidence_archive::{EvidenceArchiveEntry, EvidenceDirectory, collect_sources},
     integrity::{FrontendIntegrityInputs, create_run_integrity},
     javascript_frontend::{JavascriptFrontend, kept_path},
     js_kept::Kept,
@@ -633,6 +633,7 @@ fn run_javascript(
     let _strong = StrongModeGuard::set(request.strong.as_ref());
     let total_started = Instant::now();
     let initialization_started = Instant::now();
+    // fault-site: javascript-run.root
     let root = crate::workspace::canonicalize_simplified(&request.root)
         .map_err(|error| format!("{}: {error}", request.root.display()))?;
     let nonce = now_nonce();
@@ -1755,20 +1756,20 @@ fn run_javascript(
         .join(".supercov/work")
         .join(&run_id)
         .join("evidence.raw.gz");
-    let mut entries = frontend.evidence;
-    entries.extend(
-        collect_sources(&[
-            EvidenceArchiveSource::Directory {
+    let entries = collect_sources(
+        frontend.evidence,
+        &[
+            EvidenceDirectory {
                 directory: evidence_directory,
                 prefix: None,
             },
-            EvidenceArchiveSource::Directory {
+            EvidenceDirectory {
                 directory: server_evidence_root.join(&run_id),
                 prefix: Some("server".into()),
             },
-        ])
-        .map_err(|error| error.to_string())?,
-    );
+        ],
+    )
+    .map_err(|error| error.to_string())?;
     let (mut entries, results) =
         javascript_archive_entries(entries, &frontend.limitations, &run_id, execution.exit_code)?;
     // What a splitter balances parts by, worked out now from the results
