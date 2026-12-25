@@ -248,6 +248,16 @@ pub fn during<R>(faults: &str, body: impl FnOnce() -> R) -> R {
     result
 }
 
+/// Whether [`during`] named faults for this thread. It does then itself what
+/// it would share with others, whose calls the faults would not count.
+pub(crate) fn on_this_thread() -> bool {
+    #[cfg(any(test, debug_assertions))]
+    let named = DURING.with(|during| !during.borrow().is_empty());
+    #[cfg(not(any(test, debug_assertions)))]
+    let named = false;
+    named
+}
+
 /// When the call at `site` fails this time, the errno the test chose for
 /// it, if any.
 fn failing(site: &str) -> Option<Option<i32>> {
