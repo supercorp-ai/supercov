@@ -1405,14 +1405,24 @@ mod tests {
             edited.replaced,
             [unit(", 'b')"), 6, 5, 2, unit("X-Y"), 3, 10, 3]
         );
-        // An edit may take out text of both: what is the author's in it.
+        // An edit may take out text of both: what is the author's in it. One
+        // where it ends finds nothing to lay out before it.
         let mixed = copy.edited(
             code,
             &[],
-            vec![TextEdit::replace(place("(c)"), place("Y)"), "!".into())],
+            vec![
+                TextEdit::replace(place("(c)"), place("Y)"), "!".into()),
+                TextEdit::insert(place("Y)"), 0, "?".into()),
+            ],
             Vec::new(),
         );
-        assert_eq!(mixed.code, "\u{e9} = P(a.b!Y);\nq(1);");
+        assert_eq!(mixed.code, "\u{e9} = P(a.b!?Y);\nq(1);");
+        // With no edit it is the copy it was, and so is one of nothing.
+        let same = copy.edited(code, &[12, 2, 10, 3], Vec::new(), Vec::new());
+        assert_eq!((same.code.as_str(), &same.pieces), (code, &copy.pieces));
+        assert_eq!(same.replaced, [12, 2, 10, 3]);
+        let empty = Finished::new("", Vec::new()).edited("", &[], Vec::new(), Vec::new());
+        assert_eq!((empty.code.as_str(), empty.pieces.len()), ("", 0));
     }
 
     /// A top-level function or class that starts a line starts one column in;
