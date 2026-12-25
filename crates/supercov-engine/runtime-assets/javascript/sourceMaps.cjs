@@ -1,0 +1,258 @@
+"use strict";
+// The copies' source maps, for a process that comes to need one: it prints a
+// stack, asks Node for a map, or an assertion fails. Until then the module
+// hooks hold them (moduleHooks.cjs says why).
+const { Buffer } = require("node:buffer");
+const Module = require("node:module");
+const { isAbsolute, sep } = require("node:path");
+const { fileURLToPath, pathToFileURL } = require("node:url");
+const vm = require("node:vm");
+const { callSites, compile, files, heldFile, maps, part, pathOf } = require("./processStart.cjs");
+const { LINKING } = require("./moduleHooks.cjs");
+
+const [major, minor] = process.versions.node.split(".").map(Number);
+// Supercov has Node map the project's files, not those of packages.
+const SUPPORT = { nodeModules: false, generatedCode: true };
+const setSupport = maps.setSourceMapsSupport ?? Module.setSourceMapsSupport;
+/** Runs `work` with Node reading source maps. */
+function withMaps(work) {
+    const before = Module.getSourceMapsSupport();
+    if (before.enabled)
+        return work();
+    const { holding } = maps;
+    setSupport(true, SUPPORT);
+    try {
+        return work();
+    }
+    finally {
+        // Unless what it ran has Node read them from here on.
+        if (maps.holding === holding)
+            setSupport(false, before);
+    }
+}
+/** Gives Node a file's map. Node has it for as long as the module given back is there. */
+function give(url, text) {
+    const module = new Module(url);
+    Reflect.apply(compile, module, [text, url, "commonjs"]);
+    return module;
+}
+/** Gives Node the map of a file that is held, as if it had read it there. */
+function giveFile(name, file) {
+    // A map Node hands out says how long the file's lines are: the code is
+    // there for that, blank, and nothing of it runs.
+    file.given ||= give(name.startsWith("file:") ? name : pathToFileURL(name).href, file.code.replace(/[^\n\u2028\u2029]/g, " ") + file.map);
+}
+function giveNode(name) {
+    const file = heldFile(name);
+    if (file !== undefined)
+        withMaps(() => giveFile(name, file));
+}
+function giveAll() {
+    for (const [name, file] of maps.held)
+        giveFile(name, file);
+}
+/** Node reads maps itself from here on. */
+function release() {
+    maps.holding = false;
+    setSupport(true, SUPPORT);
+    giveAll();
+}
+/** `util.getCallSites` for the function that calls this. */
+function mappedCallSites(getCallSites, args) {
+    if (maps.holding)
+        withMaps(giveAll);
+    // As many as were asked for, which is not one number where none is given,
+    // and no frame of the two functions this adds.
+    const { length } = getCallSites(...args);
+    const options = typeof args[0] === "object" ? args[0] : args[1];
+    return getCallSites(Math.min(length + 2, 200), ...(options?.sourceMap === undefined ? [] : [{ sourceMap: options.sourceMap }])).slice(2);
+}
+
+// ---- What the author wrote ------------------------------------------------
+
+/** The map of a held file, for Supercov alone. */
+function ownMap(file) {
+    if (file.sourceMap === undefined) {
+        const text = String(file.map);
+        file.sourceMap = new Module.SourceMap(JSON.parse(Buffer.from(text.slice(text.indexOf(",") + 1), "base64").toString("utf8")));
+    }
+    return file.sourceMap;
+}
+/**
+ * The author's place of what a file has at `line` and `column`: the file its
+ * map names there, that file's text if the map has it, and the line and the
+ * column. All count from one, as in a stack. Undefined where no map says.
+ *
+ * With `callsOwn`, a function of Supercov's is called there. Of an assertion
+ * with an `await` in it that is one another returned, which V8 has at the
+ * parenthesis: the author's own call is at the name.
+ */
+function authoredPlace(name, line, column, callsOwn = false) {
+    const held = heldFile(name);
+    const map = held === undefined ? Module.findSourceMap(name) : ownMap(held);
+    const entry = map?.findEntry(line - 1, column - 1);
+    if (entry?.originalSource === undefined || entry.originalLine === undefined)
+        return undefined;
+    const { sources, sourcesContent } = map.payload;
+    const { originalSource } = entry;
+    let file = originalSource;
+    if (!isAbsolute(file)) {
+        const { href } = new URL(file, name.startsWith("file:") ? name : pathToFileURL(name).href);
+        file = href.startsWith("file:") ? fileURLToPath(href) : href;
+    }
+    const text = sourcesContent?.[sources.indexOf(originalSource)];
+    let at = entry.originalColumn;
+    if (callsOwn) {
+        const written = lineOf(text, entry.originalLine + 1);
+        if (written?.[at] === "(")
+            at = /[\w$\u0080-\uffff]+\s*$/.exec(written.slice(0, at))?.index ?? at;
+    }
+    return { file, text, line: entry.originalLine + 1, column: at + 1 };
+}
+const lineOf = (text, line) => text?.split(/\r?\n/, line)[line - 1];
+/** Whether a stack's name for a file is that of one of Supercov's. */
+const isOwn = (name) => typeof name === "string" && pathOf(name)?.startsWith(__dirname + sep) === true;
+
+/** A stack as Node writes it, with each frame of a held file where the author has it. */
+function stackOf(error, trace) {
+    // Node's own formatter makes each frame a string, as these are.
+    const stack = maps.nodeStack(error, trace.map(authoredFrame));
+    if (trace[0]?.getFileName?.() === LINKING)
+        correctImport(error, stack);
+    return stack;
+}
+function authoredFrame(site, index, trace) {
+    const name = site?.getFileName?.();
+    const origin = typeof name === "string" ? undefined : site?.getEvalOrigin?.();
+    if (origin !== undefined)
+        return authoredOrigin(String(site));
+    const [line, column] = heldFile(name) === undefined ? [] : [site.getLineNumber(), site.getColumnNumber()];
+    const place = line && column && authoredName(name, line, column, index > 0 && isOwn(trace[index - 1]?.getFileName?.()));
+    if (!place)
+        return site;
+    const text = String(site);
+    const written = `${name}:${line}:${column}`;
+    const at = text.lastIndexOf(written);
+    return at < 0 ? text : text.slice(0, at) + place + text.slice(at + written.length);
+}
+/** A frame of code that was evaluated: `eval (eval at run (/app/a.js:3:5), <anonymous>:1:7)`. */
+function authoredOrigin(text) {
+    for (let at = text.indexOf(" ("); at >= 0; at = text.indexOf(" (", at + 2)) {
+        const [written, file, line, column] = /^(.+?):(\d+):(\d+)\)/.exec(text.slice(at + 2)) ?? [];
+        const place = written && authoredName(file, Number(line), Number(column));
+        if (place)
+            text = `${text.slice(0, at + 2)}${place})${text.slice(at + 2 + written.length)}`;
+    }
+    return text;
+}
+/** A place in a held file as a stack of the author's own run has it: an ES module by its URL. */
+function authoredName(name, line, column, callsOwn) {
+    const place = heldFile(name) && authoredPlace(name, line, column, callsOwn);
+    if (!place)
+        return undefined;
+    const file = name.startsWith("file:") && isAbsolute(place.file) ? pathToFileURL(place.file).href + (/[?#].*$/.exec(name)?.[0] ?? "") : place.file;
+    return `${file}:${place.line}:${place.column}`;
+}
+
+/**
+ * Of an error that says what an import did not find, Node puts the line of
+ * the import before the stack. It is the copy's line, with what Supercov
+ * added there, and becomes the author's as Node puts it there.
+ */
+function correctImport(error, stack) {
+    const settle = (value) => Object.defineProperty(error, "stack", { configurable: true, enumerable: false, writable: true, value });
+    let waiting = true;
+    Object.defineProperty(error, "stack", {
+        configurable: true,
+        enumerable: false,
+        get: () => stack,
+        set(value) {
+            waiting = false;
+            settle(value);
+            const [above, name, line, indent, marks] = /^(file:.*):(\d+)\n.*\n([ \t]*)(\^+)\n/.exec(value) ?? [];
+            const place = name && heldFile(name) && authoredPlace(name, Number(line), indent.length + 1);
+            const text = place && lineOf(place.text, place.line);
+            if (!text)
+                return;
+            // Node 22 takes the importing module's URL from here.
+            const file = major === 22 ? name : pathToFileURL(place.file).href;
+            settle(`${file}:${place.line}\n${text}\n${text.slice(0, place.column - 1).replace(/[^\t]/g, " ")}${marks}\n${value.slice(above.length)}`);
+        },
+    });
+    // Node does that at once, if it does.
+    queueMicrotask(() => waiting && settle(stack));
+}
+
+// Since these versions Node has the line of a failed assertion from V8, and
+// from the map of its file where it reads maps. Before, it opened the file the
+// call is in, and read on from there.
+const LINE_BY_MAP = major >= 25 || (major === 24 && minor >= 9) || (major === 22 && minor >= 21);
+const FALSY = "The expression evaluated to a falsy value:";
+const PLACE = "file:///supercov/assertion";
+let placed;
+/**
+ * What Node says of a failed `assert(value)`: the call, as the file has it
+ * that called `ok`. An adapter's caller has it called from a file of
+ * Supercov's, so it is called here once more, from code that says it is
+ * where the author's call is. Undefined where that is not known. `above` is
+ * the adapter's function, which the author called.
+ */
+function assertionText(ok, value, above) {
+    let callsOwn = false;
+    for (const site of callSites(above, 30) ?? []) {
+        const name = site.getFileName();
+        if (isOwn(name))
+            callsOwn = true;
+        else if (typeof name !== "string" || !name.startsWith("node:"))
+            return pathOf(name) && textAt(ok, value, name, site, callsOwn);
+        else if (!callsOwn)
+            return undefined;
+    }
+    return undefined;
+}
+function textAt(ok, value, name, site, callsOwn) {
+    const path = pathOf(name);
+    const place = authoredPlace(name, site.getLineNumber(), site.getColumnNumber(), callsOwn) ??
+        { line: site.getLineNumber(), column: site.getColumnNumber() };
+    const file = part("./sourceText.cjs").authoredFile(path);
+    let line;
+    try {
+        line = lineOf(place.text ?? files.readFileSync(file, "utf8"), place.line);
+    }
+    catch {
+        return undefined;
+    }
+    if (!line)
+        return undefined;
+    const column = place.column - 1;
+    if (!LINE_BY_MAP)
+        return messageOf(ok, value, { filename: name === path ? file : pathToFileURL(file).href, lineOffset: place.line - 1, columnOffset: column });
+    const map = JSON.stringify({ version: 3, sources: ["assertion"], sourcesContent: [line], names: [], mappings: `AAA${encoded(column)}` });
+    return withMaps(() => {
+        placed = give(PLACE, `//# sourceMappingURL=data:application/json;base64,${Buffer.from(map).toString("base64")}`);
+        return messageOf(ok, value, { filename: PLACE });
+    });
+}
+function messageOf(ok, value, place) {
+    try {
+        vm.compileFunction("ok(value)", ["ok", "value"], place)(ok, value);
+    }
+    catch (error) {
+        if (typeof error?.message === "string" && error.message.startsWith(FALSY))
+            return error.message;
+    }
+    return undefined;
+}
+/** A column as a source map has it. */
+function encoded(column) {
+    let text = "";
+    let rest = column * 2;
+    do {
+        const digit = rest % 32;
+        rest = Math.floor(rest / 32);
+        text += "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[rest > 0 ? digit + 32 : digit];
+    } while (rest > 0);
+    return text;
+}
+
+module.exports = { assertionText, authoredPlace, giveNode, mappedCallSites, release, stackOf };

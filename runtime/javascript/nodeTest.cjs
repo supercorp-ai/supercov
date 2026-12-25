@@ -1,5 +1,5 @@
 "use strict";
-const { askBuiltin } = require("./processStart.cjs");
+const { askBuiltin, maps, part } = require("./processStart.cjs");
 // Node's test runner takes `child_process`'s functions as it loads, so those
 // are changed first, as they are when the program asks for `node:test`.
 askBuiltin("test");
@@ -232,6 +232,10 @@ function wrappedRegistration(original, parentTestId, forcedStatus) {
                     // (t.assert, t.mock, ...) touch private fields that only exist on
                     // the target, never on the proxy.
                     const value = Reflect.get(target, property, target);
+                    // These are Node's own, which a measured file may call.
+                    if (property === "assert" && maps.holding)
+                        for (const file of maps.held.values())
+                            part("./moduleHooks.cjs").beforeNodeAsserts(file);
                     if ((property === "skip" || property === "todo") && typeof value === "function") {
                         return (...callArgs) => {
                             status = property === "todo" ? "todo" : "skipped";

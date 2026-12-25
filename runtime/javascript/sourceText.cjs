@@ -14,7 +14,7 @@
 // copy with the process's runtime there, so a sandboxed script is measured.
 const { isAbsolute, resolve, sep } = require("node:path");
 const { fileURLToPath } = require("node:url");
-const { files, measuredFiles, part, relativePath } = require("./processStart.cjs");
+const { callSites, files, measuredFiles, part, relativePath } = require("./processStart.cjs");
 const { existsSync, readFileSync, realpathSync, statSync } = files;
 
 const workspace = resolve(__dirname, "../..") + sep;
@@ -68,27 +68,8 @@ const testFile = (file) => /(?:^|\/)(?:tests?|__tests__|specs?|e2e)\//.test(file
 // node_modules (`.cache`, `.vite-temp`) can hold a compiled test, and is
 // left to the mapped frames.
 const readByLoaderOrPackage = (above) => {
-    const holder = {};
-    const limit = Error.stackTraceLimit;
-    const prepare = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
-    let sites;
-    try {
-        Error.stackTraceLimit = 8;
-        Error.prepareStackTrace = (_error, frames) => frames;
-        Error.captureStackTrace(holder, above);
-        sites = holder.stack;
-    }
-    catch {
-        return false;
-    }
-    finally {
-        Error.stackTraceLimit = limit;
-        if (prepare)
-            Object.defineProperty(Error, "prepareStackTrace", prepare);
-        else
-            delete Error.prepareStackTrace;
-    }
-    if (!Array.isArray(sites))
+    const sites = callSites(above, 8);
+    if (sites === undefined)
         return false;
     for (const site of sites) {
         if (site.isEval())
@@ -138,6 +119,11 @@ const readByTest = (above) => {
     }
     return false;
 };
+/** Where the author's text of a file is: the copy's own if it is as written. */
+function authoredFile(file) {
+    const inside = local(file);
+    return inside !== undefined && authored.has(inside) ? authoredText(inside) : file;
+}
 /** The file to read for `target`, which `above` was called with. */
 function asAuthored(target, above) {
     const inside = local(target);
@@ -224,4 +210,4 @@ function listName(files) {
     return `${text.length}-${(hash >>> 0).toString(16)}`;
 }
 
-module.exports = { asAuthored, copyOf };
+module.exports = { asAuthored, authoredFile, copyOf };

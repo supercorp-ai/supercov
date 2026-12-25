@@ -7,6 +7,7 @@ const { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSyn
 const Module = require("node:module");
 const { resolve, sep } = require("node:path");
 const { pathToFileURL } = require("node:url");
+const { LOAD_HOOK, heldText, splitMap } = require("./moduleHooks.cjs");
 
 const directory = process.env.SUPERCOV_COMPILE_CACHE;
 const mode = process.features.typescript;
@@ -22,11 +23,14 @@ const read = (prefix, hash) => {
     return digest(data) === hash ? data : undefined;
 };
 
+// What Node makes of a file it transforms has a map where it reads maps.
+const translates = () => mode === "strip" || process.sourceMapsEnabled;
+
 function eligible() {
     // Later Node versions already reuse translations on warm runs. Leave
     // other loaders, native coverage, and explicit cache settings alone.
     if (!directory || process.platform === "win32" || !process.versions.node.startsWith("22.") ||
-        !Module.registerHooks || !process.sourceMapsEnabled || (mode !== "strip" && mode !== "transform") ||
+        !LOAD_HOOK || !translates() || (mode !== "strip" && mode !== "transform") ||
         process.permission || process.env.NODE_V8_COVERAGE || process.env.NODE_COMPILE_CACHE !== undefined ||
         process.env.NODE_DISABLE_COMPILE_CACHE || process.env.SUPERCOV_CONTAINER)
         return false;
@@ -68,6 +72,13 @@ function translate(url, source, inputHash) {
     return js;
 }
 
+// As a worker loads a file: without its map, which it holds (moduleHooks.cjs),
+// unless it has Node read maps, as one that transforms types does.
+function asLoaded(source) {
+    const file = mode === "strip" ? splitMap(source) : undefined;
+    return file === undefined ? source : heldText(file);
+}
+
 // Use the frontend's file list as a hint only. Bound speculative work and
 // leave unsupported syntax and unreadable files to Node at their actual load.
 function prepare() {
@@ -93,7 +104,7 @@ function prepare() {
                 continue;
             remaining -= stat.size;
             const url = pathToFileURL(path).href;
-            const source = readFileSync(path);
+            const source = asLoaded(readFileSync(path));
             const inputHash = digest(source);
             const js = translate(url, source, inputHash);
             translations.push([url, [inputHash, write("translated-", js)]]);
@@ -141,7 +152,7 @@ exports.reader = function () {
         const translations = new Map(entries);
         return (url, input) => {
             const pair = translations.get(url);
-            if (!pair || input.source == null || !process.sourceMapsEnabled)
+            if (!pair || input.source == null || !translates())
                 return input;
             let source;
             try {

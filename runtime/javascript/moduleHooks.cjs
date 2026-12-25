@@ -3,10 +3,12 @@
 // found nothing was looking for. register.mjs registers these hooks in the
 // thread that loads modules where Node can, and in one of their own where it
 // cannot (resolve-loader.mjs).
-const { registerHooks } = require("node:module");
+const Module = require("node:module");
 const { dirname, resolve: resolvePath, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
-const { askBuiltin, files, part } = require("./processStart.cjs");
+const util = require("node:util");
+const { askBuiltin, files, heldFile, isMeasured, maps, onBuiltin, part } = require("./processStart.cjs");
+const { registerHooks } = Module;
 const { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } = files;
 // Whether this thread can have a `load` hook. Before 22.22.3, 24.11.1 and
 // 25.1, Node runs a CommonJS file that is imported while there is one with a
@@ -435,6 +437,219 @@ function mapToCopy(source, filename) {
         return source;
     }
 }
+
+// ---- The copies' source maps ----------------------------------------------
+// The last line of a file Supercov rewrote is its source map, so that a stack
+// names the author's lines. It is longer than the file. Node decodes it as it
+// loads the file, and most processes print no stack: that was a tenth of what
+// measuring a suite of many small programs cost. Where these hooks see every
+// module of a process, its maps are held: a file runs without its own and
+// Node maps nothing. A stack that names such a file is written here, and
+// whatever else asks Node for a map has it given then (sourceMaps.cjs).
+const MAP_COMMENT = `\n${INLINE_MAP}`;
+// Node looks up where a fatal error is in a file that says it has a map.
+const HELD_COMMENT = "\n//# sourceMappingURL=held";
+const IN_PACKAGE = /[\\/]node_modules[\\/]/;
+// Node throws here what an import did not find in a module.
+const LINKING = "node:internal/modules/esm/module_job";
+// Options with which Node's debugger or its test coverage reads the maps.
+// `node --test` gives each test file's process every option it has a value
+// for, `--inspect-port` among them.
+const READS_MAPS = /(?:^|\s)--(?:inspect(?:-brk|-wait)?|experimental-test-coverage)(?:[\s=]|$)/;
+/**
+ * Whether this process runs code it was given in place of a file: on its
+ * command line (`-e`), or through its standard input.
+ */
+const runsGivenCode = () => process._eval !== undefined ||
+    ([undefined, "-"].includes(process.argv[1]) && !process.execArgv.includes("--test"));
+/** Holds this process's maps, unless something reads them where these hooks do not see it. */
+function holdMaps() {
+    const { prepareStackTrace: nodeStack } = Error;
+    if (!LOAD_HOOK || maps.support !== Module.getSourceMapsSupport() ||
+        nodeStack?.name !== "ErrorPrepareStackTrace" || process.features.typescript === "transform" ||
+        process.env.NODE_V8_COVERAGE || process.env.VSCODE_INSPECTOR_OPTIONS || runsGivenCode() ||
+        READS_MAPS.test(`${process.execArgv.join(" ")} ${process.env.NODE_OPTIONS ?? ""}`))
+        return false;
+    const asked = () => part("./sourceMaps.cjs");
+    const { findSourceMap, setSourceMapsSupport } = Module;
+    const { setSourceMapsEnabled } = process;
+    const { getCallSites } = util;
+    maps.setSourceMapsSupport = setSourceMapsSupport;
+    maps.nodeStack = nodeStack;
+    maps.stack = {
+        // By the name Node's own has.
+        ErrorPrepareStackTrace(error, trace) {
+            if (!maps.others)
+                for (let index = 0; index < trace.length; index++) {
+                    const file = trace[index]?.getFileName?.();
+                    if (heldFile(file) !== undefined || (index === 0 && file === LINKING))
+                        return asked().stackOf(error, trace);
+                }
+            return nodeStack(error, trace);
+        },
+    }.ErrorPrepareStackTrace;
+    let formatter = maps.stack;
+    maps.formatter = {
+        configurable: true,
+        enumerable: false,
+        get: () => formatter,
+        set(value) {
+            if (this !== Error)
+                Object.defineProperty(this, "prepareStackTrace", { configurable: true, enumerable: true, writable: true, value });
+            else {
+                formatter = value;
+                // Node writes the stacks itself, by the maps it has.
+                if (typeof value !== "function")
+                    release(true);
+            }
+        },
+    };
+    Object.defineProperty(Error, "prepareStackTrace", maps.formatter);
+    hold();
+    // A program that turns maps on has Node read each, and one that turns
+    // them off has none but the copies'.
+    const switched = (native, target, parameters) => {
+        if (parameters[0] === false && !maps.others)
+            return maps.needed ? undefined : hold();
+        if (parameters[0] === true)
+            release();
+        return Reflect.apply(native, target, parameters);
+    };
+    Object.assign(Module, {
+        findSourceMap(...parameters) {
+            if (maps.holding)
+                asked().giveNode(parameters[0]);
+            return Reflect.apply(findSourceMap, this, parameters);
+        },
+        setSourceMapsSupport(...parameters) {
+            return switched(setSourceMapsSupport, this, parameters);
+        },
+    });
+    process.setSourceMapsEnabled = {
+        setSourceMapsEnabled(...parameters) {
+            return switched(setSourceMapsEnabled, this, parameters);
+        },
+    }.setSourceMapsEnabled;
+    util.getCallSites = {
+        getCallSites(...parameters) {
+            return asked().mappedCallSites(getCallSites, parameters);
+        },
+    }.getCallSites;
+    // What Node prints of a fatal error it puts together after this.
+    process.on("uncaughtExceptionMonitor", () => release());
+    // An error that leaves a script has the line it is from put before its
+    // stack, by the maps Node has.
+    onBuiltin("vm", ({ Script: { prototype } }) => {
+        for (const name of ["runInContext", "runInNewContext", "runInThisContext"])
+            beforeUse(prototype, name, () => release(true));
+    });
+    // A debugger is told of a file's map as the file is compiled, and what is
+    // typed at a prompt runs as a script does.
+    for (const name of ["inspector", "inspector/promises", "repl"])
+        onBuiltin(name, () => release(true));
+    return true;
+}
+/** Calls `first` before a program first gets the function `name` of `target`. */
+function beforeUse(target, name, first) {
+    const native = Object.getOwnPropertyDescriptor(target, name);
+    Object.defineProperty(target, name, {
+        configurable: true,
+        enumerable: native.enumerable,
+        get() {
+            Object.defineProperty(target, name, native);
+            first();
+            return native.value;
+        },
+        set(value) {
+            Object.defineProperty(this, name, this === target ? { ...native, value } : { configurable: true, enumerable: true, writable: true, value });
+        },
+    });
+}
+function hold() {
+    maps.holding = true;
+    maps.setSourceMapsSupport(false);
+}
+/** Has Node read maps itself from here on, those held first: for good, if something needs that. */
+function release(needed = false) {
+    maps.needed ||= needed;
+    if (maps.holding)
+        part("./sourceMaps.cjs").release();
+}
+/** There are maps of another's: Node reads them all, and writes the stacks. */
+function leaveToNode() {
+    if (maps.stack === undefined || maps.others)
+        return;
+    release();
+    maps.others = true;
+    if (Object.getOwnPropertyDescriptor(Error, "prepareStackTrace")?.get !== maps.formatter.get)
+        return;
+    const value = Error.prepareStackTrace;
+    Object.defineProperty(Error, "prepareStackTrace", { configurable: true, enumerable: false, writable: true, value: value === maps.stack ? maps.nodeStack : value });
+}
+/**
+ * Before the program is given Node's own `assert`. What that says of a failed
+ * `assert(value)` is the call as its line has it, found through the map of
+ * the file. Only in a file that is measured is there more in the call than
+ * the author wrote.
+ */
+function beforeNodeAsserts(file) {
+    if (file !== undefined && (file.asserts ??= isMeasured(file) && file.code.includes("assert")))
+        release(true);
+}
+/** What runs of one of the project's files: its code, without its map where that is held. */
+function withoutMap(name, source) {
+    if (maps.stack === undefined || maps.others || IN_PACKAGE.test(name))
+        return source;
+    const file = splitMap(source);
+    if (file === undefined) {
+        // Not a file of Supercov's: a map of a tool's is Node's to read.
+        if (source.includes("sourceMappingURL="))
+            leaveToNode();
+        return source;
+    }
+    file.given = !maps.holding;
+    maps.held.set(name, file);
+    return maps.holding ? heldText(file) : source;
+}
+const heldText = (file) => file.code + HELD_COMMENT;
+/** A file's code and the comment at its end with its map; undefined for a file without one. */
+function splitMap(source) {
+    const at = source.lastIndexOf(MAP_COMMENT);
+    if (at < 0)
+        return undefined;
+    const end = source.indexOf("\n", at + MAP_COMMENT.length);
+    if (end >= 0 && end < source.length - 1)
+        return undefined;
+    if (typeof source === "string")
+        return { code: source.slice(0, at), map: source.slice(at) };
+    // As Node decodes a module.
+    const code = source.toString("utf8", 0, at);
+    return { code: code.charCodeAt(0) === 0xFEFF ? code.slice(1) : code, map: source.subarray(at) };
+}
+let required;
+/** What a CommonJS file is compiled from. */
+function compiled(text, file) {
+    const asRead = text === required;
+    required = undefined;
+    if (asRead)
+        return withoutMap(file, text);
+    if (maps.stack === undefined || maps.others || !text.includes("sourceMappingURL=") || IN_PACKAGE.test(file))
+        return text;
+    // Node reads one that is imported past the hooks. Any other is a tool's
+    // text, by a map of the tool's, which may have read the file's own.
+    let read;
+    try {
+        read = readFileSync(file, "utf8");
+    }
+    catch {
+        // Code that is in no file.
+    }
+    if (read === text)
+        return withoutMap(file, text);
+    leaveToNode();
+    return text;
+}
+
 async function load(url, context, nextLoad) {
     return loaded(url, await nextLoad(url, context));
 }
@@ -454,8 +669,8 @@ const isLoading = () => loading;
 function loadSync(url, context, nextLoad) {
     if (!url.startsWith("node:"))
         countLoad();
-    const required = context.conditions?.includes("require");
-    if (!required && url === RUNTIME)
+    const isRequired = context.conditions?.includes("require");
+    if (!isRequired && url === RUNTIME)
         return { format: "module", shortCircuit: true, source: runtimeExports() };
     const outer = loading;
     loading = true;
@@ -466,7 +681,11 @@ function loadSync(url, context, nextLoad) {
     finally {
         loading = outer;
     }
-    return required ? result : loaded(url, result);
+    if (!isRequired)
+        return loaded(url, result);
+    // Compiled by `Module.prototype._compile`, as `compiled` has it.
+    required = result.source;
+    return result;
 }
 // Supercov's own ES modules import the runtime this process has, which is
 // loaded as CommonJS (`part`): a process never has two.
@@ -476,8 +695,16 @@ function runtimeExports() {
 }
 function loaded(url, result) {
     noteLoaded(url);
-    if (!NODE_COVERAGE_FILTERS || result.source == null || !url.startsWith("file:"))
+    if (result.source == null || !url.startsWith("file:"))
         return result;
+    if (!NODE_COVERAGE_FILTERS) {
+        // A CommonJS file is compiled from what `require` reads.
+        if (result.format !== "module" && result.format !== "module-typescript")
+            return result;
+        const bytes = result.source;
+        const source = withoutMap(url, typeof bytes === "string" ? bytes : Buffer.from(bytes.buffer ?? bytes, bytes.byteOffset, bytes.byteLength));
+        return typeof source === "string" ? { ...result, source } : result;
+    }
     const text = typeof result.source === "string" ? result.source : Buffer.from(result.source).toString("utf8");
     const mapped = mapToCopy(text, fileURLToPath(url));
     return mapped === text ? result : { ...result, source: mapped };
@@ -488,17 +715,25 @@ function loaded(url, result) {
 const RESOLVE_HOOK = typeof registerHooks === "function" && (LOAD_HOOK || !NODE_COVERAGE_FILTERS);
 
 module.exports = {
+    LINKING,
     LOAD_HOOK,
     NODE_COVERAGE_FILTERS,
     RESOLVE_HOOK,
+    beforeNodeAsserts,
+    compiled,
     countLoad,
+    heldText,
+    holdMaps,
     initialize,
     isLoading,
+    leaveToNode,
     load,
     loadSync,
     mapToCopy,
+    release,
     rememberStart,
     resolve,
     resolveSync,
     resolvingInCopy,
+    splitMap,
 };

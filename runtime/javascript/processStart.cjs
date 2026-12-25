@@ -108,6 +108,65 @@ function measuredFiles() {
     return measured;
 }
 
+// ---- The copies' source maps ----------------------------------------------
+
+/**
+ * The source maps this process holds back (moduleHooks.cjs): a file's code
+ * and its map, by the name a stack's frames have for the file.
+ */
+const maps = { holding: false, held: new Map() };
+const paths = new Map();
+/** The path of a file that is named by its URL or its path; undefined for what is neither. */
+function pathOf(name) {
+    if (typeof name !== "string" || !name.startsWith("file:"))
+        return /^(?:[\\/]|[A-Za-z]:[\\/])/.test(name) ? name : undefined;
+    if (!paths.has(name)) {
+        let path;
+        try {
+            path = fileURLToPath(name);
+        }
+        catch {
+            // A URL that names no file.
+        }
+        paths.set(name, path);
+    }
+    return paths.get(name);
+}
+/** What is held of the file a frame names: that of an ES module by its URL, or by its path where it was required. */
+function heldFile(name) {
+    return maps.held.get(name) ?? (maps.held.size > 0 && typeof name === "string" && name.startsWith("file:") ? maps.held.get(pathOf(name)) : undefined);
+}
+/** Whether a held file is one Supercov measures: in a test file it only wraps assertions. */
+const isMeasured = (file) => file.measured ??= file.code.includes("mcdcBegin");
+
+const asSites = (_error, sites) => sites;
+/**
+ * The frames above the function `above`, as V8 has them and past what formats
+ * a stack, which costs several times as much. Undefined where a program keeps
+ * them from being read.
+ */
+function callSites(above, limit) {
+    const { stackTraceLimit } = Error;
+    const prepare = Reflect.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+    Reflect.set(Error, "stackTraceLimit", limit);
+    Reflect.defineProperty(Error, "prepareStackTrace", { configurable: true, enumerable: false, writable: true, value: asSites });
+    try {
+        const holder = {};
+        Error.captureStackTrace(holder, above);
+        return Array.isArray(holder.stack) ? holder.stack : undefined;
+    }
+    catch {
+        return undefined;
+    }
+    finally {
+        Reflect.set(Error, "stackTraceLimit", stackTraceLimit);
+        if (prepare)
+            Reflect.defineProperty(Error, "prepareStackTrace", prepare);
+        else
+            Reflect.deleteProperty(Error, "prepareStackTrace");
+    }
+}
+
 // ---- Built-in modules -----------------------------------------------------
 
 // What Supercov changes in a built-in module, until the program asks for it:
@@ -168,14 +227,21 @@ const ON_BUILTIN = Symbol.for("supercov.onBuiltin");
 let started = false;
 /** Once in a process, by whichever preload is first. */
 function start() {
+    // Another preload can turn maps on for a tool of its own: Node makes this
+    // anew each time. One that ran before this may have.
+    if (process._preload_modules?.[0]?.endsWith("v8CoverageHook.cjs"))
+        maps.support = Module.getSourceMapsSupport?.();
     if (started)
         return;
     started = true;
     Module._load = supercovStartLoad;
     if (typeof nodeBuiltin === "function")
         process.getBuiltinModule = function getBuiltinModule(id) {
-            if (typeof id === "string")
+            if (typeof id === "string") {
                 askBuiltin(id);
+                if (maps.holding && named(id).startsWith("assert"))
+                    part("./moduleHooks.cjs").release(true);
+            }
             return Reflect.apply(nodeBuiltin, this, [id]);
         };
     else
@@ -400,18 +466,24 @@ module.exports = {
     askBuiltin,
     askEveryBuiltin,
     builtin,
+    callSites,
     commandSummary,
+    compile,
     fileMode,
     files,
+    heldFile,
     installRuntime,
     instanceToken,
+    isMeasured,
     localFile,
     makeDirectory,
+    maps,
     measuredFiles,
     onBuiltin,
     openToAll,
     ownCrypto,
     part,
+    pathOf,
     processInstanceToken,
     programLoad,
     recordExecution,

@@ -10,7 +10,7 @@ if (process[shared] === undefined) {
     const { createRequire } = process.getBuiltinModule?.("node:module") ?? await import("node:module");
     createRequire(import.meta.url)("./v8CoverageHook.cjs");
 }
-const { askBuiltin, askEveryBuiltin, builtin, commandSummary, installRuntime, measuredFiles, onBuiltin, part, programLoad, recordExecution, setRuntime, writeNodeTestProcessTime, writePlaywrightCacheWhole, } = process[shared];
+const { askBuiltin, askEveryBuiltin, builtin, commandSummary, installRuntime, maps, measuredFiles, onBuiltin, part, programLoad, recordExecution, setRuntime, writeNodeTestProcessTime, writePlaywrightCacheWhole, } = process[shared];
 const Module = builtin("node:module");
 const fs = builtin("node:fs");
 const { types } = builtin("node:util");
@@ -20,26 +20,6 @@ const { env, execArgv } = process;
 const { uptime } = process;
 const entrypoint = process.argv[1]?.replaceAll("\\", "/") ?? "";
 const projectRoot = env.SUPERCOV_PROJECT_ROOT?.replaceAll("\\", "/").replace(/\/$/, "");
-// Supercov runs Node with --enable-source-maps so a stack through an
-// instrumented copy names the project's file. The flag also reads the maps
-// every package ships, which a plain run never does: a third of the CPU a
-// measured Vitest suite added. Where Node can, Supercov's flag maps the
-// project's files alone, unless the command asked for maps itself: a second
-// flag in NODE_OPTIONS, or one on its own command line.
-if ((env.NODE_OPTIONS ?? "").split(/\s+/).filter((option) => option === "--enable-source-maps").length === 1 &&
-    !execArgv.includes("--enable-source-maps") &&
-    typeof Module.setSourceMapsSupport === "function")
-    Module.setSourceMapsSupport(true, { nodeModules: false, generatedCode: true });
-// `node --check` with source maps on fails on any file with an inline map
-// ("TypeError: WeakRef: invalid target", Node 24), and every instrumented
-// copy has one: a site's `node --check assets/scripts/landing.js` failed its
-// test command. A syntax check runs nothing that a stack trace could name.
-if (execArgv.includes("--check") || execArgv.includes("-c")) {
-    if (typeof Module.setSourceMapsSupport === "function")
-        Module.setSourceMapsSupport(false);
-    else
-        process.setSourceMapsEnabled?.(false);
-}
 // Each child a program starts gets this run's settings, and what became of it
 // is noted (launchSupervisor.cjs). This goes before the runtime loads: its own
 // change, which passes on the test a child is started for, goes around it.
@@ -77,6 +57,28 @@ if (!process.__SUPERCOV_DIAGNOSTIC_REPORTER__ &&
 // Supercov's ES modules get this process's runtime from the `load` hook. Where
 // this thread has none, they import it as the ES module it is.
 const hooks = part("./moduleHooks.cjs");
+// `node --check` with source maps on fails on any file with an inline map
+// ("TypeError: WeakRef: invalid target", Node 24), and every instrumented
+// copy has one: a site's `node --check assets/scripts/landing.js` failed its
+// test command. A syntax check runs nothing that a stack trace could name.
+if (execArgv.includes("--check") || execArgv.includes("-c")) {
+    if (typeof Module.setSourceMapsSupport === "function")
+        Module.setSourceMapsSupport(false);
+    else
+        process.setSourceMapsEnabled?.(false);
+}
+// Supercov runs Node with --enable-source-maps so a stack through an
+// instrumented copy names the project's file. The flag also reads the maps
+// every package ships, which a plain run never does: a third of the CPU a
+// measured Vitest suite added. Where Node can, Supercov's flag maps the
+// project's files alone, and those when a stack needs them, unless the
+// command asked for maps itself: a second flag in NODE_OPTIONS, or one on its
+// own command line.
+else if ((env.NODE_OPTIONS ?? "").split(/\s+/).filter((option) => option === "--enable-source-maps").length === 1 &&
+    !execArgv.includes("--enable-source-maps") &&
+    typeof Module.setSourceMapsSupport === "function" &&
+    !hooks.holdMaps())
+    Module.setSourceMapsSupport(true, { nodeModules: false, generatedCode: true });
 if (!hooks.LOAD_HOOK)
     setRuntime(await import(`${own}runtime.mjs`));
 // Direct instrumentation must initialize the collector before script files
@@ -433,8 +435,9 @@ Module.prototype._compile = function _compile(content, filename, ...rest) {
     if (typeof content === "string" && typeof filename === "string") {
         if (ADDED_TO.test(filename))
             content = part("./frameworks.cjs").appended(content, filename);
-        if (hooks.NODE_COVERAGE_FILTERS)
-            content = hooks.mapToCopy(content, filename);
+        content = hooks.NODE_COVERAGE_FILTERS
+            ? hooks.mapToCopy(content, filename)
+            : hooks.compiled(content, filename);
     }
     return Reflect.apply(compile, this, [content, filename, ...rest]);
 };
@@ -465,6 +468,9 @@ if (hooks.RESOLVE_HOOK) {
     Module.registerHooks = function (...args) {
         resolveBack();
         resolveOffDuringRequire = false;
+        // A tool whose hook reads a file through this one reads its map.
+        if (args[0]?.load)
+            hooks.leaveToNode();
         return Reflect.apply(registerHooks, this, args);
     };
     // Playwright compiles ES modules in the hooks thread its own loader
@@ -584,3 +590,6 @@ if (env.SUPERCOV_CJS_INTERCEPT === "1" &&
         replacements.set(name, nodeAssert("./nodeAssert.cjs"))
             .set(`${name}/strict`, nodeAssert("./nodeAssertStrict.cjs"));
 }
+else if (maps.stack !== undefined)
+    for (const name of ["assert", "node:assert", "assert/strict", "node:assert/strict"])
+        replacements.set(name, (parent) => hooks.beforeNodeAsserts(maps.held.get(parent?.filename)));
