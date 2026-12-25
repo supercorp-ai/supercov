@@ -4037,7 +4037,8 @@ for (const x of [1]) { break; }\n";
     }
 
     /// A strong pass keeps the authored copy of a source it gives no switch,
-    /// which runs as written; a copy that cannot be kept stops the
+    /// which runs as written, but for the assertions it makes: those are
+    /// tracked as a test file's are. A copy that cannot be kept stops the
     /// preparation.
     #[test]
     fn a_strong_pass_keeps_a_source_it_gives_no_switch_as_written() {
@@ -4046,11 +4047,25 @@ for (const x of [1]) { break; }\n";
         STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = Some(Default::default()));
         let authored =
             |workspace: &Path| workspace.join(AUTHORED_DIRECTORY).join("src/example.mjs");
-        let (source_root, workspace, project) = frontend_fixture();
+        let (source_root, workspace, _) = frontend_fixture();
+        let asserts =
+            "import assert from 'node:assert';\nexport const check = (value) => assert(value);\n";
+        for root in [&source_root, &workspace] {
+            fs::write(root.join("src/check.mjs"), asserts).unwrap();
+        }
+        let project = discover_coverage_project(
+            &source_root,
+            &BTreeMap::new(),
+            &["node".into(), "--test".into()],
+        )
+        .unwrap();
         let kept = prepare_javascript_frontend(&workspace, &project, "collector", "cache");
         let written = fs::read_to_string(source_root.join("src/example.mjs")).unwrap();
         let ran = fs::read_to_string(workspace.join("src/example.mjs")).unwrap();
         let copy = fs::read_to_string(authored(&workspace)).unwrap();
+        let tracked = fs::read_to_string(workspace.join("src/check.mjs")).unwrap();
+        let untracked =
+            fs::read_to_string(workspace.join(AUTHORED_DIRECTORY).join("src/check.mjs")).unwrap();
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(workspace);
 
@@ -4064,9 +4079,15 @@ for (const x of [1]) { break; }\n";
         STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = None);
         STRONG_FOR_TEST.with(|flag| flag.set(None));
 
-        kept.unwrap();
+        // The test's own assertion, and the source's.
+        assert_eq!(kept.unwrap().assertion_calls, 2);
         assert_eq!(ran, written);
         assert_eq!(copy, written);
+        assert!(
+            tracked.contains("(\"node:assert.ok\", \"src/check.mjs:2:33\""),
+            "{tracked}"
+        );
+        assert_eq!(untracked, asserts);
         assert!(blocked.is_err());
     }
 

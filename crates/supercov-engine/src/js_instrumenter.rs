@@ -16845,7 +16845,7 @@ export const r = v && w && q;
     /// the file a second map, of the instrumented text.
     #[test]
     fn a_measured_files_assertions_are_tracked_in_its_own_copy() {
-        let javascript = "import assert from 'node:assert';\nexport function check(value) {\n  const \u{e9} = '\u{1F600}'; if (value) assert(\u{e9} && value > 2);\n  assert.equal(value?.a, 3); return value;\n}\nexport const later = async (x) => {\n  assert.equal(await x, 4);\n  assert['ok'](await x);\n};\n";
+        let javascript = "import assert from 'node:assert';\nexport function check(value) {\n  value?.call?.();\n  const \u{e9} = '\u{1F600}'; if (value) assert(\u{e9} && value > 2);\n  assert.equal(value?.a, 3); return value;\n}\nexport const later = async (x) => {\n  assert.equal(await x, 4);\n  assert['ok'](await x);\n};\n";
         let typescript = "import { strict as assert } from 'node:assert';\nexport function check(value: number | undefined): number {\n  assert(value);\n  return value;\n}\n";
         let script = "const assert = require('node:assert');\nmodule.exports = (value) => assert.ok(value);\n";
         for (file, source, operations) in [
