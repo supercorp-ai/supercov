@@ -174,9 +174,14 @@ function correctImport(error, stack) {
             const text = place && lineOf(place.text, place.line);
             if (!text)
                 return;
-            // Node 22 takes the importing module's URL from here.
-            const file = major === 22 ? name : pathToFileURL(place.file).href;
-            settle(`${file}:${place.line}\n${text}\n${text.slice(0, place.column - 1).replace(/[^\t]/g, " ")}${marks}\n${value.slice(above.length)}`);
+            const inFile = (file) => `${file}:${place.line}\n${text}\n${text.slice(0, place.column - 1).replace(/[^\t]/g, " ")}${marks}\n${value.slice(above.length)}`;
+            const authored = pathToFileURL(place.file).href;
+            if (major !== 22)
+                return settle(inFile(authored));
+            // Node 22 reads the importing module's URL here at once, to look
+            // for what that imports: the copy's.
+            settle(inFile(name));
+            queueMicrotask(() => settle(inFile(authored)));
         },
     });
     // Node does that at once, if it does.

@@ -1,10 +1,12 @@
 "use strict";
+const { findSourceMap } = require("node:module");
 const { dirname, isAbsolute, resolve, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const { appendEvidenceRecord, atomicWriteFileSync, sha256Hex } = require("./atomic.cjs");
 const { callSites, files, heldFile, isMeasured, localFile, maps, part, pathOf, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
 const { inferTestProvenance, testTags } = require("./provenance.cjs");
 const { readFileSync } = files;
+const [major, minor] = process.versions.node.split(".").map(Number);
 
 // What a test's record says of its file, the same for each of its tests.
 let lastRecorded = {};
@@ -113,13 +115,22 @@ function placeOf(site) {
     const authored = part("./sourceMaps.cjs").authoredPlace(name, place.line, place.column);
     return authored ? { file: authored.file, line: authored.line, column: authored.column } : place;
 }
+// From these versions on, Node takes the place of a test through the map it
+// has of the file. Told a mapped place, it mapped that once more: each test a
+// file run through tsx registers was reported at one line of it, or Node 22.3
+// failed on a place its map says nothing of.
+const MAPS_PLACES = typeof Bun === "undefined" && (major >= 22 || (major === 20 && minor >= 14));
 const placeInCopy = (site) => ({ file: site.getFileName(), line: site.getLineNumber(), column: site.getColumnNumber() });
 /** Where Node is to be told a call is, which takes that through each map it was given. */
 const toldPlace = (site) => heldFile(site.getFileName())?.given ? placeInCopy(site) : placeOf(site);
-/** The same where Node has the maps of a tool, and writes the stacks. */
+/** The same where a stack tells, for a file whose map Node has; undefined for any other. */
 function toldByNode(boundary) {
-    const [site] = maps.others && Error.prepareStackTrace === maps.nodeStack ? callSites(boundary, 1) ?? [] : [];
-    return pathOf(site?.getFileName()) === undefined ? undefined : placeInCopy(site);
+    const [site] = MAPS_PLACES ? callSites(boundary, Math.min(Error.stackTraceLimit, 1)) ?? [] : [];
+    const name = site?.getFileName();
+    if (pathOf(name) === undefined)
+        return undefined;
+    const held = heldFile(name);
+    return (held === undefined ? findSourceMap(name) : held.given) ? placeInCopy(site) : undefined;
 }
 /** Where the caller of `boundary` is, for Node to be told. */
 function callerLocation(boundary = callerLocation) {

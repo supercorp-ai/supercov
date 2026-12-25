@@ -446,8 +446,9 @@ throw new AggregateError([new Error('one')], stack(0));
     ['throws.js', /^\s+at deep \(file:\/\/.*\/src\/deep\.js:3:\d+\)$/u],
     ['rejects.js', /^RangeError: rejected$/u],
     ['no-export.js', /^\s*import \{ gone, outer as again \} from "\.\/deep\.js";$/u],
-    ['no-common-export.js', /^import \{ shelf \} from "\.\/shelf\.cjs";$/u],
-    ['reads.js', /^\s+at exports \(|^\s+at module\.exports \(/u],
+    // Node 22 explains this one, but not to a process with a `load` hook of anyone's.
+    ...(process.versions.node.startsWith('22.') ? [] : [['no-common-export.js', /^import \{ shelf \} from "\.\/shelf\.cjs";$/u]]),
+    ['reads.js', /^\s+at eval \(eval at <anonymous> \(file:\/\/.*\/src\/reads\.js:14:7\), <anonymous>:1:1\)$/u],
   ])
     compare(`node src/${file}`, root, process.execPath, [`src/${file}`], {
       // Node names the file of a fatal error by its URL, or by its path where a map does.

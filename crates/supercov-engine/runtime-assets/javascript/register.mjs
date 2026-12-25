@@ -564,13 +564,10 @@ if (env.SUPERCOV_CJS_INTERCEPT === "1" &&
 // tsx` mapped tsconfig paths: every `@/` import failed in a test that mocked a
 // module. A dependency gets the node:test adapter too, as it can register its
 // users' tests (moduleHooks.cjs); `assert` is redirected for the project's
-// files only. Package managers and Playwright's runner propagate the preload
-// to their children but never evaluate a project's test modules.
-if (env.SUPERCOV_CJS_INTERCEPT === "1" &&
-    ((projectRoot && entrypoint.startsWith(`${projectRoot}/`)) ||
-        entrypoint === "" ||
-        env.SUPERCOV_INSIDE_VITEST === "1" ||
-        (env.SUPERCOV_INSIDE_PLAYWRIGHT === "1" && !isPlaywrightEntrypoint))) {
+// files only. The process's own entry point says nothing of that: given an
+// option for Node, Mocha starts itself again by the path its package really
+// has, which is outside the copy.
+if (env.SUPERCOV_CJS_INTERCEPT === "1") {
     const belongsToProject = (parentFile) => Boolean(projectRoot &&
         parentFile?.startsWith(`${projectRoot}/`) &&
         !parentFile.includes("/node_modules/") &&
