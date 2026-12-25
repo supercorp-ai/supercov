@@ -1,0 +1,2 @@
+- `node:test`: a test is recorded with the result Node reports. One whose body passed and that failed for a subtest, a plan or a hook was recorded as passed, one that ran out of time was not recorded, and one expected to fail (`expectFailure`) was recorded as failed.
+- `node:test`: tests and hooks registered with `this.test()` and `this.after()` in a test are measured as those of `t.test()` and `t.after()` are, and a test without a body (`test.todo("name")`) is reported at its own line.

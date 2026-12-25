@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, resolve, sep } from "node:path";
+import { basename, dirname, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import hooks from "../../runtime/javascript/moduleHooks.cjs";
@@ -71,8 +71,10 @@ function copyOf(name, ...pieces) {
 // A measured file is known by the runtime function its copy names.
 const HEAD = ["const __scR = 'mcdcBegin';\n"];
 const PROBE = ["void __scR;"];
-// The author's files are in one directory and their copies in another, as in a run.
-function project(t, files) {
+// The author's files are in one directory and their copies in another, as in a
+// run. A copy's map names the author's file, to tell the two apart, unless
+// `named` says otherwise.
+function project(t, files, named = resolve) {
   const directory = realpathSync(mkdtempSync(resolve(tmpdir(), "supercov-source-maps-")));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const root = resolve(directory, "copy");
@@ -80,7 +82,7 @@ function project(t, files) {
   const preload = resolve(root, ".supercov/node_modules");
   cpSync(resolve(import.meta.dirname, "../../runtime/javascript"), preload, { recursive: true });
   for (const [file, pieces] of Object.entries({ "package.json": '{ "type": "module" }\n', ...files })) {
-    const { authored, text } = Array.isArray(pieces) ? copyOf(resolve(author, file), ...pieces) : { authored: pieces, text: pieces };
+    const { authored, text } = Array.isArray(pieces) ? copyOf(named(author, file), ...pieces) : { authored: pieces, text: pieces };
     for (const [directory, written] of [[root, text], [author, authored]]) {
       mkdirSync(dirname(resolve(directory, file)), { recursive: true });
       writeFileSync(resolve(directory, file), written);
@@ -447,6 +449,48 @@ test("tests on one line are told apart by where each is", { skip }, t => {
   const places = (file) => [...run(["--test", "--test-reporter=spec", file], { env }).out.matchAll(/^test at (.*)$/gm)].map(([, place]) => place.replaceAll("\\", "/"));
   assert.deepEqual(places("test/several.test.js"), ["test/several.test.js:3:1", "test/several.test.js:3:18", "test/several.test.js:3:43"]);
   assert.deepEqual(places("test/measured.test.js"), ["../author/test/measured.test.js:3:1", "../author/test/measured.test.js:3:19"]);
+});
+
+// The registrations of a file that has several are compiled together, from
+// what its text says of where they may be.
+test("each of a file's tests is reported where it is without Supercov", { skip }, t => {
+  const added = ["void globalThis.__scR;"];
+  const { directory, plain, run } = project(t, {
+    "test/many.test.js": [`import { describe, it, test } from "node:test";
+const no = () => { throw new Error("no"); };
+const check = test;
+describe("suite", () => {
+\tit("one", no); it("two", no);
+  /* é */ it("three", no);
+  test.skip("not run", no);
+  `, added, `describe("inner", () => {
+    for (const row of ["four", "five"])
+      it(row,
+        no);
+    check("six", no);
+  });
+});
+if (/test(e|d)/.test("tested")) test(\`seven
+\`, no); `, added, `test("eight", no);
+test.todo("nine", no);
+test("ten", no);
+`],
+  }, (_, file) => basename(file));
+  writeFileSync(resolve(directory, "compiled.cjs"), `const vm = require("node:vm");
+const { compileFunction } = vm;
+let compiled = 0;
+vm.compileFunction = (...parameters) => { compiled += parameters[0].includes("original("); return compileFunction(...parameters); };
+process.on("exit", () => { if (process.env.NODE_TEST_CONTEXT) process.stderr.write(\`compiled \${compiled}\\n\`); });
+`);
+  const args = ["--test", "--test-reporter=spec", "test/many.test.js"];
+  const places = ({ out }) => [...out.matchAll(/^test at .*many\.test\.js:(\d+:\d+)$/gm)].map(([, place]) => place);
+  const measured = run([`--require=${resolve(directory, "compiled.cjs")}`, ...args], { env: { SUPERCOV_CJS_INTERCEPT: "1" } });
+  assert.deepEqual(places(measured), places(plain(args)));
+  assert.equal(places(measured).length, 10, measured.out);
+  // The suite and "one" alone, before it is known that there are more, then
+  // all together but these: "two" and "seven" come second on their lines, what
+  // Supercov wrote moved "inner" and "eight", and "six" has another name.
+  assert.match(measured.out + measured.error, /compiled 8\b/);
 });
 
 // Told the line the tool's map gives, Node took that through the map again:

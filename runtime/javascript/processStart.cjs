@@ -149,9 +149,14 @@ const asSites = (_error, sites) => sites;
  */
 function callSites(above, limit) {
     const { stackTraceLimit } = Error;
-    const prepare = Reflect.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+    // Supercov's own formatter hands them over when asked.
+    const own = maps.stack !== undefined && Error.prepareStackTrace === maps.stack;
+    const prepare = own ? undefined : Reflect.getOwnPropertyDescriptor(Error, "prepareStackTrace");
     Reflect.set(Error, "stackTraceLimit", limit);
-    Reflect.defineProperty(Error, "prepareStackTrace", { configurable: true, enumerable: false, writable: true, value: asSites });
+    if (own)
+        maps.asSites = true;
+    else
+        Reflect.defineProperty(Error, "prepareStackTrace", { configurable: true, enumerable: false, writable: true, value: asSites });
     try {
         const holder = {};
         Error.captureStackTrace(holder, above);
@@ -162,7 +167,9 @@ function callSites(above, limit) {
     }
     finally {
         Reflect.set(Error, "stackTraceLimit", stackTraceLimit);
-        if (prepare)
+        if (own)
+            maps.asSites = false;
+        else if (prepare)
             Reflect.defineProperty(Error, "prepareStackTrace", prepare);
         else
             Reflect.deleteProperty(Error, "prepareStackTrace");

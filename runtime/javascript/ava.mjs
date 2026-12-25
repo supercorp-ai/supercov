@@ -100,7 +100,7 @@ export async function adaptAva(entrypoint) {
     // frame of the test file named it there, and a frame of a rewritten
     // module was named by its path where Node names a module by its URL:
     // `at seal (/home/me/shop/src/crypto.js:3:11)` over
-    // `at file:///home/me/shop/.supercov/workspaces/…/test/crypto.test.js:5:18`.
+    // `at file:///home/me/shop/.supercov/workspaces/.../test/crypto.test.js:5:18`.
     // A failure is told to the reporter as a state change; its stack is put
     // right on the way.
     const emit = Runner.prototype.emit;

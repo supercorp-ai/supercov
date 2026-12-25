@@ -484,6 +484,8 @@ function holdMaps() {
     maps.stack = {
         // By the name Node's own has.
         ErrorPrepareStackTrace(error, trace) {
+            if (maps.asSites)
+                return trace;
             if (!maps.others)
                 for (let index = 0; index < trace.length; index++) {
                     const file = trace[index]?.getFileName?.();
