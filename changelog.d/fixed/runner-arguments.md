@@ -1,0 +1,2 @@
+- Vitest and Jest given a `--`, as `pnpm run test -- <file>` hands one on, have their tests attributed: Supercov's own options went after it, where neither reads one, and every line was counted for no test. Playwright reads the run's configuration there too.
+- `vitest --configLoader runner` runs under Supercov, where it ended with `module is not defined`; and the loader a command names loads the project's own configuration as well, which was always bundled.

@@ -9923,6 +9923,108 @@ fn vitest_reads_each_rewritten_test_s_environment_as_it_reads_the_original() {
     assert!(said.contains(&format!("{} passed", tests.len())), "{said}");
 }
 
+/// `pnpm run test -- <file>` hands its `--` on to the runner, which reads no
+/// option after one: the run's own go before it, and each test keeps what it
+/// recorded, the runner's own filters left as they were.
+#[cfg(unix)]
+#[test]
+fn a_runner_given_operands_after_two_dashes_has_its_tests_attributed() {
+    let project = linked_project(
+        "runner-operands",
+        &[
+            ("package.json", r#"{ "name": "runner-operands" }"#),
+            ("src/pick.js", "exports.pick = (flag) => (flag ? 1 : 2);\n"),
+            (
+                "test/one.test.js",
+                "const { pick } = require('../src/pick.js');\ntest('one', () => { if (pick(true) !== 1) throw new Error('one'); });\n",
+            ),
+            (
+                "test/two.test.js",
+                "const { pick } = require('../src/pick.js');\ntest('two', () => { if (pick(false) !== 2) throw new Error('two'); });\n",
+            ),
+            (
+                "vitest.config.mjs",
+                "export default { test: { globals: true } };\n",
+            ),
+        ],
+    );
+    // Vitest leaves what follows unread; Jest takes it as patterns.
+    for (command, tests) in [
+        (
+            ["npx", "vitest", "run", "--", "test/one.test.js"].as_slice(),
+            2,
+        ),
+        (&["npx", "jest", "--", "test/one.test.js"], 1),
+    ] {
+        passes_plainly(&project, command);
+        let ran = project.supercov(&[&["--"], command].concat());
+        let said = ran.stdout() + &ran.stderr();
+        ran.succeeds();
+        assert!(!said.contains("jest.config.mjs"), "{said}");
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        assert_eq!(summary["data"]["tests"], tests, "{command:?}: {summary}");
+    }
+}
+
+/// `--configLoader` says how Vitest loads configurations, for a workspace
+/// whose own cannot be bundled: under Supercov the project's, and each of its
+/// projects', are loaded by it as well.
+#[cfg(unix)]
+#[test]
+fn vitest_loads_each_configuration_by_the_loader_the_command_names() {
+    let says = |name: &str, rest: &str| {
+        format!(
+            "const how = /\\.timestamp-/.test(new Error().stack) ? 'bundle' : import.meta.url.includes('?') ? 'native' : 'runner';\nconsole.log('CONFIG {name} ' + how);\nexport default {{ test: {{ {rest} }} }};\n"
+        )
+    };
+    let root = says(
+        "root",
+        "projects: ['packages/*/vitest.config.js', { extends: true, test: { name: 'root', include: ['test/*.test.js'] } }]",
+    );
+    let package = says("a", "name: 'a'");
+    let test = "import { expect, test } from 'vitest';\nimport { one } from '../src/one.js';\ntest('one', () => expect(one()).toBe(1));\n";
+    let project = linked_project(
+        "vitest-config-loader",
+        &[
+            ("package.json", r#"{ "name": "loader", "type": "module" }"#),
+            ("vitest.config.js", &root),
+            ("src/one.js", "export const one = () => 1;\n"),
+            ("test/one.test.js", test),
+            ("packages/a/vitest.config.js", &package),
+            ("packages/a/src/one.js", "export const one = () => 1;\n"),
+            ("packages/a/test/one.test.js", test),
+        ],
+    );
+    let configurations = |said: &str| {
+        said.lines()
+            .filter(|line| line.starts_with("CONFIG "))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    for (options, loader) in [
+        ([].as_slice(), "bundle"),
+        (&["--configLoader=runner"], "runner"),
+        (&["--config-loader", "native"], "native"),
+    ] {
+        let command = [&["npx", "vitest", "run"], options].concat();
+        passes_plainly(&project, &command);
+        let ran = project.supercov(&[&["--"], &command[..]].concat());
+        let said = ran.stdout() + &ran.stderr();
+        ran.succeeds();
+        assert_eq!(
+            configurations(&said),
+            [
+                format!("CONFIG a {loader}"),
+                format!("CONFIG root {loader}")
+            ]
+            .into(),
+            "{said}"
+        );
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        assert_eq!(summary["data"]["tests"], 2, "{summary}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn mocha_tests_are_attributed_one_by_one_and_selected_by_grep() {
