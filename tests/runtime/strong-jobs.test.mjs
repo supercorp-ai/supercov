@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -824,8 +825,9 @@ test("AVA's own timeout reaches the verdict even before the job deadline", async
         assert.equal(summary.residentJobs, summary.jobs);
     }
     finally {
-        // Windows keeps the directory while the stopped AVA process ends in it.
-        rmSync(root, { recursive: true, force: true, maxRetries: 50 });
+        // Windows keeps the directory until the stopped AVA process has ended.
+        // (Node 22's `rmSync` retries at once.)
+        await rm(root, { recursive: true, force: true, maxRetries: 20 });
     }
 });
 
