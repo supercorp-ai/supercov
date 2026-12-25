@@ -15,7 +15,9 @@ use supercov_contracts::{
 };
 
 use crate::{
-    coverage_report::{PersistedCoverageModel, RawTestResult, javascript_coverage_model},
+    coverage_report::{
+        CheckedTestResult, PersistedCoverageModel, RawTestResult, javascript_coverage_model,
+    },
     evidence_archive::{EvidenceArchiveEntry, EvidenceArchiveSource, collect_sources},
     integrity::{FrontendIntegrityInputs, create_run_integrity},
     javascript_frontend::{
@@ -112,17 +114,8 @@ impl From<String> for DirectJavascriptRunError {
 
 fn javascript_runner_declaration(
     runner: String,
-    results: &[&RawTestResult],
+    results: &[&CheckedTestResult],
 ) -> FrontendRunnerDeclaration {
-    let has_observations = |raw: &&RawTestResult| {
-        !raw.phases.is_empty()
-            || !raw.server.is_empty()
-            || raw.runtime.iter().chain(&raw.browser).any(|snapshot| {
-                !snapshot.decisions.is_empty()
-                    || !snapshot.hits.is_empty()
-                    || !snapshot.events.is_empty()
-            })
-    };
     let exact_test = results.iter().all(|raw| {
         raw.test_id
             .as_deref()
@@ -133,7 +126,7 @@ fn javascript_runner_declaration(
                 .is_none_or(|scope| raw.test_id.as_deref() == Some(scope.test_id.as_str()))
     });
     let exact_worker = results.iter().all(|raw| {
-        !has_observations(raw)
+        !raw.observed()
             || raw
                 .scope
                 .as_ref()
@@ -237,8 +230,8 @@ fn javascript_archive_entries(
     manifest: &crate::javascript_frontend::JavascriptManifest,
     run_id: &str,
     exit_code: i32,
-) -> Result<(Vec<EvidenceArchiveEntry>, Vec<RawTestResult>), String> {
-    // Every record in archive order, then parsed on every core: one after
+) -> Result<(Vec<EvidenceArchiveEntry>, Vec<CheckedTestResult>), String> {
+    // Every record in archive order, then checked on every core: one after
     // another on the run's own thread, a large Vitest run's records were
     // most of its evidence step. The first record in order that fails is
     // the error, as when they were read in turn.
@@ -247,24 +240,25 @@ fn javascript_archive_entries(
         if entry.path == "mcdc.json" || entry.path.ends_with("/mcdc.json") {
             records.push((&entry.contents, &entry.path, None));
         } else if entry.path == "mcdc.jsonl" || entry.path.ends_with(".mcdc.jsonl") {
-            let contents = entry
-                .contents
-                .strip_suffix(b"\n")
-                .ok_or_else(|| format!("{} does not end with a newline", entry.path))?;
-            for (index, line) in contents.split(|byte| *byte == b'\n').enumerate() {
-                if line.is_empty() {
+            if !entry.contents.ends_with(b"\n") {
+                return Err(format!("{} does not end with a newline", entry.path));
+            }
+            let mut start = 0;
+            for (index, end) in memchr::memchr_iter(b'\n', &entry.contents).enumerate() {
+                if start == end {
                     return Err(format!(
                         "{} contains a blank record at line {}",
                         entry.path,
                         index + 1
                     ));
                 }
-                records.push((line, &entry.path, Some(index + 1)));
+                records.push((&entry.contents[start..end], &entry.path, Some(index + 1)));
+                start = end + 1;
             }
         }
     }
     let mut results = parse_records_in_order(&records, |(bytes, path, line)| {
-        crate::coverage_report::javascript_view_result(bytes).map_err(|error| match line {
+        serde_json::from_slice::<CheckedTestResult>(bytes).map_err(|error| match line {
             None => format!("invalid {path}: {error}"),
             Some(line) => format!("invalid {path} record at line {line}: {error}"),
         })
@@ -301,13 +295,14 @@ fn javascript_archive_entries(
             browser: vec![],
             server: vec![],
         };
+        let contents = serde_json::to_vec(&command_result).expect("plain data serializes");
+        results.push(serde_json::from_slice(&contents).expect("a result reads what it wrote"));
         entries.push(EvidenceArchiveEntry {
             path: "results/command/mcdc.json".into(),
-            contents: serde_json::to_vec(&command_result).expect("plain data serializes"),
+            contents,
         });
-        results.push(command_result);
     }
-    let mut by_runner = BTreeMap::<String, Vec<&RawTestResult>>::new();
+    let mut by_runner = BTreeMap::<String, Vec<&CheckedTestResult>>::new();
     results.iter().for_each(|result| {
         by_runner
             .entry(result.provenance.runner.clone())
@@ -1259,6 +1254,7 @@ fn run_javascript(
     let supervisor = ProcessSupervisor::new_crash_safe(watchdog_program)
         .map_err(|error| DirectJavascriptRunError::Failed(error.to_string()))?;
     let output_baseline = std::cell::RefCell::new(None);
+    let recorded = source_inputs.clone().kept_beside_tests(&root);
     let execution = match execute_plan_with_supervisor(
         &supervisor,
         &plan,
@@ -1815,9 +1811,10 @@ fn run_javascript(
     // The files the run's servers loaded and read are recorded with the
     // rest, so a change to one -- a mock's `requests.json` as much as its
     // code -- is seen, and judged by the tests that reached it.
-    let mut recorded_inputs = source_inputs.clone();
+    let (mut manifest, mut packed_sources) =
+        recorded.join().unwrap_or_else(crate::threads::rethrow);
     if let Some(support) = &support
-        && let Ok(reached) = crate::fault::or(
+        && let Ok(mut reached) = crate::fault::or(
             "support-inputs",
             || Err("injected fault at support-inputs".to_owned()),
             || {
@@ -1829,15 +1826,18 @@ fn run_javascript(
             },
         )
     {
-        reached.files.into_iter().for_each(|(file, text)| {
-            recorded_inputs.files.entry(file).or_insert(text);
-        });
+        reached
+            .files
+            .retain(|file, _| !manifest.files.contains_key(file));
+        manifest.files.extend(reached.manifest().files);
+        reached.files.extend(source_inputs.files);
+        packed_sources = reached.packed_sources();
     }
     // The manifest is handed to publication as archived, with the statement
     // exclusions beside it: publication decompressed the archive it had just
     // been given to find the two.
-    let manifest = recorded_inputs.manifest();
-    let (raw, archived) = crate::lifecycle::archive_entries(entries, manifest, &archive_path)?;
+    let (raw, mut archived) = crate::lifecycle::archive_entries(entries, manifest, &archive_path)?;
+    archived.packed_sources = Some(packed_sources);
     // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-3
     remove_stored_tree_deferred(&root, &workspace.join(".supercov/evidence"))
         .map_err(|error| error.to_string())?;
@@ -2539,15 +2539,14 @@ mod environment_tests {
         assert_eq!(companion_run_id("rust-1", 1), "rust-1-server-1");
     }
 
-    fn result(runner: &str, runtime: serde_json::Value) -> RawTestResult {
-        serde_json::from_value(serde_json::json!({
+    fn result(runner: &str, runtime: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
             "testId": "t1",
             "test": "adds",
             "retry": 0,
             "provenance": { "runner": runner, "kind": "unit", "source": "runner" },
             "runtime": runtime,
-        }))
-        .unwrap()
+        })
     }
 
     fn manifest() -> crate::javascript_frontend::JavascriptManifest {
@@ -2561,21 +2560,18 @@ mod environment_tests {
     // A worker matters only to a result that observed something in it.
     #[test]
     fn a_result_that_observed_nothing_needs_no_worker() {
-        let quiet = result("vitest", serde_json::json!([{}]));
-        let declaration = javascript_runner_declaration("vitest".into(), &[&quiet]);
+        let model = |runtime| {
+            let checked = serde_json::from_value(result("vitest", runtime)).unwrap();
+            javascript_runner_declaration("vitest".into(), &[&checked]).execution_model
+        };
         assert_eq!(
-            declaration.execution_model,
+            model(serde_json::json!([{}])),
             ExecutionModel::ParallelContextPropagated
         );
-        let event = result(
-            "vitest",
-            serde_json::json!([{ "events": [{
-                "type": "hit", "id": "p1", "timestampMs": 1, "environment": "node"
-            }] }]),
-        );
-        let declaration = javascript_runner_declaration("vitest".into(), &[&event]);
         assert_eq!(
-            declaration.execution_model,
+            model(serde_json::json!([{ "events": [{
+                "type": "hit", "id": "p1", "timestampMs": 1, "environment": "node"
+            }] }])),
             ExecutionModel::ParallelUnattributed
         );
     }
@@ -3195,6 +3191,8 @@ mod tests {
     fn a_runner_is_exact_only_when_every_result_says_who_ran_it() {
         let exact = result(Some("a"), Some(0), Some(("w1", "a", 0)), true);
         let declared = |results: &[RawTestResult]| {
+            let results: Vec<CheckedTestResult> =
+                serde_json::from_slice(&serde_json::to_vec(results).unwrap()).unwrap();
             javascript_runner_declaration("vitest".into(), &results.iter().collect::<Vec<_>>())
         };
         let good = declared(std::slice::from_ref(&exact));

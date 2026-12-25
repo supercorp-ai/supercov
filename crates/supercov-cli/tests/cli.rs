@@ -27523,7 +27523,7 @@ fn a_run_whose_sources_cannot_be_written_is_not_published() {
         &["--", "node", "--test"],
         &[(
             "SUPERCOV_TEST_FAULT",
-            "fs.write#source-manifest.write-gzipped-json",
+            "fs.write#source-manifest.write-packed-sources",
         )],
     );
     assert_eq!(ran.code(), 1, "{}", ran.stderr());

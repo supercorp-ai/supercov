@@ -6,7 +6,7 @@
 //! Rust owns merging, attempt outcomes, attribution confidence, filtering and
 //! every structural coverage verdict.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -284,18 +284,22 @@ struct EventRuns {
     logicals: Vec<(String, Vec<u8>)>,
 }
 
-/// snapshotVectorKey uses the low bit for the outcome. Read conditions
-/// least significant first, stopping at the leading ternary one so that
-/// even the last unevaluated condition keeps its place.
-fn snapshot_vector(key: u64) -> Result<McdcVector, String> {
-    let mut digits = key / 2;
-    let mut values = Vec::new();
-    while digits > 1 {
-        let digit = digits % 3;
-        values.push((digit != 0).then_some(digit == 2));
-        digits /= 3;
+/// A decision's conditions, from their number: in base three, the first
+/// lowest (0 not evaluated, 1 false, 2 true), under a leading 1 that keeps
+/// even a last one that was not evaluated in its place. Whether that 1 is
+/// there.
+fn conditions(mut encoded: u64, mut condition: impl FnMut(Option<bool>)) -> bool {
+    while encoded > 1 {
+        condition([None, Some(false), Some(true)][(encoded % 3) as usize]);
+        encoded /= 3;
     }
-    if digits != 1 || values.len() > 30 {
+    encoded == 1
+}
+
+/// snapshotVectorKey uses the low bit for the outcome.
+fn snapshot_vector(key: u64) -> Result<McdcVector, String> {
+    let mut values = Vec::new();
+    if !conditions(key / 2, |value| values.push(value)) || values.len() > 30 {
         return Err("invalid decision key".into());
     }
     Ok(McdcVector {
@@ -314,69 +318,89 @@ fn snapshot_logical(key: u8) -> Result<LogicalVector, String> {
     })
 }
 
+/// An event where its snapshot holds it.
+struct EventAt<'a> {
+    event_type: &'a str,
+    id: &'a str,
+    vector: Option<&'a McdcVector>,
+    timestamp_ms: i64,
+    phase_id: Option<&'a str>,
+    environment: &'a str,
+}
+
+impl From<EventAt<'_>> for RuntimeEvent {
+    fn from(event: EventAt<'_>) -> Self {
+        Self {
+            event_type: event.event_type.to_owned(),
+            id: event.id.to_owned(),
+            vector: event.vector.cloned(),
+            timestamp_ms: event.timestamp_ms,
+            phase_id: event.phase_id.map(str::to_owned),
+            environment: event.environment.to_owned(),
+        }
+    }
+}
+
+/// The phase an event names by its place in `phases`: none is -1.
+fn event_phase(phases: &[String], at: i64) -> Result<Option<&str>, String> {
+    if at == -1 {
+        return Ok(None);
+    }
+    let phase = usize::try_from(at).ok().and_then(|at| phases.get(at));
+    Ok(Some(phase.ok_or("an event phase outside its table")?))
+}
+
 impl EventRuns {
-    fn decode(
-        self,
+    /// Each event, in order.
+    fn each(
+        &self,
         hits: &[String],
         decisions: &[DecisionSnapshot],
-        phase_only: bool,
-    ) -> Result<Vec<RuntimeEvent>, String> {
+        mut event: impl FnMut(EventAt<'_>),
+    ) -> Result<(), String> {
         let vectors = decisions
             .iter()
             .flat_map(|d| d.vectors.iter().map(|v| (&d.id, v)))
             .collect::<Vec<_>>();
-        let mut events = Vec::new();
         let mut data = self.data.as_slice();
-        let mut timestamp = 0_i64;
+        let mut timestamp_ms = 0_i64;
         while !data.is_empty() {
             let [delta, phase, count, rest @ ..] = data else {
                 return Err("incomplete event run header".into());
             };
-            timestamp = timestamp
+            timestamp_ms = timestamp_ms
                 .checked_add(*delta)
                 .ok_or("an event timestamp overflows")?;
-            let phase_id = match *phase {
-                -1 => None,
-                at => Some(
-                    self.phases
-                        .get(usize::try_from(at).unwrap_or(usize::MAX))
-                        .ok_or("an event phase outside its table")?,
-                ),
-            };
+            let phase_id = event_phase(&self.phases, *phase)?;
             let (references, tail) = usize::try_from(*count)
                 .ok()
                 .filter(|n| *n > 0)
                 .and_then(|n| rest.split_at_checked(n))
                 .ok_or("invalid event run length")?;
             data = tail;
-            references
-                .iter()
-                .try_for_each(|&reference| -> Result<(), String> {
-                    let (event_type, id, vector) = if reference < 0 {
-                        let &(id, vector) = vectors
-                            .get(usize::try_from(!reference).unwrap_or(usize::MAX))
-                            .ok_or("an event naming a vector the snapshot does not have")?;
-                        ("decision", id, Some(vector))
-                    } else {
-                        let id = hits
-                            .get(usize::try_from(reference).unwrap_or(usize::MAX))
-                            .ok_or("an event naming a hit the snapshot does not have")?;
-                        ("hit", id, None)
-                    };
-                    if !phase_only || phase_id.is_some() {
-                        events.push(RuntimeEvent {
-                            event_type: event_type.to_owned(),
-                            id: id.clone(),
-                            vector: vector.cloned(),
-                            timestamp_ms: timestamp,
-                            phase_id: phase_id.cloned(),
-                            environment: "server".into(),
-                        });
-                    }
-                    Ok(())
-                })?;
+            for &reference in references {
+                let (event_type, id, vector) = if reference < 0 {
+                    let &(id, vector) = vectors
+                        .get(usize::try_from(!reference).unwrap_or(usize::MAX))
+                        .ok_or("an event naming a vector the snapshot does not have")?;
+                    ("decision", id, Some(vector))
+                } else {
+                    let id = hits
+                        .get(usize::try_from(reference).unwrap_or(usize::MAX))
+                        .ok_or("an event naming a hit the snapshot does not have")?;
+                    ("hit", id, None)
+                };
+                event(EventAt {
+                    event_type,
+                    id,
+                    vector,
+                    timestamp_ms,
+                    phase_id,
+                    environment: "server",
+                });
+            }
         }
-        Ok(events)
+        Ok(())
     }
 }
 
@@ -445,7 +469,8 @@ impl<'de> Deserialize<'de> for EventId {
 }
 
 impl EventColumns {
-    fn decode(self, hits: &[String], phase_only: bool) -> Result<Vec<RuntimeEvent>, String> {
+    /// Each event, in order.
+    fn each(&self, hits: &[String], mut event: impl FnMut(EventAt<'_>)) -> Result<(), String> {
         let count = self.id.len();
         if [
             self.event_type.len(),
@@ -460,114 +485,50 @@ impl EventColumns {
         }
         // Both streams are in event order. Advance the sparse vector
         // column once per decision, without searching it for every hit.
-        let mut vectors = self.vector.into_iter().peekable();
-        let mut timestamp = 0_i64;
-        let mut events = Vec::with_capacity(if phase_only { 0 } else { count });
-        for (index, id) in self.id.into_iter().enumerate() {
+        let mut vectors = self.vector.iter().peekable();
+        let mut timestamp_ms = 0_i64;
+        for (index, id) in self.id.iter().enumerate() {
             let id = match id {
-                EventId::Text(id) => std::borrow::Cow::Owned(id),
-                EventId::Hit(at) => std::borrow::Cow::Borrowed(
-                    hits.get(at)
-                        .ok_or("an event naming a hit the snapshot does not have")?
-                        .as_str(),
-                ),
+                EventId::Text(id) => id,
+                EventId::Hit(at) => hits
+                    .get(*at)
+                    .ok_or("an event naming a hit the snapshot does not have")?,
             };
-            timestamp = timestamp
+            timestamp_ms = timestamp_ms
                 .checked_add(self.t[index])
                 .ok_or("an event timestamp overflows")?;
-            let event_type = self
-                .types
-                .get(self.event_type[index])
-                .ok_or("an event type outside its table")?;
-            let phase_id = match self.phase[index] {
-                -1 => None,
-                phase => Some(
-                    usize::try_from(phase)
-                        .ok()
-                        .and_then(|phase| self.phases.get(phase))
-                        .ok_or("an event phase outside its table")?
-                        .clone(),
-                ),
-            };
-            let environment = self
-                .environments
-                .get(self.environment[index])
-                .ok_or("an event environment outside its table")?;
-            let vector = vectors
-                .next_if(|(at, _)| *at == index)
-                .map(|(_, vector)| vector);
-            // Validate every event, including its timestamp delta and table
-            // references. Only allocate strings for events the view uses.
-            if phase_only && phase_id.is_none() {
-                continue;
-            }
-            events.push(RuntimeEvent {
-                event_type: event_type.clone(),
-                id: id.into_owned(),
-                vector,
-                timestamp_ms: timestamp,
-                phase_id,
-                environment: environment.clone(),
+            event(EventAt {
+                event_type: self
+                    .types
+                    .get(self.event_type[index])
+                    .ok_or("an event type outside its table")?,
+                id,
+                phase_id: event_phase(&self.phases, self.phase[index])?,
+                environment: self
+                    .environments
+                    .get(self.environment[index])
+                    .ok_or("an event environment outside its table")?,
+                vector: vectors
+                    .next_if(|(at, _)| **at == index)
+                    .map(|(_, vector)| vector),
+                timestamp_ms,
             });
         }
         if vectors.next().is_some() {
             return Err("an event vector without its event".into());
         }
-        Ok(events)
+        Ok(())
     }
 }
 
 impl TryFrom<RuntimeSnapshotWire> for RuntimeSnapshot {
     type Error = String;
 
-    fn try_from(wire: RuntimeSnapshotWire) -> Result<Self, Self::Error> {
-        wire.into_snapshot(false)
-    }
-}
-
-impl RuntimeSnapshotWire {
-    fn into_snapshot(self, explicit_only: bool) -> Result<RuntimeSnapshot, String> {
-        let mut wire = self;
-        let mut events = wire.events;
-        if let Some(mut runs) = wire.event_runs {
-            if wire.event_columns.is_some() || !events.is_empty() {
-                return Err("a snapshot mixing event runs with other events".into());
-            }
-            if !wire.decisions.is_empty() || !wire.logicals.is_empty() {
-                return Err("a snapshot mixing event runs with other vectors".into());
-            }
-            wire.decisions = std::mem::take(&mut runs.decisions)
-                .into_iter()
-                .map(|(id, keys)| {
-                    let vectors = keys
-                        .into_iter()
-                        .map(snapshot_vector)
-                        .collect::<Result<_, _>>()?;
-                    Ok(DecisionSnapshot { id, vectors })
-                })
-                .collect::<Result<_, String>>()?;
-            wire.logicals = std::mem::take(&mut runs.logicals)
-                .into_iter()
-                .map(|(id, keys)| {
-                    let vectors = keys
-                        .into_iter()
-                        .map(snapshot_logical)
-                        .collect::<Result<_, _>>()?;
-                    Ok(LogicalSnapshot { id, vectors })
-                })
-                .collect::<Result<_, String>>()?;
-            events = runs.decode(
-                &wire.hits,
-                &wire.decisions,
-                explicit_only && !wire.hits.is_empty(),
-            )?;
-        }
-        if let Some(columns) = wire.event_columns {
-            // An events-only record also establishes the presence of
-            // observations for the runner's identity checks.
-            let phase_only = explicit_only && !wire.hits.is_empty();
-            events.extend(columns.decode(&wire.hits, phase_only)?);
-        }
+    fn try_from(mut wire: RuntimeSnapshotWire) -> Result<Self, Self::Error> {
+        wire.unpack_vectors()?;
+        let mut events = std::mem::take(&mut wire.events);
+        events.reserve(wire.event_columns.as_ref().map_or(0, |held| held.id.len()));
+        wire.each_packed_event(|event| events.push(event.into()))?;
         Ok(RuntimeSnapshot {
             decisions: wire.decisions,
             hits: wire.hits,
@@ -576,6 +537,74 @@ impl RuntimeSnapshotWire {
             comparisons: wire.comparisons,
             phase_id: wire.phase_id,
         })
+    }
+}
+
+impl RuntimeSnapshotWire {
+    /// Puts the vectors its event runs hold where a snapshot has them.
+    fn unpack_vectors(&mut self) -> Result<(), String> {
+        let Some(runs) = &mut self.event_runs else {
+            return Ok(());
+        };
+        if self.event_columns.is_some() || !self.events.is_empty() {
+            return Err("a snapshot mixing event runs with other events".into());
+        }
+        if !self.decisions.is_empty() || !self.logicals.is_empty() {
+            return Err("a snapshot mixing event runs with other vectors".into());
+        }
+        self.decisions = std::mem::take(&mut runs.decisions)
+            .into_iter()
+            .map(|(id, keys)| {
+                let vectors = keys
+                    .into_iter()
+                    .map(snapshot_vector)
+                    .collect::<Result<_, _>>()?;
+                Ok(DecisionSnapshot { id, vectors })
+            })
+            .collect::<Result<_, String>>()?;
+        self.logicals = std::mem::take(&mut runs.logicals)
+            .into_iter()
+            .map(|(id, keys)| {
+                let vectors = keys
+                    .into_iter()
+                    .map(snapshot_logical)
+                    .collect::<Result<_, _>>()?;
+                Ok(LogicalSnapshot { id, vectors })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(())
+    }
+
+    /// Each event its runs or its columns hold, in order.
+    fn each_packed_event(&self, mut event: impl FnMut(EventAt<'_>)) -> Result<(), String> {
+        if let Some(runs) = &self.event_runs {
+            runs.each(&self.hits, &self.decisions, &mut event)?;
+        }
+        if let Some(columns) = &self.event_columns {
+            columns.each(&self.hits, event)?;
+        }
+        Ok(())
+    }
+}
+
+/// Evidence read to its end and found whole, of which this is all that is
+/// kept: whether anything was observed. It is refused where, and for what,
+/// reading it to use it is.
+#[derive(Default, Deserialize)]
+#[serde(try_from = "RuntimeSnapshotWire")]
+pub(crate) struct Checked {
+    pub(crate) observed: bool,
+}
+
+impl TryFrom<RuntimeSnapshotWire> for Checked {
+    type Error = String;
+
+    fn try_from(mut wire: RuntimeSnapshotWire) -> Result<Self, Self::Error> {
+        wire.unpack_vectors()?;
+        let mut observed =
+            !wire.decisions.is_empty() || !wire.hits.is_empty() || !wire.events.is_empty();
+        wire.each_packed_event(|_| observed = true)?;
+        Ok(Self { observed })
     }
 }
 
@@ -777,12 +806,36 @@ impl Default for TestProvenance {
 /// A stored test result with every runtime event decoded.
 pub type RawTestResult = TestResultRecord<RuntimeSnapshot>;
 
+/// A test result as a run that ends reads its own: it checks all of them,
+/// and needs who ran each, how long it took, and whether it observed
+/// anything. Making each one's records only to free them again was a fifth
+/// of what such a run took after its tests.
+pub(crate) type CheckedTestResult = TestResultRecord<Checked, Checked, Checked>;
+
+impl CheckedTestResult {
+    pub(crate) fn observed(&self) -> bool {
+        !self.phases.is_empty()
+            || self.server.observed
+            || self
+                .runtime
+                .iter()
+                .chain(&self.browser)
+                .any(|snapshot| snapshot.observed)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[cfg_attr(test, schemars(rename = "RawTestResult"))]
-#[serde(bound(deserialize = "S: Deserialize<'de>"))]
-pub struct TestResultRecord<S> {
+#[cfg_attr(
+    test,
+    schemars(
+        rename = "RawTestResult",
+        bound = "S: schemars::JsonSchema, B: schemars::JsonSchema, V: Default + Serialize"
+    )
+)]
+#[serde(bound(deserialize = "S: Deserialize<'de>, B: Deserialize<'de>, V: ServerWork"))]
+pub struct TestResultRecord<S, B = RuntimeSnapshot, V = Vec<ServerRecord>> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -823,10 +876,10 @@ pub struct TestResultRecord<S> {
     #[serde(default)]
     pub runtime: Vec<S>,
     #[serde(default)]
-    pub browser: Vec<RuntimeSnapshot>,
-    #[serde(default, deserialize_with = "server_records")]
+    pub browser: Vec<B>,
+    #[serde(default, deserialize_with = "server_work")]
     #[cfg_attr(test, schemars(schema_with = "inline_server_schema"))]
-    pub server: Vec<ServerRecord>,
+    pub server: V,
     /// When the attempt ran, on the runner's clock: its first and last
     /// moment, in milliseconds since the epoch. Server work that names no
     /// test is judged by it; a frontend that runs each test in a process of
@@ -850,7 +903,7 @@ const SERVER_BLOCK_SIZE: usize = 16_384;
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-struct InlineAttempt {
+pub(crate) struct InlineAttempt {
     scope: ExecutionScope,
     #[serde(default)]
     log: ServerLog,
@@ -883,9 +936,7 @@ struct ServerBlock {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct ServerLog {
-    /// The modules the ids name: each one's key, its first point and how many
-    /// it has, its first decision and how many it has.
-    modules: Vec<(String, usize, usize, usize, usize)>,
+    modules: Vec<LogModule>,
     /// What no module numbers.
     probes: Vec<ServerProbe>,
     contexts: Vec<LogContext>,
@@ -895,6 +946,10 @@ struct ServerLog {
     marks: Vec<(usize, usize, i64)>,
     ids: Vec<usize>,
 }
+
+/// A module a log's ids name: its key, its first point and how many it has,
+/// its first decision and how many it has.
+type LogModule = (String, usize, usize, usize, usize);
 
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -922,121 +977,170 @@ const DECISION_KEYS: usize = 4 * 3usize.pow(6);
 
 /// The modules of a log by the numbers their points have, and their decisions:
 /// the first, how many, and the module's index.
-struct NumberedModules {
-    keys: Vec<String>,
+struct NumberedModules<'a> {
+    modules: &'a [LogModule],
     points: Vec<(usize, usize, usize)>,
     decisions: Vec<(usize, usize, usize)>,
 }
 
-impl NumberedModules {
-    fn new(modules: Vec<(String, usize, usize, usize, usize)>) -> Self {
-        let mut numbered = Self {
-            keys: Vec::with_capacity(modules.len()),
-            points: Vec::with_capacity(modules.len()),
-            decisions: Vec::with_capacity(modules.len()),
+impl<'a> NumberedModules<'a> {
+    fn new(modules: &'a [LogModule]) -> Self {
+        let table = |numbers: fn(&LogModule) -> (usize, usize)| {
+            let mut table = modules
+                .iter()
+                .map(numbers)
+                .enumerate()
+                .map(|(at, (first, count))| (first, count, at))
+                .collect::<Vec<_>>();
+            // One with none is before the module that begins at the same number.
+            table.sort_unstable();
+            table
         };
-        for (at, (key, point, points, decision, decisions)) in modules.into_iter().enumerate() {
-            numbered.keys.push(key);
-            numbered.points.push((point, points, at));
-            numbered.decisions.push((decision, decisions, at));
+        Self {
+            modules,
+            points: table(|module| (module.1, module.2)),
+            decisions: table(|module| (module.3, module.4)),
         }
-        // One with none is before the module that begins at the same number.
-        numbered.points.sort_unstable();
-        numbered.decisions.sort_unstable();
-        numbered
     }
 
-    /// The name `~<kind><key>.<place>` of a point or a decision.
-    fn name(&self, kind: char, table: &[(usize, usize, usize)], number: usize) -> Option<String> {
-        let before = table.partition_point(|&(first, ..)| first <= number);
-        let &(first, count, at) = table[..before].last()?;
-        let place = number - first;
-        (place < count).then(|| format!("~{kind}{}.{place}", self.keys[at]))
+    /// The module a number is of, and which of its points or decisions it
+    /// names, if it is of one.
+    fn place(&self, number: usize) -> Option<(usize, usize)> {
+        let rest = number / 4;
+        let (table, at) = match number % 4 {
+            0 => (&self.points, rest),
+            1 => (&self.points, rest / 4),
+            2 if conditions((rest % DECISION_KEYS / 2) as u64, |_| {}) => {
+                (&self.decisions, rest / DECISION_KEYS)
+            }
+            _ => return None,
+        };
+        let before = table.partition_point(|&(first, ..)| first <= at);
+        let &(first, count, module) = table[..before].last()?;
+        let place = at - first;
+        (place < count).then_some((module, place))
     }
 
     /// The probe of a number that is not one of the log's own.
     fn probe(&self, number: usize) -> Option<ServerProbe> {
+        let (module, place) = self.place(number)?;
+        let named = |kind: char| Some(format!("~{kind}{}.{place}", self.modules[module].0));
         let rest = number / 4;
-        if number % 4 == 2 {
-            let mut values = Vec::new();
-            let key = rest % DECISION_KEYS;
-            let mut encoded = key / 2;
-            while encoded > 1 {
-                values.push([None, Some(false), Some(true)][encoded % 3]);
-                encoded /= 3;
-            }
-            // What is left is the leading 1.
-            if encoded != 1 {
-                return None;
-            }
-            return Some(ServerProbe {
-                record_type: "decision".into(),
-                vector: Some(McdcVector {
-                    values,
-                    outcome: key % 2 == 1,
-                }),
-                id: Some(self.name('d', &self.decisions, rest / DECISION_KEYS)?),
+        Some(match number % 4 {
+            0 => ServerProbe {
+                record_type: "hit".into(),
+                vector: None,
+                id: named('p'),
                 outcome: None,
-            });
-        }
-        let selection = number % 4 == 1;
-        let point = if selection { rest / 4 } else { rest };
-        Some(ServerProbe {
-            record_type: if selection { "logical" } else { "hit" }.into(),
-            vector: None,
-            id: Some(self.name('p', &self.points, point)?),
-            outcome: selection.then(|| ["SF", "ST", "RF", "RT"][rest % 4].into()),
+            },
+            1 => ServerProbe {
+                record_type: "logical".into(),
+                vector: None,
+                id: named('p'),
+                outcome: Some(["SF", "ST", "RF", "RT"][rest % 4].into()),
+            },
+            _ => {
+                let key = rest % DECISION_KEYS;
+                let mut values = Vec::new();
+                conditions((key / 2) as u64, |value| values.push(value));
+                ServerProbe {
+                    record_type: "decision".into(),
+                    vector: Some(McdcVector {
+                        values,
+                        outcome: key % 2 == 1,
+                    }),
+                    id: named('d'),
+                    outcome: None,
+                }
+            }
         })
     }
 }
 
 impl ServerLog {
+    /// Each mark's context and time since the one before, with the numbers
+    /// up to the next mark. The first is at the first number, and each of
+    /// the others later than the one before it, at a number.
+    fn each_mark(
+        &self,
+        mut mark: impl FnMut(&LogContext, i64, &[usize]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        if !self.ids.is_empty() && self.marks.first().is_none_or(|first| first.0 != 0) {
+            return Err("a server log without a first mark");
+        }
+        for (index, &(start, context, later)) in self.marks.iter().enumerate() {
+            let end = self
+                .marks
+                .get(index + 1)
+                .map_or(self.ids.len(), |next| next.0);
+            let context = self
+                .contexts
+                .get(context)
+                .ok_or("unknown server log context")?;
+            let ids = self
+                .ids
+                .get(start..end)
+                .filter(|ids| !ids.is_empty())
+                .ok_or("a server log mark out of place")?;
+            mark(context, later, ids)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses what [`Self::read`] does, making none of its records.
+    fn check(&self) -> Result<(), &'static str> {
+        let modules = NumberedModules::new(&self.modules);
+        let known = |&id: &usize| match id % 4 {
+            3 => id / 4 < self.probes.len(),
+            _ => modules.place(id).is_some(),
+        };
+        self.each_mark(|_, _, ids| {
+            if ids.iter().all(known) {
+                Ok(())
+            } else {
+                Err("unknown server log probe")
+            }
+        })
+    }
+
     /// Adds its records, of the attempt `scope` if of one: a probe seen in
     /// several contexts is described once.
     fn read(
-        self,
+        mut self,
         scope: &Option<std::sync::Arc<ExecutionScope>>,
         records: &mut Vec<ServerRecord>,
     ) -> Result<(), &'static str> {
-        let modules = NumberedModules::new(self.modules);
-        let own: Vec<_> = self.probes.into_iter().map(std::sync::Arc::new).collect();
-        let mut named = FastMap::<usize, std::sync::Arc<ServerProbe>>::default();
-        let mut marks = self.marks.into_iter().peekable();
-        let mut context = None;
+        let mut described = std::mem::take(&mut self.probes)
+            .into_iter()
+            .enumerate()
+            .map(|(index, probe)| (4 * index + 3, std::sync::Arc::new(probe)))
+            .collect::<FastMap<usize, _>>();
+        let modules = NumberedModules::new(&self.modules);
         let mut time = 0i64;
         records.reserve(self.ids.len());
-        for (position, id) in self.ids.into_iter().enumerate() {
-            if let Some((_, at, later)) = marks.next_if(|mark| mark.0 == position) {
-                let at = self.contexts.get(at).ok_or("unknown server log context")?;
-                time = time.saturating_add(later);
-                context = Some(std::sync::Arc::new(ServerContext {
-                    scope: scope.clone(),
-                    phase_id: at.phase_id.clone(),
-                    timestamp_ms: Some(time),
-                    request: at.request,
-                }));
-            }
-            let probe = if id % 4 == 3 {
-                own.get(id / 4).cloned()
-            } else if let Some(probe) = named.get(&id) {
-                Some(probe.clone())
-            } else {
-                modules.probe(id).map(|probe| {
-                    let probe = std::sync::Arc::new(probe);
-                    named.insert(id, probe.clone());
-                    probe
-                })
-            };
-            records.push(ServerRecord {
-                probe: probe.ok_or("unknown server log probe")?,
-                context: context.clone().ok_or("a server log without a first mark")?,
+        self.each_mark(|at, later, ids| {
+            time = time.saturating_add(later);
+            let context = std::sync::Arc::new(ServerContext {
+                scope: scope.clone(),
+                phase_id: at.phase_id.clone(),
+                timestamp_ms: Some(time),
+                request: at.request,
             });
-        }
-        // Each mark begins later than the one before, at an id.
-        match marks.next() {
-            Some(_) => Err("a server log mark out of place"),
-            None => Ok(()),
-        }
+            for &id in ids {
+                let probe = match described.entry(id) {
+                    Entry::Occupied(probe) => probe.get().clone(),
+                    Entry::Vacant(place) => {
+                        let probe = modules.probe(id).ok_or("unknown server log probe")?;
+                        place.insert(probe.into()).clone()
+                    }
+                };
+                records.push(ServerRecord {
+                    probe,
+                    context: context.clone(),
+                });
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1132,22 +1236,54 @@ fn inline_server_schema(generator: &mut schemars::SchemaGenerator) -> schemars::
     }
 }
 
+/// What a reader of results makes of what a test's process recorded.
+pub(crate) trait ServerWork: Default {
+    fn of_attempt(attempt: InlineAttempt) -> Result<Self, &'static str>;
+    fn of_records(records: Vec<ServerRecord>) -> Self;
+}
+
+impl ServerWork for Vec<ServerRecord> {
+    fn of_attempt(attempt: InlineAttempt) -> Result<Self, &'static str> {
+        attempt.into_records()
+    }
+    fn of_records(records: Self) -> Self {
+        records
+    }
+}
+
+impl ServerWork for Checked {
+    fn of_attempt(attempt: InlineAttempt) -> Result<Self, &'static str> {
+        if attempt.blocks.is_empty() {
+            attempt.log.check()?;
+        } else {
+            attempt.into_records()?;
+        }
+        Ok(Self { observed: true })
+    }
+    fn of_records(records: Vec<ServerRecord>) -> Self {
+        Self {
+            observed: !records.is_empty(),
+        }
+    }
+}
+
 /// A test can repeat its entire scope on every hit. Share equal scopes
 /// as the records arrive. Replacing them after the whole test is parsed
 /// leaves the tiny, long-lived hit ids between millions of freed strings.
-fn server_records<'de, D: serde::Deserializer<'de>>(
+fn server_work<'de, V: ServerWork, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Vec<ServerRecord>, D::Error> {
-    struct Records;
-    impl<'de> serde::de::Visitor<'de> for Records {
-        type Value = Vec<ServerRecord>;
+) -> Result<V, D::Error> {
+    struct Records<V>(std::marker::PhantomData<V>);
+    impl<'de, V: ServerWork> serde::de::Visitor<'de> for Records<V> {
+        type Value = V;
         fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
             out.write_str("an array of server records or a local attempt")
         }
         fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-            InlineAttempt::deserialize(serde::de::value::MapAccessDeserializer::new(map))?
-                .into_records()
-                .map_err(serde::de::Error::custom)
+            V::of_attempt(InlineAttempt::deserialize(
+                serde::de::value::MapAccessDeserializer::new(map),
+            )?)
+            .map_err(serde::de::Error::custom)
         }
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
             self,
@@ -1199,46 +1335,10 @@ fn server_records<'de, D: serde::Deserializer<'de>>(
                 records.push(record);
             }
             records.shrink_to_fit();
-            Ok(records)
+            Ok(V::of_records(records))
         }
     }
-    deserializer.deserialize_any(Records)
-}
-
-/// Parse only for the initial JavaScript coverage view. The archive keeps
-/// the complete record and normal deserialization returns every event.
-/// Vitest's runtime has exact assertion phases, so the view never uses
-/// an unphased event for time correlation. Browser and remote evidence
-/// still need time correlation, even for the same Vitest test.
-pub(crate) fn javascript_view_result(bytes: &[u8]) -> Result<RawTestResult, serde_json::Error> {
-    let raw: TestResultRecord<RuntimeSnapshotWire> = serde_json::from_slice(bytes)?;
-    let explicit_only = raw.provenance.runner == "vitest";
-    let runtime = raw
-        .runtime
-        .into_iter()
-        .map(|wire| wire.into_snapshot(explicit_only))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(serde::de::Error::custom)?;
-    Ok(RawTestResult {
-        runtime,
-        test_id: raw.test_id,
-        scope: raw.scope,
-        test: raw.test,
-        test_file: raw.test_file,
-        title: raw.title,
-        retry: raw.retry,
-        status: raw.status,
-        expected_status: raw.expected_status,
-        flaky: raw.flaky,
-        provenance: raw.provenance,
-        role: raw.role,
-        attribution: raw.attribution,
-        phases: raw.phases,
-        browser: raw.browser,
-        server: raw.server,
-        span: raw.span,
-        duration_ms: raw.duration_ms,
-    })
+    deserializer.deserialize_any(Records(std::marker::PhantomData))
 }
 
 fn default_test_role() -> String {
@@ -2450,7 +2550,7 @@ fn test_outcome(test: &MutableTest) -> String {
 
 /// How long a result's attempt ran: the runner's time, or, for a runner
 /// that says none (Playwright), its first and last moment.
-fn attempt_ms(raw: &RawTestResult) -> Option<u64> {
+fn attempt_ms<S, B, V>(raw: &TestResultRecord<S, B, V>) -> Option<u64> {
     raw.duration_ms.or_else(|| {
         raw.span
             .and_then(|[start, end]| u64::try_from(end.saturating_sub(start)).ok())
@@ -2461,8 +2561,8 @@ fn attempt_ms(raw: &RawTestResult) -> Option<u64> {
 /// longest record of each attempt, summed over its retries, then over the
 /// tests of one file and name. Worked out from the results alone, with no
 /// analysis, so a run keeps it as it ends (`test-times.json`).
-pub(crate) fn test_times<'r>(
-    results: impl IntoIterator<Item = &'r RawTestResult>,
+pub(crate) fn test_times<'r, S: 'r, B: 'r, V: 'r>(
+    results: impl IntoIterator<Item = &'r TestResultRecord<S, B, V>>,
 ) -> Vec<crate::source_manifest::TestTime> {
     let mut tests = FastMap::<&str, (&str, Option<&str>, BTreeMap<usize, u64>)>::default();
     for raw in results {
@@ -2498,7 +2598,7 @@ pub(crate) fn test_times<'r>(
         .collect()
 }
 
-fn raw_test_id(raw: &RawTestResult) -> &str {
+fn raw_test_id<S, B, V>(raw: &TestResultRecord<S, B, V>) -> &str {
     raw.test_id.as_deref().unwrap_or(&raw.test)
 }
 
@@ -6325,6 +6425,34 @@ mod tests {
         assert!(!plain.contains("comparisons"), "{plain}");
     }
 
+    /// A result as a report reads it. A run that ends checks it by the same
+    /// rules: it refuses what this does, for the same reason, and knows of
+    /// the others who ran them and whether they observed anything.
+    fn read_result(record: &serde_json::Value) -> Result<RawTestResult, String> {
+        let bytes = serde_json::to_vec(record).unwrap();
+        let read = serde_json::from_slice::<RawTestResult>(&bytes).map_err(|e| e.to_string());
+        let checked =
+            serde_json::from_slice::<CheckedTestResult>(&bytes).map_err(|e| e.to_string());
+        let known = |of: &RawTestResult| {
+            let observed = !of.phases.is_empty()
+                || !of.server.is_empty()
+                || of.runtime.iter().chain(&of.browser).any(|snapshot| {
+                    !snapshot.decisions.is_empty()
+                        || !snapshot.hits.is_empty()
+                        || !snapshot.events.is_empty()
+                });
+            (of.test_id.clone(), of.scope.clone(), of.retry, observed)
+        };
+        assert_eq!(
+            checked.map(|it| {
+                let observed = it.observed();
+                (it.test_id, it.scope, it.retry, observed)
+            }),
+            read.as_ref().map(known).map_err(String::clone),
+        );
+        read
+    }
+
     #[test]
     fn vitest_event_runs_restore_the_order_and_check_every_reference() {
         let snapshot = serde_json::json!({
@@ -6335,9 +6463,8 @@ mod tests {
         let mut record = serde_json::to_value(raw("a", 0, "passed", &[])).unwrap();
         record["runtime"] = serde_json::json!([snapshot]);
         record["provenance"]["runner"] = serde_json::json!("vitest");
-        let bytes = serde_json::to_vec(&record).unwrap();
-        let mut expected: RawTestResult = serde_json::from_slice(&bytes).unwrap();
-        let events = &expected.runtime[0].events;
+        let read = read_result(&record).unwrap();
+        let events = &read.runtime[0].events;
         assert_eq!(
             events
                 .iter()
@@ -6366,7 +6493,7 @@ mod tests {
             })
         );
         assert_eq!(
-            expected.runtime[0].logicals[0]
+            read.runtime[0].logicals[0]
                 .vectors
                 .iter()
                 .map(|v| (v.right, v.truthy))
@@ -6375,21 +6502,13 @@ mod tests {
         );
         assert_eq!(events[1].vector, events[4].vector);
         assert_ne!(events[1].vector, events[2].vector);
-        expected.runtime[0].events.drain(..2);
-        assert_eq!(javascript_view_result(&bytes).unwrap(), expected);
-        // A decision-only record has no independent hit list to use
-        // for the initial view. Keep even its unphased event.
+        // A record of decisions alone observed something too.
         let mut only_decisions = record.clone();
         let snapshot = &mut only_decisions["runtime"][0];
         snapshot["hits"] = serde_json::json!([]);
         snapshot["eventRuns"]["data"] = serde_json::json!([10, -1, 1, -2]);
-        let bytes = serde_json::to_vec(&only_decisions).unwrap();
-        let view = javascript_view_result(&bytes).unwrap();
-        assert_eq!(view.runtime[0].events.len(), 1);
-        assert_eq!(
-            view,
-            serde_json::from_slice::<RawTestResult>(&bytes).unwrap()
-        );
+        let only_decisions = read_result(&only_decisions).unwrap();
+        assert_eq!(only_decisions.runtime[0].events.len(), 1);
         for bad in [
             vec![1],
             vec![0, 0, 0],
@@ -6403,7 +6522,7 @@ mod tests {
         ] {
             let mut invalid = record.clone();
             invalid["runtime"][0]["eventRuns"]["data"] = serde_json::json!(bad);
-            assert!(javascript_view_result(&serde_json::to_vec(&invalid).unwrap()).is_err());
+            assert!(read_result(&invalid).is_err());
         }
         for (field, key) in [
             ("decisions", 0),
@@ -6413,12 +6532,12 @@ mod tests {
         ] {
             let mut invalid = record.clone();
             invalid["runtime"][0]["eventRuns"][field][0][1][0] = serde_json::json!(key);
-            assert!(javascript_view_result(&serde_json::to_vec(&invalid).unwrap()).is_err());
+            assert!(read_result(&invalid).is_err());
         }
         for extra in [
             serde_json::json!({"decisions":[{"id":"d","vectors":[]}]}),
             serde_json::json!({"logicals":[{"id":"a","vectors":[]}]}),
-            serde_json::json!({"events":[expected.runtime[0].events[0]]}),
+            serde_json::json!({"events":[read.runtime[0].events[0]]}),
             serde_json::json!({"eventColumns":{"types":[],"phases":[],"environments":[],"id":[],"type":[],"phase":[],"environment":[],"t":[]}}),
         ] {
             let mut invalid = record.clone();
@@ -6426,12 +6545,12 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            assert!(javascript_view_result(&serde_json::to_vec(&invalid).unwrap()).is_err());
+            assert!(read_result(&invalid).is_err());
         }
     }
 
     #[test]
-    fn javascript_views_validate_all_columns_and_keep_browser_and_explicit_events() {
+    fn event_columns_are_read_in_order_and_each_is_checked() {
         let snapshot = serde_json::json!({
             "hits": ["a","b"],
             "eventColumns": {
@@ -6443,32 +6562,23 @@ mod tests {
         let mut record = serde_json::to_value(raw("a", 0, "passed", &[])).unwrap();
         record["runtime"] = serde_json::json!([snapshot]);
         record["browser"] = record["runtime"].clone();
-        for runner in ["vitest", "jest"] {
-            record["provenance"]["runner"] = serde_json::json!(runner);
-            let bytes = serde_json::to_vec(&record).unwrap();
-            let mut expected: RawTestResult = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(expected.runtime[0].events.len(), 3);
-            assert_eq!(expected.runtime[0].events[2].timestamp_ms, 12);
-            if runner == "vitest" {
-                expected.runtime[0].events.drain(..2);
-            }
-            assert_eq!(javascript_view_result(&bytes).unwrap(), expected);
-        }
-        record["provenance"]["runner"] = serde_json::json!("vitest");
-        // A runtime with events alone still establishes attribution.
+        let read = read_result(&record).unwrap();
+        assert_eq!(read.runtime, read.browser);
+        assert_eq!(read.runtime[0].events.len(), 3);
+        assert_eq!(read.runtime[0].events[2].timestamp_ms, 12);
+        // Events alone observed something too.
         let mut events_only = record.clone();
+        events_only["browser"] = serde_json::json!([]);
         events_only["runtime"][0]["hits"] = serde_json::json!([]);
         events_only["runtime"][0]["eventColumns"]["id"] = serde_json::json!(["a", "d", "b"]);
-        let bytes = serde_json::to_vec(&events_only).unwrap();
         assert_eq!(
-            javascript_view_result(&bytes).unwrap(),
-            serde_json::from_slice::<RawTestResult>(&bytes).unwrap()
+            read_result(&events_only).unwrap().runtime[0].events,
+            read.runtime[0].events
         );
         record["runtime"][0]["eventColumns"]["id"][0] = serde_json::json!(2);
         assert!(
-            javascript_view_result(&serde_json::to_vec(&record).unwrap())
+            read_result(&record)
                 .unwrap_err()
-                .to_string()
                 .contains("an event naming a hit")
         );
     }
@@ -9749,7 +9859,7 @@ mod tests {
         // A scope alone declares the writer. An empty block or row
         // between observations must not change their order or timestamps.
         result["server"] = serde_json::json!({"scope":scope, "blocks":[]});
-        let empty = javascript_view_result(&serde_json::to_vec(&result).unwrap()).unwrap();
+        let empty = read_result(&result).unwrap();
         let header = serde_json::json!({"type":"inline-values","scope":scope});
         assert_eq!(
             serde_json::to_value(empty.server).unwrap(),
@@ -9762,7 +9872,7 @@ mod tests {
             "rows": [[0,9,[0]],[1,7,[1,0]],[1,8,[0]],[0,11,[]]]
         });
         result["server"] = serde_json::json!({"scope":scope, "blocks":[block, empty_block, block]});
-        let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
+        let read = read_result(&result).unwrap();
         let mut events = vec![header];
         for _ in 0..2 {
             events.extend([
@@ -9782,15 +9892,10 @@ mod tests {
         ] {
             block["rows"][2] = serde_json::json!(row);
             result["server"]["blocks"][2] = block.clone();
-            assert!(
-                serde_json::from_value::<RawTestResult>(result.clone())
-                    .unwrap_err()
-                    .to_string()
-                    .contains(message)
-            );
+            assert!(read_result(&result).unwrap_err().contains(message));
         }
         result["server"] = serde_json::json!({});
-        assert!(serde_json::from_value::<RawTestResult>(result).is_err());
+        assert!(read_result(&result).is_err());
     }
 
     /// A log's numbers, as "The log" in the runtime has them.
@@ -9836,7 +9941,7 @@ mod tests {
             ]
         });
         result["server"] = serde_json::json!({"scope":scope, "log":log});
-        let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
+        let read = read_result(&result).unwrap();
         let events = [
             serde_json::json!({"type":"inline-values"}),
             serde_json::json!({"type":"hit","id":"~pm.0","timestampMs":1000}),
@@ -9871,15 +9976,13 @@ mod tests {
         result["server"] = serde_json::json!({
             "scope":scope, "log":{"modules":[], "probes":[], "contexts":[{}], "marks":[], "ids":[]}
         });
-        let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
-        assert_eq!(read.server.len(), 1);
+        assert_eq!(read_result(&result).unwrap().server.len(), 1);
         // A result is read whole, or not at all.
         result["server"]["log"]["marks"] = serde_json::json!([[0, 0, 5]]);
         result["server"]["log"]["ids"] = serde_json::json!([numbered_hit(0)]);
         assert!(
-            serde_json::from_value::<RawTestResult>(result)
+            read_result(&result)
                 .unwrap_err()
-                .to_string()
                 .contains("unknown server log probe")
         );
     }
@@ -9888,7 +9991,7 @@ mod tests {
     fn a_server_log_that_names_what_it_does_not_hold_is_refused() {
         let read = |marks: &[(usize, usize, i64)], ids: &[usize]| {
             let mut records = Vec::new();
-            ServerLog {
+            let log = ServerLog {
                 modules: vec![
                     ("m".to_owned(), 1, 3, 1, 3),
                     ("n".to_owned(), 5, usize::MAX, 5, 2),
@@ -9905,9 +10008,11 @@ mod tests {
                 }],
                 marks: marks.to_vec(),
                 ids: ids.to_vec(),
-            }
-            .read(&None, &mut records)
-            .map(|()| records.len())
+            };
+            let checked = log.check();
+            let read = log.read(&None, &mut records);
+            assert_eq!(checked, read);
+            read.map(|()| records.len())
         };
         let start = [(0, 0, 1)];
         assert_eq!(read(&start, &[numbered_hit(3), described_probe(0)]), Ok(2));
@@ -10033,7 +10138,7 @@ mod tests {
         let records = serde_json::json!([scoped("a"), scoped("a"), scoped("b"),
             later, request, phased, {"type":"hit","id":"s"}]);
         result["server"] = records.clone();
-        let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
+        let read = read_result(&result).unwrap();
         let scope = |i: usize| read.server[i].context.scope.as_ref().unwrap();
         assert!(std::sync::Arc::ptr_eq(scope(0), scope(1)));
         assert_ne!(scope(1), scope(2));
@@ -10046,7 +10151,7 @@ mod tests {
         let repeated = serde_json::json!({"type":"hit","id":"s","scope":"previous"});
         result["server"] =
             serde_json::json!([scoped("a"), repeated, repeated, scoped("b"), repeated]);
-        let expanded: RawTestResult = serde_json::from_value(result.clone()).unwrap();
+        let expanded = read_result(&result).unwrap();
         assert_eq!(
             serde_json::to_value(expanded.server).unwrap(),
             serde_json::json!([
@@ -10063,21 +10168,20 @@ mod tests {
         ] {
             result["server"] = records;
             assert!(
-                serde_json::from_value::<RawTestResult>(result.clone())
+                read_result(&result)
                     .unwrap_err()
-                    .to_string()
                     .contains("missing previous scope")
             );
         }
         result["server"] = serde_json::json!([scoped("a"), {"type":"hit","scope":{}}]);
-        let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
-        assert!(error.to_string().contains("missing field `version`"));
+        let error = read_result(&result).unwrap_err();
+        assert!(error.contains("missing field `version`"));
         result["server"] = serde_json::json!([scoped("a"),{"id":"missing-kind"}]);
-        let error = serde_json::from_value::<RawTestResult>(result.clone()).unwrap_err();
-        assert!(error.to_string().contains("missing field `type`"));
+        let error = read_result(&result).unwrap_err();
+        assert!(error.contains("missing field `type`"));
         result["server"] = serde_json::json!(42);
-        let error = serde_json::from_value::<RawTestResult>(result).unwrap_err();
-        assert!(error.to_string().contains("an array of server records"));
+        let error = read_result(&result).unwrap_err();
+        assert!(error.contains("an array of server records"));
     }
 
     /// A result that does not parse fails the archive, and the batches read

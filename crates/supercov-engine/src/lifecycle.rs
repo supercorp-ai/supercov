@@ -1025,6 +1025,9 @@ pub struct Archived {
     /// with its manifest -- none where the archive holds none -- or why
     /// reading them back fails.
     pub statement_exclusions: Result<Vec<serde_json::Value>, String>,
+    /// The sources of `inputs` as a JavaScript run keeps them
+    /// (`source_manifest::RUN_SOURCES_FILE`).
+    pub packed_sources: Option<Vec<u8>>,
     /// A merge's directory of what each of its runs answers with, moved into
     /// the run as `parts` (`run_store::PARTS_DIRECTORY`).
     pub parts: Option<PathBuf>,
@@ -1035,6 +1038,7 @@ impl Default for Archived {
         Self {
             inputs: None,
             statement_exclusions: Ok(Vec::new()),
+            packed_sources: None,
             parts: None,
         }
     }
@@ -1059,7 +1063,7 @@ pub(crate) fn archive_entries(
         Archived {
             inputs: Some(inputs),
             statement_exclusions,
-            parts: None,
+            ..Archived::default()
         },
     ))
 }
@@ -1209,8 +1213,13 @@ pub(crate) fn publish_run_with_fault(
     // index, the run's view or what each test ran analyses the evidence and
     // keeps what it built, as it does for a merge. Analysing every run here
     // was most of the time a measured command spent after its tests.
-    let prepared =
-        crate::source_manifest::prepare_publication_with(root, &staging, metadata, archived_inputs);
+    let prepared = crate::source_manifest::prepare_publication_with(
+        root,
+        &staging,
+        metadata,
+        archived_inputs,
+        archived.packed_sources,
+    );
     if let Err(reason) = prepared {
         let _ = remove_stored_tree_deferred(root, &staging);
         return Err(LifecycleError::InvalidState(format!(
@@ -3914,8 +3923,7 @@ mod tests {
             &evidence,
             Archived {
                 inputs: Some(inputs),
-                statement_exclusions: Ok(Vec::new()),
-                parts: None,
+                ..Archived::default()
             },
         )
         .unwrap_err();
