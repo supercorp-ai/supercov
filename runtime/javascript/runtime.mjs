@@ -213,7 +213,6 @@ var _a2;
 var testId = (_a2 = runtimeGlobal.__SUPERCOV_MCDC_TEST_ID__) != null ? _a2 : "unscoped";
 var storageKey = "__supercov_coverage_" + testId;
 var phaseStorageKey = "__supercov_phase";
-var pendingDefaults = /* @__PURE__ */ new Map();
 function vectorKey(vector) {
   let key = "";
   for (let index = 0; index < vector.values.length; index += 1) {
@@ -3237,9 +3236,6 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
       file.clock.e = previousEpoch;
   }
 }
-function selectionBegin(shortId, rightId) {
-  return { shortId, rightId, rightEvaluated: false };
-}
 function applyInferredName(value, inferredName) {
   if (inferredName && typeof value === "function" && value.name === "") {
     Object.defineProperty(value, "name", {
@@ -3259,32 +3255,7 @@ var hostNamesParenthesizedAssignments = (() => {
 function parenthesizedAssignmentValue(value, inferredName) {
   return hostNamesParenthesizedAssignments ? applyInferredName(value, inferredName) : value;
 }
-function selectionRight(frame, value, inferredName) {
-  frame.rightEvaluated = true;
-  return applyInferredName(value, inferredName);
-}
 var selectionOutcomeKeys = ["SF", "ST", "RF", "RT"];
-var selectionBranchIds = /* @__PURE__ */ new Map();
-function selectionEnd(frame, value) {
-  const right = frame.rightEvaluated;
-  coverageHit(right ? frame.rightId : frame.shortId);
-  recordSelectionOutcome(frame.shortId, (right ? 2 : 0) + (value ? 1 : 0));
-  return value;
-}
-// Per-operand outcomes for the verifier: which side was selected and whether
-// the result is truthy. With the operator (known from the manifest) this gives
-// each operand's outcome. The branch id is cut from the outcome's id -- its
-// short or right id, which share it -- once, not on every evaluation.
-function recordSelectionOutcome(id, outcome) {
-  let branchId = selectionBranchIds.get(id);
-  if (branchId === void 0) {
-    const separator = id.lastIndexOf(":");
-    branchId = separator > 0 ? id.slice(0, separator) : null;
-    selectionBranchIds.set(id, branchId);
-  }
-  if (branchId !== null)
-    recordLogicalOutcome(branchId, outcome);
-}
 // The outcomes of a selection by its branch id, or by the name of its point
 // that was hit, whose branch the report reads from the point's id. `hit` is
 // that point's number.
@@ -3312,9 +3283,8 @@ function recordLogicalOutcome(branchId, outcome, hit) {
 }
 // A JSX expression container has nowhere to put a statement and cannot hold a
 // bare comma operator, so a rendered expression carries its probe as a call
-// that returns the value through. Like optionalSelect, it records after the
-// value evaluates: an expression that throws is reported unevaluated rather
-// than covered.
+// that returns the value through. It records after the value evaluates: an
+// expression that throws is reported unevaluated rather than covered.
 // `a < b` (op 0), `a <= b` (1), `a > b` (2), `a >= b` (3). The operands were
 // evaluated once, by the program, before this call; the relation is read
 // from them only when both are primitives of one kind or both Dates, which
@@ -4080,10 +4050,6 @@ function renderedValueV2(file, index, value) {
   coverageHitV2(file, index);
   return value;
 }
-function optionalSelect(shortId, continuedId, value) {
-  coverageHit(value === null || value === void 0 ? shortId : continuedId);
-  return value;
-}
 // `a || b` (kind 0), `a && b` (1), `a ?? b` (2), with the program's own
 // operator between the two calls: the left operand records its short outcome
 // when it decides the result -- truthy, falsy, present -- and the right one
@@ -4191,13 +4157,6 @@ function optionalSelectV2(file, first, value, links, call) {
   optionalChainCut = nullish && (links & 2) !== 0;
   return value;
 }
-function optionalCallBegin(shortId, continuedId) {
-  return { shortId, continuedId, reached: false, continued: false };
-}
-function optionalCallReached(frame, value) {
-  frame.reached = true;
-  return value;
-}
 // Spread into an optional call's arguments to mark that the call went ahead:
 // it yields nothing, and allocates nothing per call.
 var optionalCallDone = { done: true, value: void 0 };
@@ -4211,15 +4170,6 @@ var optionalCallEmptySpread = {
     return optionalCallEmptyIterator;
   }
 };
-function optionalCallContinued(frame) {
-  frame.continued = true;
-  return optionalCallEmptySpread;
-}
-function optionalCallEnd(frame, value) {
-  if (frame.reached)
-    coverageHit(frame.continued ? frame.continuedId : frame.shortId);
-  return value;
-}
 // The site's state, read after the chain: 0 not reached, 1 reached and
 // short-circuited, 2 called. Short and continued are two V2 points.
 function optionalCallEndV2(file, first, value, state) {
@@ -4227,26 +4177,11 @@ function optionalCallEndV2(file, first, value, state) {
     coverageHitV2(file, state === 2 ? first + 1 : first);
   return value;
 }
-function defaultSelected(defaultId, value, inferredName) {
-  var _a8;
-  pendingDefaults.set(defaultId, ((_a8 = pendingDefaults.get(defaultId)) != null ? _a8 : 0) + 1);
-  return applyInferredName(value, inferredName);
-}
-function defaultEntered(defaultId, providedId) {
-  var _a8;
-  const pending = (_a8 = pendingDefaults.get(defaultId)) != null ? _a8 : 0;
-  if (pending > 0) {
-    pendingDefaults.set(defaultId, pending - 1);
-    coverageHit(defaultId);
-  } else {
-    coverageHit(providedId);
-  }
-}
-// The same count per default, in a slot of the file's typed array instead of
-// a Map keyed by the default's id, and the outcome recorded through the V2
-// point check, which ends at one comparison once it fired in this context.
-// lru-cache's set and get destructure options with defaults: the Map and the
-// two calls behind each were a third of a hot loop.
+// A default used is counted, in a slot of the file's typed array, until its
+// function's body begins and records which of the two points it was. The
+// slots were a Map keyed by the default's id: lru-cache's set and get
+// destructure options with defaults, and the Map and the two calls behind
+// each were a third of a hot loop.
 function defaultSelectedV2(file, slot, value, inferredName) {
   file.pendingDefaults[slot] += 1;
   return inferredName ? applyInferredName(value, inferredName) : value;
@@ -4259,40 +4194,6 @@ function defaultEnteredV2(file, slot, defaultPoint, providedPoint) {
   } else {
     coverageHitV2(file, providedPoint);
   }
-}
-function tryBegin(successId, catchId) {
-  return { successId, catchId, caught: false };
-}
-function tryCatch(frame, value) {
-  // Record the outcome the moment it is known, not when the construct is left.
-  // The commit used to sit in the generated `finally`, and `process.exit()` in
-  // a catch body skips `finally` -- so a catch that ran and whose statements
-  // were credited was still reported as never entered. Statement probes fire
-  // in place and survived, which is what made the report contradict itself.
-  if (!frame.caught) {
-    frame.caught = true;
-    coverageHit(frame.catchId);
-  }
-  return value;
-}
-function tryEnd(frame) {
-  // Completing without catching is only knowable here.
-  if (!frame.caught) coverageHit(frame.successId);
-}
-function loopBegin(zeroId, enteredId) {
-  return { zeroId, enteredId, entered: false };
-}
-function loopEntered(frame) {
-  // Same reason as tryCatch: a loop body that exits the process would
-  // otherwise report zero iterations. Guarded so a loop still counts once,
-  // however many times it iterates.
-  if (!frame.entered) {
-    frame.entered = true;
-    coverageHit(frame.enteredId);
-  }
-}
-function loopEnd(frame) {
-  if (!frame.entered) coverageHit(frame.zeroId);
 }
 function mcdcBegin(id, width) {
   if (!state.decisions.has(id)) {
@@ -4361,35 +4262,22 @@ const directRuntimeApi = {
   coverageSnapshot,
   coverageSnapshotColumns,
   decodeProbeV2Vector,
-  defaultEntered,
   defaultEnteredV2,
-  defaultSelected,
   defaultSelectedV2,
   enableRuntimeSnapshotEvidence,
   flushBufferedBackgroundEvidence,
   flushBufferedServerEvidence,
-  loopBegin,
-  loopEnd,
-  loopEntered,
   mcdcBegin,
   mcdcCondition,
   mcdcEnd,
   mcdcEndV2,
-  optionalCallBegin,
-  optionalCallContinued,
-  optionalCallEnd,
-  optionalCallReached,
   optionalCallEndV2,
-  optionalSelect,
   optionalSelectV2,
   renderedValueV2,
   parenthesizedAssignmentValue,
   phaseBelongsToAttempt,
   registerProbeV2,
   resetCoverage,
-  selectionBegin,
-  selectionEnd,
-  selectionRight,
   selectShortV2,
   selectRightV2,
   compareV2,
@@ -4416,9 +4304,6 @@ const directRuntimeApi = {
   takeWasmRegions,
   appendWasmRecord,
   registerWasmRealm,
-  tryBegin,
-  tryCatch,
-  tryEnd,
   withCoverageCarrier,
   withNodeAssertionPhase,
   bindNodeAssertionPhase,
@@ -4444,36 +4329,23 @@ export {
   coverageSnapshot,
   coverageSnapshotColumns,
   decodeProbeV2Vector,
-  defaultEntered,
   defaultEnteredV2,
-  defaultSelected,
   defaultSelectedV2,
   enableRuntimeSnapshotEvidence,
   flushBufferedBackgroundEvidence,
   flushBufferedServerEvidence,
   flushOnTermination,
-  loopBegin,
-  loopEnd,
-  loopEntered,
   mcdcBegin,
   mcdcCondition,
   mcdcEnd,
   mcdcEndV2,
-  optionalCallBegin,
-  optionalCallContinued,
-  optionalCallEnd,
-  optionalCallReached,
   optionalCallEndV2,
-  optionalSelect,
   optionalSelectV2,
   renderedValueV2,
   parenthesizedAssignmentValue,
   phaseBelongsToAttempt,
   registerProbeV2,
   resetCoverage,
-  selectionBegin,
-  selectionEnd,
-  selectionRight,
   selectShortV2,
   selectRightV2,
   compareV2,
@@ -4500,9 +4372,6 @@ export {
   takeWasmRegions,
   appendWasmRecord,
   registerWasmRealm,
-  tryBegin,
-  tryCatch,
-  tryEnd,
   withCoverageCarrier,
   withNodeAssertionPhase,
   bindNodeAssertionPhase,
