@@ -51,15 +51,15 @@ function isNpm() {
         return false;
     }
 }
-// Processes of one kind run much the same of Supercov: that of a test file
-// under `node --test`, a program some test started, a runner's worker, and
-// any other.
+// Processes of one kind run much the same of Supercov: a runner's worker, a
+// program some test started, that of a test file under `node --test`, and any
+// other. A worker may have the settings of a program too.
 function kindOfProcess() {
+    if (/[\\/]node_modules[\\/].*[\\/](?:entry|workers?)[\\/]/.test(process.argv[1]))
+        return "worker";
     if (process.env.SUPERCOV_CONTEXT !== undefined)
         return "program";
-    if (process.env.NODE_TEST_CONTEXT !== undefined)
-        return "test";
-    return /[\\/]node_modules[\\/].*[\\/](?:entry|workers?)[\\/]/.test(process.argv[1]) ? "worker" : "main";
+    return process.env.NODE_TEST_CONTEXT !== undefined ? "test" : "main";
 }
 // How many processes of a kind add what they ran that those before did not.
 const GENERATIONS = 3;
@@ -101,7 +101,8 @@ function ownFiles(directory, ofRun) {
     const script = new Script(text, { filename: file, cachedData });
     if (script.cachedDataRejected)
         generation = 0;
-    const keep = () => {
+    const settled = generation >= GENERATIONS;
+    const write = () => {
         try {
             const next = generation + 1;
             // Of the processes that end with as much, one writes.
@@ -125,11 +126,16 @@ function ownFiles(directory, ofRun) {
     return {
         files: Reflect.apply(runInThisContext, script, []),
         instance,
+        /** The code with what has run by now: of a worker that a signal will end, without an "exit". */
+        keep() {
+            if (!settled)
+                write();
+        },
         /** Again after each file that has work of its own at exit: V8 gives what has run by then. */
         keepAtExit() {
-            if (generation < GENERATIONS) {
-                process.removeListener("exit", keep);
-                process.once("exit", keep);
+            if (!settled) {
+                process.removeListener("exit", write);
+                process.once("exit", write);
             }
         },
     };
