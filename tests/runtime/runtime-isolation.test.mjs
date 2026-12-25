@@ -150,6 +150,15 @@ test("the runtime a bundled page carries parses as ES2019", async () => {
   assert.doesNotThrow(() => acorn.parse(source, { ecmaVersion: 2019, sourceType: "module" }));
 });
 
+test("Supercov's files hold ASCII only, but for the two that print more", async () => {
+  // V8 keeps a text with one wider character at two bytes each, all of it:
+  // twice the memory, and slower to compile, in every process that loads it.
+  const { readdirSync, readFileSync } = await import("node:fs");
+  const directory = new URL("../../runtime/javascript/", import.meta.url);
+  const wide = readdirSync(directory).filter((file) => /[^\x00-\x7f]/.test(readFileSync(new URL(file, directory), "utf8")));
+  assert.deepEqual(wide, ["playwrightStrong.mjs", "vitestStrongReporter.mjs"]);
+});
+
 test("a probe hit again in the same context is not recorded again", () => {
   // Before any async callback begins, the probe clock had no epoch (NaN),
   // which no epoch equals: every repeat at a script's top level built and

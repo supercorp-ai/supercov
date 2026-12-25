@@ -26,7 +26,7 @@ function project(t, files) {
   return root;
 }
 
-const run = (root, file, ...flags) => {
+const run = (root, file, { flags = [], env = {} } = {}) => {
   const result = spawnSync(process.execPath, [...flags, `--import=${pathToFileURL(resolve(root, ".supercov/node_modules/register.mjs")).href}`, file], {
     cwd: root, encoding: "utf8", timeout: 15000, env: {
       ...process.env,
@@ -40,10 +40,12 @@ const run = (root, file, ...flags) => {
       SUPERCOV_EXECUTION_LOG_SHARD: undefined,
       SUPERCOV_PROJECT_ROOT: root,
       SUPERCOV_CJS_INTERCEPT: "1",
+      ...env,
     },
   });
   assert.equal(result.status, 0, result.stderr);
 };
+const processTimes = (root) => readFileSync(resolve(root, EVIDENCE, "node-test-processes.jsonl"), "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
 const records = (root) => readdirSync(resolve(root, EVIDENCE)).filter((name) => name.endsWith(".mcdc.jsonl"))
   .flatMap((name) => readFileSync(resolve(root, EVIDENCE, name), "utf8").trim().split("\n").map(JSON.parse));
 
@@ -56,7 +58,7 @@ test("a program a test starts loads no module of Node's that Supercov alone woul
   assert.deepEqual(loaded.filter((name) => /\bcrypto\b/.test(name) && name.startsWith("NativeModule")), []);
   assert.deepEqual(loaded.filter((name) => /^NativeModule (?:child_process|worker_threads|perf_hooks)$/.test(name)), []);
   // Its time is recorded all the same.
-  assert.equal(readdirSync(resolve(root, EVIDENCE)).filter((name) => name.startsWith("node-test-process-")).length, 2);
+  assert.equal(new Set(processTimes(root).map(({ worker }) => worker)).size, 2);
 });
 
 test("a test file whose top level stubs Node's cryptography is recorded as itself", t => {
@@ -98,9 +100,25 @@ test("a file of tests loads neither Node's cryptography nor its timers' module",
 
 test("a process is named by as many characters whatever number it draws", t => {
   const root = project(t, { "small.cjs": "Math.random = () => 0;", "program.cjs": "" });
-  run(root, "program.cjs", `--require=${resolve(root, "small.cjs")}`);
-  const [name] = readdirSync(resolve(root, EVIDENCE)).filter((entry) => entry.startsWith("node-test-process-"));
-  assert.match(name, /^node-test-process-\d+-0{6}[0-9a-z]{5}\.jsonl$/);
+  run(root, "program.cjs", { flags: [`--require=${resolve(root, "small.cjs")}`] });
+  const [{ worker, file }] = processTimes(root);
+  assert.match(worker, /^node:test-\d+-0{6}[0-9a-z]{5}$/);
+  assert.equal(file, "program.cjs");
+});
+
+test("a container's processes, and a guest's, each have files of their own", t => {
+  const root = project(t, { "program.cjs": "" });
+  for (const env of [{ SUPERCOV_CONTAINER: "1" }, { SUPERCOV_EXECUTION_LOG_SHARD: "guest" }]) run(root, "program.cjs", { env });
+  const logs = readdirSync(root).filter((name) => name.startsWith("execution.")).sort();
+  assert.equal(logs.length, 2);
+  assert.match(logs[0], /^execution\.guest\.\d+-[0-9a-z]{11}\.jsonl$/);
+  assert.match(logs[1], /^execution\.host\.\d+-[0-9a-z]{11}\.jsonl$/);
+  const times = readdirSync(resolve(root, EVIDENCE)).filter((name) => name.startsWith("node-test-process"));
+  assert.equal(times.length, 2);
+  for (const name of times) {
+    const { worker } = JSON.parse(readFileSync(resolve(root, EVIDENCE, name), "utf8"));
+    assert.equal(name, `${worker.replace("node:test-", "node-test-process-")}.jsonl`);
+  }
 });
 
 test("a text is hashed as Node hashes it", () => {

@@ -10,32 +10,69 @@ import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 
-const runtime = await import(
-  pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href
-);
-
-test("a signal flushes what only exit used to flush", () => {
-  let flushed = 0;
-  runtime.flushOnTermination(() => {
-    flushed += 1;
+const runtimeUrl = JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href);
+// A program that has something to write, from its first turn on.
+const measured = `
+import { writeSync } from "node:fs";
+import * as runtime from ${runtimeUrl};
+runtime.flushOnTermination(() => writeSync(1, "written "));
+runtime.beginBufferedServerEvidence({ version: 1, runId: "run", workerId: "worker", testId: "test", attemptId: "attempt" });
+`;
+function program(source) {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", measured + source], {
+    stdio: ["ignore", "pipe", "ignore"],
+    env: { ...process.env, SUPERCOV_EVIDENCE_DIR: "unused" },
   });
-  // A listener of our own keeps the handler from re-raising and killing this
-  // process, which is the same branch a program with its own handler takes.
-  // Every signal under test needs one: without it the handler correctly ends
-  // this process, which is exactly the default it is there to restore.
-  const guard = () => {};
-  process.on("SIGTERM", guard);
-  process.on("SIGINT", guard);
-  try {
-    assert.equal(flushed, 0);
-    process.emit("SIGTERM");
-    assert.equal(flushed, 1, "SIGTERM must flush buffered evidence");
-    process.emit("SIGINT");
-    assert.equal(flushed, 2, "SIGINT must flush buffered evidence");
-  } finally {
-    process.off("SIGTERM", guard);
-    process.off("SIGINT", guard);
-  }
+  let said = "";
+  child.stdout.on("data", (data) => { said += data; });
+  const ended = new Promise((done) => child.once("close", (code, signal) => done({ code, signal, said })));
+  const says = async (word) => {
+    while (!said.includes(word)) await new Promise((done) => child.stdout.once("data", done));
+  };
+  return { child, ended, says };
+}
+const unix = { skip: process.platform === "win32" && "Windows ends a process at once", timeout: 20000 };
+
+test("a signal waits for the turn it comes in", unix, async () => {
+  const { child, ended, says } = program(`
+writeSync(1, "ready ");
+const until = Date.now() + 300;
+while (Date.now() < until);
+writeSync(1, "over ");
+setInterval(() => {}, 1000);
+`);
+  await says("ready");
+  child.kill("SIGTERM");
+  assert.deepEqual(await ended, { code: null, signal: "SIGTERM", said: "ready over written " });
+});
+
+test("what a process did before it ends itself is written", unix, async () => {
+  for (const [source, code, signal] of [
+    ["process.kill(process.pid)", null, "SIGTERM"],
+    ["process.kill(process.pid, 'SIGKILL')", null, "SIGKILL"],
+    ["process.abort()", null, "SIGABRT"],
+    ["process.exit(3)", 3, null],
+    ...(process.execve ? [["process.execve(process.execPath, [process.execPath, '-e', 'process.exit(4)'])", 4, null]] : []),
+  ])
+    assert.deepEqual(await program(`${source}; writeSync(1, "went on ");`).ended, { code, signal, said: "written " }, source);
+});
+
+test("a program's own handling of a signal is as without Supercov", unix, async () => {
+  const { child, ended, says } = program(`
+const signals = ["SIGTERM", "SIGINT", "SIGHUP"];
+writeSync(1, signals.map((name) => process.listenerCount(name) + "" + process.emit(name)).join() + " ");
+process.once("SIGTERM", function (...given) {
+  writeSync(1, given.join() + (this === process) + process.listenerCount("SIGTERM") + " ");
+  runtime.beginBufferedServerEvidence({ version: 1, runId: "run", workerId: "worker", testId: "test", attemptId: "next" });
+});
+writeSync(1, "ready ");
+setInterval(() => {}, 1000);
+`);
+  await says("ready");
+  child.kill("SIGTERM");
+  await says("true0");
+  child.kill("SIGTERM");
+  assert.deepEqual(await ended, { code: null, signal: "SIGTERM", said: "0false,0false,0false ready SIGTERM,15true0 written " });
 });
 
 // A regression here does not fail, it hangs -- the child simply never dies --
@@ -74,18 +111,4 @@ test("a process with no handler of its own still dies from the signal", { timeou
   } finally {
     child.kill("SIGKILL");
   }
-});
-
-test("every flusher shares one listener per signal", () => {
-  // Two listeners of ours would each see a sibling, neither would judge itself
-  // alone, and a signalled process would never reach the default action that
-  // ends it. Registering more flushers must not add more listeners.
-  const before = process.listenerCount("SIGTERM");
-  runtime.flushOnTermination(() => {});
-  runtime.flushOnTermination(() => {});
-  assert.equal(
-    process.listenerCount("SIGTERM"),
-    before,
-    "additional flushers must reuse the installed signal listener",
-  );
 });

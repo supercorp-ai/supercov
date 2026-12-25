@@ -7,8 +7,10 @@
 //   "fail", "hang" (never ends), "loop" (passes its hit limit and says so),
 //   "crash" (the process ends, nothing written), "subset-fail" (fails when
 //   run without the tests before it in its file), "slow" (passes in 0.8 s),
-//   "locked" (holds a lock every job shares for 0.8 s, as each job that
-//   builds Rust compiled to wasm holds Cargo's on its build directory),
+//   "locked" (holds a lock every job shares, as each job that builds Rust
+//   compiled to wasm holds Cargo's on its build directory: for 0.8 s with a
+//   mutant and 0.1 s without one, so jobs side by side always wait longer
+//   than the limit their baseline sets),
 //   "loaded" (once any job with a mutant has started, every job's test
 //   takes 2.5 s: a machine other work made slower after the baselines ran),
 //   "stops" (marks the pass as told to stop, `stopped-at` beside its
@@ -97,7 +99,7 @@ for (const [file, chosen] of Object.entries(job.files)) {
                 }
             }
             rmSync(mine);
-            await new Promise((done) => setTimeout(done, 800));
+            await new Promise((done) => setTimeout(done, mutant === "-" ? 100 : 800));
             if (holderOf() === String(process.pid))
                 rmSync(lock, { force: true });
         }

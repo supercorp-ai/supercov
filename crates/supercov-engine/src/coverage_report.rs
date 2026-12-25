@@ -5422,6 +5422,7 @@ impl NodeTestProcesses {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct ProcessTime {
+            worker: Option<String>,
             file: String,
             duration_ms: u64,
             background: Option<String>,
@@ -5431,9 +5432,12 @@ impl NodeTestProcesses {
         let mut ambiguous = false;
         for entry in entries {
             let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
-            let Some(token) = name
-                .strip_prefix("node-test-process-")
-                .and_then(|s| s.strip_suffix(".jsonl"))
+            // The processes of a host share a file, whose lines name them.
+            // One of a container or a guest has its own, as each process
+            // had in older runs, where its name alone tells whose it is.
+            let Some(own) = name
+                .strip_prefix("node-test-process")
+                .and_then(|rest| rest.strip_suffix(".jsonl"))
             else {
                 continue;
             };
@@ -5449,9 +5453,8 @@ impl NodeTestProcesses {
                         .insert(format!("server/background/{writer}"), timing.file.clone())
                         .is_some();
                 }
-                ambiguous |= files
-                    .insert(format!("node:test-{token}"), timing.file)
-                    .is_some();
+                let worker = timing.worker.unwrap_or_else(|| format!("node:test{own}"));
+                ambiguous |= files.insert(worker, timing.file).is_some();
             }
         }
 
@@ -6907,8 +6910,8 @@ mod tests {
     #[test]
     fn node_test_worker_selection_requires_unambiguous_background_evidence() {
         let timing = EvidenceArchiveEntry {
-            path: "node-test-process-123-token.jsonl".into(),
-            contents: br#"{"file":"tests/app.test.js","durationMs":77,"background":"a-0.jsonl"}"#
+            path: "node-test-processes.jsonl".into(),
+            contents: br#"{"worker":"node:test-123-token","file":"tests/app.test.js","durationMs":77,"background":"a-0.jsonl"}"#
                 .to_vec(),
         };
         let writer = EvidenceArchiveEntry {
@@ -6981,6 +6984,15 @@ mod tests {
             BTreeSet::from(["tests/app.test.js".to_string()])
         );
         assert_eq!(valid["leader"], valid["follower"]);
+        // A line of an older run's file named no worker: the file did.
+        let older = EvidenceArchiveEntry {
+            path: "node-test-process-123-token.jsonl".into(),
+            contents: br#"{"file":"tests/app.test.js","durationMs":77,"background":"a-0.jsonl"}"#
+                .to_vec(),
+        };
+        let mut workers = NodeTestProcesses::default();
+        workers.read(&[older], attempts, &writer_map, &hits, &BTreeMap::new());
+        assert_eq!(workers.files_by_point["~pk.0"], valid["leader"]);
         assert!(check(&attempt, 2, 1, hit.clone()).is_empty());
         assert!(check(&attempt, 1, 2, hit.clone()).is_empty());
         for context in [

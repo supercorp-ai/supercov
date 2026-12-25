@@ -191,17 +191,23 @@ const entries = archive();
 // Stable names for the random ids: an attempt by its test and retry, the run as RUN.
 const names = new Map();
 names.set(run, 'RUN');
+const keys = new Map();
 for (const { text } of entries)
-  for (const match of text.matchAll(/"testId":"([^"]+)","testKey":"([0-9a-f]+)","retry":(\d+),"attemptId":"([0-9a-f]+)"/g)) {
-    names.set(match[4], `ATTEMPT(${match[1]}#${match[3]})`);
-    names.set(match[2], `KEY(${match[1]})`);
+  for (const [, test, key, retry, attempt] of text.matchAll(/"testId":"([^"]+)","testKey":"([0-9a-f]+)","retry":(\d+),"attemptId":"([0-9a-z-]+)"/g)) {
+    names.set(attempt, `ATTEMPT(${test}#${retry})`);
+    keys.set(key, test);
   }
 // A node:test attempt is its test's key, its retry and the process's random
-// token (`<key>-<retry>-<token>`): named by its key and retry. For a while
-// builds of main wrote its random half without the leading zeros.
+// token (`<key>-<retry>-<token>`), also where no scope beside it names the
+// test. For a while builds of main wrote its random half without the leading
+// zeros.
 for (const { path, text } of entries)
-  for (const match of `${path}\n${text}`.matchAll(/\b([0-9a-f]{24})-(\d+)-([0-9a-z]{6,11})\b/g))
-    if (!names.has(match[0])) names.set(match[0], `ATTEMPT(${match[1]}#${match[2]})`);
+  for (const [attempt, key, retry] of `${path}\n${text}`.matchAll(/\b([0-9a-f]{24})-(\d+)-([0-9a-z]{6,11})\b/g))
+    if (!names.has(attempt)) names.set(attempt, `ATTEMPT(${keys.get(key) ?? key}#${retry})`);
+// Its key is the digits its id ends with. Up to 5.2.13 it was a hash of the
+// id, as other runners' still are: named after the attempts, which begin
+// with it.
+for (const [key, test] of keys) if (!test.endsWith(key)) names.set(key, `KEY(${test})`);
 const workspace = /\/\.supercov\/workspaces\/[^"\s]*/g;
 
 // Shared test and phase identifiers recur in millions of observations.
@@ -212,6 +218,7 @@ function scrub(value, key) {
     // Pool assignment can vary between identical runs. Keep each event's
     // test, attempt, phase and retry, independent of which worker wrote it.
     if (key === 'workerId') return 'WORKER';
+    if (key === 'testKey' && keys.has(value)) return `KEY(${keys.get(value)})`;
     if (spellings.has(value)) return spellings.get(value);
     let text = value.replace(workspace, 'WORKSPACE').split(project).join('PROJECT');
     for (const [from, to] of names) if (text.includes(from)) text = text.split(from).join(to);
@@ -311,7 +318,7 @@ for (const { path, text } of entries) {
     .replace(/^server\/background\/process-.*\.jsonl$/, 'server/background/process.jsonl')
     .replace(/^playwright-(worker|status)-.*\.mcdc\.jsonl$/, 'playwright-$1.mcdc.jsonl')
     .replace(/^vitest-(worker|status)-.*\.mcdc\.jsonl$/, 'vitest-$1.mcdc.jsonl')
-    .replace(/^node-test-process-.*\.jsonl$/, 'node-test-process.jsonl')
+    .replace(/^node-test-process.*\.jsonl$/, 'node-test-process.jsonl')
     .replace(/^node_test-.*\.mcdc\.jsonl$/, 'node_test.mcdc.jsonl');
   if (/\.jsonl$/.test(path)) (answers.evidence[name] ??= []).push(...text.split('\n').filter(Boolean).map((line) => JSON.parse(line)));
   else (answers.evidence[name] ??= []).push(/\.json$/.test(path) ? JSON.parse(text) : text);
@@ -322,6 +329,7 @@ for (const { path, text } of entries) {
 const journals = new Map(entries.filter(({ path }) => path.startsWith('server/background/'))
   .map(({ path, text }) => [path, text]));
 for (const timing of answers.evidence['node-test-process.jsonl'] ?? []) {
+  delete timing.worker;
   if (timing.background === undefined) continue;
   const path = `server/background/${timing.background}`;
   assert.ok(journals.has(path), `missing or multiply claimed journal for ${timing.file}`);

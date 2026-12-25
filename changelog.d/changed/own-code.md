@@ -1,0 +1,1 @@
+- JavaScript: every process a measured command starts costs less. What V8 compiled of Supercov's own files is kept for the next process, npm's own process is given nothing to measure with, and Vitest's and Jest's outcomes are written together. What Supercov adds to commander's suite under `node --test` fell by a fifth, and to ufo's under Vitest by two fifths.

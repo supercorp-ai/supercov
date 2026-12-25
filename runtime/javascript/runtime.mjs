@@ -1,26 +1,3 @@
-var __defProp = Object.defineProperty;
-var __getOwnPropSymbols = Object.getOwnPropertySymbols;
-var __hasOwnProp = Object.prototype.hasOwnProperty;
-var __propIsEnum = Object.prototype.propertyIsEnumerable;
-// The runtime runs inside the application under test, and its tests may
-// pollute Object.prototype on purpose: axios's set `Object.prototype.get`, and
-// a descriptor that inherits `get` makes defineProperty throw "Getter must be a
-// function", failing tests that pass without Supercov. Every descriptor here has
-// no prototype, and spreading copies values rather than descriptors.
-var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { __proto__: null, enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
-var __spreadValues = (a, b) => {
-  for (var prop in b || (b = {}))
-    if (__hasOwnProp.call(b, prop))
-      __defNormalProp(a, prop, b[prop]);
-  if (__getOwnPropSymbols)
-    for (var prop of __getOwnPropSymbols(b)) {
-      if (__propIsEnum.call(b, prop))
-        __defNormalProp(a, prop, b[prop]);
-    }
-  return a;
-};
-var __spreadProps = (a, b) => __spreadValues(a, b);
-
 // Buffer as it was when Supercov loaded. Tests replace globals -- axios's set
 // `globalThis.Buffer = undefined` to check it copes -- and the runtime runs
 // inside those tests; it must not fail where the application does not.
@@ -90,15 +67,16 @@ function decodeCoverageScope(encoded) {
       return void 0;
     if (mutant !== null)
       enablePerRequestMutants();
-    return __spreadValues({
+    return {
       version: 1,
       runId,
       workerId,
       testId: testId2,
       testKey,
       retry,
-      attemptId
-    }, mutant !== null ? { mutant } : {});
+      attemptId,
+      ...(mutant !== null ? { mutant } : {})
+    };
   } catch (e) {
     return void 0;
   }
@@ -195,6 +173,7 @@ for (const name of [
   "__SUPERCOV_PHASE_ID__",
   "__SUPERCOV_RESET__",
   "__SUPERCOV_SERVER_PHASE_STORAGES__",
+  "__SUPERCOV_SIGNAL_WATCH__",
   "__SUPERCOV_TERMINATION_FLUSHERS__",
   "__SUPERCOV_TERMINATION_INSTALLED__",
   "__SUPERCOV_WASM_REGIONS__",
@@ -381,6 +360,14 @@ var _a6;
 var serverPhaseStorage = (_a6 = serverPhaseStorages.get(runtimeInstance)) != null ? _a6 : createServerPhaseStorage();
 if (serverPhaseStorage)
   serverPhaseStorages.set(runtimeInstance, serverPhaseStorage);
+// Made before any test runs: what runs in its scope runs in no test's context.
+var outsideContexts = createOutsideContexts();
+function createOutsideContexts() {
+  if (!serverPhaseStorage)
+    return void 0;
+  const { AsyncResource } = nodeModule("node:async_hooks");
+  return AsyncResource ? new AsyncResource("SUPERCOV") : void 0;
+}
 // A request's work, until its response has finished: what an attempt's
 // request set off and left running after it was answered -- a promise no one
 // awaits, a poller a first request started that later requests' work runs
@@ -391,6 +378,14 @@ if (serverPhaseStorage)
 // (docs/design/strong-mutation.md). A context carries its request's
 // lifetime under this key, which spreads copy and JSON leaves out.
 var REQUEST_LIFETIME = Symbol.for("supercov.requestLifetime");
+// A context, of a carrier or of another: what it has of the three, no more.
+function contextOf(carrier) {
+  const { scope, phaseId } = carrier;
+  const lifetime = carrier[REQUEST_LIFETIME];
+  if (lifetime)
+    return { ...(scope ? { scope } : {}), ...(phaseId ? { phaseId } : {}), [REQUEST_LIFETIME]: lifetime };
+  return scope ? phaseId ? { scope, phaseId } : { scope } : phaseId ? { phaseId } : {};
+}
 function answered(context) {
   const lifetime = context[REQUEST_LIFETIME];
   return lifetime !== void 0 && lifetime.answered;
@@ -651,7 +646,7 @@ function installProbeV2AsyncHook() {
       }
     }).enable();
     // Another host may make hooks it never calls: Node calls one here.
-    new hooks.AsyncResource("SUPERCOV").runInAsyncScope(() => {
+    outsideContexts.runInAsyncScope(() => {
     });
     if (!called && serverPhaseStorage) {
       followStoredContext(serverPhaseStorage);
@@ -1325,6 +1320,7 @@ function nextUnscopedRequest() {
 function beginBufferedServerEvidence(scope) {
   if (isBrowser)
     return;
+  holdSignals();
   switchWasmOwner(scope);
   const key = attemptKey(scope);
   if (state.buffers.has(key))
@@ -1515,17 +1511,10 @@ function closeBackgroundShard(fs, path) {
   }
 }
 var _a7;
-// Evidence buffered for the current turn is lost when a signal ends the
-// process, because "exit" does not run for one -- and killing a child in
-// teardown is exactly how a suite stops a gateway it started. Flush on the
-// terminating signals as well as on exit.
-//
-// Exactly one listener per signal serves every flusher: two of our own would
-// each see a sibling listener, neither would judge itself alone, and a
-// signalled process would stay alive. Having flushed, restore what the signal
-// would have done -- if nothing else is listening the program expected to die,
-// so re-raise with our listener gone; if the program installed its own handler
-// it deliberately suppressed that default and we must not exit on its behalf.
+// What a process has recorded and not yet written is lost where it ends
+// without an "exit": replaced by another program (`process.execve`, a cache
+// front end that hands itself over to the runner's Node), aborted, or ended by
+// a signal. `flush` is called before each of these too.
 function flushOnTermination(flush) {
   var _a9;
   if (typeof process === "undefined")
@@ -1536,63 +1525,107 @@ function flushOnTermination(flush) {
   if (runtimeGlobal.__SUPERCOV_TERMINATION_INSTALLED__)
     return;
   runtimeGlobal.__SUPERCOV_TERMINATION_INSTALLED__ = true;
-  const drain = () => {
-    var _a10;
-    for (const value of (_a10 = runtimeGlobal.__SUPERCOV_TERMINATION_FLUSHERS__) != null ? _a10 : []) {
-      try {
-        value();
-      } catch (e) {
-      }
-    }
-  };
   try {
-    process.on("exit", drain);
+    process.on("exit", drainBeforeEnd);
   } catch (e) {
   }
-  // `process.execve` replaces the process with another program: no "exit"
-  // runs, and what this one buffered would go with it. A cache front end
-  // that hands itself over to the runner's Node lost every line it ran.
-  try {
-    const execve = process.execve;
-    if (typeof execve === "function") {
-      process.execve = function supercovExecve() {
-        drain();
-        return execve.apply(this, arguments);
-      };
+  beforeCall("execve", drainBeforeEnd);
+  beforeCall("abort", drainBeforeEnd);
+  // Sent to the process itself, or to a group it may be in, a signal acts at
+  // once, where nothing watches for it.
+  beforeCall("kill", (pid, signal) => {
+    if (signal === 0 || pid > 0 && Number(pid) !== process.pid)
+      return;
+    drainBeforeEnd();
+    const watch = signalWatch();
+    if (watch) {
+      ENDING_SIGNALS.forEach((name) => watch.stop(name));
+      watch.held = false;
     }
-  } catch (e) {
-  }
-  const signals = ["SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"];
-  for (const signal of signals) {
+  });
+}
+function drainBeforeEnd() {
+  var _a9;
+  for (const flush of (_a9 = runtimeGlobal.__SUPERCOV_TERMINATION_FLUSHERS__) != null ? _a9 : []) {
     try {
-      process.on(signal, () => {
-        drain();
-        if (process.listenerCount(signal) <= 1) {
-          process.removeAllListeners(signal);
-          process.kill(process.pid, signal);
-        }
-      });
+      flush();
     } catch (e) {
     }
   }
-  // A listener keeps nothing alive, and a signal a process sends itself is
-  // handled on a later turn of its event loop: `process.kill(process.pid,
-  // "SIGTERM")` as a script's last line exited 0, once nothing else held the
-  // loop open, where alone it ended by the signal. A signal to itself that
-  // only this listener would take is drained and left to act at once.
+}
+function beforeCall(name, before) {
   try {
-    const kill = process.kill;
-    const numbered = { 1: "SIGHUP", 2: "SIGINT", 15: "SIGTERM", 21: "SIGBREAK" };
-    process.kill = function supercovKill(pid, signal) {
-      const name = signal === void 0 ? "SIGTERM" : typeof signal === "number" ? numbered[signal] : signal;
-      if (Number(pid) === process.pid && signals.indexOf(name) >= 0 && process.listenerCount(name) <= 1) {
-        drain();
-        process.removeAllListeners(name);
-      }
-      return kill.apply(this, arguments);
-    };
+    const original = process[name];
+    if (typeof original === "function")
+      process[name] = { [name]() {
+        before.apply(void 0, arguments);
+        return original.apply(this, arguments);
+      } }[name];
   } catch (e) {
   }
+}
+// A suite stops a server it started once that says it is ready, often in the
+// middle of the turn that said so, and a signal nothing listens for ends a
+// process at once. From the first thing a process has to write, these wait
+// until its turn is over: it writes, and ends by the signal.
+//
+// Node watches a signal for as long as `process` has a listener for it. One of
+// Supercov's would be seen: signal-exit ends a process only where all
+// listeners are its own, a test counts them, or emits a signal itself. So
+// Node's own two functions are asked instead, and `process.emit`, which Node
+// calls when a signal it watches comes, is Supercov's while they begin. A
+// signal the program listens for already they leave alone, and they stop
+// watching once it no longer does: the next thing to write asks again.
+//
+// A script that never ends its turn is not ended by these signals where it has
+// something to write, as where the program listens for them.
+var ENDING_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"];
+function signalWatch() {
+  if (runtimeGlobal.__SUPERCOV_SIGNAL_WATCH__ !== void 0)
+    return runtimeGlobal.__SUPERCOV_SIGNAL_WATCH__;
+  // None in a worker, which no signal reaches, and in Bun.
+  let watch = null;
+  try {
+    // The process itself: Jest gives a test file a copy of it.
+    const real = nodeModule("node:process");
+    const start = real.listeners("newListener").find((listener) => listener.name === "startListeningIfSignal");
+    const stop = real.listeners("removeListener").find((listener) => listener.name === "stopListeningIfSignal");
+    if (start && stop) {
+      watch = { real, start, stop, kill: real.kill, held: false };
+      real.on("removeListener", (name) => {
+        if (ENDING_SIGNALS.indexOf(name) >= 0)
+          watch.held = false;
+      });
+    }
+  } catch (e) {
+  }
+  return runtimeGlobal.__SUPERCOV_SIGNAL_WATCH__ = watch;
+}
+function holdSignals() {
+  const watch = signalWatch();
+  if (watch === null || watch.held)
+    return;
+  watch.held = true;
+  const { real, start } = watch;
+  const own = Object.getOwnPropertyDescriptor(real, "emit");
+  try {
+    real.emit = endBySignal;
+    // What handles a signal runs in the context that began to watch it: in
+    // no test's.
+    outsideContexts.runInAsyncScope(() => ENDING_SIGNALS.forEach((name) => start(name)));
+  } catch (e) {
+  } finally {
+    if (own)
+      Object.defineProperty(real, "emit", own);
+    else
+      delete real.emit;
+  }
+}
+function endBySignal(signal) {
+  const { real, kill } = signalWatch();
+  if (real.listenerCount(signal) > 0)
+    return real.emit.apply(real, arguments);
+  kill.call(real, real.pid, signal);
 }
 // Rust compiled to wasm and measured by the Rust frontend keeps what it ran
 // in the module's memory, behind `__supercov_region_<crate>`. When the run
@@ -1645,6 +1678,7 @@ function registerWasmRealm(realm) {
   const Instance = wasm.Instance;
   function Recorded(module, imports) {
     const instance = new Instance(module, imports);
+    holdSignals();
     instances.push(instance);
     activateWasm(instance);
     return instance;
@@ -1662,6 +1696,7 @@ function registerWasmRealm(realm) {
       wasm[name] = function() {
         return original.apply(wasm, arguments).then(function(result) {
           const instance = result instanceof Instance ? result : result.instance;
+          holdSignals();
           instances.push(instance);
           activateWasm(instance);
           return result;
@@ -1921,6 +1956,7 @@ function scheduleServerFlush() {
   // that is still on disk before the process yields past this turn.
   if (!state.serverFlushScheduled) {
     state.serverFlushScheduled = true;
+    holdSignals();
     queueMicrotask(() => {
       state.serverFlushScheduled = false;
       flushJournals();
@@ -1952,7 +1988,7 @@ function environmentRequestContext() {
   if (env === decodedEnvironmentCarrier.env)
     return decodedEnvironmentCarrier.context;
   const carrier = decodeCoverageCarrier(env[COVERAGE_CARRIER_ENV]);
-  const context = carrier ? __spreadValues(__spreadValues({}, carrier.scope ? { scope: carrier.scope } : {}), carrier.phaseId ? { phaseId: carrier.phaseId } : {}) : void 0;
+  const context = carrier ? contextOf(carrier) : void 0;
   decodedEnvironmentCarrier = { env, context };
   return context;
 }
@@ -1986,15 +2022,13 @@ function activateCoverageScope(scope) {
 }
 function coverageCarrier() {
   const context = currentRequestContext();
-  return __spreadValues(__spreadValues(__spreadValues({
-    version: 1
-  }, context.scope ? { scope: context.scope } : {}), context.phaseId ? { phaseId: context.phaseId } : {}), context[REQUEST_LIFETIME] ? { [REQUEST_LIFETIME]: context[REQUEST_LIFETIME] } : {});
+  return { version: 1, ...contextOf(context) };
 }
 function withCoverageCarrier(carrier, callback) {
   const decoded = typeof carrier === "string" ? decodeCoverageCarrier(carrier) : carrier;
   if (!serverPhaseStorage || !decoded)
     return callback();
-  const context = __spreadValues(__spreadValues(__spreadValues({}, decoded.scope ? { scope: decoded.scope } : {}), decoded.phaseId ? { phaseId: decoded.phaseId } : {}), decoded[REQUEST_LIFETIME] ? { [REQUEST_LIFETIME]: decoded[REQUEST_LIFETIME] } : {});
+  const context = contextOf(decoded);
   return serverPhaseStorage.run(context, () => withProbeV2Context(context, callback));
 }
 function assertionPhaseState(scope) {
@@ -2009,6 +2043,18 @@ function assertionPhaseState(scope) {
   state.assertionPhases.set(key, created);
   return created;
 }
+function openAssertionPhase(attempt, scope, operation, source) {
+  const phase = {
+    id: `${scope.attemptId}:assertion:${++attempt.counter}`,
+    kind: "assertion",
+    operation,
+    ...(source ? { source } : {}),
+    startedAtMs: Date.now()
+  };
+  attempt.phases.push(phase);
+  attempt.phaseIds.add(phase.id);
+  return phase;
+}
 function finishAssertionPhase(phase, error) {
   phase.endedAtMs = Date.now();
   phase.status = error === void 0 ? "passed" : "failed";
@@ -2016,7 +2062,7 @@ function finishAssertionPhase(phase, error) {
     phase.error = error instanceof Error ? error.message : String(error);
 }
 
-const INSTRUMENTATION_FRAME = /[\\/]\.supercov[\\/](?:node_modules[\\/])?(?:playwright|nodeTest|vitest|runtime|launchSupervisor|nodeAssert|nodeAssertStrict|nodeAssertAdapter|register|processStart|moduleHooks)\.[cm]?js(?::|\))/u;
+const INSTRUMENTATION_FRAME = /[\\/]\.supercov[\\/](?:node_modules[\\/])?(?:playwright|nodeTest|vitest|own|runtime|launchSupervisor|nodeAssert|nodeAssertStrict|nodeAssertAdapter|register|processStart|moduleHooks)\.[cm]?js(?::|\))/u;
 // A lexical wrapper runs the assertion in a function of its own, so its
 // stack had two frames where the author wrote one: the function Supercov
 // added, at the assertion, and below the runtime's frames the function the
@@ -2154,15 +2200,7 @@ function withNodeAssertionPhase(operation, source, callback) {
   if (bridged == null ? void 0 : bridged.handled)
     return bridged.value;
   const attempt = assertionPhaseState(scope);
-  const phase = __spreadProps(__spreadValues({
-    id: `${scope.attemptId}:assertion:${++attempt.counter}`,
-    kind: "assertion",
-    operation
-  }, source ? { source } : {}), {
-    startedAtMs: Date.now()
-  });
-  attempt.phases.push(phase);
-  attempt.phaseIds.add(phase.id);
+  const phase = openAssertionPhase(attempt, scope, operation, source);
   const phaseObserver = runtimeGlobal.__SUPERCOV_ASSERTION_PHASE_STARTED__;
   if (phaseObserver) phaseObserver(scope, phase);
   try {
@@ -2202,7 +2240,7 @@ function enterCoverageCarrier(carrier) {
   const previousEpoch = state.probeV2Clock.e;
   const generation = state.probeV2EpochGeneration;
   const fast = state.probeV2Clock.fast;
-  const context = __spreadValues(__spreadValues({}, carrier.scope ? { scope: carrier.scope } : {}), carrier.phaseId ? { phaseId: carrier.phaseId } : {});
+  const context = contextOf(carrier);
   serverPhaseStorage.enterWith(context);
   if (fast)
     activateProbeV2Context(context);
@@ -2237,15 +2275,7 @@ function openNodeAssertionPhase(operation, source) {
     ({ carrier, finish, release } = bridged);
   } else {
     const attempt = assertionPhaseState(scope);
-    const phase = __spreadProps(__spreadValues({
-      id: `${scope.attemptId}:assertion:${++attempt.counter}`,
-      kind: "assertion",
-      operation
-    }, source ? { source } : {}), {
-      startedAtMs: Date.now()
-    });
-    attempt.phases.push(phase);
-    attempt.phaseIds.add(phase.id);
+    const phase = openAssertionPhase(attempt, scope, operation, source);
     const phaseObserver = runtimeGlobal.__SUPERCOV_ASSERTION_PHASE_STARTED__;
     if (phaseObserver) phaseObserver(scope, phase);
     carrier = { version: 1, scope, phaseId: phase.id };
@@ -2299,9 +2329,10 @@ function coverageContextHeaders() {
   const context = currentRequestContext();
   if (!context.scope)
     return {};
-  return __spreadValues({
-    [COVERAGE_SCOPE_HEADER]: encodeCoverageScope(context.scope)
-  }, context.phaseId ? { [COVERAGE_PHASE_HEADER]: context.phaseId } : {});
+  return {
+    [COVERAGE_SCOPE_HEADER]: encodeCoverageScope(context.scope),
+    ...(context.phaseId ? { [COVERAGE_PHASE_HEADER]: context.phaseId } : {})
+  };
 }
 function coverageContextEnvironment() {
   return { [COVERAGE_CARRIER_ENV]: encodeCoverageCarrier(coverageCarrier()) };
@@ -2318,7 +2349,7 @@ function installServerFetchPropagation() {
     const headers = new Headers((_a8 = init == null ? void 0 : init.headers) != null ? _a8 : input instanceof Request ? input.headers : void 0);
     for (const [name, value] of Object.entries(coverage))
       headers.set(name, value);
-    return originalFetch(input, __spreadProps(__spreadValues({}, init), { headers }));
+    return originalFetch(input, { ...init, headers });
   });
   runtimeGlobal.__SUPERCOV_FETCH_PATCHED__ = true;
 }
@@ -2397,9 +2428,10 @@ function propagateToChildren(child) {
       // An env the caller passed is the child's whole environment -- execa's
       // extendEnv: false keeps the parent's CI out of chalk's fixtures -- so
       // only the carrier joins it. Without one, the child inherits ours.
-      const options = __spreadProps(__spreadValues({}, existing), {
-        env: __spreadValues(__spreadValues({}, (_a9 = existing.env) != null ? _a9 : process.env), coverageContextEnvironment())
-      });
+      const options = {
+        ...existing,
+        env: { ...((_a9 = existing.env) != null ? _a9 : process.env), ...coverageContextEnvironment() }
+      };
       const scoped = [...args];
       if (typeof scoped[index] === "function")
         scoped.splice(index, 0, options);
@@ -2508,7 +2540,7 @@ function requestCoverageContext(value) {
   // the stored phase does (see currentPhaseId); a request carrying a scope
   // and a phase from different attempts keeps the scope and drops the phase.
   const phaseId = typeof rawPhaseId === "string" && rawPhaseId.length > 0 && (!scope || phaseBelongsToAttempt(rawPhaseId, scope.attemptId)) ? rawPhaseId : void 0;
-  return __spreadValues(__spreadValues({}, scope ? { scope } : {}), phaseId ? { phaseId } : {});
+  return contextOf({ scope, phaseId });
 }
 // Keep connection ownership on the emitter, without changing listener
 // identity (removeListener/off and once still see the original callbacks).
@@ -2620,7 +2652,7 @@ function installNodeRequestPropagation() {
       context = { request: nextUnscopedRequest() };
     // Until its response has finished.
     if (incoming && context && request && typeof request === "object" && response && typeof response.once === "function")
-      context = __spreadValues(__spreadValues({}, context), { [REQUEST_LIFETIME]: requestLifetime(request, response) });
+      context = { ...context, [REQUEST_LIFETIME]: requestLifetime(request, response) };
     // Node emits a request's body and its response's events outside the
     // handler's context, so a handler that reads the body -- `req.on('end')`
     // -- ran as no test's. The request and response carry it with them.
@@ -2682,12 +2714,15 @@ function withRequestPhase(handler, event) {
   // its mutant rather than the one of the test that set the request off.
   const registeredContext = servedRequestContext(serverPhaseStorage.getStore()) ? {} : currentRequestContext();
   return function coverageRequestPhase(...args) {
-    var _a8, _b, _c, _d;
+    var _a8, _b;
     const requestContext = args.map((argument) => requestCoverageContext(argument)).find((context2) => context2 !== void 0);
     // An untagged request to a test-owned server must not erase that server's
     // owner. Shared servers have no captured test scope and stay unattributed.
     const inheritedContext = requestContext && requestContext.scope ? {} : registeredContext.scope ? registeredContext : requestContext === void 0 ? currentRequestContext() : {};
-    const context = __spreadValues(__spreadValues({}, ((_a8 = requestContext == null ? void 0 : requestContext.scope) != null ? _a8 : inheritedContext.scope) ? { scope: (_b = requestContext == null ? void 0 : requestContext.scope) != null ? _b : inheritedContext.scope } : {}), ((_c = requestContext == null ? void 0 : requestContext.phaseId) != null ? _c : inheritedContext.phaseId) ? { phaseId: (_d = requestContext == null ? void 0 : requestContext.phaseId) != null ? _d : inheritedContext.phaseId } : {});
+    const context = contextOf({
+      scope: (_a8 = requestContext == null ? void 0 : requestContext.scope) != null ? _a8 : inheritedContext.scope,
+      phaseId: (_b = requestContext == null ? void 0 : requestContext.phaseId) != null ? _b : inheritedContext.phaseId
+    });
     if (requestContext !== void 0 && !context.scope)
       context.request = nextUnscopedRequest();
     let lifetime = requestContext !== void 0 ? args.map((argument) => argument && typeof argument === "object" ? argument[REQUEST_LIFETIME] : void 0).find((found) => found !== void 0) : void 0;

@@ -26,7 +26,7 @@ while (at < raw.length) {
   total += header.bytes;
   if (!header.path.endsWith('.mcdc.jsonl')) {
     // Entries one per writing process count as one.
-    add(`entry ${header.path.replace(/^execution\.host\..*\.jsonl$/, 'execution.host.*.jsonl').replace(/[0-9a-f-]{8,}/g, '*')}`, header.bytes);
+    add(`entry ${header.path.replace(/^execution\..*\.jsonl$/, 'execution.*.jsonl').replace(/[0-9a-f-]{8,}/g, '*')}`, header.bytes);
     continue;
   }
   for (const line of contents.toString('utf8').split('\n')) {

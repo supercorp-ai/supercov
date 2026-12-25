@@ -12,7 +12,7 @@ import {
   encodeCoverageScope,
 } from "../../runtime/javascript/transport.cjs";
 import { inferTestProvenance, specFile, testTags } from "../../runtime/javascript/provenance.cjs";
-import { callerLocation, registrationLocation } from "../../runtime/javascript/runnerEvidence.cjs";
+import { registrationLocation } from "../../runtime/javascript/runnerEvidence.cjs";
 import {
   discoverWorkspaceMapping,
   guestCoverageEnvironment,
@@ -87,7 +87,7 @@ test("test registration parses whole paths and never substitutes a deeper stack 
       ["at file://server/share%20(ü)/tests/nodeTest.mjs:12:3", "file://server/share%20(ü)/tests/nodeTest.mjs"],
     ]) {
       Error.prepareStackTrace = () => `Error\n    ${frame}\n    at /wrong/deeper.mjs:99:1`;
-      assert.deepEqual(callerLocation(), { file, line: 12, column: 3 });
+      assert.deepEqual(registrationLocation().caller, { file, line: 12, column: 3 });
     }
     for (const formatter of [
       () => [],
@@ -95,7 +95,7 @@ test("test registration parses whole paths and never substitutes a deeper stack 
       () => { throw new Error("formatter"); },
     ]) {
       Error.prepareStackTrace = formatter;
-      assert.deepEqual(callerLocation(), {});
+      assert.deepEqual(registrationLocation().caller, {});
       assert.equal(Error.prepareStackTrace, formatter);
     }
   } finally {
@@ -495,14 +495,14 @@ test("an execution-trace writer that meets a clone of itself rotates its log", {
          const directory = ${JSON.stringify(root)};
          // This process's own log: the child's sits beside it, and which one a
          // directory lists first is the filesystem's choice.
-         const [log] = readdirSync(directory).filter((name) => name.startsWith("execution.host." + process.pid + "-"));
+         const [log] = readdirSync(directory).filter((name) => name.startsWith("execution.guest." + process.pid + "-"));
          appendFileSync(directory + "/" + log, JSON.stringify({ event: "from-a-clone" }) + String.fromCharCode(10));
          spawnSync(process.execPath, ["-e", "0"]);
          process.stdout.write(String(process.pid));`,
       ],
       {
         cwd: process.cwd(),
-        env: { ...process.env, SUPERCOV_EXECUTION_LOG: resolve(root, "execution.jsonl") },
+        env: { ...process.env, SUPERCOV_EXECUTION_LOG: resolve(root, "execution.jsonl"), SUPERCOV_EXECUTION_LOG_SHARD: "guest" },
         encoding: "utf8",
       },
     );
@@ -510,7 +510,7 @@ test("an execution-trace writer that meets a clone of itself rotates its log", {
     // Spawned children record their own logs; only the parent's must rotate.
     const parentPid = child.stdout.trim();
     const logs = readdirSync(root)
-      .filter((name) => name.startsWith(`execution.host.${parentPid}-`))
+      .filter((name) => name.startsWith(`execution.guest.${parentPid}-`))
       .sort();
     assert.equal(logs.length, 2, `expected a rotated execution log after the clone, saw ${logs}`);
     for (const log of logs)
@@ -557,11 +557,15 @@ test("a child a crash signal ends or that fails is noted, and one a teardown sto
       },
     );
     assert.equal(child.status, 0, child.stderr);
-    const parentPid = child.stdout.trim();
-    const exits = readdirSync(root)
-      .filter((name) => name.startsWith(`execution.host.${parentPid}-`))
-      .flatMap((log) => readFileSync(resolve(root, log), "utf8").trim().split("\n").map((line) => JSON.parse(line)))
-      .filter((event) => event.event === "child-exit");
+    const parentPid = Number(child.stdout);
+    // The processes of a host share one log, each naming itself in its lines.
+    assert.deepEqual(readdirSync(root), ["execution.host.jsonl"]);
+    const events = readFileSync(resolve(root, "execution.host.jsonl"), "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+    const processes = events.filter((event) => event.event === "process");
+    assert.equal(processes.length, new Set(processes.map((event) => event.pid)).size);
+    const exits = events.filter((event) => event.event === "child-exit" && event.pid === parentPid);
+    for (const exit of exits)
+      assert.equal(processes.find((event) => event.pid === exit.child)?.ppid, parentPid);
     assert.deepEqual(
       exits.map((event) => event.signal ?? event.code),
       ["SIGSEGV", "SIGABRT", "SIGBUS", 3, 4, 5],
@@ -1965,6 +1969,45 @@ test("npm's own process keeps no compiled code, a project's script does", { skip
       return;
     assert.equal(cached("bin/npx"), 0, "npx kept compiled code");
     assert.ok(cached("script.cjs") > 0, "a project's script kept none");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// And it is given nothing to measure with, nor Node's source maps. What the
+// commands it runs come to is noted all the same.
+test("npm's own process only notes the commands it runs", { skip: process.platform === "win32" }, () => {
+  const preload = resolve(import.meta.dirname, "../../runtime/javascript");
+  const root = mkdtempSync(resolve(tmpdir(), "supercov-npm-process-"));
+  try {
+    mkdirSync(resolve(root, "lib/node_modules/npm/bin"), { recursive: true });
+    mkdirSync(resolve(root, "bin"));
+    const body = `
+      require("node:child_process").spawnSync(process.execPath, ["-e", "process.exit(3)"]);
+      console.log(JSON.stringify({ pid: process.pid, measures: "__SUPERCOV_DIRECT_RUNTIME__" in globalThis, maps: process.sourceMapsEnabled }));`;
+    writeFileSync(resolve(root, "lib/node_modules/npm/bin/npm-cli.js"), body);
+    symlinkSync(resolve(root, "lib/node_modules/npm/bin/npm-cli.js"), resolve(root, "bin/npm"));
+    writeFileSync(resolve(root, "script.cjs"), body);
+    const run = (script, own = "") => {
+      const ran = spawnSync(process.execPath, [resolve(root, script)], {
+        encoding: "utf8", timeout: 15000, env: {
+          ...process.env,
+          NODE_OPTIONS: `--enable-source-maps --import=${pathToFileURL(resolve(preload, "register.mjs"))} --require=${JSON.stringify(resolve(preload, "v8CoverageHook.cjs"))} ${own}`,
+          SUPERCOV_EXECUTION_LOG: resolve(root, "execution.jsonl"),
+          SUPERCOV_DIRECT_INSTRUMENTATION: "1",
+        },
+      });
+      assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+      const { pid, ...told } = JSON.parse(ran.stdout);
+      const events = readFileSync(resolve(root, "execution.host.jsonl"), "utf8").trimEnd().split("\n").map((line) => JSON.parse(line)).filter((event) => event.pid === pid);
+      assert.deepEqual(events.map(({ event, code }) => [event, code]), [["process", undefined], ["child-launch", undefined], ["child-exit", 3]]);
+      return told;
+    };
+    const tells = process.sourceMapsEnabled !== undefined;
+    assert.deepEqual(run("bin/npm"), { measures: false, ...(tells ? { maps: false } : {}) });
+    // A command that asked for maps itself keeps them.
+    assert.deepEqual(run("bin/npm", "--enable-source-maps"), { measures: false, ...(tells ? { maps: true } : {}) });
+    assert.equal(run("script.cjs").measures, true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

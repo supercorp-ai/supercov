@@ -8999,6 +8999,97 @@ fn passes_plainly(project: &Project, command: &[&str]) {
     );
 }
 
+/// The programs a suite starts and stops: a signal ends each as in a plain
+/// run, whether it cleans up first, counts who listens or never ends its
+/// turn, and a server stopped the moment it says it is ready keeps the lines
+/// that said so.
+#[cfg(unix)]
+#[test]
+fn programs_end_by_their_signals_as_in_a_plain_run() {
+    let project = linked_project(
+        "ended-by-signals",
+        &[
+            ("package.json", r#"{ "name": "ends", "type": "module" }"#),
+            (
+                "src/server.js",
+                "import { writeSync } from 'node:fs';\nsetTimeout(() => {\n  writeSync(1, 'ready');\n  const until = Date.now() + 300;\n  while (Date.now() < until);\n}, 10);\nsetInterval(() => {}, 1000);\n",
+            ),
+            // As signal-exit does it: a signal others listen for too is theirs.
+            (
+                "src/cleans-up.js",
+                "const signals = ['SIGTERM', 'SIGINT', 'SIGHUP'];\nfor (const signal of signals) {\n  process.on(signal, function cleanUp() {\n    if (process.listeners(signal).length !== 1) return;\n    console.log('cleaned up');\n    process.removeListener(signal, cleanUp);\n    process.kill(process.pid, signal);\n  });\n}\nconsole.log('ready');\nsetInterval(() => {}, 1000);\n",
+            ),
+            (
+                "src/closes.js",
+                "process.once('SIGTERM', () => console.log('closing'));\nconsole.log('ready');\nsetInterval(() => {}, 1000);\n",
+            ),
+            (
+                "test/ends.test.js",
+                r#"import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+
+function start(file) {
+  const child = spawn(process.execPath, [file], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let said = '';
+  child.stdout.on('data', (data) => { said += data; });
+  return {
+    child,
+    says: async (word) => { while (!said.includes(word)) await new Promise((done) => child.stdout.once('data', done)); },
+    ended: new Promise((done) => child.on('close', (code, signal) => done({ code, signal, said }))),
+  };
+}
+
+test('a server', async () => {
+  const { child, says, ended } = start('src/server.js');
+  await says('ready');
+  child.kill();
+  assert.deepEqual(await ended, { code: null, signal: 'SIGTERM', said: 'ready' });
+});
+
+test('a program that cleans up', async () => {
+  const { child, says, ended } = start('src/cleans-up.js');
+  await says('ready');
+  child.kill('SIGINT');
+  assert.deepEqual(await ended, { code: null, signal: 'SIGINT', said: 'ready\ncleaned up\n' });
+});
+
+test('a program asked twice', async () => {
+  const { child, says, ended } = start('src/closes.js');
+  await says('ready');
+  child.kill();
+  await says('closing');
+  child.kill();
+  assert.deepEqual(await ended, { code: null, signal: 'SIGTERM', said: 'ready\nclosing\n' });
+});
+
+test('a script that never ends', () => {
+  const { signal } = spawnSync(process.execPath, ['-e', 'for (;;) {}'], { timeout: 500 });
+  assert.equal(signal, 'SIGTERM');
+});
+
+test('a signal of the test itself', () => {
+  let heard = 0;
+  process.once('SIGINT', () => { heard += 1; });
+  assert.deepEqual([process.listenerCount('SIGINT'), process.emit('SIGINT'), process.emit('SIGINT'), heard], [1, true, false, 1]);
+});
+"#,
+            ),
+        ],
+    );
+    passes_plainly(&project, &["node", "--test"]);
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    for file in ["src/server.js", "src/cleans-up.js", "src/closes.js"] {
+        let reply = project
+            .supercov(&["runs", "latest", "file", file, "--json"])
+            .json();
+        assert_eq!(
+            reply["data"]["counts"]["uncoveredLines"], 0,
+            "{file}: {reply}"
+        );
+    }
+}
+
 /// A commit hands its hooks the index it is made of, and in a linked checkout
 /// the repository too. Supercov made its copy's repository in them: a
 /// `git commit -a` whose hook ran Supercov held no changes, and git then hid
@@ -9778,6 +9869,79 @@ test('value', () => assert.equal(read(), Number(process.env.VALUE)));
     project.write("src/read.js", &source.replace("choose.cjs", "switch.cjs"));
     std::fs::remove_file(project.root.join("src/choose.cjs")).unwrap();
     check("5");
+}
+
+/// The code V8 compiled of Supercov's own files is kept beside Node's cache:
+/// of the first three processes of a kind, each adding what it ran, for each
+/// version of the files. A file that is not whole, or another version's, is
+/// made anew, and what a run records does not depend on it.
+#[cfg(unix)]
+#[test]
+fn what_processes_compile_of_supercov_is_kept_for_the_next_ones() {
+    let project = Project::cart("own-code");
+    project.write(
+        "test/program.test.js",
+        r#"import { execFileSync } from "node:child_process";
+import { test } from "node:test";
+test("starts a program", () => {
+  execFileSync(process.execPath, ["src/cart.js"]);
+});
+"#,
+    );
+    let run = || {
+        project.supercov(&["--", "node", "--test"]).succeeds();
+        let lines = project
+            .supercov(&["runs", "latest", "file", "src/cart.js", "--json"])
+            .json();
+        let mut kept = std::collections::BTreeMap::new();
+        for version in std::fs::read_dir(project.root.join(".supercov/workspaces/node-compile"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+        {
+            for entry in std::fs::read_dir(version).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                if name.starts_with("supercov-") {
+                    kept.insert(name, path);
+                }
+            }
+        }
+        let lines = &lines["data"];
+        let recorded =
+            [&lines["counts"], &lines["gapLines"], &lines["totalTests"]].map(Clone::clone);
+        (recorded, kept)
+    };
+    let (recorded, kept) = run();
+    let names = ["supercov-main", "supercov-program", "supercov-test"];
+    assert_eq!(kept.keys().collect::<Vec<_>>(), names);
+    // Two test files a run, one program and `node --test` itself.
+    let generation = |path: &std::path::PathBuf| std::fs::read(path).unwrap()[64];
+    for name in names {
+        assert!((1..=2).contains(&generation(&kept[name])), "{name}");
+    }
+    for _ in 0..2 {
+        assert_eq!(run().0, recorded);
+    }
+    let settled = names.map(|name| std::fs::read(&kept[name]).unwrap());
+    assert!(settled.iter().all(|code| code[64] == 3));
+    assert_eq!(run().0, recorded);
+    assert_eq!(
+        names.map(|name| std::fs::read(&kept[name]).unwrap()),
+        settled
+    );
+    // Another version's, one cut short and one whose V8 is another.
+    let mut other = settled[0].clone();
+    other[0] ^= 1;
+    std::fs::write(&kept[names[0]], other).unwrap();
+    std::fs::write(&kept[names[1]], &settled[1][..100]).unwrap();
+    let mut flags = settled[2].clone();
+    flags[72 + 4] ^= 1;
+    std::fs::write(&kept[names[2]], flags).unwrap();
+    assert_eq!(run().0, recorded);
+    for name in names {
+        assert!((1..=2).contains(&generation(&kept[name])), "{name}");
+    }
 }
 
 #[cfg(unix)]
@@ -23632,22 +23796,22 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
 #[test]
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
-        ("fs.rename@31", "nodeTypes.cjs"),
-        ("fs.rename@66", "vitestStrongSpawner.mjs"),
-        ("fs.rename@67", "runtime.d.mts"),
-        ("fs.rename@68", "playwright.mjs"),
-        ("fs.rename@70", "playwright.config.mjs"),
-        ("fs.rename@71", "vitest.config.mjs"),
-        ("fs.rename@73", ".layout/src/cart.js.json"),
-        ("fs.rename@75", "vitestCommands.mjs"),
+        ("fs.rename@33", "nodeTypes.cjs"),
+        ("fs.rename@68", "vitestStrongSpawner.mjs"),
+        ("fs.rename@70", "runtime.d.mts"),
+        ("fs.rename@71", "playwright.mjs"),
+        ("fs.rename@73", "playwright.config.mjs"),
+        ("fs.rename@74", "vitest.config.mjs"),
+        ("fs.rename@76", ".layout/src/cart.js.json"),
+        ("fs.rename@78", "vitestCommands.mjs"),
         ("fs.create_dir_all@12", ".authored/test"),
-        ("fs.rename@77", "test/cart.test.js"),
-        ("fs.rename@78", "authored-sources.json"),
-        ("fs.rename@79", "statement-exclusions.json"),
-        ("fs.rename@80", "mutants.json"),
-        ("fs.rename@81", "manifest.json"),
-        ("fs.rename@82", "instrumentation-complete"),
-        ("fs.rename@83", "injected fault at fs"),
+        ("fs.rename@80", "test/cart.test.js"),
+        ("fs.rename@81", "authored-sources.json"),
+        ("fs.rename@82", "statement-exclusions.json"),
+        ("fs.rename@83", "mutants.json"),
+        ("fs.rename@84", "manifest.json"),
+        ("fs.rename@85", "instrumentation-complete"),
+        ("fs.rename@86", "injected fault at fs"),
     ] {
         let project = Project::cart("js-copy-writes");
         project.write(".gitignore", "out/\nnode_modules/\n");

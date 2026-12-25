@@ -36,6 +36,8 @@ const [major, minor] = process.versions.node.split(".").map(Number);
 const FORMAT = major > 22 || (major === 22 && minor >= 7) ? ["commonjs"] : [];
 const parts = new Map();
 const RUNTIME = "./runtime.mjs";
+// The files as functions of one script whose code is kept (v8CoverageHook.cjs).
+const { own } = module;
 /**
  * One of the files beside this one, loaded once, past every hook of the
  * program's: a resolver, a `require` or a `fs` it replaced. Node's own module
@@ -56,14 +58,23 @@ function part(name) {
             module.filename = file;
             module.paths = [];
             module.require = requirePart;
-            let text = readFileSync(file, "utf8");
+            const compiled = own?.files[name];
+            let text;
+            if (compiled === undefined) {
+                text = readFileSync(file, "utf8");
+                if (name === RUNTIME)
+                    text = asCommonJs(text);
+            }
             if (name === RUNTIME)
-                text = asCommonJs(text);
+                module.instance = own?.instance;
             else
                 Module._cache[file] = module;
             parts.set(name, module);
             try {
-                Reflect.apply(compile, module, [text, file, ...FORMAT]);
+                if (compiled === undefined)
+                    Reflect.apply(compile, module, [text, file, ...FORMAT]);
+                else
+                    Reflect.apply(compiled, module.exports, [module.exports, requirePart, module, file, __dirname]);
             }
             catch (error) {
                 parts.delete(name);
@@ -71,6 +82,8 @@ function part(name) {
                 throw error;
             }
             module.loaded = true;
+            if (name === RUNTIME)
+                own?.keepAtExit();
         }
         else
             parts.set(name, module);
@@ -84,6 +97,9 @@ function asCommonJs(text) {
     const at = text.lastIndexOf("\nexport {");
     return `"use strict";${text.slice(0, at)}\nmodule.exports = {${text.slice(at + "\nexport {".length)}`;
 }
+// Node gives `import()` to the files it loads itself, and register.mjs, which
+// is one, lends its own: Supercov's ES modules, by their names here.
+const modules = { import: undefined };
 /** The runtime, where Node had to load it as the ES module it is. */
 function setRuntime(exports) {
     parts.set(RUNTIME, { exports });
@@ -149,9 +165,14 @@ const asSites = (_error, sites) => sites;
  */
 function callSites(above, limit) {
     const { stackTraceLimit } = Error;
-    const prepare = Reflect.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+    // Supercov's own formatter hands them over when asked.
+    const own = maps.stack !== undefined && Error.prepareStackTrace === maps.stack;
+    const prepare = own ? undefined : Reflect.getOwnPropertyDescriptor(Error, "prepareStackTrace");
     Reflect.set(Error, "stackTraceLimit", limit);
-    Reflect.defineProperty(Error, "prepareStackTrace", { configurable: true, enumerable: false, writable: true, value: asSites });
+    if (own)
+        maps.asSites = true;
+    else
+        Reflect.defineProperty(Error, "prepareStackTrace", { configurable: true, enumerable: false, writable: true, value: asSites });
     try {
         const holder = {};
         Error.captureStackTrace(holder, above);
@@ -162,7 +183,9 @@ function callSites(above, limit) {
     }
     finally {
         Reflect.set(Error, "stackTraceLimit", stackTraceLimit);
-        if (prepare)
+        if (own)
+            maps.asSites = false;
+        else if (prepare)
             Reflect.defineProperty(Error, "prepareStackTrace", prepare);
         else
             Reflect.deleteProperty(Error, "prepareStackTrace");
@@ -226,9 +249,12 @@ function programLoad() {
     return Module._load === supercovStartLoad ? load : Module._load;
 }
 const ON_BUILTIN = Symbol.for("supercov.onBuiltin");
+let ofNpm = false;
+/** Whether this process is npm or npx itself (v8CoverageHook.cjs). */
+const isNpm = () => ofNpm;
 let started = false;
 /** Once in a process, by whichever preload is first. */
-function start() {
+function start(npm) {
     // Another preload can turn maps on for a tool of its own: Node makes this
     // anew each time. One that ran before this may have.
     if (process._preload_modules?.[0]?.endsWith("v8CoverageHook.cjs"))
@@ -236,6 +262,7 @@ function start() {
     if (started)
         return;
     started = true;
+    ofNpm = npm === true;
     Module._load = supercovStartLoad;
     // Hooks registered before Supercov's are called by them, and those of a
     // thread of their own by all others.
@@ -328,12 +355,26 @@ function openToAll(path) {
 }
 /** Append a complete local record; process exit closes it before publication. */
 function appendJsonLineSync(path, data) {
-    makeDirectory(dirname(path));
     const opening = inContainer() && !existsSync(path);
-    appendFileSync(path, data.endsWith("\n") ? data : `${data}\n`, { mode: fileMode() });
+    const line = data.endsWith("\n") ? data : `${data}\n`;
+    try {
+        appendFileSync(path, line, { mode: fileMode() });
+    }
+    catch (error) {
+        // Its directory is mostly there: the first to write makes it.
+        if (error.code !== "ENOENT")
+            throw error;
+        makeDirectory(dirname(path));
+        appendFileSync(path, line, { mode: fileMode() });
+    }
     if (opening)
         openToAll(path);
 }
+// The processes of one host each add their lines to one file: a line is one
+// write, and the system puts it after what the file holds then. A guest or a
+// container writes through a mount, which need not promise that, and clones
+// of one guest share even a pid: there each process has a file of its own.
+const sharesFiles = () => process.env.SUPERCOV_EXECUTION_LOG_SHARD === undefined && !inContainer();
 let lastFile = {};
 /** A test file as its records name it: from the working directory. */
 function localFile(file) {
@@ -352,8 +393,10 @@ function localFile(file) {
 const nodeTestEntry = Symbol.for("supercov.nodeTestEntry");
 function writeNodeTestProcessTime(file, durationMs, writer) {
     const background = writer && file === process[nodeTestEntry] ? basename(writer) : undefined;
-    const path = resolve(process.env.SUPERCOV_EVIDENCE_DIR, `node-test-process-${process.pid}-${processInstanceToken()}.jsonl`);
-    appendJsonLineSync(path, JSON.stringify({ file: localFile(file), durationMs: Math.ceil(durationMs), background }));
+    const name = `${process.pid}-${processInstanceToken()}`;
+    const path = resolve(process.env.SUPERCOV_EVIDENCE_DIR, sharesFiles() ? "node-test-processes.jsonl" : `node-test-process-${name}.jsonl`);
+    // The worker its tests' records name (runnerEvidence.cjs).
+    appendJsonLineSync(path, JSON.stringify({ worker: `node:test-${name}`, file: localFile(file), durationMs: Math.ceil(durationMs), background }));
 }
 
 // Playwright 1.59 writes each file it compiles into its cache in place and
@@ -413,17 +456,33 @@ function writePlaywrightCacheWhole() {
 
 // A pid is not an identity: pool VMs restored from one snapshot run clones
 // of this very process with the same pid, and their appends to one file over
-// a shared mount tear each other's lines. The log name carries a token, and
-// an append that finds the file a different size than this writer left it
-// has met a clone and rotates to a fresh file. The token mixes time in as
-// well as randomness because clones may also share their entropy state.
-let executionLog = { token: instanceToken(), path: undefined, size: 0 };
-function executionLogPath(path, token = executionLog.token) {
+// a shared mount tear each other's lines. The log a guest's process has of
+// its own is named by a token, and an append that finds the file a different
+// size than this writer left it has met a clone and rotates to a fresh file.
+// The token mixes time in as well as randomness because clones may also
+// share their entropy state.
+let executionLog;
+function executionLogPath(configured) {
+    const named = (suffix) => `${configured.replace(/\.jsonl$/, "")}.${suffix}.jsonl`;
     const shard = (process.env["SUPERCOV_EXECUTION_LOG_SHARD"] ?? "host").replace(/[^A-Za-z0-9_.-]/g, "_");
-    const suffix = `.${shard}.${process.pid}-${token}.jsonl`;
-    return path.endsWith(".jsonl")
-        ? `${path.slice(0, -".jsonl".length)}${suffix}`
-        : `${path}${suffix}`;
+    if (sharesFiles())
+        return named(shard);
+    const own = (token) => named(`${shard}.${process.pid}-${token}`);
+    executionLog ??= { token: instanceToken(), path: undefined, size: 0 };
+    const path = own(executionLog.token);
+    if (executionLog.path !== path)
+        return path;
+    let currentSize = 0;
+    try {
+        currentSize = statSync(path).size;
+    }
+    catch {
+        currentSize = 0;
+    }
+    if (currentSize === executionLog.size)
+        return path;
+    executionLog = { token: instanceToken(true), path: undefined, size: 0 };
+    return own(executionLog.token);
 }
 /** Append one event to the run's execution log. */
 function recordExecution(value) {
@@ -431,29 +490,16 @@ function recordExecution(value) {
     if (!configuredPath)
         return;
     try {
-        let path = executionLogPath(configuredPath);
-        if (executionLog.path === path) {
-            let currentSize = 0;
-            try {
-                currentSize = statSync(path).size;
-            }
-            catch {
-                currentSize = 0;
-            }
-            if (currentSize !== executionLog.size) {
-                executionLog = { token: instanceToken(true), path: undefined, size: 0 };
-                path = executionLogPath(configuredPath);
-            }
-        }
-        const line = `${JSON.stringify({
+        const path = executionLogPath(configuredPath);
+        const line = JSON.stringify({
             at: new Date().toISOString(),
             pid: process.pid,
             ppid: process.ppid,
             ...value,
-        })}\n`;
-        makeDirectory(dirname(path));
-        appendFileSync(path, line);
-        executionLog = { token: executionLog.token, path, size: executionLog.size + Buffer.byteLength(line) };
+        });
+        appendJsonLineSync(path, line);
+        if (executionLog)
+            executionLog = { token: executionLog.token, path, size: executionLog.size + Buffer.byteLength(line) + 1 };
     }
     catch {
         // Process tracing is diagnostic and must never change test behavior.
@@ -489,12 +535,15 @@ module.exports = {
     installRuntime,
     instanceToken,
     isMeasured,
+    isNpm,
     localFile,
     makeDirectory,
     maps,
     measuredFiles,
+    modules,
     onBuiltin,
     openToAll,
+    own,
     ownCrypto,
     part,
     pathOf,

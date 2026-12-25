@@ -1,10 +1,21 @@
 "use strict";
-const NORMALIZED_KINDS = [
-    ["unit", /(^|[/_.-])unit([/_.-]|$)/i],
-    ["component", /(^|[/_.-])(component|components|ct)([/_.-]|$)/i],
-    ["integration", /(^|[/_.-])(integration|int)([/_.-]|$)/i],
-    ["e2e", /(^|[/_.-])(e2e|end-to-end|offline|online)([/_.-]|$)/i],
-];
+// The words of a path that say what kind of tests are in it.
+const KINDS = new Map(Object.entries({
+    unit: "unit",
+    component: "component",
+    components: "component",
+    ct: "component",
+    integration: "integration",
+    int: "integration",
+    e2e: "e2e",
+    "end-to-end": "e2e",
+    offline: "e2e",
+    online: "e2e",
+}));
+const KIND_WORDS = /(?:^|[/_.-])(unit|components?|ct|integration|int|e2e|end-to-end|offline|online)(?=[/_.-]|$)/gi;
+// A path with none of these has no such word, and most have none. Each process
+// that runs tests asks of its file, and makes its patterns anew.
+const HINTS = ["unit", "comp", "ct", "int", "e2e", "end", "line"];
 // A runner that can only drive the whole system through its external interface
 // is evidence, not a guess. Nothing else here is: a token in a filename is a
 // convention someone may not have followed.
@@ -13,18 +24,17 @@ const STRONG_RUNNER_KINDS = { playwright: "e2e" };
 // happens to hold. `checkout-integration-e2e` is an e2e spec whose name notes
 // what it integrates; ordering by array position called it an integration.
 function segmentKind(segment) {
-    if (!segment)
+    const lower = segment?.toLowerCase() ?? "";
+    if (!HINTS.some((hint) => lower.includes(hint)))
         return undefined;
     // gatewayE2e.test.ts and responseIntegration.test.ts are conventional
     // camel-case paths too. Do not infer kinds from test titles or API usage.
     const words = segment.replace(/([a-z0-9])([A-Z])/g, "$1-$2");
-    let best;
-    for (const [kind, pattern] of NORMALIZED_KINDS) {
-        const found = words.search(pattern);
-        if (found >= 0 && (best === undefined || found > best.at))
-            best = { kind, at: found };
-    }
-    return best?.kind;
+    // Each kind is where its first word is.
+    const found = new Set();
+    for (const [, word] of words.matchAll(KIND_WORDS))
+        found.add(KINDS.get(word.toLowerCase()));
+    return [...found].at(-1);
 }
 function classifiedKind(value) {
     if (!value)
@@ -97,7 +107,14 @@ function inferTestProvenance({ runner, file, project, explicitKind, tags, }) {
         : inferredProvenance({ runner, file, project, explicitKind });
     return carried.length > 0 ? { ...provenance, tags: carried } : provenance;
 }
-function inferredProvenance({ runner, file, project, explicitKind, }) {
+// Told of one test after another of a file.
+let last;
+function inferredProvenance(test) {
+    if (last === undefined || ["runner", "file", "project", "explicitKind"].some((name) => test[name] !== last.test[name]))
+        last = { test, provenance: provenanceOf(test) };
+    return last.provenance;
+}
+function provenanceOf({ runner, file, project, explicitKind, }) {
     if (explicitKind?.trim()) {
         return {
             runner,

@@ -4,11 +4,14 @@
 // native API per file; newer versions share one. Adapt the factory and the
 // existing API so both keep native test registration and execution semantics.
 import * as runtime from "./runtime.mjs";
+import { modules } from "./processStart.cjs";
 import { registrationLocation, runnerExecutionScope, runnerTestId, writeRunnerEvidence } from "./runnerEvidence.cjs";
 import { adaptRunnerEntry } from "./runnerEntry.cjs";
 import { strongJob } from "./strongJob.cjs";
 
-// Bun runs no Node preload: a runner it starts is adapted here.
+// Bun runs no Node preload: a runner it starts is adapted here, by the
+// adapter this file lends its `import()` for, as register.mjs does in Node.
+modules.import = (name) => import(name);
 await adaptRunnerEntry(process.argv[1]?.replaceAll("\\", "/") ?? "");
 
 const adapted = new WeakSet();

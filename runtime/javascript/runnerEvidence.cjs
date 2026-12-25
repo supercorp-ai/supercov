@@ -27,6 +27,8 @@ function recordedFile(runner, file, kind) {
         };
     return lastRecorded;
 }
+// What a test's id has of the hash of what names it. They name its files too.
+const ID_DIGITS = 24;
 function runnerTestId(identity) {
     const parts = [
         identity.runner,
@@ -48,15 +50,15 @@ function runnerTestId(identity) {
     const key = identity.role === "setup" || identity.parentTestId || identity.registrationOrdinal
         ? JSON.stringify(["registration-v2", ...parts])
         : parts.join("\0");
-    return `${identity.runner}:${sha256Hex(key).slice(0, 24)}`;
+    return `${identity.runner}:${sha256Hex(key).slice(0, ID_DIGITS)}`;
 }
-function runnerExecutionScope(identity) {
-    const testId = runnerTestId(identity);
+/** `testId` is given where it has been worked out: the hash behind it is most of what a scope costs. */
+function runnerExecutionScope(identity, testId = runnerTestId(identity)) {
     const retry = identity.retry ?? 0;
     // Same hazard as the Playwright shim: a pooled runner's fresh workers can
     // share a pid, so the worker identity carries a per-process token.
     const workerId = `${identity.runner}-${process.env["JEST_WORKER_ID"] ?? process.pid}-${processInstanceToken()}`;
-    const testKey = sha256Hex(testId).slice(0, 24);
+    const testKey = testId.slice(-ID_DIGITS);
     return {
         version: 1,
         runId: process.env["SUPERCOV_RUN_ID"] ?? "unscoped",
@@ -132,30 +134,6 @@ function toldByNode(boundary) {
     const held = heldFile(name);
     return (held === undefined ? findSourceMap(name) : held.given) ? placeInCopy(site) : undefined;
 }
-/** Where the caller of `boundary` is, for Node to be told. */
-function callerLocation(boundary = callerLocation) {
-    const sites = framesAbove(boundary, Math.min(Error.stackTraceLimit, 1));
-    if (sites !== undefined)
-        return (sites.length > 0 && toldPlace(sites[0])) || {};
-    const told = toldByNode(boundary);
-    if (told !== undefined)
-        return told;
-    // Omit the registration wrapper by identity. A user file may have the same
-    // basename as a runtime adapter. Parse the location suffix, not individual
-    // path segments: spaces, parentheses and Unicode are valid filenames.
-    try {
-        const error = {};
-        Error.captureStackTrace(error, boundary);
-        if (typeof error.stack !== "string")
-            return {};
-        return frameLocation(error.stack.split("\n")[1]?.trim()) ?? {};
-    }
-    catch {
-        // Custom formatters must not prevent registration. Missing provenance
-        // is explicit, never replaced with an unrelated deeper caller.
-        return {};
-    }
-}
 // Where Supercov's own files are: a frame in one of them is no caller.
 const OWN_DIRECTORY = __dirname + sep;
 // Node loading a module. A frame above one belongs to the file that asked
@@ -182,25 +160,45 @@ function projectFile(file) {
     }
     return !/[\\/]node_modules[\\/]/.test(path) && !path.startsWith(OWN_DIRECTORY);
 }
-// The place in the test file, by the frames of a call that registers a test.
+// The project's file a frame is in: undefined for one of a package's, of
+// Supercov's or in no file.
+function projectFileOf(site) {
+    const name = site.getFileName();
+    // One measured file can be made of several.
+    const held = heldFile(name);
+    const file = held !== undefined && isMeasured(held) ? placeOf(site).file : pathOf(name);
+    return file !== undefined && projectFile(file) ? file : undefined;
+}
+const isLoader = (site) => String(site.getFileName()).startsWith("node:internal/modules/");
+// The place in the test file, by the frames of a call that registers a test,
+// and whether they led through one file of the project's alone.
 function registeredIn(sites) {
     let found;
     let file;
+    let files = 0;
     for (const site of sites) {
-        const name = site.getFileName();
-        if (typeof name !== "string")
-            continue;
-        if (name.startsWith("node:internal/modules/"))
+        if (isLoader(site))
             break;
-        // One measured file can be made of several.
-        const held = heldFile(name);
-        const from = held !== undefined && isMeasured(held) ? placeOf(site).file : pathOf(name);
-        if (from !== undefined && from !== file && projectFile(from)) {
+        const from = projectFileOf(site);
+        if (from !== undefined && from !== file) {
             found = site;
             file = from;
+            files += 1;
         }
     }
-    return found && placeOf(found);
+    return { place: found && placeOf(found), only: files === 1 ? file : undefined };
+}
+// Whether these two frames, or one where a call has no more, tell all there
+// is: the second is Node loading the first's file, or the node:test adapter
+// calling a suite or a test of the first's file, which `within` says no other
+// file of the project's led to.
+function tellsAll([caller, next], within) {
+    if (caller === undefined)
+        return false;
+    if (next === undefined || isLoader(next))
+        return true;
+    return within !== undefined && next.getFunctionName() === "callBody" &&
+        String(next.getFileName()).startsWith(OWN_DIRECTORY) && projectFileOf(caller) === within;
 }
 /**
  * Where a test is registered: `caller`, what called the runner, and `test`,
@@ -211,13 +209,19 @@ function registeredIn(sites) {
  * all (Bun drops one that ends in `return test(...)`), or only the library's
  * (a test registered after an await): the test is then the running file's,
  * with no line.
+ *
+ * `only` is the project's file that led to it, where no other did: `within`
+ * for what is registered in it. Two frames tell that of most tests, and a
+ * stack of a hundred is most of what asking costs.
  */
-function registrationLocation(boundary = registrationLocation) {
+function registrationLocation(boundary = registrationLocation, within = undefined) {
     const limit = Error.stackTraceLimit;
-    const sites = framesAbove(boundary, limit > 0 && limit < 100 ? 100 : limit);
+    const near = limit > 0 ? framesAbove(boundary, 2) ?? [] : [];
+    const sites = tellsAll(near, within) ? near.slice(0, 1) : framesAbove(boundary, limit > 0 && limit < 100 ? 100 : limit);
     if (sites !== undefined) {
         const caller = (sites.length > 0 && toldPlace(sites[0])) || {};
-        return { caller, test: registeredIn(sites) ?? runningTest(caller) };
+        const { place, only } = registeredIn(sites);
+        return { caller, test: place ?? runningTest(caller), only };
     }
     let lines;
     try {
@@ -315,7 +319,7 @@ function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride,
 // - The test ran in the copy, and a frame of a test file named it there.
 // - Node names a module's file by its URL and a CommonJS file by its path.
 //   A rewritten file is named through its source map, by path either way:
-//   `at seal (/home/me/shop/src/crypto.js:3:11)` for `file:///home/…`.
+//   `at seal (/home/me/shop/src/crypto.js:3:11)` for `file:///home/...`.
 // - What is left is cut to the length the author's limit allows; the
 //   runtime made room for its own frames while they were on the stack.
 const OWN_FRAME = /[\\/]\.supercov[\\/](?:node_modules[\\/])?[^\\/:]+\.[cm]?js:\d+/u;
@@ -379,7 +383,6 @@ function stackAsWritten(stack, whereItRan = false) {
 }
 
 module.exports = {
-    callerLocation,
     framesAbove,
     placeOf,
     registrationLocation,
