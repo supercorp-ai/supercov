@@ -25,8 +25,8 @@ function project(t, files) {
   return root;
 }
 
-const run = (root, file) => {
-  const result = spawnSync(process.execPath, [`--import=${resolve(root, ".supercov/node_modules/register.mjs")}`, file], {
+const run = (root, file, ...flags) => {
+  const result = spawnSync(process.execPath, [...flags, `--import=${resolve(root, ".supercov/node_modules/register.mjs")}`, file], {
     cwd: root, encoding: "utf8", timeout: 15000, env: {
       ...process.env,
       NODE_OPTIONS: "",
@@ -93,6 +93,13 @@ test("a file of tests loads neither Node's cryptography nor its timers' module",
     assert.match(record.testId, UNSTUBBED);
     assert.ok(Number.isInteger(record.durationMs));
   }
+});
+
+test("a process is named by as many characters whatever number it draws", t => {
+  const root = project(t, { "small.cjs": "Math.random = () => 0;", "program.cjs": "" });
+  run(root, "program.cjs", `--require=${resolve(root, "small.cjs")}`);
+  const [name] = readdirSync(resolve(root, EVIDENCE)).filter((entry) => entry.startsWith("node-test-process-"));
+  assert.match(name, /^node-test-process-\d+-0{6}[0-9a-z]{5}\.jsonl$/);
 });
 
 test("a text is hashed as Node hashes it", () => {

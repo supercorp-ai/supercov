@@ -204,12 +204,13 @@ function ownCrypto() {
  * What tells this process from others of its pid: randomness and the time.
  * V8 seeds each process's `Math.random` from the system. Clones of one
  * process, restored from a snapshot of a remote guest, share that state: a
- * guest, and a writer that met a `clone`, ask the system itself.
+ * guest, and a writer that met a `clone`, ask the system itself. Every token is
+ * as long as any other, so what names one is too.
  */
 function instanceToken(clone = false) {
     const drawn = clone || process.env.SUPERCOV_EXECUTION_LOG_SHARD
         ? ownCrypto().randomBytes(3).toString("hex")
-        : Math.floor(random() * 16777216).toString(16);
+        : Math.floor(random() * 16777216).toString(16).padStart(6, "0");
     return `${drawn}${hrtime.bigint().toString(36).slice(-5)}`;
 }
 let cachedProcessInstanceToken;
