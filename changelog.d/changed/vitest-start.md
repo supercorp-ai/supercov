@@ -1,0 +1,1 @@
+- **JavaScript: Vitest's workers start faster.** Vitest starts a process or a thread for each test file, and each of them had Node find the same 270 modules of Vitest's again. The first one now writes down where they are, and the others read that.

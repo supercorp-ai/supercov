@@ -10094,6 +10094,65 @@ it("reads", () => {
     );
 }
 
+/// Vitest starts a worker for each test file, and each loads Vitest from where
+/// the first one found its modules. The first test here leaves another place
+/// for one of them, and the workers after it load that. A pool of VMs keeps
+/// the one worker it has; what that found is written all the same.
+#[cfg(unix)]
+#[test]
+fn vitest_s_workers_start_from_what_the_first_one_found() {
+    let test = r#"import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { expect, it } from "vitest";
+import { one } from "../src/one.js";
+it("starts", () => {
+  expect(one()).toBe(1);
+  appendFileSync(process.env.STARTS, process.fromNotes ? "notes " : "found ");
+  const path = `${process.env.SUPERCOV_COMPILE_CACHE}/resolved-start`;
+  const notes = JSON.parse(readFileSync(path, "utf8"));
+  const imports = Object.values(notes.found).filter((found) => found.pathe);
+  const other = `${process.env.STARTS}.mjs`;
+  const url = imports[0].pathe[0];
+  if (url === pathToFileURL(other).href) return;
+  writeFileSync(other, `process.fromNotes = true; export * from "${url}"; export { default } from "${url}";`);
+  for (const found of imports) found.pathe = [pathToFileURL(other).href, "module"];
+  writeFileSync(path, JSON.stringify(notes));
+});
+"#;
+    let project = linked_project(
+        "vitest-start",
+        &[
+            ("package.json", r#"{ "name": "start", "type": "module" }"#),
+            ("src/one.js", "export const one = () => 1;\n"),
+            ("test/a.test.js", test),
+            ("test/b.test.js", test),
+            ("test/c.test.js", test),
+        ],
+    );
+    let elsewhere = Project::empty("vitest-starts");
+    for (pool, starts) in [
+        ("forks", "found notes notes "),
+        ("threads", "found notes notes "),
+        ("vmForks", "found found found "),
+        ("vmThreads", "found found found "),
+    ] {
+        let said = elsewhere.root.join(pool);
+        let command = [
+            "--",
+            "npx",
+            "vitest",
+            "run",
+            "--no-file-parallelism",
+            "--pool",
+            pool,
+        ];
+        project
+            .supercov_with(&command, &[("STARTS", said.to_str().unwrap())])
+            .succeeds();
+        assert_eq!(std::fs::read_to_string(said).unwrap(), starts, "{pool}");
+    }
+}
+
 /// Vitest reads `@vitest-environment` (and `@jest-environment`) anywhere in
 /// a test file; a rewritten file keeps each where the file had it, and each
 /// test runs where it asks to, the project's default a browser-like

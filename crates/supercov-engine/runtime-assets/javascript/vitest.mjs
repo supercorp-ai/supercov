@@ -11,7 +11,7 @@ const { installCompileCache, saveCompileCache, useViteFiles } = part("./vitestCa
 // Before a test can replace one of its functions.
 ownCrypto();
 // From here on Node finds what the test file loads (moduleHooks.cjs).
-globalThis[Symbol.for("supercov.resolvedStart")]?.();
+process[Symbol.for("supercov.resolvedStart")]?.();
 const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
 const emittedSetupFiles = new Set();
 const attempts = new Map();

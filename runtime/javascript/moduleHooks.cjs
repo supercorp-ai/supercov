@@ -10,7 +10,7 @@ const { fileURLToPath, pathToFileURL } = require("node:url");
 const util = require("node:util");
 const { askBuiltin, builtin, files, heldFile, isMeasured, maps, onBuiltin, part } = require("./processStart.cjs");
 const { registerHooks } = Module;
-const { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } = files;
+const { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } = files;
 // Whether this thread can have a `load` hook. Before 22.22.3, 24.11.1 and
 // 25.1, Node runs a CommonJS file that is imported while there is one with a
 // `require` of its own making, which has no `require.cache` and goes past
@@ -329,33 +329,45 @@ async function resolve(specifier, context, nextResolve) {
         throw error;
     }
 }
-// A strong pass starts a worker process for every copy of a test file, and
-// until a copy takes its assignment each does the same: it loads Vitest, some
-// 270 modules, and a fifth of its start was Node finding their files again.
-// The first worker writes where each was found (`path`), and the others read
-// it. Only a dependency's import of a dependency or a built-in is written,
-// and only up to the copy's assignment (`resolvedStart`): from there on Node
-// answers, as a test may change what a specifier finds.
+// Vitest starts a process or a thread for each test file, and a strong pass
+// one for every copy of a file. Until its test file loads, or until a copy
+// takes its assignment, each does the same: it loads Vitest, some 270
+// modules, and a fifth of its start was Node finding their files again. The
+// first worker writes where each was found (`path`), and the others read it.
+// Only a dependency's import of a dependency or a built-in is written, and
+// only up to there (`resolvedStart`): from then on Node answers, as a test may
+// change what a specifier finds. It answers too where a program has module
+// hooks of its own, and for a worker with other options than the first one's.
 let start;
 const START_ENDED = Symbol.for("supercov.resolvedStart");
 function rememberStart(path) {
-    let found;
+    const options = `${process.execArgv.join(" ")} ${process.env.NODE_OPTIONS ?? ""}`;
+    if (!RESOLVE_HOOK || LOADERS.test(options))
+        return;
+    let kept;
     try {
-        found = JSON.parse(readFileSync(path, "utf8"));
+        kept = JSON.parse(readFileSync(path, "utf8"));
     }
     catch {
         // The first of them: it finds each file itself.
     }
-    start = { found, noted: found ? undefined : {} };
-    globalThis[START_ENDED] = () => {
+    if (kept && kept.options !== options)
+        return;
+    start = { found: kept?.found, noted: kept ? undefined : {} };
+    // On `process`: it is the worker's also in a context Vitest makes for a
+    // test file, which has a global object of its own.
+    process[START_ENDED] = () => {
         const noted = start?.noted;
         start = undefined;
-        delete globalThis[START_ENDED];
+        delete process[START_ENDED];
         if (!noted || existsSync(path))
             return;
+        // Threads of one process have its number.
+        const partial = `${path}.${process.pid}-${builtin("node:worker_threads").threadId}`;
         try {
-            writeFileSync(`${path}.${process.pid}`, JSON.stringify(noted));
-            renameSync(`${path}.${process.pid}`, path);
+            mkdirSync(dirname(path), { recursive: true });
+            writeFileSync(partial, JSON.stringify({ options, found: noted }));
+            renameSync(partial, path);
         }
         catch {
             // The next worker finds each file itself too.
@@ -387,7 +399,7 @@ function resolveSync(specifier, context, nextResolve) {
         return redirect;
     if (redirect?.next)
         return nextResolve(redirect.next, context);
-    const key = start && startKey(context);
+    const key = start && !maps.hooked && startKey(context);
     const known = key && start.found?.[key]?.[specifier];
     if (known)
         return { url: known[0], format: known[1] ?? undefined, shortCircuit: true };

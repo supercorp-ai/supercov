@@ -301,11 +301,10 @@ module.exports = async function beforeProgram() {
         missingFile: env.SUPERCOV_MISSING_LOADS,
     };
     hooks.initialize(loaderData);
-    // Vitest starts a worker for each test file, a process or a thread, and
-    // each loads the same modules of Vitest's before it (moduleHooks.cjs). A
-    // strong pass starts its own (vitestStrongSpawner.mjs).
+    // A worker of Vitest's (moduleHooks.cjs). A strong pass has more kinds of
+    // them, each with notes of its own (vitestStrongSpawner.mjs).
     if (env.SUPERCOV_INSIDE_VITEST === "1" && env.SUPERCOV_COMPILE_CACHE && env.SUPERCOV_STRONG !== "1" &&
-        (process.chdir.disabled === true || /\/node_modules\/(?:vitest\/dist\/workers?\/|tinypool\/dist\/entry\/)/.test(entrypoint)))
+        /\/node_modules\/(?:vitest\/dist\/workers?|tinypool\/dist\/entry)\//.test(entrypoint))
         hooks.rememberStart(env.SUPERCOV_COMPILE_CACHE + sep + "resolved-start");
     if (loaderData.missingFile)
         Module._resolveFilename = hooks.resolvingInCopy(Module._resolveFilename);
