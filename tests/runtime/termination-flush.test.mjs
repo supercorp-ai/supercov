@@ -62,8 +62,9 @@ test("a program's own handling of a signal is as without Supercov", unix, async 
 const signals = ["SIGTERM", "SIGINT", "SIGHUP"];
 writeSync(1, signals.map((name) => process.listenerCount(name) + "" + process.emit(name)).join() + " ");
 process.once("SIGTERM", function (...given) {
-  writeSync(1, given.join() + (this === process) + process.listenerCount("SIGTERM") + " ");
   runtime.beginBufferedServerEvidence({ version: 1, runId: "run", workerId: "worker", testId: "test", attemptId: "next" });
+  // Said once there is something to write again: the second signal follows.
+  writeSync(1, given.join() + (this === process) + process.listenerCount("SIGTERM") + " ");
 });
 writeSync(1, "ready ");
 setInterval(() => {}, 1000);
