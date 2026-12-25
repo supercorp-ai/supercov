@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 
-import { loadSync } from "../../runtime/javascript/resolve-loader.mjs";
+import { loadSync } from "../../runtime/javascript/moduleHooks.cjs";
 
 // A server's runtime rescans the CommonJS module cache for modules it has not
 // seen only when the load hook's count moved. Built-ins never enter that cache,

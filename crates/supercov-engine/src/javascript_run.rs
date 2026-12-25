@@ -959,13 +959,13 @@ fn run_javascript(
     let server_evidence_root = workspace.join(".supercov/server-evidence");
     let diagnostic_owner = workspace.join(format!(".supercov/diagnostic-owner-{run_id}"));
     // Where the tests' processes note a file asked for by its path that the
-    // copy did not have (`register.mjs`).
+    // copy did not have (`moduleHooks.cjs`).
     let missing_loads = workspace
         .join(".supercov")
         .join(format!("missing-loads-{run_id}.jsonl"));
     // Where the tests' processes keep the code V8 compiled for instrumented
     // modules, for the processes after them (`installCompileCache` in
-    // `atomic.mjs`): beside the run's evidence, never archived with it, and
+    // `vitestCache.cjs`): beside the run's evidence, never archived with it, and
     // removed with the rest of that tree once the run is published.
     let compile_cache = workspace
         .join(".supercov/evidence")

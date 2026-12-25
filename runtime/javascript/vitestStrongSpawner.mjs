@@ -34,7 +34,7 @@ else
 async function startAhead({ entry, args, preload, resolved }) {
     delete process.env["SUPERCOV_STRONG_WORKER"];
     if (resolved)
-        (await import("./resolve-loader.mjs")).rememberStart(resolved);
+        (await import("./moduleHooks.cjs")).rememberStart(resolved);
     process.argv.splice(1, process.argv.length - 1, entry, ...args);
     await import(pathToFileURL(entry).href);
     // A fresh worker loads its environment's package once Vitest has told it
@@ -77,7 +77,7 @@ function spawn() {
     // arguments and options (every worker of a project gets the same).
     const pools = new Map();
     // Where each pool's workers note what they load as they start
-    // (resolve-loader.mjs): the pass's own directory (the reporter says).
+    // (moduleHooks.cjs): the pass's own directory (the reporter says).
     let notes;
     // How many workers each pool keeps started (the reporter says).
     let poolSize = 0;

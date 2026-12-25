@@ -4,8 +4,10 @@
 // them: c8 when its child exits, Node's test runner after its last test. A
 // preload of its own (`--require`): Node's test runner loads no `--import`
 // preload in its own process. The reader loads where a child wrote V8's coverage.
-const childProcess = require("node:child_process");
 const { resolve } = require("node:path");
+// A worker thread cannot change its directory, and Node marks the function
+// there. `node:worker_threads` would say too, at the cost of loading it.
+const inWorkerThread = () => process.chdir.disabled === true;
 // Node runs --require before linking --import. Enable the run's compile
 // cache here so each test process can reuse the preload itself as well as
 // the packages it imports. Node validates the code against the source.
@@ -13,7 +15,7 @@ function enableNodeCompileCache(directory) {
     // Keep a command's own cache. On Windows node --test can hang with
     // this cache, and worker threads can stall AVA on cache writes at exit.
     if (!directory || process.platform === "win32" || process.env.NODE_COMPILE_CACHE !== undefined ||
-        !require("node:worker_threads").isMainThread)
+        inWorkerThread())
         return;
     // V8 can omit function detail for deserialized bytecode. A command
     // collecting native coverage must compile its own functions afresh.
@@ -37,6 +39,8 @@ function enableNodeCompileCache(directory) {
     Module.enableCompileCache(resolve(directory, process.env.SUPERCOV_CONTAINER === "1" ? "container-node" : "node"));
 }
 enableNodeCompileCache(process.env.SUPERCOV_COMPILE_CACHE);
+const { builtin, onBuiltin, start } = require("./processStart.cjs");
+start();
 
 // NODE_TEST_CONTEXT alone is inherited by commands a test launches.
 // Only the isolated child Node launched for this file owns its background work.
@@ -67,13 +71,21 @@ function keepWorkerArguments(options) {
 const PATCHED = Symbol.for("supercov.v8CoverageSpawn");
 // Every child starts through `ChildProcess.prototype.spawn`, Node's test
 // runner's too, whose `spawn` was taken before `child_process` was patched
-// here: this listener is the first.
+// here: this listener is the first. The runner asks no one for the module, so
+// its process has it patched now.
+const testRunner = process.execArgv.includes("--test");
 if (!globalThis[PATCHED]) {
     globalThis[PATCHED] = true;
+    if (testRunner)
+        superviseSpawn(builtin("node:child_process"));
+    else
+        onBuiltin("child_process", superviseSpawn);
+}
+function superviseSpawn(childProcess) {
     const prototype = childProcess.ChildProcess.prototype;
     const original = prototype.spawn;
-    const isolated = process.execArgv.includes("--test") && !process.env.NODE_TEST_CONTEXT;
-    const runner = process.versions.node.startsWith("22.") && process.execArgv.includes("--test");
+    const isolated = testRunner && !process.env.NODE_TEST_CONTEXT;
+    const runner = testRunner && process.versions.node.startsWith("22.");
     prototype.spawn = function supercovSpawn(options) {
         if (runner && /\.m?ts$/.test(options?.args?.at(-1)) &&
             options.envPairs?.some(pair => pair.startsWith("NODE_TEST_CONTEXT=")))

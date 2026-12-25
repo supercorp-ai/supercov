@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
-import { useViteFiles } from "../../runtime/javascript/atomic.mjs";
+import { useViteFiles } from "../../runtime/javascript/vitestCache.cjs";
 import { shareViteFiles } from "../../runtime/javascript/vitestReporter.mjs";
 
 function setup(t) {

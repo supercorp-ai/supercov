@@ -92,7 +92,7 @@ async function init(args) {
     if (typeof node.parseCLI !== "function" || typeof node.createVitest !== "function")
         throw new Refusal("this Vitest has no runner API");
     const { options } = node.parseCLI(["vitest", ...args]);
-    // The project's own configuration, read by Supercov's, as runnerEntry.mjs
+    // The project's own configuration, read by Supercov's, as runnerEntry.cjs
     // hands it to a command.
     if (options.config && resolve(root, String(options.config)) !== resolve(generated))
         process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG = resolve(root, String(options.config));

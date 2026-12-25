@@ -12,7 +12,7 @@
 // Each job is one start of the command for one test file: the mutant on in
 // every process from its start (SUPERCOV_ACTIVE_MUTANT), only the job's tests
 // run (SUPERCOV_STRONG_JOB, read by the runner's adapter through
-// strongJob.mjs), and the first failure stops it. The tests' outcomes are the
+// strongJob.cjs), and the first failure stops it. The tests' outcomes are the
 // adapter's own evidence records, in the job's own evidence directory. A
 // fresh process per job is how these runners isolate a test file anyway: no
 // mutant's module state, timers or process-wide changes reach another's.

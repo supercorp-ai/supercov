@@ -1,31 +1,10 @@
-import childProcess from "node:child_process";
-import { appendFileSync, mkdirSync, statSync } from "node:fs";
-import Module, { syncBuiltinESMExports } from "node:module";
-import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
-import { instanceToken, sha256Hex } from "./atomic.mjs";
-// A child re-injected with the preload alone has its children's V8 coverage
-// read through the copies too: the hook patches once a process.
-import "./v8CoverageHook.cjs";
-
-// Imported as a module, `node:util` would make each of its lazy exports, the
-// argument parser among them, in every process.
-const { types } = Module.createRequire(import.meta.url)("node:util");
-
-// In a container Supercov's `docker` launcher mounts the run's directory
-// into, its user (root) owns what it creates there; a directory made with
-// the usual mask would keep the run, outside, from removing what goes in it.
-function makeDirectory(directory) {
-    if (process.env.SUPERCOV_CONTAINER !== "1")
-        return mkdirSync(directory, { recursive: true });
-    const previous = process.umask(0);
-    try {
-        return mkdirSync(directory, { recursive: true, mode: 0o777 });
-    }
-    finally {
-        process.umask(previous);
-    }
-}
+"use strict";
+// How the processes a command starts are measured too, on this computer or in
+// a container or VM an SDK gives them. A process loads this when it starts
+// one, or meets an SDK that builds one.
+const { isAbsolute, posix, relative, resolve, sep } = require("node:path");
+const { pathToFileURL } = require("node:url");
+const { commandSummary, recordExecution: record, safeArgument } = require("./processStart.cjs");
 
 const HOST_PATH_KEYS = ["hostPath", "source", "src", "localPath"];
 const GUEST_PATH_KEYS = [
@@ -36,11 +15,9 @@ const GUEST_PATH_KEYS = [
 ];
 const CACHE_IDENTITY = /^(?:warmup|snapshot|cache)(?:key|tag|id)$/i;
 const patchedBuilders = new WeakSet();
-const exportedValues = new WeakSet();
 const capabilityProxies = new WeakMap();
 const importedCapabilityProxies = new WeakMap();
 const importedMemberProxies = new WeakMap();
-let installed = false;
 let remoteLaunchSequence = 0;
 
 function isClassConstructor(value) {
@@ -52,72 +29,6 @@ function isClassConstructor(value) {
     catch {
         return false;
     }
-}
-// A pid is not an identity: pool VMs restored from one snapshot run clones
-// of this very process with the same pid, and their appends to one file over
-// a shared mount tear each other's lines. The log name carries a token, and
-// an append that finds the file a different size than this writer left it
-// has met a clone and rotates to a fresh file. The token mixes time in as
-// well as randomness because clones may also share their entropy state.
-let executionLog = { token: instanceToken(), path: undefined, size: 0 };
-function executionLogPath(path, token = executionLog.token) {
-    const shard = (process.env["SUPERCOV_EXECUTION_LOG_SHARD"] ?? "host").replace(/[^A-Za-z0-9_.-]/g, "_");
-    const suffix = `.${shard}.${process.pid}-${token}.jsonl`;
-    return path.endsWith(".jsonl")
-        ? `${path.slice(0, -".jsonl".length)}${suffix}`
-        : `${path}${suffix}`;
-}
-/** Append one event to the run's execution log, as the supervisor does. */
-export function recordExecution(value) {
-    record(value);
-}
-function record(value) {
-    const configuredPath = process.env["SUPERCOV_EXECUTION_LOG"];
-    if (!configuredPath)
-        return;
-    try {
-        let path = executionLogPath(configuredPath);
-        if (executionLog.path === path) {
-            let currentSize = 0;
-            try {
-                currentSize = statSync(path).size;
-            }
-            catch {
-                currentSize = 0;
-            }
-            if (currentSize !== executionLog.size) {
-                executionLog = { token: instanceToken(true), path: undefined, size: 0 };
-                path = executionLogPath(configuredPath);
-            }
-        }
-        const line = `${JSON.stringify({
-            at: new Date().toISOString(),
-            pid: process.pid,
-            ppid: process.ppid,
-            ...value,
-        })}\n`;
-        makeDirectory(dirname(path));
-        appendFileSync(path, line);
-        executionLog = { token: executionLog.token, path, size: executionLog.size + Buffer.byteLength(line) };
-    }
-    catch {
-        // Process tracing is diagnostic and must never change test behavior.
-    }
-}
-function safeArgument(value) {
-    if (value.length <= 160 && !value.includes("\n") && !value.includes("\r"))
-        return value;
-    return {
-        bytes: Buffer.byteLength(value),
-        sha256: sha256Hex(value),
-    };
-}
-function commandSummary(argv) {
-    return {
-        executable: argv[0] ? safeArgument(argv[0]) : undefined,
-        arguments: argv.slice(1, 9).map(safeArgument),
-        argumentCount: Math.max(0, argv.length - 1),
-    };
 }
 function stringProperty(value, keys) {
     for (const key of keys) {
@@ -151,7 +62,7 @@ function guestFileUrl(root, suffix = "") {
  * remote executor. This deliberately recognizes data shape, not a provider or
  * package name.
  */
-export function discoverWorkspaceMapping(value, hostRoot, depth = 0) {
+function discoverWorkspaceMapping(value, hostRoot, depth = 0) {
     if (!value || typeof value !== "object" || depth > 5)
         return undefined;
     if (Array.isArray(value)) {
@@ -188,7 +99,7 @@ function scopeCacheValue(value, fingerprint) {
     return value.includes(suffix) ? value : `${value}-${suffix}`;
 }
 /** Clone only branches that contain a recognized cache/snapshot identity. */
-export function scopeCapabilityCache(value, fingerprint, depth = 0) {
+function scopeCapabilityCache(value, fingerprint, depth = 0) {
     if (!value || typeof value !== "object" || depth > 5)
         return { value, changed: [] };
     if (Array.isArray(value)) {
@@ -252,7 +163,7 @@ function coverageVariables(environment) {
     return Object.fromEntries(Object.entries(environment).filter(([key, value]) => key.startsWith("SUPERCOV_") && value !== undefined));
 }
 /** Build an environment whose paths remain valid inside the discovered VM. */
-export function guestCoverageEnvironment(mapping, coverageEnvironment = process.env, existingEnvironment = {}) {
+function guestCoverageEnvironment(mapping, coverageEnvironment = process.env, existingEnvironment = {}) {
     const translated = Object.fromEntries(Object.entries(coverageVariables(coverageEnvironment)).map(([key, value]) => [
         key,
         value === undefined ? value : replaceRoot(value, mapping),
@@ -363,7 +274,7 @@ function wrapImportedMember(member, receiver, invoke) {
  * provider-neutral launch supervision as objects returned directly by the SDK.
  * Accessors and class instances are deliberately left alone.
  */
-export function wrapCapabilityCallbacks(value, mapping, depth = 0, seen = new WeakMap()) {
+function wrapCapabilityCallbacks(value, mapping, depth = 0, seen = new WeakMap()) {
     if (typeof value === "function") {
         // A class is a nominal value as well as a callable capability. Replacing
         // it with a Proxy changes strict constructor identity in registries such
@@ -414,7 +325,7 @@ export function wrapCapabilityCallbacks(value, mapping, depth = 0, seen = new We
  * Follow an opaque image/pool/machine-style object graph. Any method accepting
  * an argv-shaped options object receives the translated Supercov environment.
  */
-export function wrapCapabilityObject(value, mapping) {
+function wrapCapabilityObject(value, mapping) {
     if ((!value || typeof value !== "object") && typeof value !== "function")
         return value;
     if (isClassConstructor(value)) {
@@ -492,7 +403,7 @@ export function wrapCapabilityObject(value, mapping) {
  * provider-neutral: it waits until arguments reveal a host/guest mount, then
  * delegates to the same capability graph used for CommonJS exports.
  */
-export function wrapImportedCapability(value) {
+function wrapImportedCapability(value) {
     if ((!value || typeof value !== "object") && typeof value !== "function")
         return value;
     if (isClassConstructor(value)) {
@@ -628,63 +539,6 @@ function patchBuilder(builder) {
     });
     patchedBuilders.add(builder);
 }
-// The walk reads an object's first 200 own keys. `Reflect.ownKeys` lists all
-// of them, a string per index first: an exported Buffer or table of tens of
-// thousands of entries cost a process milliseconds to drop all but 200. Own
-// keys list indices first, ascending, so these two answer without the list:
-// a typed array of 200 or more holds numbers at its first 200 keys, which the
-// walk passes over; an array (not a proxy, whose traps the list would run)
-// with its first 200 indices present has exactly those as its first keys.
-const EXPORT_KEY_LIMIT = 200;
-const FIRST_INDEX_KEYS = Array.from({ length: EXPORT_KEY_LIMIT }, (_, index) => String(index));
-const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length").get;
-function firstOwnKeys(object) {
-    if (ArrayBuffer.isView(object)) {
-        if (!types.isDataView(object) &&
-            Reflect.apply(typedArrayLength, object, []) >= EXPORT_KEY_LIMIT)
-            return [];
-    }
-    else if (Array.isArray(object) &&
-        !types.isProxy(object) &&
-        object.length >= EXPORT_KEY_LIMIT) {
-        let present = 0;
-        while (present < EXPORT_KEY_LIMIT && Object.hasOwn(object, present))
-            present++;
-        if (present === EXPORT_KEY_LIMIT)
-            return FIRST_INDEX_KEYS;
-    }
-    return Reflect.ownKeys(object);
-}
-function inspectExports(value, depth = 0) {
-    if (((!value || typeof value !== "object") && typeof value !== "function") ||
-        depth > 2)
-        return;
-    const object = value;
-    if (exportedValues.has(object))
-        return;
-    exportedValues.add(object);
-    if (typeof value === "function")
-        patchBuilder(value);
-    // What sits below this depth is never inspected: listing it cost every
-    // process a descriptor read per key of every export's members.
-    if (depth === 2)
-        return;
-    const keys = firstOwnKeys(object);
-    const count = keys.length < EXPORT_KEY_LIMIT ? keys.length : EXPORT_KEY_LIMIT;
-    for (let index = 0; index < count; index++) {
-        const key = keys[index];
-        if (key === "prototype" || key === "caller" || key === "callee")
-            continue;
-        try {
-            const descriptor = Object.getOwnPropertyDescriptor(object, key);
-            if (descriptor && "value" in descriptor)
-                inspectExports(descriptor.value, depth + 1);
-        }
-        catch {
-            // Export inspection is best-effort and never invokes accessors.
-        }
-    }
-}
 // spawn, fork and execFile take (file, args?, options?, callback?): options
 // follow an argument list, or an explicit null or undefined in its place. exec
 // takes (command, options?, callback?), and calls execFile as (file, options,
@@ -700,36 +554,29 @@ function childOptionsIndex(method, args) {
         return 1;
     return undefined;
 }
-// util.promisify(exec) and util.promisify(execFile) resolve { stdout, stderr }
-// through a function Node keeps on the original, and that function calls the
-// original. A wrapper carries its own, which calls the wrapper, or a promisified
-// call resolves the bare stdout string and skips the wrapper.
-const promisifyCustom = Symbol.for("nodejs.util.promisify.custom");
-function keepPromisifiedShape(original, wrapper) {
-    if (typeof original[promisifyCustom] !== "function")
-        return wrapper;
-    Object.defineProperty(wrapper, promisifyCustom, {
-        configurable: true,
-        value: (...args) => {
-            let settle;
-            let reject;
-            const promise = new Promise((ok, fail) => {
-                settle = ok;
-                reject = fail;
-            });
-            promise.child = wrapper(...args, (error, stdout, stderr) => {
-                if (error !== null) {
-                    error.stdout = stdout;
-                    error.stderr = stderr;
-                    reject(error);
-                }
-                else
-                    settle({ stdout, stderr });
-            });
-            return promise;
-        },
+/**
+ * util.promisify(exec) and util.promisify(execFile) resolve { stdout, stderr }
+ * through a function Node keeps on the original, and that function calls the
+ * original. A wrapper carries its own, which calls the wrapper, or a promisified
+ * call resolves the bare stdout string and skips the wrapper.
+ */
+function promisified(wrapper, args) {
+    let settle;
+    let reject;
+    const promise = new Promise((ok, fail) => {
+        settle = ok;
+        reject = fail;
     });
-    return wrapper;
+    promise.child = wrapper(...args, (error, stdout, stderr) => {
+        if (error !== null) {
+            error.stdout = stdout;
+            error.stderr = stderr;
+            reject(error);
+        }
+        else
+            settle({ stdout, stderr });
+    });
+    return promise;
 }
 function injectChildEnvironment(method, args) {
     const index = childOptionsIndex(method, args);
@@ -760,9 +607,9 @@ function injectChildEnvironment(method, args) {
     // the old derivation at once: turbo's strict env strips SUPERCOV_PROJECT_ROOT
     // from task children, and it runs each task with cwd inside the package --
     // so the fallback fabricated packages/<name>/.supercov/register.mjs and
-    // every task aborted with ERR_MODULE_NOT_FOUND. launchSupervisor.js is
+    // every task aborted with ERR_MODULE_NOT_FOUND. launchSupervisor.cjs is
     // generated into the same .supercov directory as register.mjs.
-    environment.NODE_OPTIONS = appendNodeImport(existingEnvironment?.NODE_OPTIONS ?? process.env.NODE_OPTIONS, new URL("./register.mjs", import.meta.url).href);
+    environment.NODE_OPTIONS = appendNodeImport(existingEnvironment?.NODE_OPTIONS ?? process.env.NODE_OPTIONS, pathToFileURL(resolve(__dirname, "register.mjs")).href);
     // The Playwright runner marked its children as not test workers; a process
     // it forks from its worker entry is one (see register.mjs).
     if (method === "fork" &&
@@ -836,54 +683,24 @@ function watchChild(method, args, run) {
         const coverage = childCoverageDirectory(method, args);
         // The reader loads only where a child wrote V8's coverage.
         if (coverage)
-            Module.createRequire(import.meta.url)("./v8Coverage.cjs").rewriteV8Coverage(coverage);
+            require("./v8Coverage.cjs").rewriteV8Coverage(coverage);
     }
     else if (typeof launched?.once === "function")
         launched.once("exit", (code, signal) => noteExit(signal, code, launched.pid, args, started));
     return launched;
 }
-function patchChildProcesses() {
-    const methods = [
-        "spawn",
-        "spawnSync",
-        "exec",
-        "execSync",
-        "execFile",
-        "execFileSync",
-        "fork",
-    ];
-    for (const method of methods) {
-        const original = childProcess[method];
-        Object.defineProperty(childProcess, method, {
-            configurable: true,
-            enumerable: true,
-            writable: true,
-            value: keepPromisifiedShape(original, (...args) => watchChild(method, args, () => Reflect.apply(original, childProcess, injectChildEnvironment(method, args)))),
-        });
-    }
-    syncBuiltinESMExports();
+/** One of `child_process`'s functions, called by the program: `original`, with this run's settings for the child. */
+function superviseLaunch(childProcess, method, original, args) {
+    return watchChild(method, args, () => Reflect.apply(original, childProcess, injectChildEnvironment(method, args)));
 }
-export function installLaunchSupervisor() {
-    if (installed)
-        return;
-    installed = true;
-    patchChildProcesses();
-    const moduleLoader = Module;
-    const originalLoad = moduleLoader._load;
-    moduleLoader._load = function supercovCapabilityLoad(request, parent, isMain) {
-        const exports = originalLoad.call(this, request, parent, isMain);
-        // A user's test command may itself be implemented by an installed
-        // package. That package can import a VM/container/process SDK without
-        // any project-owned module ever crossing the SDK boundary. Inspect all
-        // newly loaded export graphs (deduplicated by `exportedValues`) so
-        // capability discovery remains provider- and runner-neutral.
-        inspectExports(exports);
-        return exports;
-    };
-    record({
-        event: "process",
-        cwd: process.cwd(),
-        command: commandSummary(process.argv),
-        entrypoint: process.argv[1],
-    });
-}
+
+module.exports = {
+    discoverWorkspaceMapping,
+    guestCoverageEnvironment,
+    patchBuilder,
+    promisified,
+    scopeCapabilityCache,
+    superviseLaunch,
+    wrapCapabilityObject,
+    wrapImportedCapability,
+};

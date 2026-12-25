@@ -66,7 +66,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, resolve, sep } from "node:path";
-import { specFile } from "./provenance.mjs";
+import { specFile } from "./provenance.cjs";
 
 const TIMEOUT_FACTOR = 1.5;
 const TIMEOUT_CONSTANT_MS = 5_000;

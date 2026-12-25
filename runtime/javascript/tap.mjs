@@ -13,8 +13,8 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { activateCoverageScope, beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, } from "./runtime.mjs";
-import { runnerExecutionScope, writeRunnerEvidence } from "./runnerEvidence.mjs";
-import { strongJob } from "./strongJob.mjs";
+import { runnerExecutionScope, writeRunnerEvidence } from "./runnerEvidence.cjs";
+import { strongJob } from "./strongJob.cjs";
 
 // The classes that make subtests in the project's tap.
 async function subtestClasses() {

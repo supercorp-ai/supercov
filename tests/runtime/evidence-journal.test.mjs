@@ -7,7 +7,7 @@ import test from 'node:test';
 import { attemptEvents } from './fixtures/attempt-events.mjs';
 
 const reporter = new URL('../../runtime/javascript/vitestReporter.mjs', import.meta.url).href;
-const atomic = new URL('../../runtime/javascript/atomic.mjs', import.meta.url).href;
+const atomic = new URL('../../runtime/javascript/atomic.cjs', import.meta.url).href;
 
 function records(directory) {
   return fs.readdirSync(directory).flatMap((file) => {
@@ -174,7 +174,7 @@ test('large Node attempts match durable journals when an earlier assertion resum
   process.env = { ...env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' };
   t.after(() => { process.env = env; });
   const runtime = await import('../../runtime/javascript/runtime.mjs');
-  const { runnerExecutionScope, readScopedServerEvidence, writeRunnerEvidence } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const { runnerExecutionScope, readScopedServerEvidence, writeRunnerEvidence } = await import('../../runtime/javascript/runnerEvidence.cjs');
   const identity = { runner: 'node:test', name: 'many assertions' };
   const scope = runnerExecutionScope(identity);
   const observe = inline => {
@@ -226,7 +226,7 @@ test('a returning assertion updates its original decisions even after adding a n
     fs.rmSync(root, { recursive: true, force: true });
   });
   const runtime = await import('../../runtime/javascript/runtime.mjs');
-  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.cjs');
   const scope = runnerExecutionScope({ runner: 'node:test', name: 'resumes' });
   runtime.beginBufferedServerEvidence(scope);
   const file = runtime.registerProbeV2({ key: 'resume', points: 0, decisionWidths: [2, 31] });
@@ -270,8 +270,8 @@ test('large buffered journals preserve order and report a failed write', async t
     else process.env.SUPERCOV_SERVER_EVIDENCE_ROOT = previous;
   });
   const runtime = await import('../../runtime/javascript/runtime.mjs');
-  const { runnerExecutionScope, readScopedServerEvidence } = await import('../../runtime/javascript/runnerEvidence.mjs');
-  const { serverEvidencePath } = await import('../../runtime/javascript/transport.mjs');
+  const { runnerExecutionScope, readScopedServerEvidence } = await import('../../runtime/javascript/runnerEvidence.cjs');
+  const { serverEvidencePath } = await import('../../runtime/javascript/transport.cjs');
   const record = (name, count) => {
     const scope = runnerExecutionScope({ runner: 'node:test', name });
     runtime.beginBufferedServerEvidence(scope);
@@ -305,7 +305,7 @@ test('repeated probes stay with the attempt that is active when they run', async
     fs.rmSync(root, { recursive: true, force: true });
   });
   const runtime = await import('../../runtime/javascript/runtime.mjs');
-  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.cjs');
   const file = runtime.registerProbeV2({ key: 'overlap', points: 1, decisionWidths: [2] });
   const [a, b] = ['first', 'second'].map(name => runnerExecutionScope({ runner: 'node:test', name }));
   runtime.beginBufferedServerEvidence(a);

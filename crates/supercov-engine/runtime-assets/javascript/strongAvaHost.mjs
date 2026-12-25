@@ -83,7 +83,7 @@ async function init(args) {
 
 // A job runs what the command runs, as the command's own run would: every
 // test file in a worker of its own, where the adapter runs only the job's
-// tests (strongJob.mjs). The workers take the environment as it is when the
+// tests (strongJob.cjs). The workers take the environment as it is when the
 // run makes them.
 async function runJob({ environment, mutant }) {
     Object.assign(process.env, environment, { SUPERCOV_ACTIVE_MUTANT: mutant ? `${mutant.file}#${mutant.index}` : "-" });

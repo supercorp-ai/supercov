@@ -69,7 +69,7 @@ test("work an earlier test left running does not carry its phase into the next t
 test("recording survives a test that removes Buffer", () => {
   // axios's toFormData test sets `globalThis.Buffer = undefined` to check it
   // copes; the runtime and the evidence journal read Buffer inside that test.
-  const atomicUrl = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/atomic.mjs")).href;
+  const atomicUrl = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/atomic.cjs")).href;
   const recorded = run(`
     const { appendEvidenceRecord } = await import(${JSON.stringify(atomicUrl)});
     const { mkdtempSync, readdirSync, rmSync } = await import("node:fs");

@@ -71,14 +71,15 @@ function currentDeclaration() {
     const found = tests.get(test);
     return found && { ...found, retry: Math.max((test.invocations ?? 1) - 1, 0) };
 }
-// Mirrors provenance.mjs, which is ESM and out of reach here.
+// Mirrors provenance.cjs: Jest loads this file again for every test file, and
+// would load that one with it.
 const KINDS = [
     ["unit", /(^|[/_.-])unit([/_.-]|$)/i],
     ["component", /(^|[/_.-])(component|components|ct)([/_.-]|$)/i],
     ["integration", /(^|[/_.-])(integration|int)([/_.-]|$)/i],
     ["e2e", /(^|[/_.-])(e2e|end-to-end|offline|online)([/_.-]|$)/i],
 ];
-// As provenance.mjs reads them: `@word` in a test's name, without the `@`.
+// As provenance.cjs reads them: `@word` in a test's name, without the `@`.
 const TITLE_TAG = /(?:^|\s)@([\p{L}\p{N}_][\p{L}\p{N}_:./-]*)/gu;
 const KIND_TAGS = new Set(["unit", "component", "integration", "e2e"]);
 function provenance(testFile, name) {
@@ -103,7 +104,7 @@ function provenance(testFile, name) {
         ? { runner: "jest", kind, source: "path", ...carried }
         : { runner: "jest", kind: "unit", source: "runner-default", ...carried };
 }
-// One journal per writer, as atomic.mjs's appendEvidenceRecord keeps it: a
+// One journal per writer, as atomic.cjs's appendEvidenceRecord keeps it: a
 // file per test cost a directory, a file and a rename each. Jest gives every
 // test file a fresh module registry, so a worker starts one journal per file.
 let journal;
@@ -127,7 +128,7 @@ function writeEvidence(payload) {
         journal = { path: resolve(directory, `jest-worker-${writer}-${randomUUID()}.mcdc.jsonl`), size: 0 };
     }
     // In a container its root writes the journal, and the run, as another
-    // user, reads it: opened to all there, as atomic.mjs opens its files.
+    // user, reads it: opened to all there, as processStart.cjs opens its files.
     const container = process.env.SUPERCOV_CONTAINER === "1";
     const mode = container ? 0o666 : 0o600;
     const opening = container && journal.size === 0;
@@ -155,9 +156,8 @@ function writeEvidence(payload) {
     journal.size += Buffer.byteLength(line);
 }
 
-// A strong pass's job (strongJob.mjs, which this CommonJS file cannot
-// import): the tests of this file it runs, and whether it stops at the
-// first failure.
+// A strong pass's job, as strongJob.cjs reads it: the tests of this file it
+// runs, and whether it stops at the first failure.
 function readStrongJob() {
     const path = process.env.SUPERCOV_STRONG_JOB;
     if (!path)

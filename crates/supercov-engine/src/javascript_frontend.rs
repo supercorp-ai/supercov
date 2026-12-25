@@ -47,52 +47,67 @@ macro_rules! runtime_files {
     };
 }
 const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
-    "atomic.mjs",
+    "atomic.cjs",
+    "authoredView.cjs",
     "ava.mjs",
     "bootstrap.cjs",
     "bunTest.mjs",
     "capability.mjs",
+    "coverageTools.cjs",
+    "diagnostics.cjs",
+    "failureOutput.cjs",
+    "frameworks.cjs",
     "jest.cjs",
     "jest.config.mjs",
     "jestReporter.mjs",
     "jestRuntime.cjs",
     "jestTransform.cjs",
-    "launchSupervisor.mjs",
+    "launchSupervisor.cjs",
     "mocha.mjs",
+    "moduleHooks.cjs",
+    "nodeAssert.cjs",
     "nodeAssert.mjs",
-    "nodeAssertAdapter.mjs",
+    "nodeAssertAdapter.cjs",
+    "nodeAssertStrict.cjs",
     "nodeAssertStrict.mjs",
+    "nodeTest.cjs",
     "nodeTest.mjs",
+    "nodeTestTopLevel.cjs",
     "nodeTypes.cjs",
     "playwright.mjs",
     "playwrightCacheThread.mjs",
+    "playwrightEntry.cjs",
     "playwrightReporter.mjs",
     "playwrightStrong.mjs",
     "playwrightStrongReporter.mjs",
-    "provenance.mjs",
+    "processStart.cjs",
+    "provenance.cjs",
     "register.mjs",
     "resolve-loader.mjs",
-    "runnerEntry.mjs",
-    "runnerEvidence.mjs",
+    "runnerEntry.cjs",
+    "runnerEvidence.cjs",
     "runtime.mjs",
     "snapshots.mjs",
+    "sourceText.cjs",
     "strongAvaHost.mjs",
     "strongJestHost.mjs",
-    "strongJob.mjs",
+    "strongJob.cjs",
     "strongJobs.mjs",
     "strongMochaHost.mjs",
+    "strongNodeHost.mjs",
     "strongVitestHost.mjs",
+    "supportNotes.cjs",
     "tap.mjs",
-    "transport.mjs",
+    "transport.cjs",
     "v8Coverage.cjs",
     "v8CoverageHook.cjs",
     "vitest.mjs",
     "vitestBrowser.mjs",
+    "vitestCache.cjs",
     "vitestReporter.mjs",
     "vitestStrong.mjs",
     "vitestStrongReporter.mjs",
     "vitestStrongSpawner.mjs",
-    "strongNodeHost.mjs",
 ];
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
 
@@ -1895,11 +1910,11 @@ fn configure_playwright_runtime(
     adapter = adapter.replace("/*__SUPERCOV_ADAPTER_EXPORTS__*/", &exports.join("\n"));
     atomic_write(&adapter_path, adapter.as_bytes())?;
 
-    let loader_path = generated.join("resolve-loader.mjs");
-    let loader = fs::read_to_string(&loader_path)
-        .map_err(|source| io_error(&loader_path, source))?
+    let hooks_path = generated.join("moduleHooks.cjs");
+    let hooks = fs::read_to_string(&hooks_path)
+        .map_err(|source| io_error(&hooks_path, source))?
         .replace("__SUPERCOV_PLAYWRIGHT_MODULE__", &project.playwright_module);
-    atomic_write(&loader_path, loader.as_bytes())
+    atomic_write(&hooks_path, hooks.as_bytes())
 }
 
 fn write_playwright_config(
@@ -2044,8 +2059,8 @@ fn write_playwright_config(
 fn write_vitest_commands(generated: &Path) -> Result<(), JavascriptFrontendError> {
     let adapter = "import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';\n\
 import { relative, resolve, sep } from 'node:path';\n\
-import { atomicWriteFileSync } from './node_modules/atomic.mjs';\n\
-import { inferTestProvenance } from './node_modules/provenance.mjs';\n\
+import { atomicWriteFileSync } from './node_modules/atomic.cjs';\n\
+import { inferTestProvenance } from './node_modules/provenance.cjs';\n\
 // Browser Mode runs the test file in the browser, where none of this is\n\
 // reachable: no node:fs to write evidence, no project root to relativise a\n\
 // path against, no env to read. Vitest's own browser command channel carries\n\
@@ -2084,7 +2099,7 @@ export function supercovBrowserCommands(root) {\n\
       mkdirSync(directory, { recursive: true });\n\
       atomicWriteFileSync(resolve(directory, 'mcdc.json'), JSON.stringify(complete) + '\\n');\n\
     },\n\
-    // A strong pass's job (strongJob.mjs): which mutant the browser switches\n\
+    // A strong pass's job (strongJob.cjs): which mutant the browser switches\n\
     // on before the test file loads, and which of its tests run.\n\
     __supercovStrongJob(context) {\n\
       const path = process.env['SUPERCOV_STRONG_JOB'];\n\
@@ -2636,17 +2651,17 @@ mod tests {
             ("fs.read@2", "frontend-evidence/statement-exclusions.json:"),
             ("fs.read@3", "instrumentation-complete:"),
             ("fs.read@5", ".authored/src/example.mjs:"),
-            ("fs.read@41", "node_modules/strongJestHost.mjs:"),
-            // Read back to adapt: Playwright's runtime, the loader, a source.
+            ("fs.read@54", "node_modules/strongJestHost.mjs:"),
+            // Read back to adapt: Playwright's runtime, the module hooks, a source.
             ("fs.read_to_string@1", "node_modules/playwright.mjs:"),
-            ("fs.read_to_string@2", "node_modules/resolve-loader.mjs:"),
+            ("fs.read_to_string@2", "node_modules/moduleHooks.cjs:"),
             ("fs.read_to_string@4", "/src/example.mjs:"),
             // Written atomically: made, written, renamed into place.
             ("fs.open_with@1", "-write-"),
             ("fs.write_all@1", "-write-"),
             ("fs.rename@1", "node_modules/package.json:"),
-            ("fs.rename@36", "node_modules/strongVitestHost.mjs:"),
-            ("fs.rename@37", "node_modules/tap.mjs:"),
+            ("fs.rename@50", "node_modules/strongVitestHost.mjs:"),
+            ("fs.rename@52", "node_modules/tap.mjs:"),
         ] {
             let (source_root, workspace, project) = frontend_fixture();
             let prepared = crate::fault::during(fault, || prepare_and_reload(&workspace, &project));
@@ -3444,7 +3459,7 @@ for (const x of [1]) { break; }\n";
 
     #[test]
     fn a_browser_mode_project_loads_the_setup_that_can_run_in_a_browser() {
-        // The node setup reaches node:fs through atomic.mjs; Vite externalises
+        // The node setup reaches node:fs through atomic.cjs; Vite externalises
         // that for the client, and the suite fails before collecting a test.
         let workspace = temporary("browser-mode-setup");
         let generated = workspace.join(".supercov");
@@ -3784,7 +3799,7 @@ for (const x of [1]) { break; }\n";
     fn copied_runtime_does_not_reference_unshipped_source_maps() {
         let generated = temporary("runtime-source-maps");
         copy_runtime(&generated, "collector-test").unwrap();
-        for name in ["vitest.mjs", "provenance.mjs", "atomic.mjs"] {
+        for name in ["vitest.mjs", "provenance.cjs", "atomic.cjs"] {
             let contents = fs::read_to_string(generated.join(name)).unwrap();
             assert!(
                 !contents.contains("sourceMappingURL"),

@@ -1,27 +1,13 @@
+"use strict";
 // A runner started by its own entry point -- Vitest, Mocha, an AVA worker, a
 // tap child -- is adapted as it starts: Vitest takes the run's generated
 // config, the others' runners are patched before they load. Without it every
 // probe a test reaches is counted as background. Node runs this from
 // register.mjs before the CLI parses argv; Bun loads no Node preload, so its
 // adapter does instead.
-import { readFileSync, realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-
-// Seconds since the process started, kept before a program can replace it.
-// `performance`, the global too, loads all of `node:perf_hooks`.
-const { uptime } = process;
-
-// A project's own coverage tool measures what runs, and under Supercov that is
-// the instrumented copy, whose probes are branches no test was written to
-// cover: c8, Jest and Vitest each failed a 100% gate on a suite that covers
-// every branch (80%, 83.33%, 87.5%). The tool still runs and reports; its
-// thresholds are not checked, and the run says so once.
-export function noteSkippedCoverageThresholds(tool) {
-    if (process.__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS_NOTED__)
-        return;
-    process.__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS_NOTED__ = true;
-    console.error(`[supercov] ${tool}'s coverage thresholds were not checked: under Supercov, ${tool} measures the instrumented copy, probes included. Supercov's own report has this run's coverage.`);
-}
+const { dirname, resolve } = require("node:path");
+const { files, installRuntime } = require("./processStart.cjs");
+const { readFileSync, realpathSync } = files;
 
 /** Point a Vitest process at the run's generated config. */
 function useGeneratedVitestConfig(entrypoint) {
@@ -56,7 +42,7 @@ function useGeneratedVitestConfig(entrypoint) {
         }
     }
     // Thresholds on the command line override the configuration's, which the
-    // generated config leaves out (see the coverage tools above). Vitest 0.x
+    // generated config leaves out (coverageTools.cjs says why). Vitest 0.x
     // took them directly under --coverage.
     for (let index = 2; index < process.argv.length; index += 1) {
         const argument = process.argv[index];
@@ -65,7 +51,7 @@ function useGeneratedVitestConfig(entrypoint) {
         const valued = !argument.includes("=") && /^(?:\d+(?:\.\d+)?|true|false)$/.test(process.argv[index + 1] ?? "");
         process.argv.splice(index, valued ? 2 : 1);
         index -= 1;
-        noteSkippedCoverageThresholds("Vitest");
+        require("./coverageTools.cjs").noteSkippedCoverageThresholds("Vitest");
     }
     if (originalConfig) {
         process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG = originalConfig;
@@ -120,31 +106,14 @@ function emitSwitchedTypeScript(entrypoint) {
 }
 
 /** Adapt the runner whose entry point `entrypoint` is, if any. */
-export async function adaptRunnerEntry(entrypoint) {
+async function adaptRunnerEntry(entrypoint) {
     emitSwitchedTypeScript(entrypoint);
     // A strong pass's job runs one test file: node:test and tap start a
     // process for each of the run's, and those of the others end here,
     // before they load anything.
     if ((process.env.NODE_TEST_CONTEXT || process.env.TAP_CHILD_ID) && process.env.SUPERCOV_STRONG_JOB && entrypoint) {
-        const { strongJob } = await import(new URL("./strongJob.mjs", import.meta.url).href);
-        if (strongJob()?.runsFile(entrypoint) === false)
+        if (require("./strongJob.cjs").strongJob()?.runsFile(entrypoint) === false)
             process.exit(0);
-    }
-    // node:test counts a test file with no test() in it as a test of its
-    // own, passing or failing by what its top level asserts. What runs there
-    // is that test's. A file that names node:test keeps its top level
-    // counting for the run, as it always did.
-    if (process.env.NODE_TEST_CONTEXT === "child-v8" && process.env.SUPERCOV_EVIDENCE_DIR && !process.env.SUPERCOV_STRONG && entrypoint) {
-        const { writeNodeTestProcessTime } = await import("./runnerEvidence.mjs");
-        const { flushBufferedBackgroundEvidence } = await import("./runtime.mjs");
-        const runId = process.env.SUPERCOV_RUN_ID;
-        process.once("exit", () => writeNodeTestProcessTime(entrypoint, uptime() * 1e3, flushBufferedBackgroundEvidence(runId)));
-    }
-    if (process.env.NODE_TEST_CONTEXT && process.env.SUPERCOV_EVIDENCE_DIR && entrypoint) {
-        const source = sourceOf(entrypoint);
-        // A file that does not name node:test can register no test of its own.
-        if (source !== undefined && !/\bnode:test\b|["']test["']/.test(source))
-            await recordNodeTestTopLevel(entrypoint);
     }
     useGeneratedVitestConfig(entrypoint);
     // The Mocha CLI, the child it forks for Node options, and each --parallel
@@ -152,61 +121,73 @@ export async function adaptRunnerEntry(entrypoint) {
     // Mocha loads it.
     const isMochaEntrypoint = /\/node_modules\/(?:\.bin\/_?mocha|mocha\/(?:bin\/_?mocha(?:\.js)?|lib\/cli\/cli\.js|lib\/nodejs\/worker\.c?js))$/.test(entrypoint);
     if (isMochaEntrypoint && process.env.SUPERCOV_EVIDENCE_DIR) {
-        globalThis.__SUPERCOV_DIRECT_RUNTIME__ ??= await import("./runtime.mjs");
-        process.__SUPERCOV_DIRECT_RUNTIME__ ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
-        const { adaptMocha } = await import(new URL("./mocha.mjs", import.meta.url).href);
+        installRuntime();
+        const { adaptMocha } = await import("./mocha.mjs");
         await adaptMocha(entrypoint);
     }
     // An AVA worker, a thread or a child process, runs one test file through
     // AVA's Runner, which the adapter patches before the worker loads it.
     if (/\/node_modules\/ava\/lib\/worker\/base\.js$/.test(entrypoint) && process.env.SUPERCOV_EVIDENCE_DIR) {
-        globalThis.__SUPERCOV_DIRECT_RUNTIME__ ??= await import("./runtime.mjs");
-        process.__SUPERCOV_DIRECT_RUNTIME__ ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
-        const { adaptAva } = await import(new URL("./ava.mjs", import.meta.url).href);
+        installRuntime();
+        const { adaptAva } = await import("./ava.mjs");
         await adaptAva(entrypoint);
     }
     // The tap CLI runs each test file as a process of its own, marked with
     // TAP_CHILD_ID; the adapter patches tap's TestBase before the file loads it.
     if (process.env.TAP_CHILD_ID && process.env.SUPERCOV_EVIDENCE_DIR && entrypoint) {
-        globalThis.__SUPERCOV_DIRECT_RUNTIME__ ??= await import("./runtime.mjs");
-        process.__SUPERCOV_DIRECT_RUNTIME__ ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
-        const { adaptTap } = await import(new URL("./tap.mjs", import.meta.url).href);
+        installRuntime();
+        const { adaptTap } = await import("./tap.mjs");
         await adaptTap(entrypoint);
     }
 }
 
-function sourceOf(file) {
-    try {
-        return readFileSync(file.startsWith("file:") ? new URL(file) : file, "utf8");
+/** Point Jest's command at the run's generated config. */
+function useGeneratedJestConfig() {
+    // Jest reads one configuration. Ours (jest.config.mjs) reads the user's
+    // the way Jest would and adds the adapter and reporter; an explicit
+    // --config on the command line reaches it through the environment.
+    const generatedJestConfig = resolve(__dirname, "jest.config.mjs");
+    for (let index = 2; index < process.argv.length; index += 1) {
+        const argument = process.argv[index];
+        if (argument === "--config" || argument === "-c") {
+            const value = process.argv[index + 1];
+            // Expo's Jest executable forwards argv to the real Jest process.
+            // Preserve the original config across that second preload; reading
+            // our own config as the user's would recurse until the heap fills.
+            if (value && resolve(value) !== resolve(generatedJestConfig))
+                process.env.SUPERCOV_ORIGINAL_JEST_CONFIG = resolve(value);
+            process.argv.splice(index, value ? 2 : 1);
+            index -= 1;
+        }
+        else if (argument?.startsWith("--config=")) {
+            const value = resolve(argument.slice("--config=".length));
+            if (value !== resolve(generatedJestConfig))
+                process.env.SUPERCOV_ORIGINAL_JEST_CONFIG = value;
+            process.argv.splice(index, 1);
+            index -= 1;
+        }
+        else if (/^--projects(?:=|$)/.test(argument ?? "")) {
+            // Jest reads these projects without `--config`: ours reads them.
+            // Like Jest's parser, up to the next option.
+            let end = index + 1;
+            while (end < process.argv.length && !process.argv[end].startsWith("-"))
+                end += 1;
+            const [first, ...others] = process.argv.splice(index, end - index);
+            const values = [...(first.includes("=") ? [first.slice("--projects=".length)] : []), ...others];
+            const before = JSON.parse(process.env.SUPERCOV_ORIGINAL_JEST_PROJECTS ?? "[]");
+            process.env.SUPERCOV_ORIGINAL_JEST_PROJECTS = JSON.stringify([...before, ...values]);
+            index -= 1;
+        }
+        else if (/^--coverage-?[Tt]hreshold(?:=|$)/.test(argument ?? "")) {
+            // Overrides the configuration's coverageThreshold, which
+            // jest.config.mjs leaves out (coverageTools.cjs says why).
+            const valued = !argument.includes("=") && process.argv[index + 1]?.startsWith("{");
+            process.argv.splice(index, valued ? 2 : 1);
+            index -= 1;
+            require("./coverageTools.cjs").noteSkippedCoverageThresholds("Jest");
+        }
     }
-    catch {
-        return undefined;
-    }
+    process.argv.push("--config", generatedJestConfig);
 }
 
-async function recordNodeTestTopLevel(file) {
-    globalThis.__SUPERCOV_DIRECT_RUNTIME__ ??= await import("./runtime.mjs");
-    process.__SUPERCOV_DIRECT_RUNTIME__ ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
-    const runtime = globalThis.__SUPERCOV_DIRECT_RUNTIME__;
-    const { runnerExecutionScope, writeRunnerEvidence } = await import(new URL("./runnerEvidence.mjs", import.meta.url).href);
-    const identity = { runner: "node:test", file, name: "(top level)" };
-    // Named by the first assertion: most programs a test starts make none.
-    let scope;
-    // From the file's first assertion outside any test on, what runs is the
-    // file's test. What ran before it (loading its modules) counts for the
-    // run, as in any file; a file that asserts nothing is no test.
-    let asserted = false;
-    globalThis.__SUPERCOV_UNSCOPED_ASSERTION__ = () => {
-        if (asserted || (globalThis[Symbol.for("supercov.nodeTestRegistrations")] ?? 0) > 0)
-            return;
-        asserted = true;
-        scope = runnerExecutionScope(identity);
-        runtime.beginBufferedServerEvidence(scope);
-        runtime.activateCoverageScope(scope);
-    };
-    process.once("exit", (code) => {
-        if (!asserted)
-            return;
-        writeRunnerEvidence(identity, code === 0 ? "passed" : "failed", scope, process.env.SUPERCOV_EVIDENCE_DIR, runtime.takeNodeAssertionPhases(scope), runtime.flushBufferedServerEvidence(scope));
-    });
-}
+module.exports = { adaptRunnerEntry, useGeneratedJestConfig };

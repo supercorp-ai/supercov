@@ -1,0 +1,385 @@
+"use strict";
+const { askBuiltin } = require("./processStart.cjs");
+// Node's test runner takes `child_process`'s functions as it loads, so those
+// are changed first, as they are when the program asks for `node:test`.
+askBuiltin("test");
+const { AsyncLocalStorage } = require("node:async_hooks");
+const native = require("node:test");
+const { fileURLToPath } = require("node:url");
+const vm = require("node:vm");
+const { beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, withStackRoom, } = require("./runtime.mjs");
+const { callerLocation, registrationLocation, runnerExecutionScope, runnerTestId, stackAsWritten, writeRunnerEvidence, } = require("./runnerEvidence.cjs");
+const { strongJob } = require("./strongJob.cjs");
+
+// Milliseconds, by a clock taken before a test can replace it. Reading the
+// global `performance` would load all of `node:perf_hooks` in every process.
+const { hrtime } = process;
+function clock() {
+    const [seconds, nanoseconds] = hrtime();
+    return seconds * 1e3 + nanoseconds / 1e6;
+}
+function callbackIndex(args) {
+    for (let index = args.length - 1; index >= 0; index -= 1)
+        if (typeof args[index] === "function")
+            return index;
+    return -1;
+}
+function testName(args, callback) {
+    return typeof args[0] === "string" ? args[0] : callback.name || "anonymous test";
+}
+function testOptions(args, index) {
+    const candidate = args.slice(0, index).find((value) => value && typeof value === "object" && !Array.isArray(value));
+    return candidate;
+}
+// node:test derives a test's reported location from the direct caller of the
+// registration call, and the adapter is that caller: every failing test
+// reported "test at .../nodeTest.cjs". A compiled trampoline carrying the
+// user's call site as its script origin registers the test instead, so the
+// runner sees the location a direct call would have produced. The padded
+// second line puts the call expression at the user's exact line and column.
+const registrationSites = new Map();
+function registrationAt(location) {
+    if (!location.file ||
+        location.line === undefined ||
+        location.column === undefined ||
+        location.line < 2)
+        return undefined;
+    const key = `${location.file}:${location.line}:${location.column}`;
+    let site = registrationSites.get(key);
+    if (site === undefined) {
+        try {
+            const filename = location.file.startsWith("file://")
+                ? fileURLToPath(location.file)
+                : location.file;
+            site = vm.compileFunction(`return (\n${" ".repeat(Math.max(0, location.column - 1))}original(...args));`, ["original", "args"], { filename, lineOffset: location.line - 2 });
+        }
+        catch {
+            site = null;
+        }
+        registrationSites.set(key, site);
+    }
+    return site ?? undefined;
+}
+// A failing test's stack was captured while Supercov's wrappers were on the
+// call path and while the code ran inside the mirrored workspace. Neither is
+// part of the user's program: drop adapter frames and map workspace paths
+// back to the source project so the report matches an uninstrumented run.
+const restoredErrors = new WeakSet();
+function restoreUserError(error, depth = 0) {
+    if (depth > 4 ||
+        !error ||
+        typeof error !== "object" ||
+        restoredErrors.has(error))
+        return error;
+    restoredErrors.add(error);
+    const workspaceRoot = process.env["SUPERCOV_PROJECT_ROOT"];
+    const sourceRoot = process.env["SUPERCOV_SOURCE_PROJECT_ROOT"];
+    const remap = (text) => workspaceRoot && sourceRoot && workspaceRoot !== sourceRoot
+        ? text.split(workspaceRoot).join(sourceRoot)
+        : text;
+    try {
+        if (typeof error.stack === "string")
+            error.stack = stackAsWritten(error.stack);
+        if (typeof error.message === "string")
+            error.message = remap(error.message);
+    }
+    catch {
+        // Frozen or accessor-backed errors keep their original form.
+    }
+    try {
+        restoreUserError(error.cause, depth + 1);
+        if (Array.isArray(error.errors))
+            for (const aggregated of error.errors)
+                restoreUserError(aggregated, depth + 1);
+    }
+    catch {
+        // A throwing accessor never replaces the user's error.
+    }
+    return error;
+}
+// The describe/suite blocks a test is registered in, outermost first. A test
+// is named by them as Vitest, Jest and Playwright name theirs, so two tests
+// with one name in different suites stay apart, and `tests affected --names`
+// gives what --test-name-pattern matches. A store rather than a stack: an
+// async suite registers tests after it awaits.
+const suitePath = new AsyncLocalStorage();
+// A suite marked todo or skip marks every test inside it, as node:test counts
+// them: `describe.todo` tests run, and are todo whatever they do.
+const suiteMark = new AsyncLocalStorage();
+function markOf(options, mark) {
+    if (mark === "skipped" || options?.skip)
+        return "skipped";
+    if (mark === "todo" || options?.todo)
+        return "todo";
+    return undefined;
+}
+function suiteName(args, callback) {
+    return typeof args[0] === "string" ? args[0] : callback.name || "<anonymous>";
+}
+function wrappedSuite(original, mark) {
+    const wrapped = function supercovNodeSuite(...args) {
+        const index = callbackIndex(args);
+        if (index < 0)
+            return Reflect.apply(original, this, args);
+        const callback = args[index];
+        const path = [...(suitePath.getStore() ?? []), suiteName(args, callback)];
+        const marked = suiteMark.getStore() ?? markOf(testOptions(args, index), mark);
+        const next = [...args];
+        next[index] = function supercovNodeSuiteCallback(...callbackArgs) {
+            return suitePath.run(path, () => suiteMark.run(marked, () => Reflect.apply(callback, this, callbackArgs)));
+        };
+        // node:test reports a suite at its direct caller, as it does a test.
+        const registration = registrationAt(callerLocation(supercovNodeSuite));
+        if (registration)
+            return registration(this === undefined ? original : original.bind(this), next);
+        return Reflect.apply(original, this, next);
+    };
+    for (const property of ["skip", "todo", "only"]) {
+        const member = original[property];
+        if (typeof member === "function")
+            Object.defineProperty(wrapped, property, {
+                configurable: true,
+                enumerable: true,
+                value: wrappedSuite(member, property === "only" ? undefined : property === "skip" ? "skipped" : "todo"),
+            });
+    }
+    return wrapped;
+}
+function emitSkipped(identity, scope, evidenceDirectory) {
+    writeRunnerEvidence(identity, "skipped", scope, evidenceDirectory);
+}
+const registrationCounts = new Map();
+function wrappedRegistration(original, parentTestId, forcedStatus) {
+    const wrapped = function supercovNodeTest(...args) {
+        const index = callbackIndex(args);
+        // `test.todo("name")` and `it.todo("name")` have no body and are still
+        // tests the runner counts.
+        const callback = index < 0 ? {} : args[index];
+        const { caller, test: location } = registrationLocation(supercovNodeTest);
+        const identity = {
+            runner: "node:test",
+            name: parentTestId
+                ? testName(args, callback)
+                : [...(suitePath.getStore() ?? []), testName(args, callback)].join(" > "),
+            ...(parentTestId ? { parentTestId } : {}),
+            ...location,
+            // Source-map producers disagree about whether a call expression maps to
+            // its first token or the first token on its source line. The line and
+            // dynamic test name are stable across ahead-of-run and build-tool
+            // transforms; the mapped column is not. Canonicalize it so the same test
+            // keeps one identity when esbuild, Babel, SWC, or TypeScript rewrites it.
+            ...(location.line === undefined ? {} : { column: 1 }),
+        };
+        // Allocate at registration, never callback completion: concurrent tests
+        // can finish in any order. Count each source/name within its parent.
+        if (!parentTestId) {
+            const counted = Symbol.for("supercov.nodeTestRegistrations");
+            globalThis[counted] = (globalThis[counted] ?? 0) + 1;
+        }
+        const registrationKey = runnerTestId(identity);
+        const registrationOrdinal = registrationCounts.get(registrationKey) ?? 0;
+        registrationCounts.set(registrationKey, registrationOrdinal + 1);
+        identity.registrationOrdinal = registrationOrdinal;
+        const scope = runnerExecutionScope(identity);
+        const options = testOptions(args, index < 0 ? args.length : index);
+        const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
+        const marked = suiteMark.getStore() ?? markOf(options, forcedStatus);
+        if (index < 0) {
+            writeRunnerEvidence(identity, marked ?? "passed", scope, evidenceDirectory);
+            return Reflect.apply(original, this, args);
+        }
+        // A strong pass's job runs its own tests; a subtest runs with its
+        // parent, as it does without Supercov.
+        const job = strongJob();
+        if (job && !parentTestId && !job.selects(identity.file, scope.testId)) {
+            const skipped = [...args];
+            skipped[index] = () => { };
+            const at = skipped.findIndex((value, place) => place < index && value === options);
+            if (at >= 0)
+                skipped[at] = { ...options, skip: true };
+            else
+                skipped.splice(index, 0, { skip: true });
+            return Reflect.apply(original, this, skipped);
+        }
+        if (marked)
+            writeRunnerEvidence(identity, marked, scope, evidenceDirectory);
+        const next = [...args];
+        const execute = (callbackThis, context, done) => {
+            // A test or its hooks may intentionally modify Supercov's public
+            // environment while testing integrations. Keep this attempt's transport
+            // destination fixed to the value present when the test was registered.
+            beginBufferedServerEvidence(scope);
+            // How long the test took, its t.after callbacks included: a
+            // strong pass orders a mutant's test files and sets its limits
+            // by it, and took every node:test test for 1 s without it.
+            const begun = clock();
+            // A todo test runs, and stays todo whether its body passes or fails.
+            let status = marked ?? "passed";
+            const job = strongJob();
+            const fail = () => {
+                if (status !== "todo")
+                    status = "failed";
+                job?.fail();
+            };
+            // A strong pass's job stops at its first failure.
+            if (job?.stopped && !marked) {
+                emitSkipped(identity, scope, evidenceDirectory);
+                return context.skip();
+            }
+            const contextProxy = new Proxy(context, {
+                get(target, property) {
+                    // Read with the real context as receiver: TestContext accessors
+                    // (t.assert, t.mock, ...) touch private fields that only exist on
+                    // the target, never on the proxy.
+                    const value = Reflect.get(target, property, target);
+                    if ((property === "skip" || property === "todo") && typeof value === "function") {
+                        return (...callArgs) => {
+                            status = property === "todo" ? "todo" : "skipped";
+                            return Reflect.apply(value, target, callArgs);
+                        };
+                    }
+                    if (property === "test" && typeof value === "function")
+                        return wrappedRegistration(value.bind(target), scope.testId);
+                    if (["after", "before", "afterEach", "beforeEach"].includes(property) && typeof value === "function")
+                        return restoringHook(value.bind(target), scope);
+                    return typeof value === "function" ? value.bind(target) : value;
+                },
+            });
+            let emitted = false;
+            const emit = (nextStatus = status) => {
+                if (emitted)
+                    return;
+                emitted = true;
+                const flushedServerEvidence = flushBufferedServerEvidence(scope, Boolean(evidenceDirectory));
+                writeRunnerEvidence(identity, nextStatus, scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushedServerEvidence, false, clock() - begun);
+            };
+            const finishBody = () => {
+                // User t.after callbacks run after the body. Register last so
+                // their assertions and cleanup probes are part of this attempt.
+                context.after(() => emit());
+            };
+            try {
+                if (callback.length >= 2) {
+                    const callbackDone = (error) => {
+                        if (error) {
+                            fail();
+                            restoreUserError(error);
+                        }
+                        finishBody();
+                        done?.(error);
+                    };
+                    return withStackRoom(() => withCoverageCarrier({ version: 1, scope }, () => Reflect.apply(callback, callbackThis, [contextProxy, callbackDone])));
+                }
+                const result = withStackRoom(() => withCoverageCarrier({ version: 1, scope }, () => Reflect.apply(callback, callbackThis, [contextProxy])));
+                if (result && typeof result.then === "function")
+                    return Promise.resolve(result).then((value) => {
+                        finishBody();
+                        return value;
+                    }, (error) => {
+                        fail();
+                        finishBody();
+                        throw restoreUserError(error);
+                    });
+                finishBody();
+                return result;
+            }
+            catch (error) {
+                fail();
+                finishBody();
+                throw restoreUserError(error);
+            }
+        };
+        // node:test uses callback arity to distinguish promise/synchronous tests
+        // from the legacy done-callback form. Preserve it exactly.
+        next[index] = callback.length >= 2
+            ? function supercovNodeTestDoneCallback(context, done) {
+                return execute(this, context, done);
+            }
+            : function supercovNodeTestCallback(context) {
+                return execute(this, context);
+            };
+        const registration = registrationAt(caller);
+        if (registration)
+            return registration(this === undefined ? original : original.bind(this), next);
+        return Reflect.apply(original, this, next);
+    };
+    for (const property of ["skip", "todo", "only"]) {
+        const member = original[property];
+        if (typeof member === "function")
+            Object.defineProperty(wrapped, property, {
+                configurable: true,
+                enumerable: true,
+                value: wrappedRegistration(member, parentTestId, property === "only" ? undefined : property === "skip" ? "skipped" : "todo"),
+            });
+    }
+    return wrapped;
+}
+// Shared hooks get their own setup scope. Their execution is visible but is
+// never silently copied into every test. t.after and other per-test hooks keep
+// the exact owning attempt supplied by the TestContext proxy.
+function restoringHook(original, scope, hookName = "hook") {
+    return function supercovNodeTestHook(...args) {
+        const index = callbackIndex(args);
+        if (index < 0) return Reflect.apply(original, this, args);
+        const callback = args[index];
+        const { test: location } = registrationLocation(supercovNodeTestHook);
+        let invocation = 0;
+        const execute = (receiver, context, done) => {
+            const identity = { runner: "node:test", role: "setup", name: `[${hookName}] ${callback.name || "anonymous"}`,
+                ...location, registrationOrdinal: invocation++ };
+            const owner = scope ?? runnerExecutionScope(identity);
+            const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
+            if (!scope) beginBufferedServerEvidence(owner);
+            let emitted = false;
+            const finish = error => {
+                if (scope || emitted) return;
+                emitted = true;
+                writeRunnerEvidence(identity, error ? "failed" : "passed", owner, evidenceDirectory,
+                    takeNodeAssertionPhases(owner), flushBufferedServerEvidence(owner, Boolean(evidenceDirectory)));
+            };
+            try {
+                const result = withCoverageCarrier({ version: 1, scope: owner }, () =>
+                    callback.length >= 2 ? callback.call(receiver, context, error => {
+                        finish(error);
+                        done?.(error ? restoreUserError(error) : undefined);
+                    }) : callback.call(receiver, context));
+                if (callback.length >= 2) return result;
+                if (result && typeof result.then === "function")
+                    return Promise.resolve(result).then(value => { finish(); return value; },
+                        error => { finish(error); throw restoreUserError(error); });
+                finish();
+                return result;
+            } catch (error) { finish(error); throw restoreUserError(error); }
+        };
+        const next = [...args];
+        next[index] = callback.length >= 2
+            ? function supercovNodeTestHookDoneCallback(context, done) { return execute(this, context, done); }
+            : function supercovNodeTestHookCallback(context) { return execute(this, context); };
+        return Reflect.apply(original, this, next);
+    };
+}
+const test = wrappedRegistration(native.test);
+// node:test hangs its whole API off `test` (test.mock, test.describe,
+// test.expectFailure, test.getTestContext...), and `require("node:test")` is
+// `test`. What the adapter does not wrap stays the runtime's own, read as Node
+// has it: `mock`, `snapshot` and `assert` are made when one first asks.
+const adapted = {
+    test,
+    it: wrappedRegistration(native.it),
+    describe: wrappedSuite(native.describe),
+    // Node 18 has no `suite`.
+    suite: native.suite && wrappedSuite(native.suite),
+    before: restoringHook(native.before, undefined, "before"),
+    after: restoringHook(native.after, undefined, "after"),
+    beforeEach: restoringHook(native.beforeEach, undefined, "beforeEach"),
+    afterEach: restoringHook(native.afterEach, undefined, "afterEach"),
+};
+for (const property of Object.keys(native.test)) {
+    if (property in test && !(property in adapted))
+        continue;
+    Object.defineProperty(test, property, property in adapted
+        ? { configurable: true, enumerable: true, writable: true, value: adapted[property] }
+        : Object.getOwnPropertyDescriptor(native.test, property));
+}
+
+module.exports = test;

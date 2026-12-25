@@ -1,6 +1,7 @@
-import { withNodeAssertionPhase } from "./runtime.mjs";
-import { relative, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+"use strict";
+const { relative, sep } = require("node:path");
+const { fileURLToPath } = require("node:url");
+const { withNodeAssertionPhase } = require("./runtime.mjs");
 const ASSERTION_METHODS = new Set([
     "deepEqual",
     "deepStrictEqual",
@@ -23,7 +24,7 @@ const ASSERTION_METHODS = new Set([
 ]);
 function assertionSource(boundary) {
     // Omit our own frames by function identity, not basename: a user's helper
-    // may itself be called runtime.mjs or nodeAssertAdapter.mjs. Never search
+    // may itself be called runtime.mjs or nodeAssertAdapter.cjs. Never search
     // deeper for a plausible-looking caller when the immediate frame is opaque.
     // A loader may have transformed this file without composing source maps.
     // Qualify stack coordinates so they cannot masquerade as the original
@@ -81,7 +82,7 @@ function wrappedAssertConstructor(original, operation) {
         },
     });
 }
-export function createNodeAssertAdapter(native, moduleName) {
+function createNodeAssertAdapter(native, moduleName) {
     const adapter = wrapAssertion(native, `${moduleName}.ok`);
     const nativeRecord = native;
     for (const property of Reflect.ownKeys(nativeRecord)) {
@@ -107,7 +108,7 @@ export function createNodeAssertAdapter(native, moduleName) {
     }
     return adapter;
 }
-export function setStrictAssertAdapter(adapter, strict) {
+function setStrictAssertAdapter(adapter, strict) {
     Reflect.defineProperty(adapter, "strict", {
         configurable: true,
         enumerable: true,
@@ -115,3 +116,5 @@ export function setStrictAssertAdapter(adapter, strict) {
         writable: true,
     });
 }
+
+module.exports = { createNodeAssertAdapter, setStrictAssertAdapter };

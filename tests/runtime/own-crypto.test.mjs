@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { sha256Hex } from "../../runtime/javascript/atomic.mjs";
+import { sha256Hex } from "../../runtime/javascript/atomic.cjs";
 
 const EVIDENCE = ".supercov/evidence";
 // Lists what Node loaded, and leaves the process as it was.
@@ -16,7 +16,7 @@ function project(t, files) {
   const root = realpathSync(mkdtempSync(resolve(tmpdir(), "supercov-own-crypto-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   cpSync(resolve(import.meta.dirname, "../../runtime/javascript"), resolve(root, ".supercov/node_modules"), { recursive: true });
-  // One measured file, so the process looks for the lengths of the run's.
+  // One measured file, as a run has.
   mkdirSync(resolve(root, ".supercov/node_modules/.authored"));
   writeFileSync(resolve(root, ".supercov/node_modules/.authored/a.js"), "1;\n");
   writeFileSync(resolve(root, ".supercov/node_modules/authored-sources.json"), JSON.stringify(["a.js"]));
@@ -46,14 +46,14 @@ const run = (root, file) => {
 const records = (root) => readdirSync(resolve(root, EVIDENCE)).filter((name) => name.endsWith(".mcdc.jsonl"))
   .flatMap((name) => readFileSync(resolve(root, EVIDENCE, name), "utf8").trim().split("\n").map(JSON.parse));
 
-test("a program a test starts loads none of Node's cryptography", t => {
+test("a program a test starts loads no module of Node's that Supercov alone would use", t => {
   const root = project(t, { "program.cjs": LISTED });
-  // The first process of a run finds the measured files' lengths and names a
-  // temporary file for them; the rest read them.
+  // The first process of a run fills its compile cache; the rest read it.
   for (let at = 0; at < 2; at++) run(root, "program.cjs");
   const loaded = JSON.parse(readFileSync(resolve(root, "loaded.json"), "utf8"));
-  assert.ok(loaded.includes("NativeModule child_process"), "the list names what is loaded");
+  assert.ok(loaded.includes("NativeModule fs"), "the list names what is loaded");
   assert.deepEqual(loaded.filter((name) => /\bcrypto\b/.test(name) && name.startsWith("NativeModule")), []);
+  assert.deepEqual(loaded.filter((name) => /^NativeModule (?:child_process|worker_threads|perf_hooks)$/.test(name)), []);
   // Its time is recorded all the same.
   assert.equal(readdirSync(resolve(root, EVIDENCE)).filter((name) => name.startsWith("node-test-process-")).length, 2);
 });

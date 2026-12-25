@@ -38,9 +38,14 @@ else {
         }
         process.env.SUPERCOV_PROJECT_ROOT = here;
         process.env.SUPERCOV_EXECUTION_LOG_SHARD ??= `bootstrap-${process.pid}-${Date.now()}`;
-        require("./runtime.mjs");
+        // The run's compile cache, and V8 coverage read through the copies.
+        require("./v8CoverageHook.cjs");
+        const { askEveryBuiltin, part, recordExecution } = require("./processStart.cjs");
+        part("./runtime.mjs");
+        // No hook of Supercov's sees what is imported here.
+        askEveryBuiltin();
         // Counted in the run's summary: coverage from here belongs to no test.
-        require("./launchSupervisor.mjs").recordExecution({ event: "guest-process", guestRoot: here });
+        recordExecution({ event: "guest-process", guestRoot: here });
     }
     catch {
         // Without its settings or its runtime nothing can be recorded here,

@@ -4,7 +4,7 @@
 //! files to tests, so a change to one counted for every test, and a suite
 //! measured again in full after any mock changed. Each Node process under
 //! the run notes the project files it loaded and read, and the tests it
-//! served (`register.mjs`, `resolve-loader.mjs`, `runtime.mjs`). A process
+//! served (`supportNotes.cjs`, `moduleHooks.cjs`, `runtime.mjs`). A process
 //! that served requests reaches every file it loaded for each of those
 //! tests: a mock keeps state between tests, so its files are judged whole,
 //! never by route.

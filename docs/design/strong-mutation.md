@@ -676,7 +676,7 @@ libraries took the same time (14-26 ms a mutant) with the same verdicts.
 A worker also spends much of its start finding files: it loads some 270 of
 Vitest's modules, and Node resolves each import by its package's `exports`, the
 file's real path and its package's type. The first worker writes where it found
-each (`rememberStart` in `resolve-loader.mjs`, a file in the pass's own
+each (`rememberStart` in `moduleHooks.cjs`, a file in the pass's own
 directory, one per kind of worker), and the others read it. Only an import of
 one dependency by another or by itself, or of a built-in, is written, and only
 until the copy takes its assignment, before its test file loads: up to then
@@ -983,7 +983,7 @@ against two test files: 245 mutants in 17 s, the verdicts of the same
 command without its build, where every job building took 75 s.
 
 **A node:test job starts its own file.** `node --test` starts a process
-for each test file its patterns name, and the adapter (`strongJob.mjs`) runs
+for each test file its patterns name, and the adapter (`strongJob.cjs`) runs
 none of a file's tests that the job does not: but each such file still cost
 its process, its start and its loaders. On supergateway, whose 227 test files
 each load tsx, a job took 45 s to run one file's tests, its baseline passed
@@ -1861,7 +1861,7 @@ every process from its start (`SUPERCOV_ACTIVE_MUTANT`), so its module-level
 code is mutated too; under Browser Mode the setup file asks node for the job
 over Vitest's command channel and switches the mutant on in the page before
 the test file loads. The job file (`SUPERCOV_STRONG_JOB`, read through
-`strongJob.mjs`) names the file's tests to run, every test file of the run,
+`strongJob.cjs`) names the file's tests to run, every test file of the run,
 and whether to stop at the first failure. Each runner's adapter does what the
 runner allows:
 

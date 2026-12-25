@@ -7,7 +7,7 @@ import { test } from "node:test";
 import * as Module from "node:module";
 
 const register = new URL("../../runtime/javascript/register.mjs", import.meta.url).href;
-const loader = new URL("../../runtime/javascript/resolve-loader.mjs", import.meta.url).href;
+const hooks = new URL("../../runtime/javascript/moduleHooks.cjs", import.meta.url).href;
 
 // A worker of a strong pass: it starts (imports the package `tool`, which
 // imports `./part.js`, `dep` and a built-in), takes its assignment, then
@@ -40,7 +40,7 @@ test("a worker started ahead reads where the first one found its modules, up to 
         }
         write("own.mjs", 'export const own = "own";');
         write("worker.mjs", `
-            import { rememberStart } from "${loader}";
+            import { rememberStart } from "${hooks}";
             rememberStart(process.env.NOTES);
             const { value, late } = await import("tool");
             const { own } = await import("./own.mjs");

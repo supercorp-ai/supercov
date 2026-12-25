@@ -11,8 +11,8 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, } from "./runtime.mjs";
-import { runnerExecutionScope, stackAsWritten, writeRunnerEvidence } from "./runnerEvidence.mjs";
-import { strongJob } from "./strongJob.mjs";
+import { runnerExecutionScope, stackAsWritten, writeRunnerEvidence } from "./runnerEvidence.cjs";
+import { strongJob } from "./strongJob.cjs";
 
 // The installed ava package the entrypoint belongs to.
 function avaRoot(entrypoint) {

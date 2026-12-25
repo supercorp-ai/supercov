@@ -1,5 +1,5 @@
 // Vitest Browser Mode runs the test file in the browser, so the node setup
-// cannot be used: it imports node:fs through atomic.mjs, and Vite externalises
+// cannot be used: it needs node:fs, through atomic.cjs, and Vite externalises
 // that for the client. Loading it fails the whole suite before a single test
 // collects, which is what a browser-mode project saw.
 //
@@ -15,7 +15,7 @@ import { coverageSnapshot, activateCoverageScope, enableRuntimeSnapshotEvidence,
 const browserContext = await import("vitest/browser").catch(() =>
     import("@vitest/browser/context"));
 const { commands } = browserContext;
-// A strong pass's job (strongJob.mjs): its mutant is switched on here,
+// A strong pass's job (strongJob.cjs): its mutant is switched on here,
 // before the test file's imports, and only its tests run, none after its
 // first failure. The browser has no environment: node hands both over.
 const strong = typeof commands.__supercovStrongJob === "function" ? await commands.__supercovStrongJob() : null;

@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 import { relative, resolve, sep } from "node:path";
 import { afterAll, afterEach, beforeEach } from "vitest";
 import { coverageSnapshot as localCoverageSnapshot, coverageSnapshotColumns as localCoverageSnapshotColumns, activateCoverageScope as localActivateCoverageScope, enableRuntimeSnapshotEvidence as localEnableRuntimeSnapshotEvidence, resetCoverage as localResetCoverage, takeNodeAssertionPhases as localTakeNodeAssertionPhases, } from "./runtime.mjs";
-import { inferTestProvenance, testTags } from "./provenance.mjs";
-import { strongJob } from "./strongJob.mjs";
-import { appendEvidenceRecord, installCompileCache, saveCompileCache, useViteFiles, ownCrypto } from "./atomic.mjs";
+import { inferTestProvenance, testTags } from "./provenance.cjs";
+import { strongJob } from "./strongJob.cjs";
+import { appendEvidenceRecord, ownCrypto } from "./atomic.cjs";
+import { installCompileCache, saveCompileCache, useViteFiles } from "./vitestCache.cjs";
 // Before a test can replace one of its functions.
 ownCrypto();
 const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];

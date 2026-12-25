@@ -10,16 +10,16 @@ import test from "node:test";
 import {
   decodeCoverageScope,
   encodeCoverageScope,
-} from "../../runtime/javascript/transport.mjs";
-import { inferTestProvenance, specFile, testTags } from "../../runtime/javascript/provenance.mjs";
-import { callerLocation, registrationLocation } from "../../runtime/javascript/runnerEvidence.mjs";
+} from "../../runtime/javascript/transport.cjs";
+import { inferTestProvenance, specFile, testTags } from "../../runtime/javascript/provenance.cjs";
+import { callerLocation, registrationLocation } from "../../runtime/javascript/runnerEvidence.cjs";
 import {
   discoverWorkspaceMapping,
   guestCoverageEnvironment,
   scopeCapabilityCache,
   wrapCapabilityObject,
   wrapImportedCapability,
-} from "../../runtime/javascript/launchSupervisor.mjs";
+} from "../../runtime/javascript/launchSupervisor.cjs";
 
 test("a test is in the file that led to it, past a library, a helper and the module loader", () => {
   const original = Error.prepareStackTrace;
@@ -41,7 +41,7 @@ test("a test is in the file that led to it, past a library, a helper and the mod
       { caller, test: { file: "file:///app/test/a.js", line: 4, column: 1 } });
     assert.deepEqual(at("define (/app/support/define.js:3:5)", "/app/test/a.js:4:1").test, { file: "/app/test/a.js", line: 4, column: 1 });
     // Supercov's own frames are no one's, and a URL that names no file none.
-    const own = `wrapped (${resolve(import.meta.dirname, "../../runtime/javascript/nodeTest.mjs")}:3:5)`;
+    const own = `wrapped (${resolve(import.meta.dirname, "../../runtime/javascript/nodeTest.cjs")}:3:5)`;
     assert.deepEqual(at(own, "/app/test/a.js:4:1").test.file, "/app/test/a.js");
     assert.deepEqual(at("file:///app%2Ftest/a.js:4:1", "/app/test/b.js:5:1").test.file, "/app/test/b.js");
     // Nothing of the project's on the stack: the file the process runs, where
@@ -102,7 +102,7 @@ test("test registration parses whole paths and never substitutes a deeper stack 
 });
 
 test("native assertion fallback tolerates opaque or throwing stack formatters", () => {
-  const adapter = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/nodeAssertAdapter.mjs")).href;
+  const adapter = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/nodeAssertAdapter.cjs")).href;
   const runtime = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href;
   const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
     import native from 'node:assert/strict';
@@ -135,7 +135,7 @@ test("an assertion inside a validator callback records its own passing phase", (
   //
   // What must still be skipped is the same call seen twice: the module proxy
   // firing inside the lexical wrapper the instrumenter emits.
-  const adapter = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/nodeAssertAdapter.mjs")).href;
+  const adapter = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/nodeAssertAdapter.cjs")).href;
   const runtime = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href;
   const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
     import native from 'node:assert/strict';
@@ -186,7 +186,7 @@ test("a phase is only honoured for the attempt that minted it", async () => {
 });
 
 test("lexical native phases do not format an unused fallback stack or duplicate witnesses", () => {
-  const adapter = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/nodeAssertAdapter.mjs")).href;
+  const adapter = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/nodeAssertAdapter.cjs")).href;
   const runtime = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href;
   const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
     import native from 'node:assert/strict';
@@ -480,16 +480,15 @@ test("an execution-trace writer that meets a clone of itself rotates its log", {
 }, () => {
   const root = mkdtempSync(resolve(tmpdir(), "supercov-execution-clone-"));
   try {
-    const supervisor = pathToFileURL(resolve("runtime/javascript/launchSupervisor.mjs")).href;
     const child = spawnSync(
       process.execPath,
       [
+        "--import",
+        pathToFileURL(resolve("runtime/javascript/register.mjs")).href,
         "--input-type=module",
         "--eval",
         `import { readdirSync, appendFileSync } from "node:fs";
          import { spawnSync } from "node:child_process";
-         const { installLaunchSupervisor } = await import(${JSON.stringify(supervisor)});
-         installLaunchSupervisor();
          spawnSync(process.execPath, ["-e", "0"]);
          const directory = ${JSON.stringify(root)};
          // This process's own log: the child's sits beside it, and which one a
@@ -525,15 +524,14 @@ test("a child a crash signal ends or that fails is noted, and one a teardown sto
 }, () => {
   const root = mkdtempSync(resolve(tmpdir(), "supercov-execution-crash-"));
   try {
-    const supervisor = pathToFileURL(resolve("runtime/javascript/launchSupervisor.mjs")).href;
     const child = spawnSync(
       process.execPath,
       [
+        "--import",
+        pathToFileURL(resolve("runtime/javascript/register.mjs")).href,
         "--input-type=module",
         "--eval",
         `import { spawn, spawnSync, execFileSync } from "node:child_process";
-         const { installLaunchSupervisor } = await import(${JSON.stringify(supervisor)});
-         installLaunchSupervisor();
          const crash = (signal) => ["-e", "process.kill(process.pid, '" + signal + "')"];
          spawnSync(process.execPath, crash("SIGSEGV"));
          // Through no shell: dash runs a command as its child and exits 134.
@@ -1039,13 +1037,13 @@ test("instrumentation stack cleanup keeps the user's first frame", async () => {
     "Error: assertion failed",
     "    at Proxy.toBe (/workspace/.supercov/playwright.js:660:44)",
     "    at Object.apply (/workspace/.supercov/nodeAssertAdapter.js:23:10)",
-    "    at load (file:///workspace/.supercov/resolve-loader.mjs:42:7)",
+    "    at load (file:///workspace/.supercov/moduleHooks.cjs:42:7)",
     "    at withProbeV2Context (/workspace/.supercov/runtime.js:248:12)",
     // Where a run keeps the runtime. Vitest printed these between the
     // user's own lines for a failed node:assert call.
-    "    at /workspace/.supercov/node_modules/nodeAssertAdapter.mjs:57:107",
+    "    at /workspace/.supercov/node_modules/nodeAssertAdapter.cjs:57:107",
     "    at withNodeAssertionPhase (/workspace/.supercov/node_modules/runtime.mjs:922:12)",
-    "    at Object.assertionApply [as apply] (file:///workspace/.supercov/node_modules/nodeAssertAdapter.mjs:57:20)",
+    "    at Object.assertionApply [as apply] (file:///workspace/.supercov/node_modules/nodeAssertAdapter.cjs:57:20)",
     "    at tests/offline/article.spec.ts:155:9",
     "    at userHelper (/workspace/tests/helper.ts:8:3)",
   ].join("\n");
@@ -1128,9 +1126,9 @@ test("a lexical wrapper's two frames are the author's one frame again", async ()
     "",
     "'Y' !== 'Z'",
     "",
-    "    at file:///workspace/.supercov/node_modules/nodeAssertAdapter.mjs:40:16",
+    "    at file:///workspace/.supercov/node_modules/nodeAssertAdapter.cjs:40:16",
     "    at withNodeAssertionPhase (file:///workspace/.supercov/node_modules/runtime.mjs:931:12)",
-    "    at Object.assertionApply [as apply] (file:///workspace/.supercov/node_modules/nodeAssertAdapter.mjs:38:12)",
+    "    at Object.assertionApply [as apply] (file:///workspace/.supercov/node_modules/nodeAssertAdapter.cjs:38:12)",
     "    at <anonymous> (/workspace/test/crypto.test.js:11:12)",
     "    at withProbeV2Context (file:///workspace/.supercov/node_modules/runtime.mjs:300:12)",
     "    at file:///workspace/.supercov/node_modules/runtime.mjs:868:52",
@@ -1694,7 +1692,7 @@ test("a registered file no module holds is collected, and the epochs' wrap clear
 });
 
 test("Vitest strong workers reuse compiled code while evaluating each copy in isolation", () => {
-  const cacheUrl = new URL("../../runtime/javascript/atomic.mjs", import.meta.url).href;
+  const cacheUrl = new URL("../../runtime/javascript/vitestCache.cjs", import.meta.url).href;
   const directory = mkdtempSync(resolve(tmpdir(), "supercov-switch-cache-"));
   const script = `
     import vm from "node:vm";
@@ -1724,7 +1722,7 @@ test("Vitest strong workers reuse compiled code while evaluating each copy in is
 // and gets the same results; text that is not instrumented, and the
 // filename-only form, go to vm as they came.
 test("a worker compiles instrumented modules from the code the worker before it left", () => {
-  const cacheUrl = new URL("../../runtime/javascript/atomic.mjs", import.meta.url).href;
+  const cacheUrl = new URL("../../runtime/javascript/vitestCache.cjs", import.meta.url).href;
   const directory = mkdtempSync(resolve(tmpdir(), "supercov-compile-cache-"));
   const script = `
     const vm = (await import("node:vm")).default;
@@ -2290,7 +2288,7 @@ test("a module-level literal is read through a proxy that records which keys eac
 test("a forked worker publishes scoped evidence before sending its reply", () => {
   const root = mkdtempSync(resolve(tmpdir(), "supercov-ipc-"));
   const runtime = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href;
-  const transport = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/transport.mjs")).href;
+  const transport = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/transport.cjs")).href;
   try {
     const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
       import assert from "node:assert/strict";

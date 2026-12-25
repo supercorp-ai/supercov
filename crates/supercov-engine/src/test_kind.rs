@@ -1,5 +1,5 @@
 //! A Python or Ruby test's kind from where it lives, read as the JavaScript
-//! runtime reads one (`runtime/javascript/provenance.mjs`): the nearest
+//! runtime reads one (`runtime/javascript/provenance.cjs`): the nearest
 //! directory that names a kind, then the file's own name, then `unit`. A
 //! Rails app's Capybara tests live in `test/system` or `spec/features`, and
 //! its request specs in `spec/requests`; every one of them was reported as a

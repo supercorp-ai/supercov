@@ -2021,7 +2021,7 @@ function finishAssertionPhase(phase, error) {
     phase.error = error instanceof Error ? error.message : String(error);
 }
 
-const INSTRUMENTATION_FRAME = /[\\/]\.supercov[\\/](?:node_modules[\\/])?(?:playwright|nodeTest|vitest|runtime|launchSupervisor|nodeAssert|nodeAssertStrict|nodeAssertAdapter|register|resolve-loader)\.(?:js|mjs)(?::|\))/u;
+const INSTRUMENTATION_FRAME = /[\\/]\.supercov[\\/](?:node_modules[\\/])?(?:playwright|nodeTest|vitest|runtime|launchSupervisor|nodeAssert|nodeAssertStrict|nodeAssertAdapter|register|processStart|moduleHooks)\.[cm]?js(?::|\))/u;
 // A lexical wrapper runs the assertion in a function of its own, so its
 // stack had two frames where the author wrote one: the function Supercov
 // added, at the assertion, and below the runtime's frames the function the
@@ -2357,14 +2357,23 @@ function keepPromisifiedShape(original, wrapper) {
   return wrapper;
 }
 function installServerChildPropagation() {
-  var _a8;
   if (isBrowser || runtimeGlobal.__SUPERCOV_CHILD_PATCHED__ || typeof process === "undefined")
     return;
-  const getBuiltinModule = process.getBuiltinModule;
-  const child = getBuiltinModule == null ? void 0 : getBuiltinModule("node:child_process");
-  if (!child)
-    return;
-  const mutableChild = child;
+  // The preload changes a built-in module when the program first asks for it
+  // (processStart.cjs).
+  const onBuiltin = process[Symbol.for("supercov.onBuiltin")];
+  if (onBuiltin)
+    onBuiltin("child_process", propagateToChildren);
+  else {
+    const child = process.getBuiltinModule == null ? void 0 : process.getBuiltinModule("node:child_process");
+    if (!child)
+      return;
+    propagateToChildren(child);
+    process.getBuiltinModule("node:module").syncBuiltinESMExports();
+  }
+  runtimeGlobal.__SUPERCOV_CHILD_PATCHED__ = true;
+}
+function propagateToChildren(child) {
   // (file, args?, options?, callback?): options follow an argument list, or an
   // explicit null or undefined in its place. exec itself calls execFile as
   // (file, options, callback), and that object is the options, not a list.
@@ -2382,10 +2391,10 @@ function installServerChildPropagation() {
     "spawn",
     "spawnSync"
   ]) {
-    const original = mutableChild[method];
+    const original = child[method];
     if (typeof original !== "function")
       continue;
-    mutableChild[method] = keepPromisifiedShape(original, function(...args) {
+    child[method] = keepPromisifiedShape(original, function(...args) {
       var _a9;
       const index = optionIndex(method, args);
       const existing = args[index] && typeof args[index] === "object" ? args[index] : {};
@@ -2403,9 +2412,6 @@ function installServerChildPropagation() {
       return Reflect.apply(original, child, scoped);
     });
   }
-  const moduleBuiltin = getBuiltinModule == null ? void 0 : getBuiltinModule("node:module");
-  (_a8 = moduleBuiltin == null ? void 0 : moduleBuiltin.syncBuiltinESMExports) == null ? void 0 : _a8.call(moduleBuiltin);
-  runtimeGlobal.__SUPERCOV_CHILD_PATCHED__ = true;
 }
 installServerChildPropagation();
 /**
@@ -2548,7 +2554,7 @@ function noteSupport(scope) {
     const moduleBuiltin = typeof process.getBuiltinModule === "function" ? process.getBuiltinModule("node:module") : void 0;
     const cache = moduleBuiltin && moduleBuiltin._cache;
     const root = process.env.SUPERCOV_PROJECT_ROOT;
-    // The in-thread module hooks count every load (resolve-loader.mjs): a
+    // The in-thread module hooks count every load (moduleHooks.cjs): a
     // cache nothing was loaded into since the last request holds nothing
     // new. Listing a Next server's thousands of keys on every request was
     // the most of its time any of Supercov's code took. Without the count

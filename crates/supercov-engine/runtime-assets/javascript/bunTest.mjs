@@ -4,9 +4,9 @@
 // native API per file; newer versions share one. Adapt the factory and the
 // existing API so both keep native test registration and execution semantics.
 import * as runtime from "./runtime.mjs";
-import { registrationLocation, runnerExecutionScope, runnerTestId, writeRunnerEvidence } from "./runnerEvidence.mjs";
-import { adaptRunnerEntry } from "./runnerEntry.mjs";
-import { strongJob } from "./strongJob.mjs";
+import { registrationLocation, runnerExecutionScope, runnerTestId, writeRunnerEvidence } from "./runnerEvidence.cjs";
+import { adaptRunnerEntry } from "./runnerEntry.cjs";
+import { strongJob } from "./strongJob.cjs";
 
 // Bun runs no Node preload: a runner it starts is adapted here.
 await adaptRunnerEntry(process.argv[1]?.replaceAll("\\", "/") ?? "");
