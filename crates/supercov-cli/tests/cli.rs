@@ -21812,15 +21812,24 @@ fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
             "fs.create_dir_all#rust-worker.evidence.create-dir-all",
             "rust-worker.evidence.create-dir-all",
         ),
-        ("fs.write@7", "rust-worker-0"),
+        ("fs.write#rust-worker.inspectors.hook", "rust-worker-0"),
         (
             "fs.create_dir_all#rust-worker.inspectors.create-dir-all",
             "rust-worker.inspectors.create-dir-all",
         ),
-        ("fs.write@8", "injected fault at fs"),
-        ("fs.write@9", "injected fault at fs"),
-        ("fs.read_to_string@21", "wrangler.toml"),
-        ("fs.write@10", "wrangler.toml"),
+        (
+            "fs.write#rust-worker.point-at-entry.registry",
+            "rust-worker.point-at-entry.registry",
+        ),
+        (
+            "fs.write#rust-worker.point-at-entry.entry",
+            "rust-worker.point-at-entry.entry",
+        ),
+        (
+            "fs.read_to_string#rust-worker.rewrite-config.read",
+            "wrangler.toml",
+        ),
+        ("fs.write#rust-worker.rewrite-config.write", "wrangler.toml"),
         // The Worker crate's inputs captured and digested, and the crate
         // prepared for its build.
         ("fs.canonicalize@12", "injected fault at fs"),
@@ -21871,7 +21880,10 @@ fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
     project.commit("worker");
     let ran = project.supercov_with(
         &["--", "node", "--test"],
-        &[("SUPERCOV_TEST_FAULT", "fs.write@10")],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "fs.write#rust-worker.rewrite-config.write",
+        )],
     );
     let stderr = ran.stderr();
     assert_eq!(ran.code(), 1, "{stderr}");
@@ -23892,7 +23904,7 @@ fn a_test_file_whose_assertions_cannot_be_read_runs_unattributed() {
         &["--", "node", "--test"],
         &[(
             "SUPERCOV_TEST_FAULT",
-            "fs.read_to_string#javascript-frontend.track-assertions.read-to-string@2",
+            "fs.read_to_string#javascript-frontend.track-assertions.read-to-string",
         )],
     );
     let stderr = ran.stderr();
