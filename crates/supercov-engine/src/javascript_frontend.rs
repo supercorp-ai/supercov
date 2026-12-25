@@ -1006,34 +1006,34 @@ const NOT_IN_OWN_SCRIPT: &[&str] = &[
 ];
 
 fn own_script(collector_id: &str) -> String {
-    let mut script = "({\n".to_owned();
-    for (name, bytes) in RUNTIME_FILES {
-        if (!name.ends_with(".cjs") && *name != "runtime.mjs") || NOT_IN_OWN_SCRIPT.contains(name) {
-            continue;
-        }
-        let text = String::from_utf8(strip_source_map_reference(bytes.to_vec()))
-            .expect("an embedded runtime file is UTF-8");
-        script.push_str(&format!(
-            "\"./{name}\": function (exports, require, module, __filename, __dirname) {{ "
-        ));
-        // The runtime is an ES module for browsers; here it is made what
-        // `part` (processStart.cjs) makes of it, but for its collector, which
-        // differs between runs of one text.
-        if let Some((body, exports)) = text.rsplit_once("\nexport {") {
-            script.push_str("\"use strict\";");
-            script.push_str(&body.replacen(
-                &format!("\"{RUNTIME_INSTANCE_MARKER}\""),
-                "module.instance",
-                1,
-            ));
-            script.push_str("\nmodule.exports = {");
-            script.push_str(exports);
-        } else {
-            script.push_str(&text);
-        }
-        script.push_str("\n},\n");
-    }
-    script.push_str("})\n");
+    let parts = RUNTIME_FILES
+        .iter()
+        .filter(|(name, _)| {
+            (name.ends_with(".cjs") || *name == "runtime.mjs") && !NOT_IN_OWN_SCRIPT.contains(name)
+        })
+        .map(|(name, bytes)| {
+            let text = String::from_utf8(strip_source_map_reference(bytes.to_vec()))
+                .expect("an embedded runtime file is UTF-8");
+            // The runtime is an ES module for browsers; here it is made what
+            // `part` (processStart.cjs) makes of it, but for its collector,
+            // which differs between runs of one text.
+            let body = match text.rsplit_once("\nexport {") {
+                Some((body, exports)) => format!(
+                    "\"use strict\";{}\nmodule.exports = {{{exports}",
+                    body.replacen(
+                        &format!("\"{RUNTIME_INSTANCE_MARKER}\""),
+                        "module.instance",
+                        1,
+                    )
+                ),
+                None => text,
+            };
+            format!(
+                "\"./{name}\": function (exports, require, module, __filename, __dirname) {{ {body}\n}},\n"
+            )
+        })
+        .collect::<String>();
+    let script = format!("({{\n{parts}}})\n");
     format!(
         "/*{:x} {collector_id}*/ {script}",
         Sha256::digest(script.as_bytes())
