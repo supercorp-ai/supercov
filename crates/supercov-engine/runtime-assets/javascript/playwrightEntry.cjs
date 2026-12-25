@@ -1,10 +1,12 @@
 "use strict";
 // Playwright's command, and what a CommonJS file of a Playwright process gets
 // for Playwright's own `test`. An ES module gets it in the module hooks.
+const { takeOperands } = require("./runnerEntry.cjs");
 const projectRoot = process.env.SUPERCOV_PROJECT_ROOT?.replaceAll("\\", "/").replace(/\/$/, "");
 
 /** Point Playwright's command at the run's generated config. */
 async function useGeneratedPlaywrightConfig(generatedPlaywrightConfig) {
+    const operands = takeOperands();
     for (let index = 2; index < process.argv.length; index += 1) {
         const argument = process.argv[index];
         if (argument === "--config" || argument === "-c") {
@@ -16,7 +18,7 @@ async function useGeneratedPlaywrightConfig(generatedPlaywrightConfig) {
             index -= 1;
         }
     }
-    process.argv.push("--config", generatedPlaywrightConfig);
+    process.argv.push("--config", generatedPlaywrightConfig, ...operands);
     // A strong pass spreads its serial spec files over every invocation of
     // Playwright that names spec files (playwrightStrong.mjs).
     if (process.env.SUPERCOV_STRONG_PLAN) {
