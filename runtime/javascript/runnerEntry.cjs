@@ -9,6 +9,16 @@ const { dirname, resolve } = require("node:path");
 const { files, installRuntime } = require("./processStart.cjs");
 const { readFileSync, realpathSync } = files;
 
+/**
+ * Take the command line's `--` and what follows off it, and return them: no
+ * runner reads an option there, so the run's own go before it. `pnpm run test
+ * -- <file>` hands its `--` on to the runner.
+ */
+function takeOperands() {
+    const at = process.argv.indexOf("--", 2);
+    return at < 0 ? [] : process.argv.splice(at);
+}
+
 /** Point a Vitest process at the run's generated config. */
 function useGeneratedVitestConfig(entrypoint) {
     const generatedVitestConfig = process.env.SUPERCOV_GENERATED_VITEST_CONFIG;
@@ -18,6 +28,7 @@ function useGeneratedVitestConfig(entrypoint) {
     // Playwright's expect implementation in a Vitest worker: both runners use
     // the Jest matcher registry symbol and intentionally cannot coexist there.
     process.env.SUPERCOV_INSIDE_VITEST = "1";
+    const operands = takeOperands();
     let originalConfig;
     for (let index = 2; index < process.argv.length; index += 1) {
         const argument = process.argv[index];
@@ -39,6 +50,10 @@ function useGeneratedVitestConfig(entrypoint) {
             }
             process.argv.splice(index, 1);
             index -= 1;
+        }
+        else if (/^--config(?:L|-l)oader(?:=|$)/.test(argument ?? "")) {
+            // The generated config loads the project's own by it too.
+            process.__SUPERCOV_VITEST_CONFIG_LOADER__ = argument.split("=")[1] ?? process.argv[index + 1];
         }
     }
     // Thresholds on the command line override the configuration's, which the
@@ -68,6 +83,7 @@ function useGeneratedVitestConfig(entrypoint) {
             // Without its job the adapter runs every test.
         }
     }
+    process.argv.push(...operands);
     if (process.env.SUPERCOV_DEBUG === "1") {
         console.error("[supercov] Vitest argv configured", {
             entrypoint,
@@ -147,6 +163,7 @@ function useGeneratedJestConfig() {
     // the way Jest would and adds the adapter and reporter; an explicit
     // --config on the command line reaches it through the environment.
     const generatedJestConfig = resolve(__dirname, "jest.config.mjs");
+    const operands = takeOperands();
     for (let index = 2; index < process.argv.length; index += 1) {
         const argument = process.argv[index];
         if (argument === "--config" || argument === "-c") {
@@ -187,7 +204,7 @@ function useGeneratedJestConfig() {
             require("./coverageTools.cjs").noteSkippedCoverageThresholds("Jest");
         }
     }
-    process.argv.push("--config", generatedJestConfig);
+    process.argv.push("--config", generatedJestConfig, ...operands);
 }
 
-module.exports = { adaptRunnerEntry, useGeneratedJestConfig };
+module.exports = { adaptRunnerEntry, takeOperands, useGeneratedJestConfig };
