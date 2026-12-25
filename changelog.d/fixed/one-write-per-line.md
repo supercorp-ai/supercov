@@ -1,0 +1,1 @@
+- A line Supercov prints while the tests run no longer has the command's own output in its middle: each is written whole.

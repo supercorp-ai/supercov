@@ -466,10 +466,12 @@ impl<W: io::Write> io::Write for Writer<W> {
         self.inner.flush()
     }
 
-    /// A line as one call: `writeln!` writes its parts one at a time.
+    /// A line as one call, and one write: `writeln!` writes its parts one at
+    /// a time, and the command, which writes to the same standard error, put
+    /// its own line between a line of ours and its end.
     fn write_fmt(&mut self, arguments: std::fmt::Arguments<'_>) -> io::Result<()> {
         io(self.site, io::ErrorKind::BrokenPipe, || {
-            self.inner.write_fmt(arguments)
+            self.inner.write_all(arguments.to_string().as_bytes())
         })
     }
 }
@@ -546,6 +548,28 @@ mod tests {
 
     /// Another thread writes to standard error while a run's diagnostics are
     /// open, and the run waits for that thread: it must not wait forever.
+    #[test]
+    fn a_line_and_its_end_are_one_write() {
+        use std::io::{self, Write as _};
+        struct Writes(Vec<Vec<u8>>);
+        impl io::Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = super::Writer {
+            site: "one-write",
+            inner: Writes(Vec::new()),
+        };
+        writeln!(writer, "[supercov] running after {}", writer.site.len()).unwrap();
+        writer.flush().unwrap();
+        assert_eq!(writer.inner.0, [b"[supercov] running after 9\n".to_vec()]);
+    }
+
     #[test]
     fn diagnostics_leave_standard_error_to_other_threads() {
         use std::io::Write as _;
