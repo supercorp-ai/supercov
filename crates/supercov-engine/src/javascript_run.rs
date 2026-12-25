@@ -606,15 +606,8 @@ pub fn current_javascript_integrity(
     }
     let project = discover_coverage_project(root, &environment, command)
         .map_err(|error| error.to_string())?;
-    javascript_integrity_for_project(root, &project)
-}
-
-fn javascript_integrity_for_project(
-    root: &Path,
-    project: &crate::project_discovery::CoverageProject,
-) -> Result<RunIntegrity, String> {
     let frontend = FrontendIntegrityInputs::embedded_javascript();
-    create_run_integrity(root, project, &frontend).map_err(|error| error.to_string())
+    create_run_integrity(root, &project, &frontend).map_err(|error| error.to_string())
 }
 
 /// Execute one JavaScript suite with every language-neutral stage owned by
@@ -661,6 +654,18 @@ fn run_javascript(
         let path = kept_path(&prior_workspace);
         crate::threads::spawn(move || crate::fault::aside(|| Kept::read(&path)))
     };
+    // The files that are no source, and what git says of the checkout, are
+    // looked for beside the sources.
+    let project_files = {
+        let root = root.clone();
+        crate::threads::spawn(move || {
+            crate::fault::aside(|| {
+                let files = crate::integrity::ProjectFiles::of(&root);
+                (files, crate::rust_wasm::RustWasmServer::present(&root))
+            })
+        })
+    };
+    let git = crate::integrity::git_integrity_beside(&root);
     // Git makes the copy's repository, and Docker's own command says where
     // its daemon listens, while the project is read and copied.
     let repository = crate::workspace::WorkspaceRepository::start(&root, cleanup.lock())
@@ -703,7 +708,8 @@ fn run_javascript(
             || !crate::go_project::workspace_modules(&root).is_empty());
     let serves_rust_worker = browser_suite && crate::rust_worker::RustWorkerServer::present(&root);
     // A wasm library any JavaScript suite may load, not only a browser one.
-    let serves_rust_wasm = crate::rust_wasm::RustWasmServer::present(&root);
+    let (project_files, serves_rust_wasm) =
+        project_files.join().unwrap_or_else(crate::threads::rethrow);
     let serves_jvm = browser_suite
         && [
             "pom.xml",
@@ -728,12 +734,17 @@ fn run_javascript(
                 .into(),
         );
     }
-    let integrity = javascript_integrity_for_project(&root, &project)?;
-    let source_inputs = crate::source_capture::capture(
-        &root,
-        "javascript",
-        crate::integrity::javascript_assertion_paths(&root, &project).map_err(|e| e.to_string())?,
-    )?;
+    let inputs = project_files
+        .and_then(|files| crate::integrity::JavascriptInputs::read(&root, &project, files))
+        .map_err(|error| error.to_string())?;
+    let source_inputs = std::sync::Arc::clone(&inputs.captured);
+    // The tests are told the run's fingerprint: until they start it is made
+    // beside the copy.
+    let fingerprinting = crate::threads::spawn(move || {
+        let frontend = FrontendIntegrityInputs::embedded_javascript();
+        let integrity = inputs.integrity(&frontend);
+        integrity.expect("Supercov's own digests are well formed")
+    });
     // Two copies' runtimes in one process, where a suite runs Supercov, keep
     // apart by this name.
     let collector_id = format!(
@@ -968,6 +979,9 @@ fn run_javascript(
             let _ = crate::lifecycle::remove_scratch_tree_deferred(&root, saved);
         }
     }
+    let mut integrity = fingerprinting
+        .join()
+        .unwrap_or_else(crate::threads::rethrow);
     let mut overrides: BTreeMap<String, String> = BTreeMap::from([
         ("NODE_OPTIONS".into(), node_options(&frontend.preload_path)),
         (
@@ -1245,7 +1259,7 @@ fn run_javascript(
     let supervisor = ProcessSupervisor::new_crash_safe(watchdog_program)
         .map_err(|error| DirectJavascriptRunError::Failed(error.to_string()))?;
     let output_baseline = std::cell::RefCell::new(None);
-    let recorded = source_inputs.clone().kept_beside_tests(&root);
+    let recorded = source_inputs.kept_beside_tests(&root);
     let execution = match execute_plan_with_supervisor(
         &supervisor,
         &plan,
@@ -1392,6 +1406,8 @@ fn run_javascript(
         // Its verdicts are in its results: it publishes no run.
         return Ok(Finished::strong(execution.exit_code));
     }
+    // The checkout as it was before anything is written back to it.
+    integrity.git = git.join().unwrap_or_else(crate::threads::rethrow);
     // What the command created or changed in the copy, synced back or not.
     let written_by_command;
     let outside;
@@ -1816,7 +1832,7 @@ fn run_javascript(
             .files
             .retain(|file, _| !manifest.files.contains_key(file));
         manifest.files.extend(reached.manifest().files);
-        reached.files.extend(source_inputs.files);
+        reached.files.extend(source_inputs.files.clone());
         packed_sources = reached.packed_sources();
     }
     // The manifest is handed to publication as archived, with the statement

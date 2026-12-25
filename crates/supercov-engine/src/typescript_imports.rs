@@ -84,12 +84,14 @@ pub(crate) fn config_paths(root: &Path, files: &[String]) -> BTreeSet<PathBuf> {
     let given = root;
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
     let mut paths = BTreeSet::new();
+    // Each directory is looked into once, and what is above it with it.
+    let mut looked_into = BTreeSet::new();
     for file in files {
         let path = root.join(file);
         for parent in path
             .ancestors()
             .skip(1)
-            .take_while(|p| p.starts_with(&root))
+            .take_while(|p| p.starts_with(&root) && looked_into.insert(p.to_path_buf()))
         {
             let config = parent.join("tsconfig.json");
             if config.exists() {

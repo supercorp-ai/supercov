@@ -187,11 +187,11 @@ impl Inputs {
     /// [`Inputs::manifest_beside_tests`] for a JavaScript run, which keeps
     /// its sources too ([`Inputs::packed_sources`]).
     pub(crate) fn kept_beside_tests(
-        self,
+        self: &std::sync::Arc<Self>,
         root: &Path,
     ) -> crate::threads::Thread<(InputManifest, Vec<u8>)> {
-        let root = root.to_owned();
-        crate::threads::spawn(move || (self.manifest_kept(&root), self.packed_sources()))
+        let (inputs, root) = (std::sync::Arc::clone(self), root.to_owned());
+        crate::threads::spawn(move || (inputs.manifest_kept(&root), inputs.packed_sources()))
     }
 
     /// The sources as a JavaScript run keeps them (`RUN_SOURCES_FILE`). A

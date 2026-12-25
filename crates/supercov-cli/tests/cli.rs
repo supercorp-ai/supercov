@@ -21775,6 +21775,7 @@ fn a_python_run_whose_own_step_fails_says_so() {
             "fs.open@5",
             "fs.read@10",
             "fs.read@6 => source-capture.capture.read",
+            "fs.read_from#integrity.digest-paths.read => integrity.digest-paths.read",
             "fs.read_dir entry#1 => python-project.walk",
             "fs.read_dir entry#2 => python-evidence.read-evidence-directory-with.read-dir",
             // The report the run built, refused as one Supercov got wrong.
@@ -21802,12 +21803,11 @@ fn a_javascript_run_whose_own_step_fails_says_so() {
             "fs.read_dir#source-discovery.read-directory@2 => source-discovery.read-directory",
             "fs.file_type#source-discovery.package-directories => source-discovery.package-directories",
             "fs.symlink_metadata#source-discovery.root => source-discovery.root",
-            // What the run was given, digested and captured.
+            // What the run is given, looked for and read.
             "fs.read_dir#integrity.walk-files => integrity.walk-files",
             "fs.file_type#integrity.walk-files.file-type => integrity.walk-files.file-type",
-            "fs.open#integrity.digest-paths => integrity.digest-paths",
-            "fs.read_from#integrity.digest-paths.read => integrity.digest-paths.read",
-            "fs.read#source-capture.capture.read => source-capture.capture.read",
+            "fs.canonicalize#integrity.real-path => integrity.real-path",
+            "fs.read#integrity.read => integrity.read",
             // The copy: where it goes, the last one, its directories and
             // files, and its place.
             "fs.create_dir_all#workspace.ensure-container => workspace.ensure-container",
@@ -24062,10 +24062,10 @@ fn a_browser_suite_whose_go_server_cannot_be_prepared_says_so() {
     for (fault, place) in [
         ("fs.read_dir#go-project.walk", "go-project.walk"),
         (
-            "fs.canonicalize#source-capture.capture.canonicalize-simplified-1@2",
+            "fs.canonicalize#source-capture.capture.canonicalize-simplified-1",
             "source-capture.capture.canonicalize-simplified-1",
         ),
-        ("fs.open#integrity.digest-paths@4", "integrity.digest-paths"),
+        ("fs.open#integrity.digest-paths", "integrity.digest-paths"),
         ("fs.write#go-run.prepare.write", "go-run.prepare.write"),
         (
             "fs.create_dir_all#go-run.prepare.create-dir-all",
@@ -24100,10 +24100,10 @@ fn a_browser_suite_whose_java_server_cannot_be_prepared_says_so() {
         ("fs.read_dir#jvm-project.walk", "jvm-project.walk"),
         ("fs.read_dir#jvm-project.walk@7", "jvm-project.walk"),
         (
-            "fs.canonicalize#source-capture.capture.canonicalize-simplified-1@2",
+            "fs.canonicalize#source-capture.capture.canonicalize-simplified-1",
             "source-capture.capture.canonicalize-simplified-1",
         ),
-        ("fs.open#integrity.digest-paths@4", "integrity.digest-paths"),
+        ("fs.open#integrity.digest-paths", "integrity.digest-paths"),
         (
             "fs.create_dir_all#jvm-run.prepare.write-1",
             "jvm-run.prepare.write-1",
@@ -24197,10 +24197,10 @@ fn a_test_file_whose_assertions_cannot_be_read_runs_unattributed() {
         read.contains("attributed 3 native node:assert call(s)"),
         "{read}"
     );
-    let tests = project
-        .supercov(&["runs", "latest", "tests", "list"])
+    // It has a record as every other test.
+    project
+        .supercov(&["runs", "latest", "test", "latin"])
         .succeeds();
-    assert!(tests.contains("latin"), "{tests}");
 }
 
 /// A file keeps the permissions it has in the project: a test that starts a
@@ -24253,12 +24253,12 @@ fn a_browser_suite_whose_python_server_cannot_read_its_project_says_so() {
             "server/app.py",
         ),
         (
-            "fs.open#integrity.digest-paths@4",
+            "fs.open#integrity.digest-paths",
             "integrity.digest-paths",
             "server/app.py",
         ),
         (
-            "fs.read#source-capture.capture.read@5",
+            "fs.read#source-capture.capture.read",
             "source-capture.capture.read",
             "server/app.py",
         ),
@@ -24294,12 +24294,12 @@ fn a_browser_suite_whose_ruby_server_cannot_read_its_project_says_so() {
             "web/app.rb",
         ),
         (
-            "fs.open#integrity.digest-paths@4",
+            "fs.open#integrity.digest-paths",
             "integrity.digest-paths",
             "web/app.rb",
         ),
         (
-            "fs.read#source-capture.capture.read@5",
+            "fs.read#source-capture.capture.read",
             "source-capture.capture.read",
             "web/app.rb",
         ),

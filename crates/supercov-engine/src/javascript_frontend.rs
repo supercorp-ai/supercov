@@ -2549,9 +2549,10 @@ mod tests {
         kept: Option<Kept>,
     ) -> Result<PreparedJavascriptFrontend, JavascriptFrontendError> {
         let _ = std::fs::remove_dir_all(workspace.join(".supercov"));
-        let paths = crate::integrity::javascript_assertion_paths(&project.root, project).unwrap();
-        let inputs = crate::source_capture::capture(&project.root, "javascript", paths).unwrap();
-        let frontend = JavascriptFrontend::of(project, &inputs.files, "collector")?;
+        let files = crate::integrity::ProjectFiles::of(&project.root).unwrap();
+        let inputs =
+            crate::integrity::JavascriptInputs::read(&project.root, project, files).unwrap();
+        let frontend = JavascriptFrontend::of(project, &inputs.captured.files, "collector")?;
         let mut left_out = BTreeMap::new();
         for file in frontend.placed() {
             let path = workspace.join(&file);
@@ -2998,10 +2999,8 @@ mod tests {
         let (source_root, workspace, project) = fixture();
         prepare_javascript_frontend(&workspace, &project).unwrap();
         assert!(!workspace.join("build/bunfig.toml").exists());
-        let adapter = workspace
-            .join(".supercov/node_modules/bunTest.mjs")
-            .to_string_lossy()
-            .into_owned();
+        let adapter = workspace.join(RUNTIME_DIRECTORY).join("bunTest.mjs");
+        let adapter = adapter.to_string_lossy().into_owned();
         let preloads = |file: &str, table: Option<&str>| {
             let text = fs::read_to_string(workspace.join(file)).unwrap();
             let document = text.parse::<toml_edit::DocumentMut>().unwrap();

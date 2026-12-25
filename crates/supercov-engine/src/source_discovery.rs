@@ -1347,7 +1347,14 @@ pub fn discover_source_scope(
     if !root_metadata.file_type().is_dir() {
         return Err(SourceDiscoveryError::InvalidRoot(root));
     }
-    let packages = package_directories(&root)?;
+    let (packages, listed) = crate::threads::both(
+        || package_directories(&root),
+        || {
+            let mut files = Vec::new();
+            files_under(&root, &root, &mut files).map(|()| files)
+        },
+    );
+    let packages = packages?;
     let test_setup = declared_test_setup(&packages);
     let explicit = configured_roots.is_some_and(|roots| !roots.is_empty());
     let include_roots = if explicit {
@@ -1405,8 +1412,7 @@ pub fn discover_source_scope(
         })
         .flat_map(|directory| [directory.join("app"), directory.join("src/app")])
         .collect::<Vec<_>>();
-    let mut all_files = Vec::new();
-    files_under(&root, &root, &mut all_files)?;
+    let mut all_files = listed?;
     all_files.sort();
 
     let mut entries = Vec::new();
@@ -2334,11 +2340,11 @@ mod tests {
                 ("app/main.ts", "product"),
                 ("tools/py/pyvenv.cfg", "home = /usr/bin"),
                 ("tools/py/lib/site-packages/docs/searchtools.js", "copy"),
-                ("env/main.js", "product"),
+                ("src/env/main.js", "product"),
             ],
         );
         let discovered = discover_source_scope(&root, None).unwrap();
-        assert_eq!(discovered.source_files, ["app/main.ts", "env/main.js"]);
+        assert_eq!(discovered.source_files, ["app/main.ts", "src/env/main.js"]);
         assert!(
             discovered
                 .scope
