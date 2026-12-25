@@ -12,7 +12,7 @@ import {
   encodeCoverageScope,
 } from "../../runtime/javascript/transport.cjs";
 import { inferTestProvenance, specFile, testTags } from "../../runtime/javascript/provenance.cjs";
-import { callerLocation, registrationLocation } from "../../runtime/javascript/runnerEvidence.cjs";
+import { registrationLocation } from "../../runtime/javascript/runnerEvidence.cjs";
 import {
   discoverWorkspaceMapping,
   guestCoverageEnvironment,
@@ -87,7 +87,7 @@ test("test registration parses whole paths and never substitutes a deeper stack 
       ["at file://server/share%20(ü)/tests/nodeTest.mjs:12:3", "file://server/share%20(ü)/tests/nodeTest.mjs"],
     ]) {
       Error.prepareStackTrace = () => `Error\n    ${frame}\n    at /wrong/deeper.mjs:99:1`;
-      assert.deepEqual(callerLocation(), { file, line: 12, column: 3 });
+      assert.deepEqual(registrationLocation().caller, { file, line: 12, column: 3 });
     }
     for (const formatter of [
       () => [],
@@ -95,7 +95,7 @@ test("test registration parses whole paths and never substitutes a deeper stack 
       () => { throw new Error("formatter"); },
     ]) {
       Error.prepareStackTrace = formatter;
-      assert.deepEqual(callerLocation(), {});
+      assert.deepEqual(registrationLocation().caller, {});
       assert.equal(Error.prepareStackTrace, formatter);
     }
   } finally {

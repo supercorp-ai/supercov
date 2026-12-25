@@ -159,8 +159,16 @@ function appendNodeImport(existing, registerUrl) {
         return existing;
     return [existing, addition].filter(Boolean).join(" ");
 }
+// `process.env` asks the system for each value and whether each name is there:
+// of the many a process has, only Supercov's are asked for.
 function coverageVariables(environment) {
-    return Object.fromEntries(Object.entries(environment).filter(([key, value]) => key.startsWith("SUPERCOV_") && value !== undefined));
+    const own = {};
+    for (const key of Reflect.ownKeys(environment)) {
+        const value = typeof key === "string" && key.startsWith("SUPERCOV_") ? environment[key] : undefined;
+        if (value !== undefined)
+            own[key] = value;
+    }
+    return own;
 }
 /** Build an environment whose paths remain valid inside the discovered VM. */
 function guestCoverageEnvironment(mapping, coverageEnvironment = process.env, existingEnvironment = {}) {

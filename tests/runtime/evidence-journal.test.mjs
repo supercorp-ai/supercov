@@ -273,7 +273,7 @@ async function recorded(t, name, work) {
   const { serverEvidencePath } = await import('../../runtime/javascript/transport.cjs');
   const observe = (inline) => {
     const identities = ['a', 'b'].map((test) => ({ runner: 'node:test', name: `${name} ${test} ${inline}` }));
-    const scopes = identities.map(runnerExecutionScope);
+    const scopes = identities.map((identity) => runnerExecutionScope(identity));
     for (const scope of scopes) runtime.beginBufferedServerEvidence(scope);
     let time = 100;
     Date.now = () => time++;

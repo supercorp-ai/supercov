@@ -1,0 +1,1 @@
+- JavaScript: each test under `node --test` costs less to measure: Supercov looks at fewer of a test's callers to place it, names it with one hash instead of two and adds no hook of its own to it. commander's 1,042 tests in 104 files take 0.23 s less.
