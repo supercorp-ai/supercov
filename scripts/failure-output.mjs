@@ -408,6 +408,9 @@ export const outer = (x) => x ? [1].map(() => deep(x)) : 0;
     'src/rejects.js': 'const later = async (x) => { await null; if (x || a) throw new RangeError("rejected"); };\nconst a = 1;\nlater(a ? 1 : 0);\n',
     'src/no-export.js': 'import { outer } from "./deep.js"; const a = outer ? 1 : 2;\n\timport { gone, outer as again } from "./deep.js";\nconsole.log(a, gone, again);\n',
     'src/no-common-export.js': 'import { shelf } from "./shelf.cjs";\nconsole.log(shelf);\n',
+    'src/fails.js': 'const a = 1;\nexport const b = a ? 2 : 3;\nif (a) throw new (class NoneError extends Error { of = b; })("at once");\n',
+    'src/requires.cjs': 'const a = 1;\nrequire(a ? "./fails.js" : "./deep.js");\n',
+    'src/requires-no-export.cjs': 'const a = 1;\nrequire(a ? "./no-export.js" : "./deep.js");\n',
     'src/reads.js': `import module, { findSourceMap } from 'node:module';
 import util, { getCallSites } from 'node:util';
 import vm from 'node:vm';
@@ -448,11 +451,21 @@ throw new AggregateError([new Error('one')], stack(0));
     ['no-export.js', /^\s*import \{ gone, outer as again \} from "\.\/deep\.js";$/u],
     // Node 22 explains this one, but not to a process with a `load` hook of anyone's.
     ...(process.versions.node.startsWith('22.') ? [] : [['no-common-export.js', /^import \{ shelf \} from "\.\/shelf\.cjs";$/u]]),
+    // From Node 22.12 on.
+    ...(process.features.require_module ? [
+      ['requires.cjs', /^\s+at file:\/\/.*\/src\/fails\.js:3:14$/u],
+      ['requires-no-export.cjs', /^\s*import \{ gone, outer as again \} from "\.\/deep\.js";$/u],
+    ] : []),
     ['reads.js', /^\s+at eval \(eval at <anonymous> \(file:\/\/.*\/src\/reads\.js:14:7\), <anonymous>:1:1\)$/u],
   ])
     compare(`node src/${file}`, root, process.execPath, [`src/${file}`], {
-      // Node names the file of a fatal error by its URL, or by its path where a map does.
-      tidy: (line) => line.replace(/^(?:file:\/\/)?(\/.*:\d+)$/u, '$1'),
+      tidy: (line) => {
+        // How Node comes to load a program is another way with an `--import`.
+        // A `require` goes through a function of Supercov's.
+        const loading = file.startsWith('requires') ? /^\s+at .*(?:node:|[\\/]\.supercov[\\/]node_modules[\\/])/u : /^\s+at .*node:(?:internal\/modules\/|diagnostics_channel:)/u;
+        // Node names the file of a fatal error by its URL, or by its path where a map does.
+        return loading.test(line) ? '' : line.replace(/^(?:file:\/\/)?(\/.*:\d+)$/u, '$1');
+      },
       expects: [expected],
     });
 }

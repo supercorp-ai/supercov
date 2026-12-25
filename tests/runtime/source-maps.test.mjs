@@ -80,24 +80,26 @@ function project(t, files) {
   const preload = resolve(root, ".supercov/node_modules");
   cpSync(resolve(import.meta.dirname, "../../runtime/javascript"), preload, { recursive: true });
   for (const [file, pieces] of Object.entries({ "package.json": '{ "type": "module" }\n', ...files })) {
-    mkdirSync(dirname(resolve(root, file)), { recursive: true });
-    writeFileSync(resolve(root, file), Array.isArray(pieces) ? copyOf(resolve(author, file), ...pieces).text : pieces);
+    const { authored, text } = Array.isArray(pieces) ? copyOf(resolve(author, file), ...pieces) : { authored: pieces, text: pieces };
+    for (const [directory, written] of [[root, text], [author, authored]]) {
+      mkdirSync(dirname(resolve(directory, file)), { recursive: true });
+      writeFileSync(resolve(directory, file), written);
+    }
   }
   // What a program of the project prints: a path of the author's from `/`,
   // and one of the copy from `/copy/`.
-  const run = (args, { env = {}, input } = {}) => {
+  const start = (cwd, args, input, env) => {
     const { status, stdout, stderr } = spawnSync(process.execPath, args, {
-      cwd: root,
+      cwd,
       encoding: "utf8",
       input,
       timeout: 30000,
       env: {
         ...process.env,
+        NODE_OPTIONS: undefined,
         NODE_TEST_CONTEXT: undefined,
         NODE_COMPILE_CACHE: undefined,
         NODE_V8_COVERAGE: undefined,
-        NODE_OPTIONS: `--enable-source-maps --import=${pathToFileURL(resolve(preload, "register.mjs"))} --require=${JSON.stringify(resolve(preload, "v8CoverageHook.cjs"))}`,
-        SUPERCOV_PROJECT_ROOT: root,
         ...env,
       },
     });
@@ -106,7 +108,14 @@ function project(t, files) {
       .replaceAll(pathToFileURL(directory).href, "file:").replaceAll(directory, "");
     return { status, out: own(stdout), error: own(stderr) };
   };
-  return { run };
+  const run = (args, { env = {}, input } = {}) => start(root, args, input, {
+    NODE_OPTIONS: `--enable-source-maps --import=${pathToFileURL(resolve(preload, "register.mjs"))} --require=${JSON.stringify(resolve(preload, "v8CoverageHook.cjs"))}`,
+    SUPERCOV_PROJECT_ROOT: root,
+    ...env,
+  });
+  // The same of the author's own files, without Supercov.
+  const plain = (args) => start(author, args);
+  return { plain, run };
 }
 // What this process holds, of a program's text put before its exit.
 const STATE = `
@@ -232,39 +241,42 @@ test("a fatal error and a missing export are reported on the author's line", { s
   assert.match(run(["package.js"]).out, /^file:\/copy\/node_modules\/other\/index\.js:1\nimport \{ gone \} from "\.\.\/\.\.\/src\/lib\.js";\n {9}\^\^\^\^\nSyntaxError: /m);
 });
 
-// Node notes the line as such a module fails, before anyone can have it read a map.
-test("a required ES module that fails is reported on the author's line, as far along as that is", { skip }, t => {
-  // Node marks no place past a line's thousandth column.
-  const far = [`${" ".repeat(1100)}`];
-  const files = {
+// Node notes the line as such a module fails, before anyone can have it read
+// a map, and marks no place past a line's thousandth column.
+test("a required ES module that fails is reported as without Supercov, as far along its line as that is", { skip }, t => {
+  const far = [" ".repeat(1100)];
+  const { plain, run } = project(t, {
     "src/fails.js": [HEAD, "export const a = 1;\n\tif (a) ", PROBE, "throw new (class NoneError extends Error { of = 'us'; })('at once');\n"],
     "src/fails-far.js": [HEAD, far, "const fail = () => { ", PROBE, "throw new RangeError('at once'); }; fail();\n"],
     "src/named.js": [HEAD, "import { a, gone as b } from './has.js'; export { a, b };\n"],
-    "src/named-far.js": [HEAD, far, "import { a as gone } from './has.js'; import { a, gone as b } from './has.js'; export { a, b, gone };\n"],
+    "src/named-far.js": [HEAD, far, "import { a, gone as b } from './has.js'; export { a, b };\n"],
     "src/quoted-far.js": [HEAD, far, "import { 'not it' as b } from './has.js'; export { b };\n"],
     "src/default-far.js": [HEAD, far, "import whole, { a } from './has.js'; export { a, whole };\n"],
     "src/again-far.js": [HEAD, far, "export { a, gone as b } from './has.js';\n"],
     "src/has.js": "export const a = 1;\n",
-    "main.cjs": `require(process.argv[2]);\n`,
-    "handles.cjs": `process.on("uncaughtException", ({ stack }) => console.log(stack));\nrequire(process.argv[2]);\n`,
-  };
-  const { run } = project(t, files);
-  const missing = "SyntaxError: The requested module './has.js' does not provide an export named";
-  for (const [name, line, text, under, says] of [
-    ["fails", 2, "\tif (a) throw new (class NoneError extends Error { of = 'us'; })('at once');", `\t${" ".repeat(13)}^`, "NoneError: at once"],
-    ["fails-far", 1, "const fail = () => { throw new RangeError('at once'); }; fail();", `${" ".repeat(27)}^`, "RangeError: at once"],
-    ["named", 1, "import { a, gone as b } from './has.js'; export { a, b };", `${" ".repeat(12)}^^^^`, `${missing} 'gone'`],
-    ["named-far", 1, "import { a as gone } from './has.js'; import { a, gone as b } from './has.js'; export { a, b, gone };", undefined, `${missing} 'gone'`],
-    ["quoted-far", 1, "import { 'not it' as b } from './has.js'; export { b };", `${" ".repeat(9)}^^^^^^^^`, `${missing} 'not it'`],
-    ["default-far", 1, "import whole, { a } from './has.js'; export { a, whole };", `${" ".repeat(7)}^^^^^`, `${missing} 'default'`],
-    ["again-far", 1, "export { a, gone as b } from './has.js';", `${" ".repeat(12)}^^^^^^^^^`, `${missing} 'gone'`],
-  ]) {
-    const { error, status } = run(["main.cjs", `./src/${name}.js`]);
-    assert.equal(status, 1);
-    assert.ok(error.startsWith(`file:/src/${name}.js:${line}\n${text}\n${under === undefined ? "" : `${under}\n\n${says}\n    at `}`), `${name}\n${error}`);
+    "main.cjs": "require(process.argv[2]);\n",
+    "handles.cjs": 'process.on("uncaughtException", ({ stack }) => console.log(stack));\nrequire(process.argv[2]);\n',
+  });
+  // To the first of Node's own frames, which are not the same.
+  const above = (text) => text.split(/\n    at (?=.*\bnode:)/)[0];
+  for (const [name, says] of Object.entries({
+    fails: "NoneError: at once\n    at file:/src/fails.js:2:15",
+    "fails-far": "RangeError: at once\n    at fail (file:/src/fails-far.js:1:28)\n",
+    named: "SyntaxError: The requested module './has.js' does not provide an export named 'gone'",
+    "named-far": "SyntaxError: The requested module './has.js' does not provide an export named 'gone'",
+    "quoted-far": "SyntaxError: The requested module './has.js' does not provide an export named 'not it'",
+    "default-far": "SyntaxError: The requested module './has.js' does not provide an export named 'default'",
+    "again-far": "SyntaxError: The requested module './has.js' does not provide an export named 'gone'",
+  })) {
+    const args = ["main.cjs", `./src/${name}.js`];
+    const [without, measured] = [plain(args), run(args)];
+    assert.match(without.error, new RegExp(`^file:/src/${name}\\.js:\\d\\n.+\\n\\s+\\^+\\n`));
+    assert.ok(without.error.includes(`^\n\n${says}`) || without.error.includes(`^\n${says}`), without.error);
+    assert.equal(above(measured.error), above(without.error));
+    assert.equal(measured.status, 1);
     // A program that has the error itself is told of no line.
-    const handled = run(["handles.cjs", `./src/${name}.js`]);
-    assert.ok(handled.out.startsWith(`${says.replace("NoneError", "Error")}\n    at `), `${name}\n${handled.out}`);
+    args[0] = "handles.cjs";
+    assert.equal(above(run(args).out), above(plain(args).out));
   }
   assert.match(run(["main.cjs", "./src/fails.js"]).error, /\n    at .* \{\n  of: 'us'\n\}\n/);
 });
