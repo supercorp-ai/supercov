@@ -26,7 +26,7 @@ use crate::{
     },
     evidence_archive::write_archive,
     frontend_protocol::validate_frontend_report_request,
-    lifecycle::publish_run,
+    lifecycle::Archived,
     run_store::{RawEvidenceMetadata, RunIntegrity, RunMetadata},
     rust_project::PreparedRustProject,
     rust_runtime::{RustProbeEntry, parse_rust_region, parse_rust_region_cfgs},
@@ -403,8 +403,9 @@ pub(crate) fn publish(
         source_roots: wasm.source_roots.clone(),
         ..metadata
     };
-    let run_directory =
-        publish_run(root, &metadata, &archive_path).map_err(|error| error.to_string())?;
+    let run_directory = Archived::of(raw.sha256)
+        .publish(root, &metadata, &archive_path)
+        .map_err(|error| error.to_string())?;
     writeln!(
         diagnostics,
         "[supercov] {} coverage: {} test(s), {credited} credited, across {} source file(s){}",

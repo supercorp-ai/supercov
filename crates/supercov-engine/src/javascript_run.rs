@@ -340,15 +340,86 @@ fn javascript_archive_entries(
     Ok((entries, results))
 }
 
+/// What a run's tests left, and what is needed to read it.
+struct Gathering<'a> {
+    /// What the frontend made of the sources, archived with the evidence.
+    sources: Vec<EvidenceArchiveEntry>,
+    evidence: &'a Path,
+    server_evidence: PathBuf,
+    limitations: &'a [String],
+    run_id: &'a str,
+    exit_code: i32,
+    workspace: &'a Path,
+    /// What ran in containers with the run's settings: the relay that gives
+    /// them those is Unix's alone.
+    #[cfg(unix)]
+    containers: &'a crate::docker_proxy::Journal,
+    #[cfg(unix)]
+    other_servers: bool,
+}
+
+/// What a run's tests left, read and checked.
+struct Gathered {
+    entries: Vec<EvidenceArchiveEntry>,
+    /// What a splitter balances parts by, kept with the run once it is
+    /// published.
+    times: Vec<crate::source_manifest::TestTime>,
+    /// What is said of it.
+    warnings: Vec<String>,
+    /// Whether the command started a build itself.
+    started_build: bool,
+}
+
+impl Gathering<'_> {
+    fn gather(self) -> Result<Gathered, String> {
+        let entries = collect_sources(
+            self.sources,
+            &[
+                EvidenceDirectory {
+                    directory: self.evidence.to_owned(),
+                    prefix: None,
+                },
+                EvidenceDirectory {
+                    directory: self.server_evidence,
+                    prefix: Some("server".into()),
+                },
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        let (entries, results) =
+            javascript_archive_entries(entries, self.limitations, self.run_id, self.exit_code)?;
+        let times = crate::coverage_report::test_times(&results);
+        let mut warnings = Vec::new();
+        #[cfg(unix)]
+        warnings.extend(nothing_came_back(
+            self.containers,
+            self.other_servers,
+            &entries,
+        ));
+        warnings.extend(crashed(&entries));
+        let (started_build, failed_builds) = started_builds(&entries, self.workspace);
+        warnings.extend(failed_builds);
+        Ok(Gathered {
+            entries,
+            times,
+            warnings,
+            started_build,
+        })
+    }
+}
+
 struct RunCleanup {
     /// What the next run takes from this one, while it is written.
-    keeping: Option<crate::threads::Thread<()>>,
+    keeping: Vec<crate::threads::Thread<()>>,
     /// The run's state, while it is written.
     recording: Option<crate::threads::Thread<Result<(), String>>>,
+    /// The copy, while it is cleared.
+    clearing: Option<crate::threads::Thread<()>>,
     root: PathBuf,
     run_id: String,
     started_at: String,
     lock: ProjectLock,
+    /// The copy, until it is cleared.
     workspace: Option<PathBuf>,
     state_written: bool,
     terminal_recorded: bool,
@@ -398,13 +469,49 @@ impl RunCleanup {
     fn mark_terminal(&mut self) {
         self.terminal_recorded = true;
     }
+
+    /// Takes the evidence and the sources out of the copy, once nothing
+    /// reads either any more, and empties the trash of them: beside whatever
+    /// is left of the run, as nothing but its end waits for that. Best
+    /// effort: the next run replaces the whole copy.
+    fn clear_copy(&mut self) {
+        let Some(workspace) = self.workspace.take() else {
+            return;
+        };
+        let (root, keeping) = (self.root.clone(), std::mem::take(&mut self.keeping));
+        self.clearing = Some(crate::threads::spawn(move || {
+            // Node's compile cache leaves from beside the evidence.
+            keeping
+                .into_iter()
+                .for_each(|keeping| keeping.join().unwrap_or_else(crate::threads::rethrow));
+            crate::fault::aside(|| {
+                [".supercov/evidence", ".supercov/server-evidence"]
+                    .iter()
+                    .for_each(|evidence| {
+                        let _ = crate::lifecycle::remove_scratch_tree_deferred(
+                            &root,
+                            &workspace.join(evidence),
+                        );
+                    });
+                let keep_workspace =
+                    std::env::var("SUPERCOV_KEEP_WORKSPACE").is_ok_and(|value| !value.is_empty());
+                if !keep_workspace {
+                    let _ = prune_cached_workspace_sources(&root, &workspace);
+                }
+            });
+            crate::lifecycle::sweep_trash_in_background(&root);
+        }));
+    }
 }
 
 impl Drop for RunCleanup {
     fn drop(&mut self) {
-        if let Some(keeping) = self.keeping.take() {
-            keeping.join().unwrap_or_else(crate::threads::rethrow);
-        }
+        self.clear_copy();
+        // Without a copy, nothing waited for these yet.
+        std::mem::take(&mut self.keeping)
+            .into_iter()
+            .chain(self.clearing.take())
+            .for_each(|thread| thread.join().unwrap_or_else(crate::threads::rethrow));
         let _ = self.recorded();
         if self.state_written && !self.terminal_recorded {
             let _ = update_run_state(
@@ -414,23 +521,6 @@ impl Drop for RunCleanup {
                 &self.started_at,
                 Some("the run stopped before it finished".into()),
             );
-        }
-        if let Some(workspace) = &self.workspace {
-            let _ = remove_stored_tree_deferred(
-                &self.root,
-                &workspace.join(".supercov/evidence").join(&self.run_id),
-            );
-            let _ = remove_stored_tree_deferred(
-                &self.root,
-                &workspace
-                    .join(".supercov/server-evidence")
-                    .join(&self.run_id),
-            );
-            let keep_workspace =
-                std::env::var("SUPERCOV_KEEP_WORKSPACE").is_ok_and(|value| !value.is_empty());
-            if !keep_workspace {
-                let _ = prune_cached_workspace_sources(&self.root, &self.lock);
-            }
         }
         let _ = self.lock.release();
     }
@@ -669,8 +759,9 @@ fn run_javascript(
     let lock =
         ProjectLock::acquire(&root, &run_id, &started_at).map_err(|error| error.to_string())?;
     let mut cleanup = RunCleanup {
-        keeping: None,
+        keeping: Vec::new(),
         recording: None,
+        clearing: None,
         root: root.clone(),
         run_id: run_id.clone(),
         started_at: started_at.clone(),
@@ -714,20 +805,14 @@ fn run_javascript(
         "collector-{}",
         crate::source_manifest::digest(&root.as_os_str().as_encoded_bytes())
     );
-    // Git makes the copy's repository, its dependencies are linked, Supercov's
-    // runtime is written, and Docker's own command says where its daemon
-    // listens, while the project is read and copied.
+    // Git makes the copy's repository, its dependencies are linked and
+    // Supercov's runtime is written while the project is read and copied.
     let beside =
         crate::workspace::beside_copy(&root, cleanup.lock()).map_err(|error| error.to_string())?;
     let dependencies = crate::workspace::Dependencies::start(&root, beside("dependencies"));
     let runtime = RuntimeFiles::start(beside("runtime"), &collector_id);
     let repository = crate::workspace::WorkspaceRepository::start(&root, beside("repository"));
     let environment = std::env::vars().collect::<BTreeMap<_, _>>();
-    #[cfg(unix)]
-    let docker = {
-        let environment = environment.clone();
-        crate::threads::spawn(move || crate::docker_proxy::upstream_socket(&environment))
-    };
     let recovered_runs =
         recover_abandoned_runs(&root, &started_at).map_err(|error| error.to_string())?;
     if !recovered_runs.is_empty() {
@@ -882,11 +967,13 @@ fn run_javascript(
     let workspace = copy.workspace;
     crate::workspace::keep_supercov_out_of_scans(&workspace);
     drop(instrumentation_progress);
-    cleanup.keeping = frontend.to_keep.take().map(|to_keep| {
-        let path = kept_path(&workspace);
-        // One that cannot be kept is made again.
-        crate::threads::spawn(move || crate::fault::aside(|| drop(to_keep.keep(&path))))
-    });
+    cleanup
+        .keeping
+        .extend(frontend.to_keep.take().map(|to_keep| {
+            let path = kept_path(&workspace);
+            // One that cannot be kept is made again.
+            crate::threads::spawn(move || crate::fault::aside(|| drop(to_keep.keep(&path))))
+        }));
     let adapter_setup_ms = elapsed_ms(adapter_started);
     if let Some(detail) = crate::javascript_frontend::setup_timing_detail() {
         let _ = writeln!(diagnostics, "[supercov] {detail}");
@@ -1219,10 +1306,8 @@ fn run_javascript(
     #[cfg(unix)]
     // There is JavaScript source or a server here: a run with neither ended
     // above.
-    let mut docker_proxy = docker
-        .join()
-        .unwrap_or_else(crate::threads::rethrow)
-        .and_then(|upstream| {
+    let mut docker_proxy =
+        crate::docker_proxy::upstream_socket(&environment).and_then(|upstream| {
             start_docker_relay(
                 &root,
                 &workspace,
@@ -1365,11 +1450,15 @@ fn run_javascript(
     };
     // First stop containers and restore access to what they wrote in
     // the copy. A cache moved out before then can remain owned by root.
-    if let Some(saved) = retained
-        && node_cache_fits(&node_cache)
-    {
-        let _ = std::fs::rename(node_cache, saved);
-    }
+    cleanup.keeping.extend(retained.map(|saved| {
+        crate::threads::spawn(move || {
+            crate::fault::aside(|| {
+                if node_cache_fits(&node_cache) {
+                    let _ = std::fs::rename(node_cache, saved);
+                }
+            });
+        })
+    }));
     let test_command_ms = execution
         .phases
         .iter()
@@ -1423,16 +1512,29 @@ fn run_javascript(
         // Its verdicts are in its results: it publishes no run.
         return Ok(Finished::strong(execution.exit_code));
     }
-    // The checkout as it was before anything is written back to it.
-    integrity.git = git.join().unwrap_or_else(crate::threads::rethrow);
-    // What the command created or changed in the copy, synced back or not.
-    let written_by_command;
-    let outside;
-    // Leave the real working tree as the command alone would have: updated
-    // snapshots, generated fixtures, and reports belong in the repository,
-    // not in the cache. Deletions and instrumented-source rewrites are
-    // reported, never propagated.
-    {
+    let publication_started = Instant::now();
+    // What the tests left is read while what the command made goes back to
+    // the project: neither writes what the other reads.
+    let gathering = (!project.source_files.is_empty()).then_some(Gathering {
+        sources: frontend.evidence,
+        evidence: &evidence_directory,
+        server_evidence: server_evidence_root.join(&run_id),
+        limitations: &frontend.limitations,
+        run_id: &run_id,
+        exit_code: execution.exit_code,
+        workspace: &workspace,
+        #[cfg(unix)]
+        containers: &in_containers,
+        #[cfg(unix)]
+        other_servers: !servers.is_empty(),
+    });
+    let given_back = || -> Result<_, String> {
+        // The checkout as it was before anything is written back to it.
+        integrity.git = git.join().unwrap_or_else(crate::threads::rethrow);
+        // Leave the real working tree as the command alone would have:
+        // updated snapshots, generated fixtures, and reports belong in the
+        // repository, not in the cache. Deletions and instrumented-source
+        // rewrites are reported, never propagated.
         // Taken as the first phase began, which a run that got here did.
         let baseline = &output_baseline.expect("the first phase took the output baseline");
         let protected = project
@@ -1442,7 +1544,8 @@ fn run_javascript(
             .collect::<std::collections::BTreeSet<_>>();
         let outputs = sync_command_outputs(&root, &workspace, baseline, &protected)
             .map_err(|error| error.to_string())?;
-        written_by_command = outputs
+        // What the command created or changed in the copy, synced back or not.
+        let written_by_command = outputs
             .synced_paths
             .iter()
             .chain(&outputs.skipped_instrumented)
@@ -1521,7 +1624,7 @@ fn run_javascript(
         // Files of the checkout the tests loaded by its own path, which the
         // copy did not have: they ran unmeasured, and their sources read as
         // not run. Said here and kept with the run for its queries.
-        outside = loaded_outside(&root, &missing_loads, &project.source_files);
+        let outside = loaded_outside(&root, &missing_loads, &project.source_files);
         for load in &outside {
             let credited = if load.sources.is_empty() {
                 "no source of the run is credited for it".to_owned()
@@ -1576,32 +1679,35 @@ fn run_javascript(
             };
         }
         let _ = std::fs::remove_file(&missing_loads);
-    }
 
-    let publication_started = Instant::now();
-    // Read before the evidence is archived and removed.
-    servers
-        .iter_mut()
-        .for_each(|server| server.read_evidence(&run_id));
-    let served = if servers.is_empty() && !support_directory.is_dir() {
-        Vec::new()
-    } else {
-        crate::served_tests::read(&evidence_directory)
-    };
-    let mut support = crate::support_reach::read(&support_directory, &workspace, &served);
-    // What the servers read that the command wrote itself is no input.
-    if let Some(support) = &mut support {
-        let generated = support.leave_out_generated(&root, &written_by_command);
-        if !generated.is_empty() {
-            let _ = writeln!(
-                diagnostics,
-                "[supercov] {} file(s) the servers read were written by the command and are not tracked, so they are not inputs of the run: {}",
-                generated.len(),
-                crate::run_merge::listed(&generated)
-            );
+        // Read before the evidence is archived and removed.
+        servers
+            .iter_mut()
+            .for_each(|server| server.read_evidence(&run_id));
+        let served = if servers.is_empty() && !support_directory.is_dir() {
+            Vec::new()
+        } else {
+            crate::served_tests::read(&evidence_directory)
+        };
+        let mut support = crate::support_reach::read(&support_directory, &workspace, &served);
+        // What the servers read that the command wrote itself is no input.
+        if let Some(support) = &mut support {
+            let generated = support.leave_out_generated(&root, &written_by_command);
+            if !generated.is_empty() {
+                let _ = writeln!(
+                    diagnostics,
+                    "[supercov] {} file(s) the servers read were written by the command and are not tracked, so they are not inputs of the run: {}",
+                    generated.len(),
+                    crate::run_merge::listed(&generated)
+                );
+            }
         }
-    }
-    if project.source_files.is_empty() {
+        Ok((outside, served, support))
+    };
+    let (gathered, given_back) =
+        crate::threads::both(|| gathering.map(Gathering::gather), given_back);
+    let (outside, served, support) = given_back?;
+    let Some(gathered) = gathered.transpose()? else {
         // Only the servers were measured: the first published is the run,
         // any other beside it.
         let metadata = RunMetadata {
@@ -1715,13 +1821,7 @@ fn run_javascript(
                 }
             }
         }
-        // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-1
-        remove_stored_tree_deferred(&root, &workspace.join(".supercov/evidence"))
-            .map_err(|error| error.to_string())?;
-        // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-2
-        remove_stored_tree_deferred(&root, &server_evidence_root)
-            .map_err(|error| error.to_string())?;
-        crate::lifecycle::sweep_trash_in_background(&root);
+        cleanup.clear_copy();
         if published.is_none()
             && let Some(error) = failure
         {
@@ -1760,42 +1860,19 @@ fn run_javascript(
             server_runs,
             unrun_build: project.unrun_build.clone(),
         })));
-    }
+    };
     let archive_path = root
         .join(".supercov/work")
         .join(&run_id)
         .join("evidence.raw.gz");
-    let entries = collect_sources(
-        frontend.evidence,
-        &[
-            EvidenceDirectory {
-                directory: evidence_directory,
-                prefix: None,
-            },
-            EvidenceDirectory {
-                directory: server_evidence_root.join(&run_id),
-                prefix: Some("server".into()),
-            },
-        ],
-    )
-    .map_err(|error| error.to_string())?;
-    let (mut entries, results) =
-        javascript_archive_entries(entries, &frontend.limitations, &run_id, execution.exit_code)?;
-    // What a splitter balances parts by, worked out now from the results
-    // parsed above, and kept with the run once it is published.
-    let times = crate::coverage_report::test_times(&results);
-    drop(results);
-    // The relay, and so what it gave settings to, is Unix's alone.
-    #[cfg(unix)]
-    for warning in nothing_came_back(&in_containers, !servers.is_empty(), &entries) {
+    let Gathered {
+        mut entries,
+        times,
+        warnings,
+        started_build,
+    } = gathered;
+    for warning in warnings {
         let _ = writeln!(diagnostics, "{warning}");
-    }
-    for warning in crashed(&entries) {
-        let _ = writeln!(diagnostics, "{warning}");
-    }
-    let (started_build, failed_builds) = started_builds(&entries, &workspace);
-    for failed in failed_builds {
-        let _ = writeln!(diagnostics, "{failed}");
     }
     if let Some(support) = &support {
         entries.push(EvidenceArchiveEntry {
@@ -1828,17 +1905,15 @@ fn run_javascript(
         reached.files.extend(source_inputs.files.clone());
         packed_sources = reached.packed_sources();
     }
+    // A server's evidence is read from the copy as its run is built, below.
+    if servers.is_empty() {
+        cleanup.clear_copy();
+    }
     // The manifest is handed to publication as archived, with the statement
     // exclusions beside it: publication decompressed the archive it had just
     // been given to find the two.
     let (raw, mut archived) = crate::lifecycle::archive_entries(entries, manifest, &archive_path)?;
     archived.packed_sources = Some(packed_sources);
-    // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-3
-    remove_stored_tree_deferred(&root, &workspace.join(".supercov/evidence"))
-        .map_err(|error| error.to_string())?;
-    // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-4
-    remove_stored_tree_deferred(&root, &server_evidence_root).map_err(|error| error.to_string())?;
-    crate::lifecycle::sweep_trash_in_background(&root);
     let evidence_publication_ms = elapsed_ms(publication_started);
     let timings = RunTimings {
         initialization_ms: rounded_millisecond(initialization_ms),
@@ -1922,6 +1997,7 @@ fn run_javascript(
             }
         }
     }
+    cleanup.clear_copy();
     let metadata = RunMetadata {
         companions: (!companions.is_empty()).then_some(companions),
         ..metadata
@@ -3086,8 +3162,9 @@ mod tests {
             })
         };
         let mut cleanup = RunCleanup {
-            keeping: Some(keeping),
+            keeping: vec![keeping],
             recording: None,
+            clearing: None,
             root: root.to_path_buf(),
             run_id: "run-early".into(),
             started_at,

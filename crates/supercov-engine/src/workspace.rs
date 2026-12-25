@@ -2871,19 +2871,20 @@ fn built_from_instrumented_source(path: &Path, compiled: bool) -> Result<bool, W
     Ok(holds(RUNTIME) || (compiled && (holds(PROBE) || holds(GLOBAL))))
 }
 
+/// Takes the sources out of a finished run's copy, `workspace`, and the
+/// scripts the run wrote there: the run still holds the copy's lock.
 pub fn prune_cached_workspace_sources(
     root: &Path,
-    lock: &ProjectLock,
+    workspace: &Path,
 ) -> Result<Vec<String>, WorkspaceError> {
-    let workspace = require_lock(root, lock)?;
-    if fs::symlink_metadata(&workspace).is_err() {
+    if fs::symlink_metadata(workspace).is_err() {
         return Ok(Vec::new());
     }
     let keep = BTreeSet::from(["node_modules".to_owned(), ".supercov".to_owned()]);
     let mut removed = Vec::new();
     // fault-site: workspace.prune-cached-workspace-sources.read-dir
-    for entry in fs::read_dir(&workspace).map_err(|error| io_error(&workspace, error))? {
-        let entry = entry.map_err(|error| io_error(&workspace, error))?;
+    for entry in fs::read_dir(workspace).map_err(|error| io_error(workspace, error))? {
+        let entry = entry.map_err(|error| io_error(workspace, error))?;
         let name = entry
             .file_name()
             .into_string()
@@ -2916,7 +2917,7 @@ pub fn prune_cached_workspace_sources(
             }
         }
     }
-    clear_around(&workspace);
+    clear_around(workspace);
     removed.sort();
     Ok(removed)
 }
@@ -5375,7 +5376,6 @@ mod tests {
             prepare_isolated_workspace(&root, "run", &lock),
             prepare_cached_workspace(&root, &lock, &[]),
             recover_cached_workspace(&root, &lock).map(|_| PathBuf::new()),
-            prune_cached_workspace_sources(&root, &lock).map(|_| PathBuf::new()),
         ] {
             assert!(
                 matches!(result, Err(WorkspaceError::MissingLock)),
@@ -5667,7 +5667,7 @@ mod tests {
         fs::create_dir_all(generated.join("node_modules")).unwrap();
         fs::write(generated.join("vitest.config.mjs"), "export default {}").unwrap();
         fs::write(generated.join("run.json"), "{}").unwrap();
-        prune_cached_workspace_sources(&root, &lock).unwrap();
+        prune_cached_workspace_sources(&root, &workspace).unwrap();
         assert!(!workspace.join("tests").exists());
         assert!(!generated.join("vitest.config.mjs").exists());
         assert!(generated.join("run.json").exists());
@@ -6643,36 +6643,23 @@ mod tests {
     fn pruning_removes_only_what_is_there_and_only_generated_scripts() {
         let root = project();
         let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
-        assert!(
-            prune_cached_workspace_sources(&root, &lock)
-                .unwrap()
-                .is_empty()
-        );
-        let workspace = prepare_cached_workspace(&root, &lock, &[]).unwrap();
+        let workspace = cached_workspace_path(&root, &lock);
+        let pruned = || prune_cached_workspace_sources(&root, &workspace).unwrap();
+        assert!(pruned().is_empty());
         assert_eq!(
-            prune_cached_workspace_sources(&root, &lock).unwrap(),
-            ["package.json", "src"]
+            prepare_cached_workspace(&root, &lock, &[]).unwrap(),
+            workspace
         );
+        assert_eq!(pruned(), ["package.json", "src"]);
         fs::create_dir_all(workspace.join(".supercov/helpers.js")).unwrap();
         fs::write(workspace.join(".supercov/vitest.config.mjs"), "").unwrap();
-        assert_eq!(
-            prune_cached_workspace_sources(&root, &lock).unwrap(),
-            [".supercov/vitest.config.mjs"]
-        );
+        assert_eq!(pruned(), [".supercov/vitest.config.mjs"]);
         assert!(workspace.join(".supercov/helpers.js").is_dir());
         // An empty copy, and one whose generated directory is empty.
         fs::remove_dir_all(workspace.join(".supercov")).unwrap();
-        assert!(
-            prune_cached_workspace_sources(&root, &lock)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(pruned().is_empty());
         fs::create_dir(workspace.join(".supercov")).unwrap();
-        assert!(
-            prune_cached_workspace_sources(&root, &lock)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(pruned().is_empty());
         lock.release().unwrap();
         crate::lifecycle::sweep_trash(&root).unwrap();
         fs::remove_dir_all(root).unwrap();
@@ -6691,7 +6678,7 @@ mod tests {
             fs::create_dir_all(workspace.join(".supercov")).unwrap();
             fs::write(workspace.join(".supercov/vitest.config.mjs"), "").unwrap();
             assert!(
-                crate::fault::during(fault, || prune_cached_workspace_sources(&root, &lock))
+                crate::fault::during(fault, || prune_cached_workspace_sources(&root, &workspace))
                     .is_err(),
                 "{fault}"
             );
@@ -6707,7 +6694,7 @@ mod tests {
             let workspace = prepare_cached_workspace(&root, &lock, &[]).unwrap();
             fs::write(workspace.join(std::ffi::OsStr::from_bytes(b"bad-\xff")), "").unwrap();
             assert!(matches!(
-                prune_cached_workspace_sources(&root, &lock),
+                prune_cached_workspace_sources(&root, &workspace),
                 Err(WorkspaceError::UnsafePath(_))
             ));
             lock.release().unwrap();
@@ -7162,10 +7149,10 @@ mod tests {
     fn pruning_stops_at_an_entry_it_cannot_read() {
         let root = project();
         let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
-        prepare_cached_workspace(&root, &lock, &[]).unwrap();
+        let workspace = prepare_cached_workspace(&root, &lock, &[]).unwrap();
         let pruned = crate::fault::during(
             "fs.read_dir entry#workspace.prune-cached-workspace-sources.read-dir",
-            || prune_cached_workspace_sources(&root, &lock),
+            || prune_cached_workspace_sources(&root, &workspace),
         );
         assert!(
             matches!(pruned, Err(WorkspaceError::Io { .. })),

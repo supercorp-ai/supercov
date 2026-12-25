@@ -248,20 +248,24 @@ pub struct RuntimeSnapshot {
 /// as columns (`eventColumns`), which a page's thousands of hits per test make
 /// a quarter of the size. The columns decode to exactly the events they hold,
 /// so nothing that reads a snapshot sees which form it was written in.
+///
+/// A reader keeps each text and each list of vectors as `T`, `D` and `L`:
+/// one that only checks a snapshot (`Checked`) keeps none of them.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RuntimeSnapshotWire {
+#[serde(bound(deserialize = "EventRuns<T, D, L>: Deserialize<'de>, T: Deserialize<'de>"))]
+struct RuntimeSnapshotWire<T = String, D = Vec<u64>, L = Vec<u8>> {
     #[serde(default)]
     decisions: Vec<DecisionSnapshot>,
     #[serde(default)]
-    hits: Vec<String>,
+    hits: Vec<T>,
     #[serde(default)]
     events: Vec<RuntimeEvent>,
     #[serde(default)]
     event_columns: Option<EventColumns>,
     #[serde(default)]
-    event_runs: Option<EventRuns>,
+    event_runs: Option<EventRuns<T, D, L>>,
     #[serde(default)]
     logicals: Vec<LogicalSnapshot>,
     #[serde(default)]
@@ -277,11 +281,11 @@ struct RuntimeSnapshotWire {
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-struct EventRuns {
-    phases: Vec<String>,
+struct EventRuns<T, D, L> {
+    phases: Vec<T>,
     data: Vec<i64>,
-    decisions: Vec<(String, Vec<u64>)>,
-    logicals: Vec<(String, Vec<u8>)>,
+    decisions: Vec<(T, D)>,
+    logicals: Vec<(T, L)>,
 }
 
 /// A decision's conditions, from their number: in base three, the first
@@ -299,8 +303,8 @@ fn conditions(mut encoded: u64, mut condition: impl FnMut(Option<bool>)) -> bool
 /// snapshotVectorKey uses the low bit for the outcome.
 fn snapshot_vector(key: u64) -> Result<McdcVector, String> {
     let mut values = Vec::new();
-    if !conditions(key / 2, |value| values.push(value)) || values.len() > 30 {
-        return Err("invalid decision key".into());
+    if !conditions(key / 2, |value| values.push(value)) || values.len() > MOST_CONDITIONS {
+        return Err(WRONG_DECISION.into());
     }
     Ok(McdcVector {
         values,
@@ -310,7 +314,7 @@ fn snapshot_vector(key: u64) -> Result<McdcVector, String> {
 
 fn snapshot_logical(key: u8) -> Result<LogicalVector, String> {
     if key > 3 {
-        return Err("invalid logical outcome".into());
+        return Err(WRONG_LOGICAL.into());
     }
     Ok(LogicalVector {
         right: key >= 2,
@@ -342,7 +346,7 @@ impl From<EventAt<'_>> for RuntimeEvent {
 }
 
 /// The phase an event names by its place in `phases`: none is -1.
-fn event_phase(phases: &[String], at: i64) -> Result<Option<&str>, String> {
+fn event_phase<T>(phases: &[T], at: i64) -> Result<Option<&T>, String> {
     if at == -1 {
         return Ok(None);
     }
@@ -350,18 +354,20 @@ fn event_phase(phases: &[String], at: i64) -> Result<Option<&str>, String> {
     Ok(Some(phase.ok_or("an event phase outside its table")?))
 }
 
-impl EventRuns {
-    /// Each event, in order.
-    fn each(
+/// The one of `held` an event names by its place, `what` being what they are.
+fn held_at<'a, V>(held: &'a [V], at: i64, what: &str) -> Result<&'a V, String> {
+    usize::try_from(at)
+        .ok()
+        .and_then(|at| held.get(at))
+        .ok_or_else(|| format!("an event naming a {what} the snapshot does not have"))
+}
+
+impl<T, D, L> EventRuns<T, D, L> {
+    /// Each run, in order: when it was, in which phase, and what it names.
+    fn each_run(
         &self,
-        hits: &[String],
-        decisions: &[DecisionSnapshot],
-        mut event: impl FnMut(EventAt<'_>),
+        mut run: impl FnMut(i64, Option<&T>, &[i64]) -> Result<(), String>,
     ) -> Result<(), String> {
-        let vectors = decisions
-            .iter()
-            .flat_map(|d| d.vectors.iter().map(|v| (&d.id, v)))
-            .collect::<Vec<_>>();
         let mut data = self.data.as_slice();
         let mut timestamp_ms = 0_i64;
         while !data.is_empty() {
@@ -378,29 +384,43 @@ impl EventRuns {
                 .and_then(|n| rest.split_at_checked(n))
                 .ok_or("invalid event run length")?;
             data = tail;
+            run(timestamp_ms, phase_id, references)?;
+        }
+        Ok(())
+    }
+}
+
+impl EventRuns<String, Vec<u64>, Vec<u8>> {
+    /// Each event, in order.
+    fn each(
+        &self,
+        hits: &[String],
+        decisions: &[DecisionSnapshot],
+        mut event: impl FnMut(EventAt<'_>),
+    ) -> Result<(), String> {
+        let vectors = decisions
+            .iter()
+            .flat_map(|d| d.vectors.iter().map(|v| (&d.id, v)))
+            .collect::<Vec<_>>();
+        self.each_run(|timestamp_ms, phase_id, references| {
             for &reference in references {
                 let (event_type, id, vector) = if reference < 0 {
-                    let &(id, vector) = vectors
-                        .get(usize::try_from(!reference).unwrap_or(usize::MAX))
-                        .ok_or("an event naming a vector the snapshot does not have")?;
+                    let &(id, vector) = held_at(&vectors, !reference, "vector")?;
                     ("decision", id, Some(vector))
                 } else {
-                    let id = hits
-                        .get(usize::try_from(reference).unwrap_or(usize::MAX))
-                        .ok_or("an event naming a hit the snapshot does not have")?;
-                    ("hit", id, None)
+                    ("hit", held_at(hits, reference, "hit")?, None)
                 };
                 event(EventAt {
                     event_type,
                     id,
                     vector,
                     timestamp_ms,
-                    phase_id,
+                    phase_id: phase_id.map(String::as_str),
                     environment: "server",
                 });
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -470,7 +490,11 @@ impl<'de> Deserialize<'de> for EventId {
 
 impl EventColumns {
     /// Each event, in order.
-    fn each(&self, hits: &[String], mut event: impl FnMut(EventAt<'_>)) -> Result<(), String> {
+    fn each<T: AsRef<str>>(
+        &self,
+        hits: &[T],
+        mut event: impl FnMut(EventAt<'_>),
+    ) -> Result<(), String> {
         let count = self.id.len();
         if [
             self.event_type.len(),
@@ -492,7 +516,8 @@ impl EventColumns {
                 EventId::Text(id) => id,
                 EventId::Hit(at) => hits
                     .get(*at)
-                    .ok_or("an event naming a hit the snapshot does not have")?,
+                    .ok_or("an event naming a hit the snapshot does not have")?
+                    .as_ref(),
             };
             timestamp_ms = timestamp_ms
                 .checked_add(self.t[index])
@@ -503,7 +528,7 @@ impl EventColumns {
                     .get(self.event_type[index])
                     .ok_or("an event type outside its table")?,
                 id,
-                phase_id: event_phase(&self.phases, self.phase[index])?,
+                phase_id: event_phase(&self.phases, self.phase[index])?.map(String::as_str),
                 environment: self
                     .environments
                     .get(self.environment[index])
@@ -540,11 +565,12 @@ impl TryFrom<RuntimeSnapshotWire> for RuntimeSnapshot {
     }
 }
 
-impl RuntimeSnapshotWire {
-    /// Puts the vectors its event runs hold where a snapshot has them.
-    fn unpack_vectors(&mut self) -> Result<(), String> {
+impl<T, D, L> RuntimeSnapshotWire<T, D, L> {
+    /// Its event runs, which hold all its events and vectors where it has
+    /// any.
+    fn runs_alone(&mut self) -> Result<Option<&mut EventRuns<T, D, L>>, String> {
         let Some(runs) = &mut self.event_runs else {
-            return Ok(());
+            return Ok(None);
         };
         if self.event_columns.is_some() || !self.events.is_empty() {
             return Err("a snapshot mixing event runs with other events".into());
@@ -552,7 +578,21 @@ impl RuntimeSnapshotWire {
         if !self.decisions.is_empty() || !self.logicals.is_empty() {
             return Err("a snapshot mixing event runs with other vectors".into());
         }
-        self.decisions = std::mem::take(&mut runs.decisions)
+        Ok(Some(runs))
+    }
+}
+
+impl RuntimeSnapshotWire {
+    /// Puts the vectors its event runs hold where a snapshot has them.
+    fn unpack_vectors(&mut self) -> Result<(), String> {
+        let Some(runs) = self.runs_alone()? else {
+            return Ok(());
+        };
+        let (decisions, logicals) = (
+            std::mem::take(&mut runs.decisions),
+            std::mem::take(&mut runs.logicals),
+        );
+        self.decisions = decisions
             .into_iter()
             .map(|(id, keys)| {
                 let vectors = keys
@@ -562,7 +602,7 @@ impl RuntimeSnapshotWire {
                 Ok(DecisionSnapshot { id, vectors })
             })
             .collect::<Result<_, String>>()?;
-        self.logicals = std::mem::take(&mut runs.logicals)
+        self.logicals = logicals
             .into_iter()
             .map(|(id, keys)| {
                 let vectors = keys
@@ -587,23 +627,130 @@ impl RuntimeSnapshotWire {
     }
 }
 
+/// A text read to its end, of which nothing is kept.
+struct Said;
+
+impl AsRef<str> for Said {
+    fn as_ref(&self) -> &str {
+        ""
+    }
+}
+
+impl<'de> Deserialize<'de> for Said {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Said;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Said, E> {
+                Ok(Said)
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+/// The vectors of a decision or of a selection, by their numbers, of which a
+/// check keeps how many there are and what is wrong with the first that is
+/// none.
+struct Vectors<K> {
+    count: usize,
+    wrong: Option<&'static str>,
+    of: std::marker::PhantomData<K>,
+}
+
+/// A number a vector is written as.
+trait VectorKey: for<'de> Deserialize<'de> {
+    /// What is wrong with it, where it is no vector's.
+    fn wrong(self) -> Option<&'static str>;
+}
+
+const WRONG_DECISION: &str = "invalid decision key";
+const WRONG_LOGICAL: &str = "invalid logical outcome";
+/// The conditions a decision has at most.
+const MOST_CONDITIONS: usize = 30;
+
+impl VectorKey for u64 {
+    fn wrong(self) -> Option<&'static str> {
+        let mut count = 0;
+        let whole = conditions(self / 2, |_| count += 1);
+        (!whole || count > MOST_CONDITIONS).then_some(WRONG_DECISION)
+    }
+}
+
+impl VectorKey for u8 {
+    fn wrong(self) -> Option<&'static str> {
+        (self > 3).then_some(WRONG_LOGICAL)
+    }
+}
+
+impl<'de, K: VectorKey> serde::de::Visitor<'de> for Vectors<K> {
+    type Value = Self;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut keys: A) -> Result<Self, A::Error> {
+        while let Some(key) = keys.next_element::<K>()? {
+            self.count += 1;
+            self.wrong = self.wrong.or(key.wrong());
+        }
+        Ok(self)
+    }
+}
+
+impl<'de, K: VectorKey> Deserialize<'de> for Vectors<K> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(Self {
+            count: 0,
+            wrong: None,
+            of: std::marker::PhantomData,
+        })
+    }
+}
+
 /// Evidence read to its end and found whole, of which this is all that is
 /// kept: whether anything was observed. It is refused where, and for what,
 /// reading it to use it is.
 #[derive(Default, Deserialize)]
-#[serde(try_from = "RuntimeSnapshotWire")]
+#[serde(try_from = "RuntimeSnapshotWire<Said, Vectors<u64>, Vectors<u8>>")]
 pub(crate) struct Checked {
     pub(crate) observed: bool,
 }
 
-impl TryFrom<RuntimeSnapshotWire> for Checked {
+impl TryFrom<RuntimeSnapshotWire<Said, Vectors<u64>, Vectors<u8>>> for Checked {
     type Error = String;
 
-    fn try_from(mut wire: RuntimeSnapshotWire) -> Result<Self, Self::Error> {
-        wire.unpack_vectors()?;
-        let mut observed =
-            !wire.decisions.is_empty() || !wire.hits.is_empty() || !wire.events.is_empty();
-        wire.each_packed_event(|_| observed = true)?;
+    fn try_from(
+        mut wire: RuntimeSnapshotWire<Said, Vectors<u64>, Vectors<u8>>,
+    ) -> Result<Self, Self::Error> {
+        let hits = wire.hits.len();
+        let mut observed = hits > 0 || !wire.decisions.is_empty() || !wire.events.is_empty();
+        if let Some(runs) = wire.runs_alone()? {
+            let decisions = runs.decisions.iter().map(|(_, vectors)| vectors.wrong);
+            let logicals = runs.logicals.iter().map(|(_, vectors)| vectors.wrong);
+            if let Some(wrong) = decisions.chain(logicals).flatten().next() {
+                return Err(wrong.into());
+            }
+            let vectors = runs.decisions.iter().map(|(_, vectors)| vectors.count);
+            let (hits, vectors) = (vec![(); hits], vec![(); vectors.sum()]);
+            // Its events are hits and decisions of these.
+            observed |= !runs.decisions.is_empty();
+            runs.each_run(|_, _, references| {
+                references.iter().try_for_each(|&reference| {
+                    if reference < 0 {
+                        held_at(&vectors, !reference, "vector")
+                    } else {
+                        held_at(&hits, reference, "hit")
+                    }
+                    .map(|&()| ())
+                })
+            })?;
+        }
+        if let Some(columns) = &wire.event_columns {
+            columns.each(&wire.hits, |_| observed = true)?;
+        }
         Ok(Self { observed })
     }
 }
@@ -6458,7 +6605,8 @@ mod tests {
 
     #[test]
     fn vitest_event_runs_restore_the_order_and_check_every_reference() {
-        let snapshot = serde_json::json!({
+        use serde_json::json;
+        let snapshot = json!({
             "hits": ["a","b"],
             "eventRuns":{"phases":["p"], "data":[10,-1,2,0,-2,-3,0,3,-1,1,-2],
                 "decisions":[["d",[23,32]]], "logicals":[["a",[0,1,2,3]]]}
@@ -6512,6 +6660,36 @@ mod tests {
         snapshot["eventRuns"]["data"] = serde_json::json!([10, -1, 1, -2]);
         let only_decisions = read_result(&only_decisions).unwrap();
         assert_eq!(only_decisions.runtime[0].events.len(), 1);
+        // So did one of which no event is left; one with nothing did not.
+        for decisions in [
+            record["runtime"][0]["eventRuns"]["decisions"].clone(),
+            json!([]),
+        ] {
+            let mut eventless = record.clone();
+            let snapshot = &mut eventless["runtime"][0];
+            snapshot["hits"] = json!([]);
+            snapshot["eventRuns"]["data"] = json!([]);
+            snapshot["eventRuns"]["decisions"] = decisions;
+            assert!(
+                read_result(&eventless).unwrap().runtime[0]
+                    .events
+                    .is_empty()
+            );
+        }
+        // A text that is none, and vectors that are no list of their numbers.
+        for (place, value) in [
+            ("/hits/0", json!(5)),
+            ("/eventRuns/phases/0", json!(null)),
+            ("/eventRuns/decisions/0/0", json!([])),
+            ("/eventRuns/decisions/0/1", json!("23")),
+            ("/eventRuns/decisions/0/1/0", json!(-1)),
+            ("/eventRuns/logicals/0/1", json!({})),
+            ("/eventRuns/logicals/0/1/0", json!(300)),
+        ] {
+            let mut invalid = record.clone();
+            *invalid["runtime"][0].pointer_mut(place).unwrap() = value;
+            assert!(read_result(&invalid).is_err(), "{place}");
+        }
         for bad in [
             vec![1],
             vec![0, 0, 0],

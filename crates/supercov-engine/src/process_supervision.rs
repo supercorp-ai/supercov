@@ -773,7 +773,7 @@ fn has_pathext_extension(found: &Path, pathext: Option<OsString>) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_program_with(program: &str, cwd: &Path, path: Option<OsString>) -> bool {
+pub(crate) fn is_program_with(program: &str, cwd: &Path, path: Option<OsString>) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let executable = |candidate: &Path| {
         std::fs::metadata(candidate)

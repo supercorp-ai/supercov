@@ -1576,7 +1576,7 @@ pub fn merge_runs(
             &archive_path,
             Archived {
                 parts: Some(parts),
-                ..Archived::default()
+                ..Archived::of(raw.sha256)
             },
         )
         .map_err(|error| format!("Could not publish merged run: {error}"))?;
@@ -1730,7 +1730,7 @@ pub fn derive_run_of_files(
             &archive_path,
             Archived {
                 parts,
-                ..Archived::default()
+                ..Archived::of(raw.sha256)
             },
         )
         .map_err(|error| format!("Could not publish the run: {error}"))?;

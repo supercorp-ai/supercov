@@ -21819,14 +21819,12 @@ fn a_javascript_run_whose_own_step_fails_says_so() {
             "fs.copy#workspace.copy-file => workspace.copy-file",
             "fs.rename#workspace.rename => workspace.rename",
             // What the run places in it, and what it had before the tests.
-            "fs.create_dir_all#javascript-frontend.create-directory-all => /.supercov:",
+            "fs.create_dir_all#javascript-frontend.create-directory-all => .runtime:",
+            "fs.create_dir_all#javascript-frontend.create-directory-all@2 => /.supercov:",
             "fs.open_with#javascript-frontend.write.open => /src/cart.js:",
             "fs.read_dir#workspace.walk-output-files.read-dir => workspace.walk-output-files.read-dir",
             "spawn",
-            // The evidence set aside, and the archive published.
-            "fs.open#javascript-run.run-javascript.remove-stored-tree-deferred-3@2 => remove-stored-tree-deferred-3",
-            "fs.open#javascript-run.run-javascript.remove-stored-tree-deferred-4 => remove-stored-tree-deferred-4",
-            "fs.open#javascript-run.run-javascript.remove-stored-tree-deferred-4@2 => remove-stored-tree-deferred-4",
+            // The archive published.
             "clone,fs.open#lifecycle.copy-unsynced.cloned => lifecycle.copy-unsynced.cloned",
             "fs.open#lifecycle.hash-evidence => lifecycle.hash-evidence",
             // Supercov's own executable unresolved: no watchdog to contain
@@ -23611,19 +23609,11 @@ fn a_javascript_run_whose_record_step_fails_says_so() {
         "fs.read_dir#workspace.walk-output-files.read-dir",
         "fs.read_dir#evidence-archive.list-files",
         "fs.create_dir_all#evidence-archive.write-entries.create-dir-all",
-        "fs.create_dir_all#javascript-run.run-javascript.remove-stored-tree-deferred-3",
-        "fs.create_dir_all#javascript-run.run-javascript.remove-stored-tree-deferred-4",
         "fs.create_dir_all#lifecycle.publish-run-with-fault.create-dir-all",
         "fs.create_dir_all#javascript-run.run-javascript.finalize-published-run-4",
     ] {
         let project = Project::cart("js-records");
         project.write(".gitignore", "out/\nnode_modules/\n");
-        // What a file reaches before its tests is in a journal: the run has
-        // the directory `remove-stored-tree-deferred-4` removes.
-        project.write(
-            "test/load.test.js",
-            "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { total } from '../src/cart.js';\nconst none = total([]);\ntest('nothing', () => assert.equal(none, 0));\n",
-        );
         project.commit("ignore");
         let ran =
             project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
@@ -23785,7 +23775,7 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
         (
-            "fs.create_dir_all#javascript-frontend.create-directory-all@3",
+            "fs.create_dir_all#javascript-frontend.create-directory-all@5",
             "/.supercov/node_modules/.authored/src",
         ),
         (
@@ -29155,10 +29145,10 @@ fn a_replaced_workspace_is_swept_whatever_is_gone_meanwhile() {
     }
 }
 
-/// A run prunes the sources from its workspace copy into the trash as it
-/// ends, best effort: when one cannot be moved there the prune stops, what
-/// it had not moved stays in the copy, which the next run copies over, and
-/// the run is not failed for it.
+/// A run moves its evidence and the sources from its workspace copy into the
+/// trash as it ends, best effort: when a source cannot be moved there the
+/// prune stops, what it had not moved stays in the copy, which the next run
+/// copies over, and the run is not failed for it.
 #[test]
 fn a_copied_source_that_cannot_be_pruned_stays_in_the_copy() {
     let left_in_copy = |fault: &str| {
@@ -29180,6 +29170,11 @@ fn a_copied_source_that_cannot_be_pruned_stays_in_the_copy() {
             .unwrap()
             .map(|copy| copy.unwrap().path())
             .filter(|copy| copy.is_dir())
+            .inspect(|copy| {
+                for evidence in ["evidence", "server-evidence"] {
+                    assert!(!copy.join(".supercov").join(evidence).exists(), "{said}");
+                }
+            })
             .map(|copy| {
                 std::fs::read_dir(copy)
                     .unwrap()
