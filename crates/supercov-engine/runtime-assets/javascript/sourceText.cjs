@@ -58,14 +58,16 @@ const authoredText = (file) => {
 };
 const testFile = (file) => /(?:^|\/)(?:tests?|__tests__|specs?|e2e)\//.test(file) ||
     /[._-](?:test|spec)\.[cm]?[jt]sx?$/.test(file);
-// Whether the first frame above `above` that is not Supercov's or Node's
-// is an installed package's, by the frames as they ran. A process with
+// Whether the first frame above `above` that is not Supercov's is Node's
+// module loader's, or the first of anyone's code an installed package's, by
+// the frames as they ran. The loader reads what a `require` names, to run it:
+// the copy, a few frames below the test that requires it. A process with
 // source-map-support maps each frame of a stack it formats, which was
 // most of what reading a file cost under Jest. A package's own code is no
 // test, wherever a map says it was written. A directory a tool keeps in
 // node_modules (`.cache`, `.vite-temp`) can hold a compiled test, and is
 // left to the mapped frames.
-const readByPackage = (above) => {
+const readByLoaderOrPackage = (above) => {
     const holder = {};
     const limit = Error.stackTraceLimit;
     const prepare = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
@@ -92,7 +94,11 @@ const readByPackage = (above) => {
         if (site.isEval())
             return false;
         const file = site.getFileName();
-        if (typeof file !== "string" || file.startsWith("node:"))
+        if (typeof file !== "string")
+            continue;
+        if (file.startsWith("node:internal/modules/"))
+            return true;
+        if (file.startsWith("node:"))
             continue;
         const segments = file.split(/[\\/]/);
         const packages = segments.lastIndexOf("node_modules");
@@ -106,7 +112,7 @@ const readByPackage = (above) => {
 };
 // Whether the first project frame above `above` is a test file's.
 const readByTest = (above) => {
-    if (readByPackage(above))
+    if (readByLoaderOrPackage(above))
         return false;
     const holder = {};
     const limit = Error.stackTraceLimit;

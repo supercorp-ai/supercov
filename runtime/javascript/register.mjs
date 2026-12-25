@@ -165,7 +165,7 @@ if (measuredFiles().size > 0) {
         // write a name another way (`%20`).
         if (name !== "." && name !== ".." && name !== "" && !names.has(name) && !(url && name.includes("%")))
             return target;
-        return part("./sourceText.cjs").asAuthored(target, above);
+        return hooks.isLoading() ? target : part("./sourceText.cjs").asAuthored(target, above);
     };
     const { readFileSync: readSync, readFile: readCallback } = fs;
     fs.readFileSync = function readFileSync(target, ...rest) {

@@ -446,14 +446,27 @@ async function load(url, context, nextLoad) {
 function countLoad() {
     globalThis.__SUPERCOV_MODULE_LOADS__ = (globalThis.__SUPERCOV_MODULE_LOADS__ ?? 0) + 1;
 }
+// While Node reads a module's file: the copy, whoever asked for the module.
+// A read of a test's own is told from this one by its stack (sourceText.cjs),
+// which costs more than the read.
+let loading = false;
+const isLoading = () => loading;
 function loadSync(url, context, nextLoad) {
     if (!url.startsWith("node:"))
         countLoad();
-    if (context.conditions?.includes("require"))
-        return nextLoad(url, context);
-    if (url === RUNTIME)
+    const required = context.conditions?.includes("require");
+    if (!required && url === RUNTIME)
         return { format: "module", shortCircuit: true, source: runtimeExports() };
-    return loaded(url, nextLoad(url, context));
+    const outer = loading;
+    loading = true;
+    let result;
+    try {
+        result = nextLoad(url, context);
+    }
+    finally {
+        loading = outer;
+    }
+    return required ? result : loaded(url, result);
 }
 // Supercov's own ES modules import the runtime this process has, which is
 // loaded as CommonJS (`part`): a process never has two.
@@ -480,6 +493,7 @@ module.exports = {
     RESOLVE_HOOK,
     countLoad,
     initialize,
+    isLoading,
     load,
     loadSync,
     mapToCopy,

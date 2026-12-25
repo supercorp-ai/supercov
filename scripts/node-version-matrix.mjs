@@ -170,7 +170,8 @@ function held(project, env, stderr) {
   };
   const { coverage, coverageByKind, testAttribution, testOutcomes, tests: count } = ask();
   const gaps = Object.keys(files).filter((file) => file.startsWith('src/')).map((file) => ask('file', file)).map(({ run: _run, ...rest }) => rest);
-  return JSON.parse(JSON.stringify({ count, coverage, coverageByKind, gaps, testAttribution, testOutcomes }));
+  // Next steps name the run.
+  return JSON.parse(JSON.stringify({ count, coverage, coverageByKind, gaps, testAttribution, testOutcomes }).replace(/run_[0-9a-f]+/g, 'run'));
 }
 
 const reference = outcome(process.versions.node, true);
