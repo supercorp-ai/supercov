@@ -15595,6 +15595,10 @@ pub(crate) mod tests {
                 "_lead()\nexport function r4(o, a, b, g, f) {\n  const c1 = g()?.(), c2 = o?.h()?.(), c3 = o?.i?.()?.(), c4 = o?.[a]\n  f(a)\n  switch (a) { case 1: f(b); break; default: f(a) }\n  if ((a < b) && f) f(a)\n  if (o?.f?.() && b) f(b)\n  if ((a, b) && f) f(a)\n  const ar = (x) => { f(x); return x && a }\n  if (a) { const ok = a && b }\n  const ok2 = a || b\n}\n",
             ),
             (
+                "src/assigned-trees.mjs",
+                "export function t(o, a, b, c, f) {\n  o.m ??= a && b\n  o.n ||= a || b && c\n  a &&= b ??= c || a\n  if (o.k ??= a && b) f(o)\n  a ||= b ? c : a\n  a ??= o?.m?.(b)\n  a ||= b < c\n  a ??= (b && c)\n  f(a ||= b && c, a ??= b ||= c)\n  return b ??= a && f(c)\n}\nexport const u = (o, x = o.k ??= o.a && o.b) => x\n",
+            ),
+            (
                 "app/entry.server.js",
                 "export default function (request) {\n  return new Response(String(request))\n}\n",
             ),
