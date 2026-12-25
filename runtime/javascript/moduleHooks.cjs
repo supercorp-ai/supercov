@@ -7,7 +7,7 @@ const Module = require("node:module");
 const { dirname, resolve: resolvePath, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const util = require("node:util");
-const { askBuiltin, files, heldFile, isMeasured, maps, onBuiltin, part } = require("./processStart.cjs");
+const { askBuiltin, builtin, files, heldFile, isMeasured, maps, onBuiltin, part } = require("./processStart.cjs");
 const { registerHooks } = Module;
 const { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } = files;
 // Whether this thread can have a `load` hook. Before 22.22.3, 24.11.1 and
@@ -535,8 +535,13 @@ function holdMaps() {
             return asked().mappedCallSites(getCallSites, parameters);
         },
     }.getCallSites;
-    // What Node prints of a fatal error it puts together after this.
-    process.on("uncaughtExceptionMonitor", () => release());
+    // What Node prints of a fatal error it puts together after this, and
+    // after the listeners for the end of the process.
+    process.on("uncaughtExceptionMonitor", (error) => {
+        release();
+        if (process.listenerCount("uncaughtException") === 0 && !process.hasUncaughtExceptionCaptureCallback() && builtin("node:worker_threads").isMainThread)
+            process.once("exit", () => asked().correctFatal(error));
+    });
     // An error that leaves a script has the line it is from put before its
     // stack, by the maps Node has.
     onBuiltin("vm", ({ Script: { prototype } }) => {

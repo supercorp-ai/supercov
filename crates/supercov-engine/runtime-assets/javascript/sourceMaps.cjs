@@ -6,6 +6,7 @@ const { Buffer } = require("node:buffer");
 const Module = require("node:module");
 const { isAbsolute, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
+const { inspect } = require("node:util");
 const vm = require("node:vm");
 const { callSites, compile, files, heldFile, maps, part, pathOf } = require("./processStart.cjs");
 const { LINKING } = require("./moduleHooks.cjs");
@@ -95,11 +96,7 @@ function authoredPlace(name, line, column, callsOwn = false) {
         return undefined;
     const { sources, sourcesContent } = map.payload;
     const { originalSource } = entry;
-    let file = originalSource;
-    if (!isAbsolute(file)) {
-        const { href } = new URL(file, name.startsWith("file:") ? name : pathToFileURL(name).href);
-        file = href.startsWith("file:") ? fileURLToPath(href) : href;
-    }
+    const file = sourcePath(originalSource, name);
     const text = sourcesContent?.[sources.indexOf(originalSource)];
     let at = entry.originalColumn;
     if (callsOwn) {
@@ -108,6 +105,13 @@ function authoredPlace(name, line, column, callsOwn = false) {
             at = /[\w$\u0080-\uffff]+\s*$/.exec(written.slice(0, at))?.index ?? at;
     }
     return { file, text, line: entry.originalLine + 1, column: at + 1 };
+}
+/** The path of a map's `source`, which can be named from the file that has the map. */
+function sourcePath(source, name) {
+    if (isAbsolute(source))
+        return source;
+    const { href } = new URL(source, name.startsWith("file:") ? name : pathToFileURL(name).href);
+    return href.startsWith("file:") ? fileURLToPath(href) : href;
 }
 const lineOf = (text, line) => text?.split(/\r?\n/, line)[line - 1];
 /** Whether a stack's name for a file is that of one of Supercov's. */
@@ -148,10 +152,62 @@ function authoredOrigin(text) {
 /** A place in a held file as a stack of the author's own run has it: an ES module by its URL. */
 function authoredName(name, line, column, callsOwn) {
     const place = heldFile(name) && authoredPlace(name, line, column, callsOwn);
-    if (!place)
+    return place ? `${fileAs(name, place.file)}:${place.line}:${place.column}` : undefined;
+}
+/** The author's file as a stack that has the copy's by `name` would have it. */
+const fileAs = (name, file) => name.startsWith("file:") && isAbsolute(file) ? pathToFileURL(file).href + (/[?#].*$/.exec(name)?.[0] ?? "") : file;
+
+// ---- The line above a stack -----------------------------------------------
+
+/**
+ * What Node notes of where an error is, to print above its stack: the file
+ * and the line, the line's text, and marks below the place. It marks nothing
+ * past a line's thousandth column or so.
+ */
+const NOTED = /^(.+):(\d+)\n(.*)\n([ \t]*)(\^*)\n/;
+/** The same as the author's file has it, if Node noted a line of the copy. */
+function authoredNote(noted, error, stack) {
+    const [written, name, number, text, indent, marks] = NOTED.exec(noted) ?? [];
+    const file = heldFile(name);
+    const line = Number(number);
+    if (file === undefined || lineOf(file.code, line) !== text)
         return undefined;
-    const file = name.startsWith("file:") && isAbsolute(place.file) ? pathToFileURL(place.file).href + (/[?#].*$/.exec(name)?.[0] ?? "") : place.file;
-    return `${file}:${place.line}:${place.column}`;
+    const [at, length] = marks ? [indent.length, marks.length] : importIn(text, error.message) ?? [undefined, 1];
+    // An error that is thrown is from the first frame of its stack.
+    const place = at === undefined ? frameIn(stack, name) : authoredPlace(name, line, at + 1);
+    const own = lineOf(place?.text, place?.line);
+    if (!own)
+        return undefined;
+    const below = own.slice(0, place.column - 1).replace(/[^\t]/g, " ") + "^".repeat(length);
+    return { name, written, file: fileAs(name, place.file), inFile: (file) => `${file}:${place.line}\n${own}\n${below}\n` };
+}
+/** Where a line names what its import did not find, and for how long. */
+function importIn(line, message) {
+    const [, from, missing] = /^The requested module '(.*?)' (?:does not provide an export named|contains conflicting star exports for name) '(.*?)'(?: with |$)/.exec(message) ?? [];
+    if (missing === undefined)
+        return undefined;
+    // In what comes before the name of the module.
+    const module = [...line.matchAll(/(['"])(.*?)\1/g)].find(([, , text]) => text === from);
+    const before = line.slice(0, module?.index);
+    const words = [...before.matchAll(/(['"]).*?\1|[\p{ID_Continue}$]+/gu)];
+    const word = words.findLast(([text]) => text === missing || text.slice(1, -1) === missing) ??
+        // A default import has a name of its own.
+        words[words.findLastIndex(([text]) => text === "import") + 1];
+    if (word === undefined)
+        return undefined;
+    // An export is marked with the name it is given.
+    const end = word.index + word[0].length;
+    const renamed = /\bexport\s*\{[^}]*$/.test(before.slice(0, word.index)) && /^\s+as\s+(?:(['"]).*?\1|[\p{ID_Continue}$]+)/u.exec(before.slice(end));
+    return [word.index, word[0].length + (renamed ? renamed[0].length : 0)];
+}
+/** The place of the first frame of `stack` in the author's file whose copy is `name`. */
+function frameIn(stack, name) {
+    const { sources: [source], sourcesContent } = ownMap(heldFile(name)).payload;
+    const file = sourcePath(source, name);
+    for (const [, frame, line, column] of stack.matchAll(/^ +at (?:.*\(|async )?(.+):(\d+):(\d+)\)?$/gm))
+        if (pathOf(frame) === file)
+            return { file, text: sourcesContent?.[0], line: Number(line), column: Number(column) };
+    return undefined;
 }
 
 /**
@@ -159,6 +215,7 @@ function authoredName(name, line, column, callsOwn) {
  * the import before the stack. It is the copy's line, with what Supercov
  * added there, and becomes the author's as Node puts it there.
  */
+let nameAuthored;
 function correctImport(error, stack) {
     const settle = (value) => Object.defineProperty(error, "stack", { configurable: true, enumerable: false, writable: true, value });
     let waiting = true;
@@ -169,23 +226,53 @@ function correctImport(error, stack) {
         set(value) {
             waiting = false;
             settle(value);
-            const [above, name, line, indent, marks] = /^(file:.*):(\d+)\n.*\n([ \t]*)(\^+)\n/.exec(value) ?? [];
-            const place = name && heldFile(name) && authoredPlace(name, Number(line), indent.length + 1);
-            const text = place && lineOf(place.text, place.line);
-            if (!text)
+            const note = authoredNote(value, error, stack);
+            if (note === undefined)
                 return;
-            const inFile = (file) => `${file}:${place.line}\n${text}\n${text.slice(0, place.column - 1).replace(/[^\t]/g, " ")}${marks}\n${value.slice(above.length)}`;
-            const authored = pathToFileURL(place.file).href;
+            const under = (file) => note.inFile(file) + value.slice(note.written.length);
             if (major !== 22)
-                return settle(inFile(authored));
+                return settle(under(note.file));
             // Node 22 reads the importing module's URL here at once, to look
             // for what that imports: the copy's.
-            settle(inFile(name));
-            queueMicrotask(() => settle(inFile(authored)));
+            settle(under(note.name));
+            nameAuthored = () => error.stack === under(note.name) && settle(under(note.file));
+            queueMicrotask(nameAuthored);
         },
     });
     // Node does that at once, if it does.
     queueMicrotask(() => waiting && settle(stack));
+}
+
+/**
+ * Before Node prints the error that ends the process. Of an ES module that
+ * fails while the program waits for it (one that is required, and from Node
+ * 26.14 on any), Node notes the line then, to print it now: the copy's, as no
+ * map was read. A program can neither read nor change that note. Node puts it
+ * before the stack of an error that leaves a script, though, and prints
+ * nothing above such a stack.
+ */
+function correctFatal(error) {
+    const { message, stack } = error;
+    const frames = (text) => text.indexOf("\n    at", text.indexOf(message) + message.length);
+    // Node puts brackets around one that has none.
+    if (frames(stack) < 0)
+        return;
+    // It prints an error of a class by the name of the class, but only where
+    // the stack begins with the error's name.
+    const shown = inspect(error, { customInspect: false });
+    try {
+        // A script's line that says this is not noted itself.
+        new vm.Script("throw error; // node-do-not-add-exception-line").runInNewContext({ error });
+    }
+    catch {
+        nameAuthored?.();
+        const { stack: noted } = error;
+        if (noted === stack)
+            return;
+        const note = authoredNote(noted, error, stack);
+        const above = note === undefined ? noted.slice(0, noted.length - stack.length) : `${note.inFile(note.file)}\n`;
+        error.stack = above + shown.slice(0, frames(shown)) + stack.slice(frames(stack));
+    }
 }
 
 // Since these versions Node has the line of a failed assertion from V8, and
@@ -260,4 +347,4 @@ function encoded(column) {
     return text;
 }
 
-module.exports = { assertionText, authoredPlace, giveNode, mappedCallSites, release, stackOf };
+module.exports = { assertionText, authoredPlace, correctFatal, giveNode, mappedCallSites, release, stackOf };

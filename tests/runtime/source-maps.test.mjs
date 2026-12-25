@@ -232,6 +232,43 @@ test("a fatal error and a missing export are reported on the author's line", { s
   assert.match(run(["package.js"]).out, /^file:\/copy\/node_modules\/other\/index\.js:1\nimport \{ gone \} from "\.\.\/\.\.\/src\/lib\.js";\n {9}\^\^\^\^\nSyntaxError: /m);
 });
 
+// Node notes the line as such a module fails, before anyone can have it read a map.
+test("a required ES module that fails is reported on the author's line, as far along as that is", { skip }, t => {
+  // Node marks no place past a line's thousandth column.
+  const far = [`${" ".repeat(1100)}`];
+  const files = {
+    "src/fails.js": [HEAD, "export const a = 1;\n\tif (a) ", PROBE, "throw new (class NoneError extends Error { of = 'us'; })('at once');\n"],
+    "src/fails-far.js": [HEAD, far, "const fail = () => { ", PROBE, "throw new RangeError('at once'); }; fail();\n"],
+    "src/named.js": [HEAD, "import { a, gone as b } from './has.js'; export { a, b };\n"],
+    "src/named-far.js": [HEAD, far, "import { a as gone } from './has.js'; import { a, gone as b } from './has.js'; export { a, b, gone };\n"],
+    "src/quoted-far.js": [HEAD, far, "import { 'not it' as b } from './has.js'; export { b };\n"],
+    "src/default-far.js": [HEAD, far, "import whole, { a } from './has.js'; export { a, whole };\n"],
+    "src/again-far.js": [HEAD, far, "export { a, gone as b } from './has.js';\n"],
+    "src/has.js": "export const a = 1;\n",
+    "main.cjs": `require(process.argv[2]);\n`,
+    "handles.cjs": `process.on("uncaughtException", ({ stack }) => console.log(stack));\nrequire(process.argv[2]);\n`,
+  };
+  const { run } = project(t, files);
+  const missing = "SyntaxError: The requested module './has.js' does not provide an export named";
+  for (const [name, line, text, under, says] of [
+    ["fails", 2, "\tif (a) throw new (class NoneError extends Error { of = 'us'; })('at once');", `\t${" ".repeat(13)}^`, "NoneError: at once"],
+    ["fails-far", 1, "const fail = () => { throw new RangeError('at once'); }; fail();", `${" ".repeat(27)}^`, "RangeError: at once"],
+    ["named", 1, "import { a, gone as b } from './has.js'; export { a, b };", `${" ".repeat(12)}^^^^`, `${missing} 'gone'`],
+    ["named-far", 1, "import { a as gone } from './has.js'; import { a, gone as b } from './has.js'; export { a, b, gone };", undefined, `${missing} 'gone'`],
+    ["quoted-far", 1, "import { 'not it' as b } from './has.js'; export { b };", `${" ".repeat(9)}^^^^^^^^`, `${missing} 'not it'`],
+    ["default-far", 1, "import whole, { a } from './has.js'; export { a, whole };", `${" ".repeat(7)}^^^^^`, `${missing} 'default'`],
+    ["again-far", 1, "export { a, gone as b } from './has.js';", `${" ".repeat(12)}^^^^^^^^^`, `${missing} 'gone'`],
+  ]) {
+    const { error, status } = run(["main.cjs", `./src/${name}.js`]);
+    assert.equal(status, 1);
+    assert.ok(error.startsWith(`file:/src/${name}.js:${line}\n${text}\n${under === undefined ? "" : `${under}\n\n${says}\n    at `}`), `${name}\n${error}`);
+    // A program that has the error itself is told of no line.
+    const handled = run(["handles.cjs", `./src/${name}.js`]);
+    assert.ok(handled.out.startsWith(`${says.replace("NoneError", "Error")}\n    at `), `${name}\n${handled.out}`);
+  }
+  assert.match(run(["main.cjs", "./src/fails.js"]).error, /\n    at .* \{\n  of: 'us'\n\}\n/);
+});
+
 test("another tool's text is mapped by Node, with the files held before it", { skip }, t => {
   // A `require` hook that prepends a line, its map to the file it read.
   const compiles = (keep) => `
