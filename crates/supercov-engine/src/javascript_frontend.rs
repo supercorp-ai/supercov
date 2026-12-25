@@ -2120,8 +2120,9 @@ export function supercovBrowserCommands(root) {\n\
 }\n";
     atomic_write(&generated.join("vitestCommands.mjs"), adapter.as_bytes())
 }
-/// Tracks the assertions of one file in the source scope: the calls it
-/// made, once it was rewritten, or nothing for a file left as written.
+/// Tracks the assertions of one file in the source scope that runs as its
+/// author wrote it: the calls it made, once it was rewritten, or nothing for
+/// a file left as written.
 fn track_assertions(
     workspace: &Path,
     project: &CoverageProject,
@@ -2173,7 +2174,8 @@ fn track_assertions(
 /// What instrumenting one source gave: the file it wrote, or why it runs as
 /// written.
 enum InstrumentedSource {
-    Measured(Box<crate::js_instrumenter::CandidateOutput>),
+    /// With the assertions it tracks; none where it runs as written.
+    Measured(Box<crate::js_instrumenter::CandidateOutput>, Option<usize>),
     Unmeasured(CandidateLimitation),
 }
 
@@ -2209,10 +2211,23 @@ fn instrument_source(
     let elide = crate::typescript_imports::elides_type_imports(workspace, file);
     let instrumented = timed(&SETUP.instrument_ns, || {
         crate::fault::or("instrument-source", injected_instrumentation_error, || {
-            instrument_with_import_policy(&source, file, &capability_wrapper, elide)
+            let mut output =
+                instrument_with_import_policy(&source, file, &capability_wrapper, elide)?;
+            // A strong pass's file with no switch runs as written: the
+            // instrumenter gives it back as it read it, with no runtime.
+            if output.runtime.is_none() {
+                return Ok((output, None));
+            }
+            let assertions = crate::js_instrumenter::track_measured_assertions(
+                &mut output,
+                &source,
+                file,
+                std::slice::from_ref(&project.playwright_module),
+            )?;
+            Ok((output, Some(assertions)))
         })
     });
-    let mut output = match instrumented {
+    let (mut output, assertions) = match instrumented {
         Ok(output) => output,
         // A file the parser rejects runs as written: the suite may never
         // load it, and one that does fails there as it would without
@@ -2255,11 +2270,9 @@ fn instrument_source(
             });
         }
     };
-    // A strong pass's file with no switch runs as written: the instrumenter
-    // gives it back as it read it, with no runtime.
-    if crate::js_instrumenter::strong_enabled() && output.runtime.is_none() {
+    if assertions.is_none() {
         write_authored(workspace, file, &source)?;
-        return Ok(InstrumentedSource::Measured(Box::new(output)));
+        return Ok(InstrumentedSource::Measured(Box::new(output), None));
     }
     // A directly run TypeScript file names its helpers' types from the
     // runtime's declarations, which sit beside the runtime in the
@@ -2329,7 +2342,7 @@ fn instrument_source(
         serde_json::Value::Object(layout).to_string().as_bytes(),
     )?;
     atomic_write(&path, code.as_bytes())?;
-    Ok(InstrumentedSource::Measured(Box::new(output)))
+    Ok(InstrumentedSource::Measured(Box::new(output), assertions))
 }
 
 /// Prepare the complete JavaScript frontend inside an isolated workspace.
@@ -2412,15 +2425,21 @@ pub fn prepare_javascript_frontend(
     });
     // Each file's mutants with their links, kept beside the manifest.
     let mut mutants = BTreeMap::new();
+    let mut assertion_calls = 0;
+    let mut rewritten = BTreeSet::new();
     for (file, instrumented) in project.source_files.iter().zip(instrumented) {
-        let output = match instrumented? {
-            InstrumentedSource::Measured(output) => *output,
+        let (output, assertions) = match instrumented? {
+            InstrumentedSource::Measured(output, assertions) => (*output, assertions),
             InstrumentedSource::Unmeasured(limitation) => {
                 limitations.insert(limitation.id.clone(), limitation);
                 continue;
             }
         };
         authored.insert(file.clone());
+        if let Some(assertions) = assertions {
+            assertion_calls += assertions;
+            rewritten.insert(file.as_str());
+        }
         exclusions.extend(output.excluded_statements);
         if !output.mutants.is_empty() {
             mutants.insert(file.clone(), output.mutants);
@@ -2457,11 +2476,16 @@ pub fn prepare_javascript_frontend(
     // The test files too, each on its own; a file's authored copy is kept
     // once, so one already kept as a source is not written again.
     let kept = &authored;
-    let instrumented = crate::threads::parallel_map(&project.source_scope.entries, |entry| {
+    let as_written = project
+        .source_scope
+        .entries
+        .iter()
+        .filter(|entry| !rewritten.contains(entry.file.as_str()))
+        .collect::<Vec<_>>();
+    let instrumented = crate::threads::parallel_map(&as_written, |entry| {
         track_assertions(workspace, project, kept, entry)
     });
-    let mut assertion_calls = 0;
-    for (entry, instrumented) in project.source_scope.entries.iter().zip(instrumented) {
+    for (entry, instrumented) in as_written.into_iter().zip(instrumented) {
         if let Some(assertions) = instrumented? {
             authored.insert(entry.file.clone());
             assertion_calls += assertions;
@@ -3133,6 +3157,70 @@ for (const x of [1]) { break; }\n";
                 ends_after(typed, "return x; }", 0),
                 ends_after(typed, "\n  return 0;\n", 0)
             ])
+        );
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    /// A source that asserts is one copy with one map, the author's file's,
+    /// and one loader: its assertions were a second pass over the written
+    /// copy, whose map of the instrumented text won. One whose edits cannot
+    /// be laid in runs as written.
+    #[test]
+    fn a_source_that_asserts_keeps_its_one_map() {
+        let source = "import assert from 'node:assert';\nexport function check(value) {\n  assert(value > 2);\n  return value;\n}\n";
+        let fixture = || {
+            let (source_root, workspace, _) = frontend_fixture();
+            for root in [&source_root, &workspace] {
+                fs::write(root.join("src/check.mjs"), source).unwrap();
+            }
+            let project = discover_coverage_project(
+                &source_root,
+                &BTreeMap::new(),
+                &["node".into(), "--test".into()],
+            )
+            .unwrap();
+            (source_root, workspace, project)
+        };
+        let (source_root, workspace, project) = fixture();
+        let prepared =
+            prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        // The test's own assertion, and the source's.
+        assert_eq!(prepared.assertion_calls, 2);
+        let code = fs::read_to_string(workspace.join("src/check.mjs")).unwrap();
+        for once in [
+            "sourceMappingURL",
+            crate::js_instrumenter::RUNTIME_LOADER_START,
+            "(\"node:assert.ok\", \"src/check.mjs:3:3\", ",
+        ] {
+            assert_eq!(code.matches(once).count(), 1, "{once} in {code}");
+        }
+        let layout = checked_layout(&workspace, "src/check.mjs");
+        assert_eq!(layout["x_supercovReplaced"], serde_json::json!([]));
+        assert_eq!(
+            fs::read_to_string(workspace.join(AUTHORED_DIRECTORY).join("src/check.mjs")).unwrap(),
+            source
+        );
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
+
+        let (source_root, workspace, project) = fixture();
+        let prepared = crate::fault::during("text-edits", || {
+            prepare_javascript_frontend(&workspace, &project, "collector", "cache")
+        })
+        .unwrap();
+        assert!(
+            prepared
+                .manifest
+                .limitations
+                .iter()
+                .any(|limitation| limitation.id == "javascript-file-not-parsed#src/check.mjs"),
+            "{:?}",
+            prepared.manifest.limitations
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("src/check.mjs")).unwrap(),
+            source
         );
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(workspace);
