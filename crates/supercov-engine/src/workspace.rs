@@ -6167,11 +6167,10 @@ mod tests {
             Err(WorkspaceError::MissingLock)
         ));
         fs::remove_dir_all(workspace_container(&root)).unwrap();
-        fs::write(workspace_container(&root), "a file").unwrap();
-        assert!(matches!(
-            WorkspaceRepository::start(&root, &lock).map(drop),
-            Err(WorkspaceError::UnsafePath(_))
-        ));
+        let homeless = crate::fault::during("fs.create_dir_all", || {
+            WorkspaceRepository::start(&root, &lock).map(drop)
+        });
+        assert!(matches!(homeless, Err(WorkspaceError::Io { .. })));
         lock.release().unwrap();
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
