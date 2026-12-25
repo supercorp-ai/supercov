@@ -444,17 +444,14 @@ pub fn isolated_workspace_path(root: &Path, run_id: &str) -> Result<PathBuf, Wor
 /// directory under the repository's `.git/worktrees`. A submodule's names one
 /// under `.git/modules`, and is part of the project.
 fn linked_worktree(path: &Path) -> bool {
-    let git = path.join(".git");
-    // Most directories have none: only those that do are read.
-    git.is_file()
-        && fs::read_to_string(git).is_ok_and(|text| {
-            text.strip_prefix("gitdir:").is_some_and(|gitdir| {
-                Path::new(gitdir.trim())
-                    .parent()
-                    .and_then(Path::file_name)
-                    .is_some_and(|parent| parent == "worktrees")
-            })
+    fs::read_to_string(path.join(".git")).is_ok_and(|text| {
+        text.strip_prefix("gitdir:").is_some_and(|gitdir| {
+            Path::new(gitdir.trim())
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|parent| parent == "worktrees")
         })
+    })
 }
 
 pub(crate) fn owned_workspace_path(path: &Path) -> bool {
@@ -1114,7 +1111,9 @@ fn link_own_packages(
     packages.iter().try_for_each(|package| {
         let to = workspace.join("node_modules").join(&package.link);
         let copy = workspace.join(&package.local);
-        if fs::symlink_metadata(&copy).is_ok() || has_yet_to_come(&copy) {
+        // Its directories and links are there. A file is copied beside this.
+        let there = fs::symlink_metadata(&copy).is_ok_and(|copy| !copy.is_file());
+        if there || has_yet_to_come(&copy) {
             // fault-site: workspace.link-own-packages.create-link
             create_link(&pathdiff(&to, &copy), &to, true)
         } else {
@@ -2679,8 +2678,8 @@ fn make_repository(root: &Path, at: &Path) -> Result<(), String> {
     let write = |file: &str, contents: &[u8]| {
         let path = own.join(file);
         repository_step(|| {
-            std::fs::create_dir_all(path.parent().expect("a file of the repository"))?;
-            std::fs::write(&path, contents)
+            std::fs::create_dir_all(path.parent().expect("a file of the repository"))
+                .and_then(|()| std::fs::write(&path, contents))
         })
     };
     let head = head?;
@@ -2746,9 +2745,11 @@ fn make_repository(root: &Path, at: &Path) -> Result<(), String> {
     }
     for (name, addresses) in addresses {
         config.push_str(&format!("[remote {}]\n", configured(name)));
-        for address in addresses {
-            config.push_str(&format!("\turl = {}\n", configured(address)));
-        }
+        config.extend(
+            addresses
+                .into_iter()
+                .map(|address| format!("\turl = {}\n", configured(address))),
+        );
         let fetched = format!("+refs/heads/*:refs/remotes/{name}/*");
         config.push_str(&format!("\tfetch = {}\n", configured(&fetched)));
     }
@@ -4095,6 +4096,22 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// The copy has no file where the project keeps what a build made, nor
+    /// where a package keeps its dependencies or Supercov its own.
+    #[test]
+    fn what_a_copy_has_no_file_of_is_told_by_its_path() {
+        for (local, left_out) in [
+            ("dist/index.js", true),
+            ("node_modules/left-pad/index.js", true),
+            ("packages/app/node_modules/left-pad/index.js", true),
+            ("packages/app/.supercov/index.js", true),
+            ("packages/app/dist/index.js", false),
+            ("src/index.js", false),
+        ] {
+            assert_eq!(is_left_out(Path::new(local)), left_out, "{local}");
+        }
+    }
+
     /// A dependency that is a file of the project's own links to its copy,
     /// though that is made later: beside the links, or by the caller.
     #[cfg(unix)]
@@ -4224,7 +4241,20 @@ mod tests {
             ),
             (&prepared_once, "fs.remove_dir_all", &cache[..], false),
             (&prepared_once, "fs.remove_file", &cached[..], false),
-            // Moving the reused artifact out of the last copy.
+            // The reused artifact looked at, the directory it goes to made,
+            // and it moved out of the last copy.
+            (
+                &prepared_once,
+                "fs.symlink_metadata#workspace.prepare-cached-workspace-with-operations.symlink-metadata",
+                &build[..],
+                false,
+            ),
+            (
+                &prepared_once,
+                "fs.create_dir_all#workspace.prepare-cached-workspace-with-operations.create-dir-all",
+                &build[..],
+                false,
+            ),
             (&prepared_once, "fs.rename", &build[..], false),
             (&nothing, "fs.create_dir_all", &[][..], true),
             (&prepared_once, "fs.rename", &[][..], true),
@@ -5162,7 +5192,8 @@ mod tests {
     /// What the copy leaves out or links instead of copying: a directory
     /// that is a Supercov workspace of its own, a virtual environment, an
     /// absolute link to a file of the project (made relative to the copy),
-    /// and a FIFO, which holds no source.
+    /// and a FIFO, which holds no source. A directory that only has what the
+    /// first two are named by is copied.
     #[test]
     #[cfg(unix)]
     fn the_copy_skips_workspaces_links_environments_and_relocates_absolute_links() {
@@ -5173,7 +5204,8 @@ mod tests {
         fs::write(owned.join("stale.js"), "x").unwrap();
         fs::create_dir_all(root.join(".venv/bin")).unwrap();
         fs::write(root.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
-        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("src/alike/pyvenv.cfg")).unwrap();
+        fs::write(root.join("src/alike").join(WORKSPACE_MARKER), "another's").unwrap();
         fs::write(root.join("src/real.js"), "export {};\n").unwrap();
         std::os::unix::fs::symlink(root.join("src/real.js"), root.join("src/alias.js")).unwrap();
         let fifo =
@@ -5183,6 +5215,8 @@ mod tests {
         let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
         let workspace = prepare_isolated_workspace(&root, "run", &lock).unwrap();
         assert!(fs::symlink_metadata(workspace.join("old-copy")).is_err());
+        assert!(workspace.join("src/alike/pyvenv.cfg").is_dir());
+        assert!(workspace.join("src/alike").join(WORKSPACE_MARKER).is_file());
         assert!(
             fs::symlink_metadata(workspace.join(".venv"))
                 .unwrap()
@@ -6223,6 +6257,15 @@ mod tests {
         ));
         fs::remove_file(&parent).unwrap();
         fs::create_dir_all(&parent).unwrap();
+        // Where no copy was ever made there is nothing to recover.
+        assert_eq!(
+            recover_cached_workspace(&root, &lock).unwrap(),
+            CacheRecoveryResult {
+                restored_previous: false,
+                removed_staging: 0,
+                removed_previous: 0,
+            }
+        );
         let previous = parent.join(format!("{}old", transaction_prefix(&root, "previous")));
         fs::write(&previous, "not a generation").unwrap();
         let result = recover_cached_workspace(&root, &lock).unwrap();

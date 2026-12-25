@@ -26,9 +26,6 @@ use std::{
 pub(crate) struct Asked {
     /// It is a source, to be measured.
     pub(crate) measured: bool,
-    /// It is in the source scope: where it runs as written, the assertions it
-    /// makes are tracked.
-    pub(crate) scoped: bool,
     /// TypeScript erases its imports that only types use.
     pub(crate) elides: bool,
     /// It is bundled, and can import the one browser runtime.
@@ -286,7 +283,6 @@ mod tests {
 
     const SOURCE: Asked = Asked {
         measured: true,
-        scoped: true,
         elides: false,
         bundled: false,
         switched: false,
@@ -397,7 +393,7 @@ mod tests {
         // An index that is whole, of bodies that are not there, or no index.
         for (index, reads) in [
             (
-                r#"{"key":"with","files":{"a":{"asked":{"measured":true,"scoped":true,"elides":false,"bundled":false,"switched":false},"assertions":0,"offset":9,"lengths":[1,0,0,0,0,0,0,0,18446744073709551615],"checksum":0}}}"#,
+                r#"{"key":"with","files":{"a":{"asked":{"measured":true,"elides":false,"bundled":false,"switched":false},"assertions":0,"offset":9,"lengths":[1,0,0,0,0,0,0,0,18446744073709551615],"checksum":0}}}"#,
                 true,
             ),
             ("[]", false),

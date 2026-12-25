@@ -1,0 +1,1 @@
+- **Java and Kotlin mutation testing on a busy machine.** A mutant that loops was sometimes said to have run past its time limit, and its JVM replaced, because its test got no processor in the moment it was to end.

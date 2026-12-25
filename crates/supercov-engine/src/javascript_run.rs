@@ -241,17 +241,20 @@ fn javascript_archive_entries(
             if !entry.contents.ends_with(b"\n") {
                 return Err(format!("{} does not end with a newline", entry.path));
             }
-            let mut start = 0;
-            for (index, end) in memchr::memchr_iter(b'\n', &entry.contents).enumerate() {
-                if start == end {
-                    return Err(format!(
-                        "{} contains a blank record at line {}",
-                        entry.path,
-                        index + 1
-                    ));
-                }
-                records.push((&entry.contents[start..end], &entry.path, Some(index + 1)));
+            let (before, mut start) = (records.len(), 0);
+            let ends = memchr::memchr_iter(b'\n', &entry.contents).enumerate();
+            records.extend(ends.map(|(index, end)| {
+                let record = &entry.contents[start..end];
                 start = end + 1;
+                (record, entry.path.as_str(), Some(index + 1))
+            }));
+            let mut lines = records[before..].iter();
+            if let Some(blank) = lines.position(|(record, ..)| record.is_empty()) {
+                return Err(format!(
+                    "{} contains a blank record at line {}",
+                    entry.path,
+                    blank + 1
+                ));
             }
         }
     }

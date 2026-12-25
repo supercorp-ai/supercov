@@ -1675,7 +1675,6 @@ impl<'a> JavascriptFrontend<'a> {
                 text,
                 asked: Asked {
                     measured,
-                    scoped: scope.contains(file),
                     elides: measured && is_typescript(relative) && imports.are_erased_in(file),
                     bundled: bundled.contains(file),
                     switched: measured && crate::js_instrumenter::is_switched(file),
@@ -1795,7 +1794,8 @@ impl<'a> JavascriptFrontend<'a> {
         if file.asked.measured {
             self.instrument(file, &mut making)?;
         }
-        if file.asked.scoped && making.runs_as_written() {
+        // The assertions of a file that runs as written are tracked.
+        if making.runs_as_written() {
             self.track_assertions(file, &mut making)?;
         }
         Ok(making.made(file.asked))
@@ -2059,7 +2059,7 @@ impl RuntimeFiles {
 
     fn write(at: &Path, collector_id: &str) -> Result<(), JavascriptFrontendError> {
         create_directory_all(at)?;
-        let files = RUNTIME_FILES
+        let mut files = RUNTIME_FILES
             .iter()
             .filter(|(name, _)| *name != PLAYWRIGHT_ADAPTER)
             .map(|(name, text)| {
@@ -2077,13 +2077,12 @@ impl RuntimeFiles {
                 (OWN_SCRIPT, Cow::Owned(own_script(collector_id))),
                 ("runtime.d.mts", Cow::Owned(runtime_declarations())),
             ]);
-        for (name, text) in files {
+        files.try_for_each(|(name, text)| {
             let path = at.join(name);
-            // fault-site: javascript-frontend.runtime-files.write
-            fs::write(&path, text.as_bytes()).map_err(|source| io_error(&path, source))?;
             count_written(text.len());
-        }
-        Ok(())
+            // fault-site: javascript-frontend.runtime-files.write
+            fs::write(&path, text.as_bytes()).map_err(|source| io_error(&path, source))
+        })
     }
 
     /// Waits for them and puts them in `workspace`: where they are.
@@ -2318,13 +2317,15 @@ impl Placing<'_> {
         count_written(self.contents.len());
         // One that takes no other time keeps that of the run.
         let _ = self.at.map(|at| file.set_modified(at));
-        Ok(self.of.and_then(|placed| {
-            let written = file.metadata().ok()?;
+        let placed = self.of.map(|placed| (placed, file.metadata()));
+        let placed = placed.and_then(|(placed, written)| Some(placed).zip(written.ok()));
+        Ok(placed.and_then(|(placed, written)| {
             // The process's umask may have taken some of them.
             let permissions = placed.like.permissions();
             let _ =
                 (written.permissions() != permissions).then(|| file.set_permissions(permissions));
-            Some((placed.file.to_owned(), written.modified().ok()?))
+            let at = written.modified().ok();
+            at.map(|at| (placed.file.to_owned(), at))
         }))
     }
 }
@@ -2771,7 +2772,7 @@ mod tests {
     /// wrote is, unless it is gone by then, and a file that is not UTF-8 has
     /// no text to read. A source without a text ends the run, and so does one
     /// the project no longer has once it is copied; any other file is left to
-    /// its runner as it is.
+    /// its runner as it is. A file the copy leaves out is not in it.
     #[test]
     fn a_file_without_a_text_ends_the_run_only_where_it_is_measured() {
         let (source_root, workspace, mut project) = frontend_fixture();
@@ -2792,12 +2793,15 @@ mod tests {
                 std::fs::write(root.join(file), contents).unwrap();
             }
         }
+        std::fs::create_dir(source_root.join("target")).unwrap();
+        std::fs::write(source_root.join("target/old.test.mjs"), built).unwrap();
         let entries = &mut project.source_scope.entries;
         entries.push(entry(
             "public/app-1a2b3c4d.js",
             crate::source_discovery::BUILT_ASSET_REASON,
         ));
         entries.push(entry("test/latin.test.mjs", "test or fixture source"));
+        entries.push(entry("target/old.test.mjs", "test or fixture source"));
         entries.push(entry(
             "public/app-5e6f7a8b.js",
             crate::source_discovery::BUILT_ASSET_REASON,
@@ -2818,6 +2822,7 @@ mod tests {
             latin
         );
         assert!(!workspace.join("public/app-5e6f7a8b.js").exists());
+        assert!(!workspace.join("target").exists());
         std::fs::write(source_root.join("src/example.mjs"), latin).unwrap();
         let error = prepare_javascript_frontend(&workspace, &project).unwrap_err();
         assert!(
@@ -2834,19 +2839,31 @@ mod tests {
             .iter()
             .map(|entry| (entry.file.clone(), String::new()))
             .collect();
-        let frontend = JavascriptFrontend::of(&project, &texts, "collector").unwrap();
-        let made = frontend.make(None).unwrap();
-        let copy = TimedCopy {
-            workspace: workspace.clone(),
-            newest: UNIX_EPOCH,
-            left_out: BTreeMap::new(),
+        let placed = |left_out: &[&str]| {
+            let _ = std::fs::remove_dir_all(workspace.join(".supercov"));
+            let frontend = JavascriptFrontend::of(&project, &texts, "collector").unwrap();
+            let left_out = left_out.iter().map(|file| {
+                std::fs::remove_file(workspace.join(file)).unwrap();
+                let like = std::fs::symlink_metadata(source_root.join(file)).unwrap();
+                ((*file).to_owned(), like)
+            });
+            let copy = TimedCopy {
+                workspace: workspace.clone(),
+                newest: UNIX_EPOCH,
+                left_out: left_out.collect(),
+            };
+            let made = frontend.make(None).unwrap();
+            made.place(&copy, runtime_beside(&workspace))
         };
-        let error = made.place(&copy, runtime_beside(&workspace));
-        let error = error.unwrap_err().to_string().replace('\\', "/");
+        let error = placed(&[]).unwrap_err().to_string().replace('\\', "/");
         assert!(
             error.contains("/src/example.mjs: entity not found"),
             "{error}"
         );
+        placed(&["src/example.mjs"]).unwrap();
+        assert!(workspace.join("src/example.mjs").is_file());
+        let test = |root: &Path| std::fs::read(root.join("test/example.test.mjs")).unwrap();
+        assert_eq!(test(&workspace), test(&source_root));
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(workspace);
     }
@@ -3073,13 +3090,13 @@ mod tests {
                 }
             }
             // The copy has none where a build writes.
-            fs::create_dir_all(source_root.join("build")).unwrap();
-            fs::write(source_root.join("build/bunfig.toml"), configs[0].1).unwrap();
+            fs::create_dir_all(source_root.join("target")).unwrap();
+            fs::write(source_root.join("target/bunfig.toml"), configs[0].1).unwrap();
             (source_root, workspace, project)
         };
         let (source_root, workspace, project) = fixture();
         prepare_javascript_frontend(&workspace, &project).unwrap();
-        assert!(!workspace.join("build/bunfig.toml").exists());
+        assert!(!workspace.join("target").exists());
         let adapter = workspace.join(RUNTIME_DIRECTORY).join("bunTest.mjs");
         let adapter = adapter.to_string_lossy().into_owned();
         let preloads = |file: &str, table: Option<&str>| {

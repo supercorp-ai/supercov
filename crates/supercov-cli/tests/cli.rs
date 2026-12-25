@@ -24260,6 +24260,22 @@ fn a_test_file_whose_assertions_cannot_be_read_runs_unattributed() {
         .succeeds();
 }
 
+/// A source that is not UTF-8 cannot be measured: the run ends before the
+/// tests, and says which it is.
+#[test]
+fn a_source_that_is_not_utf8_ends_the_run_by_its_name() {
+    let project = Project::cart("source-not-utf8");
+    std::fs::write(
+        project.root.join("src/latin.js"),
+        b"export const name = \"caf\xe9\";\n",
+    )
+    .unwrap();
+    contains_all(
+        &project.supercov(&["--", "node", "--test"]).exits(1),
+        &["latin.js: stream did not contain valid UTF-8"],
+    );
+}
+
 /// A file keeps the permissions it has in the project: a test that starts a
 /// measured script by its name could not, since its copy could not be run.
 #[cfg(unix)]

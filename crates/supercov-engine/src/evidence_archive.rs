@@ -292,10 +292,9 @@ impl<W: Write> Write for FaultingWriter<W> {
             }
             None => buffer.len(),
         };
-        let written = self.inner.write(&buffer[..allowed])?;
+        let written = self.inner.write(&buffer[..allowed]);
         // A count of bytes written is far below what a u64 holds.
-        self.written += written as u64;
-        Ok(written)
+        written.inspect(|written| self.written += *written as u64)
     }
 
     fn flush(&mut self) -> io::Result<()> {

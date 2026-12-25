@@ -1631,6 +1631,10 @@ mod tests {
             "tests/b.spec.ts".into(),
             "import { lastTest as test } from '@acme/kit'",
         ));
+        files.push((
+            "__tests__/deep/unit.ts".into(),
+            "import { test } from '@acme/unit'",
+        ));
         for n in 0..60 {
             files.push((
                 format!("__tests__/u{n:02}.ts"),
@@ -1654,6 +1658,7 @@ mod tests {
         let scripts = BTreeSet::from(["start".to_owned()]);
         for (file, text) in [
             ("__tests__/u30.ts", "require('../dist/index.js')"),
+            ("__tests__/deep/unit.ts", "require('../../dist/index.js')"),
             ("tests/results/r30.ts", "import('../../out/index.js')"),
             ("tests/a10.spec.ts", "spawn('yarn', ['start'])"),
             ("tests/a10.spec.ts", "import '../\\u0064ist/index.js'"),
@@ -1675,8 +1680,9 @@ mod tests {
 
     /// The suite is read past everything that is not a test of its own --
     /// hidden folders, installed packages, links, files that are not text or
-    /// do not parse, and loads and launches by a name only known at run time
-    /// -- and a Jest started as `jest.cmd` still reads source directly.
+    /// do not parse, loads and launches by a name only known at run time, and
+    /// those of anything but a build's output or a script that runs it -- and
+    /// a Jest started as `jest.cmd` still reads source directly.
     #[test]
     fn a_suite_with_nothing_compiled_runs_source_directly_whatever_else_it_holds() {
         let root = project(
@@ -1684,7 +1690,7 @@ mod tests {
             &[
                 (
                     "package.json",
-                    r#"{"scripts":{"build":"tsc","test":"node_modules/.bin/jest.cmd"}}"#,
+                    r#"{"scripts":{"build":"tsc","start":"node dist/index.js","test":"node_modules/.bin/jest.cmd"}}"#,
                 ),
                 ("src/index.ts", "export const ready = true"),
                 ("test/.cache/old.test.js", "require('../dist/index.js')"),
@@ -1694,11 +1700,11 @@ mod tests {
                 ),
                 (
                     "test/dynamic.test.js",
-                    "const name = './x';\nrequire(name);\nimport(name);\nimport('./fixtures/y.js');\n",
+                    "const name = './x';\nrequire(name);\nimport(name);\nimport('./fixtures/y.js');\nimport('/dist/index.js');\n",
                 ),
                 (
                     "test/launch.test.js",
-                    "import { spawn } from 'node:child_process';\nconst program = 'npm';\nspawn(program, ['run', 'start']);\nspawn('node', ['dist/index.js']);\n",
+                    "import * as processes from 'node:child_process';\nconst { spawn } = processes;\nconst program = 'npm';\nspawn(program, ['run', 'start']);\nspawn('node', ['dist/index.js']);\nprocesses.spawn('npm', ['test']);\n(() => spawn)()('npm', ['start']);\n",
                 ),
                 ("test/broken.test.js", "const = ;\n"),
             ],

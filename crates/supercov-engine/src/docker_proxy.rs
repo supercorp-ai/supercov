@@ -121,12 +121,16 @@ fn context_host(environment: &BTreeMap<String, String>) -> Option<String> {
     if !crate::process_supervision::is_program_with("docker", Path::new("."), path) {
         return None;
     }
-    let directory = given(environment, "DOCKER_CONFIG")
-        .map(PathBuf::from)
-        .or_else(|| {
+    let directory = given(environment, "DOCKER_CONFIG").map_or_else(
+        || {
+            // No home known, the command looks where it is started.
             let home = given(environment, "HOME").map(PathBuf::from);
-            Some(home.or_else(std::env::home_dir)?.join(".docker"))
-        })?;
+            home.or_else(std::env::home_dir)
+                .unwrap_or_default()
+                .join(".docker")
+        },
+        PathBuf::from,
+    );
     let read = |path: PathBuf| -> Option<Value> {
         // fault-site: docker-proxy.context-host.read
         serde_json::from_slice(&fs::read(path).ok()?).ok()

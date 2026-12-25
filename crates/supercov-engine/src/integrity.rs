@@ -2021,15 +2021,41 @@ mod tests {
     #[test]
     fn a_directory_of_tests_that_is_a_repository_holds_the_tests_alone() {
         let (root, shim) = fixture();
-        write(&root, "tests/helper.ts", "export const help = 1");
+        write(&root, "tests/unit/helper.ts", "export const help = 1");
         let plain = integrity(&root, &shim, &BTreeMap::new());
         write(&root, "tests/.git", "gitdir: /unrelated/repository");
         write(&root, "tests/package.json", "{}");
         write(&root, "tests/tsconfig.json", "{}");
+        write(&root, "tests/unit/package.json", "{}");
         write(&root, "tests/notes.txt", "no source");
         let own = integrity(&root, &shim, &BTreeMap::new());
         assert_eq!(plain.fingerprint, own.fingerprint);
         assert_eq!(own.fingerprint.test_files, 2);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(shim).unwrap();
+    }
+
+    /// A project without a file is fingerprinted as that, and one that cannot
+    /// be looked through is not.
+    #[test]
+    fn a_project_without_files_has_a_fingerprint_of_none() {
+        let (root, shim) = (directory("nothing"), directory("shim"));
+        write(&shim, "instrumenter.js", "instrument");
+        write(&shim, "runtime.mjs", "runtime");
+        let project = crate::project_discovery::discover_coverage_project_of_any_size(
+            &root,
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        let made = || create_run_integrity(&root, &project, &frontend(&shim));
+        let fingerprint = made().unwrap().fingerprint;
+        assert_eq!((fingerprint.source_files, fingerprint.test_files), (0, 0));
+        let failed = crate::fault::during("fs.read_dir#integrity.walk-files", made);
+        assert!(
+            matches!(&failed, Err(IntegrityError::Io { path, .. }) if *path == root),
+            "{failed:?}"
+        );
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(shim).unwrap();
     }
