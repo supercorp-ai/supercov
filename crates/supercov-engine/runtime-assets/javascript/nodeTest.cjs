@@ -24,6 +24,11 @@ function callbackIndex(args) {
             return index;
     return -1;
 }
+// By this one's name `tellsAll` (runnerEvidence.cjs) knows the frame below a
+// test's or a suite's.
+function callBody(callback, receiver, args) {
+    return Reflect.apply(callback, receiver, args);
+}
 function testName(args, callback) {
     return typeof args[0] === "string" ? args[0] : callback.name || "anonymous test";
 }
@@ -173,7 +178,7 @@ function wrappedSuite(original, mark) {
             around.goesOn = true;
         const next = [...args];
         next[index] = function supercovNodeSuiteCallback(...callbackArgs) {
-            return suites.run(suite, () => Reflect.apply(callback, this, callbackArgs));
+            return suites.run(suite, () => callBody(callback, this, callbackArgs));
         };
         // node:test reports a suite at its direct caller, as it does a test.
         const registration = registrationAt(caller);
@@ -419,9 +424,9 @@ function wrappedRegistration(original, ofContext = false, forcedStatus = undefin
                         finishBody();
                         done?.(error);
                     };
-                    return withStackRoom(() => withCoverageCarrier({ version: 1, scope }, () => Reflect.apply(callback, context, [context, callbackDone])));
+                    return withStackRoom(() => withCoverageCarrier({ version: 1, scope }, () => callBody(callback, context, [context, callbackDone])));
                 }
-                const result = withStackRoom(() => withCoverageCarrier({ version: 1, scope }, () => Reflect.apply(callback, context, [context])));
+                const result = withStackRoom(() => withCoverageCarrier({ version: 1, scope }, () => callBody(callback, context, [context])));
                 if (result && typeof result.then === "function")
                     return Promise.resolve(result).then((value) => {
                         finishBody();

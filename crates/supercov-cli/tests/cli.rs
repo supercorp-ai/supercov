@@ -9738,6 +9738,76 @@ test('value', () => assert.equal(read(), Number(process.env.VALUE)));
     check("5");
 }
 
+/// The code V8 compiled of Supercov's own files is kept beside Node's cache:
+/// of the first three processes of a kind, each adding what it ran, for each
+/// version of the files. A file that is not whole, or another version's, is
+/// made anew, and what a run records does not depend on it.
+#[cfg(unix)]
+#[test]
+fn what_processes_compile_of_supercov_is_kept_for_the_next_ones() {
+    let project = Project::cart("own-code");
+    project.write(
+        "test/program.test.js",
+        r#"import { execFileSync } from "node:child_process";
+import { test } from "node:test";
+test("starts a program", () => {
+  execFileSync(process.execPath, ["src/cart.js"]);
+});
+"#,
+    );
+    let run = || {
+        project.supercov(&["--", "node", "--test"]).succeeds();
+        let lines = project
+            .supercov(&["runs", "latest", "file", "src/cart.js", "--json"])
+            .json();
+        let mut kept = std::collections::BTreeMap::new();
+        for version in std::fs::read_dir(project.root.join(".supercov/workspaces/node-compile"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+        {
+            for entry in std::fs::read_dir(version).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                if name.starts_with("supercov-") {
+                    kept.insert(name, path);
+                }
+            }
+        }
+        (lines["data"].clone(), kept)
+    };
+    let (recorded, kept) = run();
+    let names = ["supercov-main", "supercov-program", "supercov-test"];
+    assert_eq!(kept.keys().collect::<Vec<_>>(), names);
+    // Two test files a run, one program and `node --test` itself.
+    let generation = |path: &std::path::PathBuf| std::fs::read(path).unwrap()[64];
+    for name in names {
+        assert!((1..=2).contains(&generation(&kept[name])), "{name}");
+    }
+    for _ in 0..2 {
+        assert_eq!(run().0, recorded);
+    }
+    let settled = names.map(|name| std::fs::read(&kept[name]).unwrap());
+    assert!(settled.iter().all(|code| code[64] == 3));
+    assert_eq!(run().0, recorded);
+    assert_eq!(
+        names.map(|name| std::fs::read(&kept[name]).unwrap()),
+        settled
+    );
+    // Another version's, one cut short and one whose V8 is another.
+    let mut other = settled[0].clone();
+    other[0] ^= 1;
+    std::fs::write(&kept[names[0]], other).unwrap();
+    std::fs::write(&kept[names[1]], &settled[1][..100]).unwrap();
+    let mut flags = settled[2].clone();
+    flags[72 + 4] ^= 1;
+    std::fs::write(&kept[names[2]], flags).unwrap();
+    assert_eq!(run().0, recorded);
+    for name in names {
+        assert!((1..=2).contains(&generation(&kept[name])), "{name}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn node_compile_cache_is_disposable_and_private_to_the_first_copy() {

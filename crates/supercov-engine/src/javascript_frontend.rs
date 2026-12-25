@@ -50,9 +50,11 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "atomic.cjs",
     "authoredView.cjs",
     "ava.mjs",
+    "beforeProgram.cjs",
     "bootstrap.cjs",
     "bunTest.mjs",
     "capability.mjs",
+    "childProcesses.cjs",
     "coverageTools.cjs",
     "diagnostics.cjs",
     "failureOutput.cjs",
@@ -453,6 +455,7 @@ fn frontend_artifact_paths(
     let mut artifacts = vec![
         ".supercov/node_modules/package.json".to_owned(),
         ".supercov/node_modules/runtime.d.mts".to_owned(),
+        format!(".supercov/node_modules/{OWN_SCRIPT}"),
         ".supercov/playwright.config.mjs".to_owned(),
         ".supercov/vitest.config.mjs".to_owned(),
         ".supercov/vitestCommands.mjs".to_owned(),
@@ -985,6 +988,58 @@ fn inline_instrumentation_map(
     ))
 }
 
+/// The files a Node process may load of Supercov, as one script whose code
+/// V8 gives and takes back (`v8CoverageHook.cjs`): an object of functions by
+/// name, each what Node makes of a CommonJS file.
+const OWN_SCRIPT: &str = "own.cjs";
+/// CommonJS files that are loaded some other way: by Node, by an instrumented
+/// file, by Jest in its own module system, on their own for V8's coverage, or
+/// as a program.
+const NOT_IN_OWN_SCRIPT: &[&str] = &[
+    "bootstrap.cjs",
+    "jest.cjs",
+    "jestRuntime.cjs",
+    "jestTransform.cjs",
+    "strongWasmOut.cjs",
+    "v8Coverage.cjs",
+    "v8CoverageHook.cjs",
+];
+
+fn own_script(collector_id: &str) -> String {
+    let mut script = "({\n".to_owned();
+    for (name, bytes) in RUNTIME_FILES {
+        if (!name.ends_with(".cjs") && *name != "runtime.mjs") || NOT_IN_OWN_SCRIPT.contains(name) {
+            continue;
+        }
+        let text = String::from_utf8(strip_source_map_reference(bytes.to_vec()))
+            .expect("an embedded runtime file is UTF-8");
+        script.push_str(&format!(
+            "\"./{name}\": function (exports, require, module, __filename, __dirname) {{ "
+        ));
+        // The runtime is an ES module for browsers; here it is made what
+        // `part` (processStart.cjs) makes of it, but for its collector, which
+        // differs between runs of one text.
+        if let Some((body, exports)) = text.rsplit_once("\nexport {") {
+            script.push_str("\"use strict\";");
+            script.push_str(&body.replacen(
+                &format!("\"{RUNTIME_INSTANCE_MARKER}\""),
+                "module.instance",
+                1,
+            ));
+            script.push_str("\nmodule.exports = {");
+            script.push_str(exports);
+        } else {
+            script.push_str(&text);
+        }
+        script.push_str("\n},\n");
+    }
+    script.push_str("})\n");
+    format!(
+        "/*{:x} {collector_id}*/ {script}",
+        Sha256::digest(script.as_bytes())
+    )
+}
+
 /// Target-language shims are embedded in the Rust engine. Keeping a trailing
 /// source-map directive would make Node and browser tooling look for source
 /// maps that intentionally are not part of the runtime distribution.
@@ -1025,6 +1080,10 @@ fn copy_runtime(generated: &Path, collector_id: &str) -> Result<(), JavascriptFr
             atomic_write(&destination, &bytes)
         }
     })?;
+    atomic_write(
+        &generated.join(OWN_SCRIPT),
+        own_script(collector_id).as_bytes(),
+    )?;
     atomic_write(
         &generated.join("runtime.d.mts"),
         runtime_declarations().as_bytes(),
@@ -2797,9 +2856,10 @@ mod tests {
             "fs.read_dir#integrity.walk-files",
             "fs.read_to_string#javascript-frontend.configure-bun-preloads",
             "javascript-source-path#javascript-frontend.write-authored",
-            // Package and types, two Playwright adapters, two configurations
-            // and the bunfig's authored copy precede its rewrite's.
-            &format!("fs.rename@{}", RUNTIME_FILES.len() + 8),
+            // Package, script and types, two Playwright adapters, two
+            // configurations and the bunfig's authored copy precede its
+            // rewrite's.
+            &format!("fs.rename@{}", RUNTIME_FILES.len() + 9),
         ] {
             let (source_root, workspace, project) = fixture();
             let prepared = crate::fault::during(fault, || prepare_and_reload(&workspace, &project));
@@ -2819,10 +2879,11 @@ mod tests {
         let (source_root, workspace, project) = frontend_fixture();
         let path = workspace.join("src/example.mjs");
         let original = fs::read(&path).unwrap();
-        // Package and types, two Playwright adapters, two configurations,
-        // the authored copy and the copy's layout precede the source's own
-        // atomic publication. The layout not written stops it too.
-        let layout = format!("fs.rename@{}", RUNTIME_FILES.len() + 8);
+        // Package, script and types, two Playwright adapters, two
+        // configurations, the authored copy and the copy's layout precede the
+        // source's own atomic publication. The layout not written stops it
+        // too.
+        let layout = format!("fs.rename@{}", RUNTIME_FILES.len() + 9);
         let prepared = crate::fault::during(&layout, || {
             prepare_javascript_frontend(&workspace, &project, "collector", "cache")
         });
@@ -2831,7 +2892,7 @@ mod tests {
                 if failed.ends_with(".supercov/node_modules/.layout/src/example.mjs.json")),
             "{prepared:?}"
         );
-        let fault = format!("fs.rename@{}", RUNTIME_FILES.len() + 9);
+        let fault = format!("fs.rename@{}", RUNTIME_FILES.len() + 10);
         let prepared = crate::fault::during(&fault, || {
             prepare_javascript_frontend(&workspace, &project, "collector", "cache")
         });
@@ -4329,6 +4390,30 @@ for (const x of [1]) { break; }\n";
                 .unwrap()
                 .contains(RUNTIME_INSTANCE_MARKER)
         );
+    }
+
+    /// The script is one text for every run, whose digest its first line has
+    /// beside the run's collector, and holds each file a process may load of
+    /// Supercov that is no program or preload.
+    #[test]
+    fn the_files_processes_load_are_one_script() {
+        let script = own_script("collector-1");
+        let (head, body) = script.split_once("*/ ").unwrap();
+        assert_eq!(
+            head,
+            format!("/*{:x} collector-1", Sha256::digest(body.as_bytes()))
+        );
+        assert!(own_script("collector-2").ends_with(&format!(" collector-2*/ {body}")));
+        assert!(!body.contains(&format!(
+            "runtimeInstanceToken = \"{RUNTIME_INSTANCE_MARKER}\""
+        )));
+        assert!(!body.contains("\nexport {") && !body.contains("sourceMappingURL=a"));
+        for (name, _) in RUNTIME_FILES {
+            let there = body.contains(&format!("\n\"./{name}\": function ("));
+            let wanted = *name == "runtime.mjs"
+                || (name.ends_with(".cjs") && !NOT_IN_OWN_SCRIPT.contains(name));
+            assert_eq!(there, wanted, "{name}");
+        }
     }
 
     /// The collector's id replaces the runtime's marker in either quote;

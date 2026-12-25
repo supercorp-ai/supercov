@@ -36,6 +36,8 @@ const [major, minor] = process.versions.node.split(".").map(Number);
 const FORMAT = major > 22 || (major === 22 && minor >= 7) ? ["commonjs"] : [];
 const parts = new Map();
 const RUNTIME = "./runtime.mjs";
+// The files as functions of one script whose code is kept (v8CoverageHook.cjs).
+const { own } = module;
 /**
  * One of the files beside this one, loaded once, past every hook of the
  * program's: a resolver, a `require` or a `fs` it replaced. Node's own module
@@ -56,14 +58,23 @@ function part(name) {
             module.filename = file;
             module.paths = [];
             module.require = requirePart;
-            let text = readFileSync(file, "utf8");
+            const compiled = own?.files[name];
+            let text;
+            if (compiled === undefined) {
+                text = readFileSync(file, "utf8");
+                if (name === RUNTIME)
+                    text = asCommonJs(text);
+            }
             if (name === RUNTIME)
-                text = asCommonJs(text);
+                module.instance = own?.instance;
             else
                 Module._cache[file] = module;
             parts.set(name, module);
             try {
-                Reflect.apply(compile, module, [text, file, ...FORMAT]);
+                if (compiled === undefined)
+                    Reflect.apply(compile, module, [text, file, ...FORMAT]);
+                else
+                    Reflect.apply(compiled, module.exports, [module.exports, requirePart, module, file, __dirname]);
             }
             catch (error) {
                 parts.delete(name);
@@ -71,6 +82,8 @@ function part(name) {
                 throw error;
             }
             module.loaded = true;
+            if (name === RUNTIME)
+                own?.keepAtExit();
         }
         else
             parts.set(name, module);
@@ -84,6 +97,9 @@ function asCommonJs(text) {
     const at = text.lastIndexOf("\nexport {");
     return `"use strict";${text.slice(0, at)}\nmodule.exports = {${text.slice(at + "\nexport {".length)}`;
 }
+// Node gives `import()` to the files it loads itself, and register.mjs, which
+// is one, lends its own: Supercov's ES modules, by their names here.
+const modules = { import: undefined };
 /** The runtime, where Node had to load it as the ES module it is. */
 function setRuntime(exports) {
     parts.set(RUNTIME, { exports });
@@ -500,8 +516,10 @@ module.exports = {
     makeDirectory,
     maps,
     measuredFiles,
+    modules,
     onBuiltin,
     openToAll,
+    own,
     ownCrypto,
     part,
     pathOf,
