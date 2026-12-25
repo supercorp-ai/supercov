@@ -9774,7 +9774,9 @@ test("starts a program", () => {
                 }
             }
         }
-        (lines["data"].clone(), kept)
+        let mut lines = lines["data"].clone();
+        lines.as_object_mut().unwrap().remove("run");
+        (lines, kept)
     };
     let (recorded, kept) = run();
     let names = ["supercov-main", "supercov-program", "supercov-test"];
@@ -23579,22 +23581,22 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
 #[test]
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
-        ("fs.rename@31", "nodeTypes.cjs"),
-        ("fs.rename@66", "vitestStrongSpawner.mjs"),
-        ("fs.rename@67", "runtime.d.mts"),
-        ("fs.rename@68", "playwright.mjs"),
-        ("fs.rename@70", "playwright.config.mjs"),
-        ("fs.rename@71", "vitest.config.mjs"),
-        ("fs.rename@73", ".layout/src/cart.js.json"),
-        ("fs.rename@75", "vitestCommands.mjs"),
+        ("fs.rename@33", "nodeTypes.cjs"),
+        ("fs.rename@68", "vitestStrongSpawner.mjs"),
+        ("fs.rename@70", "runtime.d.mts"),
+        ("fs.rename@71", "playwright.mjs"),
+        ("fs.rename@73", "playwright.config.mjs"),
+        ("fs.rename@74", "vitest.config.mjs"),
+        ("fs.rename@76", ".layout/src/cart.js.json"),
+        ("fs.rename@78", "vitestCommands.mjs"),
         ("fs.create_dir_all@12", ".authored/test"),
-        ("fs.rename@77", "test/cart.test.js"),
-        ("fs.rename@78", "authored-sources.json"),
-        ("fs.rename@79", "statement-exclusions.json"),
-        ("fs.rename@80", "mutants.json"),
-        ("fs.rename@81", "manifest.json"),
-        ("fs.rename@82", "instrumentation-complete"),
-        ("fs.rename@83", "injected fault at fs"),
+        ("fs.rename@80", "test/cart.test.js"),
+        ("fs.rename@81", "authored-sources.json"),
+        ("fs.rename@82", "statement-exclusions.json"),
+        ("fs.rename@83", "mutants.json"),
+        ("fs.rename@84", "manifest.json"),
+        ("fs.rename@85", "instrumentation-complete"),
+        ("fs.rename@86", "injected fault at fs"),
     ] {
         let project = Project::cart("js-copy-writes");
         project.write(".gitignore", "out/\nnode_modules/\n");
