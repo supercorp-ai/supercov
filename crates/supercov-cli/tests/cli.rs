@@ -9341,9 +9341,10 @@ fn node_test_keeps_local_events_in_the_result_and_a_childs_in_a_journal() {
         "src/twice.js",
         "export function twice(n) {\n  return n * 2;\n}\n",
     );
+    // Outside `test/`, where it would be a test file of its own.
     project.write(
-        "test/child.mjs",
-        "import { twice } from '../src/twice.js';\nconsole.log(twice(2));\n",
+        "child.mjs",
+        "import { twice } from './src/twice.js';\nconsole.log(twice(2));\n",
     );
     project.write(
         "test/sign.test.js",
@@ -9357,7 +9358,7 @@ test('positive', t => {
   assert.equal(sign(4), 1);
 });
 test('child', () => {
-  assert.equal(`${execFileSync(process.execPath, ['test/child.mjs'])}`, '4\n');
+  assert.equal(`${execFileSync(process.execPath, ['child.mjs'])}`, '4\n');
 });
 "#,
     );
