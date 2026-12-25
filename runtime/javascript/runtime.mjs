@@ -25,6 +25,7 @@ var __spreadProps = (a, b) => __spreadValues(a, b);
 // `globalThis.Buffer = undefined` to check it copes -- and the runtime runs
 // inside those tests; it must not fail where the application does not.
 var capturedBuffer = typeof Buffer === "undefined" ? void 0 : Buffer;
+var stringify = JSON.stringify;
 
 // dist/transport.js
 var COVERAGE_SCOPE_HEADER = "x-supercov-scope";
@@ -208,12 +209,14 @@ for (const name of [
 var runtimeInstanceToken = "__SUPERCOV_RUNTIME_INSTANCE__";
 var runtimeInstance = runtimeInstanceToken === "__SUPERCOV_RUNTIME_INSTANCE__" ? "application" : runtimeInstanceToken;
 var _a;
-var isBrowser = !(typeof process !== "undefined" && typeof ((_a = process.versions) == null ? void 0 : _a.node) === "string");
+// A page can hold a `process` that names a version of Node, which a bundler's
+// stand-in for it does. There is no file system behind that one, and what runs
+// there is read from the page like any page's.
+var isBrowser = !(typeof process !== "undefined" && typeof ((_a = process.versions) == null ? void 0 : _a.node) === "string" && getFs());
 var _a2;
 var testId = (_a2 = runtimeGlobal.__SUPERCOV_MCDC_TEST_ID__) != null ? _a2 : "unscoped";
 var storageKey = "__supercov_coverage_" + testId;
 var phaseStorageKey = "__supercov_phase";
-var pendingDefaults = /* @__PURE__ */ new Map();
 function vectorKey(vector) {
   let key = "";
   for (let index = 0; index < vector.values.length; index += 1) {
@@ -288,39 +291,49 @@ function createState() {
     // Per relational comparison site ("file:line:column"): the operand
     // relations seen -- lt, eq, gt, unordered (NaN), or other (objects that
     // are not Dates) -- that decide comparison mutants, beside the coverage.
-    // Each relation maps to the epoch a process writing records last wrote
-    // it in (0 where none did): see noteValue.
     comparisons: /* @__PURE__ */ new Map(),
-    // Per logical selection, outside a snapshot: each outcome's epoch, as
-    // for comparisons.
-    logicalEpochs: /* @__PURE__ */ new Map(),
     // The events already recorded, by phase: a hit by its id, anything else
     // by its type and what tells it apart (eventSeen).
     eventKeys: /* @__PURE__ */ new Map(),
-    serverBuffers: /* @__PURE__ */ new Map(),
-    // The records written for each attempt, by attempt (attemptKey): a hit's
-    // by its phase and then its id, any other by its serverRecordKey. One key
-    // joining them all was built and hashed for every record.
-    persistedServerRecords: /* @__PURE__ */ new Map(),
-    backgroundBuffers: /* @__PURE__ */ new Map(),
+    // The registered modules by key, and the numbers the next one's points
+    // and decisions begin at (moduleOf).
+    modules: /* @__PURE__ */ new Map(),
+    nextPoint: 0,
+    nextDecision: 0,
+    // What a process that writes records keeps instead of the above (see "The
+    // log"): the logs of the attempts that end here, by attempt; every other
+    // attempt's journal, by its file; each run's work of no attempt; which of
+    // those have something to write; and the log the running code records in.
+    buffers: /* @__PURE__ */ new Map(),
+    journals: /* @__PURE__ */ new Map(),
+    backgrounds: /* @__PURE__ */ new Map(),
+    pendingLogs: /* @__PURE__ */ new Set(),
+    logSerial: 0,
+    open: { epoch: Number.NaN, given: void 0, active: void 0, log: void 0, context: void 0, seen: void 0 },
+    // The probes a log describes rather than numbers (describedProbe): points
+    // by id, comparisons by site and outcome, and the vectors of a decision by
+    // its id.
+    pointsById: /* @__PURE__ */ new Map(),
+    outcomes: /* @__PURE__ */ new Map(),
+    vectors: /* @__PURE__ */ new Map(),
     backgroundWriters: /* @__PURE__ */ new Map(),
     backgroundShardSizes: /* @__PURE__ */ new Map(),
     backgroundDescriptors: /* @__PURE__ */ new Map(),
-    pendingBackgroundAppends: /* @__PURE__ */ new Map(),
     backgroundSequence: 0,
     runtimeSnapshots: false,
     assertionPhases: /* @__PURE__ */ new Map(),
-    // Each registered file, held weakly where the engine can: only the
-    // epochs' wrap below reads them, to clear what live files remember.
-    probeV2Files: /* @__PURE__ */ new Set(),
-    probeV2FilesSweepAt: 1024,
     // `e` is the epoch: every statement probe reads it by name, and a
     // minifier keeps a property's name, so it is one letter in every bundle.
     probeV2Clock: { e: Number.NaN, fast: false },
+    // Each context's epoch, by its key and by its object, and which giving out
+    // of them this is (renewEpochs).
     probeV2ContextEpochs: /* @__PURE__ */ new Map(),
+    probeV2ContextEpochCache: /* @__PURE__ */ new WeakMap(),
+    probeV2EpochGeneration: 0,
+    // What the async hook puts back when the callbacks it interrupted go on.
+    probeV2SavedEpochs: [],
     probeV2NextEpoch: 1,
     probeV2HookInstalled: false,
-    pendingServerAppends: /* @__PURE__ */ new Map(),
     createdEvidenceDirectories: /* @__PURE__ */ new Set(),
     serverFlushScheduled: false,
     serverExitHookInstalled: false,
@@ -399,48 +412,57 @@ function requestLifetime(request, response) {
     response.once(event, answer);
   return lifetime;
 }
+// By the phase its records have, which can be none though it carries one.
 function probeV2ContextKey(context) {
-  var _a8, _b;
-  const phase = (_a8 = context.phaseId) != null ? _a8 : "unscoped";
+  var _b;
+  const phase = currentPhaseId(context) || "unscoped";
   if (!context.scope) {
     const runId = typeof process !== "undefined" ? process.env["SUPERCOV_RUN_ID"] : void 0;
     return `background\0${(_b = runId != null ? runId : runtimeGlobal.__SUPERCOV_MCDC_TEST_ID__) != null ? _b : testId}\0${phase}`;
   }
   return `scope\0${attemptKey(context.scope)}\0${phase}`;
 }
-function activateProbeV2Key(key, force = false) {
-  let epoch = force ? void 0 : builtinMapGet.call(state.probeV2ContextEpochs, key);
+function activateProbeV2Key(key) {
+  let epoch = builtinMapGet.call(state.probeV2ContextEpochs, key);
   if (epoch === void 0) {
-    state.probeV2NextEpoch += 1;
-    if (state.probeV2NextEpoch >= 4294967295) {
-      state.probeV2NextEpoch = 1;
-      state.probeV2ContextEpochs.clear();
-      state.probeV2EpochGeneration = (state.probeV2EpochGeneration || 0) + 1;
-      for (const held of state.probeV2Files) {
-        const file = typeof held.deref === "function" ? held.deref() : held;
-        if (file === void 0)
-          continue;
-        file.hitEpochs.fill(0);
-        for (const vectors of file.decisionEpochs) {
-          if (vectors.size === void 0)
-            vectors.fill(0);
-          else
-            vectors.clear();
-        }
-      }
-      for (const slot of state.points.values())
-        slot.epoch = 0;
-      for (const outcomes of state.comparisons.values()) {
-        for (const outcome of outcomes.keys())
-          outcomes.set(outcome, 0);
-      }
-      state.logicalEpochs.clear();
-    }
-    epoch = state.probeV2NextEpoch;
+    epoch = nextProbeV2Epoch();
     builtinMapSet.call(state.probeV2ContextEpochs, key, epoch);
   }
   state.probeV2Clock.e = epoch;
   return epoch;
+}
+function activateNextProbeV2Epoch() {
+  const epoch = nextProbeV2Epoch();
+  state.probeV2Clock.e = epoch;
+  return epoch;
+}
+// A context can have another epoch from here on. One saved around the running
+// code may be of the test before, and is not put back: that code's next probe
+// works out its own.
+function renewEpochs() {
+  state.probeV2EpochGeneration += 1;
+  state.probeV2SavedEpochs.fill(Number.NaN);
+}
+function nextProbeV2Epoch() {
+  state.probeV2NextEpoch += 1;
+  if (state.probeV2NextEpoch >= 4294967295) {
+    state.probeV2NextEpoch = 1;
+    state.probeV2ContextEpochs.clear();
+    renewEpochs();
+    for (const module of state.modules.values()) {
+      module.hitEpochs.fill(0);
+      module.pointEpochs.fill(0);
+      module.vectorEpochs.fill(0);
+    }
+    for (const slot of state.points.values())
+      slot.epoch = 0;
+    for (const probes of [state.pointsById, ...state.outcomes.values(), ...state.vectors.values()]) {
+      for (const known of probes.values())
+        known.epoch = 0;
+    }
+    state.open.epoch = Number.NaN;
+  }
+  return state.probeV2NextEpoch;
 }
 // The async hook activates the current request's context before every
 // callback the server runs, and building its key and looking it up was most of
@@ -452,25 +474,41 @@ function activateProbeV2Key(key, force = false) {
 // first copy's, so the cache and its generation live on that state too: a
 // reset from another copy has to reach them.
 var emptyProbeV2Context = Object.freeze({});
-function activateProbeV2Context(context) {
-  // What a request left running after its answer is no request's: only its
-  // lifetime changes once the context is made, and is looked at first.
-  if (answered(context))
-    context = emptyProbeV2Context;
+// The context a probe's records are of, given the one its code runs in
+// (`openLog` tells them the same way). Code that carries no test or phase
+// is the active test's where there is one: a Playwright worker runs its tests
+// in turn and sets each active, and after an `await` a test's code was keyed
+// as no test's, so a line an earlier test of the worker had reached there was
+// that test's alone. Else a request that names no test is itself: the report
+// credits its work to the test running when it came, and a second request's
+// went unrecorded where the first had been. What a request left running after
+// its answer is no request's.
+function recordedContext(context) {
+  const over = answered(context);
+  if (!over && (context.scope || context.phaseId))
+    return context;
+  const scope = runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__;
+  if (scope) {
+    if (state.activeContext === void 0 || state.activeContext.scope !== scope)
+      state.activeContext = { scope };
+    return state.activeContext;
+  }
+  // A snapshot keeps an event once, whichever request it came from.
+  return over || context.request === void 0 || state.runtimeSnapshots ? emptyProbeV2Context : context;
+}
+function activateProbeV2Context(given) {
+  const context = recordedContext(given);
   // Work no request owns is keyed by the test running when it runs, which
   // changes under the same context: only a request's context keeps its epoch.
-  if (!context.scope)
+  if (!context.scope && context.request === void 0)
     return activateProbeV2Key(probeV2ContextKey(context));
-  if (state.probeV2ContextEpochCache === void 0) {
-    state.probeV2ContextEpochCache = /* @__PURE__ */ new WeakMap();
-    state.probeV2EpochGeneration = 0;
-  }
   const cached = builtinWeakMapGet.call(state.probeV2ContextEpochCache, context);
   if (cached !== void 0 && cached.generation === state.probeV2EpochGeneration) {
     state.probeV2Clock.e = cached.epoch;
     return cached.epoch;
   }
-  const epoch = activateProbeV2Key(probeV2ContextKey(context));
+  // A request that names no test is one object, and needs no key.
+  const epoch = context.scope ? activateProbeV2Key(probeV2ContextKey(context)) : activateNextProbeV2Epoch();
   builtinWeakMapSet.call(state.probeV2ContextEpochCache, context, { generation: state.probeV2EpochGeneration, epoch });
   return epoch;
 }
@@ -487,13 +525,33 @@ if (serverTiming) {
   } catch (e) {
   }
 }
-// The context the async hook leaves to a callback's first probe: the
-// request's store, or else the one the environment carries.
+// The context the running code is in: the request's store, or else the one
+// the environment carries.
+function runningContext() {
+  const stored = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore();
+  if (stored !== void 0)
+    return stored;
+  const carried = environmentRequestContext();
+  return carried !== void 0 ? carried : emptyProbeV2Context;
+}
+// What the async hook leaves to a callback's first probe.
 function resolveProbeV2Epoch() {
-  var _a8, _b;
   if (serverTiming)
     serverTiming.contextResolutions += 1;
-  return activateProbeV2Context((_b = (_a8 = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore()) != null ? _a8 : environmentRequestContext()) != null ? _b : emptyProbeV2Context);
+  return activateProbeV2Context(runningContext());
+}
+// The epoch of the context a probe runs in. The clock says it once a
+// callback's first probe has worked it out; while the clock is not fast it is
+// worked out for every probe, and the clock left as it was (below).
+function contextEpoch() {
+  const clock = state.probeV2Clock;
+  const epoch = clock.e;
+  if (!clock.fast) {
+    const worked = activateProbeV2Context(runningContext());
+    clock.e = epoch;
+    return worked;
+  }
+  return epoch === epoch ? epoch : resolveProbeV2Epoch();
 }
 // A statement probe trusts the clock's epoch with no check of `fast`: while
 // the clock is not fast -- no async hook keeps it -- its epoch is NaN wherever
@@ -509,11 +567,12 @@ function withProbeV2Context(context, callback) {
   if (!state.probeV2Clock.fast)
     return callback();
   const previous = state.probeV2Clock.e;
+  const generation = state.probeV2EpochGeneration;
   activateProbeV2Context(context);
   try {
     return callback();
   } finally {
-    state.probeV2Clock.e = previous;
+    state.probeV2Clock.e = generation === state.probeV2EpochGeneration ? previous : Number.NaN;
   }
 }
 // Where no async hook says that a callback begins, the epoch is worked out
@@ -525,6 +584,7 @@ function withProbeV2Context(context, callback) {
 function followStoredContext(storage) {
   const clock = state.probeV2Clock;
   let outside = clock.e;
+  let set = state.probeV2EpochGeneration;
   let known;
   let lifetime;
   let ended = false;
@@ -536,7 +596,7 @@ function followStoredContext(storage) {
     get() {
       const context = storage.getStore();
       if (context === void 0)
-        return outside;
+        return set === state.probeV2EpochGeneration ? outside : Number.NaN;
       if (context !== known || generation !== state.probeV2EpochGeneration || lifetime !== void 0 && lifetime.answered !== ended) {
         known = context;
         lifetime = context[REQUEST_LIFETIME];
@@ -547,8 +607,10 @@ function followStoredContext(storage) {
       return epoch;
     },
     set(value) {
-      if (storage.getStore() === void 0)
+      if (storage.getStore() === void 0) {
         outside = value;
+        set = state.probeV2EpochGeneration;
+      }
     }
   });
   state.probeV2HookInstalled = true;
@@ -568,7 +630,7 @@ function installProbeV2AsyncHook() {
     }
     if (!createHook)
       return;
-    const epochs = [];
+    const epochs = state.probeV2SavedEpochs;
     let called = false;
     createHook({
       // NaN, which no epoch equals: the callback's first probe works out
@@ -604,17 +666,10 @@ runtimeGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__ = (browserTestId, browserPhase
   state.probeV2Clock.fast = true;
   activateProbeV2Key(`browser\0${browserTestId}\0${browserPhaseId != null ? browserPhaseId : "unscoped"}`);
 };
-// A server can reach a cached vector in a later assertion or attempt.
-// Snapshots and journals own their data, so neither can change that vector.
-function copyDecisionVector(vector) {
-  return { values: vector.values.slice(), outcome: vector.outcome };
-}
 function decisionSnapshot() {
   return [...state.decisions.values()].map((decision) => ({
     id: decision.id,
-    vectors: isBrowser || state.runtimeSnapshots
-      ? [...decision.vectors.values()]
-      : Array.from(decision.vectors.values(), copyDecisionVector)
+    vectors: [...decision.vectors.values()]
   }));
 }
 function logicalSnapshot() {
@@ -626,7 +681,7 @@ function logicalSnapshot() {
 function comparisonSnapshot() {
   return [...state.comparisons.entries()].map(([id, outcomes]) => ({
     id,
-    outcomes: [...outcomes.keys()]
+    outcomes: [...outcomes]
   }));
 }
 function coverageSnapshot() {
@@ -760,11 +815,10 @@ function resetCoverage(testId2) {
   state.eventLog = emptyEventLog();
   state.logicals.clear();
   state.comparisons.clear();
-  state.logicalEpochs.clear();
   state.eventKeys.clear();
   state.probeV2ContextEpochs.clear();
-  state.probeV2EpochGeneration = (state.probeV2EpochGeneration || 0) + 1;
-  activateProbeV2Key(`reset\0${state.probeV2NextEpoch}`, true);
+  renewEpochs();
+  activateNextProbeV2Epoch();
   if (!state.probeV2Clock.fast)
     state.probeV2Clock.e = NaN;
   if (testId2)
@@ -1009,36 +1063,242 @@ function persistBrowser() {
 function attemptKey(scope) {
   return `${scope.runId}\0${scope.workerId}\0${scope.attemptId}`;
 }
-// Every writer says, before its first record, that it records the values
-// its comparisons, selections and probes see (`comparison` and `logical`
-// records): a writer that does not, a runtime older than them, leaves its
-// silence about values unread rather than read as "never seen".
-var valuesRecord = { type: "values" };
-// An attempt's file says its scope once per writing process: each line
-// without one is of the scope of the line before it in the same file. The
-// first is the writer's note that it records values.
-var scopedPathsWritten = /* @__PURE__ */ new Set();
-function serverLine(record, path) {
-  if (!path)
-    return JSON.stringify(record);
-  const { scope, ...line } = record;
-  if (scope && !scopedPathsWritten.has(path)) {
-    scopedPathsWritten.add(path);
-    return JSON.stringify(__spreadProps(__spreadValues({}, valuesRecord), { scope })) + "\n" + JSON.stringify(line);
+// The log
+//
+// A process whose tests are read from what it writes -- node:test, AVA, tap, a
+// server -- keeps what it reaches as numbers. A test reaches hundreds of
+// probes, each for the first time in its attempt: described one by one, by name
+// and in full, they were most of what recording a test cost, in the tests'
+// processes and in what those wrote.
+//
+// A log is one attempt's, or a run's work of no attempt. `ids` has a number for
+// each probe a context reached, once, in the order they were. Its lowest two
+// bits say what it is (coverage_report.rs reads them):
+//
+//   4 * point                                  the point's hit
+//   4 * (4 * point + outcome) + 1              what a selection there gave
+//   4 * (DECISION_KEYS * decision + key) + 2   a vector of the decision
+//   4 * index + 3                              one of the log's own `probes`
+//
+// `point` and `decision` count through the process's modules (moduleOf), and
+// `modules` lists those a log names: `[key, first point, points, first
+// decision, decisions]`. What no module numbers is described, in `probes`. When
+// and where the ids were reached is in `marks`, one for each change of either:
+// `[position, context, milliseconds]`, from which of the `ids` on, an index
+// into `contexts` (a phase, and the request of work no attempt names), and the
+// time since the mark before.
+const NARROW_DECISION = 6;
+// One more than the largest vectorOffsets key of a narrow decision.
+const DECISION_KEYS = 4 * 3 ** NARROW_DECISION;
+// An attempt that ends in this process keeps its log until then, and hands it
+// to its result. A journal's leaves with every turn.
+function newLog(runId, scope, location, journal) {
+  return startTables({
+    runId,
+    scope,
+    location,
+    journal,
+    // By phase; the background's of a request by the request's context first.
+    contextsByPhase: /* @__PURE__ */ new Map(),
+    contextsByRequest: scope === void 0 ? /* @__PURE__ */ new WeakMap() : void 0,
+    // What a process notes beside its work, as lines (noteServedAttempt).
+    notes: "",
+    // Which tables these are: a module, a probe or a context knows by it
+    // whether it is in them.
+    serial: 0,
+    modules: void 0,
+    probes: void 0,
+    contexts: void 0,
+    marks: void 0,
+    ids: void 0,
+    time: 0,
+    context: void 0
+  });
+}
+function startTables(log) {
+  log.serial = state.logSerial += 1;
+  log.modules = [];
+  log.probes = [];
+  log.contexts = [];
+  log.marks = [];
+  log.ids = [];
+  log.time = 0;
+  log.context = void 0;
+  return log;
+}
+// A module recorded in two logs by turns is listed at each turn.
+function tablesOf(log) {
+  return { modules: Array.from(new Set(log.modules)), probes: log.probes, contexts: log.contexts, marks: log.marks, ids: log.ids };
+}
+// A probe is recorded once in a context: a record in another context leaves
+// that one's epoch on it, and then it is recorded in the first again. What a
+// context has recorded is asked only where it can matter: a journal's contexts
+// always know (`seen`), as their ids have left, and one of an attempt's from
+// the first time it is returned to. Its records up to there are one stretch,
+// in which no other context's came between.
+// An attempt's work in no phase never asks where the report can find its phase
+// by the time, so each time counts. In a node:test test there is none to find:
+// outside its assertions no phase means just that (coverage_report.rs), and one
+// that checks its work in a loop would say all of it again after every check.
+function recordedIn(log, context) {
+  const seen = /* @__PURE__ */ new Set();
+  const end = log.context === context ? log.ids.length : context.end;
+  for (let position = context.start; position < end; position += 1) {
+    const id = log.ids[position];
+    builtinSetAdd.call(seen, id % 4 === 3 ? log.probes[(id - 3) / 4] : id);
   }
-  return JSON.stringify(line);
+  return seen;
 }
-function serverProbeKey(record) {
-  const suffix = record.type === "decision" ? `${record.id}:${vectorKey(record.vector)}` : record.outcome !== void 0 ? `${record.id}\0${record.outcome}` : record.id;
-  return `${record.type}:${suffix}`;
+// The log of the running code, and its context there. An epoch is one context's,
+// but for the phase a runner gives its process and the test it has active,
+// which `record` compares as well.
+function openLog(open, epoch) {
+  open.epoch = epoch;
+  open.given = runtimeGlobal.__SUPERCOV_PHASE_ID__;
+  open.active = runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__;
+  const carried = carriedRequestContext();
+  const phaseId = currentPhaseId(carried) || void 0;
+  const scope = carried ? carried.scope : open.active;
+  const log = open.log = scope ? attemptLog(scope) : backgroundLog(process.env["SUPERCOV_RUN_ID"]);
+  if (log === void 0)
+    return;
+  let contexts = log.contextsByPhase;
+  let request;
+  if (log.contextsByRequest !== void 0) {
+    // Work done while handling a request that named no test -- a webhook a
+    // mock server sends -- says so, with the request's number: the report
+    // credits it to the test running when it came, and a later request's work
+    // belongs to whichever test was running then.
+    const stored = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore();
+    if (stored && stored.request && !answered(stored)) {
+      request = stored.request;
+      contexts = builtinWeakMapGet.call(log.contextsByRequest, stored);
+      if (contexts === void 0) {
+        contexts = /* @__PURE__ */ new Map();
+        builtinWeakMapSet.call(log.contextsByRequest, stored, contexts);
+      }
+    }
+  }
+  let context = builtinMapGet.call(contexts, phaseId);
+  if (context === void 0) {
+    const described = {};
+    if (phaseId !== void 0)
+      described.phaseId = phaseId;
+    if (request !== void 0)
+      described.request = request;
+    const once = phaseId !== void 0 || scope === void 0 || String(scope.testId).startsWith("node:test:");
+    context = { described, log: 0, index: 0, start: 0, end: 0, once, seen: void 0 };
+    if (context.once && log.journal)
+      context.seen = /* @__PURE__ */ new Set();
+    builtinMapSet.call(contexts, phaseId, context);
+  } else if (context.once && context.seen === void 0) {
+    context.seen = recordedIn(log, context);
+  }
+  open.context = context;
+  open.seen = context.seen;
 }
-function serverRecordKey(record) {
-  var _a8;
-  // Each request that names no test keeps its own first hits: the report
-  // credits them to the test running when it came, and a later request's
-  // work belongs to whichever test was running then.
-  const request = record.request ? `request-${record.request}:` : "";
-  return `${request}${(_a8 = record.phaseId) != null ? _a8 : "unscoped"}:${serverProbeKey(record)}`;
+function attemptLog(scope) {
+  if (!scope.runId)
+    return void 0;
+  const buffered = builtinMapGet.call(state.buffers, cachedAttemptKey(scope));
+  if (buffered !== void 0)
+    return buffered;
+  const location = scopedEvidenceLocation(scope);
+  let log = builtinMapGet.call(state.journals, location.path);
+  if (log === void 0) {
+    log = newLog(scope.runId, scope, location, true);
+    builtinMapSet.call(state.journals, location.path, log);
+  }
+  return log;
+}
+function backgroundLog(runId) {
+  if (!runId)
+    return void 0;
+  let log = builtinMapGet.call(state.backgrounds, runId);
+  if (log === void 0) {
+    log = newLog(runId, void 0, void 0, true);
+    builtinMapSet.call(state.backgrounds, runId, log);
+  }
+  return log;
+}
+// Records what a probe saw in the context of `epoch`: `number` is a probe of
+// `module`, and `known` one that is described instead (describedProbe). Its
+// caller has seen that the probe was not the last recorded in this epoch.
+function record(epoch, module, number, known) {
+  const open = state.open;
+  if (open.epoch !== epoch || open.given !== runtimeGlobal.__SUPERCOV_PHASE_ID__ || open.active !== runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__)
+    openLog(open, epoch);
+  const log = open.log, seen = open.seen;
+  if (log === void 0)
+    return;
+  const name = known === void 0 ? number : known.probe;
+  if (seen !== void 0 && builtinSetHas.call(seen, name))
+    return;
+  const now = Date.now();
+  if (now !== log.time || open.context !== log.context)
+    markLog(log, open.context, now);
+  const listed = known === void 0 ? module : known;
+  if (listed.log !== log.serial) {
+    listed.log = log.serial;
+    if (known === void 0) {
+      log.modules[log.modules.length] = module.row;
+    } else {
+      known.index = log.probes.length;
+      log.probes[known.index] = known.probe;
+    }
+  }
+  log.ids[log.ids.length] = known === void 0 ? number : 4 * known.index + 3;
+  if (seen !== void 0)
+    builtinSetAdd.call(seen, name);
+}
+// What comes after is of `context`, at `now`.
+function markLog(log, context, now) {
+  if (log.journal) {
+    // Fail closed with the original context: after one transport failure the
+    // very next probe re-raises it synchronously.
+    if (state.serverTransportFailure)
+      throw state.serverTransportFailure;
+    if (log.ids.length >= 2048)
+      flushJournals();
+    if (log.ids.length === 0)
+      awaitFlush(log);
+  }
+  // A clock a test replaced can say anything.
+  const time = Number.isSafeInteger(Math.trunc(now)) ? Math.trunc(now) : log.time;
+  const position = log.ids.length;
+  if (context !== log.context) {
+    if (log.context !== void 0)
+      log.context.end = position;
+    if (context.log !== log.serial) {
+      context.log = log.serial;
+      context.index = log.contexts.length;
+      context.start = position;
+      log.contexts[context.index] = context.described;
+    }
+  } else if (time === log.time) {
+    return;
+  }
+  log.marks[log.marks.length] = [position, context.index, time - log.time];
+  log.time = time;
+  log.context = context;
+}
+// What is kept of a probe no module numbers: the epoch it was last recorded
+// in, what a log says of it, and where the last log to say so has that.
+function describedProbe(probes, key) {
+  let known = builtinMapGet.call(probes, key);
+  if (known === void 0) {
+    known = { epoch: 0, probe: void 0, log: 0, index: 0 };
+    builtinMapSet.call(probes, key, known);
+  }
+  return known;
+}
+function mapIn(maps, key) {
+  let map = builtinMapGet.call(maps, key);
+  if (map === void 0) {
+    map = /* @__PURE__ */ new Map();
+    builtinMapSet.call(maps, key, map);
+  }
+  return map;
 }
 // Notes, once per test attempt, that this process served a request naming
 // it. A request here that names no test is credited by time only among the
@@ -1051,13 +1311,11 @@ function noteServedAttempt(scope) {
   if (state.servedAttempts.has(key))
     return;
   state.servedAttempts.add(key);
-  const fs = getFs();
-  if (!fs)
+  const log = backgroundLog(scope.runId);
+  if (log === void 0 || state.serverTransportFailure)
     return;
-  try {
-    appendDurableBackgroundRecord(fs, scope.runId, { type: "served", id: scope.attemptId, timestampMs: Date.now() });
-  } catch (e) {
-  }
+  log.notes += stringify({ type: "served", id: scope.attemptId, timestampMs: Date.now() }) + "\n";
+  awaitFlush(log);
 }
 // Numbers the requests a server handles that name no test.
 function nextUnscopedRequest() {
@@ -1069,175 +1327,45 @@ function beginBufferedServerEvidence(scope) {
     return;
   switchWasmOwner(scope);
   const key = attemptKey(scope);
-  if (!state.serverBuffers.has(key))
-    state.serverBuffers.set(key, {
-      scope,
-      directory: serverEvidenceDirectory(scope),
-      path: serverEvidencePath(scope),
-      token: {},
-      hits: new Map(),
-      decisions: new Map(),
-      other: new Map(),
-      phases: new Map(),
-      probes: [],
-      ids: [],
-      times: [],
-      spans: []
-    });
+  if (state.buffers.has(key))
+    return;
+  state.buffers.set(key, newLog(scope.runId, scope, scopedEvidenceLocation(scope), false));
+  state.open.epoch = Number.NaN;
 }
-// A probe can be reached in thousands of assertions. Keep one description
-// per attempt, with a separate time and phase at each insertion position.
-// Returning to a previous assertion updates its original position.
-function bufferServerRecord(buffer, type, id, value, timestampMs, phaseId, scope, decisionKey, hint) {
-  let phase = buffer.phase;
-  if (!phase || phase.id !== phaseId) {
-    if (phase) phase.end = buffer.ids.length;
-    phase = buffer.phases.get(phaseId);
-    if (!phase) {
-      phase = { id: phaseId, start: buffer.ids.length };
-      buffer.phases.set(phaseId, phase);
-    } else if (!phase.positions) {
-      // Only a phase that resumes needs a full index. Its first stretch
-      // is contiguous, so we can recover every position on that return.
-      phase.positions = new Map();
-      for (let i = phase.start; i < phase.end; i++)
-        phase.positions.set(buffer.ids[i], i);
-    }
-    buffer.phase = phase;
-  }
-  // A probe can alternate between concurrent tests. Its last position is
-  // usable only within this buffer. The token keeps no old attempt alive.
-  let entry = hint && hint.entry;
-  if (!entry || entry.token !== buffer.token) {
-    entry = serverEntry(buffer, type, id, value, decisionKey);
-    if (hint) hint.entry = entry;
-  }
-  // In a phase's first stretch, only positions from that stretch qualify.
-  let position = phase.positions ? phase.positions.get(entry.index) : entry.position;
-  if (position === void 0 || position < phase.start) {
-    position = buffer.ids.length;
-    if (phase.positions) phase.positions.set(entry.index, position);
-    else entry.position = position;
-    buffer.ids.push(entry.index);
-    if (buffer.lastWritten !== phase) {
-      buffer.lastWritten = phase;
-      buffer.spans.push({ start: position, phaseId });
-    }
-  }
-  buffer.times[position] = timestampMs;
-  if (scope !== buffer.scope && !buffer.scopes)
-    buffer.scopes = [];
-  if (buffer.scopes)
-    buffer.scopes[position] = scope === buffer.scope ? void 0 : scope;
-}
-function serverEntry(buffer, type, id, value, decisionKey) {
-  let table, key;
-  if (type === "hit") {
-    table = buffer.hits;
-    key = id;
-  } else if (type === "decision") {
-    table = buffer.decisions.get(id);
-    if (!table) buffer.decisions.set(id, table = new Map());
-    key = decisionKey;
-  } else {
-    table = buffer.other;
-    key = type + ":" + id + "\0" + value;
-  }
-  let entry = table.get(key);
-  if (!entry) {
-    const probe = type === "hit" ? { type, id } : type === "decision"
-      ? { type, id, vector: copyDecisionVector(value) }
-      : { type, id, outcome: value };
-    entry = { index: buffer.probes.length, position: -1, token: buffer.token };
-    buffer.probes.push(probe);
-    table.set(key, entry);
-  }
-  return entry;
-}
-function bufferedRecord(buffer, position) {
-  const probe = buffer.probes[buffer.ids[position]];
-  let span = buffer.readSpan || 0;
-  if (span + 1 < buffer.spans.length && buffer.spans[span + 1].start === position)
-    buffer.readSpan = ++span;
-  const phaseId = buffer.spans[span].phaseId;
-  const record = { ...probe, timestampMs: buffer.times[position] };
-  if (phaseId !== void 0) record.phaseId = phaseId;
-  if (buffer.scopes && buffer.scopes[position]) record.scope = buffer.scopes[position];
-  return record;
-}
+// Ends an attempt's log. `inline` asks for its tables, for the attempt's
+// result to carry in its own single append; undefined where there is nothing,
+// or the attempt's journal has it.
 function flushBufferedServerEvidence(scope, inline = false) {
   if (isBrowser)
     return void 0;
   switchWasmOwner(void 0);
   const key = attemptKey(scope);
-  const buffered = state.serverBuffers.get(key);
-  if (!buffered)
+  const log = state.buffers.get(key);
+  if (log === void 0)
     return void 0;
-  state.serverBuffers.delete(key);
-  if (state.recentBuffer === buffered) state.recentBuffer = void 0;
-  const fs = getFs();
-  if (!fs || buffered.ids.length === 0)
+  state.buffers.delete(key);
+  state.open.epoch = Number.NaN;
+  if (log.ids.length === 0)
     return void 0;
-  try {
-    // A completed node:test attempt can carry its own events in the
-    // result's single append. If another writer has already started a
-    // journal, preserve its order. A later writer will start with its own
-    // scope and the report joins it after the inline events.
-    if (inline && buffered.scope === scope && !buffered.scopes && !scopedPathsWritten.has(buffered.path) &&
-        process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST !== "1" &&
-        !fs.existsSync(buffered.path)) {
-      const { probes, ids, times, spans } = buffered;
-      // As tables: an object per event cost a test file more to build and
-      // write than the events themselves.
-      if (times.every(Number.isSafeInteger))
-        return { scope, probes, ids, times, spans };
-      const records = [{ type: "inline-values", scope }];
-      for (let i = 0; i < ids.length; ++i) {
-        const record = bufferedRecord(buffered, i);
-        record.scope = scope;
-        records.push(record);
-      }
-      return records;
-    }
-    makeEvidenceDirectory(fs, buffered.directory);
-    // The writer declares its scope on the first line. The buffer
-    // already holds it for the rest of the records.
-    const lines = [];
-    for (let i = 0; i < buffered.ids.length; ++i) {
-      const record = bufferedRecord(buffered, i);
-      if (record.scope || !scopedPathsWritten.has(buffered.path))
-        lines.push(serverLine(record.scope ? record : { ...record, scope: buffered.scope }, buffered.path));
-      else
-        lines.push(JSON.stringify(record));
-      // Shared attempts and exit flushes still use JSON Lines. Never
-      // join an entire large test into a single JavaScript string.
-      if (lines.length === 16384) {
-        fs.appendFileSync(buffered.path, lines.join("\n") + "\n");
-        lines.length = 0;
-      }
-    }
-    if (lines.length)
-      fs.appendFileSync(buffered.path, lines.join("\n") + "\n");
-    return buffered.path;
-  } catch (cause) {
-    throw serverTransportError(scope.runId, cause);
-  }
+  const { path } = log.location;
+  // Where another writer has started the attempt's journal, that one's order
+  // is kept. A later writer starts it with its own scope, and the report joins
+  // it after the result's.
+  if (inline && !state.journals.has(path) && !getFs().existsSync(path))
+    return { scope, log: tablesOf(log) };
+  flushJournals();
+  writeLog(log);
+  return void 0;
 }
 function enableRuntimeSnapshotEvidence() {
   state.runtimeSnapshots = true;
 }
 function flushAllBufferedServerEvidence() {
-  for (const buffered of [...state.serverBuffers.values()])
-    flushBufferedServerEvidence(buffered.scope);
-  for (const runId of [...state.backgroundBuffers.keys()])
-    flushBufferedBackgroundEvidence(runId);
+  for (const log of Array.from(state.buffers.values()))
+    flushBufferedServerEvidence(log.scope);
 }
+// The file this process writes a run's work of no attempt to, once it has.
 function flushBufferedBackgroundEvidence(runId) {
-  if (isBrowser)
-    return void 0;
-  const records = state.backgroundBuffers.get(runId);
-  if (!records || records.size === 0)
-    return void 0;
   return state.backgroundWriters.get(runId);
 }
 function writeExclusiveBackgroundRecord(fs, runId, writer, initialSequence, payload) {
@@ -1270,45 +1398,26 @@ function backgroundWriterToken(clone) {
   }
   return Math.floor(Math.random() * 4294967295).toString(16);
 }
-// Background records -- every first hit under tap, AVA or Mocha, and code run
-// outside any test -- are written once per event-loop turn, as a test's own
-// records are, and on exit and the terminating signals. Written one by one
-// they cost lru-cache's 10 ms TTL test a write and a stat for each of the 132
-// first hits in its window, and the test missed its deadline under load. A
-// process killed in the middle of a turn loses that turn's records.
-function appendDurableBackgroundRecord(fs, runId, record) {
-  const records = state.backgroundBuffers.get(runId) != null ? state.backgroundBuffers.get(runId) : /* @__PURE__ */ new Map();
-  const key = serverRecordKey(record);
-  if (records.has(key))
-    return state.backgroundWriters.get(runId);
-  if (state.serverTransportFailure)
-    throw state.serverTransportFailure;
-  records.set(key, record);
-  state.backgroundBuffers.set(runId, records);
-  let pending = state.pendingBackgroundAppends.get(runId);
-  if (!pending) {
-    pending = [];
-    state.pendingBackgroundAppends.set(runId, pending);
-  }
-  pending.push(JSON.stringify(record) + "\n");
-  if (pending.length >= 2048)
-    flushServerAppends();
-  else
-    scheduleServerFlush();
-  return state.backgroundWriters.get(runId);
-}
-function flushBackgroundAppends(fs) {
-  for (const [runId, lines] of state.pendingBackgroundAppends) {
-    state.pendingBackgroundAppends.delete(runId);
-    try {
-      if (!fs)
-        throw new Error("node:fs is unavailable");
-      writeBackgroundLines(fs, runId, lines.join(""));
-    } catch (cause) {
-      const failure = cause instanceof Error && cause.code === "SUPERCOV_EVIDENCE_TRANSPORT_FAILED" ? cause : serverTransportError(runId, cause);
+// Every writer says, before its first record, that it records the values its
+// comparisons, selections and probes see: a writer that does not, a runtime
+// older than them, leaves its silence about values unread rather than read as
+// "never seen". An attempt's file says its scope there too, and each line
+// without one is of the scope of the line before it in the same file.
+function writeLog(log) {
+  const fs = getFs();
+  const text = log.notes + (log.ids.length === 0 ? "" : stringify({ log: tablesOf(log) }) + "\n");
+  log.notes = "";
+  startTables(log);
+  try {
+    if (log.scope === void 0)
+      writeBackgroundLines(fs, log.runId, text);
+    else
+      appendAttemptLines(fs, log, text);
+  } catch (cause) {
+    const failure = serverTransportError(log.runId, cause);
+    if (log.journal)
       state.serverTransportFailure = failure;
-      throw failure;
-    }
+    throw failure;
   }
 }
 // In a container Supercov's `docker` launcher mounts the run's directory
@@ -1377,9 +1486,8 @@ function writeBackgroundLines(fs, runId, payload) {
   if (!path) {
     const shard = (_a8 = process.env["SUPERCOV_EXECUTION_LOG_SHARD"]) != null ? _a8 : "process";
     const writer = `${shard}-${process.pid}-${backgroundWriterToken(clone)}`;
-    // A writer's records are read together, by its name: its first says it
-    // records values.
-    payload = JSON.stringify(valuesRecord) + "\n" + payload;
+    // A writer's records are read together, by its name.
+    payload = stringify({ type: "values" }) + "\n" + payload;
     const nextSequence = writeExclusiveBackgroundRecord(fs, runId, writer, state.backgroundSequence, payload);
     state.backgroundSequence = nextSequence;
     path = backgroundEvidencePath(runId, `${writer}-${nextSequence - 1}`);
@@ -1393,8 +1501,7 @@ function writeBackgroundLines(fs, runId, payload) {
     state.backgroundDescriptors.set(path, descriptor);
   }
   const bytes = capturedBuffer.from(payload);
-  for (let written = 0; written < bytes.length; )
-    written += fs.writeSync(descriptor, bytes, written, bytes.length - written);
+  writeAllSync(fs, descriptor, bytes);
   state.backgroundShardSizes.set(path, (state.backgroundShardSizes.get(path) || 0) + bytes.length);
 }
 function closeBackgroundShard(fs, path) {
@@ -1717,32 +1824,15 @@ function serverTransportError(runId, cause) {
 if (!isBrowser && typeof process !== "undefined" && typeof process.send === "function") {
   process.send = new Proxy(process.send, {
     apply(send, receiver, args) {
-      flushServerAppends();
+      flushJournals();
       return Reflect.apply(send, receiver, args);
     }
   });
 }
-function flushServerAppends() {
-  const pending = state.pendingServerAppends;
-  if (pending.size === 0 && state.pendingBackgroundAppends.size === 0)
-    return;
-  const fs = getFs();
-  flushBackgroundAppends(fs);
-  for (const [path, entry] of pending) {
-    pending.delete(path);
-    try {
-      if (!fs)
-        throw new Error("node:fs is unavailable");
-      if (!state.createdEvidenceDirectories.has(entry.directory)) {
-        makeEvidenceDirectory(fs, entry.directory);
-        state.createdEvidenceDirectories.add(entry.directory);
-      }
-      appendAttemptLines(fs, path, entry.lines.join(""));
-    } catch (cause) {
-      const failure = serverTransportError(entry.runId, cause);
-      state.serverTransportFailure = failure;
-      throw failure;
-    }
+function flushJournals() {
+  for (const log of state.pendingLogs) {
+    state.pendingLogs.delete(log);
+    writeLog(log);
   }
 }
 // An attempt's file, appended to through a descriptor kept open: opening
@@ -1752,27 +1842,25 @@ function flushServerAppends() {
 // test's fixture clears its attempt's file before the test starts -- is
 // opened again, so nothing is written where no one reads it; a descriptor
 // that fails is opened again once. Windows cannot remove a file a process
-// holds open, so there each turn's lines are appended as before.
+// holds open, so there it is closed after each turn's lines.
 var ATTEMPT_DESCRIPTORS_KEPT = 32;
-function appendAttemptLines(fs, path, text) {
-  if (process.platform === "win32" || typeof fs.openSync !== "function") {
-    fs.appendFileSync(path, text);
-    return;
+function appendAttemptLines(fs, log, text) {
+  const { directory, path } = log.location;
+  if (!state.createdEvidenceDirectories.has(directory)) {
+    makeEvidenceDirectory(fs, directory);
+    state.createdEvidenceDirectories.add(directory);
   }
   const descriptors = state.attemptDescriptors || (state.attemptDescriptors = /* @__PURE__ */ new Map());
   let descriptor = descriptors.get(path);
-  if (descriptor !== void 0 && !descriptorLinked(fs, descriptor)) {
-    closeAttemptDescriptor(fs, path);
-    descriptor = void 0;
-  }
-  const bytes = capturedBuffer.from(text);
   if (descriptor !== void 0) {
-    try {
-      writeAllSync(fs, descriptor, bytes);
-      return;
-    } catch (e) {
-      closeAttemptDescriptor(fs, path);
+    if (descriptorLinked(fs, descriptor)) {
+      try {
+        writeAllSync(fs, descriptor, capturedBuffer.from(text));
+        return;
+      } catch (e) {
+      }
     }
+    closeAttemptDescriptor(fs, path);
   }
   descriptor = fs.openSync(path, "a");
   // The oldest attempt's file is closed once a server holds more than a few:
@@ -1780,7 +1868,17 @@ function appendAttemptLines(fs, path, text) {
   if (descriptors.size >= ATTEMPT_DESCRIPTORS_KEPT)
     closeAttemptDescriptor(fs, descriptors.keys().next().value);
   descriptors.set(path, descriptor);
-  writeAllSync(fs, descriptor, bytes);
+  try {
+    // The header, in each file this process writes to: one cleared since had
+    // the first.
+    const headed = state.headedAttempts || (state.headedAttempts = /* @__PURE__ */ new Set());
+    const header = headed.has(path) && fs.fstatSync(descriptor).size !== 0 ? "" : stringify({ type: "values", scope: log.scope }) + "\n";
+    headed.add(path);
+    writeAllSync(fs, descriptor, capturedBuffer.from(header + text));
+  } finally {
+    if (process.platform === "win32")
+      closeAttemptDescriptor(fs, path);
+  }
 }
 function descriptorLinked(fs, descriptor) {
   try {
@@ -1801,26 +1899,20 @@ function writeAllSync(fs, descriptor, bytes) {
   for (let written = 0; written < bytes.length; )
     written += fs.writeSync(descriptor, bytes, written, bytes.length - written);
 }
-function enqueueServerAppend(directory, path, line, runId) {
-  // Fail closed with the original context: after one transport failure the
-  // very next probe re-raises it synchronously.
-  if (state.serverTransportFailure)
-    throw state.serverTransportFailure;
-  const entry = state.pendingServerAppends.get(path);
-  if (entry) {
-    entry.lines.push(line);
-    if (entry.lines.length >= 2048)
-      flushServerAppends();
-  } else {
-    state.pendingServerAppends.set(path, { directory, runId, lines: [line] });
-  }
+// A journal is written once per event-loop turn, and on exit and the
+// terminating signals. Written one by one, a test's first hits cost lru-cache's
+// 10 ms TTL test a write and a stat for each of the 132 in its window, and the
+// test missed its deadline under load. A process killed in the middle of a turn
+// loses that turn's records.
+function awaitFlush(log) {
+  state.pendingLogs.add(log);
   scheduleServerFlush();
 }
 function scheduleServerFlush() {
   if (!state.serverExitHookInstalled && typeof process !== "undefined") {
     state.serverExitHookInstalled = true;
     try {
-      flushOnTermination(flushServerAppends);
+      flushOnTermination(flushJournals);
     } catch (e) {
     }
   }
@@ -1831,7 +1923,7 @@ function scheduleServerFlush() {
     state.serverFlushScheduled = true;
     queueMicrotask(() => {
       state.serverFlushScheduled = false;
-      flushServerAppends();
+      flushJournals();
     });
   }
 }
@@ -1845,109 +1937,6 @@ function cachedAttemptKey(scope) {
     attemptKeys.set(scope, key);
   }
   return key;
-}
-// What an attempt's records are kept apart by (state.persistedServerRecords).
-function persistedOf(scope) {
-  const key = cachedAttemptKey(scope);
-  let persisted = builtinMapGet.call(state.persistedServerRecords, key);
-  if (persisted === void 0) {
-    persisted = { hits: /* @__PURE__ */ new Map(), other: /* @__PURE__ */ new Set() };
-    builtinMapSet.call(state.persistedServerRecords, key, persisted);
-  }
-  return persisted;
-}
-function persistedHitsOf(persisted, phaseId) {
-  let ids = builtinMapGet.call(persisted.hits, phaseId);
-  if (ids === void 0) {
-    ids = /* @__PURE__ */ new Set();
-    builtinMapSet.call(persisted.hits, phaseId, ids);
-  }
-  return ids;
-}
-// The set a record of a scope with a phase is kept in, and its key there
-// (persistedKey): what serverRecordKey tells apart, told apart.
-function persistedRecordsOf(scope, record) {
-  const persisted = persistedOf(scope);
-  return plainHit(record) ? persistedHitsOf(persisted, record.phaseId) : persisted.other;
-}
-function plainHit(record) {
-  return record.type === "hit" && record.outcome === void 0 && !record.request;
-}
-function persistedKey(record) {
-  return plainHit(record) ? record.id : serverRecordKey(record);
-}
-// A buffered attempt owns its destination. Resolve that ownership once
-// for this occurrence, before making a record or looking up any files.
-// A later callback can carry another scope, even within the same phase.
-function appendServer(type, id, value, timestampMs, decisionKey, hint) {
-  const context = carriedRequestContext();
-  const phaseId = currentPhaseId(context);
-  const scope = context ? context.scope : runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__;
-  const runId = scope && scope.runId != null ? scope.runId : typeof process !== "undefined" ? process.env["SUPERCOV_RUN_ID"] : void 0;
-  if (!runId) return;
-  try {
-    if (scope && state.serverBuffers.size !== 0) {
-      let buffer = state.recentBuffer;
-      if (!buffer || buffer.scope !== scope)
-        state.recentBuffer = buffer = state.serverBuffers.get(cachedAttemptKey(scope));
-      if (buffer) {
-        bufferServerRecord(buffer, type, id, value, timestampMs, phaseId, scope, decisionKey, hint);
-        return;
-      }
-    }
-    writeServerObservation(type, id, value, timestampMs, phaseId, scope, runId);
-  } catch (cause) {
-    if (cause instanceof Error && cause.code === "SUPERCOV_EVIDENCE_TRANSPORT_FAILED")
-      throw cause;
-    throw serverTransportError(runId, cause);
-  }
-}
-function writeServerObservation(type, id, value, timestampMs, phaseId, scope, runId) {
-  const fs = getFs();
-  if (!fs) return;
-  const location = scope ? scopedEvidenceLocation(scope) : void 0;
-  const directory = location == null ? void 0 : location.directory;
-  const path = location == null ? void 0 : location.path;
-  // A scoped journal already has its header. Write a first hit directly
-  // with the same keys, in the same order as the general writer.
-  const scoped = phaseId && scope && scope.runId && scopedPathsWritten.has(path);
-  if (scoped && type === "hit") {
-    const ids = persistedHitsOf(persistedOf(scope), phaseId);
-    if (builtinSetHas.call(ids, id))
-      return;
-    enqueueServerAppend(directory, path, `{"type":"hit","id":${JSON.stringify(id)},"timestampMs":${JSON.stringify(timestampMs)},"phaseId":${JSON.stringify(phaseId)}}\n`, runId);
-    builtinSetAdd.call(ids, id);
-    return;
-  }
-  const record = type === "hit" ? { type, id, timestampMs } : type === "decision"
-    ? { type, id, vector: value, timestampMs }
-    : { type, id, outcome: value, timestampMs };
-  if (phaseId) record.phaseId = phaseId;
-  if (scoped && type === "decision") {
-    const other = persistedOf(scope).other;
-    const key = serverRecordKey(record);
-    if (builtinSetHas.call(other, key))
-      return;
-    enqueueServerAppend(directory, path, `${JSON.stringify(record)}\n`, runId);
-    builtinSetAdd.call(other, key);
-    return;
-  }
-  // Work done while handling a request that named no test -- a webhook a
-  // mock server sends -- says so, with the request's number.
-  const stored = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore();
-  const unscopedRequest = !scope && stored && stored.request && !answered(stored) ? { request: stored.request } : {};
-  const serialized = __spreadValues(__spreadValues(__spreadValues({}, record), scope ? { scope } : {}), unscopedRequest);
-  const persisted = scope && serialized.phaseId ? persistedRecordsOf(scope, serialized) : void 0;
-  const recordKey = persisted !== void 0 ? persistedKey(serialized) : void 0;
-  if (persisted !== void 0 && builtinSetHas.call(persisted, recordKey))
-    return;
-  if (!path) {
-    appendDurableBackgroundRecord(fs, runId, serialized);
-    return;
-  }
-  enqueueServerAppend(directory, path, serverLine(serialized, path) + "\n", runId);
-  if (persisted !== void 0)
-    builtinSetAdd.call(persisted, recordKey);
 }
 // The context a parent process gave this one, in SUPERCOV_CONTEXT: read on
 // every first hit, and fixed for the process's life. Supercov only ever gives
@@ -1990,7 +1979,10 @@ function activateCoverageScope(scope) {
     runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__ = scope;
   else
     runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__ = void 0;
-  activateProbeV2Context(scope ? { scope } : {});
+  // What carries no test is this one's from now on, and what does stays its
+  // own: the running code can be either.
+  renewEpochs();
+  activateProbeV2Context(runningContext());
 }
 function coverageCarrier() {
   const context = currentRequestContext();
@@ -2208,6 +2200,7 @@ function enterCoverageCarrier(carrier) {
   installProbeV2AsyncHook();
   const previousStore = serverPhaseStorage.getStore();
   const previousEpoch = state.probeV2Clock.e;
+  const generation = state.probeV2EpochGeneration;
   const fast = state.probeV2Clock.fast;
   const context = __spreadValues(__spreadValues({}, carrier.scope ? { scope: carrier.scope } : {}), carrier.phaseId ? { phaseId: carrier.phaseId } : {});
   serverPhaseStorage.enterWith(context);
@@ -2216,7 +2209,7 @@ function enterCoverageCarrier(carrier) {
   return () => {
     serverPhaseStorage.enterWith(previousStore);
     if (fast)
-      state.probeV2Clock.e = previousEpoch;
+      state.probeV2Clock.e = generation === state.probeV2EpochGeneration ? previousEpoch : Number.NaN;
   };
 }
 var inertAssertionPhase = { close: (value) => value, fail: (error) => error };
@@ -2768,21 +2761,22 @@ function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment,
 // each built and serialized its record before the transport dropped it as a
 // repeat.
 function coverageHit(id) {
-  const slot = pointSlot(state, id);
-  const clock = state.probeV2Clock;
-  if (clock.fast && slot.epoch === clock.e)
+  const records = !isBrowser && !state.runtimeSnapshots;
+  const point = records ? describedProbe(state.pointsById, id) : pointSlot(state, id);
+  // NaN where the clock does not say, which no recorded epoch equals.
+  if (point.epoch === state.probeV2Clock.e)
     return;
-  let epoch = clock.e;
-  if (!clock.fast) {
-    const previousEpoch = clock.e;
-    activateProbeV2Context(currentRequestContext());
-    epoch = clock.e;
-    clock.e = previousEpoch;
-  } else if (epoch !== epoch) {
-    epoch = resolveProbeV2Epoch();
-  }
-  recordPoint(slot, epoch);
+  const epoch = contextEpoch();
+  if (!records)
+    return recordPoint(point, epoch);
+  if (point.epoch === epoch)
+    return;
+  point.epoch = epoch;
+  if (point.probe === void 0)
+    point.probe = { type: "hit", id };
+  record(epoch, void 0, 0, point);
 }
+// A point's hit in a process whose snapshot is read.
 function recordPoint(slot, epoch) {
   if (slot.epoch === epoch)
     return;
@@ -2790,8 +2784,6 @@ function recordPoint(slot, epoch) {
   includePoint(state, slot);
   const id = slot.id;
   const timestampMs = Date.now();
-  if (!isBrowser && !state.runtimeSnapshots)
-    return appendServer("hit", id, void 0, timestampMs, void 0, slot);
   const phaseId = currentPhaseId(isBrowser ? void 0 : carriedRequestContext());
   if (isBrowser) {
     if (recordBrowserEvent("hit", id, void 0, timestampMs, phaseId, "browser"))
@@ -2823,60 +2815,124 @@ function decisionEvent(id, vector, timestampMs, phaseId, environment) {
 // how many points and decisions it numbers: evidence names a probe by the key
 // and its place, `~p<key>.<place>` or `~d<key>.<place>`, and the report reads
 // the id there. A place whose id an earlier place has is named as that one,
-// as it was one id: a selection's two short outcomes are one point.
-function probeAliases(flat) {
-  const aliases = /* @__PURE__ */ new Map();
-  for (let index = 0; flat && index + 1 < flat.length; index += 2)
-    aliases.set(flat[index], flat[index + 1]);
-  return aliases;
+// as it was one id: a selection's two short outcomes are one point. Each
+// place's first, plus one; zero where it is its own.
+function firstPlaces(count, repeated) {
+  const firsts = new Uint32Array(count);
+  for (let index = 0; repeated && index + 1 < repeated.length; index += 2)
+    firsts[repeated[index]] = repeated[index + 1] + 1;
+  return firsts;
 }
-function probePlaceName(names, aliases, count, kind, key, place) {
-  if (!(place >= 0 && place < count))
-    return void 0;
-  let name = names[place];
-  if (name === void 0) {
-    const first = builtinMapGet.call(aliases, place);
-    name = names[place] = first === void 0 ? `~${kind}${key}.${place}` : probePlaceName(names, aliases, count, kind, key, first);
+function firstPlace(firsts, place) {
+  return firsts[place] === 0 ? place : firsts[place] - 1;
+}
+// A key is of a module's file and all its ids. A program can write another
+// version of the file whose decisions are in the same places.
+function sameWidths(known, widths) {
+  let place = 0;
+  while (place < widths.length && known[place] === widths[place])
+    place += 1;
+  return place === widths.length;
+}
+// What a process keeps of a module's probes, for all of the module's
+// evaluations: Vitest evaluates one again for every test file, and so does an
+// import with a new query. In the process its points and its decisions have
+// numbers of their own, from `point` and `decision` on: a log names them so.
+function moduleOf(definition) {
+  const { key, points, decisionWidths: widths } = definition;
+  const known = builtinMapGet.call(state.modules, key);
+  if (known !== void 0 && sameWidths(known.widths, widths))
+    return known;
+  const decisionFirsts = firstPlaces(widths.length, definition.decisionAliases);
+  // A narrow decision's vectors have an epoch each, from its start on, and
+  // one with an earlier one's id has that one's. A wide decision's are kept by
+  // what they are (state.vectors).
+  const vectorStarts = new Int32Array(widths.length);
+  let vectors = 0;
+  for (let place = 0; place < widths.length; place += 1) {
+    const first = firstPlace(decisionFirsts, place);
+    if (widths[place] > NARROW_DECISION) {
+      vectorStarts[place] = -1;
+    } else if (first !== place && widths[first] === widths[place]) {
+      vectorStarts[place] = vectorStarts[first];
+    } else {
+      vectorStarts[place] = vectors;
+      vectors += vectorOffsets[widths[place]];
+    }
   }
-  return name;
+  const hitEpochs = new Uint32Array(points);
+  const vectorEpochs = new Uint32Array(vectors);
+  const clock = state.probeV2Clock;
+  const module = {
+    key,
+    points,
+    widths,
+    point: state.nextPoint,
+    decision: state.nextDecision,
+    row: [key, state.nextPoint, points, state.nextDecision, widths.length],
+    // The last log that lists it (record).
+    log: 0,
+    pointFirsts: firstPlaces(points, definition.pointAliases),
+    decisionFirsts,
+    // A selection's outcomes -- short falsy, short truthy, right falsy, right
+    // truthy -- are four consecutive points per site from the first index.
+    selection: definition.selectionPoints ? definition.selectionPoints[0] : 0,
+    selections: definition.selectionPoints ? 4 * definition.selectionPoints[1] : 0,
+    // The epoch each place was last hit in, and each point by its first place.
+    hitEpochs,
+    pointEpochs: new Uint32Array(points),
+    vectorStarts,
+    vectorEpochs,
+    // The names of its points and decisions, where a snapshot or a wide
+    // decision asks for one.
+    pointSlots: [],
+    decisionNames: [],
+    // What a probe calls: this module's hit, by place alone. Outside a loop
+    // the probe is the call alone and this makes its check, so it stays small
+    // enough for V8 to inline where the code is hot. The epoch is NaN wherever
+    // the clock is not fast, which no recorded epoch equals.
+    hit(index) {
+      if (hitEpochs[index] !== clock.e)
+        recordHitApart(module, index);
+    },
+    // What a decision's outcome calls: this module's end, by decision alone,
+    // with its vector and the outcome, which a false one leaves out
+    // (`end(3, 1)`, `end(3, 2, 1)`). Nothing is evaluated in a decision used as
+    // a value in a tree whose evaluation never reached it: every evaluation
+    // evaluates its first condition.
+    end(decision, encoded, outcome) {
+      const start = vectorStarts[decision];
+      if (encoded !== 0 && !(start >= 0 && vectorEpochs[start + encoded * 2 + (outcome ? 1 : 0)] === clock.e))
+        recordVectorApart(module, decision, encoded, outcome);
+    }
+  };
+  state.nextPoint += points;
+  state.nextDecision += widths.length;
+  builtinMapSet.call(state.modules, key, module);
+  return module;
 }
-function probePointName(file, place) {
-  return probePlaceName(file.pointNames, file.pointAliases, file.pointCount, "p", file.key, place);
+function modulePointSlot(module, index) {
+  return module.pointSlots[index] || (module.pointSlots[index] = pointSlot(state, `~p${module.key}.${firstPlace(module.pointFirsts, index)}`));
 }
-function probeDecisionName(file, place) {
-  return probePlaceName(file.decisionNames, file.decisionAliases, file.decisionWidths.length, "d", file.key, place);
+function moduleDecisionName(module, decision) {
+  return module.decisionNames[decision] || (module.decisionNames[decision] = `~d${module.key}.${firstPlace(module.decisionFirsts, decision)}`);
 }
 function registerProbeV2(definition) {
   var _a8, _b;
-  const pointCount = definition.points;
+  const module = moduleOf(definition);
+  // One for each evaluation, with what its code reads.
   const file = {
-    key: definition.key,
-    pointCount,
-    pointNames: [],
-    pointSlots: [],
-    pointAliases: probeAliases(definition.pointAliases),
-    decisionNames: [],
-    decisionAliases: probeAliases(definition.decisionAliases),
-    decisionWidths: definition.decisionWidths,
+    module,
     clock: state.probeV2Clock,
-    hitEpochs: new Uint32Array(pointCount),
-    // A narrow decision's vectors in an array, a wide one's in a Map, told
-    // apart by `size`, which only the Map has: `instanceof Uint32Array` read
-    // the global on every evaluation, and under Vitest's jsdom environment
-    // each read is a getter call, most of a canvas app's measured unit time.
-    decisionEpochs: definition.decisionWidths.map((width) => width <= 6 ? new Uint32Array(2 * 3 ** width) : /* @__PURE__ */ new Map()),
-    bufferedVectors: [],
+    hitEpochs: module.hitEpochs,
+    hit: module.hit,
+    end: module.end,
     pendingDefaults: new Uint32Array(definition.defaultCount || 0),
-    // A selection's outcomes -- short falsy, short truthy, right falsy, right
-    // truthy -- are four consecutive points per site from the first index.
-    selectionPoints: definition.selectionPoints,
-    // What selectEndV2 and selectNextV2 read, for each tree of more than two
-    // leaves.
-    selectionSteps: (definition.selectionTrees || []).map((tree) => tree[0]),
-    selectionChoices: (definition.selectionTrees || []).map((tree) => tree[1]),
+    // For each tree of more than two leaves: what selectEndV2 and
+    // selectNextV2 read.
+    selectionTrees: definition.selectionTrees,
     none: optionalCallEmptySpread
   };
-  rememberProbeV2File(file);
   // The module registering is loading until its top level ends: see trackV2.
   try {
     markModuleLoading(file);
@@ -2888,32 +2944,6 @@ function registerProbeV2(definition) {
     } catch {
     }
   };
-  // What a probe calls: this file's hit, by place alone. Outside a loop the
-  // probe is the call alone and this makes its check, so it stays small
-  // enough for V8 to inline where the code is hot. The epoch is NaN wherever
-  // the clock is not fast, which no recorded epoch equals, so the check needs
-  // no `fast` of its own (coverageHitV2's).
-  const hitEpochs = file.hitEpochs;
-  const clock = file.clock;
-  file.hit = (index) => {
-    if (hitEpochs[index] !== clock.e)
-      recordCoverageHitV2Apart(file, index);
-  };
-  // What a decision's outcome calls: this file's end, by decision alone, with
-  // its vector and the outcome, which a false one leaves out (`end(3, 1)`,
-  // `end(3, 2, 1)`). It records what mcdcEndV2(file, ...) does, and makes the
-  // same check first, so the call stays as small as the probe.
-  const decisionEpochs = file.decisionEpochs;
-  file.end = (decisionIndex, encoded, outcome) => {
-    if (encoded === 0)
-      return;
-    if (clock.fast) {
-      const seen = decisionEpochs[decisionIndex];
-      if (seen !== void 0 && seen.size === void 0 && seen[encoded * 2 + (outcome ? 1 : 0)] === clock.e)
-        return;
-    }
-    recordMcdcEndV2Apart(file, decisionIndex, encoded, outcome);
-  };
   if (isBrowser) {
     state.probeV2Clock.fast = true;
     activateProbeV2Key(`browser\0${(_a8 = runtimeGlobal.__SUPERCOV_MCDC_TEST_ID__) != null ? _a8 : testId}\0${(_b = runtimeGlobal.__SUPERCOV_PHASE_ID__) != null ? _b : "unscoped"}`);
@@ -2924,29 +2954,9 @@ function registerProbeV2(definition) {
     // epoch equals, so every probe there took the slow path every time: a
     // million-iteration loop ran 1,700 times slower than without Supercov.
     if (state.probeV2Clock.fast && Number.isNaN(state.probeV2Clock.e))
-      activateProbeV2Context(currentRequestContext());
+      activateProbeV2Context(runningContext());
   }
   return file;
-}
-// Vitest evaluates a module again for every test file, and each evaluation
-// registers its file anew: held strongly, every evaluation's arrays stayed
-// alive for the worker's life, and the collector walked them all. A file no
-// module holds runs no probe, so the wrap has nothing of it to clear, and the
-// set is swept of them as it doubles.
-function rememberProbeV2File(file) {
-  const files = state.probeV2Files;
-  if (typeof WeakRef !== "function") {
-    files.add(file);
-    return;
-  }
-  files.add(new WeakRef(file));
-  if (files.size < state.probeV2FilesSweepAt)
-    return;
-  for (const held of files) {
-    if (held.deref() === void 0)
-      files.delete(held);
-  }
-  state.probeV2FilesSweepAt = Math.max(1024, 2 * files.size);
 }
 // Every repeat of a probe in the same context ends at the first check, so it
 // stays small enough for V8 to inline into the instrumented function; the
@@ -2954,45 +2964,40 @@ function rememberProbeV2File(file) {
 // pathological match inside a second, and the full body in every call put it
 // at ten times the uninstrumented time.
 function coverageHitV2(file, index) {
-  const clock = file.clock;
-  if (clock.fast && file.hitEpochs[index] === clock.e)
-    return;
-  recordCoverageHitV2(file, index);
+  if (file.hitEpochs[index] !== file.clock.e)
+    recordHit(file.module, index);
 }
-// The record a file's hit makes, called through a Proxy, which V8's
+// The record a module's hit makes, called through a Proxy, which V8's
 // optimizing compiler never inlines. Hot itself, the hit was compiled with the
 // record inlined into it, and V8 then weighed inlining the hit at that
 // compiled size (42 bytes of bytecode, 803 inlined): over its limit, so no
 // hot caller inlined it. In Excalidraw's woff2 glue that left 600 million
 // hits as calls, 2 s of one worker's time.
-var recordCoverageHitV2Apart = typeof Proxy === "function" ? new Proxy(recordCoverageHitV2, {}) : recordCoverageHitV2;
-function recordCoverageHitV2(file, index) {
-  let slot = file.pointSlots[index];
-  if (slot === void 0) {
-    const id = probePointName(file, index);
-    if (!id)
-      return;
-    slot = file.pointSlots[index] = pointSlot(state, id);
-  }
-  const fallbackEpoch = !file.clock.fast;
-  const previousEpoch = file.clock.e;
-  if (fallbackEpoch)
-    activateProbeV2Context(currentRequestContext());
-  else if (previousEpoch !== previousEpoch)
-    resolveProbeV2Epoch();
-  try {
-    const epoch = file.clock.e;
-    if (file.hitEpochs[index] === epoch)
-      return;
-    file.hitEpochs[index] = epoch;
+var recordHitApart = typeof Proxy === "function" ? new Proxy(recordHit, {}) : recordHit;
+function recordHit(module, index) {
+  const epoch = contextEpoch();
+  const hitEpochs = module.hitEpochs;
+  // Undefined where the module has no such place.
+  if (hitEpochs[index] === epoch || hitEpochs[index] === void 0)
+    return;
+  hitEpochs[index] = epoch;
+  const selection = index - module.selection;
+  const selected = selection >= 0 && selection < module.selections;
+  if (isBrowser || state.runtimeSnapshots) {
+    const slot = modulePointSlot(module, index);
     recordPoint(slot, epoch);
-    const selections = file.selectionPoints;
-    if (selections !== void 0 && index >= selections[0] && index < selections[0] + 4 * selections[1])
-      recordLogicalOutcome(slot.id, index - selections[0] & 3);
-  } finally {
-    if (fallbackEpoch)
-      file.clock.e = previousEpoch;
+    if (selected)
+      recordLogicalOutcome(slot.id, selection & 3);
+    return;
   }
+  const first = firstPlace(module.pointFirsts, index);
+  const point = module.point + first;
+  if (module.pointEpochs[first] !== epoch) {
+    module.pointEpochs[first] = epoch;
+    record(epoch, module, 4 * point);
+  }
+  if (selected)
+    record(epoch, module, 4 * (4 * point + (selection & 3)) + 1);
 }
 function decodeProbeV2Vector(conditionCount, encoded, outcome) {
   if (!Number.isSafeInteger(conditionCount) || conditionCount < 0 || conditionCount > 32 || !Number.isSafeInteger(encoded) || encoded < 0)
@@ -3006,82 +3011,51 @@ function decodeProbeV2Vector(conditionCount, encoded, outcome) {
   }
   return remaining === 0 ? { values, outcome } : void 0;
 }
-function mcdcEndV2(file, decisionIndex, encoded, value) {
-  // Nothing evaluated: a decision used as a value in a tree whose evaluation
-  // never reached it. Every evaluation evaluates its first condition.
-  if (encoded === 0)
-    return value;
-  const clock = file.clock;
-  if (clock.fast) {
-    const seen = file.decisionEpochs[decisionIndex];
-    if (seen !== void 0 && seen.size === void 0 && seen[encoded * 2 + (value ? 1 : 0)] === clock.e)
-      return value;
-  }
-  return recordMcdcEndV2(file, decisionIndex, encoded, value);
+function mcdcEndV2(file, decision, encoded, value) {
+  file.end(decision, encoded, value);
+  return value;
 }
 // Keep the recorder out of the hot probe's inlining budget, as for hits.
-var recordMcdcEndV2Apart = typeof Proxy === "function" ? new Proxy(recordMcdcEndV2, {}) : recordMcdcEndV2;
-function recordMcdcEndV2(file, decisionIndex, encoded, value) {
-  const id = probeDecisionName(file, decisionIndex);
-  if (!id || !Number.isSafeInteger(encoded) || encoded < 0)
-    return value;
+var recordVectorApart = typeof Proxy === "function" ? new Proxy(recordVector, {}) : recordVector;
+function recordVector(module, decision, encoded, value) {
+  const width = module.widths[decision];
+  if (width === void 0 || !Number.isSafeInteger(encoded) || encoded < 0)
+    return;
   const outcome = Boolean(value);
-  const vectorIndex = encoded * 2 + (outcome ? 1 : 0);
-  if (!Number.isSafeInteger(vectorIndex))
-    return value;
-  const fallbackEpoch = !file.clock.fast;
-  const previousEpoch = file.clock.e;
-  if (fallbackEpoch)
-    activateProbeV2Context(currentRequestContext());
-  else if (previousEpoch !== previousEpoch)
-    resolveProbeV2Epoch();
-  try {
-    const epoch = file.clock.e;
-    const seen = file.decisionEpochs[decisionIndex];
-    if (!seen)
-      return value;
-    if (seen.size === void 0) {
-      if (seen[vectorIndex] === epoch)
-        return value;
-      seen[vectorIndex] = epoch;
-    } else {
-      if (builtinMapGet.call(seen, vectorIndex) === epoch)
-        return value;
-      builtinMapSet.call(seen, vectorIndex, epoch);
-    }
-    const width = file.decisionWidths[decisionIndex];
-    // A short decision has a bounded set of vector indices. Keep its
-    // decoded values across phases, registering them again after a reset.
-    let hints;
-    if (!isBrowser && !state.runtimeSnapshots && width <= 6) {
-      hints = file.bufferedVectors[decisionIndex];
-      if (!hints) file.bufferedVectors[decisionIndex] = hints = [];
-      const hint = hints[vectorIndex];
-      if (hint && hint.reset === state.reset) {
-        appendServer("decision", id, hint.vector, Date.now(), hint.key, hint);
-        return value;
-      }
-    }
-    let decision = builtinMapGet.call(state.decisions, id);
-    if (decision === void 0) {
-      decision = { id, vectors: /* @__PURE__ */ new Map() };
-      builtinMapSet.call(state.decisions, id, decision);
-    }
-    const vector = decodeProbeV2Vector(width, encoded, outcome);
-    if (vector) {
-      const key = width <= 30 ? vectorOffsets[width] + vectorIndex : void 0;
-      if (hints)
-        hints[vectorIndex] = { vector, key, reset: state.reset, entry: void 0 };
-      recordDecision(decision, vector, key);
-    }
-    return value;
-  } finally {
-    if (fallbackEpoch)
-      file.clock.e = previousEpoch;
+  const vector = encoded * 2 + (outcome ? 1 : 0);
+  // A short decision has a bounded set of vectors: this one's epoch, and its
+  // key under a leading 1 (vectorOffsets).
+  const narrow = width <= NARROW_DECISION;
+  if (narrow && vector >= vectorOffsets[width])
+    return;
+  const epoch = contextEpoch();
+  let known;
+  if (narrow) {
+    const place = module.vectorStarts[decision] + vector;
+    if (module.vectorEpochs[place] === epoch)
+      return;
+    module.vectorEpochs[place] = epoch;
+  } else {
+    known = describedProbe(mapIn(state.vectors, moduleDecisionName(module, decision)), vector);
+    if (known.epoch === epoch)
+      return;
+    known.epoch = epoch;
   }
-}
-function selectionBegin(shortId, rightId) {
-  return { shortId, rightId, rightEvaluated: false };
+  if (isBrowser || state.runtimeSnapshots) {
+    const observed = decodeProbeV2Vector(width, encoded, outcome);
+    if (observed)
+      recordDecision(moduleDecisionName(module, decision), observed, width <= 30 ? vectorOffsets[width] + vector : void 0);
+  } else if (narrow) {
+    record(epoch, module, 4 * (DECISION_KEYS * (module.decision + firstPlace(module.decisionFirsts, decision)) + vectorOffsets[width] + vector) + 2);
+  } else {
+    if (known.probe === void 0) {
+      const observed = decodeProbeV2Vector(width, encoded, outcome);
+      if (!observed)
+        return;
+      known.probe = { type: "decision", id: moduleDecisionName(module, decision), vector: observed };
+    }
+    record(epoch, void 0, 0, known);
+  }
 }
 function applyInferredName(value, inferredName) {
   if (inferredName && typeof value === "function" && value.name === "") {
@@ -3102,61 +3076,21 @@ var hostNamesParenthesizedAssignments = (() => {
 function parenthesizedAssignmentValue(value, inferredName) {
   return hostNamesParenthesizedAssignments ? applyInferredName(value, inferredName) : value;
 }
-function selectionRight(frame, value, inferredName) {
-  frame.rightEvaluated = true;
-  return applyInferredName(value, inferredName);
-}
 var selectionOutcomeKeys = ["SF", "ST", "RF", "RT"];
-var selectionBranchIds = /* @__PURE__ */ new Map();
-function selectionEnd(frame, value) {
-  const right = frame.rightEvaluated;
-  coverageHit(right ? frame.rightId : frame.shortId);
-  recordSelectionOutcome(frame.shortId, (right ? 2 : 0) + (value ? 1 : 0));
-  return value;
-}
-// Per-operand outcomes for the verifier: which side was selected and whether
-// the result is truthy. With the operator (known from the manifest) this gives
-// each operand's outcome. The branch id is cut from the outcome's id -- its
-// short or right id, which share it -- once, not on every evaluation.
-function recordSelectionOutcome(id, outcome) {
-  let branchId = selectionBranchIds.get(id);
-  if (branchId === void 0) {
-    const separator = id.lastIndexOf(":");
-    branchId = separator > 0 ? id.slice(0, separator) : null;
-    selectionBranchIds.set(id, branchId);
-  }
-  if (branchId !== null)
-    recordLogicalOutcome(branchId, outcome);
-}
-// The outcomes of a selection by its branch id, or by the name of its point
-// that was hit, whose branch the report reads from the point's id.
-function recordLogicalOutcome(branchId, outcome) {
-  let vectors = builtinMapGet.call(state.logicals, branchId);
-  if (!vectors) {
-    vectors = /* @__PURE__ */ new Map();
-    builtinMapSet.call(state.logicals, branchId, vectors);
-  }
+// A selection's outcome in a snapshot, by the name of its point that was hit,
+// whose branch the report reads from the point's id.
+function recordLogicalOutcome(point, outcome) {
+  const vectors = mapIn(state.logicals, point);
   const key = selectionOutcomeKeys[outcome];
   if (!builtinMapHas.call(vectors, key)) {
     builtinMapSet.call(vectors, key, { right: outcome >= 2, truthy: (outcome & 1) === 1 });
     workerEvidenceChanged();
   }
-  if (isBrowser || state.runtimeSnapshots)
-    return;
-  let epochs = state.logicalEpochs.get(branchId);
-  if (epochs === void 0) {
-    epochs = /* @__PURE__ */ new Map();
-    state.logicalEpochs.set(branchId, epochs);
-  }
-  const clock = state.probeV2Clock;
-  if (!clock.fast || epochs.get(key) !== clock.e)
-    noteValue(epochs, "logical", branchId, key);
 }
 // A JSX expression container has nowhere to put a statement and cannot hold a
 // bare comma operator, so a rendered expression carries its probe as a call
-// that returns the value through. Like optionalSelect, it records after the
-// value evaluates: an expression that throws is reported unevaluated rather
-// than covered.
+// that returns the value through. It records after the value evaluates: an
+// expression that throws is reported unevaluated rather than covered.
 // `a < b` (op 0), `a <= b` (1), `a > b` (2), `a >= b` (3). The operands were
 // evaluated once, by the program, before this call; the relation is read
 // from them only when both are primitives of one kind or both Dates, which
@@ -3198,50 +3132,30 @@ function compareV2(site, left, right, op) {
 // arrays, strings, dates and Math), so no user code runs an extra time.
 // Every repeat in the same context ends at the first check, as a hit's does:
 // a snapshot keeps each outcome once per test, a process writing records
-// once per context.
+// once per context, and the report reads those as it reads a snapshot's.
 function recordProbeOutcome(site, outcome) {
-  let outcomes = state.comparisons.get(site);
-  if (outcomes === void 0) {
-    outcomes = /* @__PURE__ */ new Map();
-    state.comparisons.set(site, outcomes);
-  }
-  const seen = outcomes.get(outcome);
-  const clock = state.probeV2Clock;
-  if (seen !== void 0 && (clock.fast && seen === clock.e || isBrowser || state.runtimeSnapshots))
-    return;
-  noteValue(outcomes, "comparison", site, outcome);
-}
-// An outcome new to this test's snapshot, or to this context's records. A
-// process that writes records rather than snapshots -- a server, or a
-// node:test, AVA or tap test process -- writes each outcome a site sees once
-// per context, as recordCoverageHit writes a point's hit: the report reads
-// those records as it reads a snapshot's values. `epochs` maps each outcome
-// to the epoch it was last written in.
-function noteValue(epochs, type, id, outcome) {
-  const known = epochs.has(outcome);
   if (isBrowser || state.runtimeSnapshots) {
-    if (!known) {
-      epochs.set(outcome, 0);
-      workerEvidenceChanged();
+    let outcomes = state.comparisons.get(site);
+    if (outcomes === void 0) {
+      outcomes = /* @__PURE__ */ new Set();
+      state.comparisons.set(site, outcomes);
     }
-    return;
-  }
-  const clock = state.probeV2Clock;
-  let epoch = clock.e;
-  if (!clock.fast) {
-    const previousEpoch = clock.e;
-    activateProbeV2Context(currentRequestContext());
-    epoch = clock.e;
-    clock.e = previousEpoch;
-  } else if (epoch !== epoch) {
-    epoch = resolveProbeV2Epoch();
-  }
-  if (epochs.get(outcome) === epoch)
-    return;
-  epochs.set(outcome, epoch);
-  if (!known)
+    if (outcomes.has(outcome))
+      return;
+    outcomes.add(outcome);
     workerEvidenceChanged();
-  appendServer(type, id, outcome, Date.now());
+    return;
+  }
+  const known = describedProbe(mapIn(state.outcomes, site), outcome);
+  if (known.epoch === state.probeV2Clock.e)
+    return;
+  const epoch = contextEpoch();
+  if (known.epoch === epoch)
+    return;
+  known.epoch = epoch;
+  if (known.probe === void 0)
+    known.probe = { type: "comparison", id: site, outcome };
+  record(epoch, void 0, 0, known);
 }
 function probePrimitive(value) {
   return value === null || typeof value !== "object" && typeof value !== "function" && typeof value !== "symbol";
@@ -3922,10 +3836,6 @@ function renderedValueV2(file, index, value) {
   coverageHitV2(file, index);
   return value;
 }
-function optionalSelect(shortId, continuedId, value) {
-  coverageHit(value === null || value === void 0 ? shortId : continuedId);
-  return value;
-}
 // `a || b` (kind 0), `a && b` (1), `a ?? b` (2), with the program's own
 // operator between the two calls: the left operand records its short outcome
 // when it decides the result -- truthy, falsy, present -- and the right one
@@ -3976,7 +3886,7 @@ function selectEnd2V2(file, first, value, right) {
 // the file's table, whose entry for a tree is `[steps of each leaf, for each
 // leaf the points each leaf before it has decided by then]`.
 function selectEndV2(file, tree, value, leaf) {
-  const steps = file.selectionSteps[tree][leaf];
+  const steps = file.selectionTrees[tree][0][leaf];
   for (let index = 0; index < steps.length; index += 1) {
     const step = steps[index];
     const code = step & 3;
@@ -3994,7 +3904,7 @@ function selectEndV2(file, tree, value, leaf) {
 // Written out in the program as a choice, it would be a branch of the user's
 // line to a coverage tool the tests run.
 function selectNextV2(file, tree, from, to) {
-  const points = file.selectionChoices[tree][to][from];
+  const points = file.selectionTrees[tree][1][to][from];
   if (points)
     for (let index = 0; index < points.length; index += 1)
       coverageHitV2(file, points[index]);
@@ -4033,13 +3943,6 @@ function optionalSelectV2(file, first, value, links, call) {
   optionalChainCut = nullish && (links & 2) !== 0;
   return value;
 }
-function optionalCallBegin(shortId, continuedId) {
-  return { shortId, continuedId, reached: false, continued: false };
-}
-function optionalCallReached(frame, value) {
-  frame.reached = true;
-  return value;
-}
 // Spread into an optional call's arguments to mark that the call went ahead:
 // it yields nothing, and allocates nothing per call.
 var optionalCallDone = { done: true, value: void 0 };
@@ -4053,15 +3956,6 @@ var optionalCallEmptySpread = {
     return optionalCallEmptyIterator;
   }
 };
-function optionalCallContinued(frame) {
-  frame.continued = true;
-  return optionalCallEmptySpread;
-}
-function optionalCallEnd(frame, value) {
-  if (frame.reached)
-    coverageHit(frame.continued ? frame.continuedId : frame.shortId);
-  return value;
-}
 // The site's state, read after the chain: 0 not reached, 1 reached and
 // short-circuited, 2 called. Short and continued are two V2 points.
 function optionalCallEndV2(file, first, value, state) {
@@ -4069,26 +3963,11 @@ function optionalCallEndV2(file, first, value, state) {
     coverageHitV2(file, state === 2 ? first + 1 : first);
   return value;
 }
-function defaultSelected(defaultId, value, inferredName) {
-  var _a8;
-  pendingDefaults.set(defaultId, ((_a8 = pendingDefaults.get(defaultId)) != null ? _a8 : 0) + 1);
-  return applyInferredName(value, inferredName);
-}
-function defaultEntered(defaultId, providedId) {
-  var _a8;
-  const pending = (_a8 = pendingDefaults.get(defaultId)) != null ? _a8 : 0;
-  if (pending > 0) {
-    pendingDefaults.set(defaultId, pending - 1);
-    coverageHit(defaultId);
-  } else {
-    coverageHit(providedId);
-  }
-}
-// The same count per default, in a slot of the file's typed array instead of
-// a Map keyed by the default's id, and the outcome recorded through the V2
-// point check, which ends at one comparison once it fired in this context.
-// lru-cache's set and get destructure options with defaults: the Map and the
-// two calls behind each were a third of a hot loop.
+// A default used is counted, in a slot of the file's typed array, until its
+// function's body begins and records which of the two points it was. The
+// slots were a Map keyed by the default's id: lru-cache's set and get
+// destructure options with defaults, and the Map and the two calls behind
+// each were a third of a hot loop.
 function defaultSelectedV2(file, slot, value, inferredName) {
   file.pendingDefaults[slot] += 1;
   return inferredName ? applyInferredName(value, inferredName) : value;
@@ -4102,44 +3981,7 @@ function defaultEnteredV2(file, slot, defaultPoint, providedPoint) {
     coverageHitV2(file, providedPoint);
   }
 }
-function tryBegin(successId, catchId) {
-  return { successId, catchId, caught: false };
-}
-function tryCatch(frame, value) {
-  // Record the outcome the moment it is known, not when the construct is left.
-  // The commit used to sit in the generated `finally`, and `process.exit()` in
-  // a catch body skips `finally` -- so a catch that ran and whose statements
-  // were credited was still reported as never entered. Statement probes fire
-  // in place and survived, which is what made the report contradict itself.
-  if (!frame.caught) {
-    frame.caught = true;
-    coverageHit(frame.catchId);
-  }
-  return value;
-}
-function tryEnd(frame) {
-  // Completing without catching is only knowable here.
-  if (!frame.caught) coverageHit(frame.successId);
-}
-function loopBegin(zeroId, enteredId) {
-  return { zeroId, enteredId, entered: false };
-}
-function loopEntered(frame) {
-  // Same reason as tryCatch: a loop body that exits the process would
-  // otherwise report zero iterations. Guarded so a loop still counts once,
-  // however many times it iterates.
-  if (!frame.entered) {
-    frame.entered = true;
-    coverageHit(frame.enteredId);
-  }
-}
-function loopEnd(frame) {
-  if (!frame.entered) coverageHit(frame.zeroId);
-}
 function mcdcBegin(id, width) {
-  if (!state.decisions.has(id)) {
-    state.decisions.set(id, { id, vectors: /* @__PURE__ */ new Map() });
-  }
   return {
     id,
     values: Array.from({ length: width }, () => null)
@@ -4151,7 +3993,7 @@ function mcdcCondition(frame, index, value) {
 }
 // A leading ternary 1 preserves unevaluated trailing conditions. The
 // outcome is the low bit. Through width 30 the whole key is exact in a
-// Number. Wider vectors, browser storage and server logs keep text keys.
+// Number. Wider vectors and browser storage keep text keys.
 var vectorOffsets = Array.from({ length: 31 }, (_, width) => 2 * 3 ** width);
 function snapshotVectorKey(vector) {
   const values = vector.values;
@@ -4165,28 +4007,41 @@ function snapshotVectorKey(vector) {
   return encoded * 2 + (vector.outcome ? 1 : 0);
 }
 function mcdcEnd(frame, value) {
-  const decision = builtinMapGet.call(state.decisions, frame.id);
-  if (decision)
-    recordDecision(decision, { values: frame.values, outcome: Boolean(value) });
+  const vector = { values: frame.values, outcome: Boolean(value) };
+  if (isBrowser || state.runtimeSnapshots) {
+    recordDecision(frame.id, vector);
+    return value;
+  }
+  const known = describedProbe(mapIn(state.vectors, frame.id), snapshotVectorKey(vector));
+  const epoch = contextEpoch();
+  if (known.epoch !== epoch) {
+    known.epoch = epoch;
+    if (known.probe === void 0)
+      known.probe = { type: "decision", id: frame.id, vector };
+    record(epoch, void 0, 0, known);
+  }
   return value;
 }
-function recordDecision(decision, vector, encoded) {
-  const snapshot = !isBrowser && state.runtimeSnapshots;
+// A decision's vector in a snapshot.
+function recordDecision(id, vector, encoded) {
+  let decision = builtinMapGet.call(state.decisions, id);
+  if (decision === void 0) {
+    decision = { id, vectors: /* @__PURE__ */ new Map() };
+    builtinMapSet.call(state.decisions, id, decision);
+  }
   const key = isBrowser ? vectorKey(vector) : encoded === void 0 ? snapshotVectorKey(vector) : encoded;
-  const known = snapshot && builtinMapGet.call(decision.vectors, key);
+  const known = isBrowser ? void 0 : builtinMapGet.call(decision.vectors, key);
   if (known)
     vector = known;
   else
     builtinMapSet.call(decision.vectors, key, vector);
   const timestampMs = Date.now();
-  if (!isBrowser && !snapshot)
-    return appendServer("decision", decision.id, vector, timestampMs, key);
   const phaseId = currentPhaseId(isBrowser ? void 0 : carriedRequestContext());
   if (isBrowser) {
-    if (recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "browser", key))
+    if (recordBrowserEvent("decision", id, vector, timestampMs, phaseId, "browser", key))
       persistBrowser();
   } else {
-    recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "server", vector);
+    recordBrowserEvent("decision", id, vector, timestampMs, phaseId, "server", vector);
   }
 }
 const directRuntimeApi = {
@@ -4203,35 +4058,22 @@ const directRuntimeApi = {
   coverageSnapshot,
   coverageSnapshotColumns,
   decodeProbeV2Vector,
-  defaultEntered,
   defaultEnteredV2,
-  defaultSelected,
   defaultSelectedV2,
   enableRuntimeSnapshotEvidence,
   flushBufferedBackgroundEvidence,
   flushBufferedServerEvidence,
-  loopBegin,
-  loopEnd,
-  loopEntered,
   mcdcBegin,
   mcdcCondition,
   mcdcEnd,
   mcdcEndV2,
-  optionalCallBegin,
-  optionalCallContinued,
-  optionalCallEnd,
-  optionalCallReached,
   optionalCallEndV2,
-  optionalSelect,
   optionalSelectV2,
   renderedValueV2,
   parenthesizedAssignmentValue,
   phaseBelongsToAttempt,
   registerProbeV2,
   resetCoverage,
-  selectionBegin,
-  selectionEnd,
-  selectionRight,
   selectShortV2,
   selectRightV2,
   compareV2,
@@ -4258,9 +4100,6 @@ const directRuntimeApi = {
   takeWasmRegions,
   appendWasmRecord,
   registerWasmRealm,
-  tryBegin,
-  tryCatch,
-  tryEnd,
   withCoverageCarrier,
   withNodeAssertionPhase,
   bindNodeAssertionPhase,
@@ -4286,36 +4125,23 @@ export {
   coverageSnapshot,
   coverageSnapshotColumns,
   decodeProbeV2Vector,
-  defaultEntered,
   defaultEnteredV2,
-  defaultSelected,
   defaultSelectedV2,
   enableRuntimeSnapshotEvidence,
   flushBufferedBackgroundEvidence,
   flushBufferedServerEvidence,
   flushOnTermination,
-  loopBegin,
-  loopEnd,
-  loopEntered,
   mcdcBegin,
   mcdcCondition,
   mcdcEnd,
   mcdcEndV2,
-  optionalCallBegin,
-  optionalCallContinued,
-  optionalCallEnd,
-  optionalCallReached,
   optionalCallEndV2,
-  optionalSelect,
   optionalSelectV2,
   renderedValueV2,
   parenthesizedAssignmentValue,
   phaseBelongsToAttempt,
   registerProbeV2,
   resetCoverage,
-  selectionBegin,
-  selectionEnd,
-  selectionRight,
   selectShortV2,
   selectRightV2,
   compareV2,
@@ -4342,9 +4168,6 @@ export {
   takeWasmRegions,
   appendWasmRecord,
   registerWasmRealm,
-  tryBegin,
-  tryCatch,
-  tryEnd,
   withCoverageCarrier,
   withNodeAssertionPhase,
   bindNodeAssertionPhase,

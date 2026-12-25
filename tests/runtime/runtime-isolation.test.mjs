@@ -163,7 +163,7 @@ test("a probe hit again in the same context is not recorded again", () => {
     Date.now = () => { reads += 1; return realNow(); };
     for (let i = 0; i < 1000; i++) {
       runtime.coverageHitV2(file, 0);
-      runtime.optionalSelect("short", "continued", i);
+      runtime.coverageHit("by-id");
     }
     Date.now = realNow;
     console.log(JSON.stringify({ reads }));

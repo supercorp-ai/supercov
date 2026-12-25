@@ -75,7 +75,7 @@ export async function adaptAva(entrypoint) {
             return Promise.resolve(true);
         }
         beginBufferedServerEvidence(scope);
-        const finish = (status) => writeRunnerEvidence(identity, status, scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushBufferedServerEvidence(scope));
+        const finish = (status) => writeRunnerEvidence(identity, status, scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushBufferedServerEvidence(scope, true));
         let settled;
         try {
             settled = Promise.resolve(withCoverageCarrier({ version: 1, scope }, () => Reflect.apply(runTest, this, [task, contextRef])));

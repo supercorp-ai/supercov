@@ -141,54 +141,6 @@ function appendJsonLineDurableSync(path, data) {
         fsyncDirectory(dirname(path));
     }
 }
-// Local attempts name one scope throughout. An assertion-heavy test can
-// repeat a probe millions of times, so send its description once per
-// block. Adjacent events at the same time and in the same phase share
-// those two values, in their original order. Each block has its
-// own tables to bound both temporary strings and the lookup maps.
-function writeServerBlocks(events, write) {
-    // Limit both the number of different names and the total size of
-    // a block. Frequent assertions can share the same small table.
-    const indexes = new Uint32Array(events.probes.length);
-    let at = 0, span = 0;
-    while (at < events.ids.length) {
-        const probes = [], phases = [], rows = [];
-        const phaseIds = new Map();
-        const end = Math.min(at + 262144, events.ids.length);
-        const first = at;
-        let row, phase;
-        while (at < end && probes.length < 16384 && phases.length < 16384) {
-            if (span + 1 < events.spans.length && events.spans[span + 1].start === at) {
-                span++;
-                row = undefined;
-            }
-            if (!row) {
-                const name = events.spans[span].phaseId;
-                phase = phaseIds.get(name);
-                if (phase === undefined) {
-                    phase = phases.length;
-                    phaseIds.set(name, phase);
-                    phases.push(name);
-                }
-            }
-            if (!row || events.times[at] !== row[1]) {
-                row = [phase, events.times[at], []];
-                rows.push(row);
-            }
-            const probe = events.ids[at++];
-            let id = indexes[probe];
-            // Each stored index includes the block start and is one-based.
-            // A previous block can only have assigned values up to first.
-            if (id <= first) {
-                id = indexes[probe] = first + probes.length + 1;
-                probes.push(events.probes[probe]);
-            }
-            row[2].push(id - first - 1);
-        }
-        write((first ? "," : "") + JSON.stringify({ probes, phases, rows }));
-    }
-}
-
 /**
  * Append one test's evidence to this writer's own journal.
  *
@@ -234,22 +186,12 @@ function appendEvidenceRecord(directory, prefix, payload) {
     const append = process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1"
         ? appendJsonLineDurableSync
         : journal.size > 0 ? appendFileSync : appendJsonLineSync;
-    // A single test with thousands of assertion phases can exceed
-    // V8's maximum string length. Keep one JSON line in this writer's
-    // journal, with the terminating newline only after the last event.
-    const batch = 16384;
-    if (payload.server?.probes && payload.server.ids.length < batch) {
-        const { server, ...rest } = payload;
-        const blocks = [];
-        writeServerBlocks(server, (text) => blocks.push(text));
-        const head = JSON.stringify(rest);
-        const line = `${head.slice(0, -1)}${head === "{}" ? "" : ","}"server":{"scope":${JSON.stringify(server.scope)},"blocks":[${blocks.join("")}]}}\n`;
-        append(journal.path, line);
-        journal.size += Buffer.byteLength(line);
-        return;
-    }
-    if (payload.server?.probes || (Array.isArray(payload.server) && payload.server.length > batch)) {
-        const { server, ...rest } = payload;
+    // What a test with hundreds of thousands of assertions reached can exceed
+    // V8's longest string. It is one line of the journal still, which ends
+    // once the last of it is written.
+    const piece = 16384;
+    if (payload.server?.log?.ids.length >= piece) {
+        const { server: { scope, log: { ids, ...tables } }, ...rest } = payload;
         makeDirectory(directory);
         const descriptor = openSync(journal.path, "a", fileMode());
         const write = text => {
@@ -257,20 +199,10 @@ function appendEvidenceRecord(directory, prefix, payload) {
             journal.size += Buffer.byteLength(text);
         };
         try {
-            const head = JSON.stringify(rest);
-            write(head.slice(0, -1) + (head === "{}" ? "" : ",") + '"server":');
-            if (server.probes) {
-                write('{"scope":' + JSON.stringify(server.scope) + ',"blocks":[');
-                writeServerBlocks(server, write);
-                write("]}}\n");
-            } else {
-                write("[");
-                for (let at = 0; at < server.length; at += batch) {
-                    const part = JSON.stringify(server.slice(at, at + batch));
-                    write((at ? "," : "") + part.slice(1, -1));
-                }
-                write("]}\n");
-            }
+            write(JSON.stringify({ ...rest, server: { scope, log: { ...tables, ids: [] } } }).slice(0, -"]}}}".length));
+            for (let at = 0; at < ids.length; at += piece)
+                write((at ? "," : "") + ids.slice(at, at + piece).join(","));
+            write("]}}}\n");
             fsyncSync(descriptor);
         }
         finally {

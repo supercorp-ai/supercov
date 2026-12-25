@@ -1044,13 +1044,6 @@ fn copy_runtime(generated: &Path, collector_id: &str) -> Result<(), JavascriptFr
 fn runtime_declarations() -> String {
     // (helper, how many arguments come before the value it returns)
     const VALUES: &[(&str, usize)] = &[
-        ("selectionRight", 1),
-        ("selectionEnd", 1),
-        ("optionalSelect", 2),
-        ("optionalCallReached", 1),
-        ("optionalCallEnd", 1),
-        ("defaultSelected", 1),
-        ("tryCatch", 1),
         ("mcdcCondition", 2),
         ("mcdcEnd", 1),
         ("defaultSelectedV2", 2),
@@ -1069,16 +1062,7 @@ fn runtime_declarations() -> String {
     ];
     const OTHERS: &[&str] = &[
         "coverageHit",
-        "selectionBegin",
-        "optionalCallBegin",
-        "optionalCallContinued",
-        "defaultEntered",
         "defaultEnteredV2",
-        "tryBegin",
-        "tryEnd",
-        "loopBegin",
-        "loopEntered",
-        "loopEnd",
         "mcdcBegin",
         "registerProbeV2",
         "coverageHitV2",

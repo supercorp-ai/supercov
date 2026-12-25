@@ -55,68 +55,10 @@ impl<'de> serde::Deserialize<'de> for TopLevel<'de> {
     }
 }
 
-/// Node writes the complete test scope at the end of each server
-/// event. In a compact array with one identical scope, rewrite that
-/// object once. RawValue already checked JSON syntax. Without escapes,
-/// the quoted key cannot be hidden in a string. Every event must have
-/// exactly the same suffix and a shallow prefix, or we use the normal
-/// recursive rewrite for the entire array.
-fn repeated_scopes(
-    text: &str,
-    original: &str,
-    replacement: std::ops::Range<usize>,
-    out: &mut Vec<u8>,
-) -> Option<()> {
-    // The caller has parsed a JSON value containing a scope key.
-    // If it is an array, it is nonempty and ends with a closing bracket.
-    let mut events = text.strip_prefix('[')?;
-    if events.contains('\\') || original[1..].contains(['{', '[']) {
-        return None;
-    }
-    const KEY: &str = r#","scope":"#;
-    let suffix = format!("{original}}}");
-    let mut parts = Vec::new();
-    loop {
-        let (prefix, tail) = events.split_once(KEY)?;
-        events = tail.strip_prefix(&suffix)?;
-        // RawValue accepts arbitrary nesting. Keep the recursive parser's
-        // depth limit for anything beyond a shallow event. No escaped
-        // quotes means every other segment is outside a string.
-        if prefix.contains(r#""scope""#) {
-            return None;
-        }
-        let depth =
-            prefix
-                .split('"')
-                .step_by(2)
-                .flat_map(str::bytes)
-                .try_fold(0i32, |depth, byte| match byte {
-                    b'{' | b'[' => (depth < 4).then_some(depth + 1),
-                    b'}' | b']' => Some(depth - 1),
-                    _ => Some(depth),
-                })?;
-        if depth != 1 {
-            return None;
-        }
-        parts.push(prefix);
-        if events == "]" {
-            break;
-        }
-    }
-    out.push(b'[');
-    parts.into_iter().for_each(|prefix| {
-        out.extend_from_slice(prefix.as_bytes());
-        out.extend_from_slice(KEY.as_bytes());
-        out.extend_from_within(replacement.clone());
-        out.push(b'}');
-    });
-    out.push(b']');
-    Some(())
-}
-
 /// A record with every scope's run id rewritten, as `rewrite_scope_run_ids`
 /// rewrites its parsed value; each top-level entry that holds no scope is
-/// written as it was.
+/// written as it was, and so is each beside the scope of what a test reached
+/// in its own process: a log can hold most of the record.
 ///
 /// Parsing a scope again can fail where reading the record did not: the
 /// record's entries are read as raw text, which nests without a limit, and a
@@ -128,7 +70,6 @@ fn rewritten_record(
     const WRITES: &str = "JSON writes to memory";
     let mut written =
         Vec::with_capacity(entries.0.iter().map(|(_, raw)| raw.get().len() + 16).sum());
-    let mut parent = None;
     written.push(b'{');
     for (index, (key, raw)) in entries.0.iter().enumerate() {
         if index > 0 {
@@ -140,21 +81,17 @@ fn rewritten_record(
         if key == "scope" && text.starts_with('{') {
             let mut scope = serde_json::from_str::<serde_json::Map<String, Value>>(text)?;
             scope.insert("runId".into(), Value::String(merged_run_id.into()));
-            let start = written.len();
             serde_json::to_writer(&mut written, &scope).expect(WRITES);
-            parent = Some((text, start..written.len()));
-        } else if text.contains("\"scope\"") {
-            if key == "server"
-                && let Some((original, range)) = &parent
-                && repeated_scopes(text, original, range.clone(), &mut written).is_some()
-            {
-                continue;
-            }
+        } else if !text.contains("\"scope\"") {
+            written.extend_from_slice(text.as_bytes());
+        } else if key == "server"
+            && let Ok(server) = serde_json::from_str::<TopLevel<'_>>(text)
+        {
+            written.extend(rewritten_record(&server, merged_run_id)?);
+        } else {
             let mut value = serde_json::from_str::<Value>(text)?;
             rewrite_scope_run_ids(&mut value, merged_run_id);
             serde_json::to_writer(&mut written, &value).expect(WRITES);
-        } else {
-            written.extend_from_slice(text.as_bytes());
         }
     }
     written.push(b'}');
@@ -3136,25 +3073,16 @@ mod tests {
         assert_eq!(runners, ["node:test", "vitest"]);
     }
 
+    /// What a test reached in its own process: a scope beside a log of
+    /// numbers, or as older releases wrote it.
     #[test]
     fn inline_server_scopes_match_a_recursive_rewrite() {
-        let nested = br#"{"scope":{"meta":{}},"server":[{"id":"a","scope":{"meta":{}}}]}"#;
-        let mut expected = serde_json::from_slice::<Value>(nested).unwrap();
-        rewrite_scope_run_ids(&mut expected, "new");
-        let rewritten = rewritten_contents(nested, "new", None).unwrap().unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&rewritten).unwrap(),
-            expected
-        );
         for server in [
-            r#"[{"type":"values","scope":{}},{"id":"{","vector":{"values":[true]},"scope":{}}]"#,
-            r#"[{"id":"one","scope":{}},{"id":"two","scope":{"runId":"other"}}]"#,
-            r#"[{"id":"one","scope":{}},{"id":"two"}]"#,
-            r#"[{"id":"\"scope\"","scope":{}}]"#,
-            r#"[{"scope":{},"id":"one","scope":{}}]"#,
-            r#"[{"values":[[[[1]]]],"scope":{}}]"#,
-            r#"[{"inner":{"id":"a","scope":{}}}]"#,
-            r#"{"scope":{}}"#,
+            r#"{"scope":{"runId":"old"},"log":{"modules":[["scope",0,1,0,0]],"ids":[0]}}"#,
+            r#"{"scope":{},"blocks":[{"probes":[{"id":"a","scope":{}}],"rows":[]}]}"#,
+            r#"{"scope":"none"}"#,
+            r#"[{"type":"values","scope":{}},{"id":"one","scope":{"runId":"old"}},{"id":"two"}]"#,
+            r#"[{"inner":{"id":"\"scope\"","scope":{}}}]"#,
         ] {
             let input = format!(r#"{{"scope":{{}},"server":{server}}}"#);
             let mut expected: Value = serde_json::from_str(&input).unwrap();
@@ -3164,6 +3092,41 @@ mod tests {
                 .unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&actual).unwrap(), expected);
         }
+        // A log is its text still, as it was spaced.
+        let log = |run: &str| {
+            format!(
+                r#"{{"scope":{{"runId":"{run}"}},"server":{{"scope":{{"runId":"{run}"}},"log":{{"ids": [ 1,2 ]}}}}}}"#
+            )
+        };
+        assert_eq!(
+            rewritten_contents(log("old").as_bytes(), "new", None),
+            Ok(Some(log("new").into_bytes()))
+        );
+    }
+
+    /// A journal's first line names whose its logs are: they go with the
+    /// test, and stay as they are.
+    #[test]
+    fn a_journal_of_logs_goes_with_its_test() {
+        let journal = |run: &str, test: &str| {
+            format!(
+                "{{\"type\":\"values\",\"scope\":{{\"runId\":\"{run}\",\"testId\":\"{test}\"}}}}\n{{\"log\":{{\"ids\":[0]}}}}\n{{\"log\":{{\"ids\":[4, 8]}}}}\n"
+            )
+        };
+        let superseded = BTreeSet::from(["paid".to_owned()]);
+        let rewrite = |text: String| {
+            rewritten_contents(text.as_bytes(), "merged", Some(&superseded))
+                .map(|kept| kept.map(|bytes| String::from_utf8(bytes).unwrap()))
+        };
+        assert_eq!(rewrite(journal("a", "paid")), Ok(None));
+        assert_eq!(
+            rewrite(journal("a", "paid") + &journal("a", "mail")),
+            Ok(Some(journal("merged", "mail")))
+        );
+        // What no test asked for is kept.
+        let background =
+            "{\"type\":\"values\"}\n{\"log\":{\"ids\":[0]}}\n{\"type\":\"served\",\"id\":\"a\"}\n";
+        assert_eq!(rewrite(background.into()), Ok(Some(background.into())));
     }
 
     #[test]
@@ -3211,12 +3174,13 @@ mod tests {
 
     /// A record's entries are read as raw text, which nests without a limit;
     /// a scope nested deeper than a parsed value may be is refused, whether
-    /// it is the record's own or one inside another entry.
+    /// it is the record's own, its log's or one inside another entry.
     #[test]
     fn a_scope_nested_past_the_parse_limit_is_refused() {
         let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
         for record in [
             format!("{{\"scope\":{{\"a\":{deep}}}}}"),
+            format!("{{\"server\":{{\"scope\":{{\"a\":{deep}}}}}}}"),
             format!("{{\"n\":{{\"scope\":{{}},\"d\":{deep}}}}}"),
         ] {
             let error = rewritten_contents(record.as_bytes(), "merged", None).unwrap_err();

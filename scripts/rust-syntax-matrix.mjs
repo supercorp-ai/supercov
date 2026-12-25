@@ -44,12 +44,6 @@ if (candidates.length !== cases.length)
 let outcomes = [];
 function installRuntime(target) {
   outcomes = [];
-  const pendingDefaults = new Map();
-  const emptySpread = {
-    [Symbol.iterator]() {
-      return { next: () => ({ done: true, value: undefined }) };
-    },
-  };
   target.__supercovRuntime = {
     coverageHit() {},
     mcdcBegin(id, width) {
@@ -92,16 +86,6 @@ function installRuntime(target) {
       outcomes.push(`${index} ${encoded} ${Boolean(value)}`);
       return value;
     },
-    selectionBegin(shortId, rightId) {
-      return { shortId, rightId, rightEvaluated: false };
-    },
-    selectionRight(frame, value, inferredName) {
-      frame.rightEvaluated = true;
-      return applyInferredName(value, inferredName);
-    },
-    selectionEnd(_frame, value) {
-      return value;
-    },
     parenthesizedAssignmentValue(value, inferredName) {
       let candidate;
       (candidate) = function () {};
@@ -111,32 +95,6 @@ function installRuntime(target) {
     },
     withRequestPhase(handler) {
       return handler;
-    },
-    optionalSelect(_shortId, _continuedId, value) {
-      return value;
-    },
-    optionalCallBegin(shortId, continuedId) {
-      return { shortId, continuedId, reached: false, continued: false };
-    },
-    optionalCallReached(frame, value) {
-      frame.reached = true;
-      return value;
-    },
-    optionalCallContinued(frame) {
-      frame.continued = true;
-      return emptySpread;
-    },
-    optionalCallEnd(_frame, value) {
-      return value;
-    },
-    defaultSelected(defaultId, value, inferredName) {
-      pendingDefaults.set(defaultId, (pendingDefaults.get(defaultId) ?? 0) + 1);
-      return applyInferredName(value, inferredName);
-    },
-    defaultEntered(defaultId) {
-      const pending = pendingDefaults.get(defaultId) ?? 0;
-      if (pending <= 1) pendingDefaults.delete(defaultId);
-      else pendingDefaults.set(defaultId, pending - 1);
     },
     defaultSelectedV2(file, slot, value, inferredName) {
       file.pendingDefaults[slot] += 1;
@@ -173,21 +131,6 @@ function installRuntime(target) {
     optionalCallEndV2(_file, _first, value) {
       return value;
     },
-    tryBegin(successId, catchId) {
-      return { successId, catchId, caught: false };
-    },
-    tryCatch(frame, value) {
-      frame.caught = true;
-      return value;
-    },
-    tryEnd() {},
-    loopBegin(zeroId, enteredId) {
-      return { zeroId, enteredId, entered: false };
-    },
-    loopEntered(frame) {
-      frame.entered = true;
-    },
-    loopEnd() {},
     // The infection probes: each does the program's own operation once and
     // hands its value back, as the runtime does.
     ...probeHelpers,
@@ -254,18 +197,8 @@ const runtimeExports = [
   "mcdcEndV2",
   "coverageHitV2",
   "renderedValueV2",
-  "selectionBegin",
-  "selectionRight",
-  "selectionEnd",
   "parenthesizedAssignmentValue",
   "withRequestPhase",
-  "optionalSelect",
-  "optionalCallBegin",
-  "optionalCallReached",
-  "optionalCallContinued",
-  "optionalCallEnd",
-  "defaultSelected",
-  "defaultEntered",
   "defaultSelectedV2",
   "defaultEnteredV2",
   "optionalSelectV2",
@@ -278,12 +211,6 @@ const runtimeExports = [
   "selectEndV2",
   "selectNextV2",
   "optionalCallEndV2",
-  "tryBegin",
-  "tryCatch",
-  "tryEnd",
-  "loopBegin",
-  "loopEntered",
-  "loopEnd",
   ...Object.keys(probeHelpers),
 ];
 const runtimeModule = runtimeExports
@@ -395,7 +322,6 @@ async function runBrowser(name) {
             return value;
           };
           const install = () => {
-            const pendingDefaults = new Map();
             const emptySpread = { [Symbol.iterator]: () => ({ next: () => ({ done: true }) }) };
             globalThis.__supercovRuntime = {
               coverageHit() {},
@@ -406,18 +332,8 @@ async function runBrowser(name) {
               coverageHitV2() {},
               renderedValueV2(_file, _index, value) { return value; },
               mcdcEndV2(_file, _decisionIndex, _encoded, value) { return value; },
-              selectionBegin(shortId, rightId) { return { shortId, rightId, rightEvaluated: false }; },
-              selectionRight(frame, value, inferredName) { frame.rightEvaluated = true; return applyInferredName(value, inferredName); },
-              selectionEnd(_frame, value) { return value; },
               parenthesizedAssignmentValue(value, inferredName) { let hostCandidate; (hostCandidate) = function () {}; return hostCandidate.name === "hostCandidate" ? applyInferredName(value, inferredName) : value; },
               withRequestPhase(handler) { return handler; },
-              optionalSelect(_shortId, _continuedId, value) { return value; },
-              optionalCallBegin(shortId, continuedId) { return { shortId, continuedId, reached: false, continued: false }; },
-              optionalCallReached(frame, value) { frame.reached = true; return value; },
-              optionalCallContinued(frame) { frame.continued = true; return emptySpread; },
-              optionalCallEnd(_frame, value) { return value; },
-              defaultSelected(defaultId, value, inferredName) { pendingDefaults.set(defaultId, (pendingDefaults.get(defaultId) ?? 0) + 1); return applyInferredName(value, inferredName); },
-              defaultEntered(defaultId) { const pending = pendingDefaults.get(defaultId) ?? 0; if (pending <= 1) pendingDefaults.delete(defaultId); else pendingDefaults.set(defaultId, pending - 1); },
               defaultSelectedV2(file, slot, value, inferredName) { file.pendingDefaults[slot] += 1; return applyInferredName(value, inferredName); },
               defaultEnteredV2(file, slot) { if (file.pendingDefaults[slot] > 0) file.pendingDefaults[slot] -= 1; },
               optionalSelectV2(_file, _first, value) { return value; },
@@ -438,12 +354,6 @@ async function runBrowser(name) {
               selectEndV2(_file, _tree, value) { return value; },
               selectNextV2() {},
               optionalCallEndV2(_file, _first, value) { return value; },
-              tryBegin(successId, catchId) { return { successId, catchId, caught: false }; },
-              tryCatch(frame, value) { frame.caught = true; return value; },
-              tryEnd() {},
-              loopBegin(zeroId, enteredId) { return { zeroId, enteredId, entered: false }; },
-              loopEntered(frame) { frame.entered = true; },
-              loopEnd() {},
             };
           };
           const capture = (key) => `\n;globalThis[${JSON.stringify(key)}]=(async()=>{try{return {status:'returned',value:globalThis.__matrixNormalize(await run()),effects:globalThis.__matrixNormalize(typeof observe==='function'?observe():[])}}catch(error){return {status:'threw',error:{name:String(error?.name??typeof error),message:String(error?.message??error)},effects:globalThis.__matrixNormalize(typeof observe==='function'?observe():[])}}})();`;
