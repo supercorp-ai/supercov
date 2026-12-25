@@ -653,6 +653,16 @@ fn run_javascript(
         state_written: false,
         terminal_recorded: false,
     };
+    // Git makes the copy's repository, and Docker's own command says where
+    // its daemon listens, while the project is read and copied.
+    let repository = crate::workspace::WorkspaceRepository::start(&root, cleanup.lock())
+        .map_err(|error| error.to_string())?;
+    let environment = std::env::vars().collect::<BTreeMap<_, _>>();
+    #[cfg(unix)]
+    let docker = {
+        let environment = environment.clone();
+        crate::threads::spawn(move || crate::docker_proxy::upstream_socket(&environment))
+    };
     let recovered_runs =
         recover_abandoned_runs(&root, &started_at).map_err(|error| error.to_string())?;
     if !recovered_runs.is_empty() {
@@ -662,7 +672,6 @@ fn run_javascript(
             recovered_runs.join(", ")
         );
     }
-    let environment = std::env::vars().collect::<BTreeMap<_, _>>();
     let source_roots = crate::source_discovery::configured_source_roots(&environment);
     let project = crate::project_discovery::discover_coverage_project_of_any_size(
         &root,
@@ -795,7 +804,7 @@ fn run_javascript(
     cleanup.set_workspace(workspace.clone());
     // The workspace this one replaced is in the trash now.
     crate::lifecycle::sweep_trash_in_background(&root);
-    if let Err(error) = crate::workspace::mirror_git_repository(&root, &workspace)
+    if let Err(error) = repository.place(&workspace)
         && std::env::var_os("SUPERCOV_DEBUG").is_some()
     {
         eprintln!("[supercov] the workspace has no git repository of its own: {error}");
@@ -1186,16 +1195,22 @@ fn run_javascript(
     #[cfg(unix)]
     // There is JavaScript source or a server here: a run with neither ended
     // above.
-    let mut docker_proxy = start_docker_relay(
-        &root,
-        &workspace,
-        &docker_state,
-        &frontend.preload_path,
-        &servers,
-        &environment,
-        &mut overrides,
-        diagnostics,
-    );
+    let mut docker_proxy = docker
+        .join()
+        .unwrap_or_else(crate::threads::rethrow)
+        .and_then(|upstream| {
+            start_docker_relay(
+                &root,
+                &workspace,
+                &docker_state,
+                &frontend.preload_path,
+                &servers,
+                upstream,
+                &environment,
+                &mut overrides,
+                diagnostics,
+            )
+        });
     // What bootstrap.cjs installs in a process that runs the workspace without
     // these settings: one started in a container or VM the workspace is
     // mounted into. It moves `root` to where it sees the workspace from.
@@ -2351,11 +2366,11 @@ fn start_docker_relay(
     docker_state: &Path,
     preload: &Path,
     servers: &[Server],
+    upstream: PathBuf,
     environment: &BTreeMap<String, String>,
     overrides: &mut BTreeMap<String, String>,
     diagnostics: &mut dyn std::io::Write,
 ) -> Option<crate::docker_proxy::DockerProxy> {
-    let upstream = crate::docker_proxy::upstream_socket(environment)?;
     let mut names = overrides
         .keys()
         .filter(|name| name.starts_with("SUPERCOV_"))

@@ -23161,56 +23161,35 @@ fn tests_affected_names_the_record_it_cannot_read() {
 }
 
 /// The workspace gets a git repository of its own that borrows the
-/// project's objects: its branches and tags, its HEAD, branch or detached
-/// commit, remotes and their branches, and an index. Each step of that failing leaves the workspace
-/// without one and the run goes on; asked to, it says which step failed.
+/// project's objects: its branches and tags, its HEAD, its remotes and their
+/// branches, and an index. A step of that failing -- one of git's answers,
+/// the objects borrowed, the repository put in the copy -- leaves the
+/// workspace without one and the run goes on; asked to, it says which step
+/// failed.
 #[test]
 fn a_workspace_whose_git_repository_cannot_be_made_runs_without_one() {
-    let on_branch = [
-        ("git@1", "git init --quiet --bare"),
-        ("git@2", "git rev-parse --git-common-dir"),
-        ("git@3", "git fetch --quiet --no-tags"),
-        ("git@4", "git config core.bare false"),
-        ("git@6", "git symbolic-ref HEAD refs/heads/"),
-        ("git@7", "git remote: injected fault at git"),
-        ("git@8", "git config --get remote.origin.url"),
-        ("git@9", "git remote add origin https://example.com/w.git"),
-        ("git@10", "git fetch --quiet --no-tags"),
-        ("git@11", "git read-tree HEAD"),
-        (
-            "fs.create_dir_all#workspace.repository-info.create-dir-all",
-            "injected fault at fs",
-        ),
-        // The objects borrowed, then Supercov's directories excluded.
-        ("fs.write@3", "injected fault at fs"),
-        ("fs.write@4", "injected fault at fs"),
-    ];
-    let detached = [
-        ("git@6", "git rev-parse HEAD"),
-        ("git@7", "git update-ref --no-deref HEAD"),
-        // HEAD set, the next step failing.
-        ("git@8", "git remote: injected fault at git"),
-    ];
-    for (detach, cases) in [(false, &on_branch[..]), (true, &detached[..])] {
-        for (fault, said) in cases {
-            let project = Project::cart("workspace-git");
-            project.git(&["remote", "add", "origin", "https://example.com/w.git"]);
-            if detach {
-                project.git(&["checkout", "-q", "--detach"]);
-            }
-            let ran = project.supercov_with(
-                &["--", "node", "--test"],
-                &[("SUPERCOV_TEST_FAULT", fault), ("SUPERCOV_DEBUG", "1")],
-            );
-            let stderr = ran.stderr();
-            assert_eq!(ran.code(), 0, "{fault}: {stderr}");
-            assert!(
-                stderr.contains(&format!(
-                    "the workspace has no git repository of its own: {said}"
-                )),
-                "{fault}: {stderr}"
-            );
-        }
+    for (fault, said) in [
+        ("git@1", "git init --quiet"),
+        ("git@2", "git rev-parse --git-common-dir HEAD"),
+        ("git@3", "git for-each-ref"),
+        ("git@5", "git read-tree HEAD"),
+        ("repository@1", "injected fault at repository"),
+        ("repository@7", "injected fault at repository"),
+    ] {
+        let project = Project::cart("workspace-git");
+        project.git(&["remote", "add", "origin", "https://example.com/w.git"]);
+        let ran = project.supercov_with(
+            &["--", "node", "--test"],
+            &[("SUPERCOV_TEST_FAULT", fault), ("SUPERCOV_DEBUG", "1")],
+        );
+        let stderr = ran.stderr();
+        assert_eq!(ran.code(), 0, "{fault}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "the workspace has no git repository of its own: {said}"
+            )),
+            "{fault}: {stderr}"
+        );
     }
 }
 

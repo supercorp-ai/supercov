@@ -2268,114 +2268,213 @@ fn git_at(directory: &Path) -> std::process::Command {
     command
 }
 
-/// Give the workspace a git repository of its own, as the project has one.
+/// Git's answer to `arguments` in `directory`, as it wrote it.
+fn git_answer(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>, String> {
+    let output = crate::fault::io("git", io::ErrorKind::NotFound, || {
+        git_at(directory)
+            .args(arguments)
+            // The repository's references are written as git's files are.
+            .env("GIT_DEFAULT_REF_FORMAT", "files")
+            .stdin(std::process::Stdio::null())
+            .launch_output()
+    })
+    .map_err(|error| format!("git {}: {error}", arguments.join(" ")))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(format!(
+            "git {}: {}",
+            arguments.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// The workspace's own git repository, made on a thread of its own while the
+/// rest of the run starts.
 ///
 /// Tools in a test command read git: npm's template-oss-check derives the
 /// repository and release branches it expects from it, and semver's posttest
 /// failed without one ("\"repository\" ... expected to be removed"). The
 /// project's own .git is never shared -- a test's `git add` or `commit`
-/// would then change the user's index and refs -- so this is a clone that
-/// borrows the project's objects and has its own refs, index and config: the
-/// project's HEAD, remotes and remote branches, and an index read from HEAD.
-/// Best effort: without git, or on any failure, the workspace has no .git.
-pub fn mirror_git_repository(root: &Path, workspace: &Path) -> Result<(), String> {
-    if fs::symlink_metadata(root.join(".git")).is_err() {
-        return Ok(());
+/// would then change the user's index and refs -- so this is a repository
+/// that borrows the project's objects and has its own refs, index and config:
+/// the project's HEAD, branches, tags, remotes and remote branches, and an
+/// index read from HEAD. Best effort: without git, or on any failure, the
+/// workspace has no .git.
+pub struct WorkspaceRepository {
+    /// Beside the copy, whose lock this run holds: its own to write.
+    at: PathBuf,
+    making: Option<crate::threads::Thread<Result<(), String>>>,
+}
+
+impl WorkspaceRepository {
+    /// Starts making the repository of the copy `lock` holds, where the
+    /// project has one.
+    pub fn start(root: &Path, lock: &ProjectLock) -> Result<Self, WorkspaceError> {
+        let workspace = require_lock(root, lock)?;
+        ensure_container(root)?;
+        let name = format!(".{}.repository", root.file_name().expect(NAMED).display());
+        Ok(Self::made_at(root, workspace.with_file_name(name)))
     }
-    let target = workspace.join(".git");
-    let git = |directory: &Path, arguments: &[&str]| -> Result<String, String> {
-        let output = crate::fault::io("git", io::ErrorKind::NotFound, || {
-            git_at(directory)
-                .args(arguments)
-                .stdin(std::process::Stdio::null())
-                .launch_output()
-        })
-        .map_err(|error| format!("git {}: {error}", arguments.join(" ")))?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        } else {
-            Err(format!(
-                "git {}: {}",
-                arguments.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))
-        }
-    };
-    let result = (|| {
-        if fs::symlink_metadata(&target).is_ok() {
-            // fault-site: workspace.mirror-git-repository
-            fs::remove_dir_all(&target).map_err(|error| error.to_string())?;
-        }
-        let source = root.to_string_lossy();
-        let destination = target.to_string_lossy();
-        // The repository `clone --shared --bare` makes from a full one: the
-        // project's objects borrowed, its branches and tags fetched, which
-        // finds every object there and copies none. From a shallow one -- a
-        // CI checkout -- clone borrows nothing and packed every object again:
-        // 34 MB and 0.3 s of git each run in Excalidraw's. Its shallow
-        // boundary is kept, as the clone kept it.
-        git(workspace, &["init", "--quiet", "--bare", &destination])?;
-        let common = root.join(git(root, &["rev-parse", "--git-common-dir"])?);
-        // fault-site: workspace.mirror-git-repository.alternates
-        fs::write(
-            target.join("objects/info/alternates"),
-            format!("{}\n", common.join("objects").display()),
-        )
-        .map_err(|error| error.to_string())?;
-        if let Ok(shallow) = fs::read(common.join("shallow")) {
-            // fault-site: workspace.mirror-git-repository.shallow
-            fs::write(target.join("shallow"), shallow).map_err(|error| error.to_string())?;
-        }
-        git(
-            workspace,
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                &source,
-                "+refs/heads/*:refs/heads/*",
-                "+refs/tags/*:refs/tags/*",
-            ],
-        )?;
-        git(workspace, &["config", "core.bare", "false"])?;
-        match git(root, &["symbolic-ref", "-q", "HEAD"]) {
-            Ok(branch) => git(workspace, &["symbolic-ref", "HEAD", &branch])?,
-            Err(_) => {
-                let commit = git(root, &["rev-parse", "HEAD"])?;
-                git(workspace, &["update-ref", "--no-deref", "HEAD", &commit])?
-            }
+
+    fn made_at(root: &Path, at: PathBuf) -> Self {
+        let making = root.join(".git").exists().then(|| {
+            let (root, at) = (root.to_owned(), at.clone());
+            crate::threads::spawn(move || make_repository(&root, &at))
+        });
+        Self { at, making }
+    }
+
+    /// Waits for it and puts it in `workspace`.
+    pub fn place(mut self, workspace: &Path) -> Result<(), String> {
+        let Some(making) = self.making.take() else {
+            return Ok(());
         };
-        let remotes = git(root, &["remote"])?;
-        for name in remotes.lines().filter(|name| !name.is_empty()) {
-            // As configured: get-url applies the user's insteadOf rewrites,
-            // which the clone's own reads apply again.
-            let url = git(root, &["config", "--get", &format!("remote.{name}.url")])?;
-            git(workspace, &["remote", "add", name, &url])?;
-        }
-        git(
-            workspace,
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                &source,
-                "+refs/remotes/*:refs/remotes/*",
-            ],
-        )?;
-        git(workspace, &["read-tree", "HEAD"])?;
-        // Supercov's own directories are not the command's untracked files.
-        let exclude = target.join("info/exclude");
-        // fault-site: workspace.repository-info.create-dir-all
-        fs::create_dir_all(target.join("info")).map_err(|error| error.to_string())?;
-        let mut patterns = fs::read_to_string(&exclude).unwrap_or_default();
-        patterns.push_str("\n.supercov/\n");
-        fs::write(&exclude, patterns).map_err(|error| error.to_string())?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&target);
+        making.join().unwrap_or_else(crate::threads::rethrow)?;
+        repository_step(|| std::fs::rename(self.at.join(".git"), workspace.join(".git")))
     }
-    result
+}
+
+impl Drop for WorkspaceRepository {
+    /// Nothing is left beside the copy, of a run that stopped before it had
+    /// a copy either: git has ended first.
+    fn drop(&mut self) {
+        if let Some(making) = self.making.take() {
+            let _ = making.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.at);
+    }
+}
+
+/// A step of making the repository in the file system: a site of its own, as
+/// these run beside the run's other steps, whose calls tests count.
+fn repository_step<T>(step: impl FnOnce() -> io::Result<T>) -> Result<T, String> {
+    crate::fault::io("repository", io::ErrorKind::PermissionDenied, step)
+        .map_err(|error| error.to_string())
+}
+
+/// Makes a repository at `at` that reads as the one at `root` does.
+fn make_repository(root: &Path, at: &Path) -> Result<(), String> {
+    // What a run that was killed as it made one left.
+    if at.exists() {
+        repository_step(|| std::fs::remove_dir_all(at))?;
+    }
+    git_answer(root, &["init", "--quiet", &at.to_string_lossy()])?;
+    let own = at.join(".git");
+    let write = |file: &str, contents: &[u8]| {
+        let path = own.join(file);
+        repository_step(|| {
+            std::fs::create_dir_all(path.parent().expect("a file of the repository"))?;
+            std::fs::write(&path, contents)
+        })
+    };
+    let head = git_answer(
+        root,
+        &[
+            "rev-parse",
+            "--git-common-dir",
+            "HEAD",
+            "--symbolic-full-name",
+            "HEAD",
+        ],
+    )?;
+    let head = String::from_utf8_lossy(&head);
+    let mut head = head.lines();
+    let mut answer = || head.next().unwrap_or_default();
+    let (common, commit, branch) = (root.join(answer()), answer(), answer());
+    // The project's objects are borrowed, and none copied: from a shallow
+    // project -- a CI checkout -- a clone borrows nothing and packed every
+    // object again, 34 MB and 0.3 s of git each run in Excalidraw's. Its
+    // shallow boundary is kept.
+    write(
+        "objects/info/alternates",
+        format!("{}\n", common.join("objects").display()).as_bytes(),
+    )?;
+    if let Ok(shallow) = std::fs::read(common.join("shallow")) {
+        write("shallow", &shallow)?;
+    }
+    // The branches and tags as git packs them, each on its line. One that
+    // names another (`refs/remotes/origin/HEAD`) is a file that says so.
+    let listed = git_answer(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname) %(symref)",
+            "refs/heads",
+            "refs/tags",
+            "refs/remotes",
+        ],
+    )?;
+    let mut packed = b"# pack-refs with: sorted \n".to_vec();
+    for line in listed.split(|byte| *byte == b'\n') {
+        match line.split_last() {
+            Some((b' ', reference)) => {
+                packed.extend_from_slice(reference);
+                packed.push(b'\n');
+            }
+            Some(_) => {
+                let named = String::from_utf8_lossy(line);
+                let mut words = named.split(' ').skip(1);
+                let mut word = || words.next().unwrap_or_default();
+                let (name, target) = (word(), word());
+                write(name, format!("ref: {target}\n").as_bytes())?;
+            }
+            None => {}
+        }
+    }
+    write("packed-refs", &packed)?;
+    write(
+        "HEAD",
+        // A detached HEAD's full name is its own.
+        if branch == "HEAD" {
+            format!("{commit}\n")
+        } else {
+            format!("ref: {branch}\n")
+        }
+        .as_bytes(),
+    )?;
+    // As configured: `git remote get-url` applies the user's insteadOf
+    // rewrites, which git's own reads apply again. Git finds none where the
+    // project has no remote, and says so by failing.
+    let mut config = repository_step(|| std::fs::read_to_string(own.join("config")))?;
+    let remotes = git_answer(
+        root,
+        &["config", "-z", "--get-regexp", r"^remote\..*\.url$"],
+    )
+    .unwrap_or_default();
+    let remotes = String::from_utf8_lossy(&remotes);
+    let mut addresses = BTreeMap::<_, Vec<_>>::new();
+    for (key, address) in remotes
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\n'))
+    {
+        let name = &key["remote.".len()..key.len() - ".url".len()];
+        addresses.entry(name).or_default().push(address);
+    }
+    for (name, addresses) in addresses {
+        config.push_str(&format!("[remote {}]\n", configured(name)));
+        for address in addresses {
+            config.push_str(&format!("\turl = {}\n", configured(address)));
+        }
+        let fetched = format!("+refs/heads/*:refs/remotes/{name}/*");
+        config.push_str(&format!("\tfetch = {}\n", configured(&fetched)));
+    }
+    write("config", config.as_bytes())?;
+    git_answer(at, &["read-tree", "HEAD"])?;
+    // Supercov's own directories are not the command's untracked files.
+    let mut excluded = std::fs::read(own.join("info/exclude")).unwrap_or_default();
+    excluded.extend_from_slice(b"\n.supercov/\n");
+    write("info/exclude", &excluded)
+}
+
+/// `value` in quotes, as git's configuration is read.
+fn configured(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    format!("\"{escaped}\"")
 }
 
 /// Keep the files Supercov rewrote out of the workspace repository's status:
@@ -3790,22 +3889,41 @@ mod tests {
         (root, workspace)
     }
 
+    fn git(directory: &Path, arguments: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// The fixture's project with one commit, on `branch`.
+    fn committed(root: &Path, branch: &str) {
+        git(
+            root,
+            &["init", "--quiet", &format!("--initial-branch={branch}")],
+        );
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["add", "src/app.ts"]);
+        git(root, &["commit", "--quiet", "-m", "first"]);
+    }
+
+    /// The repository a run makes for its copy, put in the fixture's.
+    fn mirrored(root: &Path, workspace: &Path) -> Result<(), String> {
+        let beside = workspace.with_file_name("repository");
+        let placed = WorkspaceRepository::made_at(root, beside.clone()).place(workspace);
+        assert!(!beside.exists(), "nothing is left beside the copy");
+        placed
+    }
+
     #[test]
     fn the_workspace_has_a_repository_of_its_own_that_reads_like_the_project() {
         let (root, workspace) = writeback_fixture("git-mirror");
-        let git = |directory: &Path, arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(directory)
-                .args(arguments)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {arguments:?}: {output:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        };
-        git(&root, &["init", "--quiet", "--initial-branch=release/v2"]);
-        git(&root, &["config", "user.email", "test@example.com"]);
-        git(&root, &["config", "user.name", "Test"]);
+        committed(&root, "release/v2");
         git(
             &root,
             &[
@@ -3815,11 +3933,9 @@ mod tests {
                 "https://github.com/example/app.git",
             ],
         );
-        git(&root, &["add", "src/app.ts"]);
-        git(&root, &["commit", "--quiet", "-m", "first"]);
         let head = git(&root, &["rev-parse", "HEAD"]);
 
-        mirror_git_repository(&root, &workspace).unwrap();
+        mirrored(&root, &workspace).unwrap();
         assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), head);
         assert_eq!(
             git(&workspace, &["symbolic-ref", "HEAD"]),
@@ -5867,16 +5983,6 @@ mod tests {
     #[test]
     fn a_shallow_project_s_objects_are_borrowed_and_its_boundary_kept() {
         let (root, workspace) = writeback_fixture("git-shallow");
-        let git = |directory: &Path, arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(directory)
-                .args(arguments)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {arguments:?}: {output:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        };
         let full = root.parent().unwrap().join("full");
         fs::create_dir_all(full.join("src")).unwrap();
         git(&full, &["init", "--quiet"]);
@@ -5895,8 +6001,8 @@ mod tests {
             &["clone", "--quiet", "--depth", "1", &url, "project"],
         );
 
-        mirror_git_repository(&root, &workspace).unwrap();
-        let mirrored = workspace.join(".git");
+        mirrored(&root, &workspace).unwrap();
+        let repository = workspace.join(".git");
         assert_eq!(
             git(&workspace, &["rev-parse", "HEAD"]),
             git(&root, &["rev-parse", "HEAD"])
@@ -5904,55 +6010,178 @@ mod tests {
         assert_eq!(git(&workspace, &["rev-list", "--count", "HEAD"]), "1");
         assert_eq!(git(&workspace, &["show", "HEAD:src/app.ts"]), "second");
         assert_eq!(
-            fs::read(mirrored.join("shallow")).unwrap(),
+            fs::read(repository.join("shallow")).unwrap(),
             fs::read(root.join(".git/shallow")).unwrap()
         );
         assert_eq!(
-            fs::read_dir(mirrored.join("objects/pack")).unwrap().count(),
+            fs::read_dir(repository.join("objects/pack"))
+                .unwrap()
+                .count(),
             0
         );
         assert_eq!(
-            fs::read_to_string(mirrored.join("objects/info/alternates")).unwrap(),
+            fs::read_to_string(repository.join("objects/info/alternates")).unwrap(),
             format!("{}\n", root.join(".git").join("objects").display())
         );
 
-        for site in [
-            "fs.write#workspace.mirror-git-repository.alternates",
-            "fs.write#workspace.mirror-git-repository.shallow",
+        // Each step of making it that fails is an error: what a killed run
+        // left cleared away, the objects borrowed, the shallow boundary, the
+        // remote's own HEAD, the packed references, HEAD, the configuration
+        // read and written, the paths excluded.
+        let at = workspace.with_file_name("repository");
+        fs::create_dir_all(at.join("left/by/a/killed/run")).unwrap();
+        let steps = (1..)
+            .take_while(|step| {
+                crate::fault::during(&format!("repository@{step}"), || {
+                    make_repository(&root, &at)
+                })
+                .is_err()
+            })
+            .count();
+        assert_eq!(steps, 9);
+        assert!(!at.join("left").exists());
+        // So is each of git's answers, but which remotes there are.
+        let answered = (1..=5)
+            .map(|asked| {
+                crate::fault::during(&format!("git@{asked}"), || make_repository(&root, &at))
+                    .is_ok()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(answered, [false, false, false, true, false]);
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// The project's branches, tags, remotes and their branches are the
+    /// copy's, each as the project has it: an annotated tag, a remote's own
+    /// HEAD, an address or a name git keeps in quotes, two addresses of one
+    /// remote.
+    #[test]
+    fn the_workspace_s_references_and_remotes_are_the_project_s() {
+        let (root, workspace) = writeback_fixture("git-references");
+        committed(&root, "main");
+        git(&root, &["branch", "feature/one"]);
+        git(&root, &["tag", "v1"]);
+        git(&root, &["tag", "-a", "v2", "-m", "annotated"]);
+        git(
+            &root,
+            &["update-ref", "refs/remotes/origin/main", "refs/heads/main"],
+        );
+        git(
+            &root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        for (name, address) in [
+            ("origin", "https://github.com/example/app.git"),
+            ("up.stream", "C:\\work\\\"quoted\" app ; # not a comment"),
         ] {
-            let failed = crate::fault::during(site, || mirror_git_repository(&root, &workspace));
-            assert!(failed.is_err(), "{site}");
-            assert!(!mirrored.exists(), "{site}");
+            git(&root, &["remote", "add", name, address]);
+        }
+        git(
+            &root,
+            &["remote", "set-url", "--add", "origin", "ssh://second/app"],
+        );
+        mirrored(&root, &workspace).unwrap();
+        for asked in [
+            &["for-each-ref"][..],
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(symref) %(*objectname)",
+            ],
+            &["remote", "--verbose"],
+            &["config", "--get-all", "remote.origin.url"],
+            &["config", "--get-all", "remote.up.stream.url"],
+            &["config", "--get-regexp", r"^remote\..*\.fetch$"],
+            &["ls-files", "--stage"],
+            &["describe", "--tags"],
+            &["log", "--format=%H %D", "--decorate=full"],
+        ] {
+            assert_eq!(git(&workspace, asked), git(&root, asked), "{asked:?}");
         }
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
-    /// The repository is made again over one already there, and nothing is
-    /// hidden that is not asked for or not tracked.
+    /// A project at a commit of no branch, and one that is a linked checkout
+    /// of another repository, have it in the copy too; one with no commit
+    /// has nothing to read, and a directory that is no repository gets none.
     #[test]
-    fn the_workspace_repository_is_remade_and_hides_only_tracked_files() {
-        let (root, workspace) = writeback_fixture("git-again");
-        let git = |directory: &Path, arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(directory)
-                .args(arguments)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {arguments:?}: {output:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        };
+    fn the_workspace_is_at_the_commit_the_project_is_at() {
+        let (root, workspace) = writeback_fixture("git-head");
+        mirrored(&root, &workspace).unwrap();
+        assert!(!workspace.join(".git").exists());
         git(&root, &["init", "--quiet"]);
-        git(&root, &["config", "user.email", "test@example.com"]);
-        git(&root, &["config", "user.name", "Test"]);
-        git(&root, &["add", "src/app.ts"]);
-        git(&root, &["commit", "--quiet", "-m", "first"]);
-        mirror_git_repository(&root, &workspace).unwrap();
-        mirror_git_repository(&root, &workspace).unwrap();
-        assert_eq!(
-            git(&workspace, &["rev-parse", "HEAD"]),
-            git(&root, &["rev-parse", "HEAD"])
+        let unborn = mirrored(&root, &workspace).unwrap_err();
+        assert!(unborn.starts_with("git rev-parse"), "{unborn}");
+        assert!(!workspace.join(".git").exists());
+
+        committed(&root, "main");
+        let linked = root.with_file_name("linked");
+        let named = linked.to_string_lossy();
+        git(
+            &root,
+            &["worktree", "add", "--quiet", "-b", "beside", &named],
         );
+        git(&root, &["checkout", "--quiet", "--detach"]);
+        for project in [&root, &linked] {
+            let copy = project.with_extension("copy");
+            fs::create_dir_all(copy.join("src")).unwrap();
+            fs::copy(project.join("src/app.ts"), copy.join("src/app.ts")).unwrap();
+            mirrored(project, &copy).unwrap();
+            for asked in [
+                &["rev-parse", "HEAD"][..],
+                &["rev-parse", "--symbolic-full-name", "HEAD"],
+                &["for-each-ref"],
+                &["status", "--porcelain"],
+            ] {
+                assert_eq!(git(&copy, asked), git(project, asked), "{asked:?}");
+            }
+        }
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// A run that ends before its copy is there, or whose repository cannot
+    /// be put in it, leaves no repository beside it, and one is started only
+    /// for a copy the run holds.
+    #[test]
+    fn a_repository_that_is_not_placed_is_cleared_away() {
+        let (root, workspace) = writeback_fixture("git-unplaced");
+        committed(&root, "main");
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        let repository = WorkspaceRepository::start(&root, &lock).unwrap();
+        let beside = repository.at.clone();
+        assert_eq!(
+            beside.parent(),
+            cached_workspace_path(&root, &lock).parent()
+        );
+        drop(repository);
+        assert!(!beside.exists());
+        let repository = WorkspaceRepository::start(&root, &lock).unwrap();
+        let unplaced = crate::fault::during("repository", || repository.place(&workspace));
+        assert!(unplaced.is_err());
+        assert!(!beside.exists() && !workspace.join(".git").exists());
+        assert!(matches!(
+            WorkspaceRepository::start(&workspace, &lock).map(drop),
+            Err(WorkspaceError::MissingLock)
+        ));
+        fs::remove_dir_all(workspace_container(&root)).unwrap();
+        fs::write(workspace_container(&root), "a file").unwrap();
+        assert!(matches!(
+            WorkspaceRepository::start(&root, &lock).map(drop),
+            Err(WorkspaceError::UnsafePath(_))
+        ));
+        lock.release().unwrap();
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// Nothing is hidden that is not asked for or not tracked.
+    #[test]
+    fn the_workspace_repository_hides_only_tracked_files() {
+        let (root, workspace) = writeback_fixture("git-hides");
+        committed(&root, "main");
+        mirrored(&root, &workspace).unwrap();
         hide_rewritten_files(&workspace, &[]);
         hide_rewritten_files(&workspace, &["src/untracked.ts".to_owned()]);
         assert_eq!(git(&workspace, &["ls-files", "-v"]), "H src/app.ts");
@@ -6445,21 +6674,16 @@ mod tests {
     }
 
     /// The workspace repository is best effort: a git that cannot start
-    /// hides nothing, and an old repository that cannot be cleared away is
-    /// an error.
+    /// hides nothing.
     #[test]
     fn a_workspace_repository_git_cannot_reach_is_left_as_it_is() {
         let (root, workspace) = writeback_fixture("git-unreachable");
-        fs::create_dir_all(workspace.join(".git")).unwrap();
+        committed(&root, "main");
+        mirrored(&root, &workspace).unwrap();
         crate::fault::during("git", || {
             hide_rewritten_files(&workspace, &["src/app.ts".to_owned()]);
         });
-        fs::create_dir_all(root.join(".git")).unwrap();
-        let mirrored =
-            crate::fault::during("fs.remove_dir_all#workspace.mirror-git-repository", || {
-                mirror_git_repository(&root, &workspace)
-            });
-        assert!(mirrored.is_err());
+        assert_eq!(git(&workspace, &["ls-files", "-v"]), "H src/app.ts");
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
