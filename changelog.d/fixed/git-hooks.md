@@ -1,0 +1,1 @@
+- Supercov run from a git hook leaves the commit alone. A `git commit -a` whose pre-commit hook ran the tests under Supercov was made without its changes, and git then hid every edit of the measured files. `git ls-files -v | grep '^S'` lists files hidden that way, and `git update-index --no-skip-worktree <file>` shows each again.

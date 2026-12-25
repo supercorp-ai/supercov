@@ -8999,6 +8999,48 @@ fn passes_plainly(project: &Project, command: &[&str]) {
     );
 }
 
+/// A commit hands its hooks the index it is made of, and in a linked checkout
+/// the repository too. Supercov made its copy's repository in them: a
+/// `git commit -a` whose hook ran Supercov held no changes, and git then hid
+/// every edit of a measured file.
+#[cfg(unix)]
+#[test]
+fn a_commit_whose_hook_runs_supercov_holds_its_changes() {
+    let project = Project::cart("commit-hook");
+    project.write(".gitignore", ".supercov\nlinked\n");
+    project.commit("ignore what a run keeps");
+    let supercov = project.supercov_command(&[]);
+    project.write_script(
+        ".git/hooks/pre-commit",
+        &format!(
+            "#!/bin/sh\nexec '{}' -- node --test\n",
+            supercov.get_program().display()
+        ),
+    );
+    project.git(&["worktree", "add", "-q", "linked"]);
+    let linked = Project {
+        root: project.root.join("linked"),
+    };
+    for checkout in [&project, &linked] {
+        let source = checkout.read("src/cart.js");
+        checkout.write("src/cart.js", &format!("{source}// edited\n"));
+        checkout.git(&["commit", "-qam", "edited"]);
+        assert!(checkout.latest().starts_with("run_"), "the hook measured");
+        assert_eq!(
+            checkout.git(&["show", "--format=%s", "--name-only"]),
+            "edited\n\nsrc/cart.js\n"
+        );
+        let index = checkout.git(&["ls-files", "-v"]);
+        assert!(index.lines().all(|file| file.starts_with("H ")), "{index}");
+    }
+    assert!(
+        !project
+            .root
+            .join(".git/worktrees/linked/FETCH_HEAD")
+            .exists()
+    );
+}
+
 /// What the test files below share: where it runs.
 #[cfg(unix)]
 const RUNTIME_PROBE: &str =
