@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
@@ -117,10 +117,10 @@ test("Jest prints a rewritten file's frame as the project's path, and its code a
   // paths, so what is loaded is read as it is.
   const { copy } = project(t);
   const seen = run(copy, "jest");
-  assert.equal(seen.printed, "lib/crypto.ts");
+  assert.equal(seen.printed, join("lib/crypto.ts"));
   assert.equal(seen.jest, "authored one\nauthored two\n");
-  assert.equal(seen.elsewhere, "../../../../lib/crypto.ts");
-  assert.equal(seen.outside, "../../../../lib/other.ts");
+  assert.equal(seen.elsewhere, join("../../../../lib/crypto.ts"));
+  assert.equal(seen.outside, join("../../../../lib/other.ts"));
   assert.deepEqual(mapOf(seen.loaded).sources, mapOf(readFileSync(resolve(copy, "lib/crypto.ts"), "utf8")).sources);
 });
 

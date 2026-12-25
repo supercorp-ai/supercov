@@ -1,18 +1,19 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { delimiter } from "node:path";
-import { WASM_OUT, avaArguments, buildOnce, commandFor, drive, nodeTestWords, shellQuoted, shellWords, jestArguments, mochaArguments, outcomes, packageIsCommonJs, slots, vitestArguments, withoutNpx } from "../../runtime/javascript/strongJobs.mjs";
+import { WASM_OUT, avaArguments, buildOnce, commandFor, drive, nodeTestWords, shellQuoted, shellWords, jestArguments, mochaArguments, outcomes, packageIsCommonJs, slots, vitestArguments, windowsCommand, withoutNpx } from "../../runtime/javascript/strongJobs.mjs";
 
 const runner = resolve(import.meta.dirname, "fixtures/strong-jobs-runner.mjs");
 
 // A strong pass's driver over a runner whose tests do what `rules` says
 // (fixtures/strong-jobs-runner.mjs), each mutant's verdict by id.
-async function pass({ tests, mutants, listed, rules, files, workers = 4, aloneGraceMs, baselineGraceMs = 1_500, build }) {
+async function pass({ tests, mutants, listed, rules, files, workers = 4, aloneGraceMs, baselineGraceMs = 1_500, build, command = () => [process.execPath, runner] }) {
     const root = mkdtempSync(join(tmpdir(), "supercov-strong-jobs-"));
     try {
         mkdirSync(join(root, ".supercov/frontend-evidence"), { recursive: true });
@@ -20,7 +21,7 @@ async function pass({ tests, mutants, listed, rules, files, workers = 4, aloneGr
         writeFileSync(join(root, "suite.json"), JSON.stringify({ files, rules }));
         const resultsPath = join(root, "results.jsonl");
         await drive({
-            command: [process.execPath, runner],
+            command: command(root),
             ...(build === undefined ? {} : { build: build(root) }),
             plan: { tests, mutants },
             resultsPath,
@@ -444,8 +445,9 @@ test("a job that ends once the pass is told to stop decides nothing", async () =
 
 // Ctrl-C reaches the driver, not its jobs, which run in process groups of
 // their own: they stop with it. And a finished job leaves nothing on disk.
+// On Windows no process can send another a signal it could act on.
 for (const signal of ["SIGINT", "SIGTERM"]) {
-    test(`every job stops when the pass gets ${signal}`, async (t) => {
+    test(`every job stops when the pass gets ${signal}`, { skip: process.platform === "win32" }, async (t) => {
         const root = mkdtempSync(join(tmpdir(), "supercov-strong-jobs-"));
         t.after(() => rmSync(root, { recursive: true, force: true }));
         mkdirSync(join(root, ".supercov/frontend-evidence"), { recursive: true });
@@ -565,7 +567,7 @@ test("a command that starts Jest or Mocha itself names its arguments to them", (
 // The wasm output wrapper (strongWasmOut.cjs, embedded in strongJobs.mjs):
 // the tool writes elsewhere, each file is renamed into place only where it
 // changed, and the wrapper notes that it ran.
-test("a rebuild of the same wasm glue changes nothing in place", () => {
+test("a rebuild of the same wasm glue changes nothing in place", { skip: process.platform === "win32" && "the tool's stand-in is a shell script" }, () => {
   assert.equal(WASM_OUT, readFileSync(resolve(import.meta.dirname, "../../runtime/javascript/strongWasmOut.cjs"), "utf8"));
   const root = mkdtempSync(join(tmpdir(), "supercov-wasm-out-"));
   try {
@@ -646,6 +648,55 @@ test("a command's build runs once: what it noted", async () => {
     finally {
         rmSync(root, { recursive: true, force: true });
     }
+});
+
+// Windows starts an .exe itself, and what npm installs, .cmd files, through
+// cmd.exe, which reads a line: each word is escaped so it stays one.
+test("a command on Windows is started with the words it was given", () => {
+    const root = mkdtempSync(join(tmpdir(), "supercov-windows-command-"));
+    try {
+        for (const file of ["with space/node.exe", "with space/npx.cmd", "node_modules/.bin/tool.cmd", "own.bat", "later/node.cmd"]) {
+            mkdirSync(dirname(join(root, file)), { recursive: true });
+            writeFileSync(join(root, file), "");
+        }
+        const environment = { Path: `${join(root, "with space")};;${join(root, "later")}`, PathExt: ".exe;.bat;.cmd", ComSpec: "shell" };
+        const command = (...words) => windowsCommand(words, root, environment);
+        const words = ["--test", "t/a b.js", 'say "hi" & go', "%PATH%", "ends\\", 'a\\"b'];
+        assert.deepEqual(command("node", ...words), { program: join(root, "with space/node.exe"), args: words, options: {} });
+        const { program, args, options } = command("npx", ...words);
+        assert.deepEqual([program, args.slice(0, 3), options], ["shell", ["/d", "/s", "/c"], { windowsVerbatimArguments: true }]);
+        // What cmd.exe hands on: the line without its carets, its words quoted.
+        const unescaped = (line) => line.replace(/\^(.)/g, "$1");
+        assert.equal(unescaped(args[3]), `"${join(root, "with space/npx.cmd")} "--test" "t/a b.js" "say \\"hi\\" & go" "%PATH%" "ends\\\\" "a\\\\\\"b""`);
+        // cmd.exe itself reads nothing in it but the spaces between them.
+        const read = args[3].slice(1, -1).replace(/\^./g, "");
+        assert.doesNotMatch(read, /[()\][%!"`<>&|;,*?]/);
+        assert.equal(read.split(" ").length, words.length + 1);
+        // A package's own tool hands its arguments on to a second reading.
+        const own = command("node_modules/.bin/tool", "a&b").args[3];
+        assert.ok(own.endsWith('^^^"a^^^&b^^^""'), own);
+        assert.equal(command("./own", "x").program, "shell");
+        // Nowhere to be found, or no program at all: left as given.
+        assert.deepEqual(command("missing", "x"), { program: "missing", args: ["x"], options: {} });
+        assert.deepEqual(windowsCommand([], root, {}), { program: undefined, args: [], options: {} });
+        assert.deepEqual(windowsCommand(["node"], root, {}), { program: "node", args: [], options: {} });
+    }
+    finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("a command with a space in one of its words runs its jobs", async () => {
+    const { verdicts } = await pass({
+        tests, listed: [{ id: "kill-a" }, { id: "survive" }], files, rules: { "src/a.js#0": { a2: "fail" } },
+        mutants: [mutant("kill-a", ["a2"]), mutant("survive", ["a1"])],
+        command: (root) => {
+            const copy = join(root, "a runner & more.mjs");
+            copyFileSync(runner, copy);
+            return [process.execPath, copy];
+        },
+    });
+    assert.deepEqual([verdicts["kill-a"].status, verdicts.survive.status], ["killed", "survived"]);
 });
 
 test("a build that fails makes each mutant left to run an error that says so, and no job runs", async () => {
@@ -774,7 +825,9 @@ test("AVA's own timeout reaches the verdict even before the job deadline", async
         assert.equal(summary.residentJobs, summary.jobs);
     }
     finally {
-        rmSync(root, { recursive: true, force: true });
+        // Windows keeps the directory until the stopped AVA process has ended.
+        // (Node 22's `rmSync` retries at once.)
+        await rm(root, { recursive: true, force: true, maxRetries: 20 });
     }
 });
 
