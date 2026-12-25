@@ -1909,9 +1909,10 @@ mod tests {
             "packages/ui/package.json",
             r#"{"name":"ui","version":"1.0.0"}"#,
         );
+        // Both a test and configuration.
         write(
             &root,
-            "packages/ui/tests/vite.config.ts",
+            "packages/ui/test/vite.config.ts",
             "export default {}",
         );
         write(&root, "tests/helpers/notes.txt", "no source");
@@ -1925,7 +1926,7 @@ mod tests {
                 source_files: vec!["src/index.ts".into()],
                 test_files: vec![
                     "tests/index.test.ts".into(),
-                    "packages/ui/tests/vite.config.ts".into(),
+                    "packages/ui/test/vite.config.ts".into(),
                 ],
                 dependency_files: vec![
                     "package.json".into(),
@@ -1934,7 +1935,7 @@ mod tests {
                 ],
                 configuration_files: vec![
                     "vite.config.ts".into(),
-                    "packages/ui/tests/vite.config.ts".into(),
+                    "packages/ui/test/vite.config.ts".into(),
                     "tsconfig.json".into(),
                     "base.json".into(),
                 ],

@@ -20,7 +20,7 @@ use crate::{
     },
     evidence_archive::{EvidenceArchiveEntry, EvidenceDirectory, collect_sources},
     integrity::{FrontendIntegrityInputs, create_run_integrity},
-    javascript_frontend::{JavascriptFrontend, kept_path},
+    javascript_frontend::{JavascriptFrontend, RuntimeFiles, kept_path},
     js_kept::Kept,
     lifecycle::{
         ProjectLock, RunState, RunStateStatus, finalize_published_run, interrupt_run_state,
@@ -343,6 +343,8 @@ fn javascript_archive_entries(
 struct RunCleanup {
     /// What the next run takes from this one, while it is written.
     keeping: Option<crate::threads::Thread<()>>,
+    /// The run's state, while it is written.
+    recording: Option<crate::threads::Thread<Result<(), String>>>,
     root: PathBuf,
     run_id: String,
     started_at: String,
@@ -361,8 +363,36 @@ impl RunCleanup {
         self.workspace = Some(workspace);
     }
 
-    fn mark_state_written(&mut self) {
+    /// Records that the run is under way in `workspace`, for a later run to
+    /// clear up after it should it die. The disk is waited for beside what
+    /// is left to do before the tests ([`Self::recorded`]).
+    fn record(&mut self, workspace: &Path) {
+        let root = self.root.clone();
+        let state = RunState {
+            id: self.run_id.clone(),
+            pid: std::process::id(),
+            root: root.display().to_string(),
+            workspace: workspace.display().to_string(),
+            started_at: self.started_at.clone(),
+            updated_at: self.started_at.clone(),
+            status: RunStateStatus::Testing,
+            signal: None,
+            error: None,
+        };
         self.state_written = true;
+        self.recording = Some(crate::threads::spawn(move || {
+            crate::fault::aside(|| {
+                // fault-site: javascript-run.run-cleanup.record
+                write_run_state(&root, &state).map_err(|error| error.to_string())
+            })
+        }));
+    }
+
+    /// Waits until the run is recorded.
+    fn recorded(&mut self) -> Result<(), String> {
+        self.recording.take().map_or(Ok(()), |recording| {
+            recording.join().unwrap_or_else(crate::threads::rethrow)
+        })
     }
 
     fn mark_terminal(&mut self) {
@@ -375,6 +405,7 @@ impl Drop for RunCleanup {
         if let Some(keeping) = self.keeping.take() {
             keeping.join().unwrap_or_else(crate::threads::rethrow);
         }
+        let _ = self.recorded();
         if self.state_written && !self.terminal_recorded {
             let _ = update_run_state(
                 &self.root,
@@ -639,6 +670,7 @@ fn run_javascript(
         ProjectLock::acquire(&root, &run_id, &started_at).map_err(|error| error.to_string())?;
     let mut cleanup = RunCleanup {
         keeping: None,
+        recording: None,
         root: root.clone(),
         run_id: run_id.clone(),
         started_at: started_at.clone(),
@@ -648,11 +680,21 @@ fn run_javascript(
         terminal_recorded: false,
     };
     // What the run before this one made of the project's files is read while
-    // this one looks which files there are.
+    // this one looks which files there are, and so is what Node compiled in
+    // it: only the first copy's lock owns that. It is taken into this run,
+    // leaving Vitest scripts and authored lengths run-local. Concurrent
+    // copies and mutation passes use their own scratch space.
     let prior_workspace = cached_workspace_path(&root, cleanup.lock());
+    let retained = (cleanup.lock().copy() == 1 && request.strong.is_none())
+        .then(|| crate::workspace::workspace_container(&root).join("node-compile"));
     let kept = {
-        let path = kept_path(&prior_workspace);
-        crate::threads::spawn(move || crate::fault::aside(|| Kept::read(&path)))
+        let (path, retained) = (kept_path(&prior_workspace), retained.clone());
+        crate::threads::spawn(move || {
+            crate::fault::aside(|| {
+                let fits = retained.is_some_and(|saved| node_cache_fits(&saved));
+                (Kept::read(&path), fits)
+            })
+        })
     };
     // The files that are no source, and what git says of the checkout, are
     // looked for beside the sources.
@@ -666,10 +708,20 @@ fn run_javascript(
         })
     };
     let git = crate::integrity::git_integrity_beside(&root);
-    // Git makes the copy's repository, and Docker's own command says where
-    // its daemon listens, while the project is read and copied.
-    let repository = crate::workspace::WorkspaceRepository::start(&root, cleanup.lock())
-        .map_err(|error| error.to_string())?;
+    // Two copies' runtimes in one process, where a suite runs Supercov, keep
+    // apart by this name.
+    let collector_id = format!(
+        "collector-{}",
+        crate::source_manifest::digest(&root.as_os_str().as_encoded_bytes())
+    );
+    // Git makes the copy's repository, its dependencies are linked, Supercov's
+    // runtime is written, and Docker's own command says where its daemon
+    // listens, while the project is read and copied.
+    let beside =
+        crate::workspace::beside_copy(&root, cleanup.lock()).map_err(|error| error.to_string())?;
+    let dependencies = crate::workspace::Dependencies::start(&root, beside("dependencies"));
+    let runtime = RuntimeFiles::start(beside("runtime"), &collector_id);
+    let repository = crate::workspace::WorkspaceRepository::start(&root, beside("repository"));
     let environment = std::env::vars().collect::<BTreeMap<_, _>>();
     #[cfg(unix)]
     let docker = {
@@ -745,12 +797,6 @@ fn run_javascript(
         let integrity = inputs.integrity(&frontend);
         integrity.expect("Supercov's own digests are well formed")
     });
-    // Two copies' runtimes in one process, where a suite runs Supercov, keep
-    // apart by this name.
-    let collector_id = format!(
-        "collector-{}",
-        crate::source_manifest::digest(&root.as_os_str().as_encoded_bytes())
-    );
     let frontend = JavascriptFrontend::of(&project, &source_inputs.files, &collector_id)
         .map_err(|error| error.to_string())?;
     let placed = frontend.placed();
@@ -787,13 +833,14 @@ fn run_javascript(
     let preparing_servers = crate::threads::spawn(prepare_servers(prepared_for.clone()));
 
     let workspace_started = Instant::now();
+    let (kept, retained_fits) = kept.join().unwrap_or_else(crate::threads::rethrow);
     // What the copy gets of a source depends on its text and not on the copy,
     // so both are made at once.
     let (made, copied) = crate::threads::both(
-        || frontend.make(kept.join().unwrap_or_else(crate::threads::rethrow)),
+        || frontend.make(kept),
         || -> Result<_, String> {
             let progress = crate::progress::ProgressLine::start("preparing isolated workspace");
-            let copy = prepare_timed_workspace(&root, cleanup.lock(), &placed)
+            let copy = prepare_timed_workspace(&root, cleanup.lock(), &placed, dependencies)
                 .map_err(|error| error.to_string())?;
             drop(progress);
             let workspace = &copy.workspace;
@@ -823,30 +870,14 @@ fn run_javascript(
                     missing_build_output_note(&missing, &project.unrun_build, &request.command)
                 );
             }
-            cleanup.mark_state_written();
-            // fault-site: javascript-run.run-javascript.write-run-state
-            write_run_state(
-                &root,
-                &RunState {
-                    id: run_id.clone(),
-                    pid: std::process::id(),
-                    root: root.display().to_string(),
-                    workspace: workspace.display().to_string(),
-                    started_at: started_at.clone(),
-                    updated_at: started_at.clone(),
-                    status: RunStateStatus::Preparing,
-                    signal: None,
-                    error: None,
-                },
-            )
-            .map_err(|error| error.to_string())?;
+            cleanup.record(workspace);
             let progress = crate::progress::ProgressLine::start("instrumenting sources");
             Ok((copy, workspace_preparation_ms, Instant::now(), progress))
         },
     );
     let (copy, workspace_preparation_ms, adapter_started, instrumentation_progress) = copied?;
     let mut frontend = made
-        .and_then(|made| made.place(&copy))
+        .and_then(|made| made.place(&copy, runtime))
         .map_err(|error| error.to_string())?;
     let workspace = copy.workspace;
     crate::workspace::keep_supercov_out_of_scans(&workspace);
@@ -949,6 +980,14 @@ fn run_javascript(
         );
     }
 
+    // Only the command's own effects flow back to the real project
+    // afterwards: from here on, nothing else is written to the copy but in
+    // Supercov's own directory.
+    let mut baseline = Some({
+        let workspace = workspace.clone();
+        crate::threads::spawn(move || crate::fault::aside(|| workspace_output_baseline(&workspace)))
+    });
+
     let evidence_relative = format!(".supercov/evidence/{run_id}");
     let evidence_directory = workspace.join(&evidence_relative);
     let server_evidence_root = workspace.join(".supercov/server-evidence");
@@ -965,14 +1004,9 @@ fn run_javascript(
     let compile_cache = workspace
         .join(".supercov/evidence")
         .join(format!("compile-cache-{run_id}"));
-    // Only the first copy's lock owns the retained cache. Take it into
-    // this run, leaving Vitest scripts and authored lengths run-local.
-    // Concurrent copies and mutation passes use their own scratch space.
     let node_cache = compile_cache.join("node");
-    let retained = (cleanup.lock().copy() == 1 && request.strong.is_none())
-        .then(|| crate::workspace::workspace_container(&root).join("node-compile"));
     if let Some(saved) = &retained {
-        if node_cache_fits(saved) {
+        if retained_fits {
             let _ = std::fs::create_dir_all(&compile_cache);
             let _ = std::fs::rename(saved, &node_cache);
         } else {
@@ -1258,7 +1292,7 @@ fn run_javascript(
     })?;
     let supervisor = ProcessSupervisor::new_crash_safe(watchdog_program)
         .map_err(|error| DirectJavascriptRunError::Failed(error.to_string()))?;
-    let output_baseline = std::cell::RefCell::new(None);
+    let mut output_baseline = None;
     let recorded = source_inputs.kept_beside_tests(&root);
     let execution = match execute_plan_with_supervisor(
         &supervisor,
@@ -1266,46 +1300,29 @@ fn run_javascript(
         options,
         diagnostics,
         |phase, diagnostics| {
-            {
-                // The snapshot boundary sits before the user's command, so
-                // only the command's own effects flow back to the real
-                // project afterwards.
-                *output_baseline.borrow_mut() =
-                    Some(workspace_output_baseline(&workspace).map_err(|error| {
-                        OrchestrationError::PhaseSetup {
-                            phase: phase.name.clone(),
-                            reason: error.to_string(),
-                        }
-                    })?);
-                if frontend.assertion_calls > 0 {
-                    writeln!(
-                        diagnostics,
-                        "[supercov] attributed {} native node:assert call(s)",
-                        frontend.assertion_calls
-                    )
-                    .map_err(|error| OrchestrationError::PhaseSetup {
-                        phase: phase.name.clone(),
-                        reason: error.to_string(),
-                    })?;
-                }
+            let failed = |reason: String| OrchestrationError::PhaseSetup {
+                phase: phase.name.clone(),
+                reason,
+            };
+            // The one phase there is asks for it once.
+            let taken = baseline.take().expect("a run has one phase");
+            let taken = taken.join().unwrap_or_else(crate::threads::rethrow);
+            output_baseline = Some(taken.map_err(|error| failed(error.to_string()))?);
+            if frontend.assertion_calls > 0 {
                 writeln!(
                     diagnostics,
-                    "[supercov] running in isolated workspace: {}",
-                    shell_words(&request.command)
+                    "[supercov] attributed {} native node:assert call(s)",
+                    frontend.assertion_calls
                 )
-                .map_err(|error| OrchestrationError::PhaseSetup {
-                    phase: phase.name.clone(),
-                    reason: error.to_string(),
-                })?;
+                .map_err(|error| failed(error.to_string()))?;
             }
-            // fault-site: javascript-run.run-javascript.update-run-state-1
-            update_run_state(&root, &run_id, RunStateStatus::Testing, &started_at, None).map_err(
-                |error| OrchestrationError::PhaseSetup {
-                    phase: phase.name.clone(),
-                    reason: error.to_string(),
-                },
-            )?;
-            Ok(())
+            writeln!(
+                diagnostics,
+                "[supercov] running in isolated workspace: {}",
+                shell_words(&request.command)
+            )
+            .map_err(|error| failed(error.to_string()))?;
+            cleanup.recorded().map_err(failed)
         },
     ) {
         Ok(execution) => execution,
@@ -1417,9 +1434,7 @@ fn run_javascript(
     // reported, never propagated.
     {
         // Taken as the first phase began, which a run that got here did.
-        let baseline = &output_baseline
-            .into_inner()
-            .expect("the first phase took the output baseline");
+        let baseline = &output_baseline.expect("the first phase took the output baseline");
         let protected = project
             .source_files
             .iter()
@@ -1562,15 +1577,6 @@ fn run_javascript(
         }
         let _ = std::fs::remove_file(&missing_loads);
     }
-    // fault-site: javascript-run.run-javascript.update-run-state-3
-    update_run_state(
-        &root,
-        &run_id,
-        RunStateStatus::Publishing,
-        &started_at,
-        None,
-    )
-    .map_err(|error| error.to_string())?;
 
     let publication_started = Instant::now();
     // Read before the evidence is archived and removed.
@@ -1740,19 +1746,6 @@ fn run_javascript(
             cleanup.mark_terminal();
             return Err(message.into());
         };
-        // fault-site: javascript-run.run-javascript.update-run-state-4
-        update_run_state(
-            &root,
-            &run_id,
-            if execution.exit_code == 0 {
-                RunStateStatus::Complete
-            } else {
-                RunStateStatus::Failed
-            },
-            &started_at,
-            None,
-        )
-        .map_err(|error| error.to_string())?;
         // fault-site: javascript-run.run-javascript.finalize-published-run-2
         finalize_published_run(&root, &run_id).map_err(|error| error.to_string())?;
         cleanup.mark_terminal();
@@ -1938,14 +1931,8 @@ fn run_javascript(
         .map_err(|error| error.to_string())?;
     crate::run_store::write_outside_loads(&run_directory, &outside);
     crate::source_manifest::write_times(&run_directory, &times);
-    let terminal_status = if execution.exit_code == 0 {
-        RunStateStatus::Complete
-    } else {
-        RunStateStatus::Failed
-    };
-    // fault-site: javascript-run.run-javascript.update-run-state-5
-    update_run_state(&root, &run_id, terminal_status, &started_at, None)
-        .map_err(|error| error.to_string())?;
+    // The run is there from now on. What says that it is under way goes with
+    // the rest of its work: a later run, finding both, does the same.
     // fault-site: javascript-run.run-javascript.finalize-published-run-4
     finalize_published_run(&root, &run_id).map_err(|error| error.to_string())?;
     cleanup.mark_terminal();
@@ -3090,21 +3077,6 @@ mod tests {
         let root = crate::test_directory::TestDirectory::adopt(root);
         let started_at = "2026-01-01T00:00:00.000Z".to_owned();
         let lock = ProjectLock::acquire(&root, "run-early", &started_at).unwrap();
-        write_run_state(
-            &root,
-            &RunState {
-                id: "run-early".into(),
-                pid: std::process::id(),
-                root: root.display().to_string(),
-                workspace: String::new(),
-                started_at: started_at.clone(),
-                updated_at: started_at.clone(),
-                status: RunStateStatus::Preparing,
-                signal: None,
-                error: None,
-            },
-        )
-        .unwrap();
         let kept = root.join("kept");
         let keeping = {
             let kept = kept.clone();
@@ -3115,6 +3087,7 @@ mod tests {
         };
         let mut cleanup = RunCleanup {
             keeping: Some(keeping),
+            recording: None,
             root: root.to_path_buf(),
             run_id: "run-early".into(),
             started_at,
@@ -3123,15 +3096,20 @@ mod tests {
             state_written: false,
             terminal_recorded: false,
         };
-        cleanup.mark_state_written();
+        let state = || -> serde_json::Value {
+            let state = std::fs::read(root.join(".supercov/work/run-early/state.json")).unwrap();
+            serde_json::from_slice(&state).unwrap()
+        };
+        cleanup.record(Path::new("copy"));
+        cleanup.recorded().unwrap();
+        assert_eq!(state()["status"], "testing");
+        assert_eq!(state()["workspace"], "copy");
+        // One still being recorded is recorded first.
+        cleanup.record(Path::new("copy"));
         drop(cleanup);
         assert!(kept.exists());
-        let state: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(root.join(".supercov/work/run-early/state.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(state["error"], "the run stopped before it finished");
-        assert_ne!(state["status"], serde_json::json!("preparing"));
+        assert_eq!(state()["error"], "the run stopped before it finished");
+        assert_eq!(state()["status"], "failed");
         // The lock went with it: another run can take the store.
         ProjectLock::acquire(&root, "run-next", "2026-01-01T00:00:01.000Z")
             .unwrap()

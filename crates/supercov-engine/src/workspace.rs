@@ -773,10 +773,12 @@ fn local_name(path: &Path) -> String {
 }
 
 /// Copies the project: its directories and links, then its files, on several
-/// cores, with the links to its dependencies made beside them. Of the files
-/// it leaves to the caller it returns what each is like in the project.
+/// cores, with the links to its dependencies, unless `dependencies` has them,
+/// made beside them. Of the files it leaves to the caller it returns what
+/// each is like in the project.
 fn copy_project<Operations: WorkspaceOperations>(
     roots: CopyRoots<'_>,
+    dependencies: Option<Dependencies>,
     operations: &mut Operations,
 ) -> Result<BTreeMap<String, fs::Metadata>, WorkspaceError> {
     let mut walk = Walk {
@@ -789,7 +791,15 @@ fn copy_project<Operations: WorkspaceOperations>(
     walk.directory(roots.source, roots.destination, "")?;
     let (copied, linked) = crate::threads::both(
         || operations.copy_files(&walk.files),
-        || link_node_modules(roots, &|copy| walk.has_yet_to_come(copy)),
+        || {
+            let to = roots.destination.join("node_modules");
+            let own = match dependencies {
+                Some(dependencies) => dependencies.place(&to)?,
+                None => link_dependencies(roots.source, roots.canonical_source, &to)?
+                    .unwrap_or_default(),
+            };
+            link_own_packages(roots.destination, &own, |copy| walk.has_yet_to_come(copy))
+        },
     );
     copied?;
     linked?;
@@ -1075,23 +1085,59 @@ fn pathdiff(from: &Path, to: &Path) -> PathBuf {
     up.chain(to_components[common..].iter().copied()).collect()
 }
 
-/// One entry of the root `node_modules`. A package of the project's own
-/// workspaces -- `node_modules/money` linked to `../packages/money` by npm,
-/// pnpm or Yarn -- links to its copy in the workspace, which is the
-/// instrumented one: linked to the project's entry it resolved to the
-/// original, so another package's tests ran its code unmeasured and a change
-/// to it never named them. Everything else links to the project's entry. A
-/// scope directory (`@acme/`) is mirrored and its packages linked the same
-/// way. Links to a copy are relative, so they hold when the staged workspace
-/// is moved into place.
+/// A package of the project's own workspaces among its dependencies --
+/// `node_modules/money` linked to `../packages/money` by npm, pnpm or Yarn.
+/// It links to its copy in the workspace, which is the instrumented one:
+/// linked to the project's entry it resolved to the original, so another
+/// package's tests ran its code unmeasured and a change to it never named
+/// them. So it is linked once the copy is there.
+#[cfg_attr(windows, allow(dead_code))]
+struct OwnPackage {
+    /// The link, by its path in the copy's `node_modules`.
+    link: PathBuf,
+    /// The package, by its path in the project.
+    local: PathBuf,
+    /// The project's entry for it.
+    entry: PathBuf,
+}
+
+/// Links each of the project's own packages to its copy in `workspace`, or to
+/// the project's entry where the copy has none. `has_yet_to_come` says
+/// whether a file of the project's own that is not in the copy will be.
+/// Links to a copy are relative, so they hold when the staged workspace is
+/// moved into place.
+fn link_own_packages(
+    workspace: &Path,
+    packages: &[OwnPackage],
+    has_yet_to_come: impl Fn(&Path) -> bool,
+) -> Result<(), WorkspaceError> {
+    packages.iter().try_for_each(|package| {
+        let to = workspace.join("node_modules").join(&package.link);
+        let copy = workspace.join(&package.local);
+        if fs::symlink_metadata(&copy).is_ok() || has_yet_to_come(&copy) {
+            // fault-site: workspace.link-own-packages.create-link
+            create_link(&pathdiff(&to, &copy), &to, true)
+        } else {
+            create_link(&package.entry, &to, false)
+        }
+        .map_err(|error| io_error(&to, error))
+    })
+}
+
+/// Links one entry of the root `node_modules` at `link`, its path in the
+/// `node_modules` made at `made`, to the project's entry; a package of the
+/// project's own is `own`'s, to be linked later. A scope directory (`@acme/`)
+/// is mirrored and its packages linked the same way.
 #[cfg(unix)]
 fn link_package(
-    roots: CopyRoots<'_>,
-    has_yet_to_come: &dyn Fn(&Path) -> bool,
+    canonical_root: &Path,
     entry: &fs::DirEntry,
-    to: &Path,
+    made: &Path,
+    link: &Path,
+    own: &mut Vec<OwnPackage>,
 ) -> Result<(), WorkspaceError> {
     let target = entry.path();
+    let to = &made.join(link);
     let kind = fs::file_type(entry).map_err(|error| io_error(&target, error))?;
     let scope = entry
         .file_name()
@@ -1104,16 +1150,17 @@ fn link_package(
         let packages = sorted_entries(&target).map_err(|error| io_error(&target, error))?;
         return packages.iter().try_for_each(|package| {
             link_package(
-                roots,
-                has_yet_to_come,
+                canonical_root,
                 package,
-                &to.join(package.file_name()),
+                made,
+                &link.join(package.file_name()),
+                own,
             )
         });
     }
     if kind.is_symlink()
         && let Ok(resolved) = canonicalize_simplified(&target)
-        && let Ok(local) = resolved.strip_prefix(roots.canonical_source)
+        && let Ok(local) = resolved.strip_prefix(canonical_root)
         && !local.as_os_str().is_empty()
         && !local.components().any(|part| {
             matches!(
@@ -1122,14 +1169,14 @@ fn link_package(
             )
         })
     {
-        let copy = roots.destination.join(local);
-        if fs::symlink_metadata(&copy).is_ok() || has_yet_to_come(&copy) {
-            // fault-site: workspace.link-package.create-link-1
-            return create_link(&pathdiff(to, &copy), to, true)
-                .map_err(|error| io_error(to, error));
-        }
+        own.push(OwnPackage {
+            link: link.to_owned(),
+            local: local.to_owned(),
+            entry: target,
+        });
+        return Ok(());
     }
-    // fault-site: workspace.link-package.create-link-2
+    // fault-site: workspace.link-package.create-link
     create_link(&target, to, false).map_err(|error| io_error(to, error))
 }
 
@@ -1169,16 +1216,18 @@ fn link_tools(tools: &Path, to: &Path) -> Result<(), WorkspaceError> {
     Ok(())
 }
 
-/// Links the project's dependencies into its copy. `has_yet_to_come` says
-/// whether a file of the project's own that is not in the copy will be.
-fn link_node_modules(
-    roots: CopyRoots<'_>,
-    #[cfg_attr(windows, allow(unused_variables))] has_yet_to_come: &dyn Fn(&Path) -> bool,
-) -> Result<(), WorkspaceError> {
-    let source = roots.source.join("node_modules");
+/// Links the dependencies of the project at `root` into a `node_modules` it
+/// makes at `destination`, and returns those the caller has to link itself
+/// ([`link_own_packages`]). Nothing, where the project has no dependencies.
+fn link_dependencies(
+    root: &Path,
+    #[cfg_attr(windows, allow(unused_variables))] canonical_root: &Path,
+    destination: &Path,
+) -> Result<Option<Vec<OwnPackage>>, WorkspaceError> {
+    let source = root.join("node_modules");
     let source_metadata = match fs::symlink_metadata(&source) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error(&source, error)),
     };
     // pnpm setups routinely make the root node_modules itself a symlink into a
@@ -1201,10 +1250,11 @@ fn link_node_modules(
     } else {
         return Err(WorkspaceError::UnsafePath(source));
     };
-    let destination = roots.destination.join("node_modules");
-    // fault-site: workspace.link-node-modules.create-dir-all
-    fs::create_dir_all(&destination).map_err(|error| io_error(&destination, error))?;
-    // fault-site: workspace.link-node-modules.read-dir
+    // fault-site: workspace.link-dependencies.create-dir-all
+    fs::create_dir_all(destination).map_err(|error| io_error(destination, error))?;
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut own = Vec::new();
+    // fault-site: workspace.link-dependencies.read-dir
     for entry in sorted_entries(&source).map_err(|error| io_error(&source, error))? {
         let target = entry.path();
         let to = destination.join(entry.file_name());
@@ -1215,7 +1265,13 @@ fn link_node_modules(
             continue;
         }
         #[cfg(unix)]
-        link_package(roots, has_yet_to_come, &entry, &to)?;
+        link_package(
+            canonical_root,
+            &entry,
+            destination,
+            Path::new(&entry.file_name()),
+            &mut own,
+        )?;
         #[cfg(windows)]
         {
             let file_type = fs::file_type(&entry).map_err(|error| io_error(&target, error))?;
@@ -1236,7 +1292,117 @@ fn link_node_modules(
             }
         }
     }
-    Ok(())
+    Ok(Some(own))
+}
+
+/// Where the parts of the copy `lock` holds that are made from the run's
+/// start wait for it ([`Ahead`]), by what each is: beside it, and so on its
+/// disk.
+pub(crate) fn beside_copy(
+    root: &Path,
+    lock: &ProjectLock,
+) -> Result<impl Fn(&str) -> PathBuf + use<>, WorkspaceError> {
+    let workspace = require_lock(root, lock)?;
+    ensure_container(root)?;
+    let name = root.file_name().expect(NAMED).display().to_string();
+    Ok(move |part: &str| workspace.with_file_name(format!(".{name}.{part}")))
+}
+
+/// A part of a run's copy that does not depend on the project's sources: made
+/// from the run's start on a thread of its own, beside the copy, and moved
+/// into it in one step once the copy is there.
+pub(crate) struct Ahead<T: Send + 'static> {
+    /// The run's own to write, as the copy is.
+    at: PathBuf,
+    making: Option<crate::threads::Thread<T>>,
+}
+
+impl<T: Send + 'static> Ahead<T> {
+    /// Starts `make`, which makes the part where it is told to: `at`.
+    pub(crate) fn start(at: PathBuf, make: impl FnOnce(&Path) -> T + Send + 'static) -> Self {
+        let making = {
+            let at = at.clone();
+            crate::threads::spawn(move || {
+                // What a run that was killed as it made one left.
+                let _ = std::fs::remove_dir_all(&at);
+                make(&at)
+            })
+        };
+        Self {
+            at,
+            making: Some(making),
+        }
+    }
+
+    /// Waits for it: what making it gave, and where it is.
+    pub(crate) fn made(&mut self) -> (T, &Path) {
+        let making = self.making.take().expect("a part is waited for once");
+        (
+            making.join().unwrap_or_else(crate::threads::rethrow),
+            &self.at,
+        )
+    }
+}
+
+impl<T: Send + 'static> Drop for Ahead<T> {
+    /// Nothing is left beside the copy, of a run that stopped before it had
+    /// a copy either: what makes the part has ended first.
+    fn drop(&mut self) {
+        let _ = self.making.take().map(crate::threads::Thread::join);
+        let _ = std::fs::remove_dir_all(&self.at);
+    }
+}
+
+/// `step`, which moves a directory made just now. On Windows no directory
+/// moves while a scanner reads a new file in it: it is given a second there.
+#[cfg(not(windows))]
+pub(crate) fn patiently(step: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    step()
+}
+
+#[cfg(windows)]
+pub(crate) fn patiently(step: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    let mut delay = std::time::Duration::from_millis(5);
+    loop {
+        match step() {
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && delay < std::time::Duration::from_secs(1) =>
+            {
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            moved => return moved,
+        }
+    }
+}
+
+/// The links to the project's dependencies, made from the run's start.
+pub(crate) struct Dependencies(Ahead<Result<Option<Vec<OwnPackage>>, WorkspaceError>>);
+
+impl Dependencies {
+    /// Starts linking those of the project at `root`, a path without links.
+    pub(crate) fn start(root: &Path, at: PathBuf) -> Self {
+        let root = root.to_owned();
+        Self(Ahead::start(at, move |at| {
+            crate::fault::aside(|| link_dependencies(&root, &root, at))
+        }))
+    }
+
+    /// Waits for them and puts them at `node_modules`. Returns those still to
+    /// be linked.
+    fn place(mut self, node_modules: &Path) -> Result<Vec<OwnPackage>, WorkspaceError> {
+        let (made, at) = self.0.made();
+        let Some(own) = made? else {
+            return Ok(Vec::new());
+        };
+        patiently(|| {
+            // fault-site: workspace.dependencies.place
+            fs::rename(at, node_modules)
+        })
+        .map_err(|error| io_error(node_modules, error))?;
+        Ok(own)
+    }
 }
 
 /// The copy the lock holds, when it is the project's.
@@ -1266,6 +1432,7 @@ pub fn prepare_isolated_workspace(
             canonical_source: &canonical_root,
             left: &BTreeSet::new(),
         },
+        None,
         &mut SystemWorkspaceOperations,
     )?;
     link_repository_around(root, &workspace);
@@ -1418,16 +1585,17 @@ impl WorkspaceOperations for TimedOperations {
     }
 }
 
-/// [`prepare_cached_workspace`] with the project's file times. The files
-/// `placed` names, by their paths in the project with `/` between the parts,
-/// are the caller's to place.
+/// [`prepare_cached_workspace`] with the project's file times, and its
+/// `dependencies` linked already. The files `placed` names, by their paths in
+/// the project with `/` between the parts, are the caller's to place.
 pub(crate) fn prepare_timed_workspace(
     root: &Path,
     lock: &ProjectLock,
     placed: &BTreeSet<String>,
+    dependencies: Dependencies,
 ) -> Result<TimedCopy, WorkspaceError> {
     let mut operations = TimedOperations { newest: UNIX_EPOCH };
-    let swapped = swap_in_copy(root, lock, &[], placed, &mut operations)?;
+    let swapped = swap_in_copy(root, lock, &[], placed, Some(dependencies), &mut operations)?;
     let (workspace, left_out) = swapped.without_the_last(root)?;
     let_copy_be_scanned(&workspace);
     Ok(TimedCopy {
@@ -1454,7 +1622,7 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
     operations: &mut Operations,
 ) -> Result<PathBuf, WorkspaceError> {
     let left = reuse_paths.iter().map(|path| local_name(path)).collect();
-    swap_in_copy(root, lock, reuse_paths, &left, operations)?
+    swap_in_copy(root, lock, reuse_paths, &left, None, operations)?
         .without_the_last(root)
         .map(|(workspace, _)| workspace)
 }
@@ -1470,6 +1638,7 @@ pub(crate) fn replace_cached_workspace(
         lock,
         &[],
         &BTreeSet::new(),
+        None,
         &mut SystemWorkspaceOperations,
     )
     .inspect(|copy| let_copy_be_scanned(&copy.workspace))
@@ -1557,6 +1726,7 @@ fn swap_in_copy<Operations: WorkspaceOperations>(
     lock: &ProjectLock,
     reuse_paths: &[PathBuf],
     left: &BTreeSet<String>,
+    dependencies: Option<Dependencies>,
     operations: &mut Operations,
 ) -> Result<Swapped, WorkspaceError> {
     let workspace = require_lock(root, lock)?;
@@ -1589,6 +1759,7 @@ fn swap_in_copy<Operations: WorkspaceOperations>(
                 canonical_source: &canonical_root,
                 left,
             },
+            dependencies,
             operations,
         )?;
         for (requested, from) in reused {
@@ -2443,48 +2614,27 @@ fn git_answer(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>, String> {
 /// the project's HEAD, branches, tags, remotes and remote branches, and an
 /// index read from HEAD. Best effort: without git, or on any failure, the
 /// workspace has no .git.
-pub struct WorkspaceRepository {
-    /// Beside the copy, whose lock this run holds: its own to write.
-    at: PathBuf,
-    making: Option<crate::threads::Thread<Result<(), String>>>,
-}
+pub(crate) struct WorkspaceRepository(Option<Ahead<Result<(), String>>>);
 
 impl WorkspaceRepository {
-    /// Starts making the repository of the copy `lock` holds, where the
-    /// project has one.
-    pub fn start(root: &Path, lock: &ProjectLock) -> Result<Self, WorkspaceError> {
-        let workspace = require_lock(root, lock)?;
-        ensure_container(root)?;
-        let name = format!(".{}.repository", root.file_name().expect(NAMED).display());
-        Ok(Self::made_at(root, workspace.with_file_name(name)))
-    }
-
-    fn made_at(root: &Path, at: PathBuf) -> Self {
-        let making = root.join(".git").exists().then(|| {
-            let (root, at) = (root.to_owned(), at.clone());
-            crate::threads::spawn(move || make_repository(&root, &at))
-        });
-        Self { at, making }
+    /// Starts making the repository of the copy of `root`, where the project
+    /// has one.
+    pub(crate) fn start(root: &Path, at: PathBuf) -> Self {
+        Self(root.join(".git").exists().then(|| {
+            let root = root.to_owned();
+            Ahead::start(at, move |at| make_repository(&root, at))
+        }))
     }
 
     /// Waits for it and puts it in `workspace`.
-    pub fn place(mut self, workspace: &Path) -> Result<(), String> {
-        let Some(making) = self.making.take() else {
+    pub(crate) fn place(self, workspace: &Path) -> Result<(), String> {
+        let Some(mut repository) = self.0 else {
             return Ok(());
         };
-        making.join().unwrap_or_else(crate::threads::rethrow)?;
-        repository_step(|| std::fs::rename(self.at.join(".git"), workspace.join(".git")))
-    }
-}
-
-impl Drop for WorkspaceRepository {
-    /// Nothing is left beside the copy, of a run that stopped before it had
-    /// a copy either: git has ended first.
-    fn drop(&mut self) {
-        if let Some(making) = self.making.take() {
-            let _ = making.join();
-        }
-        let _ = std::fs::remove_dir_all(&self.at);
+        let (made, at) = repository.made();
+        made?;
+        let (from, to) = (at.join(".git"), workspace.join(".git"));
+        repository_step(|| patiently(|| std::fs::rename(&from, &to)))
     }
 }
 
@@ -2497,11 +2647,34 @@ fn repository_step<T>(step: impl FnOnce() -> io::Result<T>) -> Result<T, String>
 
 /// Makes a repository at `at` that reads as the one at `root` does.
 fn make_repository(root: &Path, at: &Path) -> Result<(), String> {
-    // What a run that was killed as it made one left.
-    if at.exists() {
-        repository_step(|| std::fs::remove_dir_all(at))?;
-    }
-    git_answer(root, &["init", "--quiet", &at.to_string_lossy()])?;
+    // Git's own start is most of each answer, and none of these needs
+    // another's.
+    let made_at = at.to_string_lossy();
+    let ((made, head), (listed, remotes)) = crate::threads::both(
+        || {
+            crate::threads::both(
+                || git_answer(root, &["init", "--quiet", &made_at]),
+                || {
+                    let asked = ["--git-common-dir", "HEAD", "--symbolic-full-name", "HEAD"];
+                    git_answer(root, &[&["rev-parse"], &asked[..]].concat())
+                },
+            )
+        },
+        || {
+            crate::threads::both(
+                || {
+                    let shown = "--format=%(objectname) %(refname) %(symref)";
+                    let named = ["refs/heads", "refs/tags", "refs/remotes"];
+                    git_answer(root, &[&["for-each-ref", shown], &named[..]].concat())
+                },
+                || {
+                    let addresses = r"^remote\..*\.url$";
+                    git_answer(root, &["config", "-z", "--get-regexp", addresses])
+                },
+            )
+        },
+    );
+    made?;
     let own = at.join(".git");
     let write = |file: &str, contents: &[u8]| {
         let path = own.join(file);
@@ -2510,16 +2683,7 @@ fn make_repository(root: &Path, at: &Path) -> Result<(), String> {
             std::fs::write(&path, contents)
         })
     };
-    let head = git_answer(
-        root,
-        &[
-            "rev-parse",
-            "--git-common-dir",
-            "HEAD",
-            "--symbolic-full-name",
-            "HEAD",
-        ],
-    )?;
+    let head = head?;
     let head = String::from_utf8_lossy(&head);
     let mut head = head.lines();
     let mut answer = || head.next().unwrap_or_default();
@@ -2537,16 +2701,7 @@ fn make_repository(root: &Path, at: &Path) -> Result<(), String> {
     }
     // The branches and tags as git packs them, each on its line. One that
     // names another (`refs/remotes/origin/HEAD`) is a file that says so.
-    let listed = git_answer(
-        root,
-        &[
-            "for-each-ref",
-            "--format=%(objectname) %(refname) %(symref)",
-            "refs/heads",
-            "refs/tags",
-            "refs/remotes",
-        ],
-    )?;
+    let listed = listed?;
     let mut packed = b"# pack-refs with: sorted \n".to_vec();
     for line in listed.split(|byte| *byte == b'\n') {
         match line.split_last() {
@@ -2579,11 +2734,7 @@ fn make_repository(root: &Path, at: &Path) -> Result<(), String> {
     // rewrites, which git's own reads apply again. Git finds none where the
     // project has no remote, and says so by failing.
     let mut config = repository_step(|| std::fs::read_to_string(own.join("config")))?;
-    let remotes = git_answer(
-        root,
-        &["config", "-z", "--get-regexp", r"^remote\..*\.url$"],
-    )
-    .unwrap_or_default();
+    let remotes = remotes.unwrap_or_default();
     let remotes = String::from_utf8_lossy(&remotes);
     let mut addresses = BTreeMap::<_, Vec<_>>::new();
     for (key, address) in remotes
@@ -3736,7 +3887,7 @@ mod tests {
         ] {
             let workspace = root.with_extension(format!("copy-{}", unique()));
             let linked = crate::fault::during(fault, || {
-                link_node_modules(whole(&root, &root, &workspace), &|_| false)
+                link_dependencies(&root, &root, &workspace.join("node_modules"))
             });
             assert!(linked.is_err(), "{fault}");
             let _ = fs::remove_dir_all(workspace);
@@ -3748,7 +3899,7 @@ mod tests {
         for fault in ["fs.canonicalize", "fs.symlink_metadata@2", "fs.file_type"] {
             let workspace = linked_root.with_extension(format!("copy-{}", unique()));
             let linked = crate::fault::during(fault, || {
-                link_node_modules(whole(&linked_root, &linked_root, &workspace), &|_| false)
+                link_dependencies(&linked_root, &linked_root, &workspace.join("node_modules"))
             });
             assert!(linked.is_err(), "{fault}");
             let _ = fs::remove_dir_all(workspace);
@@ -3775,6 +3926,7 @@ mod tests {
             let result = crate::fault::during(fault, || {
                 copy_project(
                     whole(&source, &canonical, &destination),
+                    None,
                     &mut SystemWorkspaceOperations,
                 )
             });
@@ -3906,7 +4058,7 @@ mod tests {
         ]
         .map(str::to_owned)
         .into();
-        let copy = prepare_timed_workspace(&root, &lock, &left).unwrap();
+        let copy = timed(&root, &lock, &left).unwrap();
         assert_eq!(
             copy.left_out.keys().collect::<Vec<_>>(),
             ["src/deep/er/one.js", "src/index.js"]
@@ -3931,7 +4083,7 @@ mod tests {
                 let canonical = canonicalize_simplified(&root).unwrap();
                 let mut roots = whole(&root, &canonical, &destination);
                 roots.left = &left;
-                let left_out = copy_project(roots, &mut operations).unwrap();
+                let left_out = copy_project(roots, None, &mut operations).unwrap();
                 let copied = destination.join("package.json").is_file();
                 fs::remove_dir_all(destination).unwrap();
                 (left_out.len(), copied)
@@ -3959,15 +4111,54 @@ mod tests {
         }
         fifo(&root.join("src/tool.sock"));
         let left = ["src/index.js".to_owned()].into();
-        let copy = prepare_timed_workspace(&root, &lock, &left).unwrap();
+        let copy = timed(&root, &lock, &left).unwrap();
         let link = |name: &str| fs::read_link(copy.workspace.join("node_modules").join(name));
         assert_eq!(link("copied.js").unwrap(), Path::new("../package.json"));
         assert_eq!(link("placed.js").unwrap(), Path::new("../src/index.js"));
         // What is not in the copy stays the project's.
         assert_eq!(
             link("neither.js").unwrap(),
-            root.join("node_modules/neither.js")
+            canonicalize_simplified(&root)
+                .unwrap()
+                .join("node_modules/neither.js")
         );
+        lock.release().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Dependencies linked from the run's start are moved into the copy
+    /// whole, without what a run that was killed left there. Links that
+    /// cannot be made or moved stop the copy, and none are left beside it.
+    #[test]
+    fn dependencies_linked_ahead_are_the_copy_s() {
+        let root = project();
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        let copy = timed(&root, &lock, &NOTHING).unwrap();
+        assert!(!copy.workspace.join("node_modules").exists());
+        fs::create_dir_all(root.join("node_modules/left-pad")).unwrap();
+        let beside = beside_copy(&root, &lock).unwrap()("dependencies");
+        fs::create_dir_all(beside.join("left/by/a/killed/run")).unwrap();
+        let copy = timed(&root, &lock, &NOTHING).unwrap();
+        let linked = fs::read_dir(copy.workspace.join("node_modules")).unwrap();
+        let linked = linked
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(linked, ["left-pad"]);
+        let unmoved = crate::fault::during("fs.rename#workspace.dependencies.place", || {
+            timed(&root, &lock, &NOTHING).map(drop)
+        });
+        assert!(
+            matches!(&unmoved, Err(WorkspaceError::Io { path, .. }) if path.ends_with("node_modules")),
+            "{unmoved:?}"
+        );
+        fs::remove_dir_all(root.join("node_modules")).unwrap();
+        fs::write(root.join("node_modules"), "").unwrap();
+        let unlinked = timed(&root, &lock, &NOTHING).map(drop);
+        assert!(
+            matches!(&unlinked, Err(WorkspaceError::UnsafePath(path)) if path.ends_with("node_modules")),
+            "{unlinked:?}"
+        );
+        assert_eq!(transaction_debris(&root), Vec::<String>::new());
         lock.release().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
@@ -4154,7 +4345,7 @@ mod tests {
     /// The repository a run makes for its copy, put in the fixture's.
     fn mirrored(root: &Path, workspace: &Path) -> Result<(), String> {
         let beside = workspace.with_file_name("repository");
-        let placed = WorkspaceRepository::made_at(root, beside.clone()).place(workspace);
+        let placed = WorkspaceRepository::start(root, beside.clone()).place(workspace);
         assert!(!beside.exists(), "nothing is left beside the copy");
         placed
     }
@@ -4895,6 +5086,20 @@ mod tests {
         root
     }
 
+    /// The copy a JavaScript run makes, its dependencies linked ahead of it.
+    fn timed(
+        root: &Path,
+        lock: &ProjectLock,
+        left: &BTreeSet<String>,
+    ) -> Result<TimedCopy, WorkspaceError> {
+        let at = beside_copy(root, lock).unwrap()("dependencies");
+        let canonical = canonicalize_simplified(root).unwrap();
+        let dependencies = Dependencies::start(&canonical, at.clone());
+        let copy = prepare_timed_workspace(root, lock, left, dependencies);
+        assert!(!at.exists(), "nothing is left beside the copy");
+        copy
+    }
+
     #[test]
     #[cfg(unix)]
     fn root_node_modules_symlink_is_followed() {
@@ -5394,7 +5599,7 @@ mod tests {
             .unwrap()
             .set_modified(edited)
             .unwrap();
-        let copy = prepare_timed_workspace(&root, &lock, &NOTHING).unwrap();
+        let copy = timed(&root, &lock, &NOTHING).unwrap();
         let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
         assert_eq!(modified(&copy.workspace.join("src/index.js")), edited);
         assert!(copy.newest >= edited);
@@ -6267,12 +6472,16 @@ mod tests {
             format!("{}\n", root.join(".git").join("objects").display())
         );
 
-        // Each step of making it that fails is an error: what a killed run
-        // left cleared away, the objects borrowed, the shallow boundary, the
-        // remote's own HEAD, the packed references, HEAD, the configuration
-        // read and written, the paths excluded.
+        // What a killed run left is cleared away.
         let at = workspace.with_file_name("repository");
-        fs::create_dir_all(at.join("left/by/a/killed/run")).unwrap();
+        fs::create_dir_all(at.join(".git/left/by/a/killed/run")).unwrap();
+        fs::remove_dir_all(&repository).unwrap();
+        mirrored(&root, &workspace).unwrap();
+        assert!(!repository.join("left").exists());
+        // Each step of making it that fails is an error: the objects
+        // borrowed, the shallow boundary, the remote's own HEAD, the packed
+        // references, HEAD, the configuration read and written, the paths
+        // excluded.
         let steps = (1..)
             .take_while(|step| {
                 crate::fault::during(&format!("repository@{step}"), || {
@@ -6281,8 +6490,7 @@ mod tests {
                 .is_err()
             })
             .count();
-        assert_eq!(steps, 9);
-        assert!(!at.join("left").exists());
+        assert_eq!(steps, 8);
         // So is each of git's answers, but which remotes there are.
         let answered = (1..=5)
             .map(|asked| {
@@ -6386,33 +6594,31 @@ mod tests {
     }
 
     /// A run that ends before its copy is there, or whose repository cannot
-    /// be put in it, leaves no repository beside it, and one is started only
-    /// for a copy the run holds.
+    /// be put in it, leaves no repository beside it, where one is only for a
+    /// copy the run holds.
     #[test]
     fn a_repository_that_is_not_placed_is_cleared_away() {
         let (root, workspace) = writeback_fixture("git-unplaced");
         committed(&root, "main");
         let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
-        let repository = WorkspaceRepository::start(&root, &lock).unwrap();
-        let beside = repository.at.clone();
+        let beside = beside_copy(&root, &lock).unwrap()("repository");
         assert_eq!(
             beside.parent(),
             cached_workspace_path(&root, &lock).parent()
         );
-        drop(repository);
+        drop(WorkspaceRepository::start(&root, beside.clone()));
         assert!(!beside.exists());
-        let repository = WorkspaceRepository::start(&root, &lock).unwrap();
+        let repository = WorkspaceRepository::start(&root, beside.clone());
         let unplaced = crate::fault::during("repository", || repository.place(&workspace));
         assert!(unplaced.is_err());
         assert!(!beside.exists() && !workspace.join(".git").exists());
         assert!(matches!(
-            WorkspaceRepository::start(&workspace, &lock).map(drop),
+            beside_copy(&workspace, &lock).map(drop),
             Err(WorkspaceError::MissingLock)
         ));
         fs::remove_dir_all(workspace_container(&root)).unwrap();
-        let homeless = crate::fault::during("fs.create_dir_all", || {
-            WorkspaceRepository::start(&root, &lock).map(drop)
-        });
+        let homeless =
+            crate::fault::during("fs.create_dir_all", || beside_copy(&root, &lock).map(drop));
         assert!(matches!(homeless, Err(WorkspaceError::Io { .. })));
         lock.release().unwrap();
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
@@ -6541,6 +6747,7 @@ mod tests {
         let canonical = fs::canonicalize(&source).unwrap();
         let error = copy_project(
             whole(&source, &canonical, &destination),
+            None,
             &mut OrdinaryCopyOperations,
         )
         .unwrap_err();
@@ -6570,7 +6777,7 @@ mod tests {
         // path as not found: there the project has no node_modules.
         let root = project();
         let file = root.join("package.json");
-        let linked = link_node_modules(whole(&file, &file, &root.join("workspace")), &|_| false);
+        let linked = link_dependencies(&file, &file, &root.join("workspace")).map(drop);
         assert_eq!(
             matches!(linked, Err(WorkspaceError::Io { .. })),
             cfg!(unix),
@@ -6769,7 +6976,7 @@ mod tests {
                 .is_relative()
         );
         let failed =
-            crate::fault::during("fs.symlink#workspace.link-package.create-link-1", || {
+            crate::fault::during("fs.symlink#workspace.link-own-packages.create-link", || {
                 prepare_isolated_workspace(&root, "run", &lock)
             });
         assert!(

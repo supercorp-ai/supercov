@@ -22167,9 +22167,15 @@ fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
         ("fs.write#rust-worker.rewrite-config.write", "wrangler.toml"),
         // The Worker crate's inputs captured and digested, and the crate
         // prepared for its build.
-        ("fs.canonicalize@12", "injected fault at fs"),
-        ("fs.open@6", "worker/src/lib.rs"),
-        ("fs.canonicalize@20", "injected fault at fs"),
+        (
+            "fs.canonicalize#source-capture.capture.canonicalize-simplified-1",
+            "injected fault at fs",
+        ),
+        ("fs.open#integrity.digest-paths", "worker/src/lib.rs"),
+        (
+            "fs.canonicalize#rust-project.workspace-root",
+            "injected fault at fs",
+        ),
         // The Worker workspace's inputs walked, and a port found for its
         // inspector.
         (
@@ -22324,19 +22330,14 @@ fn a_python_run_that_cannot_digest_its_inputs_names_the_file() {
 }
 
 /// A JavaScript run walks the project for its tests, dependency manifests
-/// and configuration twice: for the files that carry assertions, and for
-/// what it digests. A directory any of those walks cannot list ends the run.
+/// and configuration. A directory it cannot list -- the project's own, or
+/// one below it -- ends the run.
 #[test]
 fn a_javascript_run_that_cannot_walk_its_inputs_says_so() {
     for fault in [
-        "fs.read_dir@16",
-        "fs.read_dir@19",
-        "fs.read_dir@22",
-        "fs.read_dir@25",
-        "fs.read_dir@28",
-        "fs.read_dir@31",
-        "fs.read_dir@34",
-        "fs.read_dir@37",
+        "fs.read_dir#integrity.walk-files",
+        "fs.read_dir#integrity.walk-files@2",
+        "fs.read_dir#integrity.walk-files@3",
     ] {
         let project = Project::cart("walk-inputs");
         let ran =
@@ -23030,8 +23031,7 @@ fn each_query_refuses_when_a_read_or_write_it_makes_fails() {
         );
     }
     // A run whose index is gone builds it again from its evidence, hashed
-    // first, after the four files its integrity reads: that read failing
-    // refuses the query.
+    // first: that read failing refuses the query.
     let (rebuilt, _) = measured("query-steps-rebuilt");
     let run = rebuilt.latest();
     std::fs::remove_file(
@@ -23044,7 +23044,10 @@ fn each_query_refuses_when_a_read_or_write_it_makes_fails() {
     .unwrap();
     let ran = rebuilt.supercov_with(
         &["runs", "latest"],
-        &[("SUPERCOV_TEST_FAULT", "fs.read_from@5")],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "fs.read_from#run-store.hash-evidence",
+        )],
     );
     assert_eq!(ran.code(), 2, "{}", ran.stderr());
 }
@@ -23414,7 +23417,7 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         ("fs.read_dir entry", "workspace.walk.read-dir", ""),
         (
             "fs.read_dir entry",
-            "workspace.link-node-modules.read-dir",
+            "workspace.link-dependencies.read-dir",
             "",
         ),
         ("fs.read_dir entry", "workspace.link-tools.read-dir", ""),
@@ -23427,7 +23430,7 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         ("fs.read_dir", "workspace.walk.read-dir", ""),
         (
             "fs.read_dir",
-            "workspace.link-node-modules.read-dir",
+            "workspace.link-dependencies.read-dir",
             "/node_modules: injected",
         ),
         (
@@ -23447,21 +23450,28 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         ),
         (
             "fs.create_dir_all",
-            "workspace.link-node-modules.create-dir-all",
-            "/node_modules: injected",
+            "workspace.link-dependencies.create-dir-all",
+            ".dependencies: injected",
         ),
         (
             "fs.create_dir_all",
             "workspace.link-tools.create-dir-all",
-            "/node_modules/.bin: injected",
+            ".dependencies/.bin: injected",
         ),
         (
             "fs.create_dir_all",
             "workspace.link-package.create-dir-all",
-            "/node_modules/@scope: injected",
+            ".dependencies/@scope: injected",
+        ),
+        (
+            "fs.rename",
+            "workspace.dependencies.place",
+            "/node_modules: injected",
         ),
     ];
-    // The root, `packages`, `packages/web` and then its `node_modules`.
+    // The root, `packages`, `packages/web` and then its `node_modules`. The
+    // project's own tools are linked beside a package's, so either may be
+    // the first.
     let unlinkable = [
         ("fs.read_dir entry", "workspace.walk.read-dir@4", ""),
         (
@@ -23481,33 +23491,33 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         ),
         (
             "fs.read_dir",
-            "workspace.link-tools.read-dir",
-            "/packages/web/node_modules/.bin: injected",
+            "workspace.link-tools.read-dir@2",
+            "/node_modules/.bin: injected",
         ),
         (
             "fs.create_dir_all",
-            "workspace.link-tools.create-dir-all",
-            "/packages/web/node_modules/.bin: injected",
+            "workspace.link-tools.create-dir-all@2",
+            "/.bin: injected",
         ),
         (
             "fs.symlink",
             "workspace.link-tools.create-link",
-            "/packages/web/node_modules/.bin/webtool: injected",
+            "tool: injected",
         ),
         (
             "fs.symlink",
             "workspace.link-tools.create-link@2",
-            "/node_modules/.bin/tool: injected",
+            "tool: injected",
         ),
         (
             "fs.symlink",
-            "workspace.link-package.create-link-2",
-            "/node_modules/@scope/pkg: injected",
+            "workspace.link-package.create-link",
+            ".dependencies/@scope/pkg: injected",
         ),
         (
             "fs.symlink",
-            "workspace.link-package.create-link-2@2",
-            "/node_modules/plain: injected",
+            "workspace.link-package.create-link@2",
+            ".dependencies/plain: injected",
         ),
     ];
     // A directory is never cloned, so every system links the same way:
@@ -23595,17 +23605,15 @@ fn a_javascript_run_whose_record_step_fails_says_so() {
     // and with the query index, which is written beside the publication.
     for fault in [
         "fs.create_dir_all#lifecycle.recover-abandoned-runs",
-        "fs.create_dir_all#javascript-run.run-javascript.write-run-state",
+        "fs.create_dir_all#javascript-run.run-cleanup.record",
         "fs.write#javascript-run.run-javascript.write-2",
         "fs.canonicalize#process-supervision.new-crash-safe",
-        "fs.create_dir_all#javascript-run.run-javascript.update-run-state-1",
-        "fs.create_dir_all#javascript-run.run-javascript.update-run-state-3",
+        "fs.read_dir#workspace.walk-output-files.read-dir",
         "fs.read_dir#evidence-archive.list-files",
         "fs.create_dir_all#evidence-archive.write-entries.create-dir-all",
         "fs.create_dir_all#javascript-run.run-javascript.remove-stored-tree-deferred-3",
         "fs.create_dir_all#javascript-run.run-javascript.remove-stored-tree-deferred-4",
         "fs.create_dir_all#lifecycle.publish-run-with-fault.create-dir-all",
-        "fs.create_dir_all#javascript-run.run-javascript.update-run-state-5",
         "fs.create_dir_all#javascript-run.run-javascript.finalize-published-run-4",
     ] {
         let project = Project::cart("js-records");
@@ -23890,12 +23898,12 @@ fn the_report_leaves_out_a_source_it_cannot_read() {
     project.supercov(&["runs", "latest", "--json"]).succeeds();
     for (fault, output, place) in [
         (
-            "fs.canonicalize@2",
+            "fs.canonicalize#html-report.safe-relative-source",
             "unresolved.html",
             "html-report.safe-relative-source",
         ),
         (
-            "fs.read_to_string@6",
+            "fs.read_to_string#html-report.collect-sources.read-to-string",
             "unread.html",
             "html-report.collect-sources.read-to-string",
         ),

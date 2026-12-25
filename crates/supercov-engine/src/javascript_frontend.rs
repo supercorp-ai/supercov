@@ -37,7 +37,7 @@ use crate::{
     source_manifest::Files,
     threads::parallel_map_up_to,
     typescript_imports::TypeImports,
-    workspace::TimedCopy,
+    workspace::{Ahead, TimedCopy},
 };
 
 const RUNTIME_INSTANCE_MARKER: &str = "__SUPERCOV_RUNTIME_INSTANCE__";
@@ -62,6 +62,9 @@ const LAYOUT_DIRECTORY: &str = ".supercov/node_modules/.layout";
 /// once for all its processes (nodeTypes.cjs).
 const TYPESCRIPT_LIST: &str = ".supercov/node_modules/typescript-sources.json";
 const PLAYWRIGHT_CONFIG: &str = ".supercov/playwright.config.mjs";
+/// The one of the runtime's files that goes by the project
+/// (`playwright_adapter`).
+const PLAYWRIGHT_ADAPTER: &str = "playwright.mjs";
 const VITEST_CONFIG: &str = ".supercov/vitest.config.mjs";
 /// Every runtime file the frontend writes, embedded by its name.
 macro_rules! runtime_files {
@@ -190,6 +193,12 @@ fn timed<T>(counter: &AtomicU64, operation: impl FnOnce() -> T) -> T {
     let value = operation();
     account(counter, started);
     value
+}
+
+/// Counts a file of the copy written, of `bytes`.
+fn count_written(bytes: usize) {
+    SETUP.written.fetch_add(1, Ordering::Relaxed);
+    SETUP.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
 /// One line saying where the setup phase went, when `SUPERCOV_PHASE_TIMING=1`
@@ -2018,23 +2027,44 @@ impl<'a> JavascriptFrontend<'a> {
             .get_or_init(|| compact_runtime(&runtime_of(self.collector_id)))
     }
 
-    /// The runtime's files, by their names.
-    fn runtime(&self) -> Vec<(&'static str, Cow<'static, str>)> {
-        let module = &self.project.playwright_module;
+    /// The files of the runtime that go by the project, by their names.
+    fn runtime(&self) -> Vec<(&'static str, String)> {
+        let adapter = RUNTIME_FILES
+            .iter()
+            .filter(|(name, _)| *name == PLAYWRIGHT_ADAPTER)
+            .map(|(name, text)| (*name, playwright_adapter(text, self.project)));
         let shared = self
             .files
             .iter()
             .any(|file| file.asked.bundled)
             .then(|| shared_browser_runtime_source(self.standalone_runtime()));
-        RUNTIME_FILES
+        adapter
+            .chain(shared.map(|text| (SHARED_BROWSER_RUNTIME, text)))
+            .collect()
+    }
+}
+
+/// The files of the runtime every run of a project has alike -- all but those
+/// [`JavascriptFrontend::runtime`] gives -- written from the run's start.
+pub(crate) struct RuntimeFiles(Ahead<Result<(), JavascriptFrontendError>>);
+
+impl RuntimeFiles {
+    /// Starts writing them for the run whose collector `collector_id` names.
+    pub(crate) fn start(at: PathBuf, collector_id: &str) -> Self {
+        let collector_id = collector_id.to_owned();
+        Self(Ahead::start(at, move |at| {
+            crate::fault::aside(|| Self::write(at, &collector_id))
+        }))
+    }
+
+    fn write(at: &Path, collector_id: &str) -> Result<(), JavascriptFrontendError> {
+        create_directory_all(at)?;
+        let files = RUNTIME_FILES
             .iter()
+            .filter(|(name, _)| *name != PLAYWRIGHT_ADAPTER)
             .map(|(name, text)| {
                 let text = match *name {
-                    "moduleHooks.cjs" => {
-                        Cow::Owned(text.replace("__SUPERCOV_PLAYWRIGHT_MODULE__", module))
-                    }
-                    "playwright.mjs" => Cow::Owned(playwright_adapter(text, self.project)),
-                    "runtime.mjs" => Cow::Owned(runtime_of(self.collector_id)),
+                    "runtime.mjs" => Cow::Owned(runtime_of(collector_id)),
                     _ => Cow::Borrowed(*text),
                 };
                 (*name, text)
@@ -2044,11 +2074,30 @@ impl<'a> JavascriptFrontend<'a> {
                     "package.json",
                     Cow::Borrowed("{\"private\":true,\"type\":\"module\"}\n"),
                 ),
-                (OWN_SCRIPT, Cow::Owned(own_script(self.collector_id))),
+                (OWN_SCRIPT, Cow::Owned(own_script(collector_id))),
                 ("runtime.d.mts", Cow::Owned(runtime_declarations())),
-            ])
-            .chain(shared.map(|text| (SHARED_BROWSER_RUNTIME, Cow::Owned(text))))
-            .collect()
+            ]);
+        for (name, text) in files {
+            let path = at.join(name);
+            // fault-site: javascript-frontend.runtime-files.write
+            fs::write(&path, text.as_bytes()).map_err(|source| io_error(&path, source))?;
+            count_written(text.len());
+        }
+        Ok(())
+    }
+
+    /// Waits for them and puts them in `workspace`: where they are.
+    fn place(mut self, workspace: &Path) -> Result<PathBuf, JavascriptFrontendError> {
+        let (made, at) = self.0.made();
+        made?;
+        let to = workspace.join(RUNTIME_DIRECTORY);
+        create_directory_all(to.parent().expect("it is in Supercov's own directory"))?;
+        crate::workspace::patiently(|| {
+            // fault-site: javascript-frontend.runtime-files.place
+            fs::rename(at, &to)
+        })
+        .map_err(|source| io_error(&to, source))?;
+        Ok(to)
     }
 }
 
@@ -2172,8 +2221,8 @@ pub(crate) struct MadeFrontend<'a> {
     project: &'a CoverageProject,
     files: Vec<(String, Made)>,
     bun_configurations: Vec<(&'a str, &'a str)>,
-    /// The runtime's files, by their names.
-    runtime: Vec<(&'static str, Cow<'static, str>)>,
+    /// See [`JavascriptFrontend::runtime`].
+    runtime: Vec<(&'static str, String)>,
     manifest: Vec<u8>,
     mutants: Vec<u8>,
     exclusions: Vec<u8>,
@@ -2266,9 +2315,7 @@ impl Placing<'_> {
         let mut file = fs::open_with(&options, &self.path).map_err(failed)?;
         // fault-site: javascript-frontend.write.contents
         fs::write_all(&mut file, &self.contents).map_err(failed)?;
-        SETUP.written.fetch_add(1, Ordering::Relaxed);
-        let bytes = self.contents.len() as u64;
-        SETUP.bytes.fetch_add(bytes, Ordering::Relaxed);
+        count_written(self.contents.len());
         // One that takes no other time keeps that of the run.
         let _ = self.at.map(|at| file.set_modified(at));
         Ok(self.of.and_then(|placed| {
@@ -2322,20 +2369,23 @@ fn typescript_list<'a>(files: impl Iterator<Item = &'a str>) -> Option<Vec<u8>> 
 }
 
 impl MadeFrontend<'_> {
-    /// Places all of it in `copy`, which has the rest of the project.
+    /// Places all of it, and the rest of the `runtime`, in `copy`, which has
+    /// the rest of the project.
     pub(crate) fn place(
         self,
         copy: &TimedCopy,
+        runtime: RuntimeFiles,
     ) -> Result<PreparedJavascriptFrontend, JavascriptFrontendError> {
-        timed(&SETUP.place_ns, || self.place_in(copy))
+        timed(&SETUP.place_ns, || self.place_in(copy, runtime))
     }
 
     fn place_in(
         mut self,
         copy: &TimedCopy,
+        runtime: RuntimeFiles,
     ) -> Result<PreparedJavascriptFrontend, JavascriptFrontendError> {
         let workspace = &copy.workspace;
-        let runtime = workspace.join(RUNTIME_DIRECTORY);
+        let runtime = runtime.place(workspace)?;
         link_playwright_package(workspace, self.project, &runtime);
         let adapter = runtime.join("bunTest.mjs");
         let bun_configurations = self
@@ -2561,11 +2611,17 @@ mod tests {
             let like = std::fs::symlink_metadata(project.root.join(&file)).ok();
             left_out.extend(like.map(|like| (file, like)));
         }
-        frontend.make(kept)?.place(&TimedCopy {
+        let copy = TimedCopy {
             workspace: workspace.to_owned(),
             newest: UNIX_EPOCH,
             left_out,
-        })
+        };
+        frontend.make(kept)?.place(&copy, runtime_beside(workspace))
+    }
+
+    /// The runtime a run writes from its start.
+    fn runtime_beside(workspace: &Path) -> RuntimeFiles {
+        RuntimeFiles::start(workspace.with_extension("runtime"), "collector")
     }
 
     fn prepare_javascript_frontend(
@@ -2654,7 +2710,11 @@ mod tests {
             ),
             ("fs.create_dir_all@1", "/.supercov:"),
             (
-                "fs.create_dir_all@3",
+                "fs.rename#javascript-frontend.runtime-files.place",
+                "/.supercov/node_modules:",
+            ),
+            (
+                "fs.create_dir_all@4",
                 "/.supercov/node_modules/.authored/src:",
             ),
             // The files of the project come before Supercov's own.
@@ -2685,14 +2745,33 @@ mod tests {
         }
         let (source_root, workspace, project) = frontend_fixture();
         prepare_javascript_frontend(&workspace, &project).unwrap();
+        // The runtime's own files, which are written ahead of the rest.
+        for (fault, says) in [
+            ("fs.create_dir_all", "/ahead:"),
+            (
+                "fs.write#javascript-frontend.runtime-files.write",
+                "/ahead/",
+            ),
+        ] {
+            let ahead = workspace.join("ahead");
+            let written = crate::fault::during(fault, || RuntimeFiles::write(&ahead, "collector"));
+            let error = written.expect_err(fault).to_string().replace('\\', "/");
+            assert!(error.contains(says), "{fault}: {error}");
+        }
+        // One that is not there ends the run as it is placed.
+        fs::write(workspace.join("file"), "").unwrap();
+        let ahead = RuntimeFiles::start(workspace.join("file/ahead"), "collector");
+        let error = ahead.place(&workspace).unwrap_err().to_string();
+        assert!(error.replace('\\', "/").contains("/file/ahead"), "{error}");
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(workspace);
     }
 
     /// A file the run did not capture is read from the project: what a build
-    /// wrote is, and a file that is not UTF-8 has no text to read. A source
-    /// without a text ends the run, and so does one the project no longer has
-    /// once it is copied; any other file is left to its runner as it is.
+    /// wrote is, unless it is gone by then, and a file that is not UTF-8 has
+    /// no text to read. A source without a text ends the run, and so does one
+    /// the project no longer has once it is copied; any other file is left to
+    /// its runner as it is.
     #[test]
     fn a_file_without_a_text_ends_the_run_only_where_it_is_measured() {
         let (source_root, workspace, mut project) = frontend_fixture();
@@ -2719,9 +2798,10 @@ mod tests {
             crate::source_discovery::BUILT_ASSET_REASON,
         ));
         entries.push(entry("test/latin.test.mjs", "test or fixture source"));
-        // The copy has no file where a build writes, and none that is gone.
-        entries.push(entry("dist/app.js", "test or fixture source"));
-        entries.push(entry("test/gone.test.mjs", "test or fixture source"));
+        entries.push(entry(
+            "public/app-5e6f7a8b.js",
+            crate::source_discovery::BUILT_ASSET_REASON,
+        ));
         let prepared = prepare_javascript_frontend(&workspace, &project).unwrap();
         // The test's own assertion, and that of what was built.
         assert_eq!(prepared.assertion_calls, 2);
@@ -2737,7 +2817,7 @@ mod tests {
             fs::read(workspace.join("test/latin.test.mjs")).unwrap(),
             latin
         );
-        assert!(!workspace.join("dist/app.js").exists());
+        assert!(!workspace.join("public/app-5e6f7a8b.js").exists());
         std::fs::write(source_root.join("src/example.mjs"), latin).unwrap();
         let error = prepare_javascript_frontend(&workspace, &project).unwrap_err();
         assert!(
@@ -2756,11 +2836,12 @@ mod tests {
             .collect();
         let frontend = JavascriptFrontend::of(&project, &texts, "collector").unwrap();
         let made = frontend.make(None).unwrap();
-        let error = made.place(&TimedCopy {
+        let copy = TimedCopy {
             workspace: workspace.clone(),
             newest: UNIX_EPOCH,
             left_out: BTreeMap::new(),
-        });
+        };
+        let error = made.place(&copy, runtime_beside(&workspace));
         let error = error.unwrap_err().to_string().replace('\\', "/");
         assert!(
             error.contains("/src/example.mjs: entity not found"),

@@ -228,8 +228,8 @@ try {
     if (entry.suite === 'node:test') {
       for (const [fault, place] of [
         ['fs.read_dir#rust-run.collect-project-inputs', 'rust-run.collect-project-inputs'],
-        ['fs.canonicalize#source-capture.capture.canonicalize-simplified-1@2', 'source-capture.capture.canonicalize-simplified-1'],
-        ['fs.open#integrity.digest-paths@3', 'integrity.digest-paths'],
+        ['fs.canonicalize#source-capture.capture.canonicalize-simplified-1', 'source-capture.capture.canonicalize-simplified-1'],
+        ['fs.open#integrity.digest-paths', 'integrity.digest-paths'],
         ['fs.read_to_string#rust-wasm.read-records', 'rust-wasm.read-records'],
         // The wasm run's own publication: its work directory.
         ['fs.create_dir_all#rust-wasm-evidence.publish', 'rust-wasm-evidence.publish'],
