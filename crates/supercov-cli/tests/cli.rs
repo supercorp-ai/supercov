@@ -9774,9 +9774,10 @@ test("starts a program", () => {
                 }
             }
         }
-        let mut lines = lines["data"].clone();
-        lines.as_object_mut().unwrap().remove("run");
-        (lines, kept)
+        let lines = &lines["data"];
+        let recorded =
+            [&lines["counts"], &lines["gapLines"], &lines["totalTests"]].map(Clone::clone);
+        (recorded, kept)
     };
     let (recorded, kept) = run();
     let names = ["supercov-main", "supercov-program", "supercov-test"];

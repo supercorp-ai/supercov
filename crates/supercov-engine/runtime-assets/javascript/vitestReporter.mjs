@@ -111,9 +111,7 @@ export default class SupercovVitestReporter {
     waiting = [];
     constructor(configureProjects) {
         this.configureProjects = configureProjects;
-        // At exit too, and before a signal ends the process.
-        const { flushOnTermination = (write) => process.once("exit", write) } = globalThis.__SUPERCOV_DIRECT_RUNTIME__ ?? {};
-        flushOnTermination(() => this.write());
+        process.once("exit", () => this.write());
     }
     record(evidenceDirectory, payload) {
         const directory = resolve(process.cwd(), evidenceDirectory);
