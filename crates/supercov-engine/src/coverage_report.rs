@@ -403,7 +403,7 @@ impl EventRuns<String, Vec<u64>, Vec<u8>> {
             .flat_map(|d| d.vectors.iter().map(|v| (&d.id, v)))
             .collect::<Vec<_>>();
         self.each_run(|timestamp_ms, phase_id, references| {
-            for &reference in references {
+            references.iter().try_for_each(|&reference| {
                 let (event_type, id, vector) = if reference < 0 {
                     let &(id, vector) = held_at(&vectors, !reference, "vector")?;
                     ("decision", id, Some(vector))
@@ -418,8 +418,8 @@ impl EventRuns<String, Vec<u64>, Vec<u8>> {
                     phase_id: phase_id.map(String::as_str),
                     environment: "server",
                 });
-            }
-            Ok(())
+                Ok(())
+            })
         })
     }
 }
@@ -1273,7 +1273,7 @@ impl ServerLog {
                 timestamp_ms: Some(time),
                 request: at.request,
             });
-            for &id in ids {
+            ids.iter().try_for_each(|&id| {
                 let probe = match described.entry(id) {
                     Entry::Occupied(probe) => probe.get().clone(),
                     Entry::Vacant(place) => {
@@ -1285,8 +1285,8 @@ impl ServerLog {
                     probe,
                     context: context.clone(),
                 });
-            }
-            Ok(())
+                Ok(())
+            })
         })
     }
 }
@@ -6660,9 +6660,19 @@ mod tests {
         snapshot["eventRuns"]["data"] = serde_json::json!([10, -1, 1, -2]);
         let only_decisions = read_result(&only_decisions).unwrap();
         assert_eq!(only_decisions.runtime[0].events.len(), 1);
-        // So did one of which no event is left; one with nothing did not.
+        // As did one in the form decisions had before their events.
+        let mut older = record.clone();
+        older["runtime"][0] = json!({
+            "hits": [],
+            "decisions": [{"id": "d", "vectors": [{"values": [true], "outcome": true}]}]
+        });
+        let older = read_result(&older).unwrap();
+        assert_eq!(older.runtime[0].decisions[0].vectors.len(), 1);
+        // So did one of which no event is left, or no vector; one with
+        // nothing did not.
         for decisions in [
             record["runtime"][0]["eventRuns"]["decisions"].clone(),
+            json!([["d", []]]),
             json!([]),
         ] {
             let mut eventless = record.clone();

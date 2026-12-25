@@ -129,7 +129,7 @@ impl TypeImports {
     /// Those of the project at `root`.
     pub(crate) fn of(root: &Path) -> Self {
         Self {
-            root: fs::canonicalize(root).unwrap_or_else(|_| root.to_owned()),
+            root: fs::canonicalize(root).unwrap_or(root.to_owned()),
             erased: HashMap::new(),
         }
     }
@@ -338,7 +338,26 @@ mod tests {
         );
         assert!(!elides("src/nested/deep.ts"));
         assert!(elides("src/main.ts"));
+        // Two that build on one base, which the fingerprint has once.
+        write(
+            "src/nested/tsconfig.json",
+            r#"{"extends":"../../base.json"}"#,
+        );
+        write("tsconfig.json", r#"{"extends":"./base.json"}"#);
+        assert!(elides("src/nested/deep.ts") && elides("src/main.ts"));
+        assert_eq!(
+            config_paths(&root, &["src/nested/deep.ts".to_owned()]),
+            BTreeSet::from(
+                ["base.json", "src/nested/tsconfig.json", "tsconfig.json"]
+                    .map(|name| root.join(name))
+            )
+        );
         fs::remove_file(root.join("src/nested/tsconfig.json")).unwrap();
+        // A base the copy leaves out is not there for the command.
+        fs::create_dir_all(root.join("dist")).unwrap();
+        write("dist/base.json", "{}");
+        write("tsconfig.json", r#"{"extends":"./dist/base.json"}"#);
+        assert!(!elides("src/main.ts"));
         // An empty extends list adds nothing; a missing base is no path.
         write("tsconfig.json", r#"{"extends":[]}"#);
         assert!(elides("src/main.ts"));
