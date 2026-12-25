@@ -33,21 +33,23 @@ function enableNodeCompileCache(directory) {
         return;
     if (typeof Module.enableCompileCache !== "function")
         return;
-    // npm and npx load hundreds of modules once and run no project code.
-    // Their children load this hook independently.
-    try {
-        if (/(?:^|[\\/])np[mx](?:-cli\.js)?$/.test(process.argv[1]) &&
-            /[\\/]npm[\\/]bin[\\/]np[mx]-cli\.js$/.test(realpathSync(process.argv[1])))
-            return;
-    }
-    catch {
-        // A name that is no file's.
-    }
     // A container can use a different user and module paths. Its code
     // stays in this run's scratch space, separate from the host cache.
     Module.enableCompileCache(resolve(directory, process.env.SUPERCOV_CONTAINER === "1" ? "container-node" : "node"));
     // Node keeps the code of each version, with each set of V8's flags, apart.
     return Module.getCompileCacheDir();
+}
+// npm and npx load hundreds of modules, none of them a project's, and keep
+// the code of those themselves. Their children load this hook independently.
+function isNpm() {
+    try {
+        return /(?:^|[\\/])np[mx](?:-cli\.js)?$/.test(process.argv[1]) &&
+            /[\\/]npm[\\/]bin[\\/]np[mx]-cli\.js$/.test(realpathSync(process.argv[1]));
+    }
+    catch {
+        // A name that is no file's.
+        return false;
+    }
 }
 // Processes of one kind run much the same of Supercov: that of a test file
 // under `node --test`, a program some test started, a runner's worker, and
@@ -132,9 +134,10 @@ function ownFiles(directory, ofRun) {
         },
     };
 }
+const npm = isNpm();
 function processStart() {
     const ofRun = process.env.SUPERCOV_COMPILE_CACHE;
-    const directory = enableNodeCompileCache(ofRun);
+    const directory = npm ? undefined : enableNodeCompileCache(ofRun);
     const own = directory === undefined ? undefined : ownFiles(directory, ofRun);
     if (own === undefined)
         return require("./processStart.cjs");
@@ -148,5 +151,5 @@ function processStart() {
     return module.exports;
 }
 const { part, start } = processStart();
-start();
+start(npm);
 part("./childProcesses.cjs");

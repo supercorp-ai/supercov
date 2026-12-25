@@ -5,7 +5,7 @@
 // here; the rest is in files that load when something first needs them.
 const { sep } = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { askBuiltin, askEveryBuiltin, builtin, commandSummary, installRuntime, maps, measuredFiles, modules, onBuiltin, own: compiled, part, programLoad, recordExecution, registerHooks, setRuntime, writeNodeTestProcessTime, writePlaywrightCacheWhole } = require("./processStart.cjs");
+const { askBuiltin, askEveryBuiltin, builtin, commandSummary, installRuntime, isNpm, maps, measuredFiles, modules, onBuiltin, own: compiled, part, programLoad, recordExecution, registerHooks, setRuntime, writeNodeTestProcessTime, writePlaywrightCacheWhole } = require("./processStart.cjs");
 
 module.exports = async function beforeProgram() {
     const own = pathToFileURL(__dirname + sep).href;
@@ -40,6 +40,20 @@ module.exports = async function beforeProgram() {
         command: commandSummary(process.argv),
         entrypoint: process.argv[1],
     });
+    // The flag is Supercov's where the command has not given one of its own.
+    const ownMapsFlag = (env.NODE_OPTIONS ?? "").split(/\s+/).filter((option) => option === "--enable-source-maps").length === 1 &&
+        !execArgv.includes("--enable-source-maps");
+    const leaveMaps = () => typeof Module.setSourceMapsSupport === "function"
+        ? Module.setSourceMapsSupport(false)
+        : process.setSourceMapsEnabled?.(false);
+    // npm runs none of the project's code itself, only commands that do, and
+    // what follows cost it more than any other process: 40 ms before the
+    // command it was asked for started.
+    if (isNpm()) {
+        if (ownMapsFlag)
+            leaveMaps();
+        return;
+    }
     // Playwright's compile cache, written whole (processStart.cjs says why).
     writePlaywrightCacheWhole();
     // Instrumented sources import the browser-safe capability seam, which finds
@@ -59,12 +73,8 @@ module.exports = async function beforeProgram() {
     // ("TypeError: WeakRef: invalid target", Node 24), and every instrumented
     // copy has one: a site's `node --check assets/scripts/landing.js` failed its
     // test command. A syntax check runs nothing that a stack trace could name.
-    if (execArgv.includes("--check") || execArgv.includes("-c")) {
-        if (typeof Module.setSourceMapsSupport === "function")
-            Module.setSourceMapsSupport(false);
-        else
-            process.setSourceMapsEnabled?.(false);
-    }
+    if (execArgv.includes("--check") || execArgv.includes("-c"))
+        leaveMaps();
     // Supercov runs Node with --enable-source-maps so a stack through an
     // instrumented copy names the project's file. The flag also reads the maps
     // every package ships, which a plain run never does: a third of the CPU a
@@ -72,8 +82,7 @@ module.exports = async function beforeProgram() {
     // project's files alone, and those when a stack needs them, unless the
     // command asked for maps itself: a second flag in NODE_OPTIONS, or one on its
     // own command line.
-    else if ((env.NODE_OPTIONS ?? "").split(/\s+/).filter((option) => option === "--enable-source-maps").length === 1 &&
-        !execArgv.includes("--enable-source-maps") &&
+    else if (ownMapsFlag &&
         typeof Module.setSourceMapsSupport === "function" &&
         !hooks.holdMaps())
         Module.setSourceMapsSupport(true, { nodeModules: false, generatedCode: true });

@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { relative, resolve, sep } from "node:path";
 import { afterAll, afterEach, beforeEach } from "vitest";
-import { coverageSnapshot as localCoverageSnapshot, coverageSnapshotColumns as localCoverageSnapshotColumns, activateCoverageScope as localActivateCoverageScope, enableRuntimeSnapshotEvidence as localEnableRuntimeSnapshotEvidence, resetCoverage as localResetCoverage, takeNodeAssertionPhases as localTakeNodeAssertionPhases, } from "./runtime.mjs";
-import { inferTestProvenance, testTags } from "./provenance.cjs";
-import { strongJob } from "./strongJob.cjs";
-import { appendEvidenceRecord, ownCrypto } from "./atomic.cjs";
-import { installCompileCache, saveCompileCache, useViteFiles } from "./vitestCache.cjs";
+// Supercov's own files as this process has them, past Node's loader.
+const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
+const { inferTestProvenance, testTags } = part("./provenance.cjs");
+const { strongJob } = part("./strongJob.cjs");
+const { appendEvidenceRecord, ownCrypto } = part("./atomic.cjs");
+const { installCompileCache, saveCompileCache, useViteFiles } = part("./vitestCache.cjs");
 // Before a test can replace one of its functions.
 ownCrypto();
 const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
@@ -18,15 +20,8 @@ const startedAt = new Map();
 // The clock as it is now: a test that fakes timers fakes `performance.now`
 // too, and a duration read from it can come out negative.
 const realNow = performance.now.bind(performance);
-const runtimeGlobal = globalThis;
-const runtime = runtimeGlobal.__SUPERCOV_DIRECT_RUNTIME__ ?? {
-    activateCoverageScope: localActivateCoverageScope,
-    coverageSnapshot: localCoverageSnapshot,
-    coverageSnapshotColumns: localCoverageSnapshotColumns,
-    enableRuntimeSnapshotEvidence: localEnableRuntimeSnapshotEvidence,
-    resetCoverage: localResetCoverage,
-    takeNodeAssertionPhases: localTakeNodeAssertionPhases,
-};
+// Under a pool that gives each test file a context of its own, the context's.
+const runtime = globalThis.__SUPERCOV_DIRECT_RUNTIME__ ?? await import("./runtime.mjs");
 // Vitest persists one in-memory runtime snapshot per test. Writing the same
 // events through the server JSONL transport would be both redundant and
 // unattributed, and turns hot unit-test loops into synchronous filesystem IO.

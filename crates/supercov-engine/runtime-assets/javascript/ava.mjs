@@ -8,11 +8,14 @@
 // file and before/after hooks run outside any test and count for the run.
 // It computes no coverage.
 import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, } from "./runtime.mjs";
-import { runnerExecutionScope, stackAsWritten, writeRunnerEvidence } from "./runnerEvidence.cjs";
-import { strongJob } from "./strongJob.cjs";
+// Supercov's own files as this process has them, past Node's loader.
+const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
+const { beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier } = part("./runtime.mjs");
+const { runnerExecutionScope, stackAsWritten, writeRunnerEvidence } = part("./runnerEvidence.cjs");
+const { strongJob } = part("./strongJob.cjs");
 
 // The installed ava package the entrypoint belongs to.
 function avaRoot(entrypoint) {

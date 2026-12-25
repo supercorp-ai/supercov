@@ -158,7 +158,7 @@ function appendJsonLineDurableSync(path, data) {
  * writer and a new one is started.
  */
 const journals = new Map();
-function appendEvidenceRecord(directory, prefix, payload) {
+function journalOf(directory, prefix) {
     // One journal per directory and writer: a process may write into more
     // than one evidence directory over its life (a strong pass's resident
     // Jest, one per job).
@@ -182,10 +182,18 @@ function appendEvidenceRecord(directory, prefix, payload) {
         journal = { path: resolve(directory, `${prefix}-${writer}-${uniqueName(met)}.mcdc.jsonl`), size: 0 };
         journals.set(journalKey, journal);
     }
+    return journal;
+}
+function appendTo(journal, lines) {
     // A journal just looked at is there, and so is its directory.
     const append = process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1"
         ? appendJsonLineDurableSync
         : journal.size > 0 ? appendFileSync : appendJsonLineSync;
+    append(journal.path, lines);
+    journal.size += Buffer.byteLength(lines);
+}
+function appendEvidenceRecord(directory, prefix, payload) {
+    const journal = journalOf(directory, prefix);
     // What a test with hundreds of thousands of assertions reached can exceed
     // V8's longest string. It is one line of the journal still, which ends
     // once the last of it is written.
@@ -212,13 +220,17 @@ function appendEvidenceRecord(directory, prefix, payload) {
         fsyncDirectory(directory);
         return;
     }
-    const line = `${JSON.stringify(payload)}\n`;
-    append(journal.path, line);
-    journal.size += Buffer.byteLength(line);
+    appendTo(journal, `${JSON.stringify(payload)}\n`);
+}
+/** The same for the small records of tests known to be over at one time. */
+function appendEvidenceRecords(directory, prefix, payloads) {
+    for (let at = 0; at < payloads.length; at += 1024)
+        appendTo(journalOf(directory, prefix), payloads.slice(at, at + 1024).map((payload) => `${JSON.stringify(payload)}\n`).join(""));
 }
 
 module.exports = {
     appendEvidenceRecord,
+    appendEvidenceRecords,
     appendJsonLineDurableSync,
     appendJsonLineSync,
     atomicWriteFileSync,

@@ -311,7 +311,7 @@ for (const { path, text } of entries) {
     .replace(/^server\/background\/process-.*\.jsonl$/, 'server/background/process.jsonl')
     .replace(/^playwright-(worker|status)-.*\.mcdc\.jsonl$/, 'playwright-$1.mcdc.jsonl')
     .replace(/^vitest-(worker|status)-.*\.mcdc\.jsonl$/, 'vitest-$1.mcdc.jsonl')
-    .replace(/^node-test-process-.*\.jsonl$/, 'node-test-process.jsonl')
+    .replace(/^node-test-process.*\.jsonl$/, 'node-test-process.jsonl')
     .replace(/^node_test-.*\.mcdc\.jsonl$/, 'node_test.mcdc.jsonl');
   if (/\.jsonl$/.test(path)) (answers.evidence[name] ??= []).push(...text.split('\n').filter(Boolean).map((line) => JSON.parse(line)));
   else (answers.evidence[name] ??= []).push(/\.json$/.test(path) ? JSON.parse(text) : text);
@@ -322,6 +322,7 @@ for (const { path, text } of entries) {
 const journals = new Map(entries.filter(({ path }) => path.startsWith('server/background/'))
   .map(({ path, text }) => [path, text]));
 for (const timing of answers.evidence['node-test-process.jsonl'] ?? []) {
+  delete timing.worker;
   if (timing.background === undefined) continue;
   const path = `server/background/${timing.background}`;
   assert.ok(journals.has(path), `missing or multiply claimed journal for ${timing.file}`);
