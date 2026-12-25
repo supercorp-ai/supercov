@@ -1683,6 +1683,10 @@ fn write_vitest_config(
          // package may be nested and have no dependencies hoisted to the root.\n\
          // Resolving through Vitest's real entry also supports strict pnpm.\n\
          const discoveredConfig = {original};\n\
+         // Node's own, which Vite does not rewrite: it bundles a config with\n\
+         // all it imports by name on every run, and its `runner` loader runs\n\
+         // what one imports as an ES module, CommonJS too.\n\
+         const supercovImport = new Function('url', 'return import(url)');\n\
          const supercovRequire = createRequire(import.meta.url);\n\
          const supercovLoadVite = async () => {{\n\
            const originalPath = process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG || discoveredConfig;\n\
@@ -1697,7 +1701,7 @@ fn write_vitest_config(
              }}\n\
              // Initialization errors belong to this dependency; do not hide\n\
              // them by falling back to another installed version.\n\
-             return await import(pathToFileURL(entry).href);\n\
+             return await supercovImport(pathToFileURL(entry).href);\n\
            }}\n\
            // A specifier the config's bundler cannot read: a literal one is\n\
            // reported as unresolved on every run where only Vitest's own\n\
@@ -1709,11 +1713,8 @@ fn write_vitest_config(
          // setup file switches each test file's mutant on, and the strong\n\
          // reporter runs the plan in stages instead of one run.\n\
          const supercovStrong = Boolean(process.env.SUPERCOV_STRONG_PLAN);\n\
-         // By a URL no bundler reads: Vite bundles a config with all it\n\
-         // imports by name, on every run.\n\
-         const supercovImport = (file) => import(new URL(file, import.meta.url).href);\n\
-         const {{ default: SupercovReporter }} = await supercovImport(supercovStrong ? './node_modules/vitestStrongReporter.mjs' : './node_modules/vitestReporter.mjs');\n\
-         const {{ supercovBrowserCommands }} = await supercovImport('./vitestCommands.mjs');\n\
+         const {{ default: SupercovReporter }} = await supercovImport(new URL(supercovStrong ? './node_modules/vitestStrongReporter.mjs' : './node_modules/vitestReporter.mjs', import.meta.url).href);\n\
+         const {{ supercovBrowserCommands }} = await supercovImport(new URL('./vitestCommands.mjs', import.meta.url).href);\n\
          const viteNamespace = await supercovLoadVite();\n\
          import {{ resolve }} from 'node:path';\n\
          const supercovNodeSetup = supercovStrong ? 'vitestStrong.mjs' : 'vitest.mjs';\n\
@@ -1769,7 +1770,8 @@ fn write_vitest_config(
          }};\n\
          export default async function supercovVitestConfig(env) {{\n\
            const originalPath = process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG || discoveredConfig;\n\
-           const loaded = originalPath ? await loadConfigFromFile(env, originalPath, process.cwd()) : undefined;\n\
+           // By the loader the command names, as Vitest loaded this one.\n\
+           const loaded = originalPath ? await loadConfigFromFile(env, originalPath, process.cwd(), undefined, undefined, process.__SUPERCOV_VITEST_CONFIG_LOADER__) : undefined;\n\
            const config = mergeConfig(loaded?.config ?? {{}}, {{\n\
              cacheDir: resolve(process.cwd(), '.supercov/vitest-cache'),\n\
              test: {{ setupFiles: [resolve(process.cwd(), supercovSetupFile(loaded?.config))], maxConcurrency: 1, ...supercovBrowserTest(loaded?.config) }},\n\

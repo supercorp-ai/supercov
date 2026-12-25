@@ -97,6 +97,7 @@ async function init(args) {
     if (options.config && resolve(root, String(options.config)) !== resolve(generated))
         process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG = resolve(root, String(options.config));
     delete options.config;
+    process.__SUPERCOV_VITEST_CONFIG_LOADER__ = options.configLoader;
     vitest = await node.createVitest("test", { ...options, config: generated, watch: false, run: true });
     if (typeof vitest.runTestSpecifications !== "function" || typeof vitest.globTestSpecifications !== "function")
         throw new Refusal("this Vitest cannot run a file it is given (before 3)");
