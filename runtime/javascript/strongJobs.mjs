@@ -38,7 +38,7 @@
 import { fork, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, constants, cpus, freemem, totalmem } from "node:os";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // A file whose baseline job took at most this long, the start of the command
@@ -585,30 +585,67 @@ function stop(child) {
     }
 }
 
+// A command as Windows starts it: an `.exe` by itself, and a `.cmd` or `.bat`
+// file, which npm's tools are there, through cmd.exe with every word escaped
+// (as cross-spawn does: twice for a package's own, which hands its arguments
+// on). Handed over as one line (`shell: true`), a path with a space in it
+// (`C:\Program Files\nodejs\node.exe`) was two words, and a quote or an `&`
+// in an argument cmd.exe's own. The program is found as the engine finds one
+// (process_supervision.rs, `find_program_with`); one that is nowhere is left
+// for the system to say so.
+export function windowsCommand([program, ...args], root, environment) {
+    const variable = (name) => environment[Object.keys(environment).find((key) => key.toUpperCase() === name)];
+    const extensions = (variable("PATHEXT") || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean);
+    const directories = !program ? [] : /[\\/]/.test(program) ? [root] : (variable("PATH") ?? "").split(";").filter(Boolean);
+    const isFile = (path) => statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+    const found = directories
+        .map((directory) => resolve(root, directory, program))
+        .flatMap((path) => [...extensions.map((extension) => path + extension), ...(extname(path) ? [path] : [])])
+        .find(isFile) ?? program;
+    if (!/\.(?:bat|cmd)$/i.test(found))
+        return { program: found, args, options: {} };
+    const special = (text) => text.replace(/[()\][%!^"`<>&|;, *?]/g, "^$&");
+    const word = (text) => {
+        const once = special(`"${text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1")}"`);
+        return /node_modules[\\/]\.bin[\\/][^\\/]+$/i.test(found) ? special(once) : once;
+    };
+    return {
+        program: variable("COMSPEC") || "cmd.exe",
+        args: ["/d", "/s", "/c", `"${[special(found), ...args.map(word)].join(" ")}"`],
+        options: { windowsVerbatimArguments: true },
+    };
+}
+
+// Starts a command in a process group of its own, its output to be read.
+function startCommand(command, root, environment) {
+    const windows = process.platform === "win32";
+    const [program, ...args] = command;
+    const given = windows ? windowsCommand(command, root, environment) : { program, args };
+    return track(spawn(given.program, given.args, {
+        cwd: root,
+        env: environment,
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: !windows,
+        windowsHide: true,
+        ...given.options,
+    }));
+}
+
 // Runs a command's build once, before any job (`--build`, where the engine
 // split `sh -c "<build> && <tests>"`): its output goes to `log`. Whether it
 // passed, and if not, what it said last.
 export function buildOnce(build, { root, environment, log }) {
     return new Promise((resolveBuild) => {
-        const [program, ...args] = build;
         let child;
         try {
-            child = spawn(program, args, {
-                cwd: root,
-                // No mutant is on in the build: the switches are read while
-                // the tests run, and the build is the same for every one.
-                env: { ...environment, SUPERCOV_ACTIVE_MUTANT: "-", SUPERCOV_STRONG_PLAN: "" },
-                stdio: ["ignore", "pipe", "pipe"],
-                detached: process.platform !== "win32",
-                shell: process.platform === "win32",
-                windowsHide: true,
-            });
+            // No mutant is on in the build: the switches are read while the
+            // tests run, and the build is the same for every one.
+            child = startCommand(build, root, { ...environment, SUPERCOV_ACTIVE_MUTANT: "-", SUPERCOV_STRONG_PLAN: "" });
         }
         catch (error) {
             resolveBuild({ passed: false, said: String(error?.message ?? error) });
             return;
         }
-        track(child);
         const keep = (chunk) => {
             try {
                 appendFileSync(log, chunk);
@@ -823,7 +860,6 @@ export async function drive({ command, build, plan, resultsPath, root = process.
             };
             // A runner's own command, started for this job alone.
             const spawnJob = () => {
-                const [program, ...args] = commandFor(command, file, root, runnerOf.get(file));
                 try {
                     const overrides = {
                         // What tap's runner gives each test file it starts.
@@ -844,14 +880,7 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                     Object.assign(process.env, overrides);
                     let child;
                     try {
-                        child = spawn(program, args, {
-                            cwd: root,
-                            env: { ...environment, ...overrides },
-                            stdio: ["ignore", "pipe", "pipe"],
-                            detached: process.platform !== "win32",
-                            shell: process.platform === "win32",
-                            windowsHide: true,
-                        });
+                        child = startCommand(commandFor(command, file, root, runnerOf.get(file)), root, { ...environment, ...overrides });
                     }
                     finally {
                         for (const [name, value] of Object.entries(saved)) {
@@ -861,7 +890,6 @@ export async function drive({ command, build, plan, resultsPath, root = process.
                                 process.env[name] = value;
                         }
                     }
-                    track(child);
                     // Its output is read by no one: drained, so the job never
                     // waits on a full pipe.
                     child.stdout.resume();

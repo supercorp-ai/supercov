@@ -47,7 +47,12 @@ test("Jest's map of the copy maps each line's end to its source line's end", () 
 
 test('the project transformer gets the copy with its line ends, and keys its cache apart', async (t) => {
   const project = mkdtempSync(resolve(tmpdir(), 'supercov-jest-transform-'));
-  t.after(() => rmSync(project, { recursive: true, force: true }));
+  // Windows removes no directory a process is in.
+  const cwd = process.cwd();
+  t.after(() => {
+    process.chdir(cwd);
+    rmSync(project, { recursive: true, force: true });
+  });
   writeFileSync(resolve(project, 'package.json'), '{"name":"app","private":true}');
   writeFileSync(resolve(project, 'plain.cjs'), `
     module.exports = {
@@ -89,9 +94,7 @@ test('the project transformer gets the copy with its line ends, and keys its cac
 
   // A transformer that cannot be loaded fails as Jest's own would.
   assert.throws(() => createTransformer({ delegate: './missing.cjs', rootDir: project }), /Cannot find module/);
-  const cwd = process.cwd();
   process.chdir(project);
-  t.after(() => process.chdir(cwd));
   assert.equal(createTransformer({ delegate: './plain.cjs' }).process('b;', 'b.js', {}).code, 'b;//undefined');
 });
 

@@ -1,0 +1,1 @@
+- On Windows, a mutation pass over Jest, Mocha, AVA, node-tap, `node --test` or Bun keeps each word of the test command and of its build whole: one with a space, a quote or an `&` in it, as `C:\Program Files\nodejs\node.exe`, was read by `cmd.exe` as several, and no job could run.

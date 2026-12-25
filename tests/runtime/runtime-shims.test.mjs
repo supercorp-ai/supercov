@@ -37,8 +37,9 @@ test("a test is in the file that led to it, past a library, a helper and the mod
     const direct = at("/app/test/a.js:4:1", "/app/test/a.js:9:1", "Module._compile (node:internal/modules/cjs/loader:1:2)", "/app/test/index.js:1:1");
     assert.deepEqual(direct.test, { file: "/app/test/a.js", line: 4, column: 1 });
     assert.deepEqual(direct.caller, direct.test);
-    assert.deepEqual(at(library, "file:///app/test/a.js:4:1", "ModuleJob.run (node:internal/modules/esm/module_job:1:2)"),
-      { caller, test: { file: "file:///app/test/a.js", line: 4, column: 1 } });
+    const url = pathToFileURL("/app/test/a.js").href;
+    assert.deepEqual(at(library, `${url}:4:1`, "ModuleJob.run (node:internal/modules/esm/module_job:1:2)"),
+      { caller, test: { file: url, line: 4, column: 1 } });
     assert.deepEqual(at("define (/app/support/define.js:3:5)", "/app/test/a.js:4:1").test, { file: "/app/test/a.js", line: 4, column: 1 });
     // Supercov's own frames are no one's, and a URL that names no file none.
     const own = `wrapped (${resolve(import.meta.dirname, "../../runtime/javascript/nodeTest.cjs")}:3:5)`;
