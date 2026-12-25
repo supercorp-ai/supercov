@@ -112,6 +112,10 @@ pub struct CandidateOutput {
     /// branches and probes that decide it; only while `mutants_enabled`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mutants: Vec<crate::js_mutant_links::CandidateMutant>,
+    /// What the copy is made of, for a pass over it
+    /// ([`track_measured_assertions`]).
+    #[serde(skip)]
+    pub(crate) pieces: Vec<crate::js_copy::Piece>,
 }
 
 /// A module's points and decisions in the order its probes number them.
@@ -647,7 +651,7 @@ fn generate_output(
     file: &str,
     source: &str,
     mut plan: crate::js_edits::Plan,
-) -> Result<(String, Option<serde_json::Value>), CandidateError> {
+) -> Result<(String, serde_json::Value, Vec<crate::js_copy::Piece>), CandidateError> {
     let continued = std::mem::take(&mut plan.continued);
     // fault-site: js-instrumenter.edits-unrecorded
     let copy = crate::fault::or(
@@ -692,13 +696,8 @@ fn generate_output(
     match copy {
         Ok(copy) => {
             record_copy_outcome(report.as_deref(), file, None);
-            let map = crate::js_copy::identity_map(source, &copy.pieces, file);
-            let mut value = source_map_value(&map);
-            value["x_supercovAuthored"] =
-                crate::js_copy::authored_runs(source, &copy.pieces).into();
-            value["x_supercovReplaced"] = copy.replaced.into();
-            value["x_supercovContinued"] = continued.into();
-            Ok((copy.code, Some(value)))
+            let map = copy_map(&copy, source, file, continued.into());
+            Ok((copy.code, map, copy.pieces))
         }
         Err(why) => {
             record_copy_outcome(report.as_deref(), file, Some(why));
@@ -707,6 +706,22 @@ fn generate_output(
             )))
         }
     }
+}
+
+/// The copy's map and, in fields of Supercov's, where its text is: the
+/// author's, Supercov's in place of the author's, and `continued`, where a
+/// loop Supercov wrapped ends and where V8's range after it does.
+fn copy_map(
+    copy: &crate::js_copy::Copied,
+    source: &str,
+    file: &str,
+    continued: serde_json::Value,
+) -> serde_json::Value {
+    let mut map = source_map_value(&crate::js_copy::identity_map(source, &copy.pieces, file));
+    map["x_supercovAuthored"] = crate::js_copy::authored_runs(source, &copy.pieces).into();
+    map["x_supercovReplaced"] = copy.replaced.clone().into();
+    map["x_supercovContinued"] = continued;
+    map
 }
 
 /// A source map of the copy (`identity_map`) as the JSON its own serializer
@@ -1001,18 +1016,18 @@ fn capability_import_roots(program: &Program<'_>, source: &str) -> HashSet<Strin
     collector.roots
 }
 
-/// One change to a test file's text: `text` replaces `start..end`, an empty
-/// range for an insertion. Insertions at one offset are ordered by `rank`, so
-/// a wrapper that encloses another opens before it and closes after it.
-struct TextEdit {
-    start: usize,
-    end: usize,
+/// One change to a file's text: `text` replaces `start..end`, an empty range
+/// for an insertion. Insertions at one offset are ordered by `rank`, so a
+/// wrapper that encloses another opens before it and closes after it.
+pub(crate) struct TextEdit {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
     rank: i64,
-    text: String,
+    pub(crate) text: String,
 }
 
 impl TextEdit {
-    fn insert(at: usize, rank: i64, text: String) -> Self {
+    pub(crate) fn insert(at: usize, rank: i64, text: String) -> Self {
         Self {
             start: at,
             end: at,
@@ -1021,7 +1036,7 @@ impl TextEdit {
         }
     }
 
-    fn replace(start: usize, end: usize, text: String) -> Self {
+    pub(crate) fn replace(start: usize, end: usize, text: String) -> Self {
         Self {
             start,
             end,
@@ -1029,6 +1044,32 @@ impl TextEdit {
             text,
         }
     }
+}
+
+/// A pass's edits of a text of `length` bytes, one after another. Edits that
+/// overlap or lie past the end are a bug of Supercov's.
+fn ordered_edits(
+    edits: Vec<TextEdit>,
+    length: usize,
+    file: &str,
+) -> Result<Vec<TextEdit>, CandidateError> {
+    // A fault adds an edit past the end, as an instrumenter bug would.
+    let mut edits = crate::fault::or(
+        "text-edits",
+        || vec![TextEdit::insert(length + 1, 0, String::new())],
+        || edits,
+    );
+    edits.sort_by_key(|edit| (edit.start, edit.end > edit.start, edit.rank));
+    let mut at = 0;
+    for edit in &edits {
+        if edit.start < at || edit.end > length || edit.start > edit.end {
+            return Err(CandidateError::Parse(vec![format!(
+                "overlapping assertion edits in {file}"
+            )]));
+        }
+        at = edit.end;
+    }
+    Ok(edits)
 }
 
 /// Apply edits to a test file, keeping every line of it where it was.
@@ -1126,13 +1167,7 @@ fn apply_text_edits(
     edits: Vec<TextEdit>,
     file: &str,
 ) -> Result<(String, oxc_sourcemap::SourceMap), CandidateError> {
-    // A fault adds an edit past the end, as an instrumenter bug would.
-    let mut edits = crate::fault::or(
-        "text-edits",
-        || vec![TextEdit::insert(source.len() + 1, 0, String::new())],
-        || edits,
-    );
-    edits.sort_by_key(|edit| (edit.start, edit.end > edit.start, edit.rank));
+    let edits = ordered_edits(edits, source.len(), file)?;
     let mut builder = oxc_sourcemap::SourceMapBuilder::default();
     let source_id = builder.set_source_and_content(file, source);
     let mut code = String::with_capacity(source.len() + edits.len() * 64);
@@ -1220,11 +1255,6 @@ fn apply_text_edits(
     };
     let mut at = 0;
     for edit in edits {
-        if edit.start < at || edit.end > source.len() || edit.start > edit.end {
-            return Err(CandidateError::Parse(vec![format!(
-                "overlapping assertion edits in {file}"
-            )]));
-        }
         copy(
             at,
             edit.start,
@@ -1998,7 +2028,8 @@ fn node_assertion_bindings(
 }
 
 struct NodeAssertionSiteCollector<'s> {
-    source: &'s str,
+    /// The author's line and column of an offset of the text.
+    place: &'s dyn Fn(usize) -> (usize, usize),
     file: &'s str,
     bindings: &'s NodeAssertionBindings,
     scoping: &'s oxc_semantic::Scoping,
@@ -2181,7 +2212,7 @@ impl<'a> Visit<'a> for NodeAssertionSiteCollector<'_> {
                 walk::walk_call_expression(self, call);
                 return;
             }
-            let (line, column) = line_and_utf16_column(self.source, call.span.start as usize);
+            let (line, column) = (self.place)(call.span.start as usize);
             self.sites.insert(
                 span_key(call.span),
                 (
@@ -2307,6 +2338,147 @@ pub(crate) fn runtime_loader(bootstrap: &str) -> String {
     )
 }
 
+/// Whether a file can hold an assertion: one that names neither is not parsed.
+fn assertion_candidate(source: &str) -> bool {
+    source.contains("assert") || source.contains("expect")
+}
+
+/// What tracks a file's assertions.
+#[derive(Default)]
+struct AssertionPass {
+    assertions: usize,
+    edits: Vec<TextEdit>,
+    /// What the edits call, for the end of the file: a statement each.
+    declarations: Vec<String>,
+}
+
+/// The assertions of a parsed file, each to be wrapped or bound where it is.
+/// `place` gives the author's line and column of an offset of `source`.
+fn assertion_pass(
+    program: &Program<'_>,
+    source: &str,
+    file: &str,
+    extra_expect_modules: &[String],
+    place: &dyn Fn(usize) -> (usize, usize),
+) -> AssertionPass {
+    let semantic = SemanticBuilder::new().build(program).semantic;
+    let bindings = node_assertion_bindings(program, semantic.scoping(), extra_expect_modules);
+    let mut collector = NodeAssertionSiteCollector {
+        place,
+        file,
+        bindings: &bindings,
+        scoping: semantic.scoping(),
+        sites: HashMap::default(),
+    };
+    collector.visit_program(program);
+    let assertions = collector.sites.len();
+    if assertions == 0 {
+        return AssertionPass::default();
+    }
+    // Short names: they stand at every assertion of every test file, which
+    // the runner's transform reads and maps.
+    let mut names = CandidateNames::new(source);
+    // `__cov…`: a name babel-plugin-jest-hoist lets a `jest.mock` factory
+    // read, as it lets istanbul's counters be read there.
+    let accessor = names.allocate("__covSupercov");
+    let typescript = program.source_type.is_typescript();
+    let in_place =
+        typescript.then(|| (names.allocate("__supercovP"), names.allocate("__supercovE")));
+    let mut located = AssertionEdits {
+        source,
+        runtime: format!("{accessor}()"),
+        sites: collector.sites,
+        edits: Vec::new(),
+        in_place,
+        arrow_body: None,
+    };
+    located.visit_program(program);
+    let mut declarations = Vec::new();
+    if typescript {
+        declarations.push(if program.source_type.is_module() {
+            format!(
+                "declare global {{ var __SUPERCOV_DIRECT_RUNTIME__: {ASSERTION_RUNTIME_TYPE}; }}"
+            )
+        } else {
+            format!("declare var __SUPERCOV_DIRECT_RUNTIME__: {ASSERTION_RUNTIME_TYPE};")
+        });
+    }
+    // The accessor every assertion reads the runtime through. A function
+    // declaration is hoisted, initialised before any of the file's code runs
+    // (an import cycle that calls into the file early included), and it
+    // returns before the helper is called, so the helper is still called from
+    // the assertion's own frame and no stack trace gains a frame.
+    declarations.push(format!(
+        "function {accessor}() {{ return {ASSERTION_RUNTIME}; }}"
+    ));
+    AssertionPass {
+        assertions,
+        edits: located.edits,
+        declarations,
+    }
+}
+
+/// Tracks the assertions a measured file makes, in its instrumented copy, as
+/// a test file's are ([`instrument_node_assertion_phases_with_runtime_imports`]):
+/// the assertions tracked. The copy loads the runtime itself, and keeps its one
+/// map: as a second pass over the written copy, this gave the file a second
+/// map, of the instrumented text, and every stack frame in it named a line of
+/// Supercov's.
+pub(crate) fn track_measured_assertions(
+    output: &mut CandidateOutput,
+    source: &str,
+    file: &str,
+    extra_expect_modules: &[String],
+) -> Result<usize, CandidateError> {
+    let pieces = std::mem::take(&mut output.pieces);
+    if !assertion_candidate(source) {
+        return Ok(0);
+    }
+    let _positions = PositionScope::enter();
+    let source_type =
+        project_source_type(Path::new(file)).expect("a measured file is of a type Supercov knows");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &output.code, source_type).parse();
+    let copy = crate::js_copy::Finished::new(source, pieces);
+    let AssertionPass {
+        assertions,
+        edits,
+        declarations,
+    } = assertion_pass(
+        &parsed.program,
+        &output.code,
+        file,
+        extra_expect_modules,
+        &|at| line_and_utf16_column(source, copy.authors_offset(at)),
+    );
+    if assertions == 0 {
+        return Ok(0);
+    }
+    let edits = ordered_edits(edits, output.code.len(), file)?;
+    let map = output
+        .map
+        .as_ref()
+        .expect("the instrumenter maps every file it writes");
+    let replaced = map["x_supercovReplaced"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_u64)
+        .map(|value| value as u32)
+        .collect::<Vec<_>>();
+    // Each on a line of its own, one column in, as `identity_map` wants a
+    // statement of Supercov's.
+    let statements = declarations
+        .into_iter()
+        .map(|statement| format!("\n {statement}"))
+        .collect();
+    let copy = copy.edited(&output.code, &replaced, edits, statements);
+    let map = copy_map(&copy, source, file, map["x_supercovContinued"].clone());
+    output.map = Some(map);
+    output.code = copy.code;
+    Ok(assertions)
+}
+
 /// `exempt_from_lint` puts `/* eslint-disable */` in a rewritten file, where
 /// its code starts (see [`Prologue`]).
 pub fn instrument_node_assertion_phases_with_runtime_imports(
@@ -2318,7 +2490,7 @@ pub fn instrument_node_assertion_phases_with_runtime_imports(
     exempt_from_lint: bool,
 ) -> Result<NodeAssertionInstrumentation, CandidateError> {
     let _positions = PositionScope::enter();
-    let assertion_candidate = source.contains("assert") || source.contains("expect");
+    let assertion_candidate = assertion_candidate(source);
     let capability_candidate = capability_wrapper.is_some() && capability_source_candidate(source);
     if !assertion_candidate && !capability_candidate {
         return Ok(NodeAssertionInstrumentation {
@@ -2340,46 +2512,17 @@ pub fn instrument_node_assertion_phases_with_runtime_imports(
                 .collect(),
         ));
     }
-    let mut assertions = 0;
-    let mut runtime_accessor: Option<String> = None;
-    let mut edits = Vec::new();
-
-    if assertion_candidate {
-        let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
-        let bindings =
-            node_assertion_bindings(&parsed.program, semantic.scoping(), extra_expect_modules);
-        let mut collector = NodeAssertionSiteCollector {
-            source,
-            file,
-            bindings: &bindings,
-            scoping: semantic.scoping(),
-            sites: HashMap::default(),
-        };
-        collector.visit_program(&parsed.program);
-        assertions = collector.sites.len();
-        if assertions > 0 {
-            // Short names: they stand at every assertion of every test file,
-            // which the runner's transform reads and maps.
-            let mut names = CandidateNames::new(source);
-            // `__cov…`: a name babel-plugin-jest-hoist lets a `jest.mock`
-            // factory read, as it lets istanbul's counters be read there.
-            let accessor = names.allocate("__covSupercov");
-            let in_place = source_type
-                .is_typescript()
-                .then(|| (names.allocate("__supercovP"), names.allocate("__supercovE")));
-            runtime_accessor = Some(accessor.clone());
-            let mut located = AssertionEdits {
-                source,
-                runtime: format!("{accessor}()"),
-                sites: collector.sites,
-                edits: Vec::new(),
-                in_place,
-                arrow_body: None,
-            };
-            located.visit_program(&parsed.program);
-            edits.extend(located.edits);
-        }
-    }
+    let AssertionPass {
+        assertions,
+        mut edits,
+        declarations,
+    } = if assertion_candidate {
+        assertion_pass(&parsed.program, source, file, extra_expect_modules, &|at| {
+            line_and_utf16_column(source, at)
+        })
+    } else {
+        AssertionPass::default()
+    };
     let capability_imports = capability_wrapper.map_or(0, |wrapper| {
         let (found, wrapped) = capability_import_edits(&parsed.program, source, wrapper);
         edits.extend(found);
@@ -2392,7 +2535,6 @@ pub fn instrument_node_assertion_phases_with_runtime_imports(
             capability_imports: 0,
         });
     }
-    let module = parsed.program.source_type.is_module();
     let prologue = Prologue::of(&parsed.program, source);
     // A rewritten test file is exempt from the host project's lint (`next
     // build` lints test files under the app's source directory, and their
@@ -2439,26 +2581,8 @@ pub fn instrument_node_assertion_phases_with_runtime_imports(
     // Append instead of prepend so every line of user code stays where it
     // was. Import declarations are instantiated before module evaluation
     // regardless of their textual position.
-    if assertions > 0 && source_type.is_typescript() {
-        if module {
-            code.push_str(&format!(
-                "\ndeclare global {{ var __SUPERCOV_DIRECT_RUNTIME__: {ASSERTION_RUNTIME_TYPE}; }}\n"
-            ));
-        } else {
-            code.push_str(&format!(
-                "\ndeclare var __SUPERCOV_DIRECT_RUNTIME__: {ASSERTION_RUNTIME_TYPE};\n"
-            ));
-        }
-    }
-    // The accessor every assertion reads the runtime through. A function
-    // declaration is hoisted, initialised before any of the file's code runs
-    // (an import cycle that calls into the file early included), and it
-    // returns before the helper is called, so the helper is still called from
-    // the assertion's own frame and no stack trace gains a frame.
-    if let Some(accessor) = runtime_accessor {
-        code.push_str(&format!(
-            "\nfunction {accessor}() {{ return {ASSERTION_RUNTIME}; }}\n"
-        ));
+    for statement in declarations {
+        code.push_str(&format!("\n{statement}\n"));
     }
     let map = map.to_json_string();
     code.push_str("\n//# sourceMappingURL=data:application/json;base64,");
@@ -5709,13 +5833,13 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
     asserted_targets.visit_program(&mut parsed.program);
     let mut plan = crate::js_edits::Plan::default();
     plan.list.add(asserted_targets.edits);
-    let (generated, map) = generate_output(&parsed.program, file, source, plan)?;
+    let (generated, map, pieces) = generate_output(&parsed.program, file, source, plan)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: false,
         supported_surface: "control-decision-manifest-v1".to_string(),
         code: generated,
-        map,
+        map: Some(map),
         decisions: collector.decisions,
         points: point_analysis.points,
         excluded_statements,
@@ -5736,6 +5860,7 @@ pub fn analyze_candidate(source: &str, file: &str) -> Result<CandidateOutput, Ca
                 .to_string(),
         ],
         mutants: Vec::new(),
+        pieces,
     })
 }
 
@@ -6857,13 +6982,13 @@ fn instrument_candidate_with_binding(
         &mcdc_begin,
         &asserted_targets.referenced,
     );
-    let (code, map) = generate_output(&parsed.program, file, source, plan)?;
+    let (code, map, pieces) = generate_output(&parsed.program, file, source, plan)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
         supported_surface: "complete-js-instrumenter-v1".to_string(),
         code,
-        map,
+        map: Some(map),
         decisions: collector.decisions,
         points: point_analysis.points,
         excluded_statements,
@@ -6905,6 +7030,7 @@ fn instrument_candidate_with_binding(
         },
         limitations,
         mutants,
+        pieces,
     })
 }
 
@@ -6930,6 +7056,7 @@ fn written_as_is(
         coverage_limitations: Vec::new(),
         limitations: Vec::new(),
         mutants,
+        pieces: Vec::new(),
     }
 }
 
@@ -7106,13 +7233,13 @@ fn instrument_strong<'a>(
         }
         plan.list.add(edits);
     }
-    let (code, map) = generate_output(program, file, source, plan)?;
+    let (code, map, pieces) = generate_output(program, file, source, plan)?;
     Ok(CandidateOutput {
         engine: "rust-oxc".to_string(),
         complete: true,
         supported_surface: "complete-js-instrumenter-v1".to_string(),
         code,
-        map,
+        map: Some(map),
         decisions: Vec::new(),
         points: Vec::new(),
         excluded_statements: Vec::new(),
@@ -7148,6 +7275,7 @@ fn instrument_strong<'a>(
         coverage_limitations: Vec::new(),
         limitations: Vec::new(),
         mutants,
+        pieces,
     })
 }
 
@@ -14860,7 +14988,7 @@ fn indexed(source: &str) -> Option<std::rc::Rc<SourcePositions>> {
     })
 }
 
-fn utf16_offset(source: &str, offset: usize) -> usize {
+pub(crate) fn utf16_offset(source: &str, offset: usize) -> usize {
     match indexed(source) {
         Some(index) => {
             let (line, column) = index.locate(source, offset);
@@ -15465,6 +15593,10 @@ pub(crate) mod tests {
             (
                 "src/round4.mjs",
                 "_lead()\nexport function r4(o, a, b, g, f) {\n  const c1 = g()?.(), c2 = o?.h()?.(), c3 = o?.i?.()?.(), c4 = o?.[a]\n  f(a)\n  switch (a) { case 1: f(b); break; default: f(a) }\n  if ((a < b) && f) f(a)\n  if (o?.f?.() && b) f(b)\n  if ((a, b) && f) f(a)\n  const ar = (x) => { f(x); return x && a }\n  if (a) { const ok = a && b }\n  const ok2 = a || b\n}\n",
+            ),
+            (
+                "src/assigned-trees.mjs",
+                "export function t(o, a, b, c, f) {\n  o.m ??= a && b\n  o.n ||= a || b && c\n  a &&= b ??= c || a\n  if (o.k ??= a && b) f(o)\n  a ||= b ? c : a\n  a ??= o?.m?.(b)\n  a ||= b < c\n  a ??= (b && c)\n  f(a ||= b && c, a ??= b ||= c)\n  return b ??= a && f(c)\n}\nexport const u = (o, x = o.k ??= o.a && o.b) => x\n",
             ),
             (
                 "app/entry.server.js",
@@ -16704,6 +16836,142 @@ export const r = v && w && q;
             json_expression(ast, &serde_json::json!(true)),
             Expression::BooleanLiteral(literal) if literal.value
         ));
+    }
+
+    /// A measured file's assertions are tracked in its one copy: each is
+    /// named by its place in the author's file, each of the author's words
+    /// still maps to its own place, and the layout still holds every
+    /// character of the author's. A second pass over the written copy gave
+    /// the file a second map, of the instrumented text.
+    #[test]
+    fn a_measured_files_assertions_are_tracked_in_its_own_copy() {
+        let javascript = "import assert from 'node:assert';\nexport function check(value) {\n  value?.call?.();\n  const \u{e9} = '\u{1F600}'; if (value) assert(\u{e9} && value > 2);\n  assert.equal(value?.a, 3); return value;\n}\nexport const later = async (x) => {\n  assert.equal(await x, 4);\n  assert['ok'](await x);\n};\n";
+        let typescript = "import { strict as assert } from 'node:assert';\nexport function check(value: number | undefined): number {\n  assert(value);\n  return value;\n}\n";
+        let script = "const assert = require('node:assert');\nmodule.exports = (value) => assert.ok(value);\n";
+        for (file, source, operations) in [
+            (
+                "src/a.mjs",
+                javascript,
+                &[
+                    ("node:assert.ok", "assert(\u{e9}"),
+                    ("node:assert.equal", "assert.equal(value"),
+                    ("node:assert.equal", "assert.equal(await"),
+                    ("node:assert.ok", "assert['ok']"),
+                ][..],
+            ),
+            (
+                "src/a.ts",
+                typescript,
+                &[("node:assert/strict.ok", "assert(value")],
+            ),
+            (
+                "src/a.cjs",
+                script,
+                &[("node:assert.ok", "assert.ok(value")],
+            ),
+        ] {
+            let mut output = super::instrument_direct_candidate(source, file).unwrap();
+            let before = output.clone();
+            let tracked = track_measured_assertions(&mut output, source, file, &[]).unwrap();
+            assert_eq!(tracked, operations.len(), "{}", output.code);
+            assert!(!output.code.contains("sourceMappingURL"), "{}", output.code);
+            for (operation, call) in operations {
+                let (line, column) = line_and_utf16_column(source, source.find(call).unwrap());
+                let site = format!("(\"{operation}\", \"{file}:{line}:{column}\"");
+                assert!(output.code.contains(&site), "{site} in {}", output.code);
+            }
+            // No line of the author's moved, and what is called is declared.
+            let lines = output.code.lines().collect::<Vec<_>>();
+            let declared = 1 + usize::from(file.ends_with(".ts"));
+            assert_eq!(
+                lines.len(),
+                before.code.split('\n').count() + declared,
+                "{}",
+                output.code
+            );
+            assert_eq!(
+                lines.last().unwrap(),
+                &" function __covSupercov() { return globalThis.__SUPERCOV_DIRECT_RUNTIME__; }"
+            );
+            let allocator = Allocator::default();
+            let source_type = project_source_type(Path::new(file)).unwrap();
+            let parsed = Parser::new(&allocator, &output.code, source_type).parse();
+            assert!(
+                parsed.errors.is_empty(),
+                "{:?}\n{}",
+                parsed.errors,
+                output.code
+            );
+            // Each character of the author's is where the layout has it, and
+            // each word maps to itself.
+            let map = output.map.as_ref().unwrap();
+            let (copy, authors) = (
+                output.code.encode_utf16().collect::<Vec<_>>(),
+                source.encode_utf16().collect::<Vec<_>>(),
+            );
+            let numbers = |field: &str, size: usize| {
+                let values = map[field].as_array().unwrap();
+                values
+                    .chunks(size)
+                    .map(|run| {
+                        run.iter()
+                            .map(|value| value.as_u64().unwrap() as usize)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let runs = numbers("x_supercovAuthored", 3);
+            let mut held = vec![false; authors.len()];
+            for run in &runs {
+                let (at, length, from) = (run[0], run[1], run[2]);
+                assert_eq!(copy[at..at + length], authors[from..from + length]);
+                held[from..from + length].fill(true);
+            }
+            for run in numbers("x_supercovReplaced", 4) {
+                let (at, length, from, replaced) = (run[0], run[1], run[2], run[3]);
+                let text = String::from_utf16(&copy[at..at + length]).unwrap();
+                let of = String::from_utf16(&authors[from..from + replaced]).unwrap();
+                assert!(
+                    [
+                        (", \"equal\")", ".equal"),
+                        (",", "["),
+                        (")", "]"),
+                        // An optional call's, which ends what it became.
+                        (")", ")"),
+                    ]
+                    .contains(&(text.as_str(), of.as_str()))
+                        || of.starts_with('?'),
+                    "{text} for {of}"
+                );
+                held[from..from + replaced].fill(true);
+            }
+            assert!(held.iter().all(|held| *held), "{held:?}");
+            for (at, _) in source.match_indices("assert") {
+                let from = source[..at].encode_utf16().count();
+                let run = runs
+                    .iter()
+                    .find(|run| run[2] <= from && from < run[2] + run[1])
+                    .unwrap();
+                let there = String::from_utf16(&copy[..run[0] + from - run[2]]).unwrap();
+                let (line, column) = line_and_utf16_column(source, at);
+                assert_eq!(
+                    mapped_at(&output, there.len()),
+                    Some(Some((line as u32 - 1, column as u32 - 1))),
+                    "{at} in {}",
+                    output.code
+                );
+            }
+        }
+        // A file that names no assertion, and one that makes none.
+        for source in ["export const a = 1;\n", "export const expected = 1;\n"] {
+            let mut output = super::instrument_direct_candidate(source, "src/a.mjs").unwrap();
+            let before = output.clone();
+            assert_eq!(
+                track_measured_assertions(&mut output, source, "src/a.mjs", &[]),
+                Ok(0)
+            );
+            assert_eq!((output.code, output.map), (before.code, before.map));
+        }
     }
 
     /// Each step after the first can fail only by a bug of Supercov's own:

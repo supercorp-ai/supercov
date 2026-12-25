@@ -1,0 +1,1 @@
+- JavaScript: Node reads the source map of a measured file when a stack is printed or something asks for it, not each time the file loads. commander's suite under `node --test` went from 6.66 s to 6.37 s (3.80 s plain, 4.89 s with Node's own coverage).

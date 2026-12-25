@@ -1,0 +1,3 @@
+- **JavaScript: a failed `assert(value)` says what it asserted.** In a run of `node --test`, Mocha, AVA or tap it read `false == true` or a line of Supercov's own code, where Node says "The expression evaluated to a falsy value" and the call.
+- Tests that run through `tsx` or another tool with source maps of its own are reported each at its own line. All tests of a file were reported at one wrong place.
+- An error's stack names functions as Node does without Supercov: `exports.boom` and `get deep [as deep]`, not `Object.exports.boom` and `Thing.get deep`.

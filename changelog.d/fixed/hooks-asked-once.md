@@ -1,0 +1,1 @@
+- Module hooks of a program's own (`module.registerHooks`) are called once for each CommonJS file it imports, as without Supercov. On Node 24.21 and 26 they were called twice.

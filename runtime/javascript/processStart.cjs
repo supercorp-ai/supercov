@@ -20,7 +20,7 @@ const { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, 
 const files = { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync };
 const { random } = Math;
 const { hrtime, getBuiltinModule: nodeBuiltin } = process;
-const { _load: load } = Module;
+const { _load: load, registerHooks } = Module;
 const { _compile: compile } = Module.prototype;
 
 /** A built-in module as Node gives it, past what the program put before it. */
@@ -108,6 +108,67 @@ function measuredFiles() {
     return measured;
 }
 
+// ---- The copies' source maps ----------------------------------------------
+
+/**
+ * The source maps this process holds back (moduleHooks.cjs): a file's code
+ * and its map, by the name a stack's frames have for the file. With them, the
+ * `fs.readFileSync` that reads a module as Node's own does, and whether the
+ * program has module hooks that Supercov's load a file by.
+ */
+const maps = { holding: false, held: new Map(), readFileSync, hooked: false };
+const paths = new Map();
+/** The path of a file that is named by its URL or its path; undefined for what is neither. */
+function pathOf(name) {
+    if (typeof name !== "string" || !name.startsWith("file:"))
+        return /^(?:[\\/]|[A-Za-z]:[\\/])/.test(name) ? name : undefined;
+    if (!paths.has(name)) {
+        let path;
+        try {
+            path = fileURLToPath(name);
+        }
+        catch {
+            // A URL that names no file.
+        }
+        paths.set(name, path);
+    }
+    return paths.get(name);
+}
+/** What is held of the file a frame names: that of an ES module by its URL, or by its path where it was required. */
+function heldFile(name) {
+    return maps.held.get(name) ?? (maps.held.size > 0 && typeof name === "string" && name.startsWith("file:") ? maps.held.get(pathOf(name)) : undefined);
+}
+/** Whether a held file is one Supercov measures: in a test file it only wraps assertions. */
+const isMeasured = (file) => file.measured ??= file.code.includes("mcdcBegin");
+
+const asSites = (_error, sites) => sites;
+/**
+ * The frames above the function `above`, as V8 has them and past what formats
+ * a stack, which costs several times as much. Undefined where a program keeps
+ * them from being read.
+ */
+function callSites(above, limit) {
+    const { stackTraceLimit } = Error;
+    const prepare = Reflect.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+    Reflect.set(Error, "stackTraceLimit", limit);
+    Reflect.defineProperty(Error, "prepareStackTrace", { configurable: true, enumerable: false, writable: true, value: asSites });
+    try {
+        const holder = {};
+        Error.captureStackTrace(holder, above);
+        return Array.isArray(holder.stack) ? holder.stack : undefined;
+    }
+    catch {
+        return undefined;
+    }
+    finally {
+        Reflect.set(Error, "stackTraceLimit", stackTraceLimit);
+        if (prepare)
+            Reflect.defineProperty(Error, "prepareStackTrace", prepare);
+        else
+            Reflect.deleteProperty(Error, "prepareStackTrace");
+    }
+}
+
 // ---- Built-in modules -----------------------------------------------------
 
 // What Supercov changes in a built-in module, until the program asks for it:
@@ -155,10 +216,10 @@ function askEveryBuiltin() {
 }
 // `require` and `process.getBuiltinModule` ask for a module here, `import` in
 // the resolve hook register.mjs has.
-function supercovStartLoad(request, parent, isMain) {
+function supercovStartLoad(request, parent, isMain, options = undefined) {
     if (typeof request === "string")
         askBuiltin(request);
-    return Reflect.apply(load, this, [request, parent, isMain]);
+    return Reflect.apply(load, this, [request, parent, isMain, options]);
 }
 /** The `Module._load` for register.mjs to wrap: the program's, if it has one. */
 function programLoad() {
@@ -168,14 +229,33 @@ const ON_BUILTIN = Symbol.for("supercov.onBuiltin");
 let started = false;
 /** Once in a process, by whichever preload is first. */
 function start() {
+    // Another preload can turn maps on for a tool of its own: Node makes this
+    // anew each time. One that ran before this may have.
+    if (process._preload_modules?.[0]?.endsWith("v8CoverageHook.cjs"))
+        maps.support = Module.getSourceMapsSupport?.();
     if (started)
         return;
     started = true;
     Module._load = supercovStartLoad;
+    // Hooks registered before Supercov's are called by them, and those of a
+    // thread of their own by all others.
+    for (const name of ["register", "registerHooks"]) {
+        const native = Module[name];
+        if (typeof native === "function")
+            Module[name] = {
+                [name](...args) {
+                    maps.hooked = true;
+                    return Reflect.apply(native, this, args);
+                },
+            }[name];
+    }
     if (typeof nodeBuiltin === "function")
         process.getBuiltinModule = function getBuiltinModule(id) {
-            if (typeof id === "string")
+            if (typeof id === "string") {
                 askBuiltin(id);
+                if (maps.holding && named(id).startsWith("assert"))
+                    part("./moduleHooks.cjs").release(true);
+            }
             return Reflect.apply(nodeBuiltin, this, [id]);
         };
     else
@@ -400,21 +480,28 @@ module.exports = {
     askBuiltin,
     askEveryBuiltin,
     builtin,
+    callSites,
     commandSummary,
+    compile,
     fileMode,
     files,
+    heldFile,
     installRuntime,
     instanceToken,
+    isMeasured,
     localFile,
     makeDirectory,
+    maps,
     measuredFiles,
     onBuiltin,
     openToAll,
     ownCrypto,
     part,
+    pathOf,
     processInstanceToken,
     programLoad,
     recordExecution,
+    registerHooks,
     relativePath,
     safeArgument,
     setRuntime,

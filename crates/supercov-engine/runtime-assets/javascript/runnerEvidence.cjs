@@ -1,10 +1,12 @@
 "use strict";
+const { findSourceMap } = require("node:module");
 const { dirname, isAbsolute, resolve, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const { appendEvidenceRecord, atomicWriteFileSync, sha256Hex } = require("./atomic.cjs");
-const { files, localFile, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
+const { callSites, files, heldFile, isMeasured, localFile, maps, part, pathOf, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
 const { inferTestProvenance, testTags } = require("./provenance.cjs");
 const { readFileSync } = files;
+const [major, minor] = process.versions.node.split(".").map(Number);
 
 // What a test's record says of its file, the same for each of its tests.
 let lastRecorded = {};
@@ -80,7 +82,64 @@ function frameLocation(entry) {
         ...(match[3] === undefined ? {} : { column: Number(match[3]) }),
     } : undefined;
 }
+// Where Supercov writes the stacks itself (moduleHooks.cjs), the frames say
+// where a call is: a stack costs several times as much to write and to read,
+// and has the maps of its files read first. Undefined where Node or a
+// formatter of the program's writes them, or code has no file: then a stack
+// tells.
+function framesAbove(boundary, limit) {
+    if (maps.stack === undefined || maps.others || Error.prepareStackTrace !== maps.stack)
+        return undefined;
+    const sites = callSites(boundary, limit);
+    return sites?.some((site) => site.isEval()) ? undefined : sites;
+}
+// Whether the author's column is the copy's too. What Supercov adds to a line
+// of a test file before a place in it has one of Supercov's names or closes a
+// wrapper; of a measured file only the map knows what is where.
+function asAuthored(file, site) {
+    const at = site.getPosition();
+    const start = at - site.getColumnNumber() + 1;
+    if (isMeasured(file) || (start > 0 && file.code[start - 1] !== "\n"))
+        return false;
+    return !/[)\]}]|__|\/\*/.test(file.code.slice(start, at));
+}
+/** Where the author has the call a frame is at, as a stack names it; undefined for a frame in no file. */
+function placeOf(site) {
+    const name = site.getFileName();
+    if (pathOf(name) === undefined)
+        return undefined;
+    const place = { file: name, line: site.getLineNumber(), column: site.getColumnNumber() };
+    const held = heldFile(name);
+    if (held === undefined || asAuthored(held, site))
+        return place;
+    const authored = part("./sourceMaps.cjs").authoredPlace(name, place.line, place.column);
+    return authored ? { file: authored.file, line: authored.line, column: authored.column } : place;
+}
+// From these versions on, Node takes the place of a test through the map it
+// has of the file. Told a mapped place, it mapped that once more: each test a
+// file run through tsx registers was reported at one line of it, or Node 22.3
+// failed on a place its map says nothing of.
+const MAPS_PLACES = typeof Bun === "undefined" && (major >= 22 || (major === 20 && minor >= 14));
+const placeInCopy = (site) => ({ file: site.getFileName(), line: site.getLineNumber(), column: site.getColumnNumber() });
+/** Where Node is to be told a call is, which takes that through each map it was given. */
+const toldPlace = (site) => heldFile(site.getFileName())?.given ? placeInCopy(site) : placeOf(site);
+/** The same where a stack tells, for a file whose map Node has; undefined for any other. */
+function toldByNode(boundary) {
+    const [site] = MAPS_PLACES ? callSites(boundary, Math.min(Error.stackTraceLimit, 1)) ?? [] : [];
+    const name = site?.getFileName();
+    if (pathOf(name) === undefined)
+        return undefined;
+    const held = heldFile(name);
+    return (held === undefined ? findSourceMap(name) : held.given) ? placeInCopy(site) : undefined;
+}
+/** Where the caller of `boundary` is, for Node to be told. */
 function callerLocation(boundary = callerLocation) {
+    const sites = framesAbove(boundary, Math.min(Error.stackTraceLimit, 1));
+    if (sites !== undefined)
+        return (sites.length > 0 && toldPlace(sites[0])) || {};
+    const told = toldByNode(boundary);
+    if (told !== undefined)
+        return told;
     // Omit the registration wrapper by identity. A user file may have the same
     // basename as a runtime adapter. Parse the location suffix, not individual
     // path segments: spaces, parentheses and Unicode are valid filenames.
@@ -104,11 +163,13 @@ const OWN_DIRECTORY = __dirname + sep;
 // requires `./a.js` is not where a.js's tests are.
 const LOADER_FRAME = /\(node:internal\/modules\/|^at (?:async )?node:internal\/modules\//;
 // The test file this process runs, where its runner says: `node --test`
-// starts a process for each, and Bun names the one it is loading.
-function runningTestFile() {
-    if (typeof Bun !== "undefined")
-        return typeof Bun.main === "string" && isAbsolute(Bun.main) ? Bun.main : undefined;
-    return process.env.NODE_TEST_CONTEXT === "child-v8" ? process.argv[1] : undefined;
+// starts a process for each, and Bun names the one it is loading. Else what
+// called.
+function runningTest(caller) {
+    const file = typeof Bun === "undefined"
+        ? process.env.NODE_TEST_CONTEXT === "child-v8" ? process.argv[1] : undefined
+        : typeof Bun.main === "string" && isAbsolute(Bun.main) ? Bun.main : undefined;
+    return file ? { file } : caller;
 }
 function projectFile(file) {
     let path = file;
@@ -120,6 +181,26 @@ function projectFile(file) {
         return false;
     }
     return !/[\\/]node_modules[\\/]/.test(path) && !path.startsWith(OWN_DIRECTORY);
+}
+// The place in the test file, by the frames of a call that registers a test.
+function registeredIn(sites) {
+    let found;
+    let file;
+    for (const site of sites) {
+        const name = site.getFileName();
+        if (typeof name !== "string")
+            continue;
+        if (name.startsWith("node:internal/modules/"))
+            break;
+        // One measured file can be made of several.
+        const held = heldFile(name);
+        const from = held !== undefined && isMeasured(held) ? placeOf(site).file : pathOf(name);
+        if (from !== undefined && from !== file && projectFile(from)) {
+            found = site;
+            file = from;
+        }
+    }
+    return found && placeOf(found);
 }
 /**
  * Where a test is registered: `caller`, what called the runner, and `test`,
@@ -133,6 +214,11 @@ function projectFile(file) {
  */
 function registrationLocation(boundary = registrationLocation) {
     const limit = Error.stackTraceLimit;
+    const sites = framesAbove(boundary, limit > 0 && limit < 100 ? 100 : limit);
+    if (sites !== undefined) {
+        const caller = (sites.length > 0 && toldPlace(sites[0])) || {};
+        return { caller, test: registeredIn(sites) ?? runningTest(caller) };
+    }
     let lines;
     try {
         // Far enough to pass a library's own calls. An author who turned
@@ -160,11 +246,7 @@ function registrationLocation(boundary = registrationLocation) {
         if (location && projectFile(location.file) && location.file !== test?.file)
             test = location;
     }
-    if (!test) {
-        const running = runningTestFile();
-        test = running ? { file: running } : caller;
-    }
-    return { caller, test };
+    return { caller: toldByNode(boundary) ?? caller, test: test ?? runningTest(caller) };
 }
 /**
  * A compact attempt file names its scope on a writer's first line only; each
@@ -317,6 +399,8 @@ function stackAsWritten(stack, whereItRan = false) {
 
 module.exports = {
     callerLocation,
+    framesAbove,
+    placeOf,
     readScopedServerEvidence,
     registrationLocation,
     runnerExecutionScope,

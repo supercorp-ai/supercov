@@ -8,7 +8,9 @@
 //     its working directory off a frame and under Supercov that is the copy;
 //   - a failed `node:assert` printed the function Supercov had added, Node's
 //     `AsyncLocalStorage.run` and the author's function, for one line;
-//   - every stack that began in a timer ended in a frame of Node's hooks.
+//   - every stack that began in a timer ended in a frame of Node's hooks;
+//   - `assert.ok(value)` said Supercov's `run(target, thisArgument,
+//     argumentsList)` was falsy, not the call.
 // And with ts-node an application frame read `src/crypto.ts:37:10` for line
 // 8, because TypeScript reads no source map in the text it compiles.
 import assert from 'node:assert/strict';
@@ -38,7 +40,7 @@ const source = (typed) => [
   typed ? '' : 'module.exports = { seal };',
   '',
 ].join('\n');
-const tests = (load) => [
+const tests = (load, ...more) => [
   load,
   '',
   'describe("seal", () => {',
@@ -65,6 +67,7 @@ const tests = (load) => [
   '      }',
   '    }, 1);',
   '  });',
+  ...more,
   '});',
   '',
 ].join('\n');
@@ -79,7 +82,8 @@ try {
   }));
   writeFileSync(resolve(project, 'src/crypto.js'), source(false));
   writeFileSync(resolve(project, 'test/crypto.test.js'),
-    tests('const assert = require("node:assert/strict");\nconst { seal } = require("../src/crypto.js");'));
+    tests('const assert = require("node:assert/strict");\nconst { seal } = require("../src/crypto.js");',
+      '', '  it("holds", () => {', '    assert.ok(seal("abcd", "x").body === "Y");', '  });'));
   writeFileSync(resolve(project, 'src/sealed.ts'), source(true));
   writeFileSync(resolve(project, 'test/sealed.test.ts'),
     tests('import assert from "node:assert/strict";\nimport { seal } from "../src/sealed";'));
@@ -103,11 +107,15 @@ try {
     return lines;
   };
   const mocha = resolve(project, 'node_modules/mocha/bin/mocha.js');
+  const javascript = [
+    /^\s+at seal \(src[\\/]crypto\.js:8:11\)$/u,
+    /^\s+at Context\.<anonymous> \(test[\\/]crypto\.test\.js:15:12\)$/u,
+    /^ {2}assert\.ok\(seal\("abcd", "x"\)\.body === "Y"\)$/u,
+  ];
   for (const [name, args, frames] of [
-    ['JavaScript', ['test/crypto.test.js'], [
-      /^\s+at seal \(src[\\/]crypto\.js:8:11\)$/u,
-      /^\s+at Context\.<anonymous> \(test[\\/]crypto\.test\.js:15:12\)$/u,
-    ]],
+    ['JavaScript', ['test/crypto.test.js'], javascript],
+    // Given a flag for Node, Mocha starts itself again in a process that has it.
+    ['a second process', ['--trace-deprecation', 'test/crypto.test.js'], javascript],
     ['ts-node', ['-r', 'ts-node/register', 'test/sealed.test.ts'], [
       /^\s+at seal \(src[\\/]sealed\.ts:8:11\)$/u,
       /^\s+at Context\.<anonymous> \(test[\\/]sealed\.test\.ts:15:12\)$/u,

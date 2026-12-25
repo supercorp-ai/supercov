@@ -95,6 +95,7 @@ const mappings = [
     "runnerEvidence.cjs",
     "runtime.mjs",
     "snapshots.mjs",
+    "sourceMaps.cjs",
     "sourceText.cjs",
     "strongAvaHost.mjs",
     "strongJestHost.mjs",

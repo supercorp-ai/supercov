@@ -292,7 +292,183 @@ languages.node = () => {
     tidy: (line) => line.replace(/\(\d+(?:\.\d+)?ms\)/u, '').replace(/duration_ms [\d.]+/u, 'duration_ms'),
     expects: [/^\s+at seal \(file:\/\/.*\/src\/crypto\.js:3:11\)$/u, /^\s+at TestContext\.<anonymous> \(file:\/\/.*\/test\/crypto\.test\.js:11:10\)$/u],
   });
+  nodeAssertions();
+  nodePrograms();
 };
+// Every way a failed assertion and a thrown error of node:test's own reach
+// its report, from a test file and from a measured file, in both module
+// systems. Before this, on 5.2.13:
+//   - `assert(value)` read `false == true` on Node 24, and as Supercov's own
+//     `run(target, thisArgument, argumentsList)` on Node 20 and 22, for the
+//     expression as its author wrote it.
+//   - A measured file with an assertion of its own had two source maps, and
+//     Node read the wrong one: its frames named lines of the copy.
+//   - A frame read `Object.exports.boom` for `exports.boom`, and one of a
+//     getter `Thing.get deep` for `get deep [as deep]`.
+function nodeAssertions() {
+  const body = `const strict = assert.strict;
+test('member', () => { assert.ok(1 === 2); });
+test('call', () => {
+  assert(check(3) === 4);
+});
+test('named', () => { ok(null); });
+test('multi line', () => {
+  assert.ok(
+    [1, 2]
+      .includes(3)
+  );
+});
+test('two on a line', () => { assert.ok(true); assert.ok(0 > 1); assert.ok(false); });
+test('in a measured file', () => { check(1); });
+test('strict in a measured file', () => { checkStrict({ a: 1, b: '' }); });
+test('undefined message', () => { checkStrict(0); });
+test('in a measured CommonJS file', () => { shelf.check(1); });
+test('thrown by a measured CommonJS file', () => { shelf.boom(1); });
+test('of the context', (t) => { t.assert.ok(1 === 3); });
+test('of the context in a measured file', (t) => { withContext(t, 2); });
+test('strict', () => { strict(0); });
+test('strict member', () => { assert.strict.ok(0); });
+test('awaited', async () => { assert.ok(await Promise.resolve(0)); });
+test('awaited call', async () => { assert(await Promise.resolve('')); });
+test('optional', () => { assert?.ok(''); });
+test('computed', () => { assert['ok'](NaN); });
+test('no arguments', () => { assert.ok(); });
+test('null message', () => { assert.ok(0, null); });
+test('its own error', () => { assert.ok(0, new RangeError('mine')); });
+test('percent signs', () => { assert.ok('' + '%s %d' === '%'); });
+test('parentheses', () => { assert.ok(/[)(]/.test('a') || ')' === '(' || \`\${1})\` === '2'); });
+test('equal', () => { assert.equal(1, 2); });
+test('deep', () => { assert.deepStrictEqual({ a: 1 }, { a: 2 }); });
+test('throws', () => { assert.throws(() => boom(0)); });
+test('rejects', async () => { await assert.rejects(later(0)); });
+test('later', async () => { await later(2); });
+test('getter', () => { new Thing({}).deep; });
+describe('suite', () => { beforeEach(() => {}); it('one', () => { boom(3); }); it('two', () => { assert(false); }); });
+test('a', () => {}); test('b', () => { boom('b'); }); test('c', () => { assert.ok(0); });
+test('in a callback', () => { [0].forEach((value) => assert(value)); });
+test('as a callback', () => { [0].forEach(assert); });
+test('after a promise', async () => { await Promise.resolve(0).then(assert); });
+test('caught', () => { try { assert.ok(1 > 2); } catch (error) { console.log('message', JSON.stringify(error.message), error.generatedMessage, error.code, error.operator, error.actual, error.expected); } });
+`;
+  const root = project({
+    'package.json': '{ "name": "shop", "private": true, "type": "module" }\n',
+    'src/stock.js': `import assert from 'node:assert';
+import strict from 'node:assert/strict';
+export function check(value) {
+  assert(value > 2 && value < 100);
+  return value;
+}
+export function checkStrict(value) { if (!value) strict.ok(value, undefined); strict.ok(value && value.a ? value.b : 0); }
+export function boom(x) { if (x) throw new Error('boom ' + x); return 1; }
+export const later = async (x) => { await null; if (x > 1 || x < -1) throw new TypeError(\`later \${x}\`); };
+export function withContext(t, x) { t.assert.ok(x > 3 && x < 5); }
+export class Thing { constructor(v) { this.v = v; } get deep() { return this.v ? this.v.deep.er : 0; } }
+`,
+    'src/shelf.cjs': `'use strict';
+const assert = require('assert');
+exports.check = function check(value) {
+  assert(value > 2 && value < 100);
+  return value;
+};
+exports.boom = (x) => { if (x) throw new Error('cjs boom ' + x); return 1; };
+`,
+    'test/module.test.js': `import test, { beforeEach, describe, it } from 'node:test';
+import assert, { ok } from 'node:assert';
+import { check, checkStrict, boom, later, withContext, Thing } from '../src/stock.js';
+import shelf from '../src/shelf.cjs';
+${body}`,
+    'test/common.test.cjs': `const test = require('node:test'); const { beforeEach, describe, it } = test;
+const assert = require('node:assert'); const { ok } = assert;
+const { check, checkStrict, boom, later, withContext, Thing } = require( '../src/stock.js');
+const shelf = require('../src/shelf.cjs');
+${body}`,
+  });
+  for (const file of ['module.test.js', 'common.test.cjs'])
+    compare(`node:test, ${file}`, root, process.execPath, ['--test', '--test-reporter=spec', `test/${file}`], {
+      tidy: (line) => line.replace(/\(\d+(?:\.\d+)?ms\)/u, '').replace(/duration_ms [\d.]+/u, 'duration_ms'),
+      expects: [/^\s+assert\(check\(3\) === 4\)$/u, /^\s+assert\(value > 2 && value < 100\)$/u, /^\s+at exports\.boom \(.*\/src\/shelf\.cjs:7:\d+\)$/u],
+    });
+}
+// What Node prints of a program that ends in an error, and what a program
+// reads of its own stacks. Before this, on 5.2.13, an import of a name that
+// is not there was reported on the copy's line, a stack named a file of ES
+// modules by its path, and one read after \`Error.prepareStackTrace\` was put
+// back named the copy's lines.
+function nodePrograms() {
+  const root = project({
+    'package.json': '{ "name": "shop", "private": true, "type": "module" }\n',
+    'src/deep.js': `export function deep(a) {
+  if (a && a.b) { return deep(a.b); }
+	/* after a tab */ const error = a && a.c ? new TypeError('deep') : new Error('none'); throw error;
+}
+export const outer = (x) => x ? [1].map(() => deep(x)) : 0;
+`,
+    'src/shelf.cjs': 'module.exports = Object.assign((x) => { if (x || !x) throw new Error("shelf"); }, { size: 1 });\n',
+    'src/throws.js': 'import { outer } from "./deep.js";\nconst a = 1;\nouter(a ? { b: { c: 1 } } : 0);\n',
+    'src/rejects.js': 'const later = async (x) => { await null; if (x || a) throw new RangeError("rejected"); };\nconst a = 1;\nlater(a ? 1 : 0);\n',
+    'src/no-export.js': 'import { outer } from "./deep.js"; const a = outer ? 1 : 2;\n\timport { gone, outer as again } from "./deep.js";\nconsole.log(a, gone, again);\n',
+    'src/no-common-export.js': 'import { shelf } from "./shelf.cjs";\nconsole.log(shelf);\n',
+    'src/fails.js': 'const a = 1;\nexport const b = a ? 2 : 3;\nif (a) throw new (class NoneError extends Error { of = b; })("at once");\n',
+    'src/requires.cjs': 'const a = 1;\nrequire(a ? "./fails.js" : "./deep.js");\n',
+    'src/requires-no-export.cjs': 'const a = 1;\nrequire(a ? "./no-export.js" : "./deep.js");\n',
+    'src/reads.js': `import module, { findSourceMap } from 'node:module';
+import util, { getCallSites } from 'node:util';
+import vm from 'node:vm';
+import { outer } from './deep.js';
+import shelf from './shelf.cjs';
+const own = (stack) => String(stack).split('\\n').filter((line) => !/node:/.test(line)).join('\\n');
+const stack = (x) => { try { outer(x ? { b: { c: 1 } } : { b: 1 }); } catch (error) { return own(error.stack); } };
+console.log(stack(1), process.sourceMapsEnabled, module.getSourceMapsSupport?.());
+console.log(getCallSites().filter((site) => !site.scriptName.startsWith('node:')).map((site) => [site.functionName, site.lineNumber, site.columnNumber ?? site.column]));
+(function named(a) { console.log(util.getCallSites(a ? 2 : 1).map((site) => [site.functionName, site.lineNumber, site.columnNumber ?? site.column])); })(1);
+console.log((function deep(n) { return n ? deep(n - 1) : util.getCallSites().length; })(20), (function deep(n) { return n ? deep(n - 1) : util.getCallSites(200).length > 20; })(20));
+for (const wrong of [[0], [201], ['x'], [1, 2]]) try { util.getCallSites(...wrong); } catch (error) { console.log(error.code, error.message); }
+try { shelf(1); } catch (error) { console.log(own(error.stack)); }
+try { eval('shelf(2)'); } catch (error) { console.log(own(error.stack)); }
+try { new Function('f', 'f({ b: 1 })')(outer); } catch (error) { console.log(own(error.stack)); }
+const { prepareStackTrace } = Error;
+Error.prepareStackTrace = (error, sites) => sites.length > 3 ? sites[0].getFunctionName() : 'short';
+console.log(stack(1));
+Error.prepareStackTrace = prepareStackTrace;
+console.log(stack(1));
+class Mine extends Error {}
+Mine.prepareStackTrace = () => 'mine';
+console.log(Object.keys(Mine), Error.prepareStackTrace === prepareStackTrace, own(new Mine('mine').stack));
+process.setSourceMapsEnabled(false);
+console.log(process.sourceMapsEnabled, stack(1));
+process.setSourceMapsEnabled(true);
+console.log(process.sourceMapsEnabled, stack(1));
+process.setSourceMapsEnabled(false);
+console.log(process.sourceMapsEnabled, stack(1));
+globalThis.outer = outer;
+try { new vm.Script('outer({ b: 1 })', { filename: 'made.js' }).runInThisContext(); } catch (error) { console.log(own(error.stack)); }
+throw new AggregateError([new Error('one')], stack(0));
+`,
+  });
+  for (const [file, expected] of [
+    ['throws.js', /^\s+at deep \(file:\/\/.*\/src\/deep\.js:3:\d+\)$/u],
+    ['rejects.js', /^RangeError: rejected$/u],
+    ['no-export.js', /^\s*import \{ gone, outer as again \} from "\.\/deep\.js";$/u],
+    // Node 22 explains this one, but not to a process with a `load` hook of anyone's.
+    ...(process.versions.node.startsWith('22.') ? [] : [['no-common-export.js', /^import \{ shelf \} from "\.\/shelf\.cjs";$/u]]),
+    // From Node 22.12 on.
+    ...(process.features.require_module ? [
+      ['requires.cjs', /^\s+at file:\/\/.*\/src\/fails\.js:3:14$/u],
+      ['requires-no-export.cjs', /^\s*import \{ gone, outer as again \} from "\.\/deep\.js";$/u],
+    ] : []),
+    ['reads.js', /^\s+at eval \(eval at <anonymous> \(file:\/\/.*\/src\/reads\.js:14:7\), <anonymous>:1:1\)$/u],
+  ])
+    compare(`node src/${file}`, root, process.execPath, [`src/${file}`], {
+      tidy: (line) => {
+        // How Node comes to load a program is another way with an `--import`.
+        // A `require` goes through a function of Supercov's.
+        const loading = file.startsWith('requires') ? /^\s+at .*(?:node:|[\\/]\.supercov[\\/]node_modules[\\/])/u : /^\s+at .*node:(?:internal\/(?:main|modules)\/|diagnostics_channel:)/u;
+        // Node names the file of a fatal error by its URL, or by its path where a map does.
+        return loading.test(line) ? '' : line.replace(/^(?:file:\/\/)?(\/.*:\d+)$/u, '$1');
+      },
+      expects: [expected],
+    });
+}
 // AVA is the repository's own; a project reaches it as an installed one would.
 languages.ava = () => {
   const root = project({

@@ -1,0 +1,1 @@
+- JavaScript: a measured file that uses `assert` or `expect` itself keeps its own line numbers. An error thrown in such a file named the wrong line, its assertions were recorded at the wrong place, and `c8` and Node's own coverage counted Supercov's code in it.

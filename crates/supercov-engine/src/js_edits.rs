@@ -36,9 +36,11 @@
 //! records it in a stage after it, in the `Wrap` group.
 //!
 //! A slot wrapper (`wrap` with `slot`) wraps whatever is in a value's
-//! place, an earlier transformer's wrapper of the same text included, so
-//! it goes outside those. Every other wrapper wraps the author's node
-//! itself, inside such wrappers.
+//! place, a wrapper of the same text already there included, an earlier
+//! transformer's or its own (`a ??= b && c`: the selection's record of
+//! `b && c`, inside the assignment's of its value), so it goes outside
+//! those. Every other wrapper wraps the author's node itself, inside such
+//! wrappers.
 //!
 //! # Which call
 //!
@@ -329,7 +331,7 @@ impl Edits {
 
     /// Supercov's text around the author's expression from `start` to
     /// `end`. A `slot` wrapper wraps whatever is in the expression's place,
-    /// an earlier transformer's wrapper of the same text included; another
+    /// a wrapper of the same text recorded before it included; another
     /// wraps the author's node itself, inside such wrappers.
     pub(crate) fn wrap(&mut self, start: u32, end: u32, open: &str, close: &str, slot: bool) {
         self.pair(
@@ -519,8 +521,9 @@ impl EditList {
         Wrappers(ends)
     }
 
-    /// A slot's wrapper goes outside the earlier transformers' wrappers of
-    /// the same text: its rank is moved below theirs, its closing's with it.
+    /// A slot's wrapper goes outside the wrappers of the same text recorded
+    /// before it, by an earlier transformer or its own: its rank is moved
+    /// below theirs, its closing's with it.
     fn rank_slots(&mut self) {
         if !self.items.iter().any(|edit| edit.slot) {
             return;
@@ -554,13 +557,12 @@ impl EditList {
             })
             .filter(|(.., open)| open.5)
             .for_each(|(run, position, &(.., index, _))| {
-                let stage = self.items[index].stage;
-                let outer = run[..position]
+                // Sorted by the stage, and in one by the order recorded.
+                let held = run[..position]
                     .iter()
-                    .filter(|(.., earlier, _)| self.items[*earlier].stage < stage)
                     .map(|(.., earlier, _)| self.items[*earlier].rank)
                     .min();
-                if let Some(rank) = outer {
+                if let Some(rank) = held {
                     self.items[index].rank = rank - 1;
                     moved.insert(self.items[index].pair, rank - 1);
                 }

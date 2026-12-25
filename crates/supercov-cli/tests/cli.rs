@@ -21812,15 +21812,24 @@ fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
             "fs.create_dir_all#rust-worker.evidence.create-dir-all",
             "rust-worker.evidence.create-dir-all",
         ),
-        ("fs.write@7", "rust-worker-0"),
+        ("fs.write#rust-worker.inspectors.hook", "rust-worker-0"),
         (
             "fs.create_dir_all#rust-worker.inspectors.create-dir-all",
             "rust-worker.inspectors.create-dir-all",
         ),
-        ("fs.write@8", "injected fault at fs"),
-        ("fs.write@9", "injected fault at fs"),
-        ("fs.read_to_string@21", "wrangler.toml"),
-        ("fs.write@10", "wrangler.toml"),
+        (
+            "fs.write#rust-worker.point-at-entry.registry",
+            "rust-worker.point-at-entry.registry",
+        ),
+        (
+            "fs.write#rust-worker.point-at-entry.entry",
+            "rust-worker.point-at-entry.entry",
+        ),
+        (
+            "fs.read_to_string#rust-worker.rewrite-config.read",
+            "wrangler.toml",
+        ),
+        ("fs.write#rust-worker.rewrite-config.write", "wrangler.toml"),
         // The Worker crate's inputs captured and digested, and the crate
         // prepared for its build.
         ("fs.canonicalize@12", "injected fault at fs"),
@@ -21871,7 +21880,10 @@ fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
     project.commit("worker");
     let ran = project.supercov_with(
         &["--", "node", "--test"],
-        &[("SUPERCOV_TEST_FAULT", "fs.write@10")],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "fs.write#rust-worker.rewrite-config.write",
+        )],
     );
     let stderr = ran.stderr();
     assert_eq!(ran.code(), 1, "{stderr}");
@@ -23478,21 +23490,21 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
         ("fs.rename@31", "nodeTypes.cjs"),
-        ("fs.rename@65", "vitestStrongSpawner.mjs"),
-        ("fs.rename@66", "runtime.d.mts"),
-        ("fs.rename@67", "playwright.mjs"),
-        ("fs.rename@69", "playwright.config.mjs"),
-        ("fs.rename@70", "vitest.config.mjs"),
-        ("fs.rename@72", ".layout/src/cart.js.json"),
-        ("fs.rename@74", "vitestCommands.mjs"),
+        ("fs.rename@66", "vitestStrongSpawner.mjs"),
+        ("fs.rename@67", "runtime.d.mts"),
+        ("fs.rename@68", "playwright.mjs"),
+        ("fs.rename@70", "playwright.config.mjs"),
+        ("fs.rename@71", "vitest.config.mjs"),
+        ("fs.rename@73", ".layout/src/cart.js.json"),
+        ("fs.rename@75", "vitestCommands.mjs"),
         ("fs.create_dir_all@12", ".authored/test"),
-        ("fs.rename@76", "test/cart.test.js"),
-        ("fs.rename@77", "authored-sources.json"),
-        ("fs.rename@78", "statement-exclusions.json"),
-        ("fs.rename@79", "mutants.json"),
-        ("fs.rename@80", "manifest.json"),
-        ("fs.rename@81", "instrumentation-complete"),
-        ("fs.rename@82", "injected fault at fs"),
+        ("fs.rename@77", "test/cart.test.js"),
+        ("fs.rename@78", "authored-sources.json"),
+        ("fs.rename@79", "statement-exclusions.json"),
+        ("fs.rename@80", "mutants.json"),
+        ("fs.rename@81", "manifest.json"),
+        ("fs.rename@82", "instrumentation-complete"),
+        ("fs.rename@83", "injected fault at fs"),
     ] {
         let project = Project::cart("js-copy-writes");
         project.write(".gitignore", "out/\nnode_modules/\n");
@@ -23892,7 +23904,7 @@ fn a_test_file_whose_assertions_cannot_be_read_runs_unattributed() {
         &["--", "node", "--test"],
         &[(
             "SUPERCOV_TEST_FAULT",
-            "fs.read_to_string#javascript-frontend.track-assertions.read-to-string@2",
+            "fs.read_to_string#javascript-frontend.track-assertions.read-to-string",
         )],
     );
     let stderr = ran.stderr();

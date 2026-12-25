@@ -24,6 +24,8 @@ use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::precedence::Precedence;
 
+use crate::js_instrumenter::TextEdit;
+
 /// What the copy is made of, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Piece {
@@ -39,6 +41,29 @@ pub(crate) enum Piece {
     /// source, as laid out: `finish` makes it inserted text and keeps where
     /// it is (`Copied::replaced`).
     Replaced(String, u32, u32),
+}
+
+impl Piece {
+    /// The piece's text in the copy. Supercov's is on one line, but where it
+    /// copies text of the author's that spans lines (a mutant's copy of a
+    /// template).
+    fn text<'s>(&'s self, source: &'s str) -> &'s str {
+        match self {
+            Piece::Source(start, end) => &source[*start as usize..*end as usize],
+            Piece::Inserted(text) | Piece::Statement(text) | Piece::Replaced(text, ..) => text,
+        }
+    }
+
+    /// The part of the piece from `from` to `to`, by the bytes of its text.
+    fn part(&self, from: usize, to: usize) -> Piece {
+        match self {
+            Piece::Source(start, _) => Piece::Source(start + from as u32, start + to as u32),
+            Piece::Statement(text) => Piece::Statement(text[from..to].to_owned()),
+            Piece::Inserted(text) | Piece::Replaced(text, ..) => {
+                Piece::Inserted(text[from..to].to_owned())
+            }
+        }
+    }
 }
 
 /// A space where Supercov's text follows the author's word and the two would
@@ -284,14 +309,7 @@ pub(crate) fn finish(
     let mut starts = Vec::with_capacity(pieces.len());
     pieces.iter().for_each(|piece| {
         starts.push(code.len());
-        code.push_str(match piece {
-            Piece::Source(start, end) => &source[*start as usize..*end as usize],
-            // Supercov's text is on one line, but where it copies text of the
-            // author's that spans lines (a mutant's copy of a template).
-            Piece::Inserted(text) | Piece::Statement(text) | Piece::Replaced(text, ..) => {
-                text.as_str()
-            }
-        });
+        code.push_str(piece.text(source));
     });
     let units = |text: &str| text.encode_utf16().count() as u32;
     let replaced = replaced
@@ -311,6 +329,132 @@ pub(crate) fn finish(
         code,
         pieces,
         replaced,
+    }
+}
+
+/// A finished copy that another pass over its text changes: what is the
+/// author's in it stays the author's, in its place in the map, and what the
+/// pass writes is Supercov's.
+pub(crate) struct Finished<'s> {
+    source: &'s str,
+    pieces: Vec<Piece>,
+    /// Where each piece starts in the copy, in bytes.
+    starts: Vec<usize>,
+}
+
+impl<'s> Finished<'s> {
+    pub(crate) fn new(source: &'s str, pieces: Vec<Piece>) -> Self {
+        let mut end = 0;
+        let starts = pieces
+            .iter()
+            .map(|piece| {
+                let start = end;
+                end += piece.text(source).len();
+                start
+            })
+            .collect();
+        Self {
+            source,
+            pieces,
+            starts,
+        }
+    }
+
+    /// Where the copy's byte `at` is in the source: in a text of Supercov's,
+    /// where the author's next one begins.
+    pub(crate) fn authors_offset(&self, at: usize) -> usize {
+        let index = self.starts.partition_point(|start| *start <= at) - 1;
+        if let Piece::Source(start, _) = self.pieces[index] {
+            return start as usize + at - self.starts[index];
+        }
+        self.pieces[index..]
+            .iter()
+            .find_map(|piece| match piece {
+                Piece::Source(start, _) => Some(*start as usize),
+                _ => None,
+            })
+            .unwrap_or(self.source.len())
+    }
+
+    /// The copy, whose text is `code` and which has Supercov's texts in place
+    /// of the author's at `replaced` ([`Copied::replaced`]), once `edits` are
+    /// laid in, one after another by the copy's bytes, and `statements` after
+    /// it. A piece is cut where an edit falls in it.
+    pub(crate) fn edited(
+        &self,
+        code: &str,
+        replaced: &[u32],
+        edits: Vec<TextEdit>,
+        statements: Vec<String>,
+    ) -> Copied {
+        let units = |text: &str| text.encode_utf16().count() as u32;
+        // Where each edit starts and ends in the copy as it was, and how far
+        // it and those before it move what comes after, in UTF-16 units.
+        let mut moves: Vec<(u32, u32, i64)> = Vec::with_capacity(edits.len());
+        let mut taken = Vec::new();
+        let (mut at, mut end, mut moved) = (0, 0, 0);
+        for edit in &edits {
+            let start = end + units(&code[at..edit.start]);
+            end = start + units(&code[edit.start..edit.end]);
+            at = edit.end;
+            let length = units(&edit.text);
+            if edit.end > edit.start {
+                let from = self.authors_offset(edit.start);
+                let to = self.authors_offset(edit.end - 1) + 1;
+                taken.push([
+                    (i64::from(start) + moved) as u32,
+                    length,
+                    crate::js_instrumenter::utf16_offset(self.source, from) as u32,
+                    units(&self.source[from..to]),
+                ]);
+            }
+            moved += i64::from(length) - i64::from(end - start);
+            moves.push((start, end, moved));
+        }
+        let after = |edits: usize, at: u32| {
+            let moved = edits.checked_sub(1).map_or(0, |last| moves[last].2);
+            (i64::from(at) + moved) as u32
+        };
+        let mut replaced = replaced
+            .chunks(4)
+            .map(|run| {
+                let (start, end) = (run[0], run[0] + run[1]);
+                let start = after(moves.partition_point(|(_, to, _)| *to <= start), start);
+                let end = after(moves.partition_point(|(from, ..)| *from < end), end);
+                [start, end - start, run[2], run[3]]
+            })
+            .chain(taken)
+            .collect::<Vec<_>>();
+        replaced.sort_unstable();
+
+        let mut pieces = Vec::with_capacity(self.pieces.len() + edits.len() * 2);
+        let mut edits = edits.into_iter().peekable();
+        // How far the copy as it was is laid out again, or taken out.
+        let mut done = 0;
+        for (piece, start) in self.pieces.iter().zip(&self.starts) {
+            let end = start + piece.text(self.source).len();
+            while let Some(edit) = edits.next_if(|edit| edit.start <= end) {
+                if done < edit.start {
+                    pieces.push(piece.part(done - start, edit.start - start));
+                }
+                pieces.push(Piece::Inserted(edit.text));
+                done = edit.end;
+            }
+            if done < end {
+                pieces.push(piece.part(done - start, end - start));
+                done = end;
+            }
+        }
+        pieces.extend(statements.into_iter().map(Piece::Statement));
+        let code = pieces
+            .iter()
+            .map(|piece| piece.text(self.source))
+            .collect::<String>();
+        Copied {
+            code,
+            pieces,
+            replaced: replaced.into_iter().flatten().collect(),
+        }
     }
 }
 
@@ -1184,6 +1328,101 @@ mod tests {
                 2
             ]
         );
+    }
+
+    /// A pass over a finished copy: the author's text it cuts keeps its place
+    /// in the source, what it writes over is Supercov's in place of it, and
+    /// what an earlier pass wrote over moves, or grows where an edit falls in
+    /// it. An offset in Supercov's text is where the author's next begins.
+    #[test]
+    fn a_pass_over_a_finished_copy_keeps_the_authors_text_in_place() {
+        let source = "\u{e9} = a.b(c)[d];\n";
+        let at = |text: &str| source.find(text).unwrap() as u32;
+        let end = source.len() as u32;
+        // The copy as it was: `é = P(a.b(c)XY);` and a statement after it,
+        // where `XY` is in place of `[d]`.
+        let copy = Finished::new(
+            source,
+            vec![
+                Piece::Source(0, at("a")),
+                Piece::Inserted("P(".into()),
+                Piece::Source(at("a"), at("[")),
+                Piece::Inserted("XY)".into()),
+                Piece::Source(at(";"), end),
+                Piece::Statement("q(1);".into()),
+            ],
+        );
+        let code = "\u{e9} = P(a.b(c)XY);\nq(1);";
+        let place = |text: &str| code.find(text).unwrap();
+        assert_eq!(copy.authors_offset(0), 0);
+        assert_eq!(copy.authors_offset(place("b(")), at("b(") as usize);
+        assert_eq!(copy.authors_offset(place("P(")), at("a") as usize);
+        assert_eq!(copy.authors_offset(place("Y)")), at(";") as usize);
+        assert_eq!(copy.authors_offset(place("q(")), source.len());
+        let edited = copy.edited(
+            code,
+            &[12, 2, 10, 3],
+            vec![
+                TextEdit::insert(place("a."), 0, "w(".into()),
+                TextEdit::replace(place(".b"), place("(c)"), ", 'b')".into()),
+                TextEdit::insert(place("XY"), 0, ")".into()),
+                TextEdit::insert(place("Y)"), 0, "-".into()),
+                TextEdit::insert(place("1)"), 0, "0, ".into()),
+            ],
+            vec!["\n end();".into()],
+        );
+        assert_eq!(
+            edited.code,
+            "\u{e9} = P(w(a, 'b')(c))X-Y);\nq(0, 1);\n end();"
+        );
+        assert_eq!(
+            edited.pieces,
+            [
+                Piece::Source(0, at("a")),
+                Piece::Inserted("P(".into()),
+                Piece::Inserted("w(".into()),
+                Piece::Source(at("a"), at(".b")),
+                Piece::Inserted(", 'b')".into()),
+                Piece::Source(at("(c)"), at("[")),
+                Piece::Inserted(")".into()),
+                Piece::Inserted("X".into()),
+                Piece::Inserted("-".into()),
+                Piece::Inserted("Y)".into()),
+                Piece::Source(at(";"), end),
+                Piece::Statement("q(".into()),
+                Piece::Inserted("0, ".into()),
+                Piece::Statement("1);".into()),
+                Piece::Statement("\n end();".into()),
+            ]
+        );
+        // `, 'b')` in place of `.b`, and `X-Y` in place of `[d]`.
+        let unit = |text: &str| {
+            edited.code[..edited.code.find(text).unwrap()]
+                .encode_utf16()
+                .count() as u32
+        };
+        assert_eq!(
+            edited.replaced,
+            [unit(", 'b')"), 6, 5, 2, unit("X-Y"), 3, 10, 3]
+        );
+        // An edit may take out text of both: what is the author's in it. One
+        // where it ends finds nothing to lay out before it.
+        let mixed = copy.edited(
+            code,
+            &[],
+            vec![
+                TextEdit::replace(place("(c)"), place("Y)"), "!".into()),
+                TextEdit::insert(place("Y)"), 0, "?".into()),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(mixed.code, "\u{e9} = P(a.b!?Y);\nq(1);");
+        // With no edit it is the copy it was, and so is one of nothing.
+        let same = copy.edited(code, &[12, 2, 10, 3], Vec::new(), Vec::new());
+        assert_eq!((same.code.as_str(), &same.pieces), (code, &copy.pieces));
+        assert_eq!(same.replaced, [12, 2, 10, 3]);
+        let empty = Finished::new("", Vec::new()).edited("", &[], Vec::new(), Vec::new());
+        assert_eq!((empty.code.as_str(), empty.pieces.len()), ("", 0));
     }
 
     /// A top-level function or class that starts a line starts one column in;
