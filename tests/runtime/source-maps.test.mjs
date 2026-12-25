@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import hooks from "../../runtime/javascript/moduleHooks.cjs";
@@ -87,7 +87,12 @@ function project(t, files) {
     }
   }
   // What a program of the project prints: a path of the author's from `/`,
-  // and one of the copy from `/copy/`.
+  // and one of the copy from `/copy/`, written alike on every system.
+  const paths = [author, directory].map((path) => new RegExp(`${path.split(sep).map((part) => part.replace(/[.+]/g, "\\$&")).join("[\\\\/]+")}([^\\s:'")]*)`, "g"));
+  const own = (text) => paths.reduce(
+    (text, path) => text.replace(path, (_, rest) => rest.replace(/\\+/g, "/")),
+    text.replaceAll("\r\n", "\n").replaceAll(pathToFileURL(author).href, "file:").replaceAll(pathToFileURL(directory).href, "file:"),
+  );
   const start = (cwd, args, input, env) => {
     const { status, stdout, stderr } = spawnSync(process.execPath, args, {
       cwd,
@@ -103,9 +108,6 @@ function project(t, files) {
         ...env,
       },
     });
-    const own = (text) => text
-      .replaceAll(pathToFileURL(author).href, "file:").replaceAll(author, "")
-      .replaceAll(pathToFileURL(directory).href, "file:").replaceAll(directory, "");
     return { status, out: own(stdout), error: own(stderr) };
   };
   const run = (args, { env = {}, input } = {}) => start(root, args, input, {
@@ -442,7 +444,7 @@ test("tests on one line are told apart by where each is", { skip }, t => {
     "test/measured.test.js": [HEAD, 'import { test } from "node:test";\nconst no = () => { throw new Error("no"); };\n', PROBE, 'test("four", no); ', PROBE, 'test("five", no);\n'],
   });
   const env = { SUPERCOV_CJS_INTERCEPT: "1" };
-  const places = (file) => [...run(["--test", "--test-reporter=spec", file], { env }).out.matchAll(/^test at (.*)$/gm)].map(([, place]) => place);
+  const places = (file) => [...run(["--test", "--test-reporter=spec", file], { env }).out.matchAll(/^test at (.*)$/gm)].map(([, place]) => place.replaceAll("\\", "/"));
   assert.deepEqual(places("test/several.test.js"), ["test/several.test.js:3:1", "test/several.test.js:3:18", "test/several.test.js:3:43"]);
   assert.deepEqual(places("test/measured.test.js"), ["../author/test/measured.test.js:3:1", "../author/test/measured.test.js:3:19"]);
 });
