@@ -165,7 +165,7 @@ function largeEntry(entries, path, bytes) {
     // A small result as the array of events older writers kept, and what a
     // larger one holds beside it.
     const first = [];
-    for (let part; first.length <= 16384 && !(part = records.next()).done;) first.push(...part.value);
+    for (let part; first.length <= 16384 && !(part = records.next()).done;) for (const event of part.value) first.push(event);
     if (first.length <= 16384) {
       entries.push({ path, text: JSON.stringify({ ...result, server: first }) });
       continue;

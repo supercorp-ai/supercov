@@ -9304,8 +9304,9 @@ fn server_logs(project: &Project, run: &str) -> Vec<(String, serde_json::Value)>
                 .map(|line| serde_json::from_slice::<serde_json::Value>(line).unwrap())
                 .filter_map(|mut line| {
                     let result = line.get_mut("server").map(serde_json::Value::take);
-                    let log = result.unwrap_or(line)["log"].take();
-                    log.is_object().then(|| (entry.path.clone(), log))
+                    // A test that reached nothing has an empty list.
+                    let log = result.unwrap_or(line).get_mut("log")?.take();
+                    Some((entry.path.clone(), log))
                 })
                 .collect::<Vec<_>>()
         })
@@ -9591,7 +9592,7 @@ process.on('exit', () => {
   const dir = process.env.SUPERCOV_EVIDENCE_DIR;
   const path = join(dir, readdirSync(dir).find(name => name.endsWith('.mcdc.jsonl')));
   const bytes = readFileSync(path);
-  if (JSON.parse(bytes).server.blocks) truncateSync(path, bytes.length - 1);
+  if (JSON.parse(bytes).server.log) truncateSync(path, bytes.length - 1);
 });
 "#,
     );
