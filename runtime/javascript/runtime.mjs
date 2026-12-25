@@ -1136,8 +1136,10 @@ function tablesOf(log) {
 // always know (`seen`), as their ids have left, and one of an attempt's from
 // the first time it is returned to. Its records up to there are one stretch,
 // in which no other context's came between.
-// An attempt's work in no phase never asks: the report can find its phase by
-// the time, so each time counts.
+// An attempt's work in no phase never asks where the report can find its phase
+// by the time, so each time counts. In a node:test test there is none to find:
+// outside its assertions no phase means just that (coverage_report.rs), and one
+// that checks its work in a loop would say all of it again after every check.
 function recordedIn(log, context) {
   const seen = /* @__PURE__ */ new Set();
   const end = log.context === context ? log.ids.length : context.end;
@@ -1184,7 +1186,8 @@ function openLog(open, epoch) {
       described.phaseId = phaseId;
     if (request !== void 0)
       described.request = request;
-    context = { described, log: 0, index: 0, start: 0, end: 0, once: phaseId !== void 0 || scope === void 0, seen: void 0 };
+    const once = phaseId !== void 0 || scope === void 0 || String(scope.testId).startsWith("node:test:");
+    context = { described, log: 0, index: 0, start: 0, end: 0, once, seen: void 0 };
     if (context.once && log.journal)
       context.seen = /* @__PURE__ */ new Set();
     builtinMapSet.call(contexts, phaseId, context);

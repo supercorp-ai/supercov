@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { journalEvents } from "./fixtures/attempt-events.mjs";
+import { attemptEvents, journalEvents } from "./fixtures/attempt-events.mjs";
 
 const runtime = pathToFileURL(resolve("runtime/javascript/runtime.mjs")).href;
 
@@ -28,11 +28,11 @@ function child(root, body, env = {}) {
        const fs = process.getBuiltinModule("node:fs");
        const file = runtime.registerProbeV2({ key: "00000000000000aa", points: 8, decisionWidths: [2], defaultCount: 0, selectionPoints: [8, 0], selectionTrees: [] });
        const handler = runtime.withRequestPhase(async (request, work) => { await null; work(); await null; }, "request");
-       const cookie = (attempt, phase) => {
-         const scope = new URLSearchParams({ v: "1", r: "run-records", w: "worker", t: "test-" + attempt, k: "key", a: "0", i: attempt });
+       const cookie = (attempt, phase, runner = "test-") => {
+         const scope = new URLSearchParams({ v: "1", r: "run-records", w: "worker", t: runner + attempt, k: "key", a: "0", i: attempt });
          return "__supercov_scope=" + encodeURIComponent(scope.toString()) + (phase === undefined ? "" : "; __supercov_phase=" + encodeURIComponent(attempt + ":phase:" + phase));
        };
-       const serve = (attempt, phase, work) => handler({ headers: { cookie: cookie(attempt, phase) } }, work);
+       const serve = (attempt, phase, work, runner) => handler({ headers: { cookie: cookie(attempt, phase, runner) } }, work);
        const turn = () => new Promise((settle) => setImmediate(settle));
        ${body}`,
     ],
@@ -97,6 +97,32 @@ test("an attempt's work in no phase says each time it came back to a probe, and 
     assert.deepEqual(records.map(({ type, phaseId, timestampMs }) => [type, phaseId, timestampMs - 1700000000000]), [
       ["hit", undefined, 0], ["decision", undefined, 1], ["hit", "a1:phase:1", 2], ["decision", "a1:phase:1", 3], ["hit", undefined, 4], ["decision", undefined, 5],
     ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a node:test test's work in no phase says the first time, in its log and in the journal of a process it starts", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "supercov-attempt-times-"));
+  try {
+    const own = JSON.parse(child(
+      root,
+      `const work = () => { file.hit(0); file.end(0, 2); };
+       const again = async (attempt) => {
+         for (const phase of [undefined, 1, undefined, 2, undefined]) await serve(attempt, phase, work, "node:test:");
+         await serve(attempt, undefined, () => { work(); file.hit(1); }, "node:test:");
+       };
+       const scope = { version: 1, runId: "run-records", workerId: "worker", testId: "node:test:own", testKey: "key", retry: 0, attemptId: "own" };
+       runtime.beginBufferedServerEvidence(scope);
+       await again("own");
+       process.stdout.write(JSON.stringify(runtime.flushBufferedServerEvidence(scope, true)));
+       await again("child");
+       await turn();`,
+    ));
+    const said = (records) => records.map(({ type, id, phaseId }) => `${type}${id.slice(-2)} ${phaseId?.split(":").at(-1) ?? "none"}`);
+    const once = ["hit.0 none", "decision.0 none", "hit.0 1", "decision.0 1", "hit.0 2", "decision.0 2", "hit.1 none"];
+    assert.deepEqual(said(attemptEvents(own)), once);
+    assert.deepEqual(said(journalEvents(attemptFile(root, "child")).slice(1)), once);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
