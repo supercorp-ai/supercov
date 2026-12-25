@@ -462,7 +462,7 @@ throw new AggregateError([new Error('one')], stack(0));
       tidy: (line) => {
         // How Node comes to load a program is another way with an `--import`.
         // A `require` goes through a function of Supercov's.
-        const loading = file.startsWith('requires') ? /^\s+at .*(?:node:|[\\/]\.supercov[\\/]node_modules[\\/])/u : /^\s+at .*node:(?:internal\/modules\/|diagnostics_channel:)/u;
+        const loading = file.startsWith('requires') ? /^\s+at .*(?:node:|[\\/]\.supercov[\\/]node_modules[\\/])/u : /^\s+at .*node:(?:internal\/(?:main|modules)\/|diagnostics_channel:)/u;
         // Node names the file of a fatal error by its URL, or by its path where a map does.
         return loading.test(line) ? '' : line.replace(/^(?:file:\/\/)?(\/.*:\d+)$/u, '$1');
       },

@@ -10,7 +10,7 @@ if (process[shared] === undefined) {
     const { createRequire } = process.getBuiltinModule?.("node:module") ?? await import("node:module");
     createRequire(import.meta.url)("./v8CoverageHook.cjs");
 }
-const { askBuiltin, askEveryBuiltin, builtin, commandSummary, installRuntime, maps, measuredFiles, onBuiltin, part, programLoad, recordExecution, setRuntime, writeNodeTestProcessTime, writePlaywrightCacheWhole, } = process[shared];
+const { askBuiltin, askEveryBuiltin, builtin, commandSummary, installRuntime, maps, measuredFiles, onBuiltin, part, programLoad, recordExecution, registerHooks, setRuntime, writeNodeTestProcessTime, writePlaywrightCacheWhole, } = process[shared];
 const Module = builtin("node:module");
 const fs = builtin("node:fs");
 const { types } = builtin("node:util");
@@ -173,6 +173,8 @@ if (measuredFiles().size > 0) {
     fs.readFileSync = function readFileSync(target, ...rest) {
         return Reflect.apply(readSync, this, [asAuthored(target, readFileSync), ...rest]);
     };
+    if (readSync === maps.readFileSync)
+        maps.readFileSync = fs.readFileSync;
     fs.readFile = function readFile(target, ...rest) {
         return Reflect.apply(readCallback, this, [asAuthored(target, readFile), ...rest]);
     };
@@ -380,7 +382,6 @@ function inspectExports(value, depth = 0) {
 // require returns. An `import` resolves only while code runs, so it always
 // finds the hook. Once anything else registers hooks of its own, ours stays
 // where it is, so the order of every hook is as registered.
-const { registerHooks } = Module;
 let resolveHooks;
 let resolveRegistered = true;
 let resolveOffDuringRequire = hooks.RESOLVE_HOOK;
@@ -396,8 +397,9 @@ const replacements = new Map();
 const JEST = /(?:^|[\\/])(?:jest|jest-cli|@jest[\\/]core|jest-runner)(?:[\\/]|$)/;
 const load = programLoad();
 // Every require comes here, cached or not, thousands in a test worker: the
-// three arguments Node's own takes, passed on as they came.
-Module._load = function supercovLoad(request, parent, isMain) {
+// arguments Node's own takes, passed on as they came. With the last, Node
+// says of a file that is imported that its hooks have had it.
+Module._load = function supercovLoad(request, parent, isMain, options = undefined) {
     const named = typeof request === "string";
     if (named) {
         const replacement = replacements.get(request);
@@ -417,7 +419,7 @@ Module._load = function supercovLoad(request, parent, isMain) {
         resolveRegistered = false;
     }
     try {
-        const exports = load.call(this, request, parent, isMain);
+        const exports = load.call(this, request, parent, isMain, options);
         inspectExports(exports);
         if (named && request.includes("source-map-support"))
             part("./failureOutput.cjs").adoptSourceMapSupport();

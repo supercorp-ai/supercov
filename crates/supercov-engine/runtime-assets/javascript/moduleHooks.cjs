@@ -4,6 +4,7 @@
 // thread that loads modules where Node can, and in one of their own where it
 // cannot (resolve-loader.mjs).
 const Module = require("node:module");
+const fs = require("node:fs");
 const { dirname, resolve: resolvePath, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const util = require("node:util");
@@ -456,6 +457,8 @@ const LINKING = "node:internal/modules/esm/module_job";
 // `node --test` gives each test file's process every option it has a value
 // for, `--inspect-port` among them.
 const READS_MAPS = /(?:^|\s)--(?:inspect(?:-brk|-wait)?|experimental-test-coverage)(?:[\s=]|$)/;
+// Those that give Node module hooks to load a file by, in a thread of theirs.
+const LOADERS = /(?:^|\s)--(?:experimental-)?loader(?:[\s=]|$)/;
 /**
  * Whether this process runs code it was given in place of a file: on its
  * command line (`-e`), or through its standard input.
@@ -465,10 +468,11 @@ const runsGivenCode = () => process._eval !== undefined ||
 /** Holds this process's maps, unless something reads them where these hooks do not see it. */
 function holdMaps() {
     const { prepareStackTrace: nodeStack } = Error;
+    const options = `${process.execArgv.join(" ")} ${process.env.NODE_OPTIONS ?? ""}`;
     if (!LOAD_HOOK || maps.support !== Module.getSourceMapsSupport() ||
         nodeStack?.name !== "ErrorPrepareStackTrace" || process.features.typescript === "transform" ||
         process.env.NODE_V8_COVERAGE || process.env.VSCODE_INSPECTOR_OPTIONS || runsGivenCode() ||
-        READS_MAPS.test(`${process.execArgv.join(" ")} ${process.env.NODE_OPTIONS ?? ""}`))
+        READS_MAPS.test(options))
         return false;
     const asked = () => part("./sourceMaps.cjs");
     const { findSourceMap, setSourceMapsSupport } = Module;
@@ -476,6 +480,7 @@ function holdMaps() {
     const { getCallSites } = util;
     maps.setSourceMapsSupport = setSourceMapsSupport;
     maps.nodeStack = nodeStack;
+    maps.hooked ||= LOADERS.test(options);
     maps.stack = {
         // By the name Node's own has.
         ErrorPrepareStackTrace(error, trace) {
@@ -602,10 +607,7 @@ function beforeNodeAsserts(file) {
         release(true);
 }
 /** What runs of one of the project's files: its code, without its map where that is held. */
-function withoutMap(name, source) {
-    if (maps.stack === undefined || maps.others || IN_PACKAGE.test(name))
-        return source;
-    const file = splitMap(source);
+function withoutMap(name, source, file = splitMap(source)) {
     if (file === undefined) {
         // Not a file of Supercov's: a map of a tool's is Node's to read.
         if (source.includes("sourceMappingURL="))
@@ -616,32 +618,49 @@ function withoutMap(name, source) {
     maps.held.set(name, file);
     return maps.holding ? heldText(file) : source;
 }
-const heldText = (file) => file.code + HELD_COMMENT;
+const heldText = (file) => file.text ??= file.code + HELD_COMMENT;
 /** A file's code and the comment at its end with its map; undefined for a file without one. */
 function splitMap(source) {
-    const at = source.lastIndexOf(MAP_COMMENT);
-    if (at < 0)
-        return undefined;
-    const end = source.indexOf("\n", at + MAP_COMMENT.length);
-    if (end >= 0 && end < source.length - 1)
-        return undefined;
+    // From the front: a string is searched from its end one character at a
+    // time, and most of the file is there, in its map.
+    let at;
+    let end = 0;
+    do {
+        at = source.indexOf(MAP_COMMENT, end);
+        if (at < 0)
+            return undefined;
+        end = source.indexOf("\n", at + MAP_COMMENT.length);
+    } while (end >= 0 && end < source.length - 1);
     if (typeof source === "string")
         return { code: source.slice(0, at), map: source.slice(at) };
-    // As Node decodes a module.
-    const code = source.toString("utf8", 0, at);
-    return { code: code.charCodeAt(0) === 0xFEFF ? code.slice(1) : code, map: source.subarray(at) };
+    return { code: decoded(source.subarray(0, at)), map: source.subarray(at) };
 }
+/** Bytes of a module as Node decodes them. */
+function decoded(bytes) {
+    const text = bytes.toString("utf8");
+    return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+}
+/** Whether a file's map is for Supercov to hold, or to give to Node. */
+const holdsMapOf = (name) => maps.stack !== undefined && !maps.others && !IN_PACKAGE.test(name);
+/** The text of the last file that was required, and of each that is imported, until it is compiled. */
 let required;
+const imported = new Map();
 /** What a CommonJS file is compiled from. */
 function compiled(text, file) {
-    const asRead = text === required;
+    const asRequired = text === required;
+    const asImported = imported.get(file);
     required = undefined;
-    if (asRead)
-        return withoutMap(file, text);
-    if (maps.stack === undefined || maps.others || !text.includes("sourceMappingURL=") || IN_PACKAGE.test(file))
+    imported.delete(file);
+    if (!holdsMapOf(file))
         return text;
-    // Node reads one that is imported past the hooks. Any other is a tool's
-    // text, by a map of the tool's, which may have read the file's own.
+    if (text === asImported?.text)
+        return withoutMap(file, text, asImported.file);
+    if (asRequired)
+        return withoutMap(file, text);
+    if (!text.includes("sourceMappingURL="))
+        return text;
+    // A tool can have read the file itself. Any other text is one of the
+    // tool's, by a map of its own, which may have read the file's.
     let read;
     try {
         read = readFileSync(file, "utf8");
@@ -681,6 +700,8 @@ function loadSync(url, context, nextLoad) {
     loading = true;
     let result;
     try {
+        if (!isRequired && context.format == null && readsAsNode() && url.startsWith("file:") && !IN_PACKAGE.test(url))
+            return loadUntyped(url, context, nextLoad);
         result = nextLoad(url, context);
     }
     finally {
@@ -692,23 +713,47 @@ function loadSync(url, context, nextLoad) {
     required = result.source;
     return result;
 }
+/** Whether a file is loaded here as Node reads it, with no function or hook of the program's to see that. */
+const readsAsNode = () => maps.holding && !maps.hooked && fs.readFileSync === maps.readFileSync;
+/**
+ * Loads a file that neither its name nor its package calls a CommonJS or an
+ * ES module. Node compiles it to find out, and again to run it, and has one
+ * entry for it in its compile cache. With the map in the one text and not in
+ * the other, no process found what it could use there: each compiled the file
+ * anew, and wrote the entry as it ended. So Node finds out by the text that
+ * runs.
+ */
+function loadUntyped(url, context, nextLoad) {
+    const source = readFileSync(new URL(url));
+    const file = splitMap(source);
+    const result = nextLoad(url, { ...context, source: file === undefined ? source : heldText(file) });
+    return loaded(url, { ...result, source }, file);
+}
 // Supercov's own ES modules import the runtime this process has, which is
 // loaded as CommonJS (`part`): a process never has two.
 function runtimeExports() {
     const own = `process[Symbol.for(${JSON.stringify(`supercov ${OWN_FILES}`)})]`;
     return `export const { ${Object.keys(part("./runtime.mjs")).join(", ")} } = ${own}.part("./runtime.mjs");\n`;
 }
-function loaded(url, result) {
+function loaded(url, result, file) {
     noteLoaded(url);
     if (result.source == null || !url.startsWith("file:"))
         return result;
     if (!NODE_COVERAGE_FILTERS) {
-        // A CommonJS file is compiled from what `require` reads.
-        if (result.format !== "module" && result.format !== "module-typescript")
+        const isModule = result.format === "module" || result.format === "module-typescript";
+        if (!(isModule || result.format === "commonjs") || !holdsMapOf(url))
             return result;
-        const bytes = result.source;
-        const source = withoutMap(url, typeof bytes === "string" ? bytes : Buffer.from(bytes.buffer ?? bytes, bytes.byteOffset, bytes.byteLength));
-        return typeof source === "string" ? { ...result, source } : result;
+        const { source: bytes } = result;
+        const source = typeof bytes === "string" ? bytes : Buffer.from(bytes.buffer ?? bytes, bytes.byteOffset, bytes.byteLength);
+        if (isModule) {
+            const text = withoutMap(url, source, file);
+            return typeof text === "string" ? { ...result, source: text } : result;
+        }
+        // Its map stays until the file is compiled: a tool can have a part in
+        // that.
+        const text = typeof source === "string" ? source : decoded(source);
+        imported.set(fileURLToPath(url), { text, file });
+        return { ...result, source: text };
     }
     const text = typeof result.source === "string" ? result.source : Buffer.from(result.source).toString("utf8");
     const mapped = mapToCopy(text, fileURLToPath(url));

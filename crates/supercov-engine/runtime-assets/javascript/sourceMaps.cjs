@@ -71,8 +71,10 @@ function mappedCallSites(getCallSites, args) {
 
 // ---- What the author wrote ------------------------------------------------
 
-/** The map of a held file, for Supercov alone. */
-function ownMap(file) {
+/** The map of a held file: Node's, if it was given that, or one for Supercov alone. */
+function ownMap(name, file) {
+    if (file.sourceMap === undefined && file.given)
+        file.sourceMap = Module.findSourceMap(name);
     if (file.sourceMap === undefined) {
         const text = String(file.map);
         file.sourceMap = new Module.SourceMap(JSON.parse(Buffer.from(text.slice(text.indexOf(",") + 1), "base64").toString("utf8")));
@@ -90,7 +92,7 @@ function ownMap(file) {
  */
 function authoredPlace(name, line, column, callsOwn = false) {
     const held = heldFile(name);
-    const map = held === undefined ? Module.findSourceMap(name) : ownMap(held);
+    const map = held === undefined ? Module.findSourceMap(name) : ownMap(name, held);
     const entry = map?.findEntry(line - 1, column - 1);
     if (entry?.originalSource === undefined || entry.originalLine === undefined)
         return undefined;
@@ -202,7 +204,7 @@ function importIn(line, message) {
 }
 /** The place of the first frame of `stack` in the author's file whose copy is `name`. */
 function frameIn(stack, name) {
-    const { sources: [source], sourcesContent } = ownMap(heldFile(name)).payload;
+    const { sources: [source], sourcesContent } = ownMap(name, heldFile(name)).payload;
     const file = sourcePath(source, name);
     for (const [, frame, line, column] of stack.matchAll(/^ +at (?:.*\(|async )?(.+):(\d+):(\d+)\)?$/gm))
         if (pathOf(frame) === file)

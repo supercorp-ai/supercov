@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -115,7 +115,7 @@ function project(t, files) {
   });
   // The same of the author's own files, without Supercov.
   const plain = (args) => start(author, args);
-  return { plain, run };
+  return { directory, plain, run };
 }
 // What this process holds, of a program's text put before its exit.
 const STATE = `
@@ -279,6 +279,64 @@ test("a required ES module that fails is reported as without Supercov, as far al
     assert.equal(above(run(args).out), above(plain(args).out));
   }
   assert.match(run(["main.cjs", "./src/fails.js"]).error, /\n    at .* \{\n  of: 'us'\n\}\n/);
+});
+
+test("Node finds out what kind of module a file is by the text that runs", { skip: skip || process.platform === "win32" }, t => {
+  const { directory, plain, run } = project(t, {
+    "package.json": '{ "name": "untyped" }\n',
+    "src/shelf.js": SHELF,
+    "main.js": [HEAD, "const shelf = require('./src/shelf.js');\n", PROBE, "try { shelf.fail(1); } catch (error) { console.log(error.stack.split('\\n').slice(0, 3).join('\\n')); }\n"],
+    "both.mjs": "import shelf from './src/shelf.js'; import main from './main.js'; console.log(typeof shelf.fail, typeof main);",
+    "module.js": [HEAD, "import { fail } from './src/shelf.js';\n", PROBE, "try { fail(2); } catch (error) { console.log(error.stack.split('\\n').slice(0, 3).join('\\n')); }\n"],
+  });
+  // Node keeps one entry a file in its compile cache, for one text of it.
+  const cache = resolve(directory, "cache");
+  const entries = () => readdirSync(cache, { recursive: true })
+    .map((name) => [name, statSync(resolve(cache, name))])
+    .filter(([, stat]) => stat.isFile())
+    .map(([name, { ino, mtimeMs }]) => `${name} ${ino} ${mtimeMs}`)
+    .sort();
+  for (const args of [["main.js"], ["both.mjs"], ["module.js"]]) {
+    const expected = plain(args);
+    const env = { SUPERCOV_COMPILE_CACHE: cache };
+    assert.equal(run(args, { env }).out, expected.out);
+    const written = entries();
+    assert.equal(run(args, { env }).out, expected.out);
+    assert.deepEqual(entries(), written, args[0]);
+  }
+});
+
+test("another's hooks see each file as often as without Supercov, and as it is", { skip }, t => {
+  const { plain, run } = project(t, {
+    "package.json": '{ "name": "untyped" }\n',
+    "src/shelf.js": SHELF,
+    "main.mjs": "import shelf from './src/shelf.js'; try { shelf.fail('here'); } catch (error) { console.log(error.stack.split('\\n').slice(0, 2).join('\\n')); }",
+    // One that reads the file itself, and says whether its last line is there.
+    "hooks.cjs": `const { registerHooks } = require("node:module");
+const { basename } = require("node:path");
+registerHooks({
+  resolve(specifier, context, next) {
+    if (/shelf|main/.test(specifier)) console.log("resolve", basename(specifier));
+    return next(specifier, context);
+  },
+  load(url, context, next) {
+    const result = next(url, context);
+    if (!/shelf|main/.test(url)) return result;
+    console.log("load", basename(url), result.format);
+    const text = Buffer.from(result.source).toString();
+    globalThis.whole = !text.includes("mcdcBegin") || text.includes("sourceMappingURL=data:");
+    return { ...result, source: text.replace("shelf \${", "SHELF \${") };
+  },
+});
+process.on("exit", () => console.log(globalThis.whole));`,
+  });
+  // Before Supercov's own hooks, and after them.
+  for (const args of [["--require", "./hooks.cjs", "main.mjs"], ["--import", "./hooks.cjs", "main.mjs"]]) {
+    const expected = plain(args);
+    assert.match(expected.out, /TypeError: SHELF here\n {4}at exports\.fail \(\/src\/shelf\.js:1:31\)/);
+    // With hooks after them, Node maps the stacks, and writes the type too.
+    assert.equal(run(args).out.replace("at Object.exports", "at exports"), expected.out, args[0]);
+  }
 });
 
 test("another tool's text is mapped by Node, with the files held before it", { skip }, t => {

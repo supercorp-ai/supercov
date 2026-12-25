@@ -20,7 +20,7 @@ const { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, 
 const files = { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync };
 const { random } = Math;
 const { hrtime, getBuiltinModule: nodeBuiltin } = process;
-const { _load: load } = Module;
+const { _load: load, registerHooks } = Module;
 const { _compile: compile } = Module.prototype;
 
 /** A built-in module as Node gives it, past what the program put before it. */
@@ -112,9 +112,11 @@ function measuredFiles() {
 
 /**
  * The source maps this process holds back (moduleHooks.cjs): a file's code
- * and its map, by the name a stack's frames have for the file.
+ * and its map, by the name a stack's frames have for the file. With them, the
+ * `fs.readFileSync` that reads a module as Node's own does, and whether the
+ * program has module hooks that Supercov's load a file by.
  */
-const maps = { holding: false, held: new Map() };
+const maps = { holding: false, held: new Map(), readFileSync, hooked: false };
 const paths = new Map();
 /** The path of a file that is named by its URL or its path; undefined for what is neither. */
 function pathOf(name) {
@@ -214,10 +216,10 @@ function askEveryBuiltin() {
 }
 // `require` and `process.getBuiltinModule` ask for a module here, `import` in
 // the resolve hook register.mjs has.
-function supercovStartLoad(request, parent, isMain) {
+function supercovStartLoad(request, parent, isMain, options = undefined) {
     if (typeof request === "string")
         askBuiltin(request);
-    return Reflect.apply(load, this, [request, parent, isMain]);
+    return Reflect.apply(load, this, [request, parent, isMain, options]);
 }
 /** The `Module._load` for register.mjs to wrap: the program's, if it has one. */
 function programLoad() {
@@ -235,6 +237,18 @@ function start() {
         return;
     started = true;
     Module._load = supercovStartLoad;
+    // Hooks registered before Supercov's are called by them, and those of a
+    // thread of their own by all others.
+    for (const name of ["register", "registerHooks"]) {
+        const native = Module[name];
+        if (typeof native === "function")
+            Module[name] = {
+                [name](...args) {
+                    maps.hooked = true;
+                    return Reflect.apply(native, this, args);
+                },
+            }[name];
+    }
     if (typeof nodeBuiltin === "function")
         process.getBuiltinModule = function getBuiltinModule(id) {
             if (typeof id === "string") {
@@ -487,6 +501,7 @@ module.exports = {
     processInstanceToken,
     programLoad,
     recordExecution,
+    registerHooks,
     relativePath,
     safeArgument,
     setRuntime,
