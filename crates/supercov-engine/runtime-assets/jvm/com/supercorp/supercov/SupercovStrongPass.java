@@ -1697,10 +1697,20 @@ public final class SupercovStrongPass {
     }
   }
 
-  /** Gives a test that is to end now {@link #SETTLE_MILLIS} to. */
+  /**
+   * Gives a test that is to end now {@link #SETTLE_MILLIS} to. A mutant's next
+   * evaluation ends its test, but none comes while the machine is too busy to
+   * run it: one that had less than half of that time a processor gets more.
+   */
   private static void settle(Thread worker) {
     try {
+      long had = processorMillis(worker);
       worker.join(SETTLE_MILLIS);
+      if (worker.getState() == Thread.State.RUNNABLE
+          && had != Long.MAX_VALUE
+          && processorMillis(worker) - had < SETTLE_MILLIS / 2) {
+        worker.join(2 * SETTLE_MILLIS);
+      }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
     }

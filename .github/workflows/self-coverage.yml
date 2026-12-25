@@ -371,7 +371,8 @@ jobs:
       # 3 minutes on one run and 0.4 to 14 on the next (2026-12-03), the
       # slow ones holding the Slow tier while the fast slices waited: a
       # download that crawls is given up and started again, on a new
-      # connection, before the last try, which has no limit.
+      # connection, each try with longer than the one before. The last has
+      # a limit too: with none, one hung for an hour (2026-12-25).
       # download-artifact can report success on a short read. Check the
       # producer's checksum before extracting anything into the checkout.
       - id: workspace-first
@@ -403,13 +404,29 @@ jobs:
         run: shasum -a 256 -c workspace.sha256
       - if: steps.verify-first.outcome != 'success' && steps.verify-second.outcome != 'success'
         run: rm -f "$RUNNER_TEMP/workspace/workspace.tar.zst" "$RUNNER_TEMP/workspace/workspace.sha256"
-      - id: workspace-last
+      - id: workspace-third
         if: steps.verify-first.outcome != 'success' && steps.verify-second.outcome != 'success'
         uses: actions/download-artifact@v5
+        timeout-minutes: 10
+        continue-on-error: true
         with:
           name: measured-workspace-${{ matrix.os }}
           path: ${{ runner.temp }}/workspace
-      - if: steps.verify-first.outcome != 'success' && steps.verify-second.outcome != 'success'
+      - id: verify-third
+        if: steps.workspace-third.outcome == 'success'
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/workspace
+        run: shasum -a 256 -c workspace.sha256
+      - if: steps.verify-first.outcome != 'success' && steps.verify-second.outcome != 'success' && steps.verify-third.outcome != 'success'
+        run: rm -f "$RUNNER_TEMP/workspace/workspace.tar.zst" "$RUNNER_TEMP/workspace/workspace.sha256"
+      - id: workspace-last
+        if: steps.verify-first.outcome != 'success' && steps.verify-second.outcome != 'success' && steps.verify-third.outcome != 'success'
+        uses: actions/download-artifact@v5
+        timeout-minutes: 20
+        with:
+          name: measured-workspace-${{ matrix.os }}
+          path: ${{ runner.temp }}/workspace
+      - if: steps.verify-first.outcome != 'success' && steps.verify-second.outcome != 'success' && steps.verify-third.outcome != 'success'
         working-directory: ${{ runner.temp }}/workspace
         run: shasum -a 256 -c workspace.sha256
       - name: Restore the measured workspace
