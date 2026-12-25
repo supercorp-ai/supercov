@@ -2234,6 +2234,40 @@ pub fn describe_command_outputs(outputs: &CommandOutputSync) -> Vec<String> {
     lines
 }
 
+/// The variables that name a repository, its index and its objects, which
+/// `git rev-parse --local-env-vars` lists beside those that hold settings.
+const REPOSITORY_VARIABLES: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+/// Git in the repository of `directory`, whatever repository Supercov was
+/// started for. A commit hands its hooks the index it is made of, as a path
+/// of its own for `git commit -a`: the copy's repository was made in it, so
+/// a commit whose hook ran Supercov held none of its changes, and git hid
+/// later edits of the measured files.
+fn git_at(directory: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(directory)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    REPOSITORY_VARIABLES.iter().for_each(|name| {
+        command.env_remove(name);
+    });
+    command
+}
+
 /// Give the workspace a git repository of its own, as the project has one.
 ///
 /// Tools in a test command read git: npm's template-oss-check derives the
@@ -2251,11 +2285,8 @@ pub fn mirror_git_repository(root: &Path, workspace: &Path) -> Result<(), String
     let target = workspace.join(".git");
     let git = |directory: &Path, arguments: &[&str]| -> Result<String, String> {
         let output = crate::fault::io("git", io::ErrorKind::NotFound, || {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(directory)
+            git_at(directory)
                 .args(arguments)
-                .env("GIT_TERMINAL_PROMPT", "0")
                 .stdin(std::process::Stdio::null())
                 .launch_output()
         })
@@ -2356,9 +2387,7 @@ pub fn hide_rewritten_files(workspace: &Path, files: &[String]) {
     }
     let run = |arguments: &[&str], input: &str| {
         let output = crate::fault::io("git", io::ErrorKind::NotFound, || {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(workspace)
+            git_at(workspace)
                 .args(arguments)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
