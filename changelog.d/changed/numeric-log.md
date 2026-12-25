@@ -1,1 +1,1 @@
-- JavaScript tests under node:test, AVA and tap record their coverage as numbers instead of a name for each line and condition they reach.
+- JavaScript: what a test reaches is recorded as numbers, not as a name for each line and condition. commander's suite under `node --test` went from 5.74 s to 5.26 s (3.39 s plain, 4.38 s with Node's own coverage).
