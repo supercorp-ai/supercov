@@ -9826,7 +9826,12 @@ it("reads", () => expect(read(process.env.CHOOSE === "yes")).toBe(Number(process
     };
     check("yes", "3", "src/read.js:3", "src/read.js:5");
     let cached = project.root.join(".supercov/workspaces/node-compile");
-    assert!(std::fs::read_dir(&cached).unwrap().next().is_some());
+    // A worker, which a signal ends, kept what V8 compiled of Supercov too.
+    let of_workers = std::fs::read_dir(&cached)
+        .unwrap()
+        .map(|version| version.unwrap().path().join("supercov-worker"))
+        .filter(|kept| kept.is_file());
+    assert_eq!(of_workers.count(), 1);
     let marker = cached.join("retained");
     std::fs::write(&marker, "compiled").unwrap();
     check("no", "4", "src/read.js:5", "src/read.js:3");
