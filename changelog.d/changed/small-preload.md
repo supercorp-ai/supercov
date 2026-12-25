@@ -1,0 +1,1 @@
+- **JavaScript: suites that start many Node processes run faster.** Every process a measured command starts loads what it needs of Supercov and no more. commander's suite under `node --test` starts 177 of them and went from 7.28 s to 6.64 s (3.73 s plain).

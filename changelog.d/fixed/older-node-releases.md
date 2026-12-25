@@ -1,0 +1,3 @@
+- **JavaScript: CommonJS test files run under `node --test` on every Node release.** On Node 22.15 to 22.22.2, 23.5 to 24.11.0 and 25.0 each failed as it loaded, with "request for 'node:async_hooks' is not in cache".
+- A run on Node 22.0 to 22.2 no longer reports 0% coverage, and tests run on Node 18.19 to 20.12 too, where each file failed.
+- On Node before 22.19 and 24.6 an `assert.match` that holds no longer fails its test, and a promise that does not reject is reported as "Missing expected rejection", not "exception".
