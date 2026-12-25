@@ -824,7 +824,8 @@ test("AVA's own timeout reaches the verdict even before the job deadline", async
         assert.equal(summary.residentJobs, summary.jobs);
     }
     finally {
-        rmSync(root, { recursive: true, force: true });
+        // Windows keeps the directory while the stopped AVA process ends in it.
+        rmSync(root, { recursive: true, force: true, maxRetries: 50 });
     }
 });
 

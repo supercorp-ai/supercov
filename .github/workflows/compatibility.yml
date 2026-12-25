@@ -196,13 +196,14 @@ jobs:
         uses: ./.github/actions/stop-on-failure
 
   # The only clippy pass that sees Windows- and macOS-only code, on the
-  # platforms Filesystem safety tests. A job of its own: in the first
+  # platforms Filesystem safety tests, and the JavaScript runtime's own tests,
+  # which CI's check job runs on Linux. A job of its own: in the first
   # partition it added about ten minutes, and that partition ended last
   # (26 minutes on Windows against 14 for the others, 2026-12-03).
   lint:
     needs: plan
     if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',filesystems,')) && fromJSON(needs.plan.outputs.jobs)['filesystems'].run }}
-    name: Lint (${{ matrix.os }})
+    name: Lint and runtime tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -224,6 +225,9 @@ jobs:
           save-if: false
       - uses: ./.github/actions/npm-ci
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: npm run test:runtime
+        timeout-minutes: 10
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure
 
