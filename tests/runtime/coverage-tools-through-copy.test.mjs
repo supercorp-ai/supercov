@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { istanbulAsAuthor, layoutOfCode, vitestV8ThroughCopy } from "../../runtime/javascript/v8Coverage.cjs";
@@ -51,7 +51,7 @@ const instrumented = (code, filename) =>
     configFile: false,
     compact: false,
     auxiliaryCommentBefore: " istanbul ignore next ",
-    plugins: [[istanbul, { cwd: "/", exclude: [], extension: false, useInlineSourceMap: false }]],
+    plugins: [[istanbul, { cwd: realpathSync(dirname(filename)), exclude: [], extension: false, useInlineSourceMap: false }]],
   }).code;
 
 // The coverage an instrumented file keeps once `drive` ran its exports.

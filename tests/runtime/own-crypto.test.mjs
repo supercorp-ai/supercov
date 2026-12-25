@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { createHash } from "node:crypto";
@@ -26,7 +27,7 @@ function project(t, files) {
 }
 
 const run = (root, file, ...flags) => {
-  const result = spawnSync(process.execPath, [...flags, `--import=${resolve(root, ".supercov/node_modules/register.mjs")}`, file], {
+  const result = spawnSync(process.execPath, [...flags, `--import=${pathToFileURL(resolve(root, ".supercov/node_modules/register.mjs")).href}`, file], {
     cwd: root, encoding: "utf8", timeout: 15000, env: {
       ...process.env,
       NODE_OPTIONS: "",
