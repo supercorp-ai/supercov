@@ -16932,8 +16932,14 @@ export const r = v && w && q;
                 let text = String::from_utf16(&copy[at..at + length]).unwrap();
                 let of = String::from_utf16(&authors[from..from + replaced]).unwrap();
                 assert!(
-                    [(", \"equal\")", ".equal"), (",", "["), (")", "]")]
-                        .contains(&(text.as_str(), of.as_str()))
+                    [
+                        (", \"equal\")", ".equal"),
+                        (",", "["),
+                        (")", "]"),
+                        // An optional call's, which ends what it became.
+                        (")", ")"),
+                    ]
+                    .contains(&(text.as_str(), of.as_str()))
                         || of.starts_with('?'),
                     "{text} for {of}"
                 );
