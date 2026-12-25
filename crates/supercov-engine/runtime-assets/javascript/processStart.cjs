@@ -1,0 +1,424 @@
+"use strict";
+// What every Node process of a measured command begins with. Its two preloads
+// share this file with each file they load: v8CoverageHook.cjs (`--require`)
+// and register.mjs (`--import`).
+//
+// A test suite can start hundreds of processes that work for a few
+// milliseconds each, so a process loads only what it comes to use:
+// - one of Supercov's own files when something first needs it (`part`);
+// - a built-in module that Supercov changes when the program first asks for
+//   it (`onBuiltin`).
+const { Buffer } = require("node:buffer");
+const Module = require("node:module");
+const fs = require("node:fs");
+const { basename, dirname, relative: relativePath, resolve, sep } = require("node:path");
+const { fileURLToPath, pathToFileURL } = require("node:url");
+
+// Node's functions as they are before the program runs. A test may put its
+// own in their place, and what Supercov reads and writes goes past those.
+const { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, } = fs;
+const files = { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync };
+const { random } = Math;
+const { hrtime, getBuiltinModule: nodeBuiltin } = process;
+const { _load: load } = Module;
+const { _compile: compile } = Module.prototype;
+
+/** A built-in module as Node gives it, past what the program put before it. */
+const builtin = typeof nodeBuiltin === "function"
+    ? (id) => Reflect.apply(nodeBuiltin, process, [id])
+    : (id) => Reflect.apply(load, Module, [id, undefined, false]);
+
+// ---- Supercov's own files -------------------------------------------------
+
+// The third argument names the format from Node 22.7 on, and is a flag for
+// something else in versions before it.
+const [major, minor] = process.versions.node.split(".").map(Number);
+const FORMAT = major > 22 || (major === 22 && minor >= 7) ? ["commonjs"] : [];
+const parts = new Map();
+const RUNTIME = "./runtime.mjs";
+/**
+ * One of the files beside this one, loaded once, past every hook of the
+ * program's: a resolver, a `require` or a `fs` it replaced. Node's own module
+ * cache has it too, so an `import` or `require` of the file gives this one.
+ *
+ * The runtime is an ES module, for browsers and for the contexts Vitest loads
+ * it into. Here its exports become CommonJS ones as it is read: each ES
+ * module costs a process several times what a CommonJS one does.
+ */
+function part(name) {
+    let module = parts.get(name);
+    if (module === undefined) {
+        const file = __dirname + sep + name.slice(2);
+        // The hook and this file came by Node's own `require`.
+        module = name === RUNTIME ? undefined : Module._cache[file];
+        if (module === undefined) {
+            module = new Module(file);
+            module.filename = file;
+            module.paths = [];
+            module.require = requirePart;
+            let text = readFileSync(file, "utf8");
+            if (name === RUNTIME)
+                text = asCommonJs(text);
+            else
+                Module._cache[file] = module;
+            parts.set(name, module);
+            try {
+                Reflect.apply(compile, module, [text, file, ...FORMAT]);
+            }
+            catch (error) {
+                parts.delete(name);
+                delete Module._cache[file];
+                throw error;
+            }
+            module.loaded = true;
+        }
+        else
+            parts.set(name, module);
+    }
+    return module.exports;
+}
+function requirePart(id) {
+    return id.startsWith("./") ? part(id) : builtin(id);
+}
+function asCommonJs(text) {
+    const at = text.lastIndexOf("\nexport {");
+    return `"use strict";${text.slice(0, at)}\nmodule.exports = {${text.slice(at + "\nexport {".length)}`;
+}
+/** The runtime, where Node had to load it as the ES module it is. */
+function setRuntime(exports) {
+    parts.set(RUNTIME, { exports });
+}
+/** Puts the runtime where instrumented code and the runners' adapters find it. */
+function installRuntime() {
+    globalThis.__SUPERCOV_DIRECT_RUNTIME__ ??= part(RUNTIME);
+    process.__SUPERCOV_DIRECT_RUNTIME__ ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
+}
+
+let measured;
+/** The files of the copy that Supercov rewrote, by path from its root. */
+function measuredFiles() {
+    if (measured === undefined) {
+        try {
+            measured = new Set(JSON.parse(readFileSync(`${__dirname}${sep}authored-sources.json`, "utf8")));
+        }
+        catch {
+            measured = new Set();
+        }
+    }
+    return measured;
+}
+
+// ---- Built-in modules -----------------------------------------------------
+
+// What Supercov changes in a built-in module, until the program asks for it:
+// `child_process` alone brings 37 of Node's own modules, and most processes
+// start no other.
+const changes = new Map();
+const named = (id) => (id.startsWith("node:") ? id.slice(5) : id);
+/**
+ * Changes a built-in module before the program first sees it. One that is
+ * loaded, by Node itself or by a preload before this one, is changed now.
+ */
+function onBuiltin(name, change) {
+    if (process.moduleLoadList?.includes(`NativeModule ${name}`) ?? true) {
+        change(builtin(name));
+        Module.syncBuiltinESMExports();
+        return;
+    }
+    const waiting = changes.get(name);
+    if (waiting)
+        waiting.push(change);
+    else
+        changes.set(name, [change]);
+}
+/** The program asks for a module: it is changed first. */
+function askBuiltin(id) {
+    if (changes.size === 0)
+        return;
+    const name = named(id);
+    // These take `child_process`'s functions as they load.
+    if (name === "cluster" || name === "test")
+        askBuiltin("child_process");
+    const waiting = changes.get(name);
+    if (waiting === undefined)
+        return;
+    changes.delete(name);
+    const module = builtin(name);
+    for (const change of waiting)
+        change(module);
+}
+/** Every change, now: where Node tells this thread of no `import`. */
+function askEveryBuiltin() {
+    for (const name of [...changes.keys()])
+        askBuiltin(name);
+    Module.syncBuiltinESMExports();
+}
+// `require` and `process.getBuiltinModule` ask for a module here, `import` in
+// the resolve hook register.mjs has.
+function supercovStartLoad(request, parent, isMain) {
+    if (typeof request === "string")
+        askBuiltin(request);
+    return Reflect.apply(load, this, [request, parent, isMain]);
+}
+/** The `Module._load` for register.mjs to wrap: the program's, if it has one. */
+function programLoad() {
+    return Module._load === supercovStartLoad ? load : Module._load;
+}
+const ON_BUILTIN = Symbol.for("supercov.onBuiltin");
+let started = false;
+/** Once in a process, by whichever preload is first. */
+function start() {
+    if (started)
+        return;
+    started = true;
+    Module._load = supercovStartLoad;
+    if (typeof nodeBuiltin === "function")
+        process.getBuiltinModule = function getBuiltinModule(id) {
+            if (typeof id === "string")
+                askBuiltin(id);
+            return Reflect.apply(nodeBuiltin, this, [id]);
+        };
+    else
+        // The runtime asks for Node's own modules by it, or by this.
+        Object.defineProperty(process, Symbol.for("supercov.builtin"), { value: builtin, configurable: true });
+    // For the files that Node loads as ES modules, by their directory, and for
+    // the runtime, which also runs where there is no such file.
+    Object.defineProperty(process, Symbol.for(`supercov ${pathToFileURL(__dirname + sep).href}`), { value: module.exports, configurable: true });
+    process[ON_BUILTIN] ?? Object.defineProperty(process, ON_BUILTIN, { value: onBuiltin, configurable: true });
+}
+
+// ---- What a process writes ------------------------------------------------
+
+// Every process of a command loads this file, and Node's cryptography takes
+// about three milliseconds to load, so a process that needs none has none.
+// The functions are kept as they are when first asked for.
+let crypto;
+function ownCrypto() {
+    if (!crypto) {
+        const { createHash, randomBytes, randomUUID } = builtin("node:crypto");
+        crypto = { createHash, randomBytes, randomUUID };
+    }
+    return crypto;
+}
+/**
+ * What tells this process from others of its pid: randomness and the time.
+ * V8 seeds each process's `Math.random` from the system. Clones of one
+ * process, restored from a snapshot of a remote guest, share that state: a
+ * guest, and a writer that met a `clone`, ask the system itself. Every token is
+ * as long as any other, so what names one is too.
+ */
+function instanceToken(clone = false) {
+    const drawn = clone || process.env.SUPERCOV_EXECUTION_LOG_SHARD
+        ? ownCrypto().randomBytes(3).toString("hex")
+        : Math.floor(random() * 16777216).toString(16).padStart(6, "0");
+    return `${drawn}${hrtime.bigint().toString(36).slice(-5)}`;
+}
+let cachedProcessInstanceToken;
+function processInstanceToken() {
+    return cachedProcessInstanceToken ??= instanceToken();
+}
+// In a container Supercov's `docker` launcher mounts the run's directory
+// into, its user (root) owns what it creates there; a directory made with
+// the usual mask would keep the run, outside, from removing what goes in it.
+function makeDirectory(directory) {
+    if (process.env.SUPERCOV_CONTAINER !== "1")
+        return mkdirSync(directory, { recursive: true });
+    const previous = process.umask(0);
+    try {
+        return mkdirSync(directory, { recursive: true, mode: 0o777 });
+    }
+    finally {
+        process.umask(previous);
+    }
+}
+// And a file made there is readable by every user, whatever the process's
+// mask: a container's root wrote evidence only it could read, and the run,
+// as another user, recorded nothing ("Permission denied", 4.24.1).
+const inContainer = () => process.env.SUPERCOV_CONTAINER === "1";
+const fileMode = () => (inContainer() ? 0o666 : 0o600);
+function openToAll(path) {
+    if (!inContainer())
+        return;
+    try {
+        chmodSync(path, 0o666);
+    }
+    catch {
+        // Left as the mask made it: the run says what it could not read.
+    }
+}
+/** Append a complete local record; process exit closes it before publication. */
+function appendJsonLineSync(path, data) {
+    makeDirectory(dirname(path));
+    const opening = inContainer() && !existsSync(path);
+    appendFileSync(path, data.endsWith("\n") ? data : `${data}\n`, { mode: fileMode() });
+    if (opening)
+        openToAll(path);
+}
+let lastFile = {};
+/** A test file as its records name it: from the working directory. */
+function localFile(file) {
+    if (!file)
+        return undefined;
+    // A process mostly names one file, for each of its tests.
+    const directory = process.cwd();
+    if (file !== lastFile.file || directory !== lastFile.directory) {
+        const absolute = file.startsWith("file:") ? fileURLToPath(file) : file;
+        lastFile = { file, directory, local: relativePath(directory, absolute).split(sep).join("/") };
+    }
+    return lastFile.local;
+}
+// A node:test child owns one test file. Its lifetime includes loading and
+// the time after the last test while teardown or open handles keep it alive.
+const nodeTestEntry = Symbol.for("supercov.nodeTestEntry");
+function writeNodeTestProcessTime(file, durationMs, writer) {
+    const background = writer && file === process[nodeTestEntry] ? basename(writer) : undefined;
+    const path = resolve(process.env.SUPERCOV_EVIDENCE_DIR, `node-test-process-${process.pid}-${processInstanceToken()}.jsonl`);
+    appendJsonLineSync(path, JSON.stringify({ file: localFile(file), durationMs: Math.ceil(durationMs), background }));
+}
+
+// Playwright 1.59 writes each file it compiles into its cache in place and
+// reads it back unchecked: a process that read one while another wrote it
+// ran an empty module -- a config of no `default` failed at "Cannot add
+// property metadata, object is not extensible", a test file at "does not
+// provide an export named". The cache a run gives it starts empty and is
+// shared by every Playwright of the run, the containers a sealed suite execs
+// into among them, so every first compile raced; there each file is written
+// whole, or is not there yet and is compiled again. A file written beside the
+// cache's folders, not in one, is never taken for an old entry and removed.
+//
+// Nor is an entry removed. Before it writes one, Playwright removes every
+// cached file of that source, the entry another process has just written
+// for the same content among them, and a process that had read that entry's
+// code reads its source map only when a test is declared: in between, the
+// map was gone, the test was placed by the compiled file's lines, and a
+// `file:line` filter found no tests -- one test of a file, now and then, in
+// a sealed suite whose containers start Playwright side by side. An entry is
+// named by its source's content, so an old one is never read for new
+// content; the cache is the run's own and goes with it.
+//
+// Playwright compiles in two threads: the config and CommonJS files in the
+// process's own, ES modules in the thread its loader hooks run in, which has
+// its own `fs` and does not run `--import`. Each calls this. The partial
+// file's name is unique to the write: a process ID repeats across containers
+// and both threads of one process count from zero.
+let cacheWritesWhole = false;
+function writePlaywrightCacheWhole() {
+    const transformCache = process.env.PWTEST_CACHE_DIR;
+    if (!transformCache || cacheWritesWhole)
+        return;
+    cacheWritesWhole = true;
+    const cacheFolder = resolve(transformCache) + sep;
+    const inCache = (file) => typeof file === "string" && resolve(file).startsWith(cacheFolder);
+    const writeFileSync = fs.writeFileSync;
+    const rmSync = fs.rmSync;
+    fs.rmSync = function (file, ...rest) {
+        if (inCache(file) && !basename(file).startsWith(".writing-"))
+            return;
+        return rmSync.call(this, file, ...rest);
+    };
+    fs.writeFileSync = function (file, ...rest) {
+        if (!inCache(file))
+            return writeFileSync.call(this, file, ...rest);
+        const partial = resolve(transformCache, `.writing-${process.pid}-${builtin("node:worker_threads").threadId}-${ownCrypto().randomUUID()}`);
+        try {
+            writeFileSync.call(this, partial, ...rest);
+            fs.renameSync(partial, file);
+        }
+        finally {
+            rmSync(partial, { force: true });
+        }
+    };
+    Module.syncBuiltinESMExports();
+}
+
+// A pid is not an identity: pool VMs restored from one snapshot run clones
+// of this very process with the same pid, and their appends to one file over
+// a shared mount tear each other's lines. The log name carries a token, and
+// an append that finds the file a different size than this writer left it
+// has met a clone and rotates to a fresh file. The token mixes time in as
+// well as randomness because clones may also share their entropy state.
+let executionLog = { token: instanceToken(), path: undefined, size: 0 };
+function executionLogPath(path, token = executionLog.token) {
+    const shard = (process.env["SUPERCOV_EXECUTION_LOG_SHARD"] ?? "host").replace(/[^A-Za-z0-9_.-]/g, "_");
+    const suffix = `.${shard}.${process.pid}-${token}.jsonl`;
+    return path.endsWith(".jsonl")
+        ? `${path.slice(0, -".jsonl".length)}${suffix}`
+        : `${path}${suffix}`;
+}
+/** Append one event to the run's execution log. */
+function recordExecution(value) {
+    const configuredPath = process.env["SUPERCOV_EXECUTION_LOG"];
+    if (!configuredPath)
+        return;
+    try {
+        let path = executionLogPath(configuredPath);
+        if (executionLog.path === path) {
+            let currentSize = 0;
+            try {
+                currentSize = statSync(path).size;
+            }
+            catch {
+                currentSize = 0;
+            }
+            if (currentSize !== executionLog.size) {
+                executionLog = { token: instanceToken(true), path: undefined, size: 0 };
+                path = executionLogPath(configuredPath);
+            }
+        }
+        const line = `${JSON.stringify({
+            at: new Date().toISOString(),
+            pid: process.pid,
+            ppid: process.ppid,
+            ...value,
+        })}\n`;
+        makeDirectory(dirname(path));
+        appendFileSync(path, line);
+        executionLog = { token: executionLog.token, path, size: executionLog.size + Buffer.byteLength(line) };
+    }
+    catch {
+        // Process tracing is diagnostic and must never change test behavior.
+    }
+}
+function safeArgument(value) {
+    if (value.length <= 160 && !value.includes("\n") && !value.includes("\r"))
+        return value;
+    return {
+        bytes: Buffer.byteLength(value),
+        sha256: part("./atomic.cjs").sha256Hex(value),
+    };
+}
+function commandSummary(argv) {
+    return {
+        executable: argv[0] ? safeArgument(argv[0]) : undefined,
+        arguments: argv.slice(1, 9).map(safeArgument),
+        argumentCount: Math.max(0, argv.length - 1),
+    };
+}
+
+module.exports = {
+    appendJsonLineSync,
+    askBuiltin,
+    askEveryBuiltin,
+    builtin,
+    commandSummary,
+    fileMode,
+    files,
+    installRuntime,
+    instanceToken,
+    localFile,
+    makeDirectory,
+    measuredFiles,
+    onBuiltin,
+    openToAll,
+    ownCrypto,
+    part,
+    processInstanceToken,
+    programLoad,
+    recordExecution,
+    relativePath,
+    safeArgument,
+    setRuntime,
+    start,
+    writeNodeTestProcessTime,
+    writePlaywrightCacheWhole,
+};

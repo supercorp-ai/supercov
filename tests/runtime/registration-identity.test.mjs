@@ -5,8 +5,8 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { runnerTestId, runnerExecutionScope } from "../../runtime/javascript/runnerEvidence.mjs";
-import { decodeCoverageScope, encodeCoverageScope } from "../../runtime/javascript/transport.mjs";
+import { runnerTestId, runnerExecutionScope } from "../../runtime/javascript/runnerEvidence.cjs";
+import { decodeCoverageScope, encodeCoverageScope } from "../../runtime/javascript/transport.cjs";
 
 test("registration identity preserves unique tests and keeps retries separate", () => {
   const identity = { runner: "node:test", file: import.meta.filename, line: 1, column: 1, name: "same" };

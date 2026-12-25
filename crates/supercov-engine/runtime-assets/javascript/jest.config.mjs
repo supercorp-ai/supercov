@@ -87,7 +87,7 @@ async function readPreset(config) {
     }
 }
 
-// A strong pass's job (strongJob.mjs) runs one of the run's test files: the
+// A strong pass's job (strongJob.cjs) runs one of the run's test files: the
 // run's others are left out as Jest finds them.
 function strongJobFiles(config) {
     const path = process.env["SUPERCOV_STRONG_JOB"];

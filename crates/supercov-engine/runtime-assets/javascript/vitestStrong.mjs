@@ -15,7 +15,8 @@ import { appendFileSync, readFileSync, existsSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { setImmediate as scheduleTurn } from "node:timers";
 import { isMainThread } from "node:worker_threads";
-import { installCompileCache, saveCompileCache, ownCrypto } from "./atomic.mjs";
+import { ownCrypto } from "./atomic.cjs";
+import { installCompileCache, saveCompileCache } from "./vitestCache.cjs";
 import { afterAll, afterEach, beforeAll, beforeEach, inject, vi } from "vitest";
 // Before a test can replace one of its functions.
 ownCrypto();
@@ -82,7 +83,7 @@ function claim() {
 if (globalThis.__vitest_worker__)
     globalThis.__vitest_worker__.supercovReport = undefined;
 const claimed = claim();
-// What every worker loads as it starts has loaded (resolve-loader.mjs).
+// What every worker loads as it starts has loaded (moduleHooks.cjs).
 globalThis[Symbol.for("supercov.resolvedStart")]?.();
 // A copy with nothing to run -- beyond its file's assignments, or one whose
 // mutant another copy has decided -- ends here, before its test file loads.

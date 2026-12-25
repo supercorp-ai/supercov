@@ -23477,22 +23477,22 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
 #[test]
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
-        ("fs.rename@21", "nodeTypes.cjs"),
-        ("fs.rename@50", "strongNodeHost.mjs"),
-        ("fs.rename@51", "runtime.d.mts"),
-        ("fs.rename@52", "playwright.mjs"),
-        ("fs.rename@54", "playwright.config.mjs"),
-        ("fs.rename@55", "vitest.config.mjs"),
-        ("fs.rename@57", ".layout/src/cart.js.json"),
-        ("fs.rename@59", "vitestCommands.mjs"),
+        ("fs.rename@31", "nodeTypes.cjs"),
+        ("fs.rename@65", "vitestStrongSpawner.mjs"),
+        ("fs.rename@66", "runtime.d.mts"),
+        ("fs.rename@67", "playwright.mjs"),
+        ("fs.rename@69", "playwright.config.mjs"),
+        ("fs.rename@70", "vitest.config.mjs"),
+        ("fs.rename@72", ".layout/src/cart.js.json"),
+        ("fs.rename@74", "vitestCommands.mjs"),
         ("fs.create_dir_all@12", ".authored/test"),
-        ("fs.rename@61", "test/cart.test.js"),
-        ("fs.rename@62", "authored-sources.json"),
-        ("fs.rename@63", "statement-exclusions.json"),
-        ("fs.rename@64", "mutants.json"),
-        ("fs.rename@65", "manifest.json"),
-        ("fs.rename@66", "instrumentation-complete"),
-        ("fs.rename@67", "injected fault at fs"),
+        ("fs.rename@76", "test/cart.test.js"),
+        ("fs.rename@77", "authored-sources.json"),
+        ("fs.rename@78", "statement-exclusions.json"),
+        ("fs.rename@79", "mutants.json"),
+        ("fs.rename@80", "manifest.json"),
+        ("fs.rename@81", "instrumentation-complete"),
+        ("fs.rename@82", "injected fault at fs"),
     ] {
         let project = Project::cart("js-copy-writes");
         project.write(".gitignore", "out/\nnode_modules/\n");

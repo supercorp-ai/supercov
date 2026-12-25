@@ -8,7 +8,7 @@ import test from "node:test";
 
 const require = createRequire(import.meta.url);
 const tsc = join(dirname(require.resolve("typescript/package.json")), "bin", "tsc");
-const entry = new URL("../../runtime/javascript/runnerEntry.mjs", import.meta.url);
+const entry = new URL("../../runtime/javascript/runnerEntry.cjs", import.meta.url);
 const preload = `data:text/javascript,${encodeURIComponent(
     `import { adaptRunnerEntry } from ${JSON.stringify(entry.href)}; await adaptRunnerEntry(process.argv[1]);`,
 )}`;

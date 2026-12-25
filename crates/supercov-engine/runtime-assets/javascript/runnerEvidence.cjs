@@ -1,26 +1,11 @@
-import { readFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { appendEvidenceRecord, appendJsonLineSync, atomicWriteFileSync, instanceToken, sha256Hex } from "./atomic.mjs";
-import { inferTestProvenance, testTags } from "./provenance.mjs";
-import { serverEvidencePath } from "./transport.mjs";
+"use strict";
+const { dirname, isAbsolute, resolve, sep } = require("node:path");
+const { fileURLToPath, pathToFileURL } = require("node:url");
+const { appendEvidenceRecord, atomicWriteFileSync, sha256Hex } = require("./atomic.cjs");
+const { files, localFile, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
+const { inferTestProvenance, testTags } = require("./provenance.cjs");
+const { readFileSync } = files;
 
-let cachedProcessInstanceToken;
-function processInstanceToken() {
-    return cachedProcessInstanceToken ??= instanceToken();
-}
-let lastFile = {};
-function localFile(file) {
-    if (!file)
-        return undefined;
-    // A process mostly names one file, for each of its tests.
-    const directory = process.cwd();
-    if (file !== lastFile.file || directory !== lastFile.directory) {
-        const absolute = file.startsWith("file:") ? fileURLToPath(file) : file;
-        lastFile = { file, directory, local: relative(directory, absolute).split(sep).join("/") };
-    }
-    return lastFile.local;
-}
 // What a test's record says of its file, the same for each of its tests.
 let lastRecorded = {};
 function recordedFile(runner, file, kind) {
@@ -40,15 +25,7 @@ function recordedFile(runner, file, kind) {
         };
     return lastRecorded;
 }
-// A node:test child owns one test file. Its lifetime includes loading and
-// the time after the last test while teardown or open handles keep it alive.
-const nodeTestEntry = Symbol.for("supercov.nodeTestEntry");
-export function writeNodeTestProcessTime(file, durationMs, writer) {
-    const background = writer && file === process[nodeTestEntry] ? basename(writer) : undefined;
-    const path = resolve(process.env.SUPERCOV_EVIDENCE_DIR, `node-test-process-${process.pid}-${processInstanceToken()}.jsonl`);
-    appendJsonLineSync(path, JSON.stringify({ file: localFile(file), durationMs: Math.ceil(durationMs), background }));
-}
-export function runnerTestId(identity) {
+function runnerTestId(identity) {
     const parts = [
         identity.runner,
         localFile(identity.file) ?? "unknown",
@@ -71,7 +48,7 @@ export function runnerTestId(identity) {
         : parts.join("\0");
     return `${identity.runner}:${sha256Hex(key).slice(0, 24)}`;
 }
-export function runnerExecutionScope(identity) {
+function runnerExecutionScope(identity) {
     const testId = runnerTestId(identity);
     const retry = identity.retry ?? 0;
     // Same hazard as the Playwright shim: a pooled runner's fresh workers can
@@ -103,7 +80,7 @@ function frameLocation(entry) {
         ...(match[3] === undefined ? {} : { column: Number(match[3]) }),
     } : undefined;
 }
-export function callerLocation(boundary = callerLocation) {
+function callerLocation(boundary = callerLocation) {
     // Omit the registration wrapper by identity. A user file may have the same
     // basename as a runtime adapter. Parse the location suffix, not individual
     // path segments: spaces, parentheses and Unicode are valid filenames.
@@ -121,7 +98,7 @@ export function callerLocation(boundary = callerLocation) {
     }
 }
 // Where Supercov's own files are: a frame in one of them is no caller.
-const OWN_DIRECTORY = dirname(fileURLToPath(import.meta.url)) + sep;
+const OWN_DIRECTORY = __dirname + sep;
 // Node loading a module. A frame above one belongs to the file that asked
 // for the module, which registered nothing itself: `test/index.js` that
 // requires `./a.js` is not where a.js's tests are.
@@ -154,7 +131,7 @@ function projectFile(file) {
  * (a test registered after an await): the test is then the running file's,
  * with no line.
  */
-export function registrationLocation(boundary = registrationLocation) {
+function registrationLocation(boundary = registrationLocation) {
     const limit = Error.stackTraceLimit;
     let lines;
     try {
@@ -204,7 +181,7 @@ function inheritingScope() {
         return record;
     };
 }
-export function readScopedServerEvidence(scope, evidencePath = serverEvidencePath(scope)) {
+function readScopedServerEvidence(scope, evidencePath = require("./transport.cjs").serverEvidencePath(scope)) {
     try {
         return readFileSync(evidencePath, "utf8")
             .split("\n")
@@ -216,7 +193,7 @@ export function readScopedServerEvidence(scope, evidencePath = serverEvidencePat
         return [];
     }
 }
-export function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride, phases = [], serverEvidenceSource, snapshot = false, durationMs = undefined) {
+function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride, phases = [], serverEvidenceSource, snapshot = false, durationMs = undefined) {
     const evidenceDirectory = evidenceDirectoryOverride ?? process.env["SUPERCOV_EVIDENCE_DIR"];
     if (!evidenceDirectory)
         return;
@@ -318,7 +295,7 @@ function loadedAsModule(file) {
 // `whereItRan` leaves each file where the stack has it: for a printer that
 // takes its working directory off a frame itself, and would not know the
 // project's.
-export function stackAsWritten(stack, whereItRan = false) {
+function stackAsWritten(stack, whereItRan = false) {
     const copy = process.env["SUPERCOV_PROJECT_ROOT"];
     const project = whereItRan ? undefined : process.env["SUPERCOV_SOURCE_PROJECT_ROOT"];
     const placed = (text) => copy && project && copy !== project ? text.split(copy).join(project) : text;
@@ -337,3 +314,14 @@ export function stackAsWritten(stack, whereItRan = false) {
         .filter((line) => !/^\s*at /u.test(line) || typeof limit !== "number" || !Number.isFinite(limit) || ++frames <= limit)
         .join("\n");
 }
+
+module.exports = {
+    callerLocation,
+    readScopedServerEvidence,
+    registrationLocation,
+    runnerExecutionScope,
+    runnerTestId,
+    stackAsWritten,
+    writeNodeTestProcessTime,
+    writeRunnerEvidence,
+};

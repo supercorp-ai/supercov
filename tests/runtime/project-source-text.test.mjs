@@ -74,6 +74,29 @@ test("a test file reads a measured file as written; servers, helpers and tools r
   assert.equal(seen.sandboxed, "instrumented");
 });
 
+// Node's module loader reads what a test requires a few frames below the test:
+// taken for the test's own read, the file ran as its author wrote it and
+// nothing of it was measured.
+test("what a test file requires or imports is the copy", t => {
+  const { copy } = project(t);
+  const written = { "src/value.cjs": "module.exports = 'WHICH';\n", "src/value.mjs": "export default 'WHICH';\n" };
+  for (const [file, text] of Object.entries(written)) {
+    writeFileSync(resolve(copy, file), text.replace("WHICH", "instrumented"));
+    mkdirSync(resolve(copy, ".supercov/node_modules/.authored/src"), { recursive: true });
+    writeFileSync(resolve(copy, ".supercov/node_modules/.authored", file), text.replace("WHICH", "authored"));
+  }
+  writeFileSync(resolve(copy, ".supercov/node_modules/authored-sources.json"), JSON.stringify(Object.keys(written)));
+  writeFileSync(resolve(copy, "test/load.cjs"), `
+    const { readFileSync } = require("node:fs");
+    const required = require("../src/value.cjs");
+    const text = readFileSync(require.resolve("../src/value.cjs"), "utf8");
+    import("../src/value.mjs").then((module) => process.stdout.write(JSON.stringify({ required, text, imported: module.default })));
+  `);
+  const result = run(copy, ["test/load.cjs"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { required: "instrumented", text: "module.exports = 'authored';\n", imported: "instrumented" });
+});
+
 test("a syntax check of a file with an inline map passes with source maps on", t => {
   const { copy } = project(t);
   const map = Buffer.from(JSON.stringify({ version: 3, sources: ["a.js"], names: [], mappings: "AAAA" })).toString("base64");

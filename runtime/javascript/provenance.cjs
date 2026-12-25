@@ -1,3 +1,4 @@
+"use strict";
 const NORMALIZED_KINDS = [
     ["unit", /(^|[/_.-])unit([/_.-]|$)/i],
     ["component", /(^|[/_.-])(component|components|ct)([/_.-]|$)/i],
@@ -51,12 +52,14 @@ function basenameKind(file) {
 }
 // A tag naming a test level says what the test is, as an explicit kind does.
 const KIND_TAGS = new Set(["unit", "component", "integration", "e2e"]);
-// `@word` in a title is a tag, as Playwright reads one: `checkout @e2e`.
-const TITLE_TAG = /(?:^|\s)@([\p{L}\p{N}_][\p{L}\p{N}_:./-]*)/gu;
+// `@word` in a title is a tag, as Playwright reads one: `checkout @e2e`. Made
+// for the first title with an `@`: its classes of letters take V8 a while.
+let titleTag;
+const titleTags = () => titleTag ??= /(?:^|\s)@([\p{L}\p{N}_][\p{L}\p{N}_:./-]*)/gu;
 // The tags a test carries: those its runner names, then any `@word` in its
 // titles, without the `@`, each once. Only text the runner already handed
 // over is read, so a run costs what it did.
-export function testTags(named, titles) {
+function testTags(named, titles) {
     const tags = [];
     const add = (value) => {
         const tag = String(value).trim().replace(/^@/, "");
@@ -68,7 +71,7 @@ export function testTags(named, titles) {
     for (const title of Array.isArray(titles) ? titles : []) {
         if (typeof title !== "string" || !title.includes("@"))
             continue;
-        for (const match of title.matchAll(TITLE_TAG))
+        for (const match of title.matchAll(titleTags()))
             add(match[1]);
     }
     return tags;
@@ -76,10 +79,10 @@ export function testTags(named, titles) {
 // The spec file a Playwright test is in: the one the runner loaded, not the
 // one that called `test(...)`, which is another where a library or a helper of
 // the project's registers tests. A test case (the runner's) or a test info.
-export function specFile(test) {
+function specFile(test) {
     return test._requireFile || test.file || test.location?.file;
 }
-export function inferTestProvenance({ runner, file, project, explicitKind, tags, }) {
+function inferTestProvenance({ runner, file, project, explicitKind, tags, }) {
     const carried = tags ?? [];
     const kindTag = explicitKind?.trim()
         ? undefined
@@ -155,3 +158,5 @@ function inferredProvenance({ runner, file, project, explicitKind, }) {
         source: defaultKind === "unknown" ? "unknown" : "runner-default",
     };
 }
+
+module.exports = { inferTestProvenance, specFile, testTags };

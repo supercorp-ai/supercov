@@ -1,29 +1,7 @@
-import nativeAssert from "node:assert";
-import { createNodeAssertAdapter, setStrictAssertAdapter } from "./nodeAssertAdapter.mjs";
-const adapter = createNodeAssertAdapter(nativeAssert, "node:assert");
-const strictAdapter = createNodeAssertAdapter(nativeAssert.strict, "node:assert/strict");
-setStrictAssertAdapter(adapter, strictAdapter);
-setStrictAssertAdapter(strictAdapter, strictAdapter);
+// `node:assert` for an ES module: the adapter `require` gives is nodeAssert.cjs.
+const own = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)];
+const adapter = own?.part("./nodeAssert.cjs") ?? process.getBuiltinModule("node:module").createRequire(import.meta.url)("./nodeAssert.cjs");
 export default adapter;
-export const Assert = adapter.Assert;
-export const AssertionError = adapter.AssertionError;
-export const CallTracker = adapter.CallTracker;
-export const deepEqual = adapter.deepEqual;
-export const deepStrictEqual = adapter.deepStrictEqual;
-export const doesNotMatch = adapter.doesNotMatch;
-export const doesNotReject = adapter.doesNotReject;
-export const doesNotThrow = adapter.doesNotThrow;
-export const equal = adapter.equal;
-export const fail = adapter.fail;
-export const ifError = adapter.ifError;
-export const match = adapter.match;
-export const notDeepEqual = adapter.notDeepEqual;
-export const notDeepStrictEqual = adapter.notDeepStrictEqual;
-export const notEqual = adapter.notEqual;
-export const notStrictEqual = adapter.notStrictEqual;
-export const ok = adapter.ok;
-export const partialDeepStrictEqual = adapter.partialDeepStrictEqual;
-export const rejects = adapter.rejects;
-export const strict = strictAdapter;
-export const strictEqual = adapter.strictEqual;
-export const throws = adapter.throws;
+export const { Assert, AssertionError, CallTracker, deepEqual, deepStrictEqual, doesNotMatch,
+    doesNotReject, doesNotThrow, equal, fail, ifError, match, notDeepEqual, notDeepStrictEqual,
+    notEqual, notStrictEqual, ok, partialDeepStrictEqual, rejects, strict, strictEqual, throws } = adapter;

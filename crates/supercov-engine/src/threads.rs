@@ -196,7 +196,7 @@ pub(crate) fn parallel_map_up_to<'a, T: Sync, R: Send>(
         .map_or(1, std::num::NonZeroUsize::get)
         .min(items.len())
         .min(limit);
-    if threads <= 1 {
+    if threads <= 1 || crate::fault::on_this_thread() {
         return items.iter().map(work).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);

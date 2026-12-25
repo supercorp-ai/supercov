@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { attemptEvents, writtenEvents } from './fixtures/attempt-events.mjs';
-import { inferTestProvenance } from '../../runtime/javascript/provenance.mjs';
+import { inferTestProvenance } from '../../runtime/javascript/provenance.cjs';
 
 test('async connection ownership, shared HTTP requests and teardown keep exact attempts', t => {
   const directory = mkdtempSync(resolve(tmpdir(), 'supercov-dogfood-runtime-'));
@@ -129,7 +129,7 @@ test('node:test keeps a local attempt inline and reads a shared journal in order
     else process.env.SUPERCOV_SERVER_EVIDENCE_ROOT = previous;
   });
   const runtime = await import('../../runtime/javascript/runtime.mjs');
-  const { readScopedServerEvidence, runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const { readScopedServerEvidence, runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.cjs');
   const scope = runnerExecutionScope({ runner: 'node:test', name: 'journal' });
   const flush = id => {
     runtime.beginBufferedServerEvidence(scope);
@@ -137,7 +137,7 @@ test('node:test keeps a local attempt inline and reads a shared journal in order
     return runtime.flushBufferedServerEvidence(scope, true);
   };
   const id = 'a "quoted" id}\nwith a newline';
-  const { serverEvidencePath } = await import('../../runtime/javascript/transport.mjs');
+  const { serverEvidencePath } = await import('../../runtime/javascript/transport.cjs');
   const path = serverEvidencePath(scope);
   const flushed = flush(id);
   assert.equal(flushed.scope, scope);
@@ -167,7 +167,7 @@ test('node:test keeps a local attempt inline and reads a shared journal in order
 
 test('buffered events keep their first position when an earlier assertion resumes', async () => {
   const runtime = await import('../../runtime/javascript/runtime.mjs');
-  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.mjs');
+  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.cjs');
   const scope = runnerExecutionScope({ runner: 'node:test', name: 'resumed assertion' });
   const phase = (phaseId, fn) => runtime.withCoverageCarrier({ version: 1, scope, phaseId }, fn);
   const decide = value => {

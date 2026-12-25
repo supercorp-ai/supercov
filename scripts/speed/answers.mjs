@@ -179,9 +179,10 @@ for (const { text } of entries)
     names.set(match[2], `KEY(${match[1]})`);
   }
 // A node:test attempt is its test's key, its retry and the process's random
-// token (`<key>-<retry>-<token>`): named by its key and retry.
+// token (`<key>-<retry>-<token>`): named by its key and retry. For a while
+// builds of main wrote its random half without the leading zeros.
 for (const { path, text } of entries)
-  for (const match of `${path}\n${text}`.matchAll(/\b([0-9a-f]{24})-(\d+)-([0-9a-z]{11})\b/g))
+  for (const match of `${path}\n${text}`.matchAll(/\b([0-9a-f]{24})-(\d+)-([0-9a-z]{6,11})\b/g))
     if (!names.has(match[0])) names.set(match[0], `ATTEMPT(${match[1]}#${match[2]})`);
 const workspace = /\/\.supercov\/workspaces\/[^"\s]*/g;
 

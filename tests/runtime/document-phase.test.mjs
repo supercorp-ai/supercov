@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COVERAGE_DOCUMENT_PHASE_COOKIE, COVERAGE_DOCUMENT_PHASE_SITE_COOKIE, startDocumentInPhase } from "../../runtime/javascript/transport.mjs";
+import { COVERAGE_DOCUMENT_PHASE_COOKIE, COVERAGE_DOCUMENT_PHASE_SITE_COOKIE, startDocumentInPhase } from "../../runtime/javascript/transport.cjs";
 
 // What a document runs first: the phase it starts in comes from its cookies.
 function start(cookie, attemptId = "attempt-1") {

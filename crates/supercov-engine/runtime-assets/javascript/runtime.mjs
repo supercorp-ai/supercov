@@ -222,12 +222,18 @@ function vectorKey(vector) {
   }
   return key + (vector.outcome ? ":T" : ":F");
 }
-function getFs() {
+// One of Node's own modules, where this is Node. Before 20.16 and 22.3 it has
+// no `process.getBuiltinModule`, and Supercov's preload has one for it
+// (processStart.cjs): without, a run there recorded no coverage at all.
+function nodeModule(id) {
   if (isBrowser || typeof process === "undefined")
     return void 0;
+  const get = process.getBuiltinModule || process[Symbol.for("supercov.builtin")];
+  return get ? get(id) : void 0;
+}
+function getFs() {
   try {
-    const getBuiltinModule = process.getBuiltinModule;
-    return getBuiltinModule == null ? void 0 : getBuiltinModule("node:fs");
+    return nodeModule("node:fs");
   } catch (e) {
     return void 0;
   }
@@ -349,8 +355,7 @@ function createServerPhaseStorage() {
   if (isBrowser || typeof process === "undefined")
     return void 0;
   try {
-    const getBuiltinModule = process.getBuiltinModule;
-    const AsyncLocalStorage = (_a8 = getBuiltinModule == null ? void 0 : getBuiltinModule("node:async_hooks")) == null ? void 0 : _a8.AsyncLocalStorage;
+    const AsyncLocalStorage = (_a8 = nodeModule("node:async_hooks")) == null ? void 0 : _a8.AsyncLocalStorage;
     return AsyncLocalStorage ? new AsyncLocalStorage() : void 0;
   } catch (e) {
     return void 0;
@@ -553,8 +558,7 @@ function installProbeV2AsyncHook() {
   if (isBrowser || state.probeV2HookInstalled || typeof process === "undefined")
     return;
   try {
-    const getBuiltinModule = process.getBuiltinModule;
-    const hooks = getBuiltinModule == null ? void 0 : getBuiltinModule("node:async_hooks");
+    const hooks = nodeModule("node:async_hooks");
     const createHook = hooks == null ? void 0 : hooks.createHook;
     // Bun makes a hook, says on stderr that it will never call it, and never
     // does. It need not be asked.
@@ -1259,8 +1263,7 @@ function backgroundWriterToken(clone) {
   if (!clone && !process.env["SUPERCOV_EXECUTION_LOG_SHARD"])
     return Math.floor(systemRandom() * 4294967296).toString(16);
   try {
-    const getBuiltinModule = process.getBuiltinModule;
-    const crypto = getBuiltinModule == null ? void 0 : getBuiltinModule("node:crypto");
+    const crypto = nodeModule("node:crypto");
     if (crypto)
       return crypto.randomBytes(4).toString("hex");
   } catch (e) {
@@ -2021,7 +2024,7 @@ function finishAssertionPhase(phase, error) {
     phase.error = error instanceof Error ? error.message : String(error);
 }
 
-const INSTRUMENTATION_FRAME = /[\\/]\.supercov[\\/](?:node_modules[\\/])?(?:playwright|nodeTest|vitest|runtime|launchSupervisor|nodeAssert|nodeAssertStrict|nodeAssertAdapter|register|resolve-loader)\.(?:js|mjs)(?::|\))/u;
+const INSTRUMENTATION_FRAME = /[\\/]\.supercov[\\/](?:node_modules[\\/])?(?:playwright|nodeTest|vitest|runtime|launchSupervisor|nodeAssert|nodeAssertStrict|nodeAssertAdapter|register|processStart|moduleHooks)\.[cm]?js(?::|\))/u;
 // A lexical wrapper runs the assertion in a function of its own, so its
 // stack had two frames where the author wrote one: the function Supercov
 // added, at the assertion, and below the runtime's frames the function the
@@ -2357,14 +2360,23 @@ function keepPromisifiedShape(original, wrapper) {
   return wrapper;
 }
 function installServerChildPropagation() {
-  var _a8;
   if (isBrowser || runtimeGlobal.__SUPERCOV_CHILD_PATCHED__ || typeof process === "undefined")
     return;
-  const getBuiltinModule = process.getBuiltinModule;
-  const child = getBuiltinModule == null ? void 0 : getBuiltinModule("node:child_process");
-  if (!child)
-    return;
-  const mutableChild = child;
+  // The preload changes a built-in module when the program first asks for it
+  // (processStart.cjs).
+  const onBuiltin = process[Symbol.for("supercov.onBuiltin")];
+  if (onBuiltin)
+    onBuiltin("child_process", propagateToChildren);
+  else {
+    const child = nodeModule("node:child_process");
+    if (!child)
+      return;
+    propagateToChildren(child);
+    nodeModule("node:module").syncBuiltinESMExports();
+  }
+  runtimeGlobal.__SUPERCOV_CHILD_PATCHED__ = true;
+}
+function propagateToChildren(child) {
   // (file, args?, options?, callback?): options follow an argument list, or an
   // explicit null or undefined in its place. exec itself calls execFile as
   // (file, options, callback), and that object is the options, not a list.
@@ -2382,10 +2394,10 @@ function installServerChildPropagation() {
     "spawn",
     "spawnSync"
   ]) {
-    const original = mutableChild[method];
+    const original = child[method];
     if (typeof original !== "function")
       continue;
-    mutableChild[method] = keepPromisifiedShape(original, function(...args) {
+    child[method] = keepPromisifiedShape(original, function(...args) {
       var _a9;
       const index = optionIndex(method, args);
       const existing = args[index] && typeof args[index] === "object" ? args[index] : {};
@@ -2403,9 +2415,6 @@ function installServerChildPropagation() {
       return Reflect.apply(original, child, scoped);
     });
   }
-  const moduleBuiltin = getBuiltinModule == null ? void 0 : getBuiltinModule("node:module");
-  (_a8 = moduleBuiltin == null ? void 0 : moduleBuiltin.syncBuiltinESMExports) == null ? void 0 : _a8.call(moduleBuiltin);
-  runtimeGlobal.__SUPERCOV_CHILD_PATCHED__ = true;
 }
 installServerChildPropagation();
 /**
@@ -2545,10 +2554,10 @@ function noteSupport(scope) {
     }
   }
   try {
-    const moduleBuiltin = typeof process.getBuiltinModule === "function" ? process.getBuiltinModule("node:module") : void 0;
+    const moduleBuiltin = nodeModule("node:module");
     const cache = moduleBuiltin && moduleBuiltin._cache;
     const root = process.env.SUPERCOV_PROJECT_ROOT;
-    // The in-thread module hooks count every load (resolve-loader.mjs): a
+    // The in-thread module hooks count every load (moduleHooks.cjs): a
     // cache nothing was loaded into since the last request holds nothing
     // new. Listing a Next server's thousands of keys on every request was
     // the most of its time any of Supercov's code took. Without the count
@@ -2580,21 +2589,19 @@ function noteSupport(scope) {
 }
 function installNodeRequestPropagation() {
   if (isBrowser || patchedEmitterInstances.has(runtimeInstance) || typeof process === "undefined") return;
-  const getBuiltin = process.getBuiltinModule;
-  if (typeof getBuiltin !== "function") return;
-  const events = getBuiltin("node:events");
+  const events = nodeModule("node:events");
   const EventEmitter = events && events.EventEmitter;
   // Install both hooks before application code loads, but only initialize
   // the HTTP and TLS stacks in workers that actually emit requests.
   let Server, SecureServer;
   const isServer = (emitter) => {
     if (!Server) {
-      const module = getBuiltin("node:http");
+      const module = nodeModule("node:http");
       Server = module && module.Server;
     }
     if (Server && emitter instanceof Server) return true;
     if (!SecureServer) {
-      const module = getBuiltin("node:https");
+      const module = nodeModule("node:https");
       SecureServer = module && module.Server;
     }
     return SecureServer && emitter instanceof SecureServer;
@@ -2640,7 +2647,7 @@ function installNodeRequestPropagation() {
   // the request's events -- a page rendered as the response went out --
   // was credited to no test. Nothing hides this channel.
   try {
-    const channels = getBuiltin("node:diagnostics_channel");
+    const channels = nodeModule("node:diagnostics_channel");
     if (channels && typeof channels.subscribe === "function")
       channels.subscribe("http.server.request.start", (message) => {
         if (message && message.request)

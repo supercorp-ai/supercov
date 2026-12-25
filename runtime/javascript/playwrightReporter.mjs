@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { inferTestProvenance, specFile, testTags } from "./provenance.mjs";
-import { appendJsonLineDurableSync, appendJsonLineSync, ownCrypto } from "./atomic.mjs";
+import { inferTestProvenance, specFile, testTags } from "./provenance.cjs";
+import { appendJsonLineDurableSync, appendJsonLineSync, ownCrypto } from "./atomic.cjs";
 // Before a test can replace one of its functions.
 ownCrypto();
 const GENERATED_EVIDENCE_DIRECTORY = "__SUPERCOV_EVIDENCE_DIRECTORY__";

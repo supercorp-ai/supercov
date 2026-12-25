@@ -1,7 +1,7 @@
 "use strict";
 // V8's coverage files read through the instrumented copies they cover,
 // loaded only where a process wrote some (v8CoverageHook.cjs,
-// launchSupervisor.mjs, and the run once its command is done).
+// launchSupervisor.cjs, and the run once its command is done).
 const { readdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
 const { dirname, join, relative, resolve } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");

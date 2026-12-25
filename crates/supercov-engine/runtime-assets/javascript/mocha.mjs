@@ -10,10 +10,10 @@
 import { realpathSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { appendEvidenceRecord } from "./atomic.mjs";
-import { inferTestProvenance, testTags } from "./provenance.mjs";
-import { runnerExecutionScope, runnerTestId } from "./runnerEvidence.mjs";
-import { strongJob } from "./strongJob.mjs";
+import { appendEvidenceRecord } from "./atomic.cjs";
+import { inferTestProvenance, testTags } from "./provenance.cjs";
+import { runnerExecutionScope, runnerTestId } from "./runnerEvidence.cjs";
+import { strongJob } from "./strongJob.cjs";
 
 const SETUP_HOOK = /^"(?:before|after) all" hook/;
 

@@ -1,6 +1,8 @@
-import { withNodeAssertionPhase } from "./runtime.mjs";
-import { relative, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+"use strict";
+const loose = require("node:assert");
+const { relative, sep } = require("node:path");
+const { fileURLToPath } = require("node:url");
+const { withNodeAssertionPhase } = require("./runtime.mjs");
 const ASSERTION_METHODS = new Set([
     "deepEqual",
     "deepStrictEqual",
@@ -23,7 +25,7 @@ const ASSERTION_METHODS = new Set([
 ]);
 function assertionSource(boundary) {
     // Omit our own frames by function identity, not basename: a user's helper
-    // may itself be called runtime.mjs or nodeAssertAdapter.mjs. Never search
+    // may itself be called runtime.mjs or nodeAssertAdapter.cjs. Never search
     // deeper for a plausible-looking caller when the immediate frame is opaque.
     // A loader may have transformed this file without composing source maps.
     // Qualify stack coordinates so they cannot masquerade as the original
@@ -51,12 +53,43 @@ function assertionSource(boundary) {
         return undefined;
     }
 }
-function wrapAssertion(original, operation) {
+function wrapAssertion(original, operation, run = Reflect.apply) {
     return new Proxy(original, {
         apply: function assertionApply(target, thisArgument, argumentsList) {
-            return withNodeAssertionPhase(operation, () => assertionSource(assertionApply), () => Reflect.apply(target, thisArgument, argumentsList));
+            return withNodeAssertionPhase(operation, () => assertionSource(assertionApply), () => run(target, thisArgument, argumentsList));
         },
     });
+}
+// `assert.match` and `assert.doesNotMatch` run one function of Node's, as
+// `rejects` and `throws` do, and before the `Assert` class (22.19, 24.6) that
+// tells them apart by the function on `assert` itself, which is the adapter's
+// here: every `match` was judged as a `doesNotMatch`, and a missing rejection
+// reported as a missing exception. `match` finds Node's own there while it
+// runs; the others wait for a promise, so what they report is corrected.
+const byIdentity = loose.Assert ? {} : {
+    match(target, thisArgument, argumentsList) {
+        const adapted = Reflect.getOwnPropertyDescriptor(loose, "match");
+        Reflect.defineProperty(loose, "match", { ...adapted, value: target });
+        try {
+            return Reflect.apply(target, thisArgument, argumentsList);
+        }
+        finally {
+            Reflect.defineProperty(loose, "match", adapted);
+        }
+    },
+    rejects: ofRejection,
+    doesNotReject: ofRejection,
+};
+async function ofRejection(target, thisArgument, argumentsList) {
+    try {
+        return await Reflect.apply(target, thisArgument, argumentsList);
+    }
+    catch (error) {
+        if (error instanceof loose.AssertionError && error.operator === target.name)
+            for (const text of ["stack", "message"])
+                error[text] = error[text].replace(/(?<=Missing expected |Got unwanted )exception/, "rejection");
+        throw error;
+    }
 }
 function wrapAssertInstance(instance, operation) {
     const cache = new Map();
@@ -81,7 +114,7 @@ function wrappedAssertConstructor(original, operation) {
         },
     });
 }
-export function createNodeAssertAdapter(native, moduleName) {
+function createNodeAssertAdapter(native, moduleName) {
     const adapter = wrapAssertion(native, `${moduleName}.ok`);
     const nativeRecord = native;
     for (const property of Reflect.ownKeys(nativeRecord)) {
@@ -92,7 +125,7 @@ export function createNodeAssertAdapter(native, moduleName) {
             continue;
         let value = descriptor.value;
         if (typeof value === "function" && ASSERTION_METHODS.has(String(property)))
-            value = wrapAssertion(value, `${moduleName}.${String(property)}`);
+            value = wrapAssertion(value, `${moduleName}.${String(property)}`, byIdentity[property]);
         else if (property === "Assert" && typeof value === "function")
             value = wrappedAssertConstructor(value, `${moduleName}.Assert`);
         try {
@@ -107,7 +140,7 @@ export function createNodeAssertAdapter(native, moduleName) {
     }
     return adapter;
 }
-export function setStrictAssertAdapter(adapter, strict) {
+function setStrictAssertAdapter(adapter, strict) {
     Reflect.defineProperty(adapter, "strict", {
         configurable: true,
         enumerable: true,
@@ -115,3 +148,5 @@ export function setStrictAssertAdapter(adapter, strict) {
         writable: true,
     });
 }
+
+module.exports = { createNodeAssertAdapter, setStrictAssertAdapter };

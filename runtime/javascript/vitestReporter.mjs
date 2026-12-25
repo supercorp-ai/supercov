@@ -3,8 +3,8 @@ import { createRequire } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { inferTestProvenance, testTags } from "./provenance.mjs";
-import { appendEvidenceRecord, writeFileWhole, ownCrypto } from "./atomic.mjs";
+import { inferTestProvenance, testTags } from "./provenance.cjs";
+import { appendEvidenceRecord, writeFileWhole, ownCrypto } from "./atomic.cjs";
 // Before a test can replace one of its functions.
 ownCrypto();
 function sourcePath(moduleId) {
