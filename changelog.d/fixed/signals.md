@@ -1,0 +1,1 @@
+- JavaScript: Supercov no longer adds listeners for `SIGTERM`, `SIGINT` and `SIGHUP` to the processes it measures. A program that uses `signal-exit` (execa, ora, write-file-atomic) did not end when a test stopped it, a script that never ends could not be stopped by a time limit, and a test that counted listeners or emitted a signal saw one more than in a plain run.
