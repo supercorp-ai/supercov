@@ -188,7 +188,6 @@ function registeredIn(sites) {
     }
     return { place: found && placeOf(found), only: files === 1 ? file : undefined };
 }
-const NODE_TEST_ADAPTER = `${OWN_DIRECTORY}nodeTest.cjs`;
 // Whether these two frames, or one where a call has no more, tell all there
 // is: the second is Node loading the first's file, or the node:test adapter
 // calling a suite or a test of the first's file, which `within` says no other
@@ -198,7 +197,8 @@ function tellsAll([caller, next], within) {
         return false;
     if (next === undefined || isLoader(next))
         return true;
-    return within !== undefined && next.getFileName() === NODE_TEST_ADAPTER && projectFileOf(caller) === within;
+    return within !== undefined && next.getFunctionName() === "callBody" &&
+        String(next.getFileName()).startsWith(OWN_DIRECTORY) && projectFileOf(caller) === within;
 }
 /**
  * Where a test is registered: `caller`, what called the runner, and `test`,

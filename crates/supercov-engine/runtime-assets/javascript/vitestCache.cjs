@@ -4,7 +4,7 @@
 const Module = require("node:module");
 const { resolve } = require("node:path");
 const vm = require("node:vm");
-const { fileMode, files, makeDirectory, ownCrypto, part } = require("./processStart.cjs");
+const { fileMode, files, makeDirectory, own, ownCrypto, part } = require("./processStart.cjs");
 const { existsSync, readFileSync, renameSync, writeFileSync } = files;
 
 // Compiled code for instrumented modules, kept for the rest of the run.
@@ -77,9 +77,11 @@ function installCompileCache(directory, strong = false) {
 /**
  * Writes the code of each module compiled since the last save without cached
  * data: what V8 holds of it now, the functions run so far included. A file
- * another worker wrote meanwhile is replaced whole, never torn.
+ * another worker wrote meanwhile is replaced whole, never torn. Supercov's own
+ * is written with them.
  */
 function saveCompileCache() {
+    own?.keep();
     const state = vm.runInThisContext[STATE];
     if (!state || state.unsaved.length === 0)
         return;

@@ -8,12 +8,15 @@
 // loading the test files, before/after all hooks -- is written as setup. It
 // computes no coverage.
 import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { appendEvidenceRecord } from "./atomic.cjs";
-import { inferTestProvenance, testTags } from "./provenance.cjs";
-import { runnerExecutionScope, runnerTestId } from "./runnerEvidence.cjs";
-import { strongJob } from "./strongJob.cjs";
+// Supercov's own files as this process has them, past Node's loader.
+const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
+const { appendEvidenceRecord } = part("./atomic.cjs");
+const { inferTestProvenance, testTags } = part("./provenance.cjs");
+const { runnerExecutionScope, runnerTestId } = part("./runnerEvidence.cjs");
+const { strongJob } = part("./strongJob.cjs");
 
 const SETUP_HOOK = /^"(?:before|after) all" hook/;
 

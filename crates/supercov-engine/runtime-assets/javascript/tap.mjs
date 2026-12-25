@@ -12,9 +12,11 @@ import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { activateCoverageScope, beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, } from "./runtime.mjs";
-import { runnerExecutionScope, writeRunnerEvidence } from "./runnerEvidence.cjs";
-import { strongJob } from "./strongJob.cjs";
+// Supercov's own files as this process has them, past Node's loader.
+const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
+const { activateCoverageScope, beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier } = part("./runtime.mjs");
+const { runnerExecutionScope, writeRunnerEvidence } = part("./runnerEvidence.cjs");
+const { strongJob } = part("./strongJob.cjs");
 
 // The classes that make subtests in the project's tap.
 async function subtestClasses() {

@@ -2,16 +2,25 @@ import { readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { setImmediate } from "node:timers";
 import { fileURLToPath } from "node:url";
-import { inferTestProvenance, testTags } from "./provenance.cjs";
-import { appendEvidenceRecord, writeFileWhole, ownCrypto } from "./atomic.cjs";
+// Supercov's own files as this process has them, past Node's loader.
+const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
+const { inferTestProvenance, testTags } = part("./provenance.cjs");
+const { appendEvidenceRecords, writeFileWhole, ownCrypto } = part("./atomic.cjs");
 // Before a test can replace one of its functions.
 ownCrypto();
+let lastModule = {};
 function sourcePath(moduleId) {
-    const absolute = moduleId.startsWith("file:")
-        ? fileURLToPath(moduleId)
-        : moduleId;
-    return relative(process.cwd(), absolute).split(sep).join("/");
+    // Vitest tells of one test after another of a module.
+    const directory = process.cwd();
+    if (moduleId !== lastModule.moduleId || directory !== lastModule.directory) {
+        const absolute = moduleId.startsWith("file:")
+            ? fileURLToPath(moduleId)
+            : moduleId;
+        lastModule = { moduleId, directory, path: relative(directory, absolute).split(sep).join("/") };
+    }
+    return lastModule.path;
 }
 function rawAttemptStatus(state, expectedFailure) {
     if (!expectedFailure)
@@ -96,8 +105,31 @@ function v8ThroughCopies(vitest) {
 /** Records final runner outcomes, including tests that never execute hooks. */
 export default class SupercovVitestReporter {
     reportedAttempts = new Set();
+    // A worker tells of many tests in one message, and Vitest's own process
+    // reads them one after another while its workers wait for it: what it
+    // says of each is written once they are read.
+    waiting = [];
     constructor(configureProjects) {
         this.configureProjects = configureProjects;
+        process.once("exit", () => this.write());
+    }
+    record(evidenceDirectory, payload) {
+        const directory = resolve(process.cwd(), evidenceDirectory);
+        if (this.waiting.length > 0 && this.directory !== directory)
+            this.write();
+        this.directory = directory;
+        if (this.waiting.push(payload) === 1)
+            setImmediate(() => this.write());
+        if (process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1")
+            this.write();
+    }
+    write() {
+        const waiting = this.waiting.splice(0);
+        if (waiting.length > 0)
+            appendEvidenceRecords(this.directory, "vitest-status", waiting);
+    }
+    onTestRunEnd() {
+        this.write();
     }
     onTestModuleEnd() {
         this.viteFiles?.publish();
@@ -145,7 +177,7 @@ export default class SupercovVitestReporter {
             server: [],
         };
         this.reportedAttempts.add(`${testCase.id}:${retry}`);
-        appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), "vitest-status", payload);
+        this.record(evidenceDirectory, payload);
     }
     /** Vitest 2 compatibility; Vitest 3+ uses onTestCaseResult above. */
     onFinished(files = []) {
@@ -191,13 +223,14 @@ export default class SupercovVitestReporter {
                     browser: [],
                     server: [],
                 };
-                appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), "vitest-status", payload);
+                this.record(evidenceDirectory, payload);
             }
             for (const child of task.tasks ?? [])
                 visit(child, file);
         };
         for (const file of files)
             visit(file, file);
+        this.write();
     }
 }
 

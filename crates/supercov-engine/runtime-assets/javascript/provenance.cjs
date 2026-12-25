@@ -107,7 +107,14 @@ function inferTestProvenance({ runner, file, project, explicitKind, tags, }) {
         : inferredProvenance({ runner, file, project, explicitKind });
     return carried.length > 0 ? { ...provenance, tags: carried } : provenance;
 }
-function inferredProvenance({ runner, file, project, explicitKind, }) {
+// Told of one test after another of a file.
+let last;
+function inferredProvenance(test) {
+    if (last === undefined || ["runner", "file", "project", "explicitKind"].some((name) => test[name] !== last.test[name]))
+        last = { test, provenance: provenanceOf(test) };
+    return last.provenance;
+}
+function provenanceOf({ runner, file, project, explicitKind, }) {
     if (explicitKind?.trim()) {
         return {
             runner,

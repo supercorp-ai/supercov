@@ -6,7 +6,7 @@
 // register.mjs before the CLI parses argv; Bun loads no Node preload, so its
 // adapter does instead.
 const { dirname, resolve } = require("node:path");
-const { files, installRuntime } = require("./processStart.cjs");
+const { files, installRuntime, modules } = require("./processStart.cjs");
 const { readFileSync, realpathSync } = files;
 
 /**
@@ -138,21 +138,21 @@ async function adaptRunnerEntry(entrypoint) {
     const isMochaEntrypoint = /\/node_modules\/(?:\.bin\/_?mocha|mocha\/(?:bin\/_?mocha(?:\.js)?|lib\/cli\/cli\.js|lib\/nodejs\/worker\.c?js))$/.test(entrypoint);
     if (isMochaEntrypoint && process.env.SUPERCOV_EVIDENCE_DIR) {
         installRuntime();
-        const { adaptMocha } = await import("./mocha.mjs");
+        const { adaptMocha } = await modules.import("./mocha.mjs");
         await adaptMocha(entrypoint);
     }
     // An AVA worker, a thread or a child process, runs one test file through
     // AVA's Runner, which the adapter patches before the worker loads it.
     if (/\/node_modules\/ava\/lib\/worker\/base\.js$/.test(entrypoint) && process.env.SUPERCOV_EVIDENCE_DIR) {
         installRuntime();
-        const { adaptAva } = await import("./ava.mjs");
+        const { adaptAva } = await modules.import("./ava.mjs");
         await adaptAva(entrypoint);
     }
     // The tap CLI runs each test file as a process of its own, marked with
     // TAP_CHILD_ID; the adapter patches tap's TestBase before the file loads it.
     if (process.env.TAP_CHILD_ID && process.env.SUPERCOV_EVIDENCE_DIR && entrypoint) {
         installRuntime();
-        const { adaptTap } = await import("./tap.mjs");
+        const { adaptTap } = await modules.import("./tap.mjs");
         await adaptTap(entrypoint);
     }
 }

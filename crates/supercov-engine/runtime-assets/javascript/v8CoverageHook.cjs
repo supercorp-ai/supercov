@@ -1,10 +1,19 @@
 "use strict";
-// A child that writes V8's coverage has its files read through the
-// instrumented copies when it exits (v8Coverage.cjs), before its parent reads
-// them: c8 when its child exits, Node's test runner after its last test. A
-// preload of its own (`--require`): Node's test runner loads no `--import`
-// preload in its own process. The reader loads where a child wrote V8's coverage.
-const { resolve } = require("node:path");
+// What Node loads first in every process of a measured command (`--require`),
+// and what loads the rest of Supercov there (processStart.cjs).
+//
+// V8 compiles a function when it is first called, so in a suite of hundreds
+// of short processes it compiled the same few hundred functions of Supercov's
+// in each. It can give what it has compiled of a script, the functions that
+// ran among them, for another process to start from. Node's compile cache
+// keeps a file's code as it is before the file runs, without them. So the
+// files that processes load are one script too, own.cjs, and its code is kept
+// beside Node's cache for the rest of the run and for the runs after it.
+const { closeSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } = require("node:fs");
+const Module = require("node:module");
+const { resolve, sep } = require("node:path");
+const { Script } = require("node:vm");
+const { createCachedData, runInThisContext } = Script.prototype;
 // A worker thread cannot change its directory, and Node marks the function
 // there. `node:worker_threads` would say too, at the cost of loading it.
 const inWorkerThread = () => process.chdir.disabled === true;
@@ -22,90 +31,131 @@ function enableNodeCompileCache(directory) {
     if (process.env.NODE_V8_COVERAGE || process.execArgv.includes("--experimental-test-coverage") ||
         process.env.NODE_OPTIONS?.split(/\s+/).includes("--experimental-test-coverage"))
         return;
-    const Module = require("node:module");
     if (typeof Module.enableCompileCache !== "function")
         return;
-    // npm and npx load hundreds of modules once and run no project code.
-    // Their children load this hook independently.
-    try {
-        if (/[\\/]npm[\\/]bin[\\/]np[mx]-cli\.js$/.test(require("node:fs").realpathSync(process.argv[1] ?? "")))
-            return;
-    }
-    catch {
-        // An eval or stdin script may have no entry file.
-    }
     // A container can use a different user and module paths. Its code
     // stays in this run's scratch space, separate from the host cache.
     Module.enableCompileCache(resolve(directory, process.env.SUPERCOV_CONTAINER === "1" ? "container-node" : "node"));
+    // Node keeps the code of each version, with each set of V8's flags, apart.
+    return Module.getCompileCacheDir();
 }
-enableNodeCompileCache(process.env.SUPERCOV_COMPILE_CACHE);
-const { builtin, onBuiltin, start } = require("./processStart.cjs");
-start();
-
-// NODE_TEST_CONTEXT alone is inherited by commands a test launches.
-// Only the isolated child Node launched for this file owns its background work.
-if (process.env.SUPERCOV_NODE_TEST_PARENT) {
-    if (process.env.SUPERCOV_NODE_TEST_PARENT === String(process.ppid))
-        process[Symbol.for("supercov.nodeTestEntry")] = process.argv[1];
-    delete process.env.SUPERCOV_NODE_TEST_PARENT;
+// npm and npx load hundreds of modules, none of them a project's, and keep
+// the code of those themselves. Their children load this hook independently.
+function isNpm() {
+    try {
+        return /(?:^|[\\/])np[mx](?:-cli\.js)?$/.test(process.argv[1]) &&
+            /[\\/]npm[\\/]bin[\\/]np[mx]-cli\.js$/.test(realpathSync(process.argv[1]));
+    }
+    catch {
+        // A name that is no file's.
+        return false;
+    }
 }
-// Node 24 and 25 copy NODE_OPTIONS onto test workers' command lines. The
-// worker already inherits our preloads through its environment. A second
-// copy in execArgv changes programs that inspect or forward Node's flags.
-function keepWorkerArguments(options) {
-    const inherited = options.envPairs.findLast(pair => pair.startsWith("NODE_OPTIONS="));
-    // Match the trio written by own_node_options. The import is a URL,
-    // the require a path quoted when it contains spaces.
-    const own = /--enable-source-maps (--import=file:\S+\/\.supercov\/node_modules\/register\.mjs) --require=("(?:\\.|[^"\\])*v8CoverageHook\.cjs"|\S+v8CoverageHook\.cjs)/.exec(inherited);
-    if (!own || !options.args.includes(own[1]))
-        return;
-    const path = own[2].startsWith('"') ? own[2].slice(1, -1).replace(/\\(.)/g, "$1") : own[2];
-    const hook = "--require=" + path;
-    if (!options.args.includes(hook))
-        return;
-    const user = inherited.slice("NODE_OPTIONS=".length, own.index) + inherited.slice(own.index + own[0].length);
-    const maps = /(?:^|\s)"?--enable[-_]source[-_]maps\b/.test(user) ||
-        process.execArgv.some(arg => /^--enable[-_]source[-_]maps\b/.test(arg));
-    options.args = options.args.filter(arg => arg !== own[1] && arg !== hook && (maps || arg !== "--enable-source-maps"));
+// Processes of one kind run much the same of Supercov: a runner's worker, a
+// program some test started, that of a test file under `node --test`, and any
+// other. A worker may have the settings of a program too.
+function kindOfProcess() {
+    if (/[\\/]node_modules[\\/].*[\\/](?:entry|workers?)[\\/]/.test(process.argv[1]))
+        return "worker";
+    if (process.env.SUPERCOV_CONTEXT !== undefined)
+        return "program";
+    return process.env.NODE_TEST_CONTEXT !== undefined ? "test" : "main";
 }
-const PATCHED = Symbol.for("supercov.v8CoverageSpawn");
-// Every child starts through `ChildProcess.prototype.spawn`, Node's test
-// runner's too, whose `spawn` was taken before `child_process` was patched
-// here: this listener is the first. The runner asks no one for the module, so
-// its process has it patched now.
-const testRunner = process.execArgv.includes("--test");
-if (!globalThis[PATCHED]) {
-    globalThis[PATCHED] = true;
-    if (testRunner)
-        superviseSpawn(builtin("node:child_process"));
-    else
-        onBuiltin("child_process", superviseSpawn);
-}
-function superviseSpawn(childProcess) {
-    const prototype = childProcess.ChildProcess.prototype;
-    const original = prototype.spawn;
-    const isolated = testRunner && !process.env.NODE_TEST_CONTEXT;
-    const runner = testRunner && process.versions.node.startsWith("22.");
-    prototype.spawn = function supercovSpawn(options) {
-        if (runner && /\.m?ts$/.test(options?.args?.at(-1)) &&
-            options.envPairs?.some(pair => pair.startsWith("NODE_TEST_CONTEXT=")))
-            require("./nodeTypes.cjs").forWorker(options);
-        if (isolated && options?.envPairs?.includes("NODE_TEST_CONTEXT=child-v8")) {
-            keepWorkerArguments(options);
-            options.envPairs.push(`SUPERCOV_NODE_TEST_PARENT=${process.pid}`);
+// How many processes of a kind add what they ran that those before did not.
+const GENERATIONS = 3;
+// A kept file begins with whose code it is and how many processes added to
+// it. V8 reads the code where it is only from an address it can align to.
+const HEAD = 72;
+/**
+ * Supercov's files as functions of one script, by name: what Node makes of a
+ * CommonJS file. Undefined where there is no such script or no place to keep
+ * its code; each file is then compiled as it loads.
+ */
+function ownFiles(directory, ofRun) {
+    const file = `${__dirname}${sep}own.cjs`;
+    let text;
+    try {
+        text = readFileSync(file, "utf8");
+    }
+    catch {
+        return undefined;
+    }
+    // V8 tells one text from another by its length alone, so the first line
+    // has a digest of the rest. With it is the run's collector, which is no
+    // part of the code.
+    const [identity, instance] = text.slice(2, text.indexOf("*/")).split(" ");
+    const kind = kindOfProcess();
+    const kept = `${directory}${sep}supercov-${kind}`;
+    let generation = 0;
+    let cachedData;
+    try {
+        const code = readFileSync(kept);
+        if (code.latin1Slice(0, 64) === identity) {
+            generation = code[64];
+            cachedData = code.subarray(HEAD);
         }
-        const launched = Reflect.apply(original, this, arguments);
-        const pair = Array.isArray(options?.envPairs)
-            ? options.envPairs.findLast((entry) => typeof entry === "string" && entry.startsWith("NODE_V8_COVERAGE="))?.slice("NODE_V8_COVERAGE=".length)
-            : process.env.NODE_V8_COVERAGE;
-        if (pair) {
-            const directory = resolve(typeof options?.cwd === "string" ? options.cwd : process.cwd(), pair);
-            // Node's own test coverage sets NODE_V8_COVERAGE to a directory
-            // of its own and reads it itself.
-            const forNode = [...process.execArgv, ...(process.env.NODE_OPTIONS ?? "").split(/\s+/)].includes("--experimental-test-coverage") &&
-                directory === resolve(process.env.NODE_V8_COVERAGE ?? "");
-            this.once("exit", () => require("./v8Coverage.cjs").rewriteV8Coverage(directory, forNode));
+    }
+    catch {
+        // None is kept yet.
+    }
+    const script = new Script(text, { filename: file, cachedData });
+    if (script.cachedDataRejected)
+        generation = 0;
+    const settled = generation >= GENERATIONS;
+    const write = () => {
+        try {
+            const next = generation + 1;
+            // Of the processes that end with as much, one writes.
+            closeSync(openSync(resolve(ofRun, `supercov-${kind}-${next}`), "wx"));
+            const head = Buffer.alloc(HEAD);
+            head.latin1Write(identity);
+            head[64] = next;
+            // V8 does not look whether the code is whole: what a power cut
+            // left of it would crash each process after it.
+            const partial = `${kept}.${process.pid}`;
+            const descriptor = openSync(partial, "w", 0o600);
+            writeFileSync(descriptor, Buffer.concat([head, Reflect.apply(createCachedData, script, [])]));
+            fsyncSync(descriptor);
+            closeSync(descriptor);
+            renameSync(partial, kept);
         }
-        return launched;
+        catch {
+            // Another process has, or this one may not write.
+        }
+    };
+    return {
+        files: Reflect.apply(runInThisContext, script, []),
+        instance,
+        /** The code with what has run by now: of a worker that a signal will end, without an "exit". */
+        keep() {
+            if (!settled)
+                write();
+        },
+        /** Again after each file that has work of its own at exit: V8 gives what has run by then. */
+        keepAtExit() {
+            if (!settled) {
+                process.removeListener("exit", write);
+                process.once("exit", write);
+            }
+        },
     };
 }
+const npm = isNpm();
+function processStart() {
+    const ofRun = process.env.SUPERCOV_COMPILE_CACHE;
+    const directory = npm ? undefined : enableNodeCompileCache(ofRun);
+    const own = directory === undefined ? undefined : ownFiles(directory, ofRun);
+    if (own === undefined)
+        return require("./processStart.cjs");
+    const file = `${__dirname}${sep}processStart.cjs`;
+    const module = Module._cache[file] = new Module(file);
+    module.filename = file;
+    module.paths = [];
+    module.own = own;
+    Reflect.apply(own.files["./processStart.cjs"], module.exports, [module.exports, require, module, file, __dirname]);
+    module.loaded = true;
+    return module.exports;
+}
+const { part, start } = processStart();
+start(npm);
+part("./childProcesses.cjs");

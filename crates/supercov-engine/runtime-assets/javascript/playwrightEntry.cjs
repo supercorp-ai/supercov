@@ -1,6 +1,7 @@
 "use strict";
 // Playwright's command, and what a CommonJS file of a Playwright process gets
 // for Playwright's own `test`. An ES module gets it in the module hooks.
+const { modules } = require("./processStart.cjs");
 const { takeOperands } = require("./runnerEntry.cjs");
 const projectRoot = process.env.SUPERCOV_PROJECT_ROOT?.replaceAll("\\", "/").replace(/\/$/, "");
 
@@ -22,7 +23,7 @@ async function useGeneratedPlaywrightConfig(generatedPlaywrightConfig) {
     // A strong pass spreads its serial spec files over every invocation of
     // Playwright that names spec files (playwrightStrong.mjs).
     if (process.env.SUPERCOV_STRONG_PLAN) {
-        const strong = await import("./playwrightStrong.mjs");
+        const strong = await modules.import("./playwrightStrong.mjs");
         const spread = strong.spreadSerialFiles(process.argv, projectRoot ?? process.cwd());
         if (spread.length)
             console.log(`[supercov] strong pass: ${spread.length} spec file(s) with a serial describe run in this invocation too, each taking its own mutants of them: ${spread.join(", ")}`);
@@ -34,7 +35,7 @@ async function playwrightWrapper() {
     const target = process.env.SUPERCOV_PLAYWRIGHT_MODULE ?? "@playwright/test";
     const originalPlaywrightConfig = process.env.SUPERCOV_ORIGINAL_PLAYWRIGHT_CONFIG
         ?.replaceAll("\\", "/");
-    const wrapper = await import("./playwright.mjs");
+    const wrapper = await modules.import("./playwright.mjs");
     // A spec transpiled from `import test from "@playwright/test"` reads the
     // module's `default` when it says it is an ES module, and the module
     // itself otherwise: the wrapper's namespace says nothing and is no
