@@ -13,6 +13,7 @@
 // not to change what Supercov measures leaves two runs' files equal byte for
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
 import { allMutants } from './mutant-pages.mjs';
+import { logRecords } from './log-records.mjs';
 import { readArchive } from './archive.mjs';
 import { eventsOfColumns } from '../../runtime/javascript/snapshots.mjs';
 import assert from 'node:assert/strict';
@@ -76,8 +77,9 @@ function* batches(bytes, inline) {
   }
 }
 
-// A compact result can also exceed V8's limit. The writer emits each
-// block separately, starting with its probes. Decode one at a time,
+// Releases up to 5.2.13 wrote a finished test's records as blocks, each with
+// its own probes and phases, which can exceed V8's limit too. The writer emits
+// each separately, starting with its probes: decode one at a time,
 // independently of the Rust reader.
 const compactField = ',"server":{"scope":';
 function* blockBatches(bytes) {
@@ -86,16 +88,32 @@ function* blockBatches(bytes) {
   assert.ok(at > 0);
   yield [{ type: 'inline-values', scope: JSON.parse(bytes.subarray(0, at)) }];
   let start = at + marker.length;
+  const boundary = '},{"probes":[';
   while (start < bytes.length) {
-    const next = bytes.indexOf('},{"probes":[', start);
+    const next = bytes.indexOf(boundary, start);
     const end = next < 0 ? bytes.length : next + 1;
     const { probes, phases, rows } = JSON.parse(bytes.subarray(start, end));
-    yield rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => {
-      assert.ok(probe in probes && phase in phases && Number.isSafeInteger(timestampMs));
-      return { ...probes[probe], timestampMs, ...(phases[phase] === null ? {} : { phaseId: phases[phase] }), scope: 'previous' };
+    yield rows.flatMap(([phase, timestampMs, ids]) => ids.map(id => {
+      assert.ok(id in probes && phase in phases && Number.isSafeInteger(timestampMs));
+      return { ...probes[id], timestampMs, ...(phases[phase] === null ? {} : { phaseId: phases[phase] }), scope: 'previous' };
     }));
     start = end + 1;
   }
+}
+
+// Later ones write a log, whose numbers are far below it.
+function* logBatches({ scope, log }) {
+  yield [{ type: 'inline-values', scope }];
+  for (const record of logRecords(log)) yield [{ ...record, scope: 'previous' }];
+}
+
+// The same of a journal, each record a line of its own as those wrote it.
+function journalText(text) {
+  if (!text.includes('{"log":')) return text;
+  return text.split('\n').filter(Boolean).map((line) => {
+    const { log } = JSON.parse(line);
+    return log ? [...logRecords(log)].map((record) => `${JSON.stringify(record)}\n`).join('') : `${line}\n`;
+  }).join('');
 }
 
 function largeAttempt(parts, inline) {
@@ -129,33 +147,33 @@ function largeEntry(entries, path, bytes) {
     const end = bytes.indexOf(10, start);
     assert.ok(end > start);
     const line = bytes.subarray(start, end);
+    start = end + 1;
     const compact = line.includes(compactField);
-    if (compact && line.length <= 1024 * 1024) {
-      // A small result as the array of events older writers kept.
-      const result = JSON.parse(line.toString());
-      const { scope, blocks } = result.server;
-      const server = [...blockBatches(Buffer.from(`${JSON.stringify(scope)},"blocks":[${blocks.map((block) => JSON.stringify(block)).join(',')}`))].flat();
-      if (server.length <= 16384) {
-        entries.push({ path, text: JSON.stringify({ ...result, server }) });
-        start = end + 1;
-        continue;
-      }
-    }
     if (!compact && line.length <= bufferConstants.MAX_STRING_LENGTH) {
       entries.push({ path, text: line.toString() });
-    } else {
-      const field = compact ? compactField : ',"server":[';
-      const at = line.indexOf(field);
-      const tail = compact ? ']}}' : ']}';
-      assert.ok(at > 0 && line.subarray(-tail.length).toString() === tail);
-      const result = JSON.parse(line.subarray(0, at).toString() + ',"server":[]}');
-      const data = line.subarray(at + field.length, -tail.length);
-      const attempt = largeAttempt(compact ? blockBatches(data) : batches(data, true), true);
-      assert.deepEqual(result.scope, attempt.header.scope);
-      entries.push({ path, text: JSON.stringify(result) });
-      entries.push({ path: `server/attempts/${result.scope.attemptId}.jsonl`, text: JSON.stringify(attempt) });
+      continue;
     }
-    start = end + 1;
+    const field = compact ? compactField : ',"server":[';
+    const at = line.indexOf(field);
+    const tail = compact ? '}}' : ']}';
+    assert.ok(at > 0 && line.subarray(-tail.length).toString() === tail);
+    const result = JSON.parse(line.subarray(0, at).toString() + ',"server":[]}');
+    const data = line.subarray(at + field.length, -tail.length);
+    const records = !compact ? batches(data, true)
+      : data.includes(',"blocks":[') ? blockBatches(data.subarray(0, -1))
+        : logBatches(JSON.parse(`{"scope":${data}}`));
+    // A small result as the array of events older writers kept, and what a
+    // larger one holds beside it.
+    const first = [];
+    for (let part; first.length <= 16384 && !(part = records.next()).done;) for (const event of part.value) first.push(event);
+    if (first.length <= 16384) {
+      entries.push({ path, text: JSON.stringify({ ...result, server: first }) });
+      continue;
+    }
+    const attempt = largeAttempt((function* () { yield first; yield* records; })(), true);
+    assert.deepEqual(result.scope, attempt.header.scope);
+    entries.push({ path, text: JSON.stringify(result) });
+    entries.push({ path: `server/attempts/${result.scope.attemptId}.jsonl`, text: JSON.stringify(attempt) });
   }
 }
 
@@ -164,7 +182,7 @@ function archive() {
   for (const { path, bytes } of readArchive(join(runDir, 'evidence.raw.gz'))) {
     if (bytes.length > bufferConstants.MAX_STRING_LENGTH ||
         (path.endsWith('.mcdc.jsonl') && bytes.includes(compactField))) largeEntry(entries, path, bytes);
-    else entries.push({ path, text: bytes.toString() });
+    else entries.push({ path, text: path.startsWith('server/') ? journalText(bytes.toString()) : bytes.toString() });
   }
   return entries;
 }
@@ -324,19 +342,22 @@ for (const entries of Object.values(answers.evidence)) {
       entry.server = [];
       continue;
     }
-    if (!Array.isArray(entry?.server)) continue;
+    if (!Array.isArray(entry?.server) || entry.server.length === 0 || !entry.scope) continue;
+    const path = scrub(`server/attempts/${entry.scope.attemptId}.jsonl`);
+    const journal = answers.evidence[path] ?? [];
     // A local attempt transports its events once. Expand the two views
     // older writers kept so the comparison checks every record of both,
     // including the scope boundary and any later journal appends.
-    if (entry.server[0]?.type === 'inline-values') {
-      const [header, ...events] = entry.server;
-      header.type = 'values';
-      const path = scrub(`server/attempts/${header.scope.attemptId}.jsonl`);
+    if (entry.server[0].type === 'inline-values') {
+      const [{ scope: owner }, ...events] = entry.server;
+      assert.deepEqual(owner, entry.scope);
       const batch = events.map(({ scope, ...event }) => {
         if (scope !== 'previous') throw new Error('unexpected scope in a local attempt');
         return event;
       });
-      answers.evidence[path] = [header, ...batch, ...(answers.evidence[path] ?? [])];
+      answers.evidence[path] = [{ type: 'values', scope: owner }, ...batch, ...journal];
+      entry.server = [];
+      continue;
     }
     let previous;
     for (const record of entry.server) {
@@ -345,6 +366,19 @@ for (const entries of Object.values(answers.evidence)) {
         record.scope = previous;
       }
       previous = record.scope;
+    }
+    // Where another process had begun the attempt's journal, a result of the
+    // releases up to 5.2.13 held a copy of it. The report joins it now: see
+    // that the copy had nothing of its own, and leave it out.
+    if (entry.server[0].type === 'values') {
+      let current;
+      const held = new Set(journal.map(({ scope = current, ...record }) => {
+        current = scope;
+        return JSON.stringify(scrub({ ...record, scope }));
+      }));
+      for (const record of entry.server)
+        assert.ok(held.has(JSON.stringify(scrub(record))), `${entry.test}: its journal has no ${JSON.stringify(record)}`);
+      entry.server = [];
     }
   }
 }

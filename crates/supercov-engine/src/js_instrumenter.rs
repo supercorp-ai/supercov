@@ -7879,9 +7879,8 @@ impl<'a> VisitMut<'a> for StatementProbeTransformer<'a> {
 /// statement inside JSX, and a sequence expression is not available either --
 /// JSX forbids a bare comma operator, and a container prints its expression
 /// unparenthesised. A call carries the value through instead. It records after
-/// the expression evaluates rather than before, as `optionalSelect` already
-/// does, so an expression that throws is reported unevaluated rather than
-/// covered.
+/// the expression evaluates rather than before, so an expression that throws
+/// is reported unevaluated rather than covered.
 struct RenderedExpressionTransformer<'a> {
     ast: AstBuilder<'a>,
     rendered_value_v2: String,

@@ -52,7 +52,8 @@ fn shape<T: JsonSchema>(generator: &mut SchemaGenerator) -> Value {
 /// gets them.
 fn stored() -> Vec<Stored> {
     use crate::coverage_report::{
-        CoverageManifest, ExecutionTraceEvent, PersistedCoverageModel, RawTestResult, ServerRecord,
+        CoverageManifest, ExecutionTraceEvent, PersistedCoverageModel, RawTestResult,
+        ServerLogLine, ServerRecord,
     };
     use supercov_contracts::{
         COVERAGE_MODEL_SCHEMA_VERSION, EVIDENCE_ARCHIVE_SCHEMA_VERSION, FrontendRunDeclaration,
@@ -117,6 +118,12 @@ fn stored() -> Vec<Stored> {
             version: evidence,
             shape: shape::<ServerRecord>,
             read_only: false,
+        },
+        Stored {
+            file: "evidence.raw.gz: each line of server/**/*.jsonl that holds a log",
+            version: evidence,
+            shape: shape::<ServerLogLine>,
+            read_only: true,
         },
         Stored {
             file: "evidence.raw.gz: each line of execution.*.jsonl",

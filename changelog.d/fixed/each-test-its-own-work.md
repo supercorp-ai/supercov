@@ -1,0 +1,2 @@
+- A Playwright test that calls the project's code itself, after an `await`, is credited with it when an earlier test of the same worker called it too.
+- A request that names no test, such as a webhook from a mock server, is credited to the test running when it comes, though an earlier one reached the same lines.

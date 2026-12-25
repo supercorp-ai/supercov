@@ -5,7 +5,7 @@ const { fileURLToPath, pathToFileURL } = require("node:url");
 const { appendEvidenceRecord, atomicWriteFileSync, sha256Hex } = require("./atomic.cjs");
 const { callSites, files, heldFile, isMeasured, localFile, maps, part, pathOf, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
 const { inferTestProvenance, testTags } = require("./provenance.cjs");
-const { readFileSync } = files;
+const { closeSync, fsyncSync, openSync, readFileSync } = files;
 const [major, minor] = process.versions.node.split(".").map(Number);
 
 // What a test's record says of its file, the same for each of its tests.
@@ -248,34 +248,27 @@ function registrationLocation(boundary = registrationLocation) {
     }
     return { caller: toldByNode(boundary) ?? caller, test: test ?? runningTest(caller) };
 }
-/**
- * A compact attempt file names its scope on a writer's first line only; each
- * line without one is the attempt of the line before it.
- */
-function inheritingScope() {
-    let current;
-    return (line) => {
-        const record = JSON.parse(line);
-        if (record.scope)
-            current = record.scope;
-        else if (current)
-            record.scope = current;
-        return record;
-    };
-}
-function readScopedServerEvidence(scope, evidencePath = require("./transport.cjs").serverEvidencePath(scope)) {
+// SUPERCOV_DURABLE_EVIDENCE_EACH_TEST=1 asks for all a finished test recorded
+// to be on disk: what a server it asked or a process it started wrote for it
+// is in the attempt's own journal.
+function syncAttemptJournal(scope) {
+    let descriptor;
     try {
-        return readFileSync(evidencePath, "utf8")
-            .split("\n")
-            .filter(Boolean)
-            .map(inheritingScope())
-            .filter((record) => record.scope?.attemptId === scope.attemptId);
+        descriptor = openSync(require("./transport.cjs").serverEvidencePath(scope), "r+");
     }
     catch {
-        return [];
+        return;
+    }
+    try {
+        fsyncSync(descriptor);
+    }
+    finally {
+        closeSync(descriptor);
     }
 }
-function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride, phases = [], serverEvidenceSource, snapshot = false, durationMs = undefined) {
+// `server` is the log of what the test reached in this process
+// (flushBufferedServerEvidence). What its journal has, the report joins.
+function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride, phases = [], server = [], snapshot = false, durationMs = undefined) {
     const evidenceDirectory = evidenceDirectoryOverride ?? process.env["SUPERCOV_EVIDENCE_DIR"];
     if (!evidenceDirectory)
         return;
@@ -299,22 +292,10 @@ function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride,
         ...(phases.length > 0 ? { phases } : {}),
         runtime: [],
         browser: [],
-        server: Array.isArray(serverEvidenceSource) || serverEvidenceSource?.probes
-            ? serverEvidenceSource
-            : readScopedServerEvidence(scope, serverEvidenceSource),
+        server,
     };
-    // Each attempt journal carries its own scope at every change of
-    // writer. Keep those boundaries when copying the events into the test.
-    // Only successive uses of the same object can refer back to it.
-    if (identity.runner === "node:test" && Array.isArray(payload.server)) {
-        let previous;
-        for (const record of payload.server) {
-            if (previous && record.scope === previous)
-                record.scope = "previous";
-            else
-                previous = record.scope;
-        }
-    }
+    if (process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1")
+        syncAttemptJournal(scope);
     if (snapshot) {
         atomicWriteFileSync(resolve(process.cwd(), evidenceDirectory, `attempt-${scope.attemptId}`, "mcdc.json"), JSON.stringify(payload));
     } else {
@@ -401,7 +382,6 @@ module.exports = {
     callerLocation,
     framesAbove,
     placeOf,
-    readScopedServerEvidence,
     registrationLocation,
     runnerExecutionScope,
     runnerTestId,

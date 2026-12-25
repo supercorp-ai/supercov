@@ -34,10 +34,13 @@ while (at < raw.length) {
     add('records', line.length);
     const record = JSON.parse(line);
     for (const [key, value] of Object.entries(record)) {
-      if (key === 'runtime' || key === 'browser' || key === 'server') continue;
+      if (key === 'runtime' || key === 'browser' || value?.log) continue;
       add(`record.${key}`, size(value));
     }
-    for (const kind of ['runtime', 'browser', 'server']) {
+    // What a test reached in its own process, by the log's tables and numbers.
+    if (record.server?.log)
+      for (const [key, value] of Object.entries(record.server.log)) add(`server.log.${key}`, size(value), value.length);
+    for (const kind of ['runtime', 'browser']) {
       for (const snapshot of record[kind] ?? []) {
         for (const [key, value] of Object.entries(snapshot)) {
           if (key === 'eventColumns' || key === 'eventRuns') {

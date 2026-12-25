@@ -147,7 +147,7 @@ export async function adaptTap(testFile) {
         // libtap passes or fails a subtest's point on its parent too.
         const asserts = topLevel.points > (topLevel.libtap ? topLevel.subtests : 0);
         const written = asserts ? identity : { ...identity, role: "setup" };
-        writeRunnerEvidence(written, !asserts || code === 0 ? "passed" : "failed", scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushBufferedServerEvidence(scope));
+        writeRunnerEvidence(written, !asserts || code === 0 ? "passed" : "failed", scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushBufferedServerEvidence(scope, true));
     });
 }
 
@@ -188,7 +188,7 @@ function patch(TestBase, testFile, evidenceDirectory) {
             written = true;
             if (status === "failed")
                 job?.fail();
-            writeRunnerEvidence(identity, status, scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushBufferedServerEvidence(scope));
+            writeRunnerEvidence(identity, status, scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushBufferedServerEvidence(scope, true));
         };
         // Both libtap and @tapjs/core announce the subtest they make, before
         // they may start it and take it off their lists.

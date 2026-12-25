@@ -840,22 +840,27 @@ pub struct TestResultRecord<S> {
     pub duration_ms: Option<u64>,
 }
 
-// What counts as a large result here, and as one block in the Node writer.
-// A small result can share probes with other tests without repeating a
-// single one itself. Avoid building a second index for those tests.
+// What counts as a large result here. A small one can share probes with
+// other tests without repeating a single one itself. Avoid building a second
+// index for those tests.
 const SERVER_BLOCK_SIZE: usize = 16_384;
 
-/// A local Node result records each probe and phase once per
-/// block. Only the repeated names are shared. Each occurrence keeps its
-/// own time and position, even on a return to a previous phase.
+/// What a finished test recorded in its own process, in its result: a log.
+/// Releases up to 5.2.13 wrote it as blocks.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct InlineAttempt {
     scope: ExecutionScope,
+    #[serde(default)]
+    log: ServerLog,
+    #[serde(default)]
     blocks: Vec<ServerBlock>,
 }
 
+/// A block records each probe and phase once. Only the repeated names are
+/// shared. Each occurrence keeps its own time and position, even on a return
+/// to a previous phase.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -865,16 +870,187 @@ struct ServerBlock {
     rows: Vec<(usize, i64, Vec<usize>)>,
 }
 
+/// What a process reached, as numbers ("The log" in the runtime): `ids` has
+/// one for each probe a context reached, in order. Its lowest two bits say
+/// which of these it is; `point` and `decision` count through the process's
+/// modules.
+///
+/// - 0: the hit of a point, `4 * point`
+/// - 1: what a selection at a point gave, `4 * (4 * point + outcome) + 1`
+/// - 2: a decision's vector, `4 * (DECISION_KEYS * decision + key) + 2`
+/// - 3: one of the log's own `probes`, `4 * index + 3`
+#[derive(Default, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct ServerLog {
+    /// The modules the ids name: each one's key, its first point and how many
+    /// it has, its first decision and how many it has.
+    modules: Vec<(String, usize, usize, usize, usize)>,
+    /// What no module numbers.
+    probes: Vec<ServerProbe>,
+    contexts: Vec<LogContext>,
+    /// When and where the ids were reached, one for each change of either:
+    /// the position in `ids` it is from, an index into `contexts`, and the
+    /// milliseconds since the one before.
+    marks: Vec<(usize, usize, i64)>,
+    ids: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LogContext {
+    #[serde(default)]
+    phase_id: Option<String>,
+    #[serde(default)]
+    request: Option<u64>,
+}
+
+/// A journal's line for one turn of the process that writes it.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServerLogLine {
+    log: ServerLog,
+}
+
+/// Four for each vector of a decision of six conditions, the widest a module
+/// numbers the vectors of. A key is `2 * encoded + outcome`, where `encoded`
+/// is the conditions in base three, the first lowest (0 not evaluated, 1
+/// false, 2 true), under a leading 1.
+const DECISION_KEYS: usize = 4 * 3usize.pow(6);
+
+/// The modules of a log by the numbers their points have, and their decisions:
+/// the first, how many, and the module's index.
+struct NumberedModules {
+    keys: Vec<String>,
+    points: Vec<(usize, usize, usize)>,
+    decisions: Vec<(usize, usize, usize)>,
+}
+
+impl NumberedModules {
+    fn new(modules: Vec<(String, usize, usize, usize, usize)>) -> Self {
+        let mut numbered = Self {
+            keys: Vec::with_capacity(modules.len()),
+            points: Vec::with_capacity(modules.len()),
+            decisions: Vec::with_capacity(modules.len()),
+        };
+        for (at, (key, point, points, decision, decisions)) in modules.into_iter().enumerate() {
+            numbered.keys.push(key);
+            numbered.points.push((point, points, at));
+            numbered.decisions.push((decision, decisions, at));
+        }
+        // One with none is before the module that begins at the same number.
+        numbered.points.sort_unstable();
+        numbered.decisions.sort_unstable();
+        numbered
+    }
+
+    /// The name `~<kind><key>.<place>` of a point or a decision.
+    fn name(&self, kind: char, table: &[(usize, usize, usize)], number: usize) -> Option<String> {
+        let before = table.partition_point(|&(first, ..)| first <= number);
+        let &(first, count, at) = table[..before].last()?;
+        let place = number - first;
+        (place < count).then(|| format!("~{kind}{}.{place}", self.keys[at]))
+    }
+
+    /// The probe of a number that is not one of the log's own.
+    fn probe(&self, number: usize) -> Option<ServerProbe> {
+        let rest = number / 4;
+        if number % 4 == 2 {
+            let mut values = Vec::new();
+            let key = rest % DECISION_KEYS;
+            let mut encoded = key / 2;
+            while encoded > 1 {
+                values.push([None, Some(false), Some(true)][encoded % 3]);
+                encoded /= 3;
+            }
+            // What is left is the leading 1.
+            if encoded != 1 {
+                return None;
+            }
+            return Some(ServerProbe {
+                record_type: "decision".into(),
+                vector: Some(McdcVector {
+                    values,
+                    outcome: key % 2 == 1,
+                }),
+                id: Some(self.name('d', &self.decisions, rest / DECISION_KEYS)?),
+                outcome: None,
+            });
+        }
+        let selection = number % 4 == 1;
+        let point = if selection { rest / 4 } else { rest };
+        Some(ServerProbe {
+            record_type: if selection { "logical" } else { "hit" }.into(),
+            vector: None,
+            id: Some(self.name('p', &self.points, point)?),
+            outcome: selection.then(|| ["SF", "ST", "RF", "RT"][rest % 4].into()),
+        })
+    }
+}
+
+impl ServerLog {
+    /// Adds its records, of the attempt `scope` if of one: a probe seen in
+    /// several contexts is described once.
+    fn read(
+        self,
+        scope: &Option<std::sync::Arc<ExecutionScope>>,
+        records: &mut Vec<ServerRecord>,
+    ) -> Result<(), &'static str> {
+        let modules = NumberedModules::new(self.modules);
+        let own: Vec<_> = self.probes.into_iter().map(std::sync::Arc::new).collect();
+        let mut named = FastMap::<usize, std::sync::Arc<ServerProbe>>::default();
+        let mut marks = self.marks.into_iter().peekable();
+        let mut context = None;
+        let mut time = 0i64;
+        records.reserve(self.ids.len());
+        for (position, id) in self.ids.into_iter().enumerate() {
+            if let Some((_, at, later)) = marks.next_if(|mark| mark.0 == position) {
+                let at = self.contexts.get(at).ok_or("unknown server log context")?;
+                time = time.saturating_add(later);
+                context = Some(std::sync::Arc::new(ServerContext {
+                    scope: scope.clone(),
+                    phase_id: at.phase_id.clone(),
+                    timestamp_ms: Some(time),
+                    request: at.request,
+                }));
+            }
+            let probe = if id % 4 == 3 {
+                own.get(id / 4).cloned()
+            } else if let Some(probe) = named.get(&id) {
+                Some(probe.clone())
+            } else {
+                modules.probe(id).map(|probe| {
+                    let probe = std::sync::Arc::new(probe);
+                    named.insert(id, probe.clone());
+                    probe
+                })
+            };
+            records.push(ServerRecord {
+                probe: probe.ok_or("unknown server log probe")?,
+                context: context.clone().ok_or("a server log without a first mark")?,
+            });
+        }
+        // Each mark begins later than the one before, at an id.
+        match marks.next() {
+            Some(_) => Err("a server log mark out of place"),
+            None => Ok(()),
+        }
+    }
+}
+
 impl InlineAttempt {
     fn into_records(self) -> Result<Vec<ServerRecord>, &'static str> {
         let scope = Some(std::sync::Arc::new(self.scope));
         let mut records = Vec::with_capacity(
-            1 + self
-                .blocks
-                .iter()
-                .flat_map(|b| &b.rows)
-                .map(|(_, _, ids)| ids.len())
-                .sum::<usize>(),
+            1 + self.log.ids.len()
+                + self
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.rows)
+                    .map(|(_, _, ids)| ids.len())
+                    .sum::<usize>(),
         );
         records.push(ServerRecord {
             probe: ServerProbe {
@@ -927,6 +1103,7 @@ impl InlineAttempt {
                 }
             }
         }
+        self.log.read(&scope, &mut records)?;
         Ok(records)
     }
 }
@@ -4822,36 +4999,41 @@ struct TolerantJsonLines<T> {
     corrupt_files: usize,
 }
 
-fn parse_server_json_lines<'a, T: for<'de> Deserialize<'de>>(
-    entries: impl Iterator<Item = &'a EvidenceArchiveEntry>,
-) -> TolerantJsonLines<T> {
-    let mut parsed = TolerantJsonLines {
-        records: Vec::new(),
-        corrupt_records: 0,
-        corrupt_files: 0,
-    };
-    for entry in entries {
-        let mut corrupt_here = 0;
-        for line in entry.contents.split(|byte| *byte == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            match serde_json::from_slice(line) {
-                Ok(record) => parsed.records.push(record),
-                Err(_) => corrupt_here += 1,
+impl<T> TolerantJsonLines<T> {
+    /// A file's: `line` adds a line's records, and says whether it could.
+    fn read(contents: &[u8], mut line: impl FnMut(&[u8], &mut Vec<T>) -> bool) -> Self {
+        let mut records = Vec::new();
+        let mut corrupt_records = 0;
+        for text in contents.split(|byte| *byte == b'\n') {
+            let held = records.len();
+            if !text.is_empty() && !line(text, &mut records) {
+                records.truncate(held);
+                corrupt_records += 1;
             }
         }
-        if corrupt_here > 0 {
-            parsed.corrupt_records += corrupt_here;
-            parsed.corrupt_files += 1;
+        Self {
+            records,
+            corrupt_records,
+            corrupt_files: usize::from(corrupt_records > 0),
         }
     }
-    parsed
+
+    /// Several files', in their order.
+    fn all(files: impl IntoIterator<Item = Self>) -> Self {
+        let mut all = Self {
+            records: Vec::new(),
+            corrupt_records: 0,
+            corrupt_files: 0,
+        };
+        for file in files {
+            all.records.extend(file.records);
+            all.corrupt_records += file.corrupt_records;
+            all.corrupt_files += file.corrupt_files;
+        }
+        all
+    }
 }
 
-/// An attempt's server records. A compact file names its scope on a
-/// writer's first line only, and each line without one is of the attempt of
-/// the line before it in the same file.
 /// A record's hash, its scope left out: the records compared are those of
 /// one result, which share it.
 fn record_hash(record: &ServerRecord) -> u64 {
@@ -4867,53 +5049,26 @@ fn record_hash(record: &ServerRecord) -> u64 {
     hasher.finish()
 }
 
-fn parse_scoped_server_records(
-    entries: &[crate::evidence_archive::PackedEntry],
-) -> TolerantJsonLines<ServerRecord> {
-    // A file's records are parsed on their own: a record without a scope has
-    // its file's, so a file is never split. The files are many, a test's
-    // attempt each, and parsed side by side, in order.
-    let files = parse_in_parallel(entries, |entry| {
-        let mut file = TolerantJsonLines {
-            records: Vec::new(),
-            corrupt_records: 0,
-            corrupt_files: 0,
+/// A server journal's records. A line is the log of a turn of its process, or
+/// one record, as releases up to 5.2.13 wrote each. An attempt's file names its
+/// scope on a writer's first line only, and each line without one is of the
+/// attempt of the line before it in the same file.
+fn read_server_journal(contents: &[u8]) -> TolerantJsonLines<ServerRecord> {
+    let mut current = None;
+    TolerantJsonLines::read(contents, |line, records| {
+        let Ok(mut record) = serde_json::from_slice::<ServerRecord>(line) else {
+            return serde_json::from_slice::<ServerLogLine>(line)
+                .is_ok_and(|line| line.log.read(&current, records).is_ok());
         };
-        let mut current = None;
-        for line in entry.unpack().split(|byte| *byte == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            match serde_json::from_slice::<ServerRecord>(line) {
-                Ok(mut record) => {
-                    match &record.context.scope {
-                        Some(scope) => current = Some(scope.clone()),
-                        None => std::sync::Arc::make_mut(&mut record.context)
-                            .scope
-                            .clone_from(&current),
-                    }
-                    file.records.push(record);
-                }
-                Err(_) => file.corrupt_records += 1,
-            }
+        match &record.context.scope {
+            Some(scope) => current = Some(scope.clone()),
+            None => std::sync::Arc::make_mut(&mut record.context)
+                .scope
+                .clone_from(&current),
         }
-        if file.corrupt_records > 0 {
-            file.corrupt_files = 1;
-        }
-        Ok(vec![file])
+        records.push(record);
+        true
     })
-    .expect("a file's parse never fails: a corrupt record is counted");
-    let mut parsed = TolerantJsonLines {
-        records: Vec::new(),
-        corrupt_records: 0,
-        corrupt_files: 0,
-    };
-    files.into_iter().for_each(|file| {
-        parsed.records.extend(file.records);
-        parsed.corrupt_records += file.corrupt_records;
-        parsed.corrupt_files += file.corrupt_files;
-    });
-    parsed
 }
 
 /// The values each test's server records hold, as the snapshot of its
@@ -5319,7 +5474,7 @@ fn archive_request_from<D>(
     };
     let mut append = |parsed: Vec<RawTestResult>, into: &mut Vec<RawTestResult>| {
         for mut raw in parsed {
-            // The writer's block table already interns its probes. Avoid
+            // The writer's own table already interns its probes. Avoid
             // hashing and retaining those same allocations again per event.
             let small = raw.server.len() < SERVER_BLOCK_SIZE;
             for record in &mut raw.server {
@@ -5464,11 +5619,18 @@ fn archive_request_from<D>(
     // join is looked up when the scope changes.
     let mut last: Option<(ExecutionScope, usize)> = None;
     let mut next_inline = 0;
+    // A file is never split: a record without a scope has its file's. The
+    // files are many, a test's attempt each, and parsed side by side, in order.
     for chunk in scoped.chunks(32) {
         // Recreate a result's lookup from its retained records if a later
         // batch names it again. Earlier batches need no resident index.
         let mut seen = FastMap::<usize, FastMap<u64, Vec<usize>>>::default();
-        let batch = parse_scoped_server_records(chunk);
+        let batch = TolerantJsonLines::all(
+            parse_in_parallel(chunk, |entry| {
+                Ok(vec![read_server_journal(&entry.unpack())])
+            })
+            .expect("a file's parse never fails: a corrupt record is counted"),
+        );
         scoped_server_records += work(&batch.records);
         scoped_corrupt_records += batch.corrupt_records;
         scoped_corrupt_files += batch.corrupt_files;
@@ -5537,7 +5699,11 @@ fn archive_request_from<D>(
     let mut background_server_records = 0;
     let mut processes = Vec::new();
     for files in writers.values() {
-        let parsed = parse_server_json_lines::<ServerRecord>(files.iter().copied());
+        let parsed = TolerantJsonLines::all(
+            files
+                .iter()
+                .map(|entry| read_server_journal(&entry.contents)),
+        );
         background_corrupt_records += parsed.corrupt_records;
         background_corrupt_files += parsed.corrupt_files;
         // Transport counts records as received. Attribution can move a
@@ -5602,10 +5768,18 @@ fn archive_request_from<D>(
 
     // Execution traces are appended by the launch observer inside application
     // processes, so they share the clone hazard of server evidence.
-    let execution =
-        parse_server_json_lines::<ExecutionTraceEvent>(entries.iter().filter(|entry| {
-            entry.path.starts_with("execution.") && entry.path.ends_with(".jsonl")
-        }));
+    let execution = TolerantJsonLines::<ExecutionTraceEvent>::all(
+        entries
+            .iter()
+            .filter(|entry| entry.path.starts_with("execution.") && entry.path.ends_with(".jsonl"))
+            .map(|entry| {
+                TolerantJsonLines::read(&entry.contents, |line, events| {
+                    serde_json::from_slice(line)
+                        .map(|event| events.push(event))
+                        .is_ok()
+                })
+            }),
+    );
     let execution_events = execution.records;
     let count_event = |name: &str| {
         execution_events
@@ -9617,6 +9791,229 @@ mod tests {
         }
         result["server"] = serde_json::json!({});
         assert!(serde_json::from_value::<RawTestResult>(result).is_err());
+    }
+
+    /// A log's numbers, as "The log" in the runtime has them.
+    fn numbered_hit(point: usize) -> usize {
+        4 * point
+    }
+    fn numbered_selection(point: usize, outcome: usize) -> usize {
+        4 * (4 * point + outcome) + 1
+    }
+    fn numbered_vector(decision: usize, encoded: usize, outcome: usize) -> usize {
+        4 * (DECISION_KEYS * decision + 2 * encoded + outcome) + 2
+    }
+    fn described_probe(index: usize) -> usize {
+        4 * index + 3
+    }
+
+    #[test]
+    fn a_server_log_names_what_its_numbers_are_and_when_and_where_each_was_seen() {
+        let mut result = serde_json::to_value(raw("t", 0, "passed", &[])).unwrap();
+        let scope = serde_json::json!({
+            "version":1,"runId":"run","workerId":"w","testId":"t","testKey":"t","retry":0,"attemptId":"a"
+        });
+        let log = serde_json::json!({
+            // In the order the test came to them. The process has modules
+            // between these, and some without a point or a decision.
+            "modules": [["n", 13, 2, 8, 2], ["none", 13, 0, 8, 0], ["m", 10, 3, 7, 1]],
+            "probes": [{"type":"hit","id":"a"}, {"type":"comparison","id":"b","outcome":"lt"}],
+            "contexts": [{"phaseId":"assertion"}, {}, {"phaseId":"assertion","request":3}],
+            // A clock can go back.
+            "marks": [[0, 1, 1000], [2, 0, 5], [6, 2, -7], [8, 0, 0]],
+            "ids": [
+                numbered_hit(10),
+                numbered_hit(14),
+                described_probe(1),
+                numbered_selection(12, 3),
+                numbered_selection(13, 0),
+                // In base three under a leading 1, the first condition lowest: 12
+                // is one condition true, 110 one not evaluated and one false.
+                numbered_vector(7, 3 + 2, 1),
+                numbered_vector(9, 9 + 3, 0),
+                numbered_hit(14),
+                described_probe(0),
+            ]
+        });
+        result["server"] = serde_json::json!({"scope":scope, "log":log});
+        let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
+        let events = [
+            serde_json::json!({"type":"inline-values"}),
+            serde_json::json!({"type":"hit","id":"~pm.0","timestampMs":1000}),
+            serde_json::json!({"type":"hit","id":"~pn.1","timestampMs":1000}),
+            serde_json::json!({"type":"comparison","id":"b","outcome":"lt","timestampMs":1005,"phaseId":"assertion"}),
+            serde_json::json!({"type":"logical","id":"~pm.2","outcome":"RT","timestampMs":1005,"phaseId":"assertion"}),
+            serde_json::json!({"type":"logical","id":"~pn.0","outcome":"SF","timestampMs":1005,"phaseId":"assertion"}),
+            serde_json::json!({"type":"decision","id":"~dm.0","vector":{"values":[true],"outcome":true},"timestampMs":1005,"phaseId":"assertion"}),
+            serde_json::json!({"type":"decision","id":"~dn.1","vector":{"values":[null,false],"outcome":false},"timestampMs":998,"phaseId":"assertion","request":3}),
+            serde_json::json!({"type":"hit","id":"~pn.1","timestampMs":998,"phaseId":"assertion","request":3}),
+            serde_json::json!({"type":"hit","id":"a","timestampMs":998,"phaseId":"assertion"}),
+        ]
+        .map(|mut event| {
+            event["scope"] = scope.clone();
+            event
+        });
+        assert_eq!(
+            serde_json::to_value(&read.server).unwrap(),
+            serde_json::json!(events)
+        );
+        // One description of a probe, and one of where and when.
+        let shared = |a: usize, b: usize| {
+            let [a, b] = [&read.server[a], &read.server[b]];
+            (
+                std::sync::Arc::ptr_eq(&a.probe, &b.probe),
+                std::sync::Arc::ptr_eq(&a.context, &b.context),
+            )
+        };
+        assert_eq!(shared(2, 8), (true, false));
+        assert_eq!(shared(7, 8), (false, true));
+        // Nothing reached is nothing said.
+        result["server"] = serde_json::json!({
+            "scope":scope, "log":{"modules":[], "probes":[], "contexts":[{}], "marks":[], "ids":[]}
+        });
+        let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
+        assert_eq!(read.server.len(), 1);
+        // A result is read whole, or not at all.
+        result["server"]["log"]["marks"] = serde_json::json!([[0, 0, 5]]);
+        result["server"]["log"]["ids"] = serde_json::json!([numbered_hit(0)]);
+        assert!(
+            serde_json::from_value::<RawTestResult>(result)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown server log probe")
+        );
+    }
+
+    #[test]
+    fn a_server_log_that_names_what_it_does_not_hold_is_refused() {
+        let read = |marks: &[(usize, usize, i64)], ids: &[usize]| {
+            let mut records = Vec::new();
+            ServerLog {
+                modules: vec![
+                    ("m".to_owned(), 1, 3, 1, 3),
+                    ("n".to_owned(), 5, usize::MAX, 5, 2),
+                ],
+                probes: vec![ServerProbe {
+                    record_type: "hit".into(),
+                    vector: None,
+                    id: Some("a".into()),
+                    outcome: None,
+                }],
+                contexts: vec![LogContext {
+                    phase_id: None,
+                    request: None,
+                }],
+                marks: marks.to_vec(),
+                ids: ids.to_vec(),
+            }
+            .read(&None, &mut records)
+            .map(|()| records.len())
+        };
+        let start = [(0, 0, 1)];
+        assert_eq!(read(&start, &[numbered_hit(3), described_probe(0)]), Ok(2));
+        for unknown in [
+            described_probe(1),
+            // Before the first module, between two, and past the last.
+            numbered_hit(0),
+            numbered_hit(4),
+            numbered_selection(4, 2),
+            numbered_vector(0, 5, 1),
+            numbered_vector(4, 5, 1),
+            numbered_vector(7, 5, 1),
+            // Neither has the leading 1.
+            numbered_vector(1, 0, 1),
+            numbered_vector(1, 2, 0),
+        ] {
+            assert_eq!(
+                read(&start, &[numbered_hit(3), unknown]),
+                Err("unknown server log probe"),
+                "{unknown}"
+            );
+        }
+        let ids = [numbered_hit(1); 3];
+        for (marks, message) in [
+            (&[(0, 1, 1)][..], "unknown server log context"),
+            (&[], "a server log without a first mark"),
+            (&[(1, 0, 1)], "a server log without a first mark"),
+            (&[(0, 0, 1), (3, 0, 1)], "a server log mark out of place"),
+            (&[(0, 0, 1), (0, 0, 1)], "a server log mark out of place"),
+            (
+                &[(0, 0, 1), (2, 0, 1), (1, 0, 1)],
+                "a server log mark out of place",
+            ),
+        ] {
+            assert_eq!(read(marks, &ids), Err(message), "{marks:?}");
+        }
+        assert_eq!(
+            read(&[(0, 0, i64::MAX), (1, 0, 1), (2, 0, 1)], &ids),
+            Ok(3),
+            "a time no clock has is no reason to fail"
+        );
+    }
+
+    /// A process that is killed while it writes leaves a line cut short: that
+    /// line is lost, and no other.
+    #[test]
+    fn a_server_journal_holds_logs_and_the_records_of_older_releases() {
+        let scope = |attempt: &str| serde_json::json!({"version":1,"runId":"run","workerId":"w","testId":"t","testKey":"t","retry":0,"attemptId":attempt});
+        let log = |ids: &[usize]| {
+            serde_json::json!({"log":{
+                "modules":[["m", 0, 2, 0, 0]], "probes":[], "contexts":[{}], "marks":[[0, 0, 5]], "ids":ids
+            }})
+            .to_string()
+        };
+        let whole = log(&[numbered_hit(0), numbered_hit(1)]);
+        let lines = [
+            whole.clone(),
+            serde_json::json!({"type":"values","scope":scope("a")}).to_string(),
+            whole.clone(),
+            // Its first record could be read, and is not half of a line.
+            log(&[numbered_hit(0), numbered_hit(2)]),
+            whole[..whole.len() - 9].to_owned(),
+            serde_json::json!({"type":"hit","id":"old","timestampMs":6}).to_string(),
+            serde_json::json!({"type":"values","scope":scope("b")}).to_string(),
+            log(&[numbered_hit(1)]),
+            String::new(),
+        ];
+        let read = read_server_journal(lines.join("\n").as_bytes());
+        assert_eq!((read.corrupt_records, read.corrupt_files), (2, 1));
+        let seen = read
+            .records
+            .iter()
+            .map(|record| {
+                (
+                    record.record_type.as_str(),
+                    record.id.as_deref().unwrap_or_default(),
+                    record
+                        .context
+                        .scope
+                        .as_ref()
+                        .map_or("", |scope| scope.attempt_id.as_str()),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                ("hit", "~pm.0", ""),
+                ("hit", "~pm.1", ""),
+                ("values", "", "a"),
+                ("hit", "~pm.0", "a"),
+                ("hit", "~pm.1", "a"),
+                ("hit", "old", "a"),
+                ("values", "", "b"),
+                ("hit", "~pm.1", "b"),
+            ]
+        );
+        let clean = read_server_journal(format!("{whole}\n").as_bytes());
+        assert_eq!(
+            (
+                clean.records.len(),
+                clean.corrupt_records,
+                clean.corrupt_files
+            ),
+            (2, 0, 0)
+        );
     }
 
     #[test]
