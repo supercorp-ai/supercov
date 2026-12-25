@@ -79,6 +79,77 @@ test("an attempt's records are the lines appendServer wrote, in order, a hit's o
   }
 });
 
+// Every record of the one file a directory holds.
+function onlyFile(directory) {
+  const files = readdirSync(directory);
+  assert.equal(files.length, 1, files.join(", "));
+  return readFileSync(resolve(directory, files[0]), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+}
+
+test("a request that names no test keeps what it reaches, though one before it reached that too", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "supercov-unnamed-requests-"));
+  try {
+    child(
+      root,
+      `const unnamed = (work) => handler({ headers: { host: "shop" } }, work);
+       await unnamed(() => { file.hit(0); file.hit(1); file.end(0, 2); file.hit(0); });
+       await unnamed(() => { file.hit(1); file.end(0, 2); file.end(0, 2); });
+       // Two at once take turns, and each still records a line once.
+       let first, second;
+       const both = [new Promise((done) => { first = done; }), new Promise((done) => { second = done; })];
+       const turns = runtime.withRequestPhase(async (request, mine, next) => { file.hit(2); next(); await mine; file.hit(2); }, "request");
+       await Promise.all([turns({ headers: { host: "shop" } }, both[0], second), turns({ headers: { host: "shop" } }, both[1], first)]);
+       // Work of no request is not one's, before a request or after it.
+       file.hit(0);
+       file.hit(3);
+       await turn();`,
+    );
+    const [values, ...records] = onlyFile(resolve(root, "run-records", "background"));
+    assert.deepEqual(values, { type: "values" });
+    assert.deepEqual(records.map(({ id, request }) => [id.slice(-2), request]), [
+      [".0", 1], [".1", 1], [".0", 1],
+      [".1", 2], [".0", 2],
+      [".2", 3], [".2", 4],
+      [".0", undefined], [".3", undefined],
+    ]);
+    assert.deepEqual(records.filter((record) => record.type === "decision").map((record) => record.request), [1, 2]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("each of the tests one process runs in turn keeps what it reaches after an await", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "supercov-tests-in-turn-"));
+  try {
+    child(
+      root,
+      `// As a Playwright worker does: each test is made active, and its code
+       // runs in callbacks that carry no test.
+       const scope = (attempt) => ({ version: 1, runId: "run-records", workerId: "worker", testId: attempt, testKey: "key", retry: 0, attemptId: attempt });
+       for (const attempt of ["a1", "a2"]) {
+         runtime.activateCoverageScope(scope(attempt));
+         file.hit(0);
+         await turn();
+         file.hit(0);
+         file.hit(1);
+         file.end(0, 2, 1);
+         // A request no test names is the active test's too.
+         await handler({ headers: { host: "shop" } }, () => { file.hit(1); file.hit(2); });
+         runtime.activateCoverageScope();
+       }
+       await turn();`,
+    );
+    for (const attempt of ["a1", "a2"]) {
+      const [values, ...records] = readFileSync(attemptFile(root, attempt), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      assert.equal(values.scope.attemptId, attempt);
+      assert.deepEqual(records.map(({ type, id }) => type + id.slice(-2)), ["hit.0", "hit.1", "decision.0", "hit.2"], attempt);
+    }
+    assert.deepEqual(readdirSync(resolve(root, "run-records")), ["attempts"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("an attempt's file removed while the server holds it is written again, not into the removed one", () => {
   const root = mkdtempSync(resolve(tmpdir(), "supercov-attempt-removed-"));
   try {

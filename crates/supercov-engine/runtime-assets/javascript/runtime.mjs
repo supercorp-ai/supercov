@@ -415,40 +415,48 @@ function probeV2ContextKey(context) {
   }
   return `scope\0${attemptKey(context.scope)}\0${phase}`;
 }
-function activateProbeV2Key(key, force = false) {
-  let epoch = force ? void 0 : builtinMapGet.call(state.probeV2ContextEpochs, key);
+function activateProbeV2Key(key) {
+  let epoch = builtinMapGet.call(state.probeV2ContextEpochs, key);
   if (epoch === void 0) {
-    state.probeV2NextEpoch += 1;
-    if (state.probeV2NextEpoch >= 4294967295) {
-      state.probeV2NextEpoch = 1;
-      state.probeV2ContextEpochs.clear();
-      state.probeV2EpochGeneration = (state.probeV2EpochGeneration || 0) + 1;
-      for (const held of state.probeV2Files) {
-        const file = typeof held.deref === "function" ? held.deref() : held;
-        if (file === void 0)
-          continue;
-        file.hitEpochs.fill(0);
-        for (const vectors of file.decisionEpochs) {
-          if (vectors.size === void 0)
-            vectors.fill(0);
-          else
-            vectors.clear();
-        }
-      }
-      for (const slot of state.points.values())
-        slot.epoch = 0;
-      for (const outcomes of state.comparisons.values()) {
-        for (const outcome of outcomes.keys())
-          outcomes.set(outcome, 0);
-      }
-      state.logicalEpochs.clear();
-      state.recordedEpoch = Number.NaN;
-    }
-    epoch = state.probeV2NextEpoch;
+    epoch = nextProbeV2Epoch();
     builtinMapSet.call(state.probeV2ContextEpochs, key, epoch);
   }
   state.probeV2Clock.e = epoch;
   return epoch;
+}
+function activateNextProbeV2Epoch() {
+  const epoch = nextProbeV2Epoch();
+  state.probeV2Clock.e = epoch;
+  return epoch;
+}
+function nextProbeV2Epoch() {
+  state.probeV2NextEpoch += 1;
+  if (state.probeV2NextEpoch >= 4294967295) {
+    state.probeV2NextEpoch = 1;
+    state.probeV2ContextEpochs.clear();
+    state.probeV2EpochGeneration = (state.probeV2EpochGeneration || 0) + 1;
+    for (const held of state.probeV2Files) {
+      const file = typeof held.deref === "function" ? held.deref() : held;
+      if (file === void 0)
+        continue;
+      file.hitEpochs.fill(0);
+      for (const vectors of file.decisionEpochs) {
+        if (vectors.size === void 0)
+          vectors.fill(0);
+        else
+          vectors.clear();
+      }
+    }
+    for (const slot of state.points.values())
+      slot.epoch = 0;
+    for (const outcomes of state.comparisons.values()) {
+      for (const outcome of outcomes.keys())
+        outcomes.set(outcome, 0);
+    }
+    state.logicalEpochs.clear();
+    state.recordedEpoch = Number.NaN;
+  }
+  return state.probeV2NextEpoch;
 }
 // The async hook activates the current request's context before every
 // callback the server runs, and building its key and looking it up was most of
@@ -460,14 +468,33 @@ function activateProbeV2Key(key, force = false) {
 // first copy's, so the cache and its generation live on that state too: a
 // reset from another copy has to reach them.
 var emptyProbeV2Context = Object.freeze({});
-function activateProbeV2Context(context) {
-  // What a request left running after its answer is no request's: only its
-  // lifetime changes once the context is made, and is looked at first.
-  if (answered(context))
-    context = emptyProbeV2Context;
+// The context a probe's records are of, given the one its code runs in
+// (`appendServer` tells them the same way). Code that carries no test or phase
+// is the active test's where there is one: a Playwright worker runs its tests
+// in turn and sets each active, and after an `await` a test's code was keyed
+// as no test's, so a line an earlier test of the worker had reached there was
+// that test's alone. Else a request that names no test is itself: the report
+// credits its work to the test running when it came, and a second request's
+// went unrecorded where the first had been. What a request left running after
+// its answer is no request's.
+function recordedContext(context) {
+  const over = answered(context);
+  if (!over && (context.scope || context.phaseId))
+    return context;
+  const scope = runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__;
+  if (scope) {
+    if (state.activeContext === void 0 || state.activeContext.scope !== scope)
+      state.activeContext = { scope };
+    return state.activeContext;
+  }
+  // A snapshot keeps an event once, whichever request it came from.
+  return over || context.request === void 0 || state.runtimeSnapshots ? emptyProbeV2Context : context;
+}
+function activateProbeV2Context(given) {
+  const context = recordedContext(given);
   // Work no request owns is keyed by the test running when it runs, which
   // changes under the same context: only a request's context keeps its epoch.
-  if (!context.scope)
+  if (!context.scope && context.request === void 0)
     return activateProbeV2Key(probeV2ContextKey(context));
   if (state.probeV2ContextEpochCache === void 0) {
     state.probeV2ContextEpochCache = /* @__PURE__ */ new WeakMap();
@@ -478,7 +505,8 @@ function activateProbeV2Context(context) {
     state.probeV2Clock.e = cached.epoch;
     return cached.epoch;
   }
-  const epoch = activateProbeV2Key(probeV2ContextKey(context));
+  // A request that names no test is one object, and needs no key.
+  const epoch = context.scope ? activateProbeV2Key(probeV2ContextKey(context)) : activateNextProbeV2Epoch();
   builtinWeakMapSet.call(state.probeV2ContextEpochCache, context, { generation: state.probeV2EpochGeneration, epoch });
   return epoch;
 }
@@ -495,13 +523,20 @@ if (serverTiming) {
   } catch (e) {
   }
 }
-// The context the async hook leaves to a callback's first probe: the
-// request's store, or else the one the environment carries.
+// The context the running code is in: the request's store, or else the one
+// the environment carries.
+function runningContext() {
+  const stored = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore();
+  if (stored !== void 0)
+    return stored;
+  const carried = environmentRequestContext();
+  return carried !== void 0 ? carried : emptyProbeV2Context;
+}
+// What the async hook leaves to a callback's first probe.
 function resolveProbeV2Epoch() {
-  var _a8, _b;
   if (serverTiming)
     serverTiming.contextResolutions += 1;
-  return activateProbeV2Context((_b = (_a8 = serverPhaseStorage == null ? void 0 : serverPhaseStorage.getStore()) != null ? _a8 : environmentRequestContext()) != null ? _b : emptyProbeV2Context);
+  return activateProbeV2Context(runningContext());
 }
 // A statement probe trusts the clock's epoch with no check of `fast`: while
 // the clock is not fast -- no async hook keeps it -- its epoch is NaN wherever
@@ -772,7 +807,7 @@ function resetCoverage(testId2) {
   state.eventKeys.clear();
   state.probeV2ContextEpochs.clear();
   state.probeV2EpochGeneration = (state.probeV2EpochGeneration || 0) + 1;
-  activateProbeV2Key(`reset\0${state.probeV2NextEpoch}`, true);
+  activateNextProbeV2Epoch();
   if (!state.probeV2Clock.fast)
     state.probeV2Clock.e = NaN;
   if (testId2)
@@ -2914,7 +2949,7 @@ function coverageHit(id) {
   let epoch = clock.e;
   if (!clock.fast) {
     const previousEpoch = clock.e;
-    activateProbeV2Context(currentRequestContext());
+    activateProbeV2Context(runningContext());
     epoch = clock.e;
     clock.e = previousEpoch;
   } else if (epoch !== epoch) {
@@ -3069,7 +3104,7 @@ function registerProbeV2(definition) {
     // epoch equals, so every probe there took the slow path every time: a
     // million-iteration loop ran 1,700 times slower than without Supercov.
     if (state.probeV2Clock.fast && Number.isNaN(state.probeV2Clock.e))
-      activateProbeV2Context(currentRequestContext());
+      activateProbeV2Context(runningContext());
   }
   return file;
 }
@@ -3124,7 +3159,7 @@ function recordCoverageHitV2(file, index) {
   const fallbackEpoch = !file.clock.fast;
   const previousEpoch = file.clock.e;
   if (fallbackEpoch)
-    activateProbeV2Context(currentRequestContext());
+    activateProbeV2Context(runningContext());
   else if (previousEpoch !== previousEpoch)
     resolveProbeV2Epoch();
   try {
@@ -3179,7 +3214,7 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
   const fallbackEpoch = !file.clock.fast;
   const previousEpoch = file.clock.e;
   if (fallbackEpoch)
-    activateProbeV2Context(currentRequestContext());
+    activateProbeV2Context(runningContext());
   else if (previousEpoch !== previousEpoch)
     resolveProbeV2Epoch();
   try {
@@ -3358,7 +3393,7 @@ function noteValue(epochs, type, id, outcome, number) {
   let epoch = clock.e;
   if (!clock.fast) {
     const previousEpoch = clock.e;
-    activateProbeV2Context(currentRequestContext());
+    activateProbeV2Context(runningContext());
     epoch = clock.e;
     clock.e = previousEpoch;
   } else if (epoch !== epoch) {
