@@ -63,16 +63,17 @@ test(\"shipping is free over fifty\", () => {
 ";
 
 /// A port for a server a test's project starts on a port it names, held
-/// until the test drops it. Drawn from 20000-32767, below every system's
+/// until the test drops it. Drawn from 20000-27999, below every system's
 /// ephemeral range (Linux's starts at 32768, macOS's and Windows' at 49152),
 /// so nothing the system hands a port to (a listener on port 0, an outgoing
-/// connection) is given it; claimed by a file of its number that names this
-/// process, which every other test and gate script (`scripts/free-ports.mjs`)
-/// draws against, so no two hold it at once; and free of a listener when
-/// drawn. A port the system picked was free when the test took it, and was
-/// handed out again before the project's server bound it: Playwright then
-/// refused to start the pass, its URL "already used" by another test's
-/// server.
+/// connection) is given it, and below the ports Supercov draws for itself
+/// (`free_port`, rust_worker.rs); claimed by a file of its number that names
+/// this process, which every other test and gate script
+/// (`scripts/free-ports.mjs`) draws against, so no two hold it at once; and
+/// free of a listener when drawn. A port the system picked was free when the
+/// test took it, and was handed out again before the project's server bound
+/// it: Playwright then refused to start the pass, its URL "already used" by
+/// another test's server.
 #[cfg(unix)]
 pub struct Port {
     number: u16,
@@ -111,7 +112,7 @@ pub fn port_claims() -> PathBuf {
 pub fn free_port() -> Port {
     use std::hash::{BuildHasher, Hasher};
     const FIRST: u16 = 20000;
-    const COUNT: u16 = 12768;
+    const COUNT: u16 = 8000;
     let claims = port_claims();
     fs::create_dir_all(&claims).unwrap();
     for _ in 0..1000 {
