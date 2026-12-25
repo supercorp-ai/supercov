@@ -9869,10 +9869,19 @@ mod tests {
         assert_eq!(shared(7, 8), (false, true));
         // Nothing reached is nothing said.
         result["server"] = serde_json::json!({
-            "scope":scope, "log":{"modules":[], "probes":[], "contexts":[], "marks":[], "ids":[]}
+            "scope":scope, "log":{"modules":[], "probes":[], "contexts":[{}], "marks":[], "ids":[]}
         });
-        let read: RawTestResult = serde_json::from_value(result).unwrap();
+        let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
         assert_eq!(read.server.len(), 1);
+        // A result is read whole, or not at all.
+        result["server"]["log"]["marks"] = serde_json::json!([[0, 0, 5]]);
+        result["server"]["log"]["ids"] = serde_json::json!([numbered_hit(0)]);
+        assert!(
+            serde_json::from_value::<RawTestResult>(result)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown server log probe")
+        );
     }
 
     #[test]
