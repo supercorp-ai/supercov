@@ -1,9 +1,10 @@
 "use strict";
 // What a Vitest worker keeps from one test file to the next: the code V8
 // compiled, and the files Vitest's server has already returned.
+const Module = require("node:module");
 const { resolve } = require("node:path");
 const vm = require("node:vm");
-const { fileMode, files, makeDirectory, ownCrypto } = require("./processStart.cjs");
+const { fileMode, files, makeDirectory, ownCrypto, part } = require("./processStart.cjs");
 const { existsSync, readFileSync, renameSync, writeFileSync } = files;
 
 // Compiled code for instrumented modules, kept for the rest of the run.
@@ -65,6 +66,12 @@ function installCompileCache(directory, strong = false) {
     };
     cached[STATE] = state;
     vm.runInThisContext = cached;
+    // Vitest ends a worker by a signal once its tests are over. Node writes
+    // the code it compiled of the packages the worker loaded where a process
+    // ends itself by a signal, not where one ends it at once: every worker
+    // compiled all of them again.
+    if (Module.getCompileCacheDir?.())
+        part("./runtime.mjs").holdSignals();
 }
 
 /**

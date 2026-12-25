@@ -8999,6 +8999,97 @@ fn passes_plainly(project: &Project, command: &[&str]) {
     );
 }
 
+/// The programs a suite starts and stops: a signal ends each as in a plain
+/// run, whether it cleans up first, counts who listens or never ends its
+/// turn, and a server stopped the moment it says it is ready keeps the lines
+/// that said so.
+#[cfg(unix)]
+#[test]
+fn programs_end_by_their_signals_as_in_a_plain_run() {
+    let project = linked_project(
+        "ended-by-signals",
+        &[
+            ("package.json", r#"{ "name": "ends", "type": "module" }"#),
+            (
+                "src/server.js",
+                "import { writeSync } from 'node:fs';\nsetTimeout(() => {\n  writeSync(1, 'ready');\n  const until = Date.now() + 300;\n  while (Date.now() < until);\n}, 10);\nsetInterval(() => {}, 1000);\n",
+            ),
+            // As signal-exit does it: a signal others listen for too is theirs.
+            (
+                "src/cleans-up.js",
+                "const signals = ['SIGTERM', 'SIGINT', 'SIGHUP'];\nfor (const signal of signals) {\n  process.on(signal, function cleanUp() {\n    if (process.listeners(signal).length !== 1) return;\n    console.log('cleaned up');\n    process.removeListener(signal, cleanUp);\n    process.kill(process.pid, signal);\n  });\n}\nconsole.log('ready');\nsetInterval(() => {}, 1000);\n",
+            ),
+            (
+                "src/closes.js",
+                "process.once('SIGTERM', () => console.log('closing'));\nconsole.log('ready');\nsetInterval(() => {}, 1000);\n",
+            ),
+            (
+                "test/ends.test.js",
+                r#"import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+
+function start(file) {
+  const child = spawn(process.execPath, [file], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let said = '';
+  child.stdout.on('data', (data) => { said += data; });
+  return {
+    child,
+    says: async (word) => { while (!said.includes(word)) await new Promise((done) => child.stdout.once('data', done)); },
+    ended: new Promise((done) => child.on('close', (code, signal) => done({ code, signal, said }))),
+  };
+}
+
+test('a server', async () => {
+  const { child, says, ended } = start('src/server.js');
+  await says('ready');
+  child.kill();
+  assert.deepEqual(await ended, { code: null, signal: 'SIGTERM', said: 'ready' });
+});
+
+test('a program that cleans up', async () => {
+  const { child, says, ended } = start('src/cleans-up.js');
+  await says('ready');
+  child.kill('SIGINT');
+  assert.deepEqual(await ended, { code: null, signal: 'SIGINT', said: 'ready\ncleaned up\n' });
+});
+
+test('a program asked twice', async () => {
+  const { child, says, ended } = start('src/closes.js');
+  await says('ready');
+  child.kill();
+  await says('closing');
+  child.kill();
+  assert.deepEqual(await ended, { code: null, signal: 'SIGTERM', said: 'ready\nclosing\n' });
+});
+
+test('a script that never ends', () => {
+  const { signal } = spawnSync(process.execPath, ['-e', 'for (;;) {}'], { timeout: 500 });
+  assert.equal(signal, 'SIGTERM');
+});
+
+test('a signal of the test itself', () => {
+  let heard = 0;
+  process.once('SIGINT', () => { heard += 1; });
+  assert.deepEqual([process.listenerCount('SIGINT'), process.emit('SIGINT'), process.emit('SIGINT'), heard], [1, true, false, 1]);
+});
+"#,
+            ),
+        ],
+    );
+    passes_plainly(&project, &["node", "--test"]);
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    for file in ["src/server.js", "src/cleans-up.js", "src/closes.js"] {
+        let reply = project
+            .supercov(&["runs", "latest", "file", file, "--json"])
+            .json();
+        assert_eq!(
+            reply["data"]["counts"]["uncoveredLines"], 0,
+            "{file}: {reply}"
+        );
+    }
+}
+
 /// A commit hands its hooks the index it is made of, and in a linked checkout
 /// the repository too. Supercov made its copy's repository in them: a
 /// `git commit -a` whose hook ran Supercov held no changes, and git then hid
