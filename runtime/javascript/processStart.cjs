@@ -178,6 +178,9 @@ function start() {
                 askBuiltin(id);
             return Reflect.apply(nodeBuiltin, this, [id]);
         };
+    else
+        // The runtime asks for Node's own modules by it, or by this.
+        Object.defineProperty(process, Symbol.for("supercov.builtin"), { value: builtin, configurable: true });
     // For the files that Node loads as ES modules, by their directory, and for
     // the runtime, which also runs where there is no such file.
     Object.defineProperty(process, Symbol.for(`supercov ${pathToFileURL(__dirname + sep).href}`), { value: module.exports, configurable: true });

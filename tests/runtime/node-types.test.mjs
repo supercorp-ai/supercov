@@ -36,9 +36,11 @@ function project(t) {
 }
 
 const supported = Number(process.versions.node.split(".")[0]) >= 22 && process.features.typescript;
+// Node 26 only strips types.
+const transforms = supported && process.allowedNodeEnvironmentFlags.has("--experimental-transform-types");
 const share = process.platform !== "win32" && process.versions.node.startsWith("22.") && !!process.getBuiltinModule("node:module").registerHooks;
 for (const mode of ["strip", "transform"]) {
-  test(`native TypeScript workers use the loaded source in ${mode} mode`, { skip: !supported }, t => {
+  test(`native TypeScript workers use the loaded source in ${mode} mode`, { skip: mode === "strip" ? !supported : !transforms }, t => {
     const { write, run } = project(t);
     write("test/a.test.ts", `
       import { writeFileSync } from "node:fs";
@@ -137,7 +139,7 @@ test("workers check each translated file against the coordinator's index", { ski
   assert.equal(output.match(/shared TypeScript/g)?.length, 2, output);
 });
 
-test("native TypeScript keeps source locations and does not translate CommonJS as an ES module", { skip: !supported }, t => {
+test("native TypeScript keeps source locations and does not translate CommonJS as an ES module", { skip: !transforms }, t => {
   const { write, run } = project(t);
   write("test/line.test.mts", `import assert from "node:assert/strict";
 enum State {

@@ -3,10 +3,21 @@
 // found nothing was looking for. register.mjs registers these hooks in the
 // thread that loads modules where Node can, and in one of their own where it
 // cannot (resolve-loader.mjs).
+const { registerHooks } = require("node:module");
 const { dirname, resolve: resolvePath, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const { askBuiltin, files, part } = require("./processStart.cjs");
 const { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } = files;
+// Whether this thread can have a `load` hook. Before 22.22.3, 24.11.1 and
+// 25.1, Node runs a CommonJS file that is imported while there is one with a
+// `require` of its own making, which has no `require.cache` and goes past
+// `Module._load`. Any `--import` makes Node import the program too, so every
+// CommonJS test file failed at its `require("node:test")` there. Such a Node
+// has the resolve hook alone.
+const [major, minor, patch] = process.versions.node.split(".").map(Number);
+const version = major * 1e4 + minor * 1e2 + patch;
+const LOAD_HOOK = typeof registerHooks === "function" &&
+    (version >= 250100 || (major === 24 && version >= 241101) || (major === 22 && version >= 222203));
 // Supercov's own files, as an ES module names them.
 const OWN_FILES = pathToFileURL(__dirname + sep).href;
 const RUNTIME = `${OWN_FILES}runtime.mjs`;
@@ -381,6 +392,8 @@ function resolveSync(specifier, context, nextResolve) {
         return { url: known[0], format: known[1] ?? undefined, shortCircuit: true };
     try {
         const resolved = intoCopy(throughRequireHook(nextResolve(specifier, context)));
+        if (!LOAD_HOOK)
+            noteLoaded(resolved.url);
         if (key && start?.noted)
             noteStart(key, specifier, resolved);
         return resolved;
@@ -425,14 +438,17 @@ function mapToCopy(source, filename) {
 async function load(url, context, nextLoad) {
     return loaded(url, await nextLoad(url, context));
 }
+// Every module this process loads, required or imported: a server's runtime
+// rescans the module cache for new ones only when this moved. A built-in
+// (`node:path`) is never an entry of that cache, so it does not move it: a
+// Next server requires `path` on nearly every request, and every request
+// rescanned hundreds of keys for nothing.
+function countLoad() {
+    globalThis.__SUPERCOV_MODULE_LOADS__ = (globalThis.__SUPERCOV_MODULE_LOADS__ ?? 0) + 1;
+}
 function loadSync(url, context, nextLoad) {
-    // Every module this process loads, required or imported: a server's
-    // runtime rescans the module cache for new ones only when this moved. A
-    // built-in (`node:path`) is never an entry of that cache, so it does not
-    // move it: a Next server requires `path` on nearly every request, and
-    // every request rescanned hundreds of keys for nothing.
     if (!url.startsWith("node:"))
-        globalThis.__SUPERCOV_MODULE_LOADS__ = (globalThis.__SUPERCOV_MODULE_LOADS__ ?? 0) + 1;
+        countLoad();
     if (context.conditions?.includes("require"))
         return nextLoad(url, context);
     if (url === RUNTIME)
@@ -454,8 +470,15 @@ function loaded(url, result) {
     return mapped === text ? result : { ...result, source: mapped };
 }
 
+// Whether this thread can have the resolve hook, and nothing here needs a
+// `load` hook it cannot have. The hooks are in a thread of their own if not.
+const RESOLVE_HOOK = typeof registerHooks === "function" && (LOAD_HOOK || !NODE_COVERAGE_FILTERS);
+
 module.exports = {
+    LOAD_HOOK,
     NODE_COVERAGE_FILTERS,
+    RESOLVE_HOOK,
+    countLoad,
     initialize,
     load,
     loadSync,

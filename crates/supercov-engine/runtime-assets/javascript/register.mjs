@@ -74,9 +74,10 @@ Object.defineProperty(globalThis, Symbol.for("supercov.wrapImportedCapability"),
 if (!process.__SUPERCOV_DIAGNOSTIC_REPORTER__ &&
     [env.SUPERCOV_VERBOSE, env.SUPERCOV_DEBUG].some((value) => value === "1" || value === "true" || value === "yes"))
     part("./diagnostics.cjs");
-// Node before 22.15 and 23.5 has no module hooks in this thread, and there
-// Supercov's ES modules import the runtime as the ES module it is.
-if (typeof Module.registerHooks !== "function")
+// Supercov's ES modules get this process's runtime from the `load` hook. Where
+// this thread has none, they import it as the ES module it is.
+const hooks = part("./moduleHooks.cjs");
+if (!hooks.LOAD_HOOK)
     setRuntime(await import(`${own}runtime.mjs`));
 // Direct instrumentation must initialize the collector before script files
 // with no import boundary evaluate. Other modes let the runner adapter or an
@@ -287,7 +288,6 @@ const loaderData = {
     supportFile: env.SUPERCOV_SUPPORT_DIR ? part("./supportNotes.cjs").noteSupport(env.SUPERCOV_SUPPORT_DIR) : undefined,
     missingFile: env.SUPERCOV_MISSING_LOADS,
 };
-const hooks = part("./moduleHooks.cjs");
 hooks.initialize(loaderData);
 if (loaderData.missingFile)
     Module._resolveFilename = hooks.resolvingInCopy(Module._resolveFilename);
@@ -380,7 +380,7 @@ function inspectExports(value, depth = 0) {
 const { registerHooks } = Module;
 let resolveHooks;
 let resolveRegistered = true;
-let resolveOffDuringRequire = typeof registerHooks === "function";
+let resolveOffDuringRequire = hooks.RESOLVE_HOOK;
 const resolveBack = () => {
     if (!resolveRegistered) {
         resolveHooks = registerHooks({ resolve: hooks.resolveSync });
@@ -437,18 +437,30 @@ Module.prototype._compile = function _compile(content, filename, ...rest) {
     }
     return Reflect.apply(compile, this, [content, filename, ...rest]);
 };
-if (typeof registerHooks === "function") {
+if (hooks.RESOLVE_HOOK) {
     resolveHooks = registerHooks({ resolve: hooks.resolveSync });
-    const sharedTypes = env.SUPERCOV_NODE_TYPES && part("./nodeTypes.cjs").reader();
-    registerHooks({
-        load(url, context, nextLoad) {
+    if (hooks.LOAD_HOOK) {
+        const sharedTypes = env.SUPERCOV_NODE_TYPES && part("./nodeTypes.cjs").reader();
+        registerHooks({
+            load(url, context, nextLoad) {
+                resolveBack();
+                const loaded = hooks.loadSync(url, context, nextLoad);
+                if (sharedTypes && resolveOffDuringRequire && loaded.format === "module-typescript")
+                    return sharedTypes(url, loaded);
+                return loaded;
+            },
+        });
+    }
+    else {
+        // The same for a file a `require` loads; the resolve hook does the
+        // rest for one that is imported.
+        const { load: loadFile } = Module.prototype;
+        Module.prototype.load = function load(...args) {
             resolveBack();
-            const loaded = hooks.loadSync(url, context, nextLoad);
-            if (sharedTypes && resolveOffDuringRequire && loaded.format === "module-typescript")
-                return sharedTypes(url, loaded);
-            return loaded;
-        },
-    });
+            hooks.countLoad();
+            return Reflect.apply(loadFile, this, args);
+        };
+    }
     Module.registerHooks = function (...args) {
         resolveBack();
         resolveOffDuringRequire = false;
