@@ -173,6 +173,7 @@ for (const name of [
   "__SUPERCOV_PHASE_ID__",
   "__SUPERCOV_RESET__",
   "__SUPERCOV_SERVER_PHASE_STORAGES__",
+  "__SUPERCOV_SIGNAL_WATCH__",
   "__SUPERCOV_TERMINATION_FLUSHERS__",
   "__SUPERCOV_TERMINATION_INSTALLED__",
   "__SUPERCOV_WASM_REGIONS__",
@@ -359,6 +360,14 @@ var _a6;
 var serverPhaseStorage = (_a6 = serverPhaseStorages.get(runtimeInstance)) != null ? _a6 : createServerPhaseStorage();
 if (serverPhaseStorage)
   serverPhaseStorages.set(runtimeInstance, serverPhaseStorage);
+// Made before any test runs: what runs in its scope runs in no test's context.
+var outsideContexts = createOutsideContexts();
+function createOutsideContexts() {
+  if (!serverPhaseStorage)
+    return void 0;
+  const { AsyncResource } = nodeModule("node:async_hooks");
+  return AsyncResource ? new AsyncResource("SUPERCOV") : void 0;
+}
 // A request's work, until its response has finished: what an attempt's
 // request set off and left running after it was answered -- a promise no one
 // awaits, a poller a first request started that later requests' work runs
@@ -637,7 +646,7 @@ function installProbeV2AsyncHook() {
       }
     }).enable();
     // Another host may make hooks it never calls: Node calls one here.
-    new hooks.AsyncResource("SUPERCOV").runInAsyncScope(() => {
+    outsideContexts.runInAsyncScope(() => {
     });
     if (!called && serverPhaseStorage) {
       followStoredContext(serverPhaseStorage);
@@ -1311,6 +1320,7 @@ function nextUnscopedRequest() {
 function beginBufferedServerEvidence(scope) {
   if (isBrowser)
     return;
+  holdSignals();
   switchWasmOwner(scope);
   const key = attemptKey(scope);
   if (state.buffers.has(key))
@@ -1501,17 +1511,10 @@ function closeBackgroundShard(fs, path) {
   }
 }
 var _a7;
-// Evidence buffered for the current turn is lost when a signal ends the
-// process, because "exit" does not run for one -- and killing a child in
-// teardown is exactly how a suite stops a gateway it started. Flush on the
-// terminating signals as well as on exit.
-//
-// Exactly one listener per signal serves every flusher: two of our own would
-// each see a sibling listener, neither would judge itself alone, and a
-// signalled process would stay alive. Having flushed, restore what the signal
-// would have done -- if nothing else is listening the program expected to die,
-// so re-raise with our listener gone; if the program installed its own handler
-// it deliberately suppressed that default and we must not exit on its behalf.
+// What a process has recorded and not yet written is lost where it ends
+// without an "exit": replaced by another program (`process.execve`, a cache
+// front end that hands itself over to the runner's Node), aborted, or ended by
+// a signal. `flush` is called before each of these too.
 function flushOnTermination(flush) {
   var _a9;
   if (typeof process === "undefined")
@@ -1522,63 +1525,107 @@ function flushOnTermination(flush) {
   if (runtimeGlobal.__SUPERCOV_TERMINATION_INSTALLED__)
     return;
   runtimeGlobal.__SUPERCOV_TERMINATION_INSTALLED__ = true;
-  const drain = () => {
-    var _a10;
-    for (const value of (_a10 = runtimeGlobal.__SUPERCOV_TERMINATION_FLUSHERS__) != null ? _a10 : []) {
-      try {
-        value();
-      } catch (e) {
-      }
-    }
-  };
   try {
-    process.on("exit", drain);
+    process.on("exit", drainBeforeEnd);
   } catch (e) {
   }
-  // `process.execve` replaces the process with another program: no "exit"
-  // runs, and what this one buffered would go with it. A cache front end
-  // that hands itself over to the runner's Node lost every line it ran.
-  try {
-    const execve = process.execve;
-    if (typeof execve === "function") {
-      process.execve = function supercovExecve() {
-        drain();
-        return execve.apply(this, arguments);
-      };
+  beforeCall("execve", drainBeforeEnd);
+  beforeCall("abort", drainBeforeEnd);
+  // Sent to the process itself, or to a group it may be in, a signal acts at
+  // once, where nothing watches for it.
+  beforeCall("kill", (pid, signal) => {
+    if (signal === 0 || pid > 0 && Number(pid) !== process.pid)
+      return;
+    drainBeforeEnd();
+    const watch = signalWatch();
+    if (watch) {
+      ENDING_SIGNALS.forEach((name) => watch.stop(name));
+      watch.held = false;
     }
-  } catch (e) {
-  }
-  const signals = ["SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"];
-  for (const signal of signals) {
+  });
+}
+function drainBeforeEnd() {
+  var _a9;
+  for (const flush of (_a9 = runtimeGlobal.__SUPERCOV_TERMINATION_FLUSHERS__) != null ? _a9 : []) {
     try {
-      process.on(signal, () => {
-        drain();
-        if (process.listenerCount(signal) <= 1) {
-          process.removeAllListeners(signal);
-          process.kill(process.pid, signal);
-        }
-      });
+      flush();
     } catch (e) {
     }
   }
-  // A listener keeps nothing alive, and a signal a process sends itself is
-  // handled on a later turn of its event loop: `process.kill(process.pid,
-  // "SIGTERM")` as a script's last line exited 0, once nothing else held the
-  // loop open, where alone it ended by the signal. A signal to itself that
-  // only this listener would take is drained and left to act at once.
+}
+function beforeCall(name, before) {
   try {
-    const kill = process.kill;
-    const numbered = { 1: "SIGHUP", 2: "SIGINT", 15: "SIGTERM", 21: "SIGBREAK" };
-    process.kill = function supercovKill(pid, signal) {
-      const name = signal === void 0 ? "SIGTERM" : typeof signal === "number" ? numbered[signal] : signal;
-      if (Number(pid) === process.pid && signals.indexOf(name) >= 0 && process.listenerCount(name) <= 1) {
-        drain();
-        process.removeAllListeners(name);
-      }
-      return kill.apply(this, arguments);
-    };
+    const original = process[name];
+    if (typeof original === "function")
+      process[name] = { [name]() {
+        before.apply(void 0, arguments);
+        return original.apply(this, arguments);
+      } }[name];
   } catch (e) {
   }
+}
+// A suite stops a server it started once that says it is ready, often in the
+// middle of the turn that said so, and a signal nothing listens for ends a
+// process at once. From the first thing a process has to write, these wait
+// until its turn is over: it writes, and ends by the signal.
+//
+// Node watches a signal for as long as `process` has a listener for it. One of
+// Supercov's would be seen: signal-exit ends a process only where all
+// listeners are its own, a test counts them, or emits a signal itself. So
+// Node's own two functions are asked instead, and `process.emit`, which Node
+// calls when a signal it watches comes, is Supercov's while they begin. A
+// signal the program listens for already they leave alone, and they stop
+// watching once it no longer does: the next thing to write asks again.
+//
+// A script that never ends its turn is not ended by these signals where it has
+// something to write, as where the program listens for them.
+var ENDING_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"];
+function signalWatch() {
+  if (runtimeGlobal.__SUPERCOV_SIGNAL_WATCH__ !== void 0)
+    return runtimeGlobal.__SUPERCOV_SIGNAL_WATCH__;
+  // None in a worker, which no signal reaches, and in Bun.
+  let watch = null;
+  try {
+    // The process itself: Jest gives a test file a copy of it.
+    const real = nodeModule("node:process");
+    const start = real.listeners("newListener").find((listener) => listener.name === "startListeningIfSignal");
+    const stop = real.listeners("removeListener").find((listener) => listener.name === "stopListeningIfSignal");
+    if (start && stop) {
+      watch = { real, start, stop, kill: real.kill, held: false };
+      real.on("removeListener", (name) => {
+        if (ENDING_SIGNALS.indexOf(name) >= 0)
+          watch.held = false;
+      });
+    }
+  } catch (e) {
+  }
+  return runtimeGlobal.__SUPERCOV_SIGNAL_WATCH__ = watch;
+}
+function holdSignals() {
+  const watch = signalWatch();
+  if (watch === null || watch.held)
+    return;
+  watch.held = true;
+  const { real, start } = watch;
+  const own = Object.getOwnPropertyDescriptor(real, "emit");
+  try {
+    real.emit = endBySignal;
+    // What handles a signal runs in the context that began to watch it: in
+    // no test's.
+    outsideContexts.runInAsyncScope(() => ENDING_SIGNALS.forEach((name) => start(name)));
+  } catch (e) {
+  } finally {
+    if (own)
+      Object.defineProperty(real, "emit", own);
+    else
+      delete real.emit;
+  }
+}
+function endBySignal(signal) {
+  const { real, kill } = signalWatch();
+  if (real.listenerCount(signal) > 0)
+    return real.emit.apply(real, arguments);
+  kill.call(real, real.pid, signal);
 }
 // Rust compiled to wasm and measured by the Rust frontend keeps what it ran
 // in the module's memory, behind `__supercov_region_<crate>`. When the run
@@ -1631,6 +1678,7 @@ function registerWasmRealm(realm) {
   const Instance = wasm.Instance;
   function Recorded(module, imports) {
     const instance = new Instance(module, imports);
+    holdSignals();
     instances.push(instance);
     activateWasm(instance);
     return instance;
@@ -1648,6 +1696,7 @@ function registerWasmRealm(realm) {
       wasm[name] = function() {
         return original.apply(wasm, arguments).then(function(result) {
           const instance = result instanceof Instance ? result : result.instance;
+          holdSignals();
           instances.push(instance);
           activateWasm(instance);
           return result;
@@ -1907,6 +1956,7 @@ function scheduleServerFlush() {
   // that is still on disk before the process yields past this turn.
   if (!state.serverFlushScheduled) {
     state.serverFlushScheduled = true;
+    holdSignals();
     queueMicrotask(() => {
       state.serverFlushScheduled = false;
       flushJournals();
