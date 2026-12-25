@@ -143,7 +143,8 @@ function appendJsonLineDurableSync(path, data) {
 }
 // Local attempts name one scope throughout. An assertion-heavy test can
 // repeat a probe millions of times, so send its description once per
-// block. Adjacent events at the same time and in the same phase share
+// block: what is not a module's probe, which its number names (runtime.mjs,
+// probeNumbers). Adjacent events at the same time and in the same phase share
 // those two values, in their original order. Each block has its
 // own tables to bound both temporary strings and the lookup maps.
 function writeServerBlocks(events, write) {
@@ -175,7 +176,12 @@ function writeServerBlocks(events, write) {
                 row = [phase, events.times[at], []];
                 rows.push(row);
             }
-            const probe = events.ids[at++];
+            const number = events.ids[at++];
+            if (number % 4 !== 3) {
+                row[2].push(number);
+                continue;
+            }
+            const probe = (number - 3) / 4;
             let id = indexes[probe];
             // Each stored index includes the block start and is one-based.
             // A previous block can only have assigned values up to first.
@@ -183,9 +189,9 @@ function writeServerBlocks(events, write) {
                 id = indexes[probe] = first + probes.length + 1;
                 probes.push(events.probes[probe]);
             }
-            row[2].push(id - first - 1);
+            row[2].push(4 * (id - first - 1) + 3);
         }
-        write((first ? "," : "") + JSON.stringify({ probes, phases, rows }));
+        write((first ? "," : "") + JSON.stringify({ modules: events.modules, probes, phases, rows }));
     }
 }
 

@@ -1,0 +1,1 @@
+- JavaScript tests under node:test, AVA and tap record their coverage as numbers instead of a name for each line and condition they reach.

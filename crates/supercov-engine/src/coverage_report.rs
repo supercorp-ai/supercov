@@ -845,9 +845,10 @@ pub struct TestResultRecord<S> {
 // single one itself. Avoid building a second index for those tests.
 const SERVER_BLOCK_SIZE: usize = 16_384;
 
-/// A local Node result records each probe and phase once per
-/// block. Only the repeated names are shared. Each occurrence keeps its
-/// own time and position, even on a return to a previous phase.
+/// A local Node result records each phase, and each probe that is not a
+/// module's, once per block. Only the repeated names are shared. Each
+/// occurrence keeps its own time and position, even on a return to a previous
+/// phase.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -860,9 +861,97 @@ struct InlineAttempt {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct ServerBlock {
+    /// The modules whose probes the rows name by number, each with how many
+    /// points and decisions it has. A block without them, as releases up to
+    /// 5.2.13 wrote it, names only its own `probes`, by their index.
+    #[serde(default)]
+    modules: Option<Vec<(String, usize, usize)>>,
     probes: Vec<ServerProbe>,
     phases: Vec<Option<String>>,
     rows: Vec<(usize, i64, Vec<usize>)>,
+}
+
+/// What a number in a block's rows names (`probeNumbers` in the runtime). Its
+/// lowest two bits say which of these it is; `point` and `decision` count
+/// through the block's modules.
+///
+/// - 0: the hit of a point, `4 * point`
+/// - 1: what a selection at a point gave, `4 * (4 * point + outcome) + 1`
+/// - 2: a decision's vector, `4 * (DECISION_KEYS * decision + key) + 2`
+/// - 3: one of the block's own probes, `4 * index + 3`
+struct NumberedProbes {
+    /// Each module's key, and its first point and first decision.
+    modules: Vec<(String, usize, usize)>,
+    points: usize,
+    decisions: usize,
+}
+
+/// Four for each vector of a decision of six conditions, the widest a module
+/// numbers the vectors of. A key is `2 * encoded + outcome`, where `encoded`
+/// is the conditions in base three, the first lowest (0 not evaluated, 1
+/// false, 2 true), under a leading 1.
+const DECISION_KEYS: usize = 4 * 3usize.pow(6);
+
+impl NumberedProbes {
+    fn new(modules: Vec<(String, usize, usize)>) -> Self {
+        let (mut points, mut decisions) = (0usize, 0usize);
+        let modules = modules
+            .into_iter()
+            .map(|(key, own_points, own_decisions)| {
+                let first = (key, points, decisions);
+                points = points.saturating_add(own_points);
+                decisions = decisions.saturating_add(own_decisions);
+                first
+            })
+            .collect();
+        Self {
+            modules,
+            points,
+            decisions,
+        }
+    }
+
+    /// The probe of a number that is not one of the block's own.
+    fn probe(&self, number: usize) -> Option<ServerProbe> {
+        let rest = number / 4;
+        if number % 4 == 2 {
+            let (at, key) = (rest / DECISION_KEYS, rest % DECISION_KEYS);
+            let mut values = Vec::new();
+            let mut encoded = key / 2;
+            while encoded > 1 {
+                values.push([None, Some(false), Some(true)][encoded % 3]);
+                encoded /= 3;
+            }
+            // What is left is the leading 1.
+            if at >= self.decisions || encoded != 1 {
+                return None;
+            }
+            let (module, _, first) =
+                &self.modules[self.modules.partition_point(|(.., first)| *first <= at) - 1];
+            return Some(ServerProbe {
+                record_type: "decision".into(),
+                vector: Some(McdcVector {
+                    values,
+                    outcome: key % 2 == 1,
+                }),
+                id: Some(format!("~d{module}.{}", at - first)),
+                outcome: None,
+            });
+        }
+        let selection = number % 4 == 1;
+        let at = if selection { rest / 4 } else { rest };
+        if at >= self.points {
+            return None;
+        }
+        let (module, first, _) =
+            &self.modules[self.modules.partition_point(|(_, first, _)| *first <= at) - 1];
+        Some(ServerProbe {
+            record_type: if selection { "logical" } else { "hit" }.into(),
+            vector: None,
+            id: Some(format!("~p{module}.{}", at - first)),
+            outcome: selection.then(|| ["SF", "ST", "RF", "RT"][rest % 4].into()),
+        })
+    }
 }
 
 impl InlineAttempt {
@@ -893,19 +982,18 @@ impl InlineAttempt {
             .into(),
         });
         let mut unique = crate::interned::FastSet::<std::sync::Arc<ServerProbe>>::default();
+        let mut share = |probe: ServerProbe| {
+            if let Some(previous) = unique.get(&probe) {
+                return previous.clone();
+            }
+            let shared = std::sync::Arc::new(probe);
+            unique.insert(shared.clone());
+            shared
+        };
         for block in self.blocks {
-            let probes: Vec<_> = block
-                .probes
-                .into_iter()
-                .map(|probe| {
-                    if let Some(previous) = unique.get(&probe) {
-                        return previous.clone();
-                    }
-                    let shared = std::sync::Arc::new(probe);
-                    unique.insert(shared.clone());
-                    shared
-                })
-                .collect();
+            let probes: Vec<_> = block.probes.into_iter().map(&mut share).collect();
+            let numbered = block.modules.map(NumberedProbes::new);
+            let mut named = FastMap::<usize, std::sync::Arc<ServerProbe>>::default();
             for (phase, time, ids) in block.rows {
                 let phase_id = block
                     .phases
@@ -919,7 +1007,19 @@ impl InlineAttempt {
                     request: None,
                 });
                 for id in ids {
-                    let probe = probes.get(id).ok_or("unknown inline server probe")?.clone();
+                    let probe = match &numbered {
+                        None => probes.get(id).cloned(),
+                        Some(_) if id % 4 == 3 => probes.get(id / 4).cloned(),
+                        Some(numbered) => match named.get(&id) {
+                            Some(probe) => Some(probe.clone()),
+                            None => numbered.probe(id).map(|probe| {
+                                let probe = share(probe);
+                                named.insert(id, probe.clone());
+                                probe
+                            }),
+                        },
+                    }
+                    .ok_or("unknown inline server probe")?;
                     records.push(ServerRecord {
                         probe,
                         context: context.clone(),
@@ -9617,6 +9717,117 @@ mod tests {
         }
         result["server"] = serde_json::json!({});
         assert!(serde_json::from_value::<RawTestResult>(result).is_err());
+    }
+
+    #[test]
+    fn inline_server_blocks_name_the_probes_of_modules_by_number() {
+        let mut result = serde_json::to_value(raw("t", 0, "passed", &[])).unwrap();
+        let scope = serde_json::json!({
+            "version":1,"runId":"run","workerId":"w","testId":"t","testKey":"t","retry":0,"attemptId":"a"
+        });
+        let hit = |point: usize| 4 * point;
+        let selected = |point: usize, outcome: usize| 4 * (4 * point + outcome) + 1;
+        let vector = |decision: usize, encoded: usize, outcome: usize| {
+            4 * (DECISION_KEYS * decision + 2 * encoded + outcome) + 2
+        };
+        let own = |index: usize| 4 * index + 3;
+        // Points and decisions count through the modules, in their order.
+        let numbers = [
+            hit(0),
+            hit(4),
+            own(0),
+            selected(2, 3),
+            selected(3, 0),
+            // In base three under a leading 1, the first condition lowest: 12
+            // is one condition true, 110 one not evaluated and one false.
+            vector(0, 3 + 2, 1),
+            vector(2, 9 + 3, 0),
+            hit(4),
+        ];
+        let mut block = serde_json::json!({
+            "modules": [["m", 3, 1], ["n", 2, 2]],
+            "probes": [{"type":"hit","id":"a"}],
+            "phases": [null, "assertion"],
+            "rows": [[1, 6, numbers]]
+        });
+        // The next block numbers modules of its own.
+        let next = serde_json::json!({
+            "modules": [["n", 2, 2]], "probes": [], "phases": [null], "rows": [[0, 7, [hit(1)]]]
+        });
+        result["server"] = serde_json::json!({"scope":scope, "blocks":[block, next]});
+        let read: RawTestResult = serde_json::from_value(result.clone()).unwrap();
+        let mut events = vec![serde_json::json!({"type":"inline-values","scope":scope})];
+        for (probe, time, phase) in [
+            (serde_json::json!({"type":"hit","id":"~pm.0"}), 6, true),
+            (serde_json::json!({"type":"hit","id":"~pn.1"}), 6, true),
+            (serde_json::json!({"type":"hit","id":"a"}), 6, true),
+            (
+                serde_json::json!({"type":"logical","id":"~pm.2","outcome":"RT"}),
+                6,
+                true,
+            ),
+            (
+                serde_json::json!({"type":"logical","id":"~pn.0","outcome":"SF"}),
+                6,
+                true,
+            ),
+            (
+                serde_json::json!({"type":"decision","id":"~dm.0","vector":{"values":[true],"outcome":true}}),
+                6,
+                true,
+            ),
+            (
+                serde_json::json!({"type":"decision","id":"~dn.1","vector":{"values":[null,false],"outcome":false}}),
+                6,
+                true,
+            ),
+            (serde_json::json!({"type":"hit","id":"~pn.1"}), 6, true),
+            (serde_json::json!({"type":"hit","id":"~pn.1"}), 7, false),
+        ] {
+            let mut event = probe;
+            event["timestampMs"] = time.into();
+            if phase {
+                event["phaseId"] = "assertion".into();
+            }
+            event["scope"] = scope.clone();
+            events.push(event);
+        }
+        assert_eq!(
+            serde_json::to_value(&read.server).unwrap(),
+            serde_json::Value::Array(events)
+        );
+        // One description for a probe, however it was named.
+        for again in [8, 9] {
+            assert!(std::sync::Arc::ptr_eq(
+                &read.server[2].probe,
+                &read.server[again].probe
+            ));
+        }
+        for unknown in [
+            own(1),
+            hit(5),
+            selected(5, 0),
+            vector(3, 5, 1),
+            // Neither has the leading 1.
+            vector(0, 0, 1),
+            vector(0, 2, 0),
+        ] {
+            block["rows"] = serde_json::json!([[0, 1, [unknown]]]);
+            result["server"]["blocks"] = serde_json::json!([block]);
+            assert!(
+                serde_json::from_value::<RawTestResult>(result.clone())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unknown inline server probe"),
+                "{unknown}"
+            );
+        }
+        // Sizes no file has are no reason to read past the modules' own.
+        block["modules"] = serde_json::json!([["m", usize::MAX, usize::MAX], ["n", 2, 2]]);
+        block["rows"] = serde_json::json!([[0, 1, [hit(7)]]]);
+        result["server"]["blocks"] = serde_json::json!([block]);
+        let read: RawTestResult = serde_json::from_value(result).unwrap();
+        assert_eq!(read.server[1].probe.id.as_deref(), Some("~pm.7"));
     }
 
     #[test]

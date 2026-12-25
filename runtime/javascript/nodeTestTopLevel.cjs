@@ -32,7 +32,8 @@ function beginTopLevel(file) {
     beginBufferedServerEvidence(scope);
     activateCoverageScope(scope);
     return (code) => {
-        writeRunnerEvidence(identity, code === 0 ? "passed" : "failed", scope, process.env.SUPERCOV_EVIDENCE_DIR, takeNodeAssertionPhases(scope), flushBufferedServerEvidence(scope));
+        const evidenceDirectory = process.env.SUPERCOV_EVIDENCE_DIR;
+        writeRunnerEvidence(identity, code === 0 ? "passed" : "failed", scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushBufferedServerEvidence(scope, Boolean(evidenceDirectory)));
     };
 }
 

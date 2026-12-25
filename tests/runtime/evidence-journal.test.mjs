@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { attemptEvents } from './fixtures/attempt-events.mjs';
+import { attemptEvents, writtenEvents } from './fixtures/attempt-events.mjs';
 
 const reporter = new URL('../../runtime/javascript/vitestReporter.mjs', import.meta.url).href;
 const atomic = new URL('../../runtime/javascript/atomic.cjs', import.meta.url).href;
@@ -128,7 +128,8 @@ test('a large local attempt preserves every timestamp, phase and vector across b
     ...(i >= probes.length ? { phaseId: 'assertion ' + i }
       : i % 30 < 20 ? { phaseId: 'phase ' + (Math.floor(i / 5) % 5) } : {}), scope: 'previous',
   }));
-  const server = { scope, probes, ids,
+  // A table's own probes: a number each, whose two lowest bits say so.
+  const server = { scope, modules: [], probes, ids: ids.map((id) => 4 * id + 3),
     times: events.map(e => e.timestampMs), spans: events.flatMap((e, i) =>
       i === 0 || e.phaseId !== events[i - 1].phaseId ? [{ start: i, phaseId: e.phaseId }] : []) };
   appendEvidenceRecord(directory, 'node_test', { server });
@@ -143,10 +144,7 @@ test('a large local attempt preserves every timestamp, phase and vector across b
   assert.equal(local.server.blocks[1].phases.length, 16384);
   assert.equal(local.server.blocks[2].probes.length, 2);
   assert.ok(local.server.blocks[0].rows.some(([, , ids]) => ids.length > 1));
-  assert.deepEqual(local.server.blocks.flatMap(({ probes, phases, rows }) =>
-    rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => ({
-      ...probes[probe], timestampMs, ...(phases[phase] === null ? {} : { phaseId: phases[phase] }), scope: 'previous',
-    })))), events);
+  assert.deepEqual(writtenEvents({ scope: 'previous', blocks: local.server.blocks }), events);
 });
 
 test('a small local attempt is one line of its journal, as tables', async t => {
@@ -155,8 +153,10 @@ test('a small local attempt is one line of its journal, as tables', async t => {
   const { appendEvidenceRecord } = await import(atomic);
   const scope = { attemptId: 'owner' };
   const probes = [{ type: 'hit', id: 'hit "\nλ' }, { type: 'logical', id: 'logical', outcome: 'RF' }];
-  const server = { scope, probes, ids: [0, 1, 0], times: [5, 5, 6], spans: [{ start: 0 }, { start: 2, phaseId: 'later' }] };
-  const blocks = [{ probes, phases: [null, 'later'], rows: [[0, 5, [0, 1]], [1, 6, [0]]] }];
+  // The module's first point between two probes of the table's own.
+  const modules = [['module', 2, 1]];
+  const server = { scope, modules, probes, ids: [7, 0, 3, 7], times: [5, 5, 5, 6], spans: [{ start: 0 }, { start: 3, phaseId: 'later' }] };
+  const blocks = [{ modules, probes: [probes[1], probes[0]], phases: [null, 'later'], rows: [[0, 5, [3, 0, 7]], [1, 6, [3]]] }];
   appendEvidenceRecord(directory, 'node_test', { test: 'first', server });
   appendEvidenceRecord(directory, 'node_test', { server });
   appendEvidenceRecord(directory, 'node_test', { test: 'last', server: [] });
@@ -205,10 +205,7 @@ test('large Node attempts match durable journals when an earlier assertion resum
   writeRunnerEvidence(identity, 'passed', scope, result, [], observe(true));
   const [record] = records(result);
   assert.equal(record.server.blocks.length, 1);
-  const local = record.server.blocks.flatMap(({ probes, phases, rows }) =>
-    rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => ({
-      ...probes[probe], timestampMs, phaseId: phases[phase], scope,
-    }))));
+  const local = writtenEvents(record.server);
   assert.equal(local.length, 250 * 81 + 1);
   // The next hit in the same phase is already recorded.
   assert.equal(local[0].timestampMs, 93);
@@ -233,9 +230,11 @@ test('a returning assertion updates its original decisions even after adding a n
   const visit = (phaseId, time, value) => {
     Date.now = () => time;
     runtime.withCoverageCarrier({ version: 1, scope, phaseId }, () => {
-      for (const index of [0, 1]) {
+      // A decision by its place in a module, and one by its own id, as one
+      // too wide for a place to encode is.
+      for (const [index, width] of file.decisionWidths.entries()) {
         runtime.mcdcEndV2(file, index, value ? 2 : 1, value);
-        const frame = runtime.mcdcBegin('~dresume.' + index, file.decisionWidths[index]);
+        const frame = runtime.mcdcBegin('wide' + width, width);
         runtime.mcdcCondition(frame, 0, value);
         runtime.mcdcEnd(frame, value);
       }
@@ -252,12 +251,171 @@ test('a returning assertion updates its original decisions even after adding a n
     visit('first', 16, true);
   } finally { Date.now = original; }
   const events = attemptEvents(runtime.flushBufferedServerEvidence(scope, true));
+  // By its place, a vector is recorded again only once another context has
+  // recorded it: `second` and the second vector of `first` keep their times.
   assert.deepEqual(events, [
-    ['first', 16, true], ['second', 13, true], ['first', 14, false], ['third', 15, true],
-  ].flatMap(([phaseId, timestampMs, outcome]) => [2, 31].map((width, i) => ({
-    type: 'decision', id: '~dresume.' + i, timestampMs, phaseId, scope,
-    vector: { outcome, values: [outcome, ...Array(width - 1).fill(null)] },
-  }))));
+    ['first', 16, 16, true], ['second', 11, 13, true], ['first', 12, 14, false], ['third', 15, 15, true],
+  ].flatMap(([phaseId, placed, named, outcome]) => [2, 31].flatMap((width, i) =>
+    [['~dresume.' + i, placed], ['wide' + width, named]].map(([id, timestampMs]) => ({
+      type: 'decision', id, timestampMs, phaseId, scope,
+      vector: { outcome, values: [outcome, ...Array(width - 1).fill(null)] },
+    })))));
+});
+
+// What each test of `work` records, once as its result's tables, as written
+// too, and once as its journal's lines: all have to say the same. `work` names
+// its modules by `how`, so that neither time has any the other registered.
+async function recorded(t, name, work) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-numbered-'));
+  const env = process.env;
+  const now = Date.now;
+  process.env = { ...env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' };
+  t.after(() => {
+    Date.now = now;
+    process.env = env;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const runtime = await import('../../runtime/javascript/runtime.mjs');
+  const { runnerExecutionScope, readScopedServerEvidence, writeRunnerEvidence } = await import('../../runtime/javascript/runnerEvidence.cjs');
+  const observe = (inline) => {
+    const identities = ['a', 'b'].map((test) => ({ runner: 'node:test', name: `${name} ${test} ${inline}` }));
+    const scopes = identities.map(runnerExecutionScope);
+    for (const scope of scopes) runtime.beginBufferedServerEvidence(scope);
+    let time = 100;
+    Date.now = () => time++;
+    work(runtime, (test, phaseId, run) => runtime.withCoverageCarrier({ version: 1, scope: scopes[test], phaseId }, run), inline ? 'tables' : 'lines');
+    Date.now = now;
+    return scopes.map((scope, test) => {
+      const flushed = runtime.flushBufferedServerEvidence(scope, inline);
+      if (!flushed) return { events: [] };
+      const events = inline ? attemptEvents(flushed) : readScopedServerEvidence(scope, flushed).slice(1);
+      if (inline) {
+        const results = path.join(root, `results-${test}`);
+        writeRunnerEvidence(identities[test], 'passed', scope, results, [], flushed);
+        assert.deepEqual(writtenEvents(records(results)[0].server), events);
+      }
+      return { flushed, events: events.map(({ scope: _scope, ...event }) => event) };
+    });
+  };
+  const [tables, lines] = [observe(true), observe(false)];
+  assert.deepEqual(tables.map(({ events }) => events),
+    JSON.parse(JSON.stringify(lines.map(({ events }) => events)).replaceAll('-lines.', '-tables.')));
+  return tables;
+}
+
+test("a module's probes are numbers, and name what its journal's lines do", async t => {
+  const [{ flushed, events }, other] = await recorded(t, 'every kind', (runtime, within, how) => {
+    const file = runtime.registerProbeV2({
+      key: `kinds-${how}`, points: 9, pointAliases: [2, 1, 6, 5], decisionWidths: [2, 6, 7], selectionPoints: [5, 1],
+    });
+    const second = runtime.registerProbeV2({ key: `second-${how}`, points: 2, pointAliases: [], decisionWidths: [1] });
+    within(0, undefined, () => {
+      second.hit(1);
+      // A place that repeats an earlier one's id is that one.
+      for (const place of [0, 2, 1]) file.hit(place);
+      // A selection's outcomes: short falsy and truthy are one point.
+      for (const outcome of [3, 1, 0]) file.hit(5 + outcome);
+      // The first condition true, the second not reached: 2 in base three.
+      file.end(0, 2, 1);
+      file.end(0, 1, undefined);
+      // Six conditions fit a number; seven are described in the table.
+      file.end(1, 3 ** 6 - 1, 1);
+      file.end(2, 3 ** 7 - 1, 1);
+      second.end(0, 2, 1);
+      second.hit(0);
+    });
+    within(1, 'phase', () => file.hit(0));
+  });
+  const [one, two] = flushed.modules.map(([key]) => key);
+  assert.deepEqual([one, two], ['second-tables', 'kinds-tables']);
+  // The modules in the order the test first names them, with their sizes.
+  assert.deepEqual(flushed.modules, [[one, 2, 1], [two, 9, 3]]);
+  // Only what no number can name is described.
+  assert.deepEqual(flushed.probes, [{ type: 'decision', id: `~d${two}.2`, vector: { values: Array(7).fill(true), outcome: true } }]);
+  assert.deepEqual(events.map(({ type, id, outcome, vector }) => [type, id, vector ? vector.values.map(String).join() + ' ' + vector.outcome : outcome]), [
+    ['hit', `~p${one}.1`, undefined],
+    ['hit', `~p${two}.0`, undefined],
+    ['hit', `~p${two}.1`, undefined],
+    ['hit', `~p${two}.8`, undefined],
+    ['logical', `~p${two}.8`, 'RT'],
+    ['hit', `~p${two}.5`, undefined],
+    ['logical', `~p${two}.5`, 'ST'],
+    ['logical', `~p${two}.5`, 'SF'],
+    ['decision', `~d${two}.0`, 'true,null true'],
+    ['decision', `~d${two}.0`, 'false,null false'],
+    ['decision', `~d${two}.1`, 'true,true,true,true,true,true true'],
+    ['decision', `~d${two}.2`, 'true,true,true,true,true,true,true true'],
+    ['decision', `~d${one}.0`, 'true true'],
+    ['hit', `~p${one}.0`, undefined],
+  ]);
+  assert.deepEqual(other.flushed.modules, [['kinds-tables', 9, 3]]);
+  assert.deepEqual(other.events.map(({ id, phaseId }) => [id, phaseId]), [['~pkinds-tables.0', 'phase']]);
+});
+
+test('a probe two tests take turns in is once in each, at its last time', async t => {
+  const [a, b] = await recorded(t, 'turns', (runtime, within, how) => {
+    const file = runtime.registerProbeV2({ key: `turns-${how}`, points: 3, pointAliases: [], decisionWidths: [1] });
+    const visit = () => { for (const place of [0, 1]) file.hit(place); file.end(0, 2, 1); };
+    // Within one phase of each: what the other recorded in between makes
+    // every probe of it record again.
+    within(0, 'p', () => {
+      visit();
+      within(1, 'q', visit);
+      visit();
+      file.hit(2);
+      within(1, 'q', visit);
+      visit();
+    });
+  });
+  for (const [{ flushed, events }, phase] of [[a, 'p'], [b, 'q']]) {
+    assert.equal(new Set(flushed.ids).size, flushed.ids.length);
+    assert.deepEqual(events.map(({ type, id }) => `${type} ${id}`), ['hit ~pturns-tables.0', 'hit ~pturns-tables.1', 'decision ~dturns-tables.0', 'hit ~pturns-tables.2'].slice(0, flushed.ids.length));
+    assert.ok(events.every((event) => event.phaseId === phase));
+  }
+  assert.deepEqual(a.events.map(({ timestampMs }) => timestampMs), [113, 114, 115, 109]);
+  assert.deepEqual(b.events.map(({ timestampMs }) => timestampMs), [110, 111, 112]);
+});
+
+test('a module evaluated again has the numbers it had, and its probes are recorded once', async t => {
+  const [again, shared] = await recorded(t, 'again', (runtime, within, how) => {
+    // Each evaluation, as an import with a new query makes one, knows only
+    // what it recorded itself.
+    within(0, undefined, () => {
+      for (let i = 0; i < 3; i++) {
+        const file = runtime.registerProbeV2({ key: `again-${how}`, points: 2, pointAliases: [], decisionWidths: [1] });
+        file.hit(1);
+        file.end(0, 2, 1);
+        runtime.registerProbeV2({ key: `between-${how}`, points: 1, pointAliases: [], decisionWidths: [] }).hit(0);
+      }
+    });
+    // Two places with one id are one decision.
+    within(1, undefined, () => {
+      const file = runtime.registerProbeV2({ key: `shared-${how}`, points: 0, pointAliases: [], decisionWidths: [1, 1], decisionAliases: [1, 0] });
+      for (const place of [1, 0]) file.end(place, 2, 1);
+    });
+  });
+  assert.deepEqual(again.flushed.modules, [['again-tables', 2, 1], ['between-tables', 1, 0]]);
+  assert.deepEqual(again.events.map(({ id }) => id), ['~pagain-tables.1', '~dagain-tables.0', '~pbetween-tables.0']);
+  assert.deepEqual(shared.flushed.modules, [['shared-tables', 0, 2]]);
+  assert.deepEqual(shared.events.map(({ id }) => id), ['~dshared-tables.0']);
+});
+
+test('a probe recorded again once the epochs start over is still once in its test', async t => {
+  const [{ flushed, events }] = await recorded(t, 'over', (runtime, within, how) => {
+    const file = runtime.registerProbeV2({ key: `over-${how}`, points: 2, pointAliases: [], decisionWidths: [1] });
+    // The context that takes the last epoch, and then the first, records
+    // nothing: the test's own has the same epoch after it as before.
+    const startOver = (phase) => {
+      for (const state of globalThis.__SUPERCOV_MCDC_STATES__.values()) state.probeV2NextEpoch = 4294967294;
+      within(1, phase, () => {});
+    };
+    for (const phase of ['first', 'second']) {
+      startOver(phase);
+      within(0, 'p', () => { file.hit(0); file.end(0, 2, 1); file.hit(1); });
+    }
+  });
+  assert.deepEqual(flushed.modules, [['over-tables', 2, 1]]);
+  assert.deepEqual(events.map(({ id, timestampMs }) => [id, timestampMs]), [['~pover-tables.0', 103], ['~dover-tables.0', 104], ['~pover-tables.1', 105]]);
 });
 
 test('large buffered journals preserve order and report a failed write', async t => {

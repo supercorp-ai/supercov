@@ -246,7 +246,7 @@ function emptyEventLog() {
 function pointSlot(into, id) {
   let slot = builtinMapGet.call(into.points, id);
   if (slot === void 0) {
-    slot = { id, epoch: 0, reset: void 0, position: -1, phase: void 0 };
+    slot = { id, epoch: 0, reset: void 0, position: -1, phase: void 0, number: void 0 };
     builtinMapSet.call(into.points, id, slot);
   }
   return slot;
@@ -298,6 +298,14 @@ function createState() {
     // by its type and what tells it apart (eventSeen).
     eventKeys: /* @__PURE__ */ new Map(),
     serverBuffers: /* @__PURE__ */ new Map(),
+    // Every record is one of a run of records made in one context: that
+    // context, and how many runs there have been (appendServer).
+    recordedEpoch: Number.NaN,
+    recordedRun: 0,
+    // The modules whose probes a buffer has named by number, by key and in
+    // the order numbered: see probeNumbers.
+    numbered: /* @__PURE__ */ new Map(),
+    numberedModules: [],
     // The records written for each attempt, by attempt (attemptKey): a hit's
     // by its phase and then its id, any other by its serverRecordKey. One key
     // joining them all was built and hashed for every record.
@@ -435,6 +443,7 @@ function activateProbeV2Key(key, force = false) {
           outcomes.set(outcome, 0);
       }
       state.logicalEpochs.clear();
+      state.recordedEpoch = Number.NaN;
     }
     epoch = state.probeV2NextEpoch;
     builtinMapSet.call(state.probeV2ContextEpochs, key, epoch);
@@ -1082,43 +1091,167 @@ function beginBufferedServerEvidence(scope) {
       probes: [],
       ids: [],
       times: [],
-      spans: []
+      spans: [],
+      phase: void 0,
+      lastWritten: void 0,
+      scopes: void 0,
+      run: 0
     });
+}
+// The numbers a buffer writes for a module's probes. A test reaches hundreds
+// of them, each for the first time in its attempt: described one by one, by
+// name and in full, they were most of what recording a test cost, in the
+// tests' processes and in what those wrote. A module is numbered once in a
+// process, by its key, so one evaluated again has the numbers it had. In a
+// buffer the lowest two bits say what a number is (atomic.cjs writes them,
+// coverage_report.rs reads them):
+//
+//   4 * point                                  the point's hit
+//   4 * (4 * point + outcome) + 1              what a selection there gave
+//   4 * (DECISION_KEYS * decision + key) + 2   a vector of the decision
+//   4 * index + 3                              one of the buffer's own table
+//
+// where `point` and `decision` count through every numbered module.
+const NARROW_DECISION = 6;
+// One more than the largest vectorOffsets key of a narrow decision.
+const DECISION_KEYS = 4 * 3 ** NARROW_DECISION;
+function probeNumbers(file) {
+  let numbers = file.numbers;
+  if (numbers === void 0) {
+    numbers = state.numbered.get(file.key);
+    if (numbers === void 0) {
+      const modules = state.numberedModules;
+      const last = modules[modules.length - 1];
+      numbers = {
+        key: file.key,
+        points: file.pointCount,
+        decisions: file.decisionWidths.length,
+        point: last === void 0 ? 0 : last.point + last.points,
+        decision: last === void 0 ? 0 : last.decision + last.decisions,
+        evaluations: 0
+      };
+      state.numbered.set(file.key, numbers);
+      modules.push(numbers);
+    }
+    numbers.evaluations += 1;
+    file.numbers = numbers;
+  }
+  return numbers;
+}
+// The module whose points, or decisions, hold `at` (`first` says which).
+function numberedModule(modules, first, at) {
+  let low = 0, high = modules.length - 1;
+  while (low < high) {
+    const middle = low + high + 1 >> 1;
+    if (modules[middle][first] <= at) low = middle;
+    else high = middle - 1;
+  }
+  return modules[low];
+}
+// The probe a number names, as serverEntry describes one.
+function numberedProbe(number) {
+  const kind = number % 4;
+  const rest = (number - kind) / 4;
+  if (kind === 2) {
+    const key = rest % DECISION_KEYS;
+    const at = (rest - key) / DECISION_KEYS;
+    const { key: file, decision } = numberedModule(state.numberedModules, "decision", at);
+    const outcome = key % 2 === 1;
+    const values = [];
+    for (let left = key >> 1; left > 1; left = Math.floor(left / 3))
+      values.push(left % 3 === 0 ? null : left % 3 === 2);
+    return { type: "decision", id: `~d${file}.${at - decision}`, vector: { values, outcome } };
+  }
+  const outcome = kind === 1 ? rest % 4 : 0;
+  const at = kind === 1 ? (rest - outcome) / 4 : rest;
+  const { key: file, point } = numberedModule(state.numberedModules, "point", at);
+  const id = `~p${file}.${at - point}`;
+  return kind === 1 ? { type: "logical", id, outcome: selectionOutcomeKeys[outcome] } : { type: "hit", id };
+}
+// A buffer's numbers count through every module of the process. What is
+// written of a test counts through the modules it names, in the order it
+// first does, and lists those: `[key, points, decisions]` each.
+function countThroughNamedModules(ids) {
+  const named = /* @__PURE__ */ new Map();
+  const modules = [];
+  let points = 0, decisions = 0;
+  let module, shift;
+  for (let position = 0; position < ids.length; position++) {
+    const number = ids[position];
+    const kind = number % 4;
+    if (kind === 3)
+      continue;
+    const of = kind === 2 ? "decision" : "point";
+    const at = Math.floor(number / (kind === 0 ? 4 : kind === 1 ? 16 : 4 * DECISION_KEYS));
+    if (module === void 0 || at < module[of] || at >= module[of] + (kind === 2 ? module.decisions : module.points)) {
+      module = numberedModule(state.numberedModules, of, at);
+      shift = named.get(module);
+      if (shift === void 0) {
+        const point = module.point - points, decision = module.decision - decisions;
+        shift = [4 * point, 16 * point, 4 * DECISION_KEYS * decision];
+        named.set(module, shift);
+        modules.push([module.key, module.points, module.decisions]);
+        points += module.points;
+        decisions += module.decisions;
+      }
+    }
+    ids[position] = number - shift[kind];
+  }
+  return modules;
+}
+// Where in the buffer each record of a phase is. In a phase's first stretch
+// there is no need to know while its records are all of one run: a probe
+// records once in a context, and again only after another context's record.
+function indexPhase(buffer, phase, end) {
+  phase.positions = /* @__PURE__ */ new Map();
+  for (let i = phase.start; i < end; i++)
+    phase.positions.set(buffer.ids[i], i);
 }
 // A probe can be reached in thousands of assertions. Keep one description
 // per attempt, with a separate time and phase at each insertion position.
 // Returning to a previous assertion updates its original position.
-function bufferServerRecord(buffer, type, id, value, timestampMs, phaseId, scope, decisionKey, hint) {
+// `number` names a module's probe (probeNumbers), which needs no other
+// description.
+function bufferServerRecord(buffer, type, id, value, timestampMs, phaseId, scope, decisionKey, hint, number) {
+  const interrupted = buffer.run !== state.recordedRun;
+  buffer.run = state.recordedRun;
   let phase = buffer.phase;
   if (!phase || phase.id !== phaseId) {
     if (phase) phase.end = buffer.ids.length;
     phase = buffer.phases.get(phaseId);
     if (!phase) {
-      phase = { id: phaseId, start: buffer.ids.length };
+      phase = { id: phaseId, start: buffer.ids.length, end: 0, positions: void 0 };
       buffer.phases.set(phaseId, phase);
     } else if (!phase.positions) {
-      // Only a phase that resumes needs a full index. Its first stretch
-      // is contiguous, so we can recover every position on that return.
-      phase.positions = new Map();
-      for (let i = phase.start; i < phase.end; i++)
-        phase.positions.set(buffer.ids[i], i);
+      // Its first stretch is contiguous, so every position is recovered on
+      // that return.
+      indexPhase(buffer, phase, phase.end);
     }
     buffer.phase = phase;
+  } else if (interrupted && !phase.positions) {
+    indexPhase(buffer, phase, buffer.ids.length);
   }
-  // A probe can alternate between concurrent tests. Its last position is
-  // usable only within this buffer. The token keeps no old attempt alive.
-  let entry = hint && hint.entry;
-  if (!entry || entry.token !== buffer.token) {
-    entry = serverEntry(buffer, type, id, value, decisionKey);
-    if (hint) hint.entry = entry;
+  let entry, position;
+  if (number === void 0) {
+    // A probe can alternate between concurrent tests. Its last position is
+    // usable only within this buffer. The token keeps no old attempt alive.
+    entry = hint && hint.entry;
+    if (!entry || entry.token !== buffer.token) {
+      entry = serverEntry(buffer, type, id, value, decisionKey);
+      if (hint) hint.entry = entry;
+    }
+    number = 4 * entry.index + 3;
+    // In a phase's first stretch, only positions from that stretch qualify.
+    if (!phase.positions && entry.position >= phase.start)
+      position = entry.position;
   }
-  // In a phase's first stretch, only positions from that stretch qualify.
-  let position = phase.positions ? phase.positions.get(entry.index) : entry.position;
-  if (position === void 0 || position < phase.start) {
+  if (phase.positions)
+    position = phase.positions.get(number);
+  if (position === void 0) {
     position = buffer.ids.length;
-    if (phase.positions) phase.positions.set(entry.index, position);
-    else entry.position = position;
-    buffer.ids.push(entry.index);
+    if (phase.positions) phase.positions.set(number, position);
+    else if (entry) entry.position = position;
+    buffer.ids.push(number);
     if (buffer.lastWritten !== phase) {
       buffer.lastWritten = phase;
       buffer.spans.push({ start: position, phaseId });
@@ -1155,7 +1288,8 @@ function serverEntry(buffer, type, id, value, decisionKey) {
   return entry;
 }
 function bufferedRecord(buffer, position) {
-  const probe = buffer.probes[buffer.ids[position]];
+  const number = buffer.ids[position];
+  const probe = number % 4 === 3 ? buffer.probes[(number - 3) / 4] : numberedProbe(number);
   let span = buffer.readSpan || 0;
   if (span + 1 < buffer.spans.length && buffer.spans[span + 1].start === position)
     buffer.readSpan = ++span;
@@ -1190,7 +1324,7 @@ function flushBufferedServerEvidence(scope, inline = false) {
       // As tables: an object per event cost a test file more to build and
       // write than the events themselves.
       if (times.every(Number.isSafeInteger))
-        return { scope, probes, ids, times, spans };
+        return { scope, modules: countThroughNamedModules(ids), probes, ids, times, spans };
       const records = [{ type: "inline-values", scope }];
       for (let i = 0; i < ids.length; ++i) {
         const record = bufferedRecord(buffered, i);
@@ -1879,7 +2013,13 @@ function persistedKey(record) {
 // A buffered attempt owns its destination. Resolve that ownership once
 // for this occurrence, before making a record or looking up any files.
 // A later callback can carry another scope, even within the same phase.
-function appendServer(type, id, value, timestampMs, decisionKey, hint) {
+// `epoch` is the context the probe recorded in, NaN where that is not known,
+// and `number` its name in a buffer (probeNumbers).
+function appendServer(type, id, value, timestampMs, epoch, decisionKey, hint, number) {
+  if (state.recordedEpoch !== epoch) {
+    state.recordedEpoch = epoch;
+    state.recordedRun += 1;
+  }
   const context = carriedRequestContext();
   const phaseId = currentPhaseId(context);
   const scope = context ? context.scope : runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__;
@@ -1891,7 +2031,7 @@ function appendServer(type, id, value, timestampMs, decisionKey, hint) {
       if (!buffer || buffer.scope !== scope)
         state.recentBuffer = buffer = state.serverBuffers.get(cachedAttemptKey(scope));
       if (buffer) {
-        bufferServerRecord(buffer, type, id, value, timestampMs, phaseId, scope, decisionKey, hint);
+        bufferServerRecord(buffer, type, id, value, timestampMs, phaseId, scope, decisionKey, hint, number);
         return;
       }
     }
@@ -2791,7 +2931,7 @@ function recordPoint(slot, epoch) {
   const id = slot.id;
   const timestampMs = Date.now();
   if (!isBrowser && !state.runtimeSnapshots)
-    return appendServer("hit", id, void 0, timestampMs, void 0, slot);
+    return appendServer("hit", id, void 0, timestampMs, epoch, void 0, slot, slot.number);
   const phaseId = currentPhaseId(isBrowser ? void 0 : carriedRequestContext());
   if (isBrowser) {
     if (recordBrowserEvent("hit", id, void 0, timestampMs, phaseId, "browser"))
@@ -2840,6 +2980,12 @@ function probePlaceName(names, aliases, count, kind, key, place) {
   }
   return name;
 }
+// The place `place` is named as: its own, or the earlier one with its id.
+function firstPlace(aliases, place) {
+  for (let first; (first = builtinMapGet.call(aliases, place)) !== void 0; )
+    place = first;
+  return place;
+}
 function probePointName(file, place) {
   return probePlaceName(file.pointNames, file.pointAliases, file.pointCount, "p", file.key, place);
 }
@@ -2864,7 +3010,7 @@ function registerProbeV2(definition) {
     // apart by `size`, which only the Map has: `instanceof Uint32Array` read
     // the global on every evaluation, and under Vitest's jsdom environment
     // each read is a getter call, most of a canvas app's measured unit time.
-    decisionEpochs: definition.decisionWidths.map((width) => width <= 6 ? new Uint32Array(2 * 3 ** width) : /* @__PURE__ */ new Map()),
+    decisionEpochs: definition.decisionWidths.map((width) => width <= NARROW_DECISION ? new Uint32Array(2 * 3 ** width) : /* @__PURE__ */ new Map()),
     bufferedVectors: [],
     pendingDefaults: new Uint32Array(definition.defaultCount || 0),
     // A selection's outcomes -- short falsy, short truthy, right falsy, right
@@ -2973,6 +3119,8 @@ function recordCoverageHitV2(file, index) {
     if (!id)
       return;
     slot = file.pointSlots[index] = pointSlot(state, id);
+    if (!isBrowser && !state.runtimeSnapshots)
+      slot.number = 4 * (probeNumbers(file).point + firstPlace(file.pointAliases, index));
   }
   const fallbackEpoch = !file.clock.fast;
   const previousEpoch = file.clock.e;
@@ -2988,7 +3136,7 @@ function recordCoverageHitV2(file, index) {
     recordPoint(slot, epoch);
     const selections = file.selectionPoints;
     if (selections !== void 0 && index >= selections[0] && index < selections[0] + 4 * selections[1])
-      recordLogicalOutcome(slot.id, index - selections[0] & 3);
+      recordLogicalOutcome(slot.id, index - selections[0] & 3, slot.number);
   } finally {
     if (fallbackEpoch)
       file.clock.e = previousEpoch;
@@ -3052,13 +3200,19 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
     const width = file.decisionWidths[decisionIndex];
     // A short decision has a bounded set of vector indices. Keep its
     // decoded values across phases, registering them again after a reset.
-    let hints;
-    if (!isBrowser && !state.runtimeSnapshots && width <= 6) {
+    let hints, numbers, context = epoch;
+    if (!isBrowser && !state.runtimeSnapshots && width <= NARROW_DECISION) {
+      numbers = probeNumbers(file);
+      // What a decision's vectors were last recorded in is kept by its place
+      // in one evaluation of the module: where a second evaluation, or
+      // another place with its id, records one, it can be there already.
+      if (numbers.evaluations > 1 || file.decisionAliases.size !== 0)
+        context = NaN;
       hints = file.bufferedVectors[decisionIndex];
       if (!hints) file.bufferedVectors[decisionIndex] = hints = [];
       const hint = hints[vectorIndex];
       if (hint && hint.reset === state.reset) {
-        appendServer("decision", id, hint.vector, Date.now(), hint.key, hint);
+        appendServer("decision", id, hint.vector, Date.now(), context, hint.key, hint, hint.number);
         return value;
       }
     }
@@ -3070,9 +3224,12 @@ function recordMcdcEndV2(file, decisionIndex, encoded, value) {
     const vector = decodeProbeV2Vector(width, encoded, outcome);
     if (vector) {
       const key = width <= 30 ? vectorOffsets[width] + vectorIndex : void 0;
-      if (hints)
-        hints[vectorIndex] = { vector, key, reset: state.reset, entry: void 0 };
-      recordDecision(decision, vector, key);
+      let number;
+      if (hints) {
+        number = 4 * (DECISION_KEYS * (numbers.decision + firstPlace(file.decisionAliases, decisionIndex)) + key) + 2;
+        hints[vectorIndex] = { vector, key, reset: state.reset, entry: void 0, number };
+      }
+      recordDecision(decision, vector, key, context, number);
     }
     return value;
   } finally {
@@ -3129,8 +3286,9 @@ function recordSelectionOutcome(id, outcome) {
     recordLogicalOutcome(branchId, outcome);
 }
 // The outcomes of a selection by its branch id, or by the name of its point
-// that was hit, whose branch the report reads from the point's id.
-function recordLogicalOutcome(branchId, outcome) {
+// that was hit, whose branch the report reads from the point's id. `hit` is
+// that point's number.
+function recordLogicalOutcome(branchId, outcome, hit) {
   let vectors = builtinMapGet.call(state.logicals, branchId);
   if (!vectors) {
     vectors = /* @__PURE__ */ new Map();
@@ -3150,7 +3308,7 @@ function recordLogicalOutcome(branchId, outcome) {
   }
   const clock = state.probeV2Clock;
   if (!clock.fast || epochs.get(key) !== clock.e)
-    noteValue(epochs, "logical", branchId, key);
+    noteValue(epochs, "logical", branchId, key, hit === void 0 ? void 0 : 4 * (hit + outcome) + 1);
 }
 // A JSX expression container has nowhere to put a statement and cannot hold a
 // bare comma operator, so a rendered expression carries its probe as a call
@@ -3217,7 +3375,7 @@ function recordProbeOutcome(site, outcome) {
 // per context, as recordCoverageHit writes a point's hit: the report reads
 // those records as it reads a snapshot's values. `epochs` maps each outcome
 // to the epoch it was last written in.
-function noteValue(epochs, type, id, outcome) {
+function noteValue(epochs, type, id, outcome, number) {
   const known = epochs.has(outcome);
   if (isBrowser || state.runtimeSnapshots) {
     if (!known) {
@@ -3241,7 +3399,7 @@ function noteValue(epochs, type, id, outcome) {
   epochs.set(outcome, epoch);
   if (!known)
     workerEvidenceChanged();
-  appendServer(type, id, outcome, Date.now());
+  appendServer(type, id, outcome, Date.now(), epoch, void 0, void 0, number);
 }
 function probePrimitive(value) {
   return value === null || typeof value !== "object" && typeof value !== "function" && typeof value !== "symbol";
@@ -4170,7 +4328,7 @@ function mcdcEnd(frame, value) {
     recordDecision(decision, { values: frame.values, outcome: Boolean(value) });
   return value;
 }
-function recordDecision(decision, vector, encoded) {
+function recordDecision(decision, vector, encoded, epoch = NaN, number) {
   const snapshot = !isBrowser && state.runtimeSnapshots;
   const key = isBrowser ? vectorKey(vector) : encoded === void 0 ? snapshotVectorKey(vector) : encoded;
   const known = snapshot && builtinMapGet.call(decision.vectors, key);
@@ -4180,7 +4338,7 @@ function recordDecision(decision, vector, encoded) {
     builtinMapSet.call(decision.vectors, key, vector);
   const timestampMs = Date.now();
   if (!isBrowser && !snapshot)
-    return appendServer("decision", decision.id, vector, timestampMs, key);
+    return appendServer("decision", decision.id, vector, timestampMs, epoch, key, void 0, number);
   const phaseId = currentPhaseId(isBrowser ? void 0 : carriedRequestContext());
   if (isBrowser) {
     if (recordBrowserEvent("decision", decision.id, vector, timestampMs, phaseId, "browser", key))

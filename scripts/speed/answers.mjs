@@ -13,6 +13,7 @@
 // not to change what Supercov measures leaves two runs' files equal byte for
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
 import { allMutants } from './mutant-pages.mjs';
+import { numbered } from './attempt-probes.mjs';
 import { readArchive } from './archive.mjs';
 import { eventsOfColumns } from '../../runtime/javascript/snapshots.mjs';
 import assert from 'node:assert/strict';
@@ -77,7 +78,8 @@ function* batches(bytes, inline) {
 }
 
 // A compact result can also exceed V8's limit. The writer emits each
-// block separately, starting with its probes. Decode one at a time,
+// block separately, starting with its modules, or its probes where the run is
+// from before a module's probes were numbered. Decode one at a time,
 // independently of the Rust reader.
 const compactField = ',"server":{"scope":';
 function* blockBatches(bytes) {
@@ -86,13 +88,16 @@ function* blockBatches(bytes) {
   assert.ok(at > 0);
   yield [{ type: 'inline-values', scope: JSON.parse(bytes.subarray(0, at)) }];
   let start = at + marker.length;
+  const first = '{"modules":[';
+  const boundary = '},' + (bytes.subarray(start, start + first.length).toString() === first ? first : '{"probes":[');
   while (start < bytes.length) {
-    const next = bytes.indexOf('},{"probes":[', start);
+    const next = bytes.indexOf(boundary, start);
     const end = next < 0 ? bytes.length : next + 1;
-    const { probes, phases, rows } = JSON.parse(bytes.subarray(start, end));
-    yield rows.flatMap(([phase, timestampMs, ids]) => ids.map(probe => {
-      assert.ok(probe in probes && phase in phases && Number.isSafeInteger(timestampMs));
-      return { ...probes[probe], timestampMs, ...(phases[phase] === null ? {} : { phaseId: phases[phase] }), scope: 'previous' };
+    const { modules, probes, phases, rows } = JSON.parse(bytes.subarray(start, end));
+    yield rows.flatMap(([phase, timestampMs, ids]) => ids.map(id => {
+      const probe = modules === undefined ? probes[id] : numbered({ modules, probes }, id);
+      assert.ok(probe !== undefined && phase in phases && Number.isSafeInteger(timestampMs));
+      return { ...probe, timestampMs, ...(phases[phase] === null ? {} : { phaseId: phases[phase] }), scope: 'previous' };
     }));
     start = end + 1;
   }
