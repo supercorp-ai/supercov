@@ -7,6 +7,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn } from "node:child_process";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import Module from "node:module";
+import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 
@@ -74,6 +77,28 @@ setInterval(() => {}, 1000);
   await says("true0");
   child.kill("SIGTERM");
   assert.deepEqual(await ended, { code: null, signal: "SIGTERM", said: "0false,0false,0false ready SIGTERM,15true0 written " });
+});
+
+// Vitest's pool ends each worker by a signal. What Node compiled of the
+// packages the worker loaded is for the workers after it, and Node writes it
+// only where a process ends itself: left to end at once, every worker of a
+// suite compiled all of them again.
+test("a worker the pool ends leaves what Node compiled to the next", { ...unix, skip: unix.skip || (!Module.enableCompileCache && "This Node keeps no compiled code") }, async (t) => {
+  const directory = mkdtempSync(resolve(tmpdir(), "supercov-worker-code-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const own = (name) => resolve(import.meta.dirname, "../../runtime/javascript", name);
+  const { NODE_COMPILE_CACHE, NODE_DISABLE_COMPILE_CACHE, NODE_V8_COVERAGE, NODE_OPTIONS, ...env } = process.env;
+  const child = spawn(process.execPath, ["--require", own("v8CoverageHook.cjs"), "-e", `
+require(${JSON.stringify(own("vitestCache.cjs"))}).installCompileCache(process.env.SUPERCOV_COMPILE_CACHE);
+process.stdout.write("ready" + process.listenerCount("SIGTERM"));
+setInterval(() => {}, 1000);
+`], { stdio: ["ignore", "pipe", "inherit"], env: { ...env, SUPERCOV_COMPILE_CACHE: directory } });
+  const ended = new Promise((done) => child.once("close", (code, signal) => done({ code, signal })));
+  assert.equal(String(await new Promise((done) => child.stdout.once("data", done))), "ready0");
+  child.kill("SIGTERM");
+  assert.deepEqual(await ended, { code: null, signal: "SIGTERM" });
+  const left = readdirSync(resolve(directory, "node"), { recursive: true, withFileTypes: true });
+  assert.ok(left.some((entry) => entry.isFile()));
 });
 
 // A regression here does not fail, it hangs -- the child simply never dies --

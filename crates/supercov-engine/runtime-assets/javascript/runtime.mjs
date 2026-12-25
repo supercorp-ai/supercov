@@ -4181,6 +4181,7 @@ export {
   flushBufferedBackgroundEvidence,
   flushBufferedServerEvidence,
   flushOnTermination,
+  holdSignals,
   mcdcBegin,
   mcdcCondition,
   mcdcEnd,
