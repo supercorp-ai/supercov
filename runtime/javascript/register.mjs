@@ -156,13 +156,14 @@ if (measuredFiles().size > 0) {
     for (const file of measuredFiles())
         names.add(file.slice(file.lastIndexOf("/") + 1));
     const asAuthored = (target, above) => {
-        if (typeof target === "string") {
-            const name = target.slice(Math.max(target.lastIndexOf("/"), target.lastIndexOf("\\")) + 1);
-            // `.` and `..` name a directory resolve() works out.
-            if (name !== "." && name !== ".." && name !== "" && !names.has(name))
-                return target;
-        }
-        else if (!(target instanceof URL))
+        const url = target instanceof URL;
+        if (typeof target !== "string" && !url)
+            return target;
+        const path = url ? target.pathname : target;
+        const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+        // `.` and `..` name a directory resolve() works out, and a URL can
+        // write a name another way (`%20`).
+        if (name !== "." && name !== ".." && name !== "" && !names.has(name) && !(url && name.includes("%")))
             return target;
         return part("./sourceText.cjs").asAuthored(target, above);
     };
