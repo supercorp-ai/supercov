@@ -290,10 +290,11 @@ fn failing_at(site: &str, place: Option<Place>) -> Option<Option<i32>> {
 /// so a test can check it failed the call it meant to. A place no comment
 /// names gives the operation alone before its file and line.
 /// Written to the descriptor itself: a child forked to exec a command may not
-/// allocate or take the lock `eprintln!` takes, so the line is written as
-/// digits from the stack. Windows writes to the handle for the same reason:
-/// the run holds standard error's lock for its diagnostics while it waits on
-/// the thread a fault fires on, and `eprint!` there waited for it for good.
+/// allocate or take the lock `eprintln!` takes, so the line is put together on
+/// the stack. Windows writes to the handle for the same reason: the run holds
+/// standard error's lock for its diagnostics while it waits on the thread a
+/// fault fires on, and `eprint!` there waited for it for good. And written at
+/// once: a line another thread wrote meanwhile stood in the middle of this one.
 #[cfg(any(test, debug_assertions))]
 fn announce(site: &str, place: Option<Place>) {
     let mut digits = [0_u8; 10];
@@ -337,14 +338,20 @@ fn announce(site: &str, place: Option<Place>) {
         ],
         None => [b"", b"", b"", b"", b"", b"", b"", b"", b"\n"],
     };
-    #[cfg(unix)]
-    [b"[supercov] test fault at ".as_slice(), site.as_bytes()]
+    let mut line = [0_u8; 512];
+    let length = [b"[supercov] test fault at ".as_slice(), site.as_bytes()]
         .into_iter()
         .chain(placed)
-        .for_each(|part| {
-            // SAFETY: a write of a live buffer to standard error.
-            unsafe { libc::write(2, part.as_ptr().cast(), part.len()) };
+        .fold(0, |start, part| {
+            let end = line.len().min(start + part.len());
+            line[start..end].copy_from_slice(&part[..end - start]);
+            end
         });
+    #[cfg(unix)]
+    // SAFETY: a write of a live buffer to standard error.
+    unsafe {
+        libc::write(2, line.as_ptr().cast(), length);
+    }
     #[cfg(windows)]
     {
         use std::io::Write;
@@ -354,12 +361,7 @@ fn announce(site: &str, place: Option<Place>) {
         let mut stderr = std::mem::ManuallyDrop::new(unsafe {
             std::fs::File::from_raw_handle(std::io::stderr().as_raw_handle())
         });
-        [b"[supercov] test fault at ".as_slice(), site.as_bytes()]
-            .into_iter()
-            .chain(placed)
-            .for_each(|part| {
-                let _ = stderr.write_all(part);
-            });
+        let _ = stderr.write_all(&line[..length]);
     }
 }
 
