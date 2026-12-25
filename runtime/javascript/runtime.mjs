@@ -1,26 +1,3 @@
-var __defProp = Object.defineProperty;
-var __getOwnPropSymbols = Object.getOwnPropertySymbols;
-var __hasOwnProp = Object.prototype.hasOwnProperty;
-var __propIsEnum = Object.prototype.propertyIsEnumerable;
-// The runtime runs inside the application under test, and its tests may
-// pollute Object.prototype on purpose: axios's set `Object.prototype.get`, and
-// a descriptor that inherits `get` makes defineProperty throw "Getter must be a
-// function", failing tests that pass without Supercov. Every descriptor here has
-// no prototype, and spreading copies values rather than descriptors.
-var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { __proto__: null, enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
-var __spreadValues = (a, b) => {
-  for (var prop in b || (b = {}))
-    if (__hasOwnProp.call(b, prop))
-      __defNormalProp(a, prop, b[prop]);
-  if (__getOwnPropSymbols)
-    for (var prop of __getOwnPropSymbols(b)) {
-      if (__propIsEnum.call(b, prop))
-        __defNormalProp(a, prop, b[prop]);
-    }
-  return a;
-};
-var __spreadProps = (a, b) => __spreadValues(a, b);
-
 // Buffer as it was when Supercov loaded. Tests replace globals -- axios's set
 // `globalThis.Buffer = undefined` to check it copes -- and the runtime runs
 // inside those tests; it must not fail where the application does not.
@@ -90,15 +67,16 @@ function decodeCoverageScope(encoded) {
       return void 0;
     if (mutant !== null)
       enablePerRequestMutants();
-    return __spreadValues({
+    return {
       version: 1,
       runId,
       workerId,
       testId: testId2,
       testKey,
       retry,
-      attemptId
-    }, mutant !== null ? { mutant } : {});
+      attemptId,
+      ...(mutant !== null ? { mutant } : {})
+    };
   } catch (e) {
     return void 0;
   }
@@ -400,6 +378,14 @@ function createOutsideContexts() {
 // (docs/design/strong-mutation.md). A context carries its request's
 // lifetime under this key, which spreads copy and JSON leaves out.
 var REQUEST_LIFETIME = Symbol.for("supercov.requestLifetime");
+// A context, of a carrier or of another: what it has of the three, no more.
+function contextOf(carrier) {
+  const { scope, phaseId } = carrier;
+  const lifetime = carrier[REQUEST_LIFETIME];
+  if (lifetime)
+    return { ...(scope ? { scope } : {}), ...(phaseId ? { phaseId } : {}), [REQUEST_LIFETIME]: lifetime };
+  return scope ? phaseId ? { scope, phaseId } : { scope } : phaseId ? { phaseId } : {};
+}
 function answered(context) {
   const lifetime = context[REQUEST_LIFETIME];
   return lifetime !== void 0 && lifetime.answered;
@@ -2002,7 +1988,7 @@ function environmentRequestContext() {
   if (env === decodedEnvironmentCarrier.env)
     return decodedEnvironmentCarrier.context;
   const carrier = decodeCoverageCarrier(env[COVERAGE_CARRIER_ENV]);
-  const context = carrier ? __spreadValues(__spreadValues({}, carrier.scope ? { scope: carrier.scope } : {}), carrier.phaseId ? { phaseId: carrier.phaseId } : {}) : void 0;
+  const context = carrier ? contextOf(carrier) : void 0;
   decodedEnvironmentCarrier = { env, context };
   return context;
 }
@@ -2036,15 +2022,13 @@ function activateCoverageScope(scope) {
 }
 function coverageCarrier() {
   const context = currentRequestContext();
-  return __spreadValues(__spreadValues(__spreadValues({
-    version: 1
-  }, context.scope ? { scope: context.scope } : {}), context.phaseId ? { phaseId: context.phaseId } : {}), context[REQUEST_LIFETIME] ? { [REQUEST_LIFETIME]: context[REQUEST_LIFETIME] } : {});
+  return { version: 1, ...contextOf(context) };
 }
 function withCoverageCarrier(carrier, callback) {
   const decoded = typeof carrier === "string" ? decodeCoverageCarrier(carrier) : carrier;
   if (!serverPhaseStorage || !decoded)
     return callback();
-  const context = __spreadValues(__spreadValues(__spreadValues({}, decoded.scope ? { scope: decoded.scope } : {}), decoded.phaseId ? { phaseId: decoded.phaseId } : {}), decoded[REQUEST_LIFETIME] ? { [REQUEST_LIFETIME]: decoded[REQUEST_LIFETIME] } : {});
+  const context = contextOf(decoded);
   return serverPhaseStorage.run(context, () => withProbeV2Context(context, callback));
 }
 function assertionPhaseState(scope) {
@@ -2058,6 +2042,18 @@ function assertionPhaseState(scope) {
   const created = { counter: 0, phases: [], phaseIds: new Set() };
   state.assertionPhases.set(key, created);
   return created;
+}
+function openAssertionPhase(attempt, scope, operation, source) {
+  const phase = {
+    id: `${scope.attemptId}:assertion:${++attempt.counter}`,
+    kind: "assertion",
+    operation,
+    ...(source ? { source } : {}),
+    startedAtMs: Date.now()
+  };
+  attempt.phases.push(phase);
+  attempt.phaseIds.add(phase.id);
+  return phase;
 }
 function finishAssertionPhase(phase, error) {
   phase.endedAtMs = Date.now();
@@ -2204,15 +2200,7 @@ function withNodeAssertionPhase(operation, source, callback) {
   if (bridged == null ? void 0 : bridged.handled)
     return bridged.value;
   const attempt = assertionPhaseState(scope);
-  const phase = __spreadProps(__spreadValues({
-    id: `${scope.attemptId}:assertion:${++attempt.counter}`,
-    kind: "assertion",
-    operation
-  }, source ? { source } : {}), {
-    startedAtMs: Date.now()
-  });
-  attempt.phases.push(phase);
-  attempt.phaseIds.add(phase.id);
+  const phase = openAssertionPhase(attempt, scope, operation, source);
   const phaseObserver = runtimeGlobal.__SUPERCOV_ASSERTION_PHASE_STARTED__;
   if (phaseObserver) phaseObserver(scope, phase);
   try {
@@ -2252,7 +2240,7 @@ function enterCoverageCarrier(carrier) {
   const previousEpoch = state.probeV2Clock.e;
   const generation = state.probeV2EpochGeneration;
   const fast = state.probeV2Clock.fast;
-  const context = __spreadValues(__spreadValues({}, carrier.scope ? { scope: carrier.scope } : {}), carrier.phaseId ? { phaseId: carrier.phaseId } : {});
+  const context = contextOf(carrier);
   serverPhaseStorage.enterWith(context);
   if (fast)
     activateProbeV2Context(context);
@@ -2287,15 +2275,7 @@ function openNodeAssertionPhase(operation, source) {
     ({ carrier, finish, release } = bridged);
   } else {
     const attempt = assertionPhaseState(scope);
-    const phase = __spreadProps(__spreadValues({
-      id: `${scope.attemptId}:assertion:${++attempt.counter}`,
-      kind: "assertion",
-      operation
-    }, source ? { source } : {}), {
-      startedAtMs: Date.now()
-    });
-    attempt.phases.push(phase);
-    attempt.phaseIds.add(phase.id);
+    const phase = openAssertionPhase(attempt, scope, operation, source);
     const phaseObserver = runtimeGlobal.__SUPERCOV_ASSERTION_PHASE_STARTED__;
     if (phaseObserver) phaseObserver(scope, phase);
     carrier = { version: 1, scope, phaseId: phase.id };
@@ -2349,9 +2329,10 @@ function coverageContextHeaders() {
   const context = currentRequestContext();
   if (!context.scope)
     return {};
-  return __spreadValues({
-    [COVERAGE_SCOPE_HEADER]: encodeCoverageScope(context.scope)
-  }, context.phaseId ? { [COVERAGE_PHASE_HEADER]: context.phaseId } : {});
+  return {
+    [COVERAGE_SCOPE_HEADER]: encodeCoverageScope(context.scope),
+    ...(context.phaseId ? { [COVERAGE_PHASE_HEADER]: context.phaseId } : {})
+  };
 }
 function coverageContextEnvironment() {
   return { [COVERAGE_CARRIER_ENV]: encodeCoverageCarrier(coverageCarrier()) };
@@ -2368,7 +2349,7 @@ function installServerFetchPropagation() {
     const headers = new Headers((_a8 = init == null ? void 0 : init.headers) != null ? _a8 : input instanceof Request ? input.headers : void 0);
     for (const [name, value] of Object.entries(coverage))
       headers.set(name, value);
-    return originalFetch(input, __spreadProps(__spreadValues({}, init), { headers }));
+    return originalFetch(input, { ...init, headers });
   });
   runtimeGlobal.__SUPERCOV_FETCH_PATCHED__ = true;
 }
@@ -2447,9 +2428,10 @@ function propagateToChildren(child) {
       // An env the caller passed is the child's whole environment -- execa's
       // extendEnv: false keeps the parent's CI out of chalk's fixtures -- so
       // only the carrier joins it. Without one, the child inherits ours.
-      const options = __spreadProps(__spreadValues({}, existing), {
-        env: __spreadValues(__spreadValues({}, (_a9 = existing.env) != null ? _a9 : process.env), coverageContextEnvironment())
-      });
+      const options = {
+        ...existing,
+        env: { ...((_a9 = existing.env) != null ? _a9 : process.env), ...coverageContextEnvironment() }
+      };
       const scoped = [...args];
       if (typeof scoped[index] === "function")
         scoped.splice(index, 0, options);
@@ -2558,7 +2540,7 @@ function requestCoverageContext(value) {
   // the stored phase does (see currentPhaseId); a request carrying a scope
   // and a phase from different attempts keeps the scope and drops the phase.
   const phaseId = typeof rawPhaseId === "string" && rawPhaseId.length > 0 && (!scope || phaseBelongsToAttempt(rawPhaseId, scope.attemptId)) ? rawPhaseId : void 0;
-  return __spreadValues(__spreadValues({}, scope ? { scope } : {}), phaseId ? { phaseId } : {});
+  return contextOf({ scope, phaseId });
 }
 // Keep connection ownership on the emitter, without changing listener
 // identity (removeListener/off and once still see the original callbacks).
@@ -2670,7 +2652,7 @@ function installNodeRequestPropagation() {
       context = { request: nextUnscopedRequest() };
     // Until its response has finished.
     if (incoming && context && request && typeof request === "object" && response && typeof response.once === "function")
-      context = __spreadValues(__spreadValues({}, context), { [REQUEST_LIFETIME]: requestLifetime(request, response) });
+      context = { ...context, [REQUEST_LIFETIME]: requestLifetime(request, response) };
     // Node emits a request's body and its response's events outside the
     // handler's context, so a handler that reads the body -- `req.on('end')`
     // -- ran as no test's. The request and response carry it with them.
@@ -2732,12 +2714,15 @@ function withRequestPhase(handler, event) {
   // its mutant rather than the one of the test that set the request off.
   const registeredContext = servedRequestContext(serverPhaseStorage.getStore()) ? {} : currentRequestContext();
   return function coverageRequestPhase(...args) {
-    var _a8, _b, _c, _d;
+    var _a8, _b;
     const requestContext = args.map((argument) => requestCoverageContext(argument)).find((context2) => context2 !== void 0);
     // An untagged request to a test-owned server must not erase that server's
     // owner. Shared servers have no captured test scope and stay unattributed.
     const inheritedContext = requestContext && requestContext.scope ? {} : registeredContext.scope ? registeredContext : requestContext === void 0 ? currentRequestContext() : {};
-    const context = __spreadValues(__spreadValues({}, ((_a8 = requestContext == null ? void 0 : requestContext.scope) != null ? _a8 : inheritedContext.scope) ? { scope: (_b = requestContext == null ? void 0 : requestContext.scope) != null ? _b : inheritedContext.scope } : {}), ((_c = requestContext == null ? void 0 : requestContext.phaseId) != null ? _c : inheritedContext.phaseId) ? { phaseId: (_d = requestContext == null ? void 0 : requestContext.phaseId) != null ? _d : inheritedContext.phaseId } : {});
+    const context = contextOf({
+      scope: (_a8 = requestContext == null ? void 0 : requestContext.scope) != null ? _a8 : inheritedContext.scope,
+      phaseId: (_b = requestContext == null ? void 0 : requestContext.phaseId) != null ? _b : inheritedContext.phaseId
+    });
     if (requestContext !== void 0 && !context.scope)
       context.request = nextUnscopedRequest();
     let lifetime = requestContext !== void 0 ? args.map((argument) => argument && typeof argument === "object" ? argument[REQUEST_LIFETIME] : void 0).find((found) => found !== void 0) : void 0;

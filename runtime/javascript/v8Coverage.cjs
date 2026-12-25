@@ -8,7 +8,7 @@ const { fileURLToPath, pathToFileURL } = require("node:url");
 // V8's coverage of an instrumented copy, as V8 would have given it of the
 // author's file. Coverage tools that read V8's own ranges (c8, Node's test
 // coverage, a command that keeps NODE_V8_COVERAGE's files) found Supercov's
-// probes there: a probe's `||`, a decision's `1 && end(…)` and the block a
+// probes there: a probe's `||`, a decision's `1 && end(...)` and the block a
 // probe opened around the author's statement read as branches of the
 // author's, or cut one of the author's in two. The copy's map says where the
 // author's text runs in it (`x_supercovAuthored`: the copy's offset, the
