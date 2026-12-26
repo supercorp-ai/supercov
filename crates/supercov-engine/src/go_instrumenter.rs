@@ -669,10 +669,18 @@ impl<'a> Collector<'a> {
         (start.row + 1, start.column + 1)
     }
 
+    /// The first line of `node`, which is enough to name a statement.
     fn text(&self, node: Node) -> String {
         let raw = &self.source[node.byte_range()];
         let line = raw.lines().next().unwrap_or("");
         line.trim().to_owned()
+    }
+
+    /// All of `node`, however many lines it takes: what a decision is
+    /// declared with. The runs that would show each of its conditions are
+    /// read from it (`decision_shape`), operators and all.
+    fn whole_text(&self, node: Node) -> String {
+        self.source[node.byte_range()].trim().to_owned()
     }
 
     fn add_point(&mut self, node: Node, kind: PointKind, label: Option<String>) {
@@ -724,13 +732,45 @@ impl<'a> Collector<'a> {
 
     /// `add_branch` with an id suffix of its own for each outcome's label.
     fn add_branch_named(&mut self, node: Node, kind: &str, labels: &[(&str, &str)]) -> Vec<u64> {
-        let (line, column) = self.position(node);
         let id = self.id(node, "branch");
+        let source = self.text(node);
+        self.declare_branch(node, id, ".", kind, source, labels)
+    }
+
+    /// The branch `condition` decides, true or false: `node`'s, or, where the
+    /// condition is compound, its decision's outcome. That one is named
+    /// `<decision id>:outcome` and placed at the decision, as in every other
+    /// language: the report makes a branch of that name for a decision
+    /// declared without one, and would count both outcomes twice.
+    fn add_outcomes(&mut self, node: Node, condition: Node, kind: &str) -> Vec<u64> {
+        let mut leaves = Vec::new();
+        condition_nodes(condition, self.source, &mut leaves);
+        if leaves.len() < 2 {
+            return self.add_branch(node, kind, &["true", "false"]);
+        }
+        let id = format!("{}:outcome", self.id(condition, "decision"));
+        let source = self.whole_text(condition);
+        let labels = [("true", "true"), ("false", "false")];
+        self.declare_branch(condition, id, ":", kind, source, &labels)
+    }
+
+    /// Declares the branch `id` at `node`, with an alternative and a probe
+    /// for each outcome: `id`, `joint` and the outcome's suffix is its name.
+    fn declare_branch(
+        &mut self,
+        node: Node,
+        id: String,
+        joint: &str,
+        kind: &str,
+        source: String,
+        labels: &[(&str, &str)],
+    ) -> Vec<u64> {
+        let (line, column) = self.position(node);
         let mut probes = Vec::new();
         let alternatives = labels
             .iter()
             .map(|(suffix, label)| {
-                let alternative = format!("{id}.{suffix}");
+                let alternative = format!("{id}{joint}{suffix}");
                 probes.push(self.probe(
                     GoProbeTarget::Alternative {
                         branch: id.clone(),
@@ -750,7 +790,7 @@ impl<'a> Collector<'a> {
             file: self.file.to_owned(),
             line,
             column,
-            source: self.text(node),
+            source,
             alternatives,
         });
         probes
@@ -849,7 +889,7 @@ impl<'a> Collector<'a> {
             file: self.file.to_owned(),
             line,
             column,
-            source: self.text(node),
+            source: self.whole_text(node),
             conditions,
             kind: kind.to_owned(),
         });
@@ -1011,7 +1051,7 @@ impl<'a> Collector<'a> {
                 // ran, or control passed it by. Wrapping the condition
                 // records the arm that was *not* taken by never setting its
                 // bit, which is what makes an untested guard visible.
-                let probes = self.add_branch(node, "if", &["true", "false"]);
+                let probes = self.add_outcomes(node, condition, "if");
                 let decision = self.add_decision(condition, "if", &probes);
                 let (open, close) = branch_wrapper(&alias, &probes, decision);
                 self.edit(condition.start_byte(), 5, open);
@@ -1027,7 +1067,7 @@ impl<'a> Collector<'a> {
                         let bare = unparenthesized(condition);
                         self.conditions.insert((bare.start_byte(), bare.end_byte()));
                         if self.branches_measured {
-                            let probes = self.add_branch(node, "loop", &["true", "false"]);
+                            let probes = self.add_outcomes(node, condition, "loop");
                             let decision = self.add_decision(condition, "loop", &probes);
                             let (open, close) = branch_wrapper(&alias, &probes, decision);
                             self.edit(condition.start_byte(), 5, open);
@@ -1202,7 +1242,7 @@ impl<'a> Collector<'a> {
                 // condition is: MC/DC asks it of every boolean expression of
                 // two or more conditions.
                 if self.generics {
-                    let probes = self.add_branch(node, "value", &["true", "false"]);
+                    let probes = self.add_outcomes(node, node, "value");
                     let mut leaves = Vec::new();
                     condition_nodes(node, self.source, &mut leaves);
                     let typed = leaves
@@ -2799,8 +2839,89 @@ mod strong_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Each branch of two outcomes a manifest declares: its kind, place and
+    /// text, and whether it is a decision's outcome. That one is named
+    /// `<decision id>:outcome` and stands where the decision does, as in
+    /// every other language, and every decision has one: for a decision
+    /// without, the report makes it, and counts its outcomes again.
+    pub(crate) fn branches_and_whose(manifest: &CoverageManifest) -> Vec<(String, bool)> {
+        let decisions = manifest
+            .decisions
+            .iter()
+            .map(|decision| (format!("{}:outcome", decision.id), decision))
+            .collect::<BTreeMap<_, _>>();
+        let mut outcomes = 0;
+        let branches = manifest
+            .branches
+            .iter()
+            .map(|branch| {
+                let decision = decisions.get(&branch.id);
+                if let Some(decision) = decision {
+                    assert_eq!(
+                        (&branch.kind, branch.line, branch.column, &branch.source),
+                        (
+                            &decision.kind,
+                            decision.line,
+                            decision.column,
+                            &decision.source
+                        )
+                    );
+                    outcomes += 1;
+                }
+                let joint = if decision.is_some() { ':' } else { '.' };
+                assert_eq!(
+                    branch
+                        .alternatives
+                        .iter()
+                        .map(|outcome| (outcome.id.clone(), outcome.label.as_str()))
+                        .collect::<Vec<_>>(),
+                    ["true", "false"].map(|label| (format!("{}{joint}{label}", branch.id), label))
+                );
+                (
+                    format!(
+                        "{} {}:{} {}",
+                        branch.kind, branch.line, branch.column, branch.source
+                    ),
+                    decision.is_some(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes, decisions.len(), "{:?}", manifest.branches);
+        branches
+    }
+
+    /// A compound condition's branch is its decision's outcome, with the
+    /// condition's whole text however many lines it takes; a single condition
+    /// is no decision, and its branch is the statement's.
+    #[test]
+    fn a_compound_condition_s_branch_is_its_decision_s_outcome() {
+        let go = obligations(
+            "package p\n\nfunc f(a, b bool, n int) bool {\n\tif a &&\n\t\t(b || n > 1) {\n\t\tn++\n\t}\n\tfor n > 0 && b {\n\t\tn--\n\t}\n\tif a {\n\t\tn++\n\t}\n\tfor n < 9 {\n\t\tn++\n\t}\n\treturn a ||\n\t\tb\n}\n",
+        );
+        assert_eq!(
+            branches_and_whose(&go.manifest),
+            [
+                ("if 4:5 a &&\n\t\t(b || n > 1)", true),
+                ("loop 8:6 n > 0 && b", true),
+                ("if 11:2 if a {", false),
+                ("loop 14:2 for n < 9 {", false),
+                ("value 17:9 a ||\n\t\tb", true),
+            ]
+            .map(|(branch, outcome)| (branch.to_owned(), outcome))
+        );
+        // A statement is still named by its first line.
+        assert!(
+            go.manifest
+                .points
+                .iter()
+                .any(|point| point.line == 17 && point.source == "return a ||"),
+            "{:?}",
+            go.manifest.points
+        );
+    }
 
     /// Go types a comparison, `true`, `false`, and `!`, `&&`, `||` or
     /// parentheses over only those as an untyped boolean; anything with a
