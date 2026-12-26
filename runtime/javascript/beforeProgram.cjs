@@ -252,10 +252,11 @@ module.exports = async function beforeProgram() {
         env.SUPERCOV_PLAYWRIGHT_WORKER = "0";
     }
     // Linters and formatters read the project to judge it, not to run it: such
-    // a process sees every file as its author wrote it (authoredView.cjs).
-    // `tsc` does both (typeChecks.cjs).
+    // a process sees every file as its author wrote it (authoredView.cjs). So
+    // do the two others measured to say something else of the copy. `tsc` both
+    // judges and compiles (typeChecks.cjs).
     if (installed &&
-        /\/node_modules\/(?:\.bin\/(?:eslint|eslint_d|prettier|standard|semistandard|ts-standard|xo|jshint|tslint)$|(?:eslint|eslint_d|prettier|standard|semistandard|ts-standard|xo|jshint|tslint)\/)/.test(entrypoint))
+        /\/node_modules\/(?:\.bin\/)?(?:eslint|eslint_d|prettier|standard|semistandard|ts-standard|xo|jshint|tslint|type-coverage|depcruise|dependency-cruiser?)(?:\/|$)/.test(entrypoint))
         part("./authoredView.cjs").installAuthoredSourceView();
     // A runner prints a failure with the project's own lines and paths
     // (failureOutput.cjs). Its setup file and Vitest's reporter ask for that by

@@ -32,8 +32,9 @@ and evidence work.
 Some tools a test command runs read or measure the code instead of running it,
 and the instrumented copy is not what you wrote:
 
-- Linters and formatters (ESLint, Prettier, standard, xo and the like) read
-  each file as you wrote it, and don't see `.supercov`.
+- Linters and formatters (ESLint, Prettier, standard, xo and the like),
+  type-coverage and dependency-cruiser read each file as you wrote it, and
+  don't see `.supercov`.
 - Types are checked in each file as you wrote it too, by `tsc` in a build or
   with `--noEmit`, by the check `next build` runs, and by ts-node and ts-jest
   as they compile: a type error in your files stops the command as it does
