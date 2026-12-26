@@ -56,7 +56,7 @@ const GRADLE_WRAPPER: &str = "./gradlew";
 pub fn discover(root: &Path) -> Result<Found, NotFound> {
     let mut commands = Vec::new();
     let mut doubts = Vec::new();
-    for answer in [javascript, rust, go, java, python, ruby]
+    for answer in [javascript, rust, go, java, python, ruby, dotnet]
         .into_iter()
         .filter_map(|language| language(root))
     {
@@ -297,5 +297,24 @@ fn ruby(root: &Path) -> Option<Result<Found, String>> {
             found(&run(&["rake", "test"]), "test/ and a Rakefile".into())
         }
         _ => None,
+    }
+}
+
+/// `dotnet test` takes the solution or the project in the directory, where
+/// there is one: a solution and a project of the same name are one too.
+fn dotnet(root: &Path) -> Option<Result<Found, String>> {
+    let (solutions, projects) = crate::csharp_project::solutions_and_projects(root);
+    let stem = |name: &String| Path::new(name).with_extension("");
+    match (solutions.as_slice(), projects.as_slice()) {
+        ([], []) => None,
+        ([one], []) | ([], [one]) => found(&["dotnet", "test"], one.clone()),
+        ([solution], [project]) if stem(solution) == stem(project) => {
+            found(&["dotnet", "test"], solution.clone())
+        }
+        ([solution], _) => found(&["dotnet", "test", solution], solution.clone()),
+        _ => Some(Err(format!(
+            "dotnet test takes one solution or project, and there are several here: {}",
+            [solutions, projects].concat().join(", ")
+        ))),
     }
 }

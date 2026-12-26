@@ -30,6 +30,12 @@ pub mod coverage_html;
 pub mod coverage_index;
 pub mod coverage_query;
 pub mod coverage_report;
+mod csharp_command;
+pub mod csharp_evidence;
+pub mod csharp_map;
+pub mod csharp_project;
+pub mod csharp_run;
+pub mod csharp_tools;
 pub mod decision_shape;
 #[cfg(unix)]
 pub mod docker_proxy;

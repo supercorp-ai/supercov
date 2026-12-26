@@ -758,6 +758,14 @@ struct CopyRoots<'a> {
     /// ([`local_name`]): a file it writes, or what it takes from the last
     /// copy. Copied here, that would only be removed again.
     left: &'a BTreeSet<String>,
+    asked: Asked<'a>,
+}
+
+/// What a language's copy has otherwise than another's.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Asked<'a> {
+    /// Of [`ROOT_EXCLUSIONS`], the directories the copy has all the same.
+    pub(crate) kept: &'a [&'a str],
 }
 
 /// A path within the project as [`CopyRoots::left`] has it, its parts joined
@@ -875,8 +883,10 @@ impl Walk<'_> {
             let name = name
                 .to_str()
                 .ok_or_else(|| WorkspaceError::UnsafePath(from.clone()))?;
-            if (root_level && ROOT_EXCLUSIONS.contains(&name)) || NESTED_EXCLUSIONS.contains(&name)
-            {
+            let left_out = root_level
+                && ROOT_EXCLUSIONS.contains(&name)
+                && !self.roots.asked.kept.contains(&name);
+            if left_out || NESTED_EXCLUSIONS.contains(&name) {
                 continue;
             }
             let to = destination.join(name);
@@ -1430,6 +1440,7 @@ pub fn prepare_isolated_workspace(
             final_destination: &workspace,
             canonical_source: &canonical_root,
             left: &BTreeSet::new(),
+            asked: Asked::default(),
         },
         None,
         &mut SystemWorkspaceOperations,
@@ -1594,7 +1605,17 @@ pub(crate) fn prepare_timed_workspace(
     dependencies: Dependencies,
 ) -> Result<TimedCopy, WorkspaceError> {
     let mut operations = TimedOperations { newest: UNIX_EPOCH };
-    let swapped = swap_in_copy(root, lock, &[], placed, Some(dependencies), &mut operations)?;
+    let asked = Asked::default();
+    let dependencies = Some(dependencies);
+    let swapped = swap_in_copy(
+        root,
+        lock,
+        &[],
+        placed,
+        asked,
+        dependencies,
+        &mut operations,
+    )?;
     let (workspace, left_out) = swapped.without_the_last(root)?;
     let_copy_be_scanned(&workspace);
     Ok(TimedCopy {
@@ -1621,7 +1642,8 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
     operations: &mut Operations,
 ) -> Result<PathBuf, WorkspaceError> {
     let left = reuse_paths.iter().map(|path| local_name(path)).collect();
-    swap_in_copy(root, lock, reuse_paths, &left, None, operations)?
+    let asked = Asked::default();
+    swap_in_copy(root, lock, reuse_paths, &left, asked, None, operations)?
         .without_the_last(root)
         .map(|(workspace, _)| workspace)
 }
@@ -1632,11 +1654,23 @@ pub(crate) fn replace_cached_workspace(
     root: &Path,
     lock: &ProjectLock,
 ) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
+    replace_workspace_as_asked(root, lock, &BTreeSet::new(), Asked::default())
+}
+
+/// [`replace_cached_workspace`] with what a language's copy has otherwise,
+/// and without the project's own files and directories in `left`.
+pub(crate) fn replace_workspace_as_asked(
+    root: &Path,
+    lock: &ProjectLock,
+    left: &BTreeSet<String>,
+    asked: Asked<'_>,
+) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
     swap_in_copy(
         root,
         lock,
         &[],
-        &BTreeSet::new(),
+        left,
+        asked,
         None,
         &mut SystemWorkspaceOperations,
     )
@@ -1670,6 +1704,12 @@ pub(crate) fn keep_times(replaced: &Path, workspace: &Path) {
             Some(kind) if kind.is_dir() && !ours => keep_times(&before, &now),
             Some(kind) if kind.is_file() && same_bytes(&before, &now) => {
                 let _ = keep_time(&before, &now);
+            }
+            // The copies of macOS and Windows have the project's times, and
+            // an edit made while the last run was building is older there
+            // than what that run built without it.
+            Some(kind) if kind.is_file() => {
+                let _ = give_time(&now, SystemTime::now());
             }
             _ => {}
         }
@@ -1725,6 +1765,7 @@ fn swap_in_copy<Operations: WorkspaceOperations>(
     lock: &ProjectLock,
     reuse_paths: &[PathBuf],
     left: &BTreeSet<String>,
+    asked: Asked<'_>,
     dependencies: Option<Dependencies>,
     operations: &mut Operations,
 ) -> Result<Swapped, WorkspaceError> {
@@ -1757,6 +1798,7 @@ fn swap_in_copy<Operations: WorkspaceOperations>(
                 final_destination: &workspace,
                 canonical_source: &canonical_root,
                 left,
+                asked,
             },
             dependencies,
             operations,
@@ -2233,9 +2275,11 @@ pub fn sync_command_outputs(
 /// unless asked, and what it is asked to build holds the runtime's package.
 /// Maven and Gradle compile into the tree, `target/` and `build/`, and what
 /// they compile there is the copy's: only the reports they write beside it
-/// are the command's own. Cargo builds outside the copy.
+/// are the command's own. Cargo builds outside the copy. .NET builds into the
+/// tree too, and what it builds holds the runtime's library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandOutputs {
+    CSharp,
     JavaScript,
     Go,
     Jvm,
@@ -2380,6 +2424,7 @@ pub fn sync_outputs_of(
     let mut built_directories = BuiltDirectories::new(root);
     let mut cargo_targets = CargoTargets::new(workspace);
     let mut gradle_projects = BTreeMap::new();
+    let mut dotnet_builds = crate::csharp_project::Builds::of(workspace);
     for (relative, state) in &current {
         if baseline.entries.get(relative) == Some(state)
             || run_state(relative)
@@ -2415,6 +2460,11 @@ pub fn sync_outputs_of(
                         // module that records coverage.
                         built.insert(relative.clone());
                         built_directories.add(relative);
+                    }
+                }
+                CommandOutputs::CSharp => {
+                    if dotnet_builds.made(relative) {
+                        built.insert(relative.clone());
                     }
                 }
                 CommandOutputs::Go => {
@@ -5157,6 +5207,7 @@ mod tests {
             final_destination: destination,
             canonical_source,
             left: &NOTHING,
+            asked: Asked::default(),
         }
     }
 

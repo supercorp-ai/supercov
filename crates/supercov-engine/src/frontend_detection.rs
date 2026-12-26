@@ -15,6 +15,7 @@ use crate::project_discovery::expanded_command;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FrontendLanguage {
+    CSharp,
     Go,
     Jvm,
     JavaScript,
@@ -94,6 +95,20 @@ fn supported_by_command(
         launched.push((
             FrontendLanguage::Go,
             "the expanded test command launches Go's test pipeline",
+        ));
+    }
+
+    let dotnet_tests = command_tokens.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "nunit3-console" | "vstest.console" | "xunit.console"
+        )
+    }) || has_sequence(command_tokens, &["dotnet", "test"])
+        || has_sequence(command_tokens, &["dotnet", "vstest"]);
+    if dotnet_tests {
+        launched.push((
+            FrontendLanguage::CSharp,
+            "the expanded test command launches a .NET test runner",
         ));
     }
 
@@ -179,7 +194,29 @@ fn supported_by_command(
             "the expanded test command launches a JavaScript test/runtime process",
         ));
     }
+    // `dotnet run` runs tests, a build script that does, or the server that
+    // the tests of another language are for.
+    if launched.is_empty() && command_tokens.iter().any(|token| token == "dotnet") {
+        launched.push((
+            FrontendLanguage::CSharp,
+            "the expanded test command launches .NET",
+        ));
+    }
     launched
+}
+
+/// Whether a script of `package.json` launches a JavaScript test.
+fn package_runs_tests(root: &Path) -> bool {
+    let text = fs::read_to_string(root.join("package.json")).unwrap_or_default();
+    let manifest = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+    let scripts = manifest["scripts"].as_object().into_iter().flatten();
+    scripts
+        .filter_map(|(_, script)| script.as_str())
+        .any(|script| {
+            supported_by_command(root, &tokens(script))
+                .iter()
+                .any(|(language, _)| *language == FrontendLanguage::JavaScript)
+        })
 }
 
 pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
@@ -201,7 +238,13 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
     // project frontend in that case; the eventual launch observer validates
     // which prepared frontend actually ran.
     if selected.is_empty() {
+        let dotnet = crate::csharp_project::is_here(root);
         let candidates = [
+            (
+                FrontendLanguage::CSharp,
+                dotnet,
+                "a .NET solution or project exists and the test command is opaque",
+            ),
             (
                 FrontendLanguage::Go,
                 regular_file(&root.join("go.mod")),
@@ -244,7 +287,8 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
             ),
             (
                 FrontendLanguage::JavaScript,
-                regular_file(&root.join("package.json")),
+                // A .NET application has one for what it builds its pages with.
+                regular_file(&root.join("package.json")) && (!dotnet || package_runs_tests(root)),
                 "package.json exists and the test command is opaque",
             ),
         ];
@@ -301,7 +345,6 @@ pub fn detect_unsupported_ecosystem(
     let command_tokens = tokens(&expanded);
     let by_command: &[(&str, &[&str])] = &[
         ("PHP", &["phpunit", "pest"]),
-        (".NET", &["dotnet"]),
         ("Elixir", &["mix"]),
         ("Swift", &["swift"]),
         ("Dart/Flutter", &["flutter", "dart"]),
@@ -309,11 +352,11 @@ pub fn detect_unsupported_ecosystem(
     let launched = by_command
         .iter()
         .flat_map(|(language, runners)| runners.iter().map(move |runner| (*language, *runner)))
-        // `go test`, `swift test`, `mix test`, `dotnet test`, `gradle
-        // test`: the runner word alone is too common in shell text, so
-        // require the test-launch shape for single-word runners.
+        // `go test`, `swift test`, `mix test`, `gradle test`: the runner
+        // word alone is too common in shell text, so require the
+        // test-launch shape for single-word runners.
         .find(|(_, runner)| {
-            if matches!(*runner, "go" | "swift" | "mix" | "dotnet") {
+            if matches!(*runner, "go" | "swift" | "mix") {
                 has_sequence(&command_tokens, &[runner, "test"])
             } else {
                 command_tokens.iter().any(|token| token == runner)

@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>12</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors Condition="!$(MSBuildProjectName.EndsWith('.Tests'))">true</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS0162;CS1998;CS8321;NU1701;NU1903;NU1902;MSTEST0001;xUnit1051</NoWarn>
+  </PropertyGroup>
+</Project>

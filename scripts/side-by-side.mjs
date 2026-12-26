@@ -1,7 +1,7 @@
 // Runs of one project started at the same moment each have a copy of the
 // project to themselves, and all of them are recorded.
 //
-//   node scripts/side-by-side.mjs python ruby go rust node jvm
+//   node scripts/side-by-side.mjs python ruby go rust csharp node jvm
 //
 // Each language gets one small project with a test that takes a moment, and
 // three measured runs of it are started together, twice: once with nothing
@@ -121,6 +121,18 @@ const PROJECTS = {
     files: {
       'Cargo.toml': '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
       'src/lib.rs': 'pub fn half(price: i32) -> i32 {\n    if price < 0 {\n        return 0;\n    }\n    price / 2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn halves() {\n        std::thread::sleep(std::time::Duration::from_millis(500));\n        assert_eq!(super::half(10), 5);\n    }\n}\n',
+    },
+  },
+  csharp: {
+    command: ['dotnet', 'test', 'tests/Shop.Tests'],
+    get files() {
+      const framework = `net${spawnSync('dotnet', ['--version'], { encoding: 'utf8' }).stdout.split('.')[0]}.0`;
+      return {
+        'src/Shop/Shop.csproj': `<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>${framework}</TargetFramework></PropertyGroup>\n</Project>\n`,
+        'src/Shop/Price.cs': 'namespace Shop;\n\npublic static class Price\n{\n    public static int Half(int price)\n    {\n        if (price < 0)\n        {\n            return 0;\n        }\n        return price / 2;\n    }\n}\n',
+        'tests/Shop.Tests/Shop.Tests.csproj': `<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>${framework}</TargetFramework></PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />\n    <PackageReference Include="xunit" Version="2.9.3" />\n    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />\n    <ProjectReference Include="../../src/Shop/Shop.csproj" />\n  </ItemGroup>\n</Project>\n`,
+        'tests/Shop.Tests/PriceTests.cs': 'using Xunit;\n\npublic class PriceTests\n{\n    [Fact]\n    public void Halves()\n    {\n        System.Threading.Thread.Sleep(500);\n        Assert.Equal(5, Shop.Price.Half(10));\n    }\n}\n',
+      };
     },
   },
   jvm: {

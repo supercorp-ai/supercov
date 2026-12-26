@@ -1,0 +1,810 @@
+//! What compiles the C# of a measured run, and how a project's build gets to
+//! it.
+//!
+//! C# is compiled by Roslyn, and which one that is decides what the code
+//! means, so Supercov's own part (`runtime/csharp/compiler`) is written
+//! against the Roslyn of the SDK the project uses. It is built on the user's
+//! machine the first time, and stays running for the length of a run, as the
+//! SDK's own compiler server does: a compiler started for each project would
+//! compile itself first, for a second or more.
+//!
+//! A build does not know of it. MSBuild starts this program (`supercov`)
+//! where it would start the C# compiler, as `supercov.targets` tells it to,
+//! and that asks the run over a socket. Where nobody answers, or the part
+//! cannot do it, the SDK's own compiler has the project, which is then built
+//! as ever and not measured.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::{self, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::fault_fs as fs;
+use crate::fault_process::Launch as _;
+
+/// The project a build has compiled: with it in the environment, this program
+/// stands in for the compiler.
+pub const PROJECT_VARIABLE: &str = "SUPERCOV_CSHARP_PROJECT";
+/// The hidden command a build waits with for the library that code with
+/// probes calls.
+pub const LIBRARY_COMMAND: &str = "__csharp-library";
+
+pub(crate) const SERVER_VARIABLE: &str = "SUPERCOV_CSHARP_SERVER";
+pub(crate) const ALONE_VARIABLE: &str = "SUPERCOV_CSHARP_ALONE";
+const FRAMEWORK_VARIABLE: &str = "SUPERCOV_CSHARP_FRAMEWORK";
+const TESTS_VARIABLE: &str = "SUPERCOV_CSHARP_TESTS";
+const MAP_VARIABLE: &str = "SUPERCOV_CSHARP_MAP";
+const ROSLYN_VARIABLE: &str = "SUPERCOV_CSHARP_ROSLYN";
+
+/// The build file a project imports, and what is built beside it.
+pub(crate) const TARGETS: &str = "supercov.targets";
+pub(crate) const LIBRARY: &str = "Supercov.Runtime.dll";
+
+/// The answer that leaves a project to the SDK's own compiler.
+const NOT_MEASURED: i32 = i32::MIN;
+
+macro_rules! sources {
+    ($($path:literal),* $(,)?) => {
+        [$(($path, include_str!(concat!("../runtime-assets/csharp/", $path)))),*]
+    };
+}
+
+/// Supercov's part of a C# build, as it lies on the user's machine.
+const SOURCES: [(&str, &str); 19] = sources![
+    "supercov.targets",
+    "runtime/Supercov.cs",
+    "runtime/Netstandard.cs",
+    "hooks/AspNet.cs",
+    "hooks/MSTest.cs",
+    "hooks/NUnit.cs",
+    "hooks/Tests.cs",
+    "hooks/Xunit2.cs",
+    "hooks/Xunit3.cs",
+    "compiler/Compile.cs",
+    "compiler/Coverage.cs",
+    "compiler/FileMap.cs",
+    "compiler/Generators.cs",
+    "compiler/Hooks.cs",
+    "compiler/Library.cs",
+    "compiler/Program.cs",
+    "compiler/Renderer.cs",
+    "compiler/Sample.cs",
+    "compiler/Server.cs",
+];
+
+/// What two versions of that part differ by.
+pub(crate) fn version() -> String {
+    let mut digest = Sha256::new();
+    for (path, text) in SOURCES {
+        digest.update(path);
+        digest.update([0]);
+        digest.update(text);
+        digest.update([0]);
+    }
+    short(digest)
+}
+
+fn short(digest: Sha256) -> String {
+    let mut digest = format!("{:x}", digest.finalize());
+    digest.truncate(16);
+    digest
+}
+
+/// A name nothing else has, of this process or another.
+fn unique() -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{next}", std::process::id())
+}
+
+/// `place`, made by `make` in a directory beside it that is then given its
+/// name: another run of the project may make it at the same time, and none
+/// finds half of it.
+fn made_whole(place: &Path, make: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    if place.is_dir() {
+        return Ok(());
+    }
+    let name = place.file_name().unwrap_or_default().to_string_lossy();
+    let making = place.with_file_name(format!(".{name}-{}", unique()));
+    // fault-site: csharp-tools.made-whole
+    fs::create_dir_all(&making).map_err(|error| failed(&making, error))?;
+    let made = make(&making).and_then(|()| {
+        fs::rename(&making, place)
+            .or_else(|error| if place.is_dir() { Ok(()) } else { Err(error) })
+            .map_err(|error| failed(place, error))
+    });
+    if making.is_dir() {
+        let _ = fs::remove_dir_all(&making);
+    }
+    made
+}
+
+fn failed(path: &Path, error: io::Error) -> String {
+    format!("{}: {error}", path.display())
+}
+
+/// Where Supercov keeps its part of the project's C# builds, with its sources
+/// in it: another version has a place of its own.
+pub(crate) fn home(root: &Path) -> Result<PathBuf, String> {
+    let home = root.join(".supercov/cache/csharp").join(version());
+    made_whole(&home, |making| {
+        for (path, text) in SOURCES {
+            let file = making.join(path);
+            // Each path is a name in a directory.
+            let directory = file.parent().unwrap_or(making);
+            fs::create_dir_all(directory).map_err(|error| failed(directory, error))?;
+            fs::write(&file, text).map_err(|error| failed(&file, error))?;
+        }
+        Ok(())
+    })?;
+    Ok(home)
+}
+
+// ---- the SDK
+
+/// A Roslyn, and the .NET it runs on.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Roslyn {
+    /// The directory with `csc.dll`.
+    directory: PathBuf,
+    /// The .NET installation: `dotnet`, and the runtimes in `shared`.
+    installation: PathBuf,
+}
+
+impl Roslyn {
+    /// The one a build names by MSBuild's `RoslynTargetsPath`: the SDK's, or
+    /// a package's. `host` is the `dotnet` that runs the build, where it says.
+    fn named(targets: &str, host: &str) -> Option<Self> {
+        let directory = canonical(&Path::new(targets).join("bincore"))?;
+        if !directory.join("csc.dll").is_file() {
+            return None;
+        }
+        // <installation>/sdk/<version>/Roslyn/bincore
+        let above = directory.ancestors().nth(4).map(Path::to_owned);
+        let beside = canonical(Path::new(host)).and_then(|host| Some(host.parent()?.to_owned()));
+        let installation = [above, beside]
+            .into_iter()
+            .flatten()
+            .find(|place| place.join(RUNTIMES).is_dir())?;
+        Some(Self {
+            directory,
+            installation,
+        })
+    }
+
+    /// That of the SDK that `dotnet` picks in `root`, which is what a build
+    /// started there asks for.
+    fn of_the_project(root: &Path) -> Option<Self> {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        let installed = std::env::var_os("DOTNET_ROOT").map(PathBuf::from);
+        let users = home.map(|home| Path::new(&home).join(".dotnet"));
+        let places = [installed, users].into_iter().flatten();
+        std::iter::once(PathBuf::from("dotnet"))
+            .chain(places.map(|place| place.join("dotnet")))
+            .find_map(|dotnet| {
+                let say = |argument: &str| {
+                    let output = Command::new(&dotnet)
+                        .arg(argument)
+                        .current_dir(root)
+                        .stdin(Stdio::null())
+                        // fault-site: csharp-tools.of-the-project
+                        .launch_output()
+                        .ok()?;
+                    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+                    output.status.success().then_some(said)
+                };
+                let (chosen, all) =
+                    crate::threads::both(|| say("--version"), || say("--list-sdks"));
+                let chosen = chosen?;
+                // `10.0.116 [/usr/share/dotnet/sdk]`
+                all?.lines().find_map(|line| {
+                    let (version, place) = line.split_once(" [")?;
+                    let place = place.trim_end().strip_suffix(']')?;
+                    let sdk = Path::new(place).join(version);
+                    (version == chosen.trim())
+                        .then(|| Self::named(&sdk.join("Roslyn").to_string_lossy(), ""))?
+                })
+            })
+    }
+
+    fn dotnet(&self) -> PathBuf {
+        self.installation
+            .join(format!("dotnet{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    /// What Supercov's part is compiled against, and how it is started: as
+    /// this Roslyn's own compiler is.
+    fn runtime(&self) -> Result<(PathBuf, Value), String> {
+        let file = self.directory.join("csc.runtimeconfig.json");
+        // fault-site: csharp-tools.runtime
+        let text = fs::read_to_string(&file).map_err(|error| failed(&file, error))?;
+        let configuration = serde_json::from_str::<Value>(&text)
+            .map_err(|error| format!("{}: {error}", file.display()))?;
+        let mut options = configuration["runtimeOptions"].clone();
+        let framework = match &options["framework"] {
+            Value::Null => &options["frameworks"][0],
+            framework => framework,
+        };
+        let major = numbers(framework["version"].as_str().unwrap_or_default())[0];
+        let runtimes = self.installation.join(RUNTIMES);
+        let mut installed = fs::read_dir(&runtimes)
+            .map_err(|error| failed(&runtimes, error))?
+            .flatten()
+            .map(|entry| (numbers(&entry.file_name().to_string_lossy()), entry.path()))
+            .filter(|(version, _)| version[0] >= major)
+            .collect::<Vec<_>>();
+        // The newest of the one it asks for, or else of the next there is.
+        installed.sort_by_key(|(version, _)| (version[0], std::cmp::Reverse(*version)));
+        let (_, runtime) = installed.into_iter().next().ok_or_else(|| {
+            format!(
+                "no .NET {major} runtime is installed in {}",
+                runtimes.display()
+            )
+        })?;
+        // A program that runs for one build has no use for code that is made
+        // faster by watching it, nor for collecting beside the work.
+        options["configProperties"]["System.GC.Concurrent"] = false.into();
+        options["configProperties"]["System.Runtime.TieredPGO"] = false.into();
+        Ok((runtime, json!({ "runtimeOptions": options })))
+    }
+}
+
+const RUNTIMES: &str = "shared/Microsoft.NETCore.App";
+
+fn canonical(path: &Path) -> Option<PathBuf> {
+    // fault-site: csharp-tools.canonical
+    crate::workspace::canonicalize_simplified(path).ok()
+}
+
+/// A version's first three numbers.
+fn numbers(version: &str) -> [u32; 3] {
+    let mut numbers = version
+        .split(['.', '-'])
+        .map(|part| part.parse().unwrap_or_default());
+    std::array::from_fn(|_| numbers.next().unwrap_or_default())
+}
+
+/// The libraries of a .NET runtime that code is compiled against: the managed
+/// ones that belong to .NET itself.
+fn libraries(runtime: &Path) -> Result<Vec<PathBuf>, String> {
+    const OWN: [&str; 6] = [
+        "Microsoft.CSharp",
+        "Microsoft.Win32",
+        "System",
+        "WindowsBase",
+        "mscorlib",
+        "netstandard",
+    ];
+    // fault-site: csharp-tools.libraries
+    let mut found = fs::read_dir(runtime)
+        .map_err(|error| failed(runtime, error))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.ends_with(".dll")
+                && !name.contains(".Native.")
+                && OWN.iter().any(|own| name.starts_with(own))
+        })
+        .collect::<Vec<_>>();
+    found.sort();
+    Ok(found)
+}
+
+/// Supercov's part as built for `roslyn`: with the SDK the project uses, the
+/// first time.
+fn program(home: &Path, roslyn: &Roslyn) -> Result<PathBuf, String> {
+    const NAME: &str = "compiler.dll";
+    let compiler = roslyn.directory.join("csc.dll");
+    // fault-site: csharp-tools.program
+    let size = fs::metadata(&compiler)
+        .map_err(|error| failed(&compiler, error))?
+        .len();
+    let mut digest = Sha256::new();
+    digest.update(roslyn.directory.as_os_str().as_encoded_bytes());
+    digest.update(size.to_le_bytes());
+    let place = home.join(format!("for-{}", short(digest)));
+    made_whole(&place, |making| {
+        let (runtime, configuration) = roslyn.runtime()?;
+        let mut asked = [
+            "/nologo",
+            "/target:exe",
+            "/langversion:12",
+            "/nullable:enable",
+            "/optimize+",
+            "/debug:embedded",
+            "/deterministic",
+            "/nostdlib",
+            "/nowarn:1701,1702",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        asked.push(format!("/out:\"{}\"", making.join(NAME).display()));
+        let ours = [
+            "Microsoft.CodeAnalysis.dll",
+            "Microsoft.CodeAnalysis.CSharp.dll",
+        ];
+        let roslyns = ours.iter().map(|name| roslyn.directory.join(name));
+        for library in libraries(&runtime)?.into_iter().chain(roslyns) {
+            asked.push(format!("/r:\"{}\"", library.display()));
+        }
+        for (path, _) in SOURCES {
+            if path.starts_with("compiler/") {
+                asked.push(format!("\"{}\"", home.join(path).display()));
+            }
+        }
+        let list = making.join("compiler.rsp");
+        fs::write(&list, asked.join("\n")).map_err(|error| failed(&list, error))?;
+        let output = Command::new(roslyn.dotnet())
+            .arg("exec")
+            .arg(&compiler)
+            .arg("/noconfig")
+            .arg(format!("@{}", list.display()))
+            .current_dir(making)
+            .stdin(Stdio::null())
+            // fault-site: csharp-tools.program.compile
+            .launch_output()
+            .map_err(|error| failed(&roslyn.dotnet(), error))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Supercov's part does not compile with it: {}",
+                last_lines(&[output.stdout, output.stderr].concat())
+            ));
+        }
+        let beside = making.join("compiler.runtimeconfig.json");
+        fs::write(&beside, configuration.to_string()).map_err(|error| failed(&beside, error))
+    })
+    .map_err(|why| format!("{}: {why}", roslyn.directory.display()))?;
+    Ok(place.join(NAME))
+}
+
+/// The end of what a program said, for an error of one line or a few.
+fn last_lines(said: &[u8]) -> String {
+    let said = String::from_utf8_lossy(said);
+    let lines = said.lines().filter(|line| !line.trim().is_empty());
+    let lines = lines.collect::<Vec<_>>();
+    lines[lines.len().saturating_sub(8)..].join("\n")
+}
+
+// ---- the running program
+
+fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn number(input: &mut impl Read) -> io::Result<u32> {
+    let mut bytes = [0; 4];
+    input.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+/// Text with its length before it. Nobody is trusted with how long it is:
+/// what is not there is not made room for.
+fn text(input: &mut impl Read) -> io::Result<String> {
+    let length = number(input)?;
+    let mut bytes = Vec::new();
+    input.take(length.into()).read_to_end(&mut bytes)?;
+    if bytes.len() != length as usize {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A list of texts, as both a build and the program are given one.
+fn list(texts: &[String]) -> Vec<u8> {
+    let mut bytes = (texts.len() as u32).to_le_bytes().to_vec();
+    for text in texts {
+        bytes.extend((text.len() as u32).to_le_bytes());
+        bytes.extend(text.as_bytes());
+    }
+    bytes
+}
+
+/// An exit code, and what the compiler says.
+type Answer = (i32, String);
+
+#[derive(Default)]
+struct Answers {
+    came: BTreeMap<u32, Answer>,
+    ended: bool,
+}
+
+/// Supercov's part, running for one Roslyn.
+struct Compiler {
+    child: Mutex<Child>,
+    input: Mutex<ChildStdin>,
+    asked: AtomicU32,
+    answers: Mutex<Answers>,
+    changed: Condvar,
+    log: PathBuf,
+}
+
+impl Compiler {
+    fn start(shared: &Shared, roslyn: &Roslyn) -> Result<Arc<Self>, String> {
+        let program = program(&shared.home, roslyn)?;
+        let log = shared.run.join(format!("compiler-{}.log", unique()));
+        // fault-site: csharp-tools.compiler.log
+        let said = fs::open_with(std::fs::OpenOptions::new().create(true).write(true), &log)
+            .map_err(|error| failed(&log, error))?;
+        let mut child = Command::new(roslyn.dotnet())
+            .arg("exec")
+            .arg(program)
+            .args([&roslyn.directory, &shared.home, &shared.copy, &shared.run])
+            .current_dir(&shared.run)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(said)
+            // fault-site: csharp-tools.compiler.start
+            .launch()
+            .map_err(|error| failed(&roslyn.dotnet(), error))?;
+        let input = child.stdin.take().expect("piped above");
+        let output = child.stdout.take().expect("piped above");
+        let compiler = Arc::new(Self {
+            child: Mutex::new(child),
+            input: Mutex::new(input),
+            asked: AtomicU32::new(0),
+            answers: Mutex::default(),
+            changed: Condvar::new(),
+            log,
+        });
+        let reading = Arc::clone(&compiler);
+        crate::threads::background(move || {
+            let mut output = BufReader::new(output);
+            while let Ok((number, answer)) = read_answer(&mut output) {
+                held(&reading.answers).came.insert(number, answer);
+                reading.changed.notify_all();
+            }
+            held(&reading.answers).ended = true;
+            reading.changed.notify_all();
+        });
+        Ok(compiler)
+    }
+
+    /// The answer to the request `number`: none where the program ended
+    /// before it gave one.
+    fn answer<T>(&self, take: impl Fn(&mut BTreeMap<u32, Answer>) -> Option<T>) -> Option<T> {
+        let mut answers = held(&self.answers);
+        loop {
+            let taken = take(&mut answers.came);
+            if taken.is_some() || answers.ended {
+                return taken;
+            }
+            answers = self
+                .changed
+                .wait(answers)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn compile(&self, request: &[String]) -> Option<Answer> {
+        let number = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
+        let request = [&number.to_le_bytes()[..], &list(request)].concat();
+        {
+            let mut input = held(&self.input);
+            input
+                .write_all(&request)
+                .and_then(|()| input.flush())
+                .ok()?;
+        }
+        self.answer(|came| came.remove(&number))
+    }
+
+    /// Whether the library that code with probes calls is there: the
+    /// program's first answer, which is to no request.
+    fn library(&self) -> Option<Answer> {
+        self.answer(|came| came.get(&0).cloned())
+    }
+
+    fn ended(&self) -> bool {
+        held(&self.answers).ended
+    }
+
+    /// What it said before it ended.
+    fn last_words(&self) -> String {
+        last_lines(&fs::read(&self.log).unwrap_or_default())
+    }
+
+    fn stop(&self) {
+        let mut child = held(&self.child);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn read_answer(output: &mut impl Read) -> io::Result<(u32, Answer)> {
+    let number_of = number(output)?;
+    let code = number(output)?.cast_signed();
+    Ok((number_of, (code, text(output)?)))
+}
+
+// ---- what a run answers
+
+/// The program that every project of a Roslyn has in common, once started.
+type Common = Arc<Mutex<Option<Arc<Compiler>>>>;
+
+struct Shared {
+    root: PathBuf,
+    home: PathBuf,
+    copy: PathBuf,
+    run: PathBuf,
+    token: String,
+    over: AtomicBool,
+    expected: std::sync::OnceLock<Option<Roslyn>>,
+    compilers: Mutex<BTreeMap<Roslyn, Common>>,
+    /// Every one that was started.
+    started: Mutex<Vec<Arc<Compiler>>>,
+    trouble: Mutex<BTreeMap<String, String>>,
+}
+
+impl Shared {
+    fn expected(&self) -> Option<&Roslyn> {
+        self.expected
+            .get_or_init(|| Roslyn::of_the_project(&self.root))
+            .as_ref()
+    }
+
+    fn start(&self, roslyn: &Roslyn) -> Result<Arc<Compiler>, String> {
+        let compiler = Compiler::start(self, roslyn)?;
+        held(&self.started).push(Arc::clone(&compiler));
+        // The run may have ended meanwhile.
+        if self.over.load(Ordering::SeqCst) {
+            compiler.stop();
+        }
+        Ok(compiler)
+    }
+
+    /// The one every project with this Roslyn has in common, started where it
+    /// is not running.
+    fn common(&self, roslyn: &Roslyn) -> Result<Arc<Compiler>, String> {
+        let place = Arc::clone(held(&self.compilers).entry(roslyn.clone()).or_default());
+        let mut place = held(&place);
+        match &*place {
+            Some(compiler) if !compiler.ended() => Ok(Arc::clone(compiler)),
+            _ => {
+                let compiler = self.start(roslyn)?;
+                *place = Some(Arc::clone(&compiler));
+                Ok(compiler)
+            }
+        }
+    }
+
+    /// The Roslyn a build names. Visual Studio's own MSBuild has one that is
+    /// no .NET program, and the project then gets that of its SDK.
+    fn roslyn(&self, targets: &str, host: &str) -> Result<Roslyn, String> {
+        Roslyn::named(targets, host)
+            .or_else(|| self.expected().cloned())
+            .ok_or_else(|| format!("there is no C# compiler in {targets}, and no .NET SDK"))
+    }
+
+    fn library(&self, targets: &str, host: &str) -> Answer {
+        let compiler = self
+            .roslyn(targets, host)
+            .and_then(|roslyn| self.common(&roslyn));
+        match compiler {
+            Ok(compiler) => compiler
+                .library()
+                .unwrap_or_else(|| (1, compiler.last_words())),
+            Err(why) => (1, why),
+        }
+    }
+
+    /// Has a project compiled. A program that ends over one takes those it
+    /// was compiling at the time with it, so each of them is tried again in
+    /// one of its own.
+    fn compile(&self, targets: &str, host: &str, request: &[String]) -> Answer {
+        let attempt = |by: fn(&Self, &Roslyn) -> Result<Arc<Compiler>, String>| {
+            let compiler = by(self, &self.roslyn(targets, host)?)?;
+            compiler
+                .compile(request)
+                .ok_or_else(|| compiler.last_words())
+        };
+        let answer = attempt(Self::common).or_else(|_| attempt(Self::start));
+        let why = match answer {
+            Ok((NOT_MEASURED, why)) | Err(why) => why,
+            Ok(answer) => return answer,
+        };
+        let project = request.get(1).cloned().unwrap_or_default();
+        held(&self.trouble).insert(project, why);
+        (NOT_MEASURED, String::new())
+    }
+
+    /// Answers one build, which begins with the run's own name for itself: a
+    /// port of this machine is open to anyone on it.
+    fn serve(&self, mut connection: TcpStream) -> io::Result<()> {
+        let mut input = BufReader::new(connection.try_clone()?);
+        let count = number(&mut input)?;
+        let mut asked = Vec::new();
+        for _ in 0..count {
+            asked.push(text(&mut input)?);
+            if asked[0] != self.token {
+                return Ok(());
+            }
+        }
+        let (code, said) = match asked.as_slice() {
+            [_, targets, host] => self.library(targets, host),
+            [_, targets, host, request @ ..] => self.compile(targets, host, request),
+            _ => return Ok(()),
+        };
+        connection.write_all(&[&code.to_le_bytes()[..], said.as_bytes()].concat())
+    }
+}
+
+/// Answers the builds of one run, for as long as it lasts.
+pub(crate) struct Service {
+    shared: Arc<Shared>,
+    address: SocketAddr,
+}
+
+impl Service {
+    /// Takes builds from now on, of the project at `root` in its copy at
+    /// `copy`; `run` is where the run keeps its files. What a build asks
+    /// waits until there is something to answer it.
+    pub(crate) fn start(root: &Path, copy: &Path, run: &Path) -> Result<Self, String> {
+        let mut token = [0; 16];
+        getrandom::fill(&mut token).map_err(|error| error.to_string())?;
+        let listener = crate::rust_worker::local_listener()?;
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let shared = Arc::new(Shared {
+            root: root.to_owned(),
+            home: home(root)?,
+            copy: copy.to_owned(),
+            run: run.to_owned(),
+            token: token.iter().map(|byte| format!("{byte:02x}")).collect(),
+            over: AtomicBool::new(false),
+            expected: std::sync::OnceLock::new(),
+            compilers: Mutex::default(),
+            started: Mutex::default(),
+            trouble: Mutex::default(),
+        });
+        let accepting = Arc::clone(&shared);
+        crate::threads::background(move || accept(&listener, &accepting));
+        Ok(Self { shared, address })
+    }
+
+    /// Starts the compiler the project's build will ask for, for it to be
+    /// ready by then.
+    pub(crate) fn prepare(&self) {
+        let shared = Arc::clone(&self.shared);
+        crate::threads::background(move || {
+            if let Some(roslyn) = shared.expected() {
+                // A build that asks for it is told why it is not there.
+                let _ = shared.common(&roslyn.clone());
+            }
+        });
+    }
+
+    pub(crate) fn home(&self) -> &Path {
+        &self.shared.home
+    }
+
+    /// How a build reaches it.
+    pub(crate) fn name(&self) -> String {
+        format!("{}:{}", self.address.port(), self.shared.token)
+    }
+
+    /// The project files that the SDK's own compiler had to compile, and why.
+    pub(crate) fn trouble(&self) -> BTreeMap<String, String> {
+        held(&self.shared.trouble).clone()
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.shared.over.store(true, Ordering::SeqCst);
+        for compiler in held(&self.shared.started).drain(..) {
+            compiler.stop();
+        }
+        // The listener's thread sees that it is over at its next caller.
+        let _ = TcpStream::connect(self.address);
+    }
+}
+
+fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
+    for connection in listener.incoming() {
+        if shared.over.load(Ordering::SeqCst) {
+            return;
+        }
+        // A build that ended meanwhile wants no answer.
+        let Ok(connection) = connection else {
+            continue;
+        };
+        let shared = Arc::clone(shared);
+        crate::threads::background(move || {
+            let _ = shared.serve(connection);
+        });
+    }
+}
+
+// ---- in the compiler's place
+
+fn variable(name: &str) -> String {
+    std::env::var(name).unwrap_or_default()
+}
+
+/// Asks the run this build is of: nothing where it is over.
+fn ask(request: Vec<String>) -> Option<Answer> {
+    let server = variable(SERVER_VARIABLE);
+    let (port, token) = server.split_once(':')?;
+    let mut connection = TcpStream::connect(("127.0.0.1", port.parse().ok()?)).ok()?;
+    let mut asked = vec![
+        token.to_owned(),
+        variable(ROSLYN_VARIABLE),
+        variable("DOTNET_HOST_PATH"),
+    ];
+    asked.extend(request);
+    connection.write_all(&list(&asked)).ok()?;
+    let mut answer = Vec::new();
+    connection.read_to_end(&mut answer).ok()?;
+    let (code, said) = answer.split_first_chunk::<4>()?;
+    let said = String::from_utf8_lossy(said).into_owned();
+    Some((i32::from_le_bytes(*code), said))
+}
+
+/// Compiles a project as its build asks the C# compiler to: `arguments` are
+/// that compiler's.
+pub fn compile(arguments: &[OsString]) -> i32 {
+    let map = variable(MAP_VARIABLE);
+    let request = || {
+        let directory = std::env::current_dir().ok()?;
+        let mut request = vec![
+            directory.to_str()?.to_owned(),
+            variable(PROJECT_VARIABLE),
+            variable(FRAMEWORK_VARIABLE),
+            variable(TESTS_VARIABLE),
+            variable(ALONE_VARIABLE),
+            map.clone(),
+        ];
+        for argument in arguments {
+            request.push(argument.to_str()?.to_owned());
+        }
+        Some(request)
+    };
+    if let Some((code, said)) = request()
+        .and_then(ask)
+        .filter(|(code, _)| *code != NOT_MEASURED)
+    {
+        if !said.is_empty() {
+            println!("{said}");
+        }
+        return code;
+    }
+    // What the project's code stood for the last time is not what it is now.
+    let _ = fs::remove_file(&map);
+    let roslyn = PathBuf::from(variable(ROSLYN_VARIABLE));
+    let compiler = roslyn.join("bincore/csc.dll");
+    let mut command = if compiler.is_file() {
+        let host = Some(variable("DOTNET_HOST_PATH")).filter(|host| !host.is_empty());
+        let mut command = Command::new(host.unwrap_or_else(|| "dotnet".to_owned()));
+        command.arg("exec").arg(compiler);
+        command
+    } else {
+        Command::new(roslyn.join("csc.exe"))
+    };
+    // fault-site: csharp-tools.compile
+    match command.args(arguments).launch_status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            println!("supercov : error SC0002: the C# compiler could not be started: {error}");
+            1
+        }
+    }
+}
+
+/// Waits for the library that code with probes calls.
+pub fn library() -> i32 {
+    let why = match ask(Vec::new()) {
+        Some((0, _)) => return 0,
+        Some((_, why)) => why,
+        None => "the run of Supercov that this build is a part of is over".to_owned(),
+    };
+    let why = why.lines().collect::<Vec<_>>().join(" ");
+    println!("supercov : error SC0001: C# cannot be measured here: {why}");
+    1
+}

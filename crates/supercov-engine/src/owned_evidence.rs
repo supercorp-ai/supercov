@@ -309,7 +309,7 @@ pub fn order_decisions(evidence: &mut OwnedEvidence, slots: &[u32]) {
 }
 
 /// What a branch arm's probe holds once it ran.
-const ARM_TAKEN: u32 = 2;
+pub(crate) const ARM_TAKEN: u32 = 2;
 
 /// How a test's name and package became the identity the report uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -461,7 +461,7 @@ pub fn jvm_coverage_model() -> CoverageModelDeclaration {
 /// statements and decisions here, so a test's individual actions and
 /// assertions are outside what it claims, and a phase is a lifecycle the
 /// probes never see.
-fn owned_attribution_limitations(language: &str) -> Vec<FrontendLimitation> {
+pub(crate) fn owned_attribution_limitations(language: &str) -> Vec<FrontendLimitation> {
     vec![
         FrontendLimitation {
             id: format!("{language}-phase-linkage-aggregate"),
@@ -485,7 +485,7 @@ fn owned_attribution_limitations(language: &str) -> Vec<FrontendLimitation> {
     ]
 }
 
-fn exact_per_test() -> FrontendAttribution {
+pub(crate) fn exact_per_test() -> FrontendAttribution {
     FrontendAttribution {
         run: AttributionPrecision::Exact,
         worker: AttributionPrecision::Exact,
@@ -549,7 +549,7 @@ pub(crate) fn merge_repeated(
 }
 
 /// Which of two ends stands for a test that had both: a failure, then a pass.
-fn ended(status: &str) -> u8 {
+pub(crate) fn ended(status: &str) -> u8 {
     match status.trim_start_matches("setup:") {
         "failed" => 2,
         "passed" => 1,
@@ -894,6 +894,9 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
             source: source.clone(),
             tags: test.tags.clone(),
         };
+        // A skipped test that reached nothing had nothing to do: with a phase
+        // it would count among the tests whose evidence was lost.
+        let idle = outcome.status == "skipped" && test.probes.is_empty() && test.vectors.is_empty();
         RawTestResult {
             duration_ms: test.duration_ms,
             span: None,
@@ -934,18 +937,24 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
             // nothing of setup or teardown. One declared phase says
             // exactly that, and leaves the events with somewhere real to
             // point rather than at a phase nobody declared.
-            phases: vec![CoveragePhase {
-                id: phase.clone(),
-                kind: role.into(),
-                operation: format!("{} {}", provenance.runner, outcome.name),
-                source: outcome.file.clone(),
-                caused_by_phase_id: None,
-                started_at_ms: 0,
-                ended_at_ms: None,
-                status: Some(outcome.status.clone()),
-                error: None,
-            }],
-            runtime: vec![snapshot(test, manifest, &by_probe, &sites, &phase)],
+            phases: (!idle)
+                .then(|| CoveragePhase {
+                    id: phase.clone(),
+                    kind: role.into(),
+                    operation: format!("{} {}", provenance.runner, outcome.name),
+                    source: outcome.file.clone(),
+                    caused_by_phase_id: None,
+                    started_at_ms: 0,
+                    ended_at_ms: None,
+                    status: Some(outcome.status.clone()),
+                    error: None,
+                })
+                .into_iter()
+                .collect(),
+            runtime: (!idle)
+                .then(|| snapshot(test, manifest, &by_probe, &sites, &phase))
+                .into_iter()
+                .collect(),
             browser: Vec::new(),
             server: Vec::new(),
         }

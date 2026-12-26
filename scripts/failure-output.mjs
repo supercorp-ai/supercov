@@ -1,7 +1,7 @@
 // What a failing test prints is what it prints without Supercov: the same
 // file, line and column under every failure, and no frame of Supercov's.
 //
-//   node scripts/failure-output.mjs python ruby go rust node ava tap
+//   node scripts/failure-output.mjs python ruby go rust csharp node ava tap
 //
 // Each language gets the same small project: a function that refuses a short
 // key, a test that meets the refusal, and a test whose comparison fails. Its
@@ -279,6 +279,37 @@ const languages = {
     assert.deepEqual(lines(binary, ['--', 'cargo', 'test', '--', '--ignored'], { passes: true }), ignored, 'cargo test -- --ignored');
     console.log('[failure-output] cargo test reads as it does without Supercov');
   },
+};
+
+// Each test framework tells Supercov of its tests in a way of its own, and
+// writes a failure in one of its own too.
+languages.csharp = () => {
+  const framework = `net${spawnSync('dotnet', ['--version'], { encoding: 'utf8' }).stdout.split('.')[0]}.0`;
+  const tests = (packages, more = '') => `<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>${framework}</TargetFramework>${more}</PropertyGroup>\n  <ItemGroup>\n${Object.entries({ 'Microsoft.NET.Test.Sdk': '17.14.1', ...packages }).map(([name, version]) => `    <PackageReference Include="${name}" Version="${version}" />\n`).join('')}    <ProjectReference Include="../../src/Shop/Shop.csproj" />\n  </ItemGroup>\n</Project>\n`;
+  const suite = (head, mark, equal) => `${head}\n    ${mark}\n    public void RefusesAShortKey()\n    {\n        var sealed_ = Crypto.Seal("ab", "x");\n        ${equal('"X"', 'sealed_')};\n    }\n\n    ${mark}\n    public void Compares()\n    {\n        ${equal('"Z"', 'Crypto.Seal("abcd", "y")')};\n    }\n\n    ${mark}\n    public async System.Threading.Tasks.Task FailsLater()\n    {\n        await System.Threading.Tasks.Task.Yield();\n        ${equal('"B"', 'await Crypto.SealLater(null)')};\n    }\n}\n`;
+  const root = project({
+    'src/Shop/Shop.csproj': `<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>${framework}</TargetFramework></PropertyGroup>\n</Project>\n`,
+    // A loop and a condition of two parts first, whose probes stand before the lines below.
+    'src/Shop/Crypto.cs': 'using System;\nusing System.Threading.Tasks;\n\nnamespace Shop;\n\npublic static class Crypto\n{\n    static int Kind(string key)\n    {\n        foreach (var length in new[] { 0, 4 })\n        {\n            if (key.Length == length || length > 4 && key != "") return length;\n        }\n        return 2;\n    }\n\n    public static string Seal(string key, string body)\n    {\n        if (key.Length < 4)\n        {\n            throw new ArgumentException("key too short", nameof(key));\n        }\n        return Kind(key) == 4 ? body.ToUpperInvariant() : body;\n    }\n\n    public static async Task<string> SealLater(string key)\n    {\n        await Task.Yield();\n        return Seal(key ??\n            throw new InvalidOperationException("no key"), "b");\n    }\n}\n',
+    'tests/Xunit2/Xunit2.csproj': tests({ xunit: '2.9.3', 'xunit.runner.visualstudio': '2.8.2' }),
+    'tests/Xunit2/CryptoTests.cs': suite('using Shop;\nusing Xunit;\n\npublic class CryptoTests\n{', '[Fact]', (a, b) => `Assert.Equal(${a}, ${b})`),
+    'tests/Xunit3/Xunit3.csproj': tests({ 'xunit.v3': '2.0.3', 'xunit.runner.visualstudio': '3.1.1' }, '<OutputType>Exe</OutputType>'),
+    'tests/Xunit3/CryptoTests.cs': suite('using Shop;\nusing Xunit;\n\npublic class CryptoTests\n{', '[Fact]', (a, b) => `Assert.Equal(${a}, ${b})`),
+    'tests/NUnit/NUnit.csproj': tests({ NUnit: '4.2.2', NUnit3TestAdapter: '4.6.0' }),
+    'tests/NUnit/CryptoTests.cs': suite('using NUnit.Framework;\nusing Shop;\n\npublic class CryptoTests\n{', '[Test]', (a, b) => `Assert.That(${b}, Is.EqualTo(${a}))`),
+    'tests/MSTest/MSTest.csproj': tests({ 'MSTest.TestFramework': '3.10.4', 'MSTest.TestAdapter': '3.10.4' }),
+    'tests/MSTest/CryptoTests.cs': suite('using Microsoft.VisualStudio.TestTools.UnitTesting;\nusing Shop;\n\n[TestClass]\npublic class CryptoTests\n{', '[TestMethod]', (a, b) => `Assert.AreEqual(${a}, ${b})`),
+  });
+  for (const tested of ['Xunit2', 'Xunit3', 'NUnit', 'MSTest']) {
+    compare(tested, root, 'dotnet', ['test', `tests/${tested}`], {
+      // How long things took, and what NuGet had to do before them.
+      tidy: (line) =>
+        /^\s+(?:Determining projects to restore|Restored |All projects are up-to-date|\d+ of \d+ projects are)/u.test(line)
+          ? ''
+          : line.replace(/\[(?:< )?[\d.]+ (?:m?s|sec)\]|\[xUnit\.net [\d:.]+\]|, Duration: (?:< )?[\d.]+ m?s|(?:Total|Test execution) time: .*/gu, ''),
+      expects: [/ in .*[\\/]src[\\/]Shop[\\/]Crypto\.cs:line 21$/u, / in .*[\\/]tests[\\/]\w+[\\/]CryptoTests\.cs:line \d+$/u, / in .*[\\/]src[\\/]Shop[\\/]Crypto\.cs:line 29$/u],
+    });
+  }
 };
 
 const moduleSource = 'export function seal(key, body) {\n  if (key.length < 4) {\n    throw new Error("key too short");\n  }\n  return { key, body: body.toUpperCase() };\n}\n';

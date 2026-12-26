@@ -130,6 +130,27 @@ const mappings = [
     "supercov_strong.py",
     "supercov_strong_pytest.py",
   ]),
+  ...runtimeFiles("csharp", [
+    "supercov.targets",
+    "runtime/Supercov.cs",
+    "runtime/Netstandard.cs",
+    "hooks/AspNet.cs",
+    "hooks/MSTest.cs",
+    "hooks/NUnit.cs",
+    "hooks/Tests.cs",
+    "hooks/Xunit2.cs",
+    "hooks/Xunit3.cs",
+    "compiler/Compile.cs",
+    "compiler/Coverage.cs",
+    "compiler/FileMap.cs",
+    "compiler/Generators.cs",
+    "compiler/Hooks.cs",
+    "compiler/Library.cs",
+    "compiler/Program.cs",
+    "compiler/Renderer.cs",
+    "compiler/Sample.cs",
+    "compiler/Server.cs",
+  ]),
   // Nested rather than flat: a Go package is a directory and a JVM class is
   // its package path, so the layout is part of what makes these compile.
   ...runtimeFiles("go", [
