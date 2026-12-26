@@ -24,6 +24,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 class MavenIT {
     private static final String LATEST = "3.10.3";
     private static final String VERSION = System.getProperty("supercov.test.version");
+    /** Whether they download this version's release, as every other build does, or its archive in packaging/jvm/build. */
+    private static final boolean RELEASED = Boolean.getBoolean("released");
     private static final String REPOSITORY = "-Dmaven.repo.local=" + System.getProperty("supercov.test.repository");
     private static final String PLUGIN = "<groupId>com.supercov</groupId><artifactId>supercov-maven-plugin</artifactId><version>" + VERSION + "</version>";
 
@@ -99,7 +101,8 @@ class MavenIT {
             + "<groupId>shop</groupId><artifactId>shop</artifactId><version>1</version><packaging>pom</packaging>\n"
             + "<modules><module>core</module><module>web</module></modules>\n"
             + "<properties><maven.compiler.release>8</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>"
-            + "<supercov.base>main</supercov.base><supercov.downloadUrl>" + Paths.get("../build/release").toUri() + "</supercov.downloadUrl></properties>\n"
+            + "<supercov.base>main</supercov.base>" + (RELEASED ? "" : "<supercov.downloadUrl>" + Paths.get("../build/release").toUri() + "</supercov.downloadUrl>")
+            + "</properties>\n"
             + "<dependencies><dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.14.5</version><scope>test</scope></dependency></dependencies>\n"
             + "<build><pluginManagement><plugins>\n"
             // The last that run in Maven 3.6.3.

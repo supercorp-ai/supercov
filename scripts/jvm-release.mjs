@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { nativePackageFor } from "../bin/native.js";
@@ -23,11 +23,13 @@ const { version } = read("package.json");
 const { targets } = read("npm/native-targets.json");
 const platform = (packageName) => packageName.replace("@supercov/cli-", "");
 
-function released(directory) {
-  const set = JSON.parse(readFileSync(resolve(directory, "release-set.json"), "utf8"));
+const properties = (digests) => [["version", version], ...digests].map(([name, value]) => `${name}=${value}\n`).join("");
+
+/** What the plugins carry of a verified set of archives, from its release-set.json. */
+export function releaseProperties(set) {
   assert.equal(set.version, version, "the archives are of another version");
   assert.equal(set.packages.length, targets.length, "an archive per platform");
-  return set.packages.map((entry) => [platform(entry.package), entry.tarball.sha256]);
+  return properties(set.packages.map((entry) => [platform(entry.package), entry.tarball.sha256]));
 }
 
 function packed(binary, directory) {
@@ -48,16 +50,17 @@ function packed(binary, directory) {
     rmSync(scratch, { recursive: true, force: true });
   }
   const archive = readFileSync(resolve(directory, nativeTarballName(packageName, version)));
-  return [[platform(packageName), createHash("sha256").update(archive).digest("hex")]];
+  return properties([[platform(packageName), createHash("sha256").update(archive).digest("hex")]]);
 }
 
-const out = resolve(repository, "packaging/jvm/build");
-const [from, binary] = process.argv.slice(2);
-assert(from, "usage: jvm-release.mjs <native-release directory> | --binary <supercov>");
-const digests = from === "--binary" ? packed(resolve(binary), resolve(out, "release")) : released(from);
-mkdirSync(out, { recursive: true });
-writeFileSync(
-  resolve(out, "release.properties"),
-  [["version", version], ...digests].map(([name, value]) => `${name}=${value}\n`).join(""),
-);
-console.log(`[jvm-release] Supercov ${version}: ${digests.map(([name]) => name).join(", ")}`);
+if (process.argv[1] === import.meta.filename) {
+  const out = resolve(repository, "packaging/jvm/build");
+  const [from, binary] = process.argv.slice(2);
+  assert(from, "usage: jvm-release.mjs <native-release directory> | --binary <supercov>");
+  const release = from === "--binary"
+    ? packed(resolve(process.platform === "win32" && !existsSync(binary) ? `${binary}.exe` : binary), resolve(out, "release"))
+    : releaseProperties(JSON.parse(readFileSync(resolve(from, "release-set.json"), "utf8")));
+  mkdirSync(out, { recursive: true });
+  writeFileSync(resolve(out, "release.properties"), release);
+  console.log(`[jvm-release] ${release.trim().replaceAll("\n", ", ")}`);
+}

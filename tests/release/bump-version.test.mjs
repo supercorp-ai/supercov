@@ -8,6 +8,7 @@ import {
   replaceCargoLock,
   replaceCargoToml,
   replacePackageJson,
+  replacePom,
 } from "../../scripts/bump-version.mjs";
 
 const MANIFEST = `[workspace.package]
@@ -76,4 +77,21 @@ test("a package manifest moves Supercov's own version and native pins, nobody el
   assert.match(text, /"@supercov\/cli-win32-x64": "2\.0\.1"$/m);
   assert.match(text, /"vitest": ">=2\.0\.0"/, "a peer range ending in the release's version stays");
   assert.match(text, /"left-pad": "2\.0\.0"/, "and so does a dependency pinned at the same version");
+});
+
+test("the Maven plugin's POM moves its own version and no plugin's of the same number", () => {
+  const pom = `<project>
+  <artifactId>supercov-maven-plugin</artifactId>
+  <version>3.7.0</version>
+  <build>
+    <plugin>
+      <artifactId>maven-surefire-plugin</artifactId>
+      <version>3.7.0</version>
+    </plugin>
+  </build>
+</project>
+`;
+  const { text, count } = replacePom(pom, "3.7.0", "3.7.1");
+  assert.equal(count, 1);
+  assert.equal(text, pom.replace("<version>3.7.0", "<version>3.7.1"));
 });

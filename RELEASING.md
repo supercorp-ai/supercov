@@ -63,3 +63,29 @@ compatibility corpus (`tests/compat`) runs the `compat` tests alone.
 5. Publishing pushes the corpus branch `compat/record-<v>`. Actions cannot open
    the pull request, so open it by hand:
    `gh pr create --head compat/record-<v> --title "Record <v> in the compatibility corpus" --fill`.
+
+## The Gradle and Maven plugins
+
+`publish.yml` has a job for each (`packaging/jvm`), and both are off. A
+repository variable turns one on, `every` for every release or `weekly` for a
+release where the newest version there is a week old:
+
+```sh
+gh variable set PUBLISH_GRADLE_PLUGIN --body every
+gh variable set PUBLISH_MAVEN_PLUGIN --body weekly
+```
+
+Each job runs the plugin's own tests on what it is about to publish, against
+the release just made, so it comes last, and nothing waits for it.
+
+| | Gradle Plugin Portal | Maven Central |
+| --- | --- | --- |
+| Needs first | An account, whose page has the API key. The first version is reviewed by hand. | An account, the namespace `com.supercov`, proven by a TXT record on supercov.com, a user token, and a PGP key whose public half is on keyserver.ubuntu.com. |
+| Secrets | `GRADLE_PUBLISH_KEY`, `GRADLE_PUBLISH_SECRET` | `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, `MAVEN_GPG_KEY` (the armored private key), `MAVEN_GPG_PASSPHRASE` |
+| Rules | [Publishing a plugin](https://plugins.gradle.org/docs/publish-plugin) | [Seven releases a month for free](https://central.sonatype.org/publish/maven-central-publishing-limits/), and a [paid plan for what is commercial](https://central.sonatype.org/news/20260908_publisher_tiers_commercial_use/) |
+
+With the first version up, take the note that they are not published out of
+`docs/supported-suites.md`.
+
+`node scripts/publish-jvm-plugins.mjs maven --dry-run` (and `gradle`) makes and
+signs the same files and uploads nothing.
