@@ -1,0 +1,28 @@
+name: scratch ts-jest programs
+on:
+  push:
+    branches: [scratch/tsj]
+jobs:
+  jest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: class-validator, repo: typestack/class-validator, ref: v0.14.1, install: "npm ci --no-audit --no-fund --silent", test: "npx jest --no-cache" }
+          - { name: zod, repo: colinhacks/zod, ref: v3.24.1, install: "yarn install --frozen-lockfile --silent", test: "npx jest --no-cache --config ./configs/ts-jest.config.json" }
+          - { name: ts-pattern, repo: gvergnaud/ts-pattern, ref: v5.6.0, install: "npm ci --no-audit --no-fund --silent", test: "npx jest --no-cache" }
+          - { name: swagger, repo: nestjs/swagger, ref: 8.1.0, install: "npm ci --no-audit --no-fund --silent --legacy-peer-deps", test: "npx jest --no-cache" }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - run: |
+          git clone -q --depth 1 --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }} $RUNNER_TEMP/p 2>/dev/null
+          cd $RUNNER_TEMP/p && ${{ matrix.install }} || true
+          node $GITHUB_WORKSPACE/st/patchjest.cjs .
+      - run: |
+          P=$RUNNER_TEMP/p
+          python3 st/rounds.py 5 "plain=$P==${{ matrix.test }}" "cache=$P=cache=${{ matrix.test }}"
