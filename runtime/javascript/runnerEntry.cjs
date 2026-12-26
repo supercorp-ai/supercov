@@ -124,9 +124,9 @@ function adaptTypeScript(entrypoint) {
         process.argv.push("--noCheck");
     // From 7 on the command only starts a native program, which Supercov
     // starts for it (native_typescript.rs) wherever its own can run: not in a
-    // container that has the copy alone.
+    // container, which may be of another system and have the copy alone.
     const supercov = process.env.SUPERCOV_EXECUTABLE;
-    if (!(major >= 7) || !supercov || !existsSync(supercov))
+    if (!(major >= 7) || !supercov || process.env.SUPERCOV_CONTAINER === "1" || !existsSync(supercov))
         return;
     const child = require("node:child_process");
     const { execFileSync } = child;
