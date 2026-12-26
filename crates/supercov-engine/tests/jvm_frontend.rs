@@ -1469,6 +1469,170 @@ fn a_record_pattern_is_a_binding_too() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// Every mutant of conditions that bind a name, in one file behind its
+/// switches: the file compiles, answers as the source does with none on, and
+/// with an `instanceof`'s own mutant on turns the match round. An instance is
+/// not matched, any other value fails the cast that binds the name, and null,
+/// which no pattern can bind, stays unmatched. Record patterns are Java 21, so
+/// an older compiler does the rest.
+#[test]
+fn a_mutant_of_a_java_pattern_compiles_and_turns_the_match_round() {
+    use supercov_engine::{jvm_mutants, jvm_schemata};
+    let _building = common::building();
+    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
+        common::skip("jvm", "no JDK found");
+        return;
+    };
+    let release = common::java_release(&javac).unwrap_or(0);
+    if release < 16 {
+        eprintln!("[jvm] skipped: patterns need Java 16, this compiler is {release}");
+        return;
+    }
+    let mut source = String::from(
+        r#"import java.util.Map;
+
+public class Patterns {
+    static Object conditional(Object o) {
+        return o instanceof Class<?> c ? c.getName() : "none";
+    }
+
+    static Object both(Object o) {
+        if (o instanceof String s && s.length() > 1) {
+            return s;
+        }
+        return "none";
+    }
+
+    static Object after(Object o) {
+        if (!(o instanceof final Map.Entry<?, ?> e)) {
+            return "none";
+        }
+        return e.getKey();
+    }
+
+    static Object loop(Object o) {
+        while (!(o instanceof int[] all)) {
+            return "none";
+        }
+        return all.length;
+    }
+"#,
+    );
+    // A call of each, by what it is given: an instance, another value, null.
+    let mut calls = vec![
+        ("conditional", "String.class", "java.lang.String"),
+        ("both", "\"ab\"", "ab"),
+        ("after", "Map.entry(1, 2)", "1"),
+        ("loop", "new int[4]", "4"),
+    ];
+    if release >= 21 {
+        source.push_str(
+            r#"
+    record Pair(Object a, Object b) {}
+
+    static Object record(Object o) {
+        return o instanceof Pair(Integer a, var b) ? a + "," + b : "none";
+    }
+"#,
+        );
+        calls.push(("record", "new Patterns.Pair(1, 2)", "1,2"));
+    }
+    source.push_str("}\n");
+    let tree = supercov_engine::jvm_instrumenter::parse(&source, JvmLanguage::Java).expect("java");
+    let index = jvm_mutants::ProjectIndex::of([("Patterns.java", source.as_str())]);
+    let mutants = jvm_mutants::enumerate(&source, &tree, JvmLanguage::Java, &index);
+    let placed = (0..mutants.len()).collect::<Vec<_>>();
+    let switched =
+        jvm_schemata::switch_source(&source, JvmLanguage::Java, 0, &mutants, &placed).source;
+
+    let mut lines = String::new();
+    let mut expected = String::new();
+    for (method, instance, answer) in &calls {
+        let bound = mutants
+            .iter()
+            .position(|mutant| {
+                mutant.method == *method
+                    && mutant.mutator == jvm_mutants::Mutator::NegateConditionals
+                    && mutant.original.contains("instanceof ")
+            })
+            .expect("its `instanceof` has a mutant");
+        for (mutant, outcomes) in [
+            (-1, [*answer, "none", "none"]),
+            (bound as i32, ["none", "ClassCastException", "none"]),
+        ] {
+            for (given, outcome) in [*instance, "'x'", "null"].iter().zip(outcomes) {
+                lines.push_str(&format!(
+                    "        say({mutant}, () -> Patterns.{method}({given}));\n"
+                ));
+                expected.push_str(&format!("{outcome}\n"));
+            }
+        }
+    }
+    let root = temporary("pattern-mutants");
+    write(&root, "Patterns.java", &switched);
+    write(
+        &root,
+        "com/supercorp/supercov/Supercov.java",
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("runtime-assets/jvm/com/supercorp/supercov/Supercov.java"),
+        )
+        .expect("runtime"),
+    );
+    write(
+        &root,
+        "Main.java",
+        &format!(
+            r#"import com.supercorp.supercov.Supercov;
+import java.util.Map;
+import java.util.function.Supplier;
+
+public class Main {{
+    static void say(int mutant, Supplier<Object> call) {{
+        Supercov.setActiveMutant(mutant < 0 ? -1 : 0, mutant);
+        try {{
+            System.out.println(call.get());
+        }} catch (RuntimeException failed) {{
+            System.out.println(failed.getClass().getSimpleName());
+        }}
+    }}
+
+    public static void main(String[] args) {{
+{lines}    }}
+}}
+"#
+        ),
+    );
+    let compile = Command::new(&javac)
+        .args([
+            "-d",
+            ".",
+            "com/supercorp/supercov/Supercov.java",
+            "Patterns.java",
+            "Main.java",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("javac");
+    assert!(
+        compile.status.success(),
+        "{}\n{switched}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(&java)
+        .args(["-cp", ".", "Main"])
+        .current_dir(&root)
+        .output()
+        .expect("java");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+        expected,
+        "{lines}{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// An unbraced `if` with no `else`, whose condition narrows a type, wants two
 /// edits at exactly the same offset: the brace that closes the arm Supercov
 /// braced, and the `else` Supercov synthesised to catch the other outcome. An

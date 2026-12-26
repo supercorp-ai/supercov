@@ -108,7 +108,14 @@ such mutant behind a switch reading `Supercov.on(file, index)`
 - **Java** calls typed helpers wherever an operator is replaced
   (`Supercov.lt(f, k, a, b)`, `Supercov.add(f, k, a, b)`), so each operand
   is evaluated once and overload resolution keeps javac's numeric promotion.
-  A negated condition is `Supercov.n(f, k, c)`; a returned value
+  A negated condition is `Supercov.n(f, k, c)`, but an `instanceof` that
+  binds a name stays as written, since the compiler reads the name's scope
+  from it, and the value it tests is switched instead:
+  `Supercov.n(f, k, x, String.class) instanceof String s`. With the mutant on
+  an instance is not matched and another value fails the cast to the name, as
+  in PIT's negated bytecode. Null stays unmatched: the bytecode goes on with
+  the name null, which no pattern can bind, so a test that gives only null
+  cannot tell this mutant. A returned value is
   `Supercov.rZ(f, k, v)` and the like; a removed call `{ if (!on) call(); }`;
   an increment or compound assignment both forms behind a conditional,
   through `Supercov.v(...)` where Java requires a statement expression (a

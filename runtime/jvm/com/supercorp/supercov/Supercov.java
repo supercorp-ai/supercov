@@ -779,6 +779,20 @@ public final class Supercov {
     return on(file, index) ? !value : value;
   }
 
+  /**
+   * The value of an {@code instanceof} that binds a name, changed while its mutant is on so that the
+   * match turns round. An instance becomes null, which no type matches. Any other value fails the
+   * cast that binds the name, as it does in the negated bytecode. Null stays unmatched, as without
+   * the mutant: the bytecode goes on with a name that is null, which no pattern can bind.
+   */
+  public static <T> T n(int file, int index, T value, Class<?> type) {
+    if (!on(file, index)) {
+      return value;
+    }
+    type.cast(value);
+    return null;
+  }
+
   /** Evaluates a choice made as a statement. */
   public static void v(boolean value) {}
 

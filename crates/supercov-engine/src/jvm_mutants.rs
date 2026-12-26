@@ -115,7 +115,12 @@ pub struct Placement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Form {
     /// A condition negated: holes `[condition]`.
-    Negate,
+    ///
+    /// `bound` for a Java `instanceof` that binds a name (`o instanceof
+    /// String s`). The compiler reads the name's scope from the condition as
+    /// written, so the switch is on the value it tests, against this class:
+    /// holes `[value, the rest]`.
+    Negate { bound: Option<String> },
     /// A relational comparison with its boundary moved: holes `[left, right]`.
     Compare(&'static str),
     /// A binary arithmetic or bitwise operator replaced: holes `[left,
@@ -910,6 +915,43 @@ impl ProjectIndex {
 
     fn return_type(&self, name: &str) -> Option<&Ty> {
         self.returns.get(name).and_then(Option::as_ref)
+    }
+}
+
+/// Of a Java `instanceof` that binds a name, where the value it tests ends
+/// and the class it tests it for; None for any other condition.
+fn java_binding(node: Node, source: &str) -> Option<(usize, String)> {
+    if node.kind() != "instanceof_expression" {
+        return None;
+    }
+    let ty = match node.child_by_field_name("pattern") {
+        // `o instanceof Point(int x, int y)`: the record's name comes first.
+        Some(record) => named_children(record).next(),
+        None => node
+            .child_by_field_name("name")
+            .and_then(|_| node.child_by_field_name("right")),
+    }?;
+    let value = node
+        .child_by_field_name("left")
+        .expect("the grammar gives an `instanceof` its value");
+    let name = java_class_name(ty, source);
+    let class = match Prim::from_java(&name) {
+        Some(prim) => format!("java.lang.{}", prim.boxed()),
+        None => name,
+    };
+    Some((value.end_byte(), class))
+}
+
+/// A Java type as its class literal names it: without its type arguments,
+/// annotations and comments.
+fn java_class_name(ty: Node, source: &str) -> String {
+    match ty.kind() {
+        "type_arguments" | "annotation" | "marker_annotation" | "line_comment"
+        | "block_comment" => String::new(),
+        _ if ty.child_count() == 0 => text(ty, source).to_owned(),
+        _ => children(ty)
+            .map(|child| java_class_name(child, source))
+            .collect(),
     }
 }
 
@@ -1872,8 +1914,6 @@ impl Enumerator<'_> {
                 self.java_children(node, Context::Value);
             }
             "instanceof_expression" => {
-                // A pattern binds a name whose scope the compiler reads from
-                // the condition as written: negating it does not compile.
                 if context == Context::Condition {
                     self.negate(node);
                 }
@@ -2996,6 +3036,11 @@ impl Enumerator<'_> {
         let range = (node.start_byte(), node.end_byte());
         let lines = (self.line(range.0), self.line(range.1));
         let replacement = format!("!({})", &self.source[range.0..range.1]);
+        let (value_end, bound) = java_binding(node, self.source).unzip();
+        let holes = match value_end {
+            Some(end) => vec![(range.0, end), (end, range.1)],
+            None => vec![range],
+        };
         self.push(
             Mutator::NegateConditionals,
             "negated",
@@ -3004,8 +3049,8 @@ impl Enumerator<'_> {
             None,
             Placement {
                 span: range,
-                holes: vec![range],
-                form: Form::Negate,
+                holes,
+                form: Form::Negate { bound },
                 layer: 1,
             },
             String::new(),
@@ -6290,6 +6335,51 @@ class K(var count: Int) {
             ];
             for expression in not_constant {
                 assert_eq!(constant(expression), None, "{expression}");
+            }
+        }
+
+        /// Of an `instanceof` that binds a name, where the value it tests
+        /// ends and the class it is tested for, as a class literal names it;
+        /// one that binds none, and any other condition, has neither.
+        #[test]
+        fn a_java_binding_names_its_class_as_a_literal_does() {
+            let binding = |condition: &str| {
+                let source = format!("class A {{ boolean f() {{ return {condition}; }} }}");
+                let tree = crate::jvm_instrumenter::parse(&source, JvmLanguage::Java).unwrap();
+                let at = source.find(condition).unwrap();
+                let node = tree
+                    .root_node()
+                    .descendant_for_byte_range(at, at + condition.len())
+                    .unwrap();
+                java_binding(node, &source).map(|(end, class)| (source[at..end].to_owned(), class))
+            };
+            for (condition, value, class) in [
+                ("o instanceof String s", "o", "String"),
+                ("f(o)instanceof final String s", "f(o)", "String"),
+                (
+                    "o instanceof @A(1) java.util.@B List<?> l",
+                    "o",
+                    "java.util.List",
+                ),
+                (
+                    "e.get() instanceof Map /* its */ .Entry<String, ?> k",
+                    "e.get()",
+                    "Map.Entry",
+                ),
+                ("o instanceof int[] a", "o", "int[]"),
+                ("o instanceof List<?>[][] a", "o", "List[][]"),
+                ("o instanceof int i", "o", "java.lang.Integer"),
+                ("o instanceof Point(int x, var y)", "o", "Point"),
+                ("o instanceof Box<String>(var s)", "o", "Box"),
+            ] {
+                assert_eq!(
+                    binding(condition),
+                    Some((value.to_owned(), class.to_owned())),
+                    "{condition}"
+                );
+            }
+            for condition in ["o instanceof String", "o instanceof List<?>", "o == null"] {
+                assert_eq!(binding(condition), None, "{condition}");
             }
         }
 

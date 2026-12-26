@@ -195,7 +195,10 @@ impl Writer<'_> {
         let id = format!("{f}_{k}");
         match self.language {
             JvmLanguage::Java => match form {
-                Form::Negate => format!("{RUNTIME}.n({f}, {k}, {})", h(0)),
+                Form::Negate { bound: None } => format!("{RUNTIME}.n({f}, {k}, {})", h(0)),
+                Form::Negate { bound: Some(class) } => {
+                    format!("{RUNTIME}.n({f}, {k}, {}, {class}.class){}", h(0), h(1))
+                }
                 Form::Compare(helper) | Form::Arith(helper) => {
                     format!("{RUNTIME}.{helper}({f}, {k}, {}, {})", h(0), h(1))
                 }
@@ -252,7 +255,7 @@ impl Writer<'_> {
                 }
             },
             JvmLanguage::Kotlin => match form {
-                Form::Negate => format!("{KOTLIN_NEGATE}({f}, {k}, {})", h(0)),
+                Form::Negate { .. } => format!("{KOTLIN_NEGATE}({f}, {k}, {})", h(0)),
                 Form::Compare(helper) | Form::Arith(helper) => {
                     let (from, to) = kotlin_operators(helper, mutant);
                     format!(
@@ -497,6 +500,25 @@ mod tests {
         assert_eq!(mutant_at(&out, 0), None);
     }
 
+    /// The compiler reads the scope of a name an `instanceof` binds from
+    /// the condition as written, so the switch is on the value it tests: in
+    /// a conditional, before `&&`, and where the name outlives an `if`.
+    #[test]
+    fn a_java_binding_is_switched_at_the_value_it_tests() {
+        let source = "class A {\n  static Class<?> f(Object o) { return o instanceof Class<?> c ? c : A.class; }\n  static int g(Object o) {\n    if (at(o, 1 + 2) instanceof String s && s.isEmpty()) { return 1; }\n    if (!(o instanceof R(int x, var y))) { return 2; }\n    return x;\n  }\n}\n";
+        let (out, _) = switched(source, JvmLanguage::Java);
+        for expected in [
+            format!("{RUNTIME}.n(3, 1, o, Class.class) instanceof Class<?> c ? c : A.class"),
+            format!(
+                "{RUNTIME}.n(3, 2, at(o, 1 + 2), String.class) instanceof String s && {RUNTIME}.n(3, 3, s.isEmpty())"
+            ),
+            format!("if (!({RUNTIME}.n(3, 5, o, R.class) instanceof R(int x, var y))) {{"),
+        ] {
+            assert!(out.source.contains(&expected), "{expected}\n{}", out.source);
+        }
+        assert!(crate::jvm_instrumenter::parse(&out.source, JvmLanguage::Java).is_ok());
+    }
+
     #[test]
     fn java_statement_forms_are_statement_expressions() {
         let source = "class A {\n  int c;\n  void f(int i) {\n    for (; i < 3; i++) { c++; log(); }\n  }\n  void log() {}\n}\n";
@@ -702,7 +724,7 @@ mod tests {
     /// a name with no operator writes none.
     #[test]
     fn kotlin_operators_follow_pits_replacements() {
-        let mutant = crafted((0, 1), vec![], Form::Negate);
+        let mutant = crafted((0, 1), vec![], Form::Negate { bound: None });
         for (helper, from, to) in [
             ("lt", "<", "<="),
             ("le", "<=", "<"),
@@ -827,8 +849,8 @@ mod tests {
     /// is left out: its text is already inside the first switch.
     #[test]
     fn an_overlapping_site_is_left_out() {
-        let first = crafted((0, 3), vec![(0, 3)], Form::Negate);
-        let second = crafted((2, 5), vec![(2, 5)], Form::Negate);
+        let first = crafted((0, 3), vec![(0, 3)], Form::Negate { bound: None });
+        let second = crafted((2, 5), vec![(2, 5)], Form::Negate { bound: None });
         let out = switch_source("abcde", JvmLanguage::Java, 3, &[first, second], &[0, 1]);
         assert_eq!(out.source, format!("{RUNTIME}.n(3, 0, abc)de"));
         assert_eq!(out.regions, vec![(0, (0, out.source.len() - 2))]);
@@ -838,7 +860,7 @@ mod tests {
     /// written unchanged.
     #[test]
     fn a_site_past_the_end_is_left_out() {
-        let past = crafted((1, 10), vec![(1, 10)], Form::Negate);
+        let past = crafted((1, 10), vec![(1, 10)], Form::Negate { bound: None });
         let out = switch_source("abc", JvmLanguage::Java, 3, &[past], &[0]);
         assert_eq!(out.source, "abc");
         assert!(out.regions.is_empty());
