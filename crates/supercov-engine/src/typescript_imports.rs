@@ -10,7 +10,7 @@ use std::{
 };
 
 #[track_caller]
-fn json(path: &Path) -> Option<Value> {
+pub(crate) fn json(path: &Path) -> Option<Value> {
     let text = fs::read_to_string(path).ok()?;
     serde_json::from_str(&strip_trailing_commas(&strip_jsonc_comments(&text))).ok()
 }

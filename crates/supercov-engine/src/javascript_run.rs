@@ -1296,6 +1296,14 @@ fn run_javascript(
             support_directory.display().to_string(),
         );
     }
+    // What TypeScript's own command starts its native compiler with
+    // (native_typescript.rs).
+    if let Some(binary) = crate::source_tools::launching_binary() {
+        overrides.insert(
+            "SUPERCOV_EXECUTABLE".into(),
+            binary.to_string_lossy().into_owned(),
+        );
+    }
     // A tool that judges source as text, started without a package manager
     // or installed outside the project, is found through PATH.
     if let Some(path) = crate::source_tools::path_with_launchers(&workspace)
