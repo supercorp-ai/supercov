@@ -2641,6 +2641,53 @@ fn supercov_test_measures_the_command_it_found() {
     );
 }
 
+/// Where a Gradle or Maven project keeps its wrapper, `supercov test` starts
+/// it: the shell script, or on Windows the batch file beside it. The wrapper
+/// here says what it was given and stops, as a build that fails early does.
+#[test]
+fn supercov_test_starts_the_projects_wrapper() {
+    for (build, script, batch) in [
+        ("settings.gradle", "gradlew", "gradlew.bat"),
+        ("pom.xml", "mvnw", "mvnw.cmd"),
+    ] {
+        let project = Project::empty("supercov-test-wrapper");
+        project.write(
+            build,
+            if build == "pom.xml" {
+                "<project></project>\n"
+            } else {
+                ""
+            },
+        );
+        project.write(
+            "src/main/java/w/W.java",
+            "package w;\n\npublic class W {\n    public static int twice(int n) {\n        return n * 2;\n    }\n}\n",
+        );
+        project.write(
+            "src/test/java/w/WTest.java",
+            "package w;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass WTest {\n    @Test\n    void doubles() {\n        assertEquals(4, W.twice(2));\n    }\n}\n",
+        );
+        let shell = "#!/bin/sh\necho \"wrapper given: $*\"\nexit 3\n";
+        #[cfg(unix)]
+        project.write_script(script, shell);
+        #[cfg(not(unix))]
+        project.write(script, shell);
+        project.write(
+            batch,
+            "@echo off\r\necho wrapper given: %*\r\nexit /b 3\r\n",
+        );
+        project.git(&["init", "-q"]);
+
+        let ran = project.supercov(&["test", "--", "--offline"]);
+        let output = format!("{}{}", ran.stdout(), ran.stderr());
+        contains_all(
+            &output,
+            &["wrapper given: test --offline", "the command exited 3"],
+        );
+        assert_ne!(ran.code(), 0, "{output}");
+    }
+}
+
 /// With no run and no command given, `supercov mutants` measures what
 /// `supercov test` would, and where that is nothing, says why.
 #[test]
