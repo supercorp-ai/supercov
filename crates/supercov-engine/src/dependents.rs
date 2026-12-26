@@ -13,11 +13,17 @@
 //! So the copy has each package that uses the project whole, whether it does
 //! by itself or through another: what such a package looks for is found from
 //! where it is.
+//!
+//! The copy starts without the project's build, though, which is what most
+//! packages are entered by. Where the checkout has one and the command makes
+//! none, those that use the project have the checkout's.
 
 use crate::ant_build::normalized;
 use crate::fault_fs as fs;
 use crate::lifecycle::atomic_cache_write;
+use crate::project_discovery::command_builds;
 use crate::threads::parallel_map;
+use crate::workspace::{enclosing_tree, is_left_out};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +39,20 @@ const STORES: [&str; 3] = [".pnpm", ".bun", ".store"];
 
 /// What was found of an installation, until the next one.
 const KEPT: &str = ".supercov/cache/own-dependents.json";
+
+/// What was found of a run's project, in its copy.
+const IN_COPY: &str = ".supercov/own-dependents.json";
+
+/// Where a manifest names the files that are imported of its package.
+const ENTRIES: [&str; 7] = [
+    "browser",
+    "exports",
+    "main",
+    "module",
+    "types",
+    "typesVersions",
+    "typings",
+];
 
 /// Which of what a manifest names a package may import.
 const INSTALLED: [&str; 3] = ["dependencies", "peerDependencies", "optionalDependencies"];
@@ -57,12 +77,14 @@ pub(crate) struct Packages {
 }
 
 /// The packages that use the project.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Dependents {
     packages: BTreeSet<PathBuf>,
     /// Each `node_modules` around the project that has a name for it or for
     /// one of them.
     around: BTreeSet<PathBuf>,
+    /// The project, where its copy has what is imported of it.
+    project: Option<PathBuf>,
 }
 
 /// What is in one `node_modules`.
@@ -91,7 +113,8 @@ struct Kept {
 }
 
 impl Dependents {
-    pub(crate) fn of(packages: &Packages) -> Self {
+    /// Those of the project that `command` tests.
+    pub(crate) fn of(packages: &Packages, command: &[String]) -> Self {
         let project = &packages.project;
         let levels = project.ancestors();
         let levels = levels.map(|directory| Level {
@@ -101,8 +124,18 @@ impl Dependents {
         let levels = levels.collect::<Vec<_>>();
         let mut users = packages.installed(&levels);
         packages.add_beside(&levels, &mut users);
-        let found = through(BTreeSet::from([project.clone()]), &users);
-        let in_copy = |package: &PathBuf| package == project || found.contains(package);
+        let names = levels.iter().flat_map(|level| level.names.all.values());
+        let mut used = users.values().flatten().chain(names).cloned();
+        let mut used = used
+            .by_ref()
+            .filter(|package| packages.is_ours(package))
+            .collect::<BTreeSet<_>>();
+        let entered = used.contains(project) && packages.is_entered(command);
+        if !entered {
+            used.remove(project);
+        }
+        let found = through(used.clone(), &users);
+        let in_copy = |package: &PathBuf| used.contains(package) || found.contains(package);
         let around = levels.iter().skip(1).filter_map(|level| {
             let modules = level.directory.join(MODULES);
             let names_one = level.names.all.values().any(in_copy);
@@ -111,13 +144,41 @@ impl Dependents {
         });
         Self {
             around: around.collect(),
+            project: entered.then(|| project.clone()),
             packages: found,
         }
+    }
+
+    /// Those that were found for the copy `workspace`.
+    pub(crate) fn in_copy(workspace: &Path) -> Self {
+        // fault-site: dependents.in-copy
+        let found = fs::read(workspace.join(IN_COPY)).ok();
+        let found = found.and_then(|found| serde_json::from_slice(&found).ok());
+        found.unwrap_or_default()
+    }
+
+    /// Leaves them in the copy `workspace` for a program that lays its
+    /// packages out again.
+    pub(crate) fn leave_in(&self, workspace: &Path) -> std::io::Result<()> {
+        if *self == Self::default() {
+            return Ok(());
+        }
+        let path = workspace.join(IN_COPY);
+        // fault-site: dependents.leave-in.create-dir-all
+        fs::create_dir_all(path.parent().expect("it is in Supercov's own directory"))?;
+        // fault-site: dependents.leave-in.write
+        fs::write(&path, serde_json::to_vec(self)?)
     }
 
     /// Whether the package at `path` is one of them.
     pub(crate) fn hold(&self, path: &Path) -> bool {
         self.packages.contains(path)
+    }
+
+    /// Whether what leads to the package at `path` leads to the copy: it is
+    /// one of them, or the project.
+    pub(crate) fn have(&self, path: &Path) -> bool {
+        self.hold(path) || self.project.as_deref() == Some(path)
     }
 
     /// Whether one of them is somewhere in the directory `path`.
@@ -156,9 +217,41 @@ enum Leads {
 impl Packages {
     /// The project at `root`, a path without links, and what is around it.
     pub(crate) fn of(root: &Path) -> Self {
-        let around = crate::workspace::enclosing_tree(root);
+        let around = enclosing_tree(root);
         let (tree, project) = around.unwrap_or_else(|| (root.into(), PathBuf::new()));
         Self { tree, project }
+    }
+
+    /// Whether `package` is the project, or one that is developed in it.
+    pub(crate) fn is_ours(&self, package: &Path) -> bool {
+        is_own(package) && package.starts_with(&self.project)
+    }
+
+    /// Whether the project's copy will have what is imported of it as
+    /// `command` runs.
+    fn is_entered(&self, command: &[String]) -> bool {
+        let root = self.root();
+        let manifest = manifest(&root);
+        let mut entries = vec!["index.js"];
+        for entry in ENTRIES.iter().filter_map(|field| manifest.get(field)) {
+            strings(entry, &mut entries);
+        }
+        let is_built = |entry: &str| {
+            let entry = normalized(Path::new(entry));
+            is_left_out(&entry) && root.join(entry.iter().next().unwrap_or_default()).is_dir()
+        };
+        let leads_to_a_build = |entry: &&str| {
+            // `module.exports = require("./dist/own.cjs")` in `index.js`.
+            // fault-site: dependents.entry
+            let text = fs::read(root.join(entry)).unwrap_or_default();
+            let mut texts = text.split(|byte| matches!(byte, b'"' | b'\'' | b'`'));
+            texts.any(|text| {
+                text.starts_with(b"./") && std::str::from_utf8(text).is_ok_and(is_built)
+            })
+        };
+        let built =
+            entries.iter().any(|entry| is_built(entry)) || entries.iter().any(leads_to_a_build);
+        !built || command_builds(&root, command)
     }
 
     /// The project.
@@ -192,7 +285,7 @@ impl Packages {
     /// developed here nor in a store is known by the link.
     pub(crate) fn package(&self, link: &Path, to: &Path) -> PathBuf {
         match self.leads(link, to) {
-            Leads::Own(local) if local.starts_with(&self.project) => self.project.clone(),
+            Leads::Own(local) if local.starts_with(&self.project) => local,
             // `packages/a/dist` is what is published of `packages/a`, and
             // looks for what it uses from there.
             Leads::Own(local) => {
@@ -458,12 +551,26 @@ fn may_use_own(path: &Path) -> bool {
     packages.is_some_and(|packages| find(packages, " link:").is_some())
 }
 
+fn manifest(package: &Path) -> Value {
+    // fault-site: dependents.manifest
+    let manifest = fs::read(package.join("package.json")).ok();
+    let manifest = manifest.and_then(|text| serde_json::from_slice(&text).ok());
+    manifest.unwrap_or_default()
+}
+
+/// Adds each text in `value`, however deep.
+fn strings<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
+    match value {
+        Value::String(text) => found.push(text),
+        Value::Array(values) => values.iter().for_each(|value| strings(value, found)),
+        Value::Object(values) => values.values().for_each(|value| strings(value, found)),
+        _ => {}
+    }
+}
+
 /// The names in the manifest of the package at `path` of each of `kinds`.
 fn declared(path: &Path, kinds: &[&str]) -> BTreeSet<PathBuf> {
-    // fault-site: dependents.manifest
-    let manifest = fs::read(path.join("package.json")).ok();
-    let manifest = manifest.and_then(|text| serde_json::from_slice::<Value>(&text).ok());
-    let manifest = manifest.unwrap_or_default();
+    let manifest = manifest(path);
     let names = kinds
         .iter()
         .filter_map(|kind| manifest.get(kind)?.as_object());

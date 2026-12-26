@@ -8,7 +8,7 @@ const native = require("node:test");
 const { pathToFileURL } = require("node:url");
 const vm = require("node:vm");
 const { beginBufferedServerEvidence, coverageCarrier, flushBufferedServerEvidence, followNodeTests, takeNodeAssertionPhases, withCoverageCarrier, withStackRoom, } = require("./runtime.mjs");
-const { registeredAs, registrationLocation, runnerExecutionScope, stackAsWritten, writeRunnerEvidence, } = require("./runnerEvidence.cjs");
+const { inTheCheckout, registeredAs, registrationLocation, runnerExecutionScope, stackAsWritten, writeRunnerEvidence, } = require("./runnerEvidence.cjs");
 const { strongJob } = require("./strongJob.cjs");
 
 followNodeTests();
@@ -110,16 +110,11 @@ function restoreUserError(error, depth = 0) {
         restoredErrors.has(error))
         return error;
     restoredErrors.add(error);
-    const workspaceRoot = process.env["SUPERCOV_PROJECT_ROOT"];
-    const sourceRoot = process.env["SUPERCOV_SOURCE_PROJECT_ROOT"];
-    const remap = (text) => workspaceRoot && sourceRoot && workspaceRoot !== sourceRoot
-        ? text.split(workspaceRoot).join(sourceRoot)
-        : text;
     try {
         if (typeof error.stack === "string")
             error.stack = stackAsWritten(error.stack);
         if (typeof error.message === "string")
-            error.message = remap(error.message);
+            error.message = inTheCheckout(error.message);
     }
     catch {
         // Frozen or accessor-backed errors keep their original form.

@@ -14,7 +14,7 @@
 //! code alone and with nothing checked.
 
 use crate::ant_build::normalized;
-use crate::dependents::{Dependents, Packages, is_store};
+use crate::dependents::{Dependents, is_store};
 use crate::fault_fs as fs;
 use crate::fault_process::{Launch, Reap};
 use crate::javascript_frontend::{authored_path, rewritten_files};
@@ -735,11 +735,7 @@ impl Compile<'_> {
                 .into_iter()
                 .map(PathBuf::from)
                 .collect(),
-            dependents: if cfg!(unix) {
-                Dependents::of(&Packages::of(&self.source))
-            } else {
-                Dependents::default()
-            },
+            dependents: Dependents::in_copy(&workspace),
             notes: self.notes(),
             recorded: BTreeSet::new(),
             workspace,

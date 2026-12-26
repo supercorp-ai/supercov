@@ -333,12 +333,13 @@ struct Beside {
 }
 
 impl Beside {
-    /// Those of the project at `root`, a path without links.
-    fn of(root: &Path) -> Self {
+    /// Those of the project at `root`, a path without links, that `command`
+    /// tests.
+    fn of(root: &Path, command: &[String]) -> Self {
         let packages = Packages::of(root);
         // Windows links each dependency to where it is installed.
         let dependents = if cfg!(unix) {
-            Dependents::of(&packages)
+            Dependents::of(&packages, command)
         } else {
             Dependents::default()
         };
@@ -1402,8 +1403,9 @@ impl Linking<'_> {
             // fault-site: workspace.link-package.read-link
             let text = fs::read_link(&target).map_err(|error| io_error(&target, error))?;
             let package = self.packages.package(&at, &text);
-            let is_project = package == self.packages.project;
-            if self.dependents.hold(&package) || is_project && !self.is_the_projects() {
+            if self.dependents.hold(&package)
+                || !self.is_the_projects() && self.dependents.have(&package)
+            {
                 self.here.insert(link.into());
                 // What it leads to is where it is in the checkout.
                 let text = if text.is_absolute() {
@@ -1417,6 +1419,7 @@ impl Linking<'_> {
             if self.is_the_projects()
                 && let Ok(resolved) = canonicalize_simplified(&target)
                 && let Ok(local) = resolved.strip_prefix(self.packages.root())
+                && (local != Path::new("") || self.dependents.have(&self.packages.project))
                 && !local.components().any(|part| {
                     matches!(
                         part.as_os_str().to_str(),
@@ -1714,12 +1717,13 @@ struct Linked {
 }
 
 impl Dependencies {
-    /// Starts linking those of the project at `root`, a path without links.
-    pub(crate) fn start(root: &Path, at: PathBuf) -> Self {
-        let root = root.to_owned();
+    /// Starts linking those of the project at `root`, a path without links,
+    /// for a run of `command`.
+    pub(crate) fn start(root: &Path, command: &[String], at: PathBuf) -> Self {
+        let (root, command) = (root.to_owned(), command.to_owned());
         Self(Ahead::start(at, move |at| {
             crate::fault::aside(|| {
-                let beside = Beside::of(&root);
+                let beside = Beside::of(&root, &command);
                 let own = link_dependencies(&root, &beside, at)?;
                 Ok(Linked { beside, own })
             })
@@ -2153,6 +2157,10 @@ fn swap_in_copy<Operations: WorkspaceOperations>(
             return Err(error);
         }
         swapped = true;
+        let dependents = &beside.dependents;
+        dependents
+            .leave_in(&workspace)
+            .map_err(|error| io_error(&workspace, error))?;
         let beside = link_repository_around(root, &workspace, &beside, operations);
         Ok(Swapped {
             workspace: workspace.clone(),
@@ -2297,19 +2305,21 @@ fn validate_writeback_destination(root: &Path, relative: &Path) -> Result<(), Wo
     }
 }
 
-/// Paths by the place a reader would look for them: each top-level directory
-/// with how many of the files it holds, the largest first, and files at the
-/// root by name. "synced 2553 file(s)" named none of them, and 2,547 were a
-/// build nobody expected in the checkout.
+/// Paths by the place a reader would look for them: each top-level directory,
+/// or one beside the project (`../helper/`), with how many of the files it
+/// holds, the largest first, and files at the root by name. "synced 2553
+/// file(s)" named none of them, and 2,547 were a build nobody expected in the
+/// checkout.
 pub fn summarize_paths(paths: &[PathBuf]) -> String {
     const SHOWN: usize = 4;
     let mut places = BTreeMap::<String, usize>::new();
     for path in paths {
+        let up = path
+            .components()
+            .take_while(|part| *part == Component::ParentDir);
         let mut components = path.components();
-        let first = components
-            .next()
-            .map(|component| component.as_os_str().to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let first = components.by_ref().take(up.count() + 1);
+        let first = local_name(&first.collect::<PathBuf>());
         let place = if components.next().is_some() {
             format!("{first}/")
         } else {
@@ -5252,6 +5262,15 @@ mod tests {
         );
         assert_eq!(summarize_paths(&paths[..1]), ".next/ 1");
         assert_eq!(summarize_paths(&[]), "");
+        let beside = [
+            "../helper/dist/index.js",
+            "../../tool.js",
+            "../helper/notes.txt",
+        ];
+        assert_eq!(
+            summarize_paths(&beside.map(PathBuf::from)),
+            "../helper/ 2, ../../tool.js"
+        );
     }
 
     #[test]
@@ -5609,7 +5628,7 @@ mod tests {
     ) -> Result<TimedCopy, WorkspaceError> {
         let at = beside_copy(root, lock).unwrap()("dependencies");
         let canonical = canonicalize_simplified(root).unwrap();
-        let dependencies = Dependencies::start(&canonical, at.clone());
+        let dependencies = Dependencies::start(&canonical, &[], at.clone());
         let copy = prepare_timed_workspace(root, lock, left, dependencies);
         assert!(!at.exists(), "nothing is left beside the copy");
         copy
