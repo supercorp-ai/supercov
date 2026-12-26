@@ -168,13 +168,20 @@ void work(List<TestFile> files, Json job, bool engine, void Function(Object) tel
       lives.add(live);
       limit = usual == null ? null : test.metadata.timeout.apply(Duration(milliseconds: usual))?.inMicroseconds;
       waited = s.collected = false;
+      final printed = StringBuffer();
+      live.onMessage.listen((said) {
+        if (printed.length < 100000) printed.writeln(said.text);
+      });
       await Future.microtask(live.run);
       await Future(() {});
       final passed = live.state.result.isPassing;
       ran.add([number, test.name, passed, clock.elapsedMicroseconds - began, waited, s.collected]);
       if (!passed) {
         failed = test.name;
-        if (live.errors.isNotEmpty) message = '${live.errors.first.error}';
+        // Flutter prints what a widget test failed on, and names no more than
+        // the test in what it throws.
+        message = RegExp(r'The following [^\n]* thrown[^\n]*:\n([\s\S]*?)\n\n').firstMatch('$printed')?.group(1);
+        if (live.errors.isNotEmpty) message ??= '${live.errors.first.error}';
       }
       return passed;
     }
