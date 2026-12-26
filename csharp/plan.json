@@ -2,21 +2,16 @@
  "baselines": [],
  "prototypes": [
   {
-   "project": "serilog",
-   "steps": "mutate",
-   "tag": "mutate"
+   "project": "polly",
+   "script": "final.py",
+   "steps": "coverage",
+   "tag": "final-coverage"
   },
   {
-   "project": "serilog",
+   "project": "humanizer",
    "script": "final.py",
-   "steps": "mutation",
-   "tag": "final-mutation"
-  },
-  {
-   "project": "serilog",
-   "script": "final.py",
-   "steps": "mutation -c 4",
-   "tag": "final-mutation-c4"
+   "steps": "coverage 3",
+   "tag": "final-coverage"
   }
  ]
 }

@@ -13,12 +13,16 @@ from pathlib import Path
 
 from proto import HERE, PROJECTS, Prototype, merge
 
-COVERLET, DOTNET_COVERAGE = "10.1.1", "18.12.0"
 name, out, mode = sys.argv[1], Path(sys.argv[2]).resolve(), sys.argv[3]
+# The newest that fits: Humanizer holds Microsoft Testing Platform at 2.3.2.
+COVERLET, DOTNET_COVERAGE = {"humanizer": "10.0.1"}.get(name, "10.1.1"), "18.12.0"
 work = Path(os.environ.get("WORK", "work")).resolve()
 project = PROJECTS[name]
 mtp = project["platform"] == "mtp"
 p = Prototype(name, out, work)
+# Polly's test program understands the options of coverlet only as a program of the testing platform. The same for every tool.
+properties = project.get("properties", "") if mode == "coverage" else ""
+p.properties = properties
 
 
 def timed(label, action):
@@ -36,8 +40,8 @@ def clone(label):
 def test(extra="", settings=""):
     if project.get("direct"):
         # `dotnet test` does not run this one: its test program is started directly.
-        build = "" if extra == "--no-build" else f"dotnet build {project['test']} -f {project['framework']} {extra} && "
-        return f"{build}{project['direct']}"
+        build = "" if extra == "--no-build" else f"dotnet build {project['test']} -f {project['framework']} {properties} {extra} && "
+        return f"{build}{project['direct']} {settings}".strip()
     target = f"--project {project['test']}" if mtp else project["test"]
     return f"dotnet test {target} -f {project['framework']} {extra} {settings}".strip()
 
@@ -47,12 +51,12 @@ def coverage():
     rounds = int(sys.argv[4]) if len(sys.argv) > 4 else 5
     p.prepare()
     at = {label: clone(label) for label in ("plain", "coverlet", "microsoft")}
-    if not mtp and "coverlet.collector" not in (at["coverlet"] / project["test"]).read_text():
-        p.run("coverlet-add", f"dotnet add {project['test']} package coverlet.collector --version {COVERLET}", at["coverlet"])
+    if mtp or "coverlet.collector" not in (at["coverlet"] / project["test"]).read_text():
+        p.run("coverlet-add", f"dotnet add {project['test']} package {'coverlet.MTP' if mtp else 'coverlet.collector'} --version {COVERLET}", at["coverlet"])
     tools = work / "tools"
     p.run("install-dotnet-coverage", f"dotnet tool install dotnet-coverage --version {DOTNET_COVERAGE} --tool-path {tools}", work)
     for label in at:
-        p.run(f"build-{label}", f"dotnet build {project['test']} -f {project['framework']}", at[label])
+        p.run(f"build-{label}", f"dotnet build {project['test']} -f {project['framework']} {properties}", at[label])
     # Once in two steps, to learn which build of a library for several frameworks the tests load.
     p.build()
     files = p.helper("coverage")["files"]
@@ -76,7 +80,7 @@ def coverage():
     serve()
     edited = [f for f in sorted(files) if f.startswith(f"{p.at}/") and "/obj/" not in f][0]
     (p.at / Path(edited).relative_to(p.at)).open("a").write("\n// ready\n")
-    p.run("build-ours", f"dotnet build {project['test']} -f {project['framework']} {inside}")
+    p.run("build-ours", f"dotnet build {project['test']} -f {project['framework']} {properties} {inside}")
 
     def ours(label, command, cold=False):
         started = time.monotonic()
@@ -97,7 +101,9 @@ def coverage():
         elif tool == "plain+quiet":
             # Our compile leaves out the analyzers: how much of the difference is that?
             p.run(label, test(f"{extra} -p:RunAnalyzers=false"), at["plain"], check=False)
-        elif tool == "coverlet" and not mtp:
+        elif tool == "coverlet" and mtp:
+            p.run(label, test(extra, f"{'' if project.get('direct') else '-- '}--coverlet --coverlet-output-format json --coverlet-output-format cobertura --results-directory {out}/coverlet/{mark}"), at["coverlet"], check=False)
+        elif tool == "coverlet":
             p.run(label, test(extra, f'--collect "XPlat Code Coverage" --results-directory {out}/coverlet/{mark} {settings}'), at["coverlet"], check=False)
         elif tool == "microsoft":
             # A test program that is started directly is built first, outside the collector.
@@ -131,12 +137,10 @@ def coverage():
     for tool, extra in (("plain", ""), ("ours", inside)):
         with (place[tool] / file).open("a") as stream:
             stream.write("\n// profile\n")
-        p.run(f"profile-{tool}", f"dotnet build {project['test']} -f {project['framework']} {extra} -clp:PerformanceSummary -v:quiet", place[tool], check=False)
+        p.run(f"profile-{tool}", f"dotnet build {project['test']} -f {project['framework']} {properties} {extra} -clp:PerformanceSummary -v:quiet", place[tool], check=False)
     order[4:] = ["ours+tests", "plain+quiet"]
     for index in range(rounds - 1):
         for tool in order if index % 2 else order[::-1]:
-            if tool == "coverlet" and mtp:
-                continue
             p.run(f"clean-{tool}-{index}", "git clean -xdfq", place[tool])
             p.run(f"restore-{tool}-{index}", f"dotnet restore {project['test']}", place[tool])
             stop()

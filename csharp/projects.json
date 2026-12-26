@@ -74,6 +74,7 @@
     "framework": "net10.0",
     "platform": "mtp",
     "direct": "artifacts/bin/Polly.Core.Tests/debug_net10.0/Polly.Core.Tests",
+    "properties": "-p:UseMicrosoftTestingPlatformRunner=true",
     "stryker": {
       "runner": "mtp",
       "options": [

@@ -35,6 +35,7 @@ class Prototype:
         self.work.mkdir(parents=True, exist_ok=True)
         self.times = []
         self.isolate = ""
+        self.properties = ""
 
     def run(self, label, command, cwd=None, env=None, limit=1800, check=True):
         started = time.monotonic()
@@ -88,7 +89,7 @@ class Prototype:
     @property
     def build_command(self):
         test = self.at / self.project["test"]
-        return (f"dotnet build {self.project['test']} -f {self.project['framework']} -p:CustomAfterMicrosoftCommonTargets={self.tools}/supercov.targets "
+        return (f"dotnet build {self.project['test']} -f {self.project['framework']} {self.properties} -p:CustomAfterMicrosoftCommonTargets={self.tools}/supercov.targets "
                 f"-p:SupercovOut={self.capture} -p:SupercovTools={self.tools} -p:SupercovTests={test}")
 
     def build(self, label="build"):
