@@ -150,34 +150,6 @@ class Mutation {
   late final Compiler _compiler;
   final _output = <String, String>{};
 
-  /// Compiles the libraries until every mutant that cannot be built in is out.
-  Future<void> compileLibraries(String? from) async {
-    _compiler = await Compiler.start(
-        sdk: sdk,
-        flutter: flutter,
-        packages: _config,
-        output: p.join(root, 'program.dill'),
-        directory: root,
-        from: from);
-    final entry = File(p.join(root, 'library.dart'));
-    entry.writeAsStringSync([
-      for (final MapEntry(:key, :value) in files.entries)
-        if (!value.part) "import 'package:${_package()}/${key.substring(4)}';"
-    ].join('\n'));
-    var changed = const <String>[];
-    for (var round = 1;; round++) {
-      final (_, errors) = await _compiler.compile(entry.path, changed);
-      counts['compiler rounds'] = round;
-      if (errors.isEmpty) return;
-      final touched = _settle(errors);
-      if (touched.isEmpty || round > 12) {
-        throw StateError('Cannot build: ${errors.take(5).map((e) => '${e.path}:${e.line}:${e.column} ${e.message}').join('\n')}');
-      }
-      touched.forEach(_write);
-      changed = [for (final name in touched) p.join(root, name)];
-    }
-  }
-
   String _package() {
     final json = jsonDecode(File(_config).readAsStringSync()) as Map<String, Object?>;
     return (json['packages'] as List)
@@ -253,9 +225,16 @@ class Mutation {
     return touched;
   }
 
-  /// Compiles the program that runs [tests], and one more for each mutant that
-  /// needs a build of its own.
-  Future<void> compileRunner(List<String> tests) async {
+  /// Compiles the program that runs [tests] until every mutant that cannot be
+  /// built in is out, and one more for each that needs a build of its own.
+  Future<void> compile(List<String> tests, {String? from}) async {
+    _compiler = await Compiler.start(
+        sdk: sdk,
+        flutter: flutter,
+        packages: _config,
+        output: p.join(root, 'program.dill'),
+        directory: root,
+        from: from);
     String? config(String test) {
       var directory = p.dirname(test);
       while (true) {
@@ -281,27 +260,39 @@ class Mutation {
             null
       ],
     ));
-    final (output, errors) = await _compiler.compile(runner);
-    if (errors.isNotEmpty) {
-      for (final error in errors) {
-        log('  ${error.path}:${error.line}:${error.column} ${error.message}');
+    var changed = const <String>[];
+    for (var round = 1;; round++) {
+      final (output, errors) = await _compiler.compile(runner, changed);
+      counts['compiler rounds'] = round;
+      if (errors.isEmpty) {
+        _output['main'] = File(output!).copySync(p.join(root, 'main.dill')).path;
+        break;
       }
-      throw StateError('The runner does not compile: ${errors.first.path}:${errors.first.line} ${errors.first.message}');
+      final touched = _settle(errors);
+      if (touched.isEmpty || round > 12) {
+        for (final error in errors.take(20)) {
+          log('  ${error.path}:${error.line}:${error.column} ${error.message}');
+        }
+        throw StateError('Cannot build the program: ${errors.first.message}');
+      }
+      touched.forEach(_write);
+      changed = [for (final name in touched) p.join(root, name)];
     }
-    _output['main'] = File(output!).copySync(p.join(root, 'main.dill')).path;
+    String? last;
     for (final mutant in all.where((mutant) => mutant.place == Place.own)) {
+      if (last != null && last != mutant.file) _write(last);
       _write(mutant.file, own: mutant);
-      final path = p.join(root, mutant.file);
-      final (output, errors) = await _compiler.compile(runner, [path]);
+      final (output, errors) =
+          await _compiler.compile(runner, [for (final name in {?last, mutant.file}) p.join(root, name)]);
+      last = mutant.file;
       if (errors.isEmpty) {
         _output['${mutant.id}'] = File(output!).copySync(p.join(root, 'own-${mutant.id}.dill')).path;
       } else {
         mutant.place = Place.nowhere;
         mutant.message = errors.first.message;
       }
-      _write(mutant.file);
-      await _compiler.compile(runner, [path]);
     }
+    if (last != null) _write(last);
     _compiler.stop();
   }
 
@@ -348,7 +339,8 @@ class Mutation {
       };
 
   /// Runs every mutant against the tests that reach it.
-  Future<void> judge(Evidence evidence, Coverage coverage, {required int processes, required int width}) async {
+  Future<void> judge(Evidence evidence, Coverage coverage,
+      {required int processes, required int width, String? from}) async {
     final byFile = <String, List<Scope>>{};
     for (final scope in evidence.scopes) {
       (byFile[scope.file] ??= []).add(scope);
@@ -359,8 +351,8 @@ class Mutation {
           _TestFile(key, [for (final scope in value) if (scope.kind == 'test' && scope.passed) scope.name]),
     ]..sort((a, b) => a.path.compareTo(b.path));
     final phases = Phases();
-    await compileRunner([for (final test in tests) test.path]);
-    phases.done('compile runner');
+    await compile([for (final test in tests) test.path], from: from);
+    phases.done('compile');
     final runners = await Runners.start(_launch(_output['main']!),
         processes: processes, width: width, most: 64, cores: flutter ? 1 : Platform.numberOfProcessors.toDouble());
 
@@ -439,10 +431,17 @@ class Mutation {
     final processesOfTheirOwn = _Gate(math.max(1, Platform.numberOfProcessors ~/ 2));
     Future<void> decide(Mutant mutant) async {
       final map = coverage.maps[mutant.file]!;
-      final point = map.pointAt(mutant.start);
-      final id = map.index << 16 | (point ?? 0);
-      final found = point == null ? {for (var i = 0; i < tests.length; i++) i: null} : reach[id] ?? const {};
-      if (point == null) unknown++;
+      final points = [for (final point in map.pointsAt(mutant.start)) map.index << 16 | point];
+      final found = <int, Set<int>?>{};
+      if (points.isEmpty) {
+        unknown++;
+        found.addAll({for (var i = 0; i < tests.length; i++) i: null});
+      }
+      for (final point in points) {
+        for (final MapEntry(:key, :value) in (reach[point] ?? const <int, Set<int>?>{}).entries) {
+          found[key] = value == null || found.containsKey(key) && found[key] == null ? null : {...?found[key], ...value};
+        }
+      }
       if (found.isEmpty) {
         mutant.status = 'no coverage';
         return;
@@ -452,7 +451,7 @@ class Mutation {
       if (_output['${mutant.id}'] case final program?) {
         await processesOfTheirOwn.enter();
         pool = await Runners.start(_launch(program), processes: 1, width: 1);
-      } else if (point != null && evidence.alone.contains(id)) {
+      } else if (points.any(evidence.alone.contains)) {
         elsewhere++;
         await processesOfTheirOwn.enter();
         pool = await Runners.start(_launch(_output['main']!, mutant: mutant.id), processes: 1, width: 1);

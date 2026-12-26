@@ -1,5 +1,6 @@
 [
-  {"project": "dev", "tag": "small3", "script": "dev.py", "steps": "fixture mut:bloc mut:shelf", "minutes": 15},
-  {"project": "dev", "tag": "flutter3", "script": "dev.py", "steps": "mut:flutter_bloc cov:fl_chart", "minutes": 20},
-  {"project": "dev", "tag": "dio3", "script": "dev.py", "steps": "cov:dio mut:dio", "minutes": 20}
+  {"project": "dev", "tag": "small4", "script": "dev.py", "steps": "fixture cov:shelf mut:shelf mut:bloc", "minutes": 15},
+  {"project": "dev", "tag": "flutter4", "script": "dev.py", "steps": "mut:flutter_bloc mut:fl_chart:lib/src/chart/line_chart/line_chart_painter.dart", "minutes": 20},
+  {"project": "dev", "tag": "dio4", "script": "dev.py", "steps": "cov:dio mut:dio", "minutes": 20},
+  {"project": "dev", "tag": "parsers", "script": "parsers.py", "steps": "", "minutes": 12}
 ]

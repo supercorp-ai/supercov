@@ -54,9 +54,8 @@ Future<void> main(List<String> arguments) async {
       await found;
       phases.done('wait for mutants');
       coverage.report(out);
-      await mutation.compileLibraries(savedBuild(workspace.packageCopy, flutter: flutter));
-      phases.done('compile libraries');
       await mutation.judge(Evidence.read(workspace.evidence), coverage,
+          from: savedBuild(workspace.packageCopy, flutter: flutter),
           processes: int.parse(option('--processes') ?? (flutter ? '${Platform.numberOfProcessors}' : '1')),
           width: int.parse(option('--width') ?? (flutter ? '1' : '${Platform.numberOfProcessors}')));
       phases.done('judge');

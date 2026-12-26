@@ -79,7 +79,7 @@ def mutate(name, package, out, command, options=()):
     (out / 'logs').mkdir(parents=True, exist_ok=True)
     log = out / 'logs' / f'{name}-mutate.log'
     with open(log, 'w') as file:
-        code = limited([TOOL, 'mutate', '--out', out / f'{name}-mutate', *options, '--', *command], 240,
+        code = limited([TOOL, 'mutate', '--out', out / f'{name}-mutate', *options, '--', *command], 480,
                        cwd=package, stdout=file, stderr=subprocess.STDOUT)
     print(f'== {name} mutate: exit {code}', flush=True)
     show(log, 70 if code else 5)

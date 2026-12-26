@@ -108,7 +108,9 @@ void _work(Map<String, Object?> job, void Function(SendPort) checked, void Funct
   var seen = 0, since = 0;
   final asked = RawReceivePort();
   asked
-    ..keepIsolateAlive = false
+    // The engine of a Flutter test is deleted once it has no such port. An
+    // isolate with nothing left to wait for may end, which tells at once.
+    ..keepIsolateAlive = $flutter
     ..handler = (Object? _) {
       final now = clock.elapsedMicroseconds;
       timers.removeWhere((timer, _) => !timer.isActive);

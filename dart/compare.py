@@ -49,6 +49,9 @@ def blocks(vm, report, package):
             text = source[line - 1].strip()
             found = [hit for _, at, hit in ours[name]['functions'] if at == line or text.startswith('@') and line < at <= line + 4]
             found += [arm[3] for arm in ours[name]['branches'] if line in (arm[1], arm[4])]
+            if not found and (text.endswith('{') or re.match(r'(case|default|else|on|\} (else|catch|on))\b', text)):
+                # The VM names the line of the label, we name the first line of its code.
+                found += [arm[3] for arm in ours[name]['branches'] if arm[4] and line < arm[4] <= line + 2]
             if not found:
                 alone.append([name, line, text[:90], hits])
             elif bool(hits) in map(bool, found):

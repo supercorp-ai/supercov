@@ -97,7 +97,9 @@ void _lines(CompilationUnit unit, SourceMap map, List<(int, int)> skipped) {
     }
     final line = unit.lineInfo.getLocation(token.offset).lineNumber;
     final points = map.lines[line] ??= [];
-    if (!points.contains(best.point)) points.add(best.point);
+    for (final point in [best.point, ?best.other]) {
+      if (!points.contains(point)) points.add(point);
+    }
   }
 }
 
@@ -172,7 +174,7 @@ class _Coverage extends RecursiveAstVisitor<void> {
   String _true(int point) => '(identical(${_name(point)},_\$s.e)||_\$s.b(${_record(point)}))';
 
   int _line(int offset) => lineInfo.getLocation(offset).lineNumber;
-  void _region(int start, int end, int point) => map.regions.add(Span(start, end, point));
+  void _region(int start, int end, int point, [int? other]) => map.regions.add(Span(start, end, point, other));
   void _unmeasured(String kind) => map.unmeasured[kind] = (map.unmeasured[kind] ?? 0) + 1;
 
   void _branch(String kind, int offset, List<int> points) =>
@@ -263,9 +265,17 @@ class _Coverage extends RecursiveAstVisitor<void> {
       case SwitchStatement():
         statement.expression.accept(this);
         final arms = <int>[];
+        final labels = <SwitchMember>[];
         for (final member in statement.members) {
           if (member is SwitchPatternCase) _when(member.guardedPattern);
-          if (member.statements.isNotEmpty) arms.add(_statements(member.statements, member.colon.end));
+          labels.add(member);
+          if (member.statements.isEmpty) continue;
+          final arm = _statements(member.statements, member.colon.end);
+          arms.add(arm);
+          for (final label in labels) {
+            _region(label.offset, label.colon.end, arm);
+          }
+          labels.clear();
         }
         _branch('switch', statement.offset, arms);
       case TryStatement():
@@ -326,6 +336,7 @@ class _Coverage extends RecursiveAstVisitor<void> {
   void _when(GuardedPattern pattern) {
     if (pattern.whenClause case final clause?) {
       final (yes, no) = _outcomes(clause.expression, enter: true);
+      if (yes != null) _region(clause.offset, clause.end, yes, no);
       _branch('when', clause.offset, [?yes, ?no]);
     }
   }
@@ -374,6 +385,7 @@ class _Coverage extends RecursiveAstVisitor<void> {
       }
       final yes = _point(), no = _point();
       rows.add([atom.offset, yes, no]);
+      if (i > 0) _region(atom.offset, atom.end, yes, no);
       final sawYes = mask == null ? '' : '_\$s.b($mask|=${3 << 2 * i})&&';
       final sawNo = mask == null ? '' : '_\$s.b($mask|=${1 << 2 * i})&&';
       edits.open(atom.offset, '((');
@@ -517,7 +529,9 @@ class _Coverage extends RecursiveAstVisitor<void> {
     final arms = <int>[];
     for (final arm in node.cases) {
       _when(arm.guardedPattern);
-      arms.add(_wrapped(arm.expression));
+      final point = _wrapped(arm.expression);
+      _region(arm.offset, arm.arrow.end, point);
+      arms.add(point);
     }
     _branch('switch', node.offset, arms);
   }
@@ -614,14 +628,15 @@ class _Coverage extends RecursiveAstVisitor<void> {
     }
     _initializers(node.initializers);
     final body = node.body;
-    final start = node.name?.offset ?? node.parameters.offset;
-    if (body is! EmptyFunctionBody) return _function(node.name?.lexeme ?? 'new', node.offset, body, node.parameters);
+    // The node itself starts with its documentation.
+    final start = node.firstTokenAfterCommentAndMetadata.offset;
+    if (body is! EmptyFunctionBody) return _function(node.name?.lexeme ?? 'new', start, body, node.parameters);
     if (node.factoryKeyword != null) return;
     final point = _point();
     edits.replace(body.semicolon.offset, body.semicolon.end, '{${_hit(point)}}');
     map.functions.add(Function_(node.name?.lexeme ?? 'new', _line(start), point));
-    _region(node.offset, node.end, point);
-    _starts.add((node.offset, point));
+    _region(start, node.end, point);
+    _starts.add((start, point));
     _quiet(node.parameters);
   }
 
@@ -637,9 +652,10 @@ class _Coverage extends RecursiveAstVisitor<void> {
       argument.argumentExpression.accept(this);
     }
     _slot = saved;
-    map.functions.add(Function_(node.name?.lexeme ?? 'new', _line(node.name?.offset ?? node.parameters.offset), point));
-    _region(node.offset, node.end, point);
-    _starts.add((node.offset, point));
+    final start = node.firstTokenAfterCommentAndMetadata.offset;
+    map.functions.add(Function_(node.name?.lexeme ?? 'new', _line(start), point));
+    _region(start, node.end, point);
+    _starts.add((start, point));
     _quiet(node.parameters);
   }
 
@@ -647,7 +663,9 @@ class _Coverage extends RecursiveAstVisitor<void> {
   void visitPrimaryConstructorBody(PrimaryConstructorBody node) {
     if (node.declaration?.constKeyword != null) return _unmeasured('const constructor');
     _initializers(node.initializers);
-    if (node.body is! EmptyFunctionBody) _function('new', node.offset, node.body, null);
+    if (node.body is! EmptyFunctionBody) {
+      _function('new', node.firstTokenAfterCommentAndMetadata.offset, node.body, null);
+    }
   }
 
   void _class(AstNode node, {required bool constant}) {

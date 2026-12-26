@@ -25,15 +25,15 @@ class SourceMap {
   /// Things no probe can stand in, by kind.
   final unmeasured = <String, int>{};
 
-  /// The point that says whether the code at [offset] ran.
-  int? pointAt(int offset) {
+  /// The points that say whether the code at [offset] ran: one of them did.
+  List<int> pointsAt(int offset) {
     Span? best;
     for (final region in regions) {
       if (region.start <= offset && offset < region.end) {
         if (best == null || region.end - region.start <= best.end - best.start) best = region;
       }
     }
-    return best?.point;
+    return [?best?.point, ?best?.other];
   }
 
   Map<String, Object?> toJson() => {
@@ -45,7 +45,7 @@ class SourceMap {
         'statements': [for (final s in statements) [s.start, s.end, s.point]],
         'branches': [for (final b in branches) [b.kind, b.line, b.offset, b.points]],
         'decisions': [for (final d in decisions) [d.line, d.offset, d.shape, d.atoms, d.mask]],
-        'regions': [for (final r in regions) [r.start, r.end, r.point]],
+        'regions': [for (final r in regions) [r.start, r.end, r.point, ?r.other]],
         'lines': [for (final MapEntry(:key, :value) in lines.entries) [key, ...value]],
         'unmeasured': unmeasured,
       };
@@ -68,7 +68,7 @@ class SourceMap {
           [for (final a in row[3] as List) (a as List).cast<int>()], row[4] as int?));
     }
     for (final row in (json['regions'] as List).cast<List>()) {
-      map.regions.add(Span(row[0] as int, row[1] as int, row[2] as int));
+      map.regions.add(Span(row[0] as int, row[1] as int, row[2] as int, row.length > 3 ? row[3] as int : null));
     }
     for (final row in (json['lines'] as List).cast<List>()) {
       map.lines[row[0] as int] = row.sublist(1).cast<int>();
@@ -79,10 +79,13 @@ class SourceMap {
 }
 
 class Span {
-  const Span(this.start, this.end, this.point);
+  const Span(this.start, this.end, this.point, [this.other]);
   final int start;
   final int end;
   final int point;
+
+  /// A condition ran when it was true or when it was false.
+  final int? other;
 }
 
 class Function_ {
