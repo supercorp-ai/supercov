@@ -140,10 +140,11 @@ static class Numbers
     /// <summary>What one at a time holds, of the projects of a build with several compilers too.</summary>
     static FileStream Alone(string path)
     {
-        while (true)
+        // Each holds it for a moment: what lasts is no other compiler, and is an error like any other.
+        for (var until = Environment.TickCount64 + 60_000; ;)
         {
             try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-            catch (IOException error) when (error is not DirectoryNotFoundException) { Thread.Sleep(1); }
+            catch (IOException error) when (error is not DirectoryNotFoundException && Environment.TickCount64 < until) { Thread.Sleep(1); }
         }
     }
 }

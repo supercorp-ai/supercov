@@ -1160,8 +1160,8 @@ mod tests {
     fn a_file_from_outside_the_copy_is_not_measured() {
         let copy = copy(&[("A.cs", b"class A { }\n")]);
         let functions = json!({"functions": [[0, 0, 5, null]]});
-        let longer = PathBuf::from(format!("{}-of-another/A.cs", copy.display()));
-        let code = [Path::new("/A.cs"), &longer].map(|path| file(path, functions.clone()));
+        let longer = format!("{}-of-another/A.cs", copy.display());
+        let code = ["/A.cs", &longer].map(|path| file(Path::new(path), functions.clone()));
         let builds = [
             build(&copy, "A.csproj", "net8.0", json!({"files": code})),
             build(&copy, "B.csproj", "net8.0", json!({})),
