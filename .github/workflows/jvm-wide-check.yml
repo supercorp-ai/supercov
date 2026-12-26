@@ -13,16 +13,15 @@ jobs:
     timeout-minutes: 5
     outputs:
       names: ${{ steps.plan.outputs.names }}
-      tools: ${{ steps.plan.outputs.tools }}
+      modes: ${{ steps.plan.outputs.modes }}
     steps:
       - uses: actions/checkout@v6
       - id: plan
         run: |
           echo "names=$(node -e 'const want=require("fs").readFileSync("wide/only","utf8").split(/\s+/).filter(Boolean);console.log(JSON.stringify(require("./wide/projects.json").map(p=>p.name).filter(n=>!want.length||want.includes(n))))')" >> "$GITHUB_OUTPUT"
-          echo "tools=$(cat wide/tools)" >> "$GITHUB_OUTPUT"
+          echo "modes=$(cat wide/modes)" >> "$GITHUB_OUTPUT"
   build:
     needs: plan
-    if: ${{ contains(needs.plan.outputs.tools, 'branch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -31,15 +30,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: mutation-jvm-supercov
-      - run: cargo build --release --bin supercov
+      - run: cargo build --release --bin supercov && cargo build --release -p supercov-engine --example zz_wide
+      - run: |
+          mkdir bin && cp target/release/supercov target/release/examples/zz_wide bin/
+          at=https://repo1.maven.org/maven2/org/jacoco
+          curl -sSfL "$at/org.jacoco.agent/0.8.16/org.jacoco.agent-0.8.16-runtime.jar" -o bin/jacocoagent.jar
+          curl -sSfL "$at/org.jacoco.cli/0.8.16/org.jacoco.cli-0.8.16-nodeps.jar" -o bin/jacococli.jar
       - uses: actions/upload-artifact@v4
         with:
           name: supercov-bin
-          path: target/release/supercov
+          path: bin
   project:
     name: ${{ matrix.name }}
     needs: [plan, build]
-    if: ${{ !cancelled() && needs.build.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -56,6 +59,7 @@ jobs:
             11
             17
             21
+            26
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -67,20 +71,15 @@ jobs:
             ~/.gradle/wrapper
           key: jvm-wide-${{ matrix.name }}-${{ hashFiles('wide/projects.json') }}
           restore-keys: jvm-wide-${{ matrix.name }}-
-      - if: ${{ contains(needs.plan.outputs.tools, 'branch') }}
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: supercov-bin
           path: bin
-      - name: Compile as instrumented
+      - name: Build, test and measure
         env:
-          WANTED: ${{ needs.plan.outputs.tools }}
-        run: |
-          TOOLS=""
-          case " $WANTED " in *" released "*) npm install -g supercov@5.2.14 > /dev/null && TOOLS="$TOOLS released=$(command -v supercov)";; esac
-          case " $WANTED " in *" branch "*) chmod +x bin/supercov && TOOLS="$TOOLS branch=$PWD/bin/supercov";; esac
-          export TOOLS
-          wide/check.sh "${{ matrix.name }}"
+          MODES: ${{ needs.plan.outputs.modes }}
+          BIN: bin
+        run: chmod +x bin/supercov bin/zz_wide && wide/check.sh "${{ matrix.name }}"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
