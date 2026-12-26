@@ -1,0 +1,47 @@
+name: scratch own time
+on:
+  push:
+    branches: [scratch/own]
+jobs:
+  own:
+    permissions: { actions: read, contents: read }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: rust-url, edit: url/src/parser.rs }
+          - { project: rust-bytes, edit: src/bytes.rs }
+          - { project: rust-indexmap, edit: src/util.rs }
+          - { project: js-markdown-it, edit: "-" }
+    name: ${{ matrix.project }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - if: startsWith(matrix.project, 'rust-')
+        uses: dtolnay/rust-toolchain@1.95.0
+        with: { components: llvm-tools-preview }
+      - if: startsWith(matrix.project, 'python-')
+        uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - if: startsWith(matrix.project, 'go-')
+        uses: actions/setup-go@v6
+        with: { go-version: "1.27", cache: false }
+      - if: startsWith(matrix.project, 'ruby-')
+        uses: ruby/setup-ruby@v1
+        with: { ruby-version: "3.3" }
+      - if: startsWith(matrix.project, 'jvm-')
+        uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "17" }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-symbols, path: bin, run-id: 51940453991, github-token: "${{ github.token }}" }
+      - run: |
+          sudo apt-get update -q >/dev/null; sudo apt-get install -yq linux-tools-$(uname -r) >/dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_max_sample_rate=50000
+          chmod +x bin/*; lscpu | grep 'Model name'
+      - env: { SPEED_PROJECT: "${{ matrix.project }}", SPEED_ROUNDS: "1", SPEED_OUTPUT: "${{ runner.temp }}/results" }
+        run: SUPERCOV_BINARIES=supercov=$PWD/bin/supercov node scripts/speed/languages.mjs | tail -5 | cut -c1-300
+      - run: python3 st/own.py "$RUNNER_TEMP/project-supercov" "${{ matrix.edit }}" bin/supercov "$RUNNER_TEMP/results/logs/warm-0-supercov.log" out
