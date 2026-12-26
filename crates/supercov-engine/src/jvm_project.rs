@@ -673,6 +673,45 @@ mod tests {
     }
     use std::fs;
 
+    /// A script of any name, or sources beside what Gradle built from them.
+    /// The state directory `.gradle` is no script, and a script among a
+    /// project's sources is a plugin's.
+    #[test]
+    fn a_gradle_project_has_a_script_or_what_gradle_built() {
+        let root = fixture("gradle-projects");
+        for file in [
+            "core/build.gradle",
+            "beans/spring-beans.gradle",
+            "web/web.gradle.kts",
+            "state/.gradle/checksums.lock",
+            "clients/src/Client.java",
+            "clients/build/classes/Client.class",
+            "docs/src/index.adoc",
+            "docs/build/html/index.html",
+            "core/src/plugins/lint.gradle",
+        ] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), "").unwrap();
+        }
+        for (directory, project) in [
+            ("core", true),
+            ("beans", true),
+            ("web", true),
+            ("clients", true),
+            ("state", false),
+            ("docs", false),
+            ("core/src/plugins", false),
+            ("missing", false),
+        ] {
+            assert_eq!(
+                is_gradle_project(&root, Path::new(directory)),
+                project,
+                "{directory}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// An Ant build whose `<javac>` compiles `java/`, not a `src` directory,
     /// is measured there; its tests are what its batch scans; a build that
     /// names no tests keeps the `src/test` convention.
