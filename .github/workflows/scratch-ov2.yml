@@ -1,0 +1,38 @@
+name: scratch-ov2
+on:
+  push:
+    branches: [scratch/ov2]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ov:
+    name: ${{ matrix.project }} ${{ matrix.machine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: commander-node, machine: 1 }
+          - { project: commander-node, machine: 2 }
+          - { project: commander-node, machine: 3 }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.24.0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 51845165409 --repo ${{ github.repository }} -n supercov -D dl && mkdir -p bin && cp "$(find dl -type f -name supercov | head -1)" bin/supercov && chmod +x bin/supercov && bin/supercov --version
+      - env:
+          OV_PROFILE: ${{ matrix.profile }}
+        run: bash st/ov.sh ${{ matrix.project }} 13
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ov-${{ matrix.project }}-${{ matrix.machine }}
+          path: |
+            /tmp/ov/out
+            /tmp/ov/*.txt
+          retention-days: 3
