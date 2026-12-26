@@ -227,11 +227,26 @@ impl Mutated {
         };
         let placed = file.numbers.iter().map(|number| self.placed(*number));
         let placed = placed.collect::<Vec<_>>();
+        let bodies = placed.iter().filter_map(|placed| placed.mutant.body);
+        let bodies = bodies.map(|((start, end), _)| (line_of(start), line_of(end)));
+        let bodies = bodies.collect::<BTreeSet<_>>();
+        // That a function can end without a value is said of its name, which is
+        // above its body where its parameters take several lines.
+        let inside = bodies
+            .iter()
+            .any(|(start, end)| *start <= line && line <= *end);
+        let stands = |placed: &&Placed| {
+            placed.place != Place::Nowhere && line_of(placed.mutant.range.0) == line
+        };
+        let below = bodies.iter().map(|(start, _)| *start);
+        let below = below.filter(|start| *start > line).min();
+        let below = below.filter(|_| !inside && !placed.iter().any(|placed| stands(&placed)));
+        let within = below.unwrap_or(line);
         let holds = |placed: &&Placed| {
             placed
                 .mutant
                 .body
-                .is_some_and(|((start, end), _)| line_of(start) <= line && line <= line_of(end))
+                .is_some_and(|((start, end), _)| line_of(start) <= within && within <= line_of(end))
         };
         // Each then has a copy of the function body to itself. If that is no
         // better, one of the copies ends differently, as by leaving a loop
@@ -244,9 +259,7 @@ impl Mutated {
                 return blamed;
             }
         }
-        let there = placed.iter().filter(|placed| {
-            placed.place != Place::Nowhere && line_of(placed.mutant.range.0) == line
-        });
+        let there = placed.iter().filter(stands);
         there.map(|placed| (placed.number, true)).collect()
     }
 }
@@ -966,4 +979,96 @@ pub fn run_strong_dart(pass: &StrongPass, diagnostics: &mut dyn Write) -> Result
         "counts": counts,
     }));
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The mutants of one file, each where it is.
+    fn mutated(source: &str) -> Mutated {
+        let found = crate::dart_mutants::find(source).unwrap();
+        let numbers = (1..=found.mutants.len()).collect::<Vec<_>>();
+        let standing = numbers.iter().map(|number| {
+            let standing = Standing {
+                file: "a.dart".into(),
+                index: number - 1,
+                place: Place::Here,
+                text: 0,
+                refused: None,
+            };
+            (*number, standing)
+        });
+        let standing = standing.collect();
+        let written = write(source, &found, &[], None, "'r'");
+        let file = MutatedFile {
+            source: source.into(),
+            found,
+            numbers,
+            written,
+        };
+        let mut mutated = Mutated {
+            standing,
+            files: BTreeMap::from([("a.dart".into(), file)]),
+            runtime: "'r'".into(),
+        };
+        rewritten(&mut mutated);
+        mutated
+    }
+
+    fn rewritten(mutated: &mut Mutated) {
+        let file = &mutated.files["a.dart"];
+        let placed = file.numbers.iter().map(|number| mutated.placed(*number));
+        let placed = placed.collect::<Vec<_>>();
+        let written = write(&file.source, &file.found, &placed, None, "'r'");
+        mutated.files.get_mut("a.dart").unwrap().written = written;
+    }
+
+    /// Where each mutant stands after the compiler refused what is at `text`
+    /// of the written source.
+    fn refused(mutated: &mut Mutated, text: &str) -> Vec<(Place, usize)> {
+        let written = &mutated.files["a.dart"].written.text;
+        let (before, _) = written.split_once(text).expect(written);
+        let problem = Problem {
+            file: "a.dart".into(),
+            line: before.matches('\n').count() + 1,
+            column: before.len() - before.rfind('\n').map_or(0, |at| at + 1) + 1,
+            message: "it does not compile".into(),
+        };
+        mutated.settle(&[("a.dart".into(), problem)]);
+        rewritten(mutated);
+        let standing = mutated.standing.values();
+        standing
+            .map(|standing| (standing.place, standing.text))
+            .collect()
+    }
+
+    #[test]
+    fn a_refused_mutant_is_written_another_way_until_none_is_left() {
+        let mut mutated = mutated("f(a) {\n  return [a * b];\n}\n");
+        assert_eq!(refused(&mut mutated, "a / b"), [(Place::Here, 1)]);
+        assert_eq!(refused(&mut mutated, "a ~/ b"), [(Place::Body, 0)]);
+        assert_eq!(refused(&mut mutated, "a / b"), [(Place::Body, 1)]);
+        assert_eq!(refused(&mut mutated, "a ~/ b"), [(Place::Nowhere, 0)]);
+        let why = mutated.standing[&1].refused.as_deref();
+        assert_eq!(why, Some("it does not compile"));
+    }
+
+    /// The compiler says of the function's name that it can end without a
+    /// value, because a loop it ends in no longer is one without an end.
+    #[test]
+    fn what_a_function_no_longer_proves_is_blamed_on_its_mutants() {
+        let source = "int f(\n  int a,\n) {\n  while (true) {\n    if (a > b) return c;\n  }\n}\nint g(int a) {\n  return a + b;\n}\n";
+        let mut mutated = mutated(source);
+        let of_f = mutated.standing.len() - 2;
+        let stand = |moved: &[(Place, usize)], place: Place| {
+            assert!(
+                moved[..of_f].iter().all(|(at, _)| *at == place),
+                "{moved:?}"
+            );
+            assert!(moved[of_f..].iter().all(|(at, _)| *at == Place::Here));
+        };
+        stand(&refused(&mut mutated, "f(\n"), Place::Body);
+        stand(&refused(&mut mutated, "f(\n"), Place::Own);
+    }
 }
