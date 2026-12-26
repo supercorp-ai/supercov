@@ -55,7 +55,7 @@ final class SupercovMutants
     private static string $root = '';
     /** @var resource */
     private static $counter;
-    /** @var array<int, int> how many of the plan's sets each test is in */
+    /** @var array<string, int> how many of the plan's sets each test class is in */
     private static array $width = [];
 
     /** In a process that is started with a mutant already on. */
@@ -149,7 +149,7 @@ final class SupercovMutants
                 $mutant = $plan['mutants'][array_search(SupercovProbe::$m, array_column($plan['mutants'], 'n'), true)];
                 self::$mutant = $mutant;
                 self::$started = hrtime(true);
-                $tests = self::present(self::selection($plan, $state, $mutant['reach']), $plan['names'], $names);
+                $tests = self::present(self::selection($plan, $state, $mutant['reach'], getenv('SUPERCOV_PLAIN') !== false), $plan['names'], $names);
                 self::judge($tests === [] ? [true, 'no test is left'] : $execute($tests));
             }
             self::master($plan, $groups, $execute);
@@ -291,13 +291,13 @@ final class SupercovMutants
         $controls = new SplQueue();
         $waiting = $failing = $answers = [];
         $numbers = array_flip($plan['names']);
-        $clock['controls'] = $clock['overturned'] = 0;
+        $clock['controls'] = $clock['overturned'] = $clock['reordered'] = 0;
         $again = static function (array $mutant, string $test) use (&$state, &$orders, &$limits, &$clock, $numbers, $mine): void {
             $reach = $mutant['reach'];
             if (count($state['whole'][$reach] ?? []) + (int) isset($state['whole'][$reach]) === $mutant['round']) {
                 // First the whole classes in the suite's order, then without each test that fails even so.
                 isset($state['whole'][$reach]) ? $state['whole'][$reach][$numbers[$test] ?? -1 - $mutant['round']] = true : $state['whole'][$reach] = [];
-                unset($orders[$reach], $limits[$reach]);
+                unset($orders[$reach], $limits[$reach], $orders["{$reach} plain"], $limits["{$reach} plain"]);
                 self::save($state);
             }
             unset(self::$results[$mutant['n']]);
@@ -319,6 +319,7 @@ final class SupercovMutants
                         self::$role = 'control';
                         self::$control = $control['id'];
                         self::$until = $control['until'];
+                        self::settle();
                         self::$started = hrtime(true);
                         pcntl_alarm($control['seconds']);
                         self::control($execute($control['tests']));
@@ -343,12 +344,13 @@ final class SupercovMutants
                 }
                 ++$clock[isset($mutant['cold']) ? 'cold' : ($mutant['kind'] === 'switch' ? 'switch' : 'warm')];
                 $mutant['round'] = count($state['whole'][$mutant['reach']] ?? []) + (int) isset($state['whole'][$mutant['reach']]);
-                $tests = $orders[$mutant['reach']] ??= self::selection($plan, $state, $mutant['reach']);
+                $key = $mutant['reach'] . (isset($mutant['plain']) ? ' plain' : '');
+                $tests = $orders[$key] ??= self::selection($plan, $state, $mutant['reach'], isset($mutant['plain']));
                 if ($tests === [] || $mutant['round'] > 20) {
                     self::$results[$mutant['n']] = ['n' => $mutant['n'], 'v' => 'error', 't' => 'its tests fail without it', 'ms' => 0, 'how' => 'warm', 'classes' => []];
                     continue;
                 }
-                $seconds = $limits[$mutant['reach']] ??= self::SECONDS + (int) ceil(3e-9 * array_sum(array_intersect_key($state['times'], array_flip($tests))));
+                $seconds = $limits[$key] ??= self::SECONDS + (int) ceil(3e-9 * array_sum(array_intersect_key($state['times'], array_flip($tests))));
                 if (isset($mutant['cold'])) {
                     $seconds += (int) ceil(3e-3 * $clock['suite']);
                 }
@@ -412,15 +414,27 @@ final class SupercovMutants
                 ];
                 self::$results[$mutant['n']] = $record;
             }
-            if ($record['v'] === 'killed' && $record['test'] !== '' && isset($numbers[$record['test']]) && !isset($passed[$record['trail']])) {
+            $key = $mutant['reach'] . (isset($mutant['plain']) ? ' plain' : '');
+            $killer = $record['v'] === 'killed' ? $numbers[$record['test']] ?? null : null;
+            if ($killer !== null && !isset($mutant['plain'])) {
+                $before = array_slice($orders[$key], 0, (int) array_search($killer, $orders[$key], true));
+                if ($before !== [] && max($before) > $killer) {
+                    // Only what happens in the suite's own order counts: a class that ran before may have left something behind.
+                    unset(self::$results[$mutant['n']]);
+                    $mine[] = $mutant + ['plain' => true];
+                    ++$clock['reordered'];
+                    continue;
+                }
+            }
+            if ($killer !== null && !isset($passed[$record['trail']])) {
                 if (isset($failing[$record['trail']])) {
                     $again($mutant, $failing[$record['trail']]);
                     continue;
                 }
                 if (!isset($waiting[$record['trail']])) {
                     $controls[] = [
-                        'id' => ++$clock['controls'], 'trail' => $record['trail'], 'tests' => $orders[$mutant['reach']] ?? self::selection($plan, $state, $mutant['reach']),
-                        'until' => str_starts_with($record['t'], $record['test']) ? $record['test'] : '', 'seconds' => $limits[$mutant['reach']] ?? 60,
+                        'id' => ++$clock['controls'], 'trail' => $record['trail'], 'tests' => $orders[$key],
+                        'until' => str_starts_with($record['t'], $record['test']) ? $record['test'] : '', 'seconds' => $limits[$key],
                     ];
                 }
                 $waiting[$record['trail']][] = $mutant;
@@ -483,6 +497,7 @@ final class SupercovMutants
         self::$role = 'warm';
         self::$mutant = $mutant;
         self::$started = hrtime(true);
+        self::settle();
         SupercovProbe::$m = $mutant['n'];
         putenv("SUPERCOV_ACTIVE_MUTANT={$mutant['n']}");
         putenv('SUPERCOV_TURNS=' . self::TURNS);
@@ -493,6 +508,7 @@ final class SupercovMutants
         pcntl_alarm($seconds);
         if (isset($mutant['cold'])) {
             putenv('SUPERCOV_COLD=1');
+            isset($mutant['plain']) && putenv('SUPERCOV_PLAIN=1');
             pcntl_exec(PHP_BINARY, $_SERVER['argv']);
             exit(254);
         }
@@ -538,6 +554,12 @@ final class SupercovMutants
         self::leave();
     }
 
+    /** Collecting cycles writes to every object it visits, each of which the fork then has to copy. */
+    private static function settle(): void
+    {
+        getenv('SUPERCOV_GC') === 'off' && gc_disable();
+    }
+
     /** Ends a fork without running what is due at the end of the process it was copied from. */
     private static function leave(): never
     {
@@ -546,36 +568,53 @@ final class SupercovMutants
     }
 
     /**
-     * The tests a mutant runs, in this order: those that reach it, quick ones
-     * first, of those the ones that reach little else, and otherwise as in the
-     * suite. Where one of them needs a test that is not among them, whole
-     * classes in the suite's order.
+     * The tests a mutant runs, in this order: those that reach it, class by
+     * class, the quickest class first. A class keeps the suite's order, as its
+     * tests leave things behind for one another. Where one of them needs a test
+     * that is not among them, whole classes in the suite's order.
      */
-    private static function selection(array $plan, array $state, int $reach): array
+    private static function selection(array $plan, array $state, int $reach, bool $plain): array
     {
         $tests = $plan['reach'][$reach];
         if (isset($state['whole'][$reach])) {
             $classes = array_intersect_key($state['groups'], array_flip($tests));
             return array_keys(array_diff_key(array_intersect($state['groups'], $classes), $state['whole'][$reach]));
         }
-        if (self::$width === []) {
-            foreach ($plan['reach'] as $all) {
-                foreach ($all as $test) {
-                    self::$width[$test] = (self::$width[$test] ?? 0) + 1;
-                }
-            }
-            if (getenv('SUPERCOV_ORDER') === 'suite') {
-                self::$width = array_fill_keys(array_keys(self::$width), 0);
-            }
+        sort($tests);
+        if ($plain) {
+            return $tests;
+        }
+        $spent = $width = [];
+        foreach ($tests as $test) {
+            $group = $state['groups'][$test];
+            $spent[$group] = ($spent[$group] ?? 0) + ($state['times'][$test] ?? 0);
         }
         // Rough steps, so that two runs put the same tests in the same order.
-        $step = [];
-        foreach ($tests as $test) {
-            $time = $state['times'][$test] ?? 0;
-            $step[$test] = $time < 2_000_000 ? 0 : 1 + (int) log($time / 2_000_000, 4);
+        $step = array_map(static fn (int $time): int => $time < 20_000_000 ? 0 : 1 + (int) log($time / 20_000_000, 4), $spent);
+        if (getenv('SUPERCOV_ORDER') === 'narrow') {
+            foreach (array_keys($step) as $group) {
+                $width[$group] = self::width($plan, $state)[$group];
+            }
         }
-        usort($tests, static fn (int $a, int $b): int => [$step[$a], self::$width[$a], $a] <=> [$step[$b], self::$width[$b], $b]);
+        usort($tests, static fn (int $a, int $b): int => [$step[$state['groups'][$a]], $width[$state['groups'][$a]] ?? 0, $a] <=> [$step[$state['groups'][$b]], $width[$state['groups'][$b]] ?? 0, $b]);
         return $tests;
+    }
+
+    /** How many of the plan's sets each class has a test in. */
+    private static function width(array $plan, array $state): array
+    {
+        if (self::$width === []) {
+            foreach ($plan['reach'] as $tests) {
+                foreach (array_intersect_key($state['groups'], array_flip($tests)) as $group) {
+                    $in[$group] = true;
+                }
+                foreach (array_keys($in ?? []) as $group) {
+                    self::$width[$group] = (self::$width[$group] ?? 0) + 1;
+                }
+                $in = [];
+            }
+        }
+        return self::$width;
     }
 
     private static function isLoaded(string $class): bool
