@@ -33,6 +33,7 @@ pub mod coverage_report;
 mod dart_command;
 pub mod dart_evidence;
 pub mod dart_instrumenter;
+pub mod dart_mutants;
 mod dart_outline;
 pub mod dart_project;
 pub mod dart_run;
