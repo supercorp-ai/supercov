@@ -1,8 +1,8 @@
 {"tools": true,
  "bench": [
-  {"package": "SwiftyJSON", "legs": "plain coverage muter-plan xcmutate-plan"},
-  {"package": "swift-algorithms", "legs": "plain coverage muter-plan xcmutate-plan"},
-  {"package": "swift-argument-parser", "legs": "plain coverage muter-plan xcmutate-plan"},
-  {"package": "swift-collections", "legs": "plain coverage muter-plan xcmutate-plan"},
-  {"package": "vapor", "legs": "plain coverage muter-plan xcmutate-plan"}
+  {"package": "SwiftyJSON", "tag": "proto", "legs": "layout coverage sc-coverage sc-mutate", "minutes": 60},
+  {"package": "swift-algorithms", "tag": "proto", "legs": "coverage sc-coverage sc-mutate", "minutes": 60},
+  {"package": "swift-argument-parser", "tag": "proto", "legs": "layout coverage sc-coverage sc-mutate", "minutes": 60},
+  {"package": "swift-collections", "tag": "proto", "legs": "coverage sc-coverage", "minutes": 90},
+  {"package": "vapor", "tag": "proto", "legs": "coverage sc-coverage", "minutes": 90}
  ]}

@@ -1,0 +1,103 @@
+// Supercov's Swift trial: one file per process, mapped, so that a crash or an
+// `exit` in the middle of a test loses nothing.
+//
+// Layout: 64 bytes of header, then one run of SC_SLOTS bytes per test. Run 0
+// belongs to no test. Names go to a text file beside it.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "include/sc.h"
+#include "sc_config.h"
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+static uint8_t nowhere[SC_SLOTS + 1];
+uint8_t *__sc_region = nowhere;
+uint32_t __sc_active = 0;
+static uint8_t *runs = 0;
+static int names = -1;
+static atomic_int tests = 0;
+static int32_t (*resolver)(void) = 0;
+
+struct header { uint32_t magic, slots, tests, pid; };
+
+static uint8_t *run(int32_t test) { return runs + (size_t)test * SC_SLOTS; }
+
+int32_t __sc_test_index(const char *name) {
+  int32_t test = atomic_fetch_add(&tests, 1) + 1;
+  if (test > SC_TESTS || names < 0) return 0;
+  char line[4096];
+  int length = snprintf(line, sizeof line, "%d\t%s\n", test, name);
+  if (length > 0) { ssize_t done = write(names, line, (size_t)length < sizeof line ? (size_t)length : sizeof line - 1); (void)done; }
+  return test;
+}
+
+void __sc_test_begin(const char *name) { if (runs) __sc_region = run(__sc_test_index(name)); }
+void __sc_test_end(void) { if (runs) __sc_region = resolver ? 0 : runs; }
+void __sc_resolve_with(int32_t (*with)(void)) { if (runs) { resolver = with; __sc_region = 0; } }
+
+// The Swift runtime's: which task runs on this thread.
+#if __has_attribute(swiftcall)
+#define SWIFTCC __attribute__((swiftcall))
+#else
+#define SWIFTCC
+#endif
+extern SWIFTCC void *swift_task_getCurrent(void) __attribute__((weak));
+
+static __thread void *known_task = 0;
+static __thread uint32_t known_id = 0;
+static __thread uint8_t *known_run = 0;
+
+uint8_t *__sc_find(void) {
+  void *task = &swift_task_getCurrent != 0 ? swift_task_getCurrent() : 0;
+  if (!task) return runs;
+  // A task's number tells it from an earlier one at the same address.
+  uint32_t id = *(uint32_t *)((char *)task + 36);
+  if (task == known_task && id == known_id) return known_run;
+  int32_t test = resolver ? resolver() : 0;
+  known_task = task; known_id = id; known_run = run(test);
+  return known_run;
+}
+
+#ifdef __APPLE__
+static void install(void) { void (*with)(void) = (void (*)(void))dlsym(RTLD_SELF, "__sc_install"); if (with) with(); }
+#else
+extern void __sc_install(void) __attribute__((weak));
+static void install(void) { if (__sc_install) __sc_install(); }
+#endif
+
+__attribute__((constructor)) static void start(void) {
+  const char *mutant = getenv("SUPERCOV_MUTANT"), *folder = getenv("SUPERCOV_OUT");
+  if (mutant) __sc_active = (uint32_t)strtoul(mutant, 0, 10);
+  if (!folder) return;
+  struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+  char path[4096];
+  int length = snprintf(path, sizeof path, "%s/%d-%lld%09ld", folder, getpid(), (long long)now.tv_sec, now.tv_nsec);
+  if (length <= 0 || (size_t)length + 8 > sizeof path) return;
+  strcpy(path + length, ".hits");
+  int file = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644);
+  if (file < 0) return;
+  size_t size = 64 + (size_t)SC_SLOTS * (SC_TESTS + 1);
+  if (ftruncate(file, (off_t)size) != 0) { close(file); return; }
+  uint8_t *map = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+  close(file);
+  if (map == MAP_FAILED) return;
+  *(struct header *)map = (struct header){0x53435631, SC_SLOTS, SC_TESTS, (uint32_t)getpid()};
+  strcpy(path + length, ".names");
+  names = open(path, O_CREAT | O_EXCL | O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
+  runs = map + 64;
+  __sc_region = runs;
+  // A program that a test started works for that test.
+  const char *parent = getenv("SUPERCOV_TEST");
+  if (parent && *parent) { __sc_region = run(__sc_test_index(parent)); return; }
+  install();
+}

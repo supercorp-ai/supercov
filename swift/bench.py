@@ -143,6 +143,71 @@ def xcmutate_plan():
     run("xcmutate-plan", [os.environ["XCMUTATE"], "plan", "--package", ".", "--runner", "swiftpm"], timeout=900)
 
 
+def layout():
+    """How SwiftPM lays out and starts the test binaries on Linux."""
+    s = ["--scratch-path", ".build-plain"]
+    run("layout-build", ["swift", "build", "--build-tests", *s])
+    run("layout-test", ["swift", "test", "--skip-build", "-v", *s])
+    for line in open(os.path.join(OUT, "layout-test.log"), errors="replace"):
+        if "test-runner" in line or ".xctest" in line or "testing-library" in line:
+            print("   ", line.strip()[:600])
+    subprocess.run("cd \"$(swift build --show-bin-path --scratch-path .build-plain)\" && ls -la | head -60 && for r in *-test-runner *.xctest; do [ -f \"$r\" ] && ./$r --help 2>&1 | head -30 && ./$r --list-tests 2>&1 | head -5; done; true", shell=True, cwd=SRC)
+
+
+def show(name):
+    path = os.path.join(OUT, name + ".log")
+    print("".join("  | " + line + "\n" for line in open(path, errors="replace").read().splitlines()[-40:]), flush=True)
+
+
+def proto(mode, label, *words, timeout=None):
+    out = os.path.join(OUT, "sc-" + mode)
+    run(label, [sys.executable, os.path.join(HERE, "proto.py"), mode, SRC, out, "--work", os.path.join(WORK, "sc", NAME), *words], cwd=WORK, timeout=timeout)
+    show(label)
+    return out
+
+
+def sc_coverage():
+    """The prototype's coverage: a clean build, three test runs, a rebuild after one edit."""
+    for round_ in range(int(os.environ.get("ROUNDS", "1"))):
+        shutil.rmtree(os.path.join(WORK, "sc", NAME), ignore_errors=True)
+        out = proto("coverage", f"sc-coverage-clean-{round_}", timeout=5400)
+        if round_ == 0:
+            for name in ("supercov.lcov", "summary.json", "tests.json"):
+                if os.path.exists(os.path.join(out, name)):
+                    shutil.copy(os.path.join(out, name), os.path.join(OUT, "sc-" + name.replace("supercov", "cov")))
+        copy = os.path.join(WORK, "sc", NAME, "coverage", NAME)
+        for i in range(3):
+            hits = os.path.join(out, f"again-{i}")
+            shutil.rmtree(hits, ignore_errors=True)
+            os.makedirs(hits)
+            run(f"sc-test-{round_}-{i}", ["swift", "test", "--skip-build", "--scratch-path", ".build"], cwd=copy, env={"SUPERCOV_OUT": hits})
+            shutil.rmtree(hits)
+        edit(round_ + 1)
+        proto("coverage", f"sc-coverage-edit-{round_}", timeout=5400)
+        restore()
+        lcov = [os.path.join(OUT, n) for n in ("llvm-cov.lcov", "sc-cov.lcov")]
+        if round_ == 0 and all(os.path.exists(p) for p in lcov):
+            run("compare", [sys.executable, os.path.join(HERE, "compare.py"), *lcov, SRC, os.path.join(OUT, "compare.json")])
+            show("compare")
+        shutil.rmtree(os.path.join(out, "hits"), ignore_errors=True)
+
+
+OPERATORS = "RelationalOperatorReplacement,ChangeLogicalConnector,SwapTernary,SwapBooleanLiteral,RemoveSideEffects"
+
+
+def targets():
+    return [w for f in SPEC.get("mutate", []) for w in ("--files", f)]
+
+
+def sc_mutate():
+    """The prototype's mutants: one build, only the tests that reach each."""
+    out = proto("mutate", "sc-mutate", *targets(), "--operators", OPERATORS, "--control", timeout=7200)
+    for name in ("mutants.json", "rejected.json", "summary.json"):
+        if os.path.exists(os.path.join(out, name)):
+            shutil.copy(os.path.join(out, name), os.path.join(OUT, "sc-mutate-" + name))
+    shutil.rmtree(os.path.join(out, "hits"), ignore_errors=True)
+
+
 clone()
 subprocess.run("swift --version; nproc; grep -m1 'model name' /proc/cpuinfo; free -g | head -2", shell=True)
 for leg in LEGS:

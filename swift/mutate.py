@@ -1,0 +1,198 @@
+"""Runs every mutant of the rewritten copy against the tests that reach it."""
+import concurrent.futures, json, os, re, shutil, signal, subprocess, sys, threading, time
+
+from proto import MAC, read_hits, say
+
+
+def bundles(project):
+    """The test binaries, as SwiftPM lays them out."""
+    root = os.path.join(project.copy, ".build")
+    found = []
+    base = os.path.realpath(subprocess.run(["swift", "build", "--show-bin-path", "--scratch-path", root], cwd=project.copy, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode().strip())
+    for name in sorted(os.listdir(base)):
+        path = os.path.join(base, name)
+        if MAC and name.endswith(".xctest"):
+            found.append({"name": name[:-7], "bundle": path, "binary": os.path.join(path, "Contents/MacOS", name[:-7])})
+        elif not MAC and name.endswith("-test-runner") and os.access(path, os.X_OK):
+            found.append({"name": name[:-12], "runner": path})
+        elif not MAC and name.endswith(".xctest") and os.path.isfile(path):
+            found.append({"name": name[:-7], "runner": path})
+    return base, found
+
+
+def commands(bundle, xctests, tests):
+    """What to start for the given tests: one command per library."""
+    out = []
+    if MAC:
+        developer = subprocess.run(["xcode-select", "-p"], stdout=subprocess.PIPE).stdout.decode().strip()
+        helper = os.path.join(developer, "Toolchains/XcodeDefault.xctoolchain/usr/libexec/swift/pm/swiftpm-testing-helper")
+        if xctests:
+            out.append([os.path.join(developer, "Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest"), "-XCTest", ",".join(xctests), bundle["bundle"]])
+        if tests:
+            out.append([helper, "--test-bundle-path", bundle["binary"], bundle["binary"], "--testing-library", "swift-testing", *filters(tests)])
+    else:
+        if xctests:
+            out.append([bundle["runner"], ",".join(xctests)] if bundle["runner"].endswith(".xctest") else [bundle["runner"], "--testing-library", "xctest", ",".join(xctests)])
+        if tests:
+            out.append([bundle["runner"], "--testing-library", "swift-testing", *filters(tests)])
+    return out
+
+
+def filters(tests):
+    out = []
+    for test in tests:
+        out += ["--filter", "^" + re.escape(test.split("(")[0]) + r"\("]
+    return out
+
+
+def split(name):
+    """A recorded name as (library, what to pass on the command line)."""
+    kind, _, rest = name.partition(":")
+    if kind == "x":
+        owner, _, case = rest.partition("|")
+        method = case.strip("-[]").split(" ")[-1].split(".")[-1]
+        return "x", f"{owner}/{method}"
+    return "t", rest.rsplit("/", 1)[0] if rest.count("/") > 1 and ".swift:" in rest else rest
+
+
+def run(project, prepare):
+    if not prepare(project) or project.options.get("build-only"):
+        return 1
+    env = {**os.environ, "LLVM_PROFILE_FILE": "/dev/null"}
+    if MAC:
+        developer = subprocess.run(["xcode-select", "-p"], stdout=subprocess.PIPE).stdout.decode().strip()
+        platform = os.path.join(developer, "Platforms/MacOSX.platform/Developer")
+        env |= {"DYLD_FRAMEWORK_PATH": f"{platform}/Library/Frameworks", "DYLD_LIBRARY_PATH": f"{platform}/usr/lib"}
+    base, found = bundles(project)
+    say("bundles", json.dumps(found))
+    # The baseline, which also says which test reaches which mutant.
+    hits = os.path.join(project.out, "hits")
+    shutil.rmtree(hits, ignore_errors=True)
+    os.makedirs(hits)
+    start = time.monotonic()
+    log = os.path.join(project.out, "baseline.log")
+    with open(log, "wb") as out:
+        code = subprocess.run(["swift", "test", "--skip-build", "--scratch-path", os.path.join(project.copy, ".build")], cwd=project.copy, env={**os.environ, "SUPERCOV_OUT": hits}, stdout=out, stderr=subprocess.STDOUT).returncode
+    project.times["baseline"] = baseline = round(time.monotonic() - start, 2)
+    if code != 0:
+        say("the tests fail without mutants:", open(log, errors="replace").read()[-1500:])
+        return 1
+    seconds = durations(open(log, errors="replace").read())
+    reached = {}
+    for _, test, slots in read_hits(hits):
+        for slot in slots:
+            reached.setdefault(slot, set()).add(test)
+    mutants = []
+    for path, entry in sorted(project.state["files"].items()):
+        for record in entry["records"]:
+            if not record.startswith("M "):
+                continue
+            _, a, b, c, d, number, reach, operator, style, before, after = record.split(" ")
+            mutants.append({"path": path, "line": int(a), "column": int(b), "endLine": int(c), "endColumn": int(d), "id": entry["base"] + int(number),
+                            "reach": entry["base"] + int(reach), "operator": operator, "style": style, "before": before, "after": after})
+    only = project.options.get("only")
+    if only:
+        chosen = {tuple(x) for x in json.load(open(only))}
+        mutants = [m for m in mutants if (m["path"], m["line"], m["column"], m["operator"]) in chosen]
+    workers = int(project.options.get("jobs") or max(1, (os.cpu_count() or 2) // 2))
+    limit = max(10.0, 3 * baseline)
+    done, lock = [0], threading.Lock()
+
+    def judge(mutant, control=False):
+        tests = {t for t in reached.get(mutant["reach"], ()) if t}
+        outside = None in reached.get(mutant["reach"], ())
+        mutant["tests"] = len(tests)
+        if not tests and not outside:
+            return mutant | {"status": "not reached", "seconds": 0}
+        by = {}
+        for test in tests:
+            kind, name = split(test)
+            by.setdefault((name.split(".")[0], kind), []).append((seconds.get(name.split(".")[-1], 0.0), name))
+        start = time.monotonic()
+        status, killer = "survived", None
+        todo = []
+        for (module, kind), names in sorted(by.items(), key=lambda kv: sum(s for s, _ in kv[1])):
+            bundle = next((b for b in found if b["name"] == module), found[0] if len(found) == 1 else None)
+            if bundle is None:
+                bundle = next((b for b in found if b["name"].replace("-", "_") == module), None)
+            names = [n for _, n in sorted(names)]
+            todo += commands(bundle, names if kind == "x" else [], names if kind == "t" else [])
+        if outside and not tests:
+            todo = [["swift", "test", "--skip-build", "--scratch-path", os.path.join(project.copy, ".build")]]
+        for cmd in todo:
+            result = one(cmd, project.copy, {**env, "SUPERCOV_MUTANT": "4294967295" if control else str(mutant["id"])}, limit)
+            if result != 0:
+                status = "timeout" if result == "timeout" else "killed"
+                break
+        with lock:
+            done[0] += 1
+            if done[0] % 100 == 0:
+                say(f"{done[0]}/{len(mutants)}")
+        return mutant | {"status": status, "seconds": round(time.monotonic() - start, 2)}
+
+    start = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        results = list(pool.map(judge, mutants))
+    project.times["mutants"] = round(time.monotonic() - start, 2)
+    # The same commands with no mutant on must all pass: otherwise a kill proves nothing.
+    wrong = []
+    if project.options.get("control"):
+        start = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            wrong = [r for r in pool.map(lambda m: judge(dict(m), True), mutants) if r["status"] in ("killed", "timeout")]
+        project.times["control"] = round(time.monotonic() - start, 2)
+        for r in wrong[:20]:
+            say("control failed:", json.dumps(r))
+    counts = {}
+    for r in results:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    rejected = {p: k for p, k in project.state["skip"].items() if k}
+    summary = {"mutants": len(results), "status": counts, "workers": workers, "times": project.times, "rounds": [{k: r[k] for k in ("seconds", "errors")} for r in project.rounds],
+               "rejected": sum(len(k) for k in rejected.values()), "slots": project.state["next"], "limit": limit, "control failures": len(wrong)}
+    json.dump(results, open(os.path.join(project.out, "mutants.json"), "w"), indent=0)
+    json.dump(rejected, open(os.path.join(project.out, "rejected.json"), "w"), indent=0)
+    json.dump(summary, open(os.path.join(project.out, "summary.json"), "w"), indent=1)
+    say(json.dumps(summary))
+    return 0
+
+
+FAILED = re.compile(rb"(: error: |recorded an issue at|\xe2\x9c\x98 Test |Fatal error)")
+
+
+def one(cmd, cwd, env, limit):
+    """Runs one test process and stops it at the first failure it reports."""
+    process = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    late = threading.Timer(limit, lambda: end(process))
+    late.start()
+    failed = False
+    try:
+        for line in process.stdout:
+            if FAILED.search(line):
+                failed = True
+                end(process)
+                break
+        process.stdout.close()
+        code = process.wait()
+    finally:
+        fired = not late.is_alive()
+        late.cancel()
+    if failed:
+        return 1
+    return "timeout" if fired else code
+
+
+def end(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def durations(text):
+    """Seconds by test name, from what the test libraries print."""
+    out = {}
+    for match in re.finditer(r"Test Case '(?:-\[)?(?:\w+\.)?(\w+)[ .](\w+)\]?' passed \(([\d.]+) seconds\)", text):
+        out[f"{match[1]}/{match[2]}"] = float(match[3])
+    for match in re.finditer(r"Test (\S+?)\(.*? passed after ([\d.]+) seconds", text):
+        out[match[1]] = float(match[2])
+    return out

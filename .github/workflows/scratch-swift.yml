@@ -40,7 +40,12 @@ jobs:
           key: swift-tools-${{ hashFiles('swift/tools.sh') }}
       - if: ${{ steps.cache.outputs.cache-hit != 'true' }}
         run: bash swift/tools.sh
-      - run: ls -la tools
+      - uses: actions/cache@v5
+        with:
+          path: swift/tool/.build
+          key: scswift-${{ hashFiles('swift/tool/Package.*', 'swift/tool/Sources/**') }}
+          restore-keys: scswift-
+      - run: bash swift/scswift.sh
       - uses: actions/upload-artifact@v4
         with:
           name: tools
@@ -77,7 +82,7 @@ jobs:
           LEGS: ${{ matrix.job.legs }}
           PACKAGE: ${{ matrix.job.package }}
         run: |
-          export MUTER="$PWD/tools/muter" XCMUTATE="$PWD/tools/xcmutate"
+          export MUTER="$PWD/tools/muter" XCMUTATE="$PWD/tools/xcmutate" SCSWIFT="$PWD/tools/scswift"
           python3 swift/bench.py "$PACKAGE" out $LEGS
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
