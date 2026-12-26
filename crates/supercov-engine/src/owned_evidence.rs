@@ -35,6 +35,7 @@ fn test_phase(test_id: &str) -> String {
 }
 use crate::evidence_archive::EvidenceArchiveEntry;
 use crate::go_instrumenter::{GoProbe, GoProbeTarget};
+use crate::interned::FastSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnedEvidenceError {
@@ -52,7 +53,7 @@ impl std::fmt::Display for OwnedEvidenceError {
 }
 
 /// One evaluation of a decision, as the runtime packed it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PackedVector {
     pub decision: u32,
     pub key: u64,
@@ -495,6 +496,64 @@ fn exact_per_test() -> FrontendAttribution {
         // actions or assertions inside a test.
         action: AttributionPrecision::Unavailable,
         assertion: AttributionPrecision::Unavailable,
+    }
+}
+
+/// Makes one record of those that share a name, among the ones `repeats`
+/// takes: the union of what they reached, and failed where one of them did.
+///
+/// A Go test binary runs each test several times when told to (`-count=3`,
+/// `-cpu 1,4`), and each JVM a build forks records a class's own work anew.
+pub(crate) fn merge_repeated(
+    evidence: &mut OwnedEvidence,
+    repeats: impl Fn(&OwnedTestEvidence) -> bool,
+) {
+    let mut names = FastSet::default();
+    let once = evidence
+        .tests
+        .iter()
+        .filter(|test| repeats(test))
+        .all(|test| names.insert(test.name.as_str()));
+    if once {
+        return;
+    }
+    let mut first = BTreeMap::<String, usize>::new();
+    let mut kept = Vec::<OwnedTestEvidence>::with_capacity(evidence.tests.len());
+    std::mem::take(&mut evidence.tests)
+        .into_iter()
+        .for_each(|test| {
+            let place = kept.len();
+            let at = if repeats(&test) {
+                *first.entry(test.name.clone()).or_insert(place)
+            } else {
+                place
+            };
+            let Some(into) = kept.get_mut(at) else {
+                kept.push(test);
+                return;
+            };
+            for (probe, bits) in test.probes {
+                *into.probes.entry(probe).or_default() |= bits;
+            }
+            into.vectors.extend(test.vectors);
+            into.unattributed |= test.unattributed;
+            if ended(&test.status) > ended(&into.status) {
+                into.status = test.status;
+            }
+        });
+    kept.iter_mut().for_each(|test| {
+        let mut seen = FastSet::default();
+        test.vectors.retain(|vector| seen.insert(*vector));
+    });
+    evidence.tests = kept;
+}
+
+/// Which of two ends stands for a test that had both: a failure, then a pass.
+fn ended(status: &str) -> u8 {
+    match status.trim_start_matches("setup:") {
+        "failed" => 2,
+        "passed" => 1,
+        _ => 0,
     }
 }
 
@@ -1790,6 +1849,64 @@ mod tests {
         );
         // And a vector seen in both packages is one vector, not two.
         assert_eq!(merged.decision_vectors, [vec![0b01, 0b11]]);
+    }
+
+    /// A test that ran several times is one record where its first was: every
+    /// probe with every bit any run saw, each vector once, unattributed where
+    /// any was, and failed where any failed, passed where any passed. One
+    /// that ran once, or that is not asked for, stays as it is.
+    #[test]
+    fn the_runs_of_one_test_are_one_record() {
+        let record =
+            |name: &str, status: &str, probes: &[(u32, u32)], keys: &[u64]| OwnedTestEvidence {
+                name: name.into(),
+                status: status.into(),
+                probes: probes.iter().copied().collect(),
+                vectors: keys
+                    .iter()
+                    .map(|key| PackedVector {
+                        decision: 1,
+                        key: *key,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+        let once = OwnedEvidence {
+            tests: vec![
+                record("A", "skipped", &[], &[]),
+                record("B", "passed", &[(1, 1)], &[3, 3]),
+            ],
+            ..Default::default()
+        };
+        let mut evidence = once.clone();
+        merge_repeated(&mut evidence, |_| true);
+        assert_eq!(evidence, once);
+        let mut evidence = OwnedEvidence {
+            tests: vec![
+                record("A", "skipped", &[(1, 1)], &[7]),
+                record("other", "passed", &[(9, 1)], &[]),
+                record("A", "passed", &[(1, 2), (2, 2)], &[7, 8]),
+                record("other", "passed", &[(9, 2)], &[]),
+                OwnedTestEvidence {
+                    unattributed: true,
+                    ..record("A", "failed", &[], &[])
+                },
+                record("A", "passed", &[(2, 1)], &[]),
+            ],
+            ..Default::default()
+        };
+        merge_repeated(&mut evidence, |test| test.name != "other");
+        assert_eq!(
+            evidence.tests,
+            [
+                OwnedTestEvidence {
+                    unattributed: true,
+                    ..record("A", "failed", &[(1, 3), (2, 3)], &[7, 8])
+                },
+                record("other", "passed", &[(9, 1)], &[]),
+                record("other", "passed", &[(9, 2)], &[]),
+            ]
+        );
     }
 
     /// Whatever one byte or one count of a transport says, reading it returns

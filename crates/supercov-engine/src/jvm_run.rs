@@ -2008,31 +2008,9 @@ fn number_repeated_runs(forked: &mut [crate::owned_evidence::OwnedEvidence]) {
 }
 
 /// A class's own work, and what ran outside every test, as one record each
-/// however many JVMs recorded it (each JVM the build forks writes its own):
-/// the union of what they reached.
+/// however many JVMs recorded it (each JVM the build forks writes its own).
 fn merge_setups(evidence: &mut crate::owned_evidence::OwnedEvidence) {
-    let mut first = BTreeMap::<String, usize>::new();
-    let mut kept = Vec::with_capacity(evidence.tests.len());
-    for test in std::mem::take(&mut evidence.tests) {
-        if !test.status.starts_with("setup:") {
-            kept.push(test);
-            continue;
-        }
-        let Some(&at) = first.get(&test.name) else {
-            first.insert(test.name.clone(), kept.len());
-            kept.push(test);
-            continue;
-        };
-        let into: &mut crate::owned_evidence::OwnedTestEvidence = &mut kept[at];
-        for (probe, bits) in test.probes {
-            *into.probes.entry(probe).or_default() |= bits;
-        }
-        into.vectors.extend(test.vectors);
-        if test.status != "setup:passed" {
-            into.status = test.status;
-        }
-    }
-    evidence.tests = kept;
+    crate::owned_evidence::merge_repeated(evidence, |test| test.status.starts_with("setup:"));
 }
 
 /// An Ant build's copy: one module, the whole build, whose tests run in the
@@ -3767,7 +3745,8 @@ mod tests {
             BTreeMap::from([(1, 3), (2, 1), (3, 1)]),
             "{merged:?}"
         );
-        assert_eq!(merged.vectors.len(), 3);
+        // The first and the last saw the same one.
+        assert_eq!(merged.vectors.len(), 2);
     }
 
     /// A file of no tags -- an XML declaration alone -- has no task to

@@ -54,6 +54,15 @@ fn write(root: &Path, relative: &str, contents: &str) {
     std::fs::write(path, contents).unwrap();
 }
 
+/// The recorder, but for the size of its array.
+fn write_recorder(root: &Path) {
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/go/supercov");
+    for name in ["supercov.go", "hits.go"] {
+        let source = std::fs::read_to_string(runtime.join(name)).expect("runtime source");
+        write(root, &format!("supercov/{name}"), &source);
+    }
+}
+
 const SOURCE: &str = r#"package main
 
 func classify(a int, b bool) string {
@@ -196,14 +205,8 @@ fn instrumented_go_compiles_and_reports_what_actually_ran() {
         return;
     };
     let root = temporary("frontend");
-    let runtime =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/go/supercov/supercov.go");
     write(&root, "go.mod", "module example.com/probe\n\ngo 1.22\n");
-    write(
-        &root,
-        "supercov/supercov.go",
-        &std::fs::read_to_string(runtime).expect("runtime source"),
-    );
+    write_recorder(&root);
 
     let mut next = 0;
     let mut decisions = 0;
@@ -559,13 +562,7 @@ fn go_s_own_scoping_survives_instrumentation() {
     };
     let root = temporary("scoping");
     write(&root, "go.mod", "module example.com/scoping\n\ngo 1.22\n");
-    let runtime =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/go/supercov/supercov.go");
-    write(
-        &root,
-        "supercov/supercov.go",
-        &std::fs::read_to_string(runtime).expect("runtime source"),
-    );
+    write_recorder(&root);
     let local = "example.com/scoping/supercov";
 
     let mut next = 0;
@@ -740,13 +737,7 @@ func itoa(n int) string {
 "#;
     let root = temporary("select");
     write(&root, "go.mod", "module example.com/sel\n\ngo 1.22\n");
-    let runtime =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/go/supercov/supercov.go");
-    write(
-        &root,
-        "supercov/supercov.go",
-        &std::fs::read_to_string(runtime).expect("runtime source"),
-    );
+    write_recorder(&root);
     let local = "example.com/sel/supercov";
     let mut next = 0;
     let mut decisions = 0;
