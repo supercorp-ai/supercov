@@ -19,7 +19,7 @@ public class ModernTests
         Assert.Equal(3, new Range2(1, 4).Size);
     }
 
-    [Fact, Trait("Category", "integration")] public async Task Work() { Assert.Equal(4 + 4, await Modern.Work(3)); Assert.Equal(13 + 7, await Modern.Work(4)); }
+    [Fact, Trait("Category", "integration")] public async Task Work() { Assert.Equal(4 + 4, await Modern.Work(3)); Assert.Equal(13 + 7, await Modern.Work(4)); Assert.Equal(3UL, Table.Constant(0) + Table.Constant(5)); }
 
     [Fact]
     public void Spans()

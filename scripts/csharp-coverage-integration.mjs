@@ -66,8 +66,8 @@ const EXPECTED = {
   },
   'src/Lib/Generated.cs': { lines: '3/3', branches: '1/2', conditions: '0/2', gaps: ['11 branch false', '11 mcdc F- -> F', '11 mcdc TF -> F'], limits: [] },
   'src/Lib/Modern.cs': {
-    lines: '102/103',
-    branches: '74/95',
+    lines: '105/106',
+    branches: '76/97',
     conditions: '7/23',
     gaps: [
       '15 branch false',

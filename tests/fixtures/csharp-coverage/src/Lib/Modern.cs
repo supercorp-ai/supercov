@@ -198,3 +198,12 @@ public readonly struct Flag(bool on)
         return a || b ? 1 : 0;
     }
 }
+
+public static class Table
+{
+    public static ulong Constant(int n) => n switch
+    {
+        0 => 1,
+        _ => 2,
+    };
+}

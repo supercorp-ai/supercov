@@ -285,9 +285,17 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
             var n = c.AsNode()!;
             if (n != a.Expression) text.Append(Render(n));
             else if (n is ThrowExpressionSyntax x) text.Append(Lead(n)).Append($" throw {S}V<global::System.Exception>({S}K({Numbers.Mark(probe)}, {Own}), {Core(x.Expression)})").Append(Trail(n));
-            else text.Append(Lead(n)).Append($" {S}P({Numbers.Mark(probe)}, {Own}) ? ({Core(n)}) : throw null").Append(Trail(n));
+            else text.Append(Lead(n)).Append($" {S}P({Numbers.Mark(probe)}, {Own}) ? ({Fixed(a.Expression)}) : throw null").Append(Trail(n));
         }
         return text.ToString();
+    }
+
+    /// <summary>A constant becomes a type that has room for it by itself, but not as a part of something else.</summary>
+    string Fixed(ExpressionSyntax e)
+    {
+        var (own, to) = (Model.GetTypeInfo(e).Type, Model.GetTypeInfo(e).ConvertedType);
+        return own != null && to != null && Model.GetConstantValue(e).HasValue && !SymbolEqualityComparer.Default.Equals(own, to) && Argument(to) is { Length: > 0 } name
+            ? $"({name[1..^1]})({Core(e)})" : Core(e);
     }
 
     // ---- null
