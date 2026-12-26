@@ -249,7 +249,7 @@ class Prototype:
         for k in outside:
             reach[k] = everything
 
-        results, lock, started_as = {}, threading.Lock(), Counter()
+        results, lock, started_as, broken = {}, threading.Lock(), Counter(), set()
         jobs = queue.Queue()
         # In random order, so that a run stopped by the limit is still a fair sample.
         limit_all = float(os.environ.get("MUTANT_LIMIT", "2400"))
@@ -275,7 +275,7 @@ class Prototype:
                     near = [i for _, i in sorted((abs(at - line), i) for at, i in killers[file])][:12]
                 first = [i for i in dict.fromkeys(near) if i in reach[k]][:3]
                 chosen = first + sorted(reach[k] - set(first), key=lambda i: seconds[i])
-                ask = {"do": "run", "mutant": k, "cases": chosen, "turns": 100 * max(turns[i] for i in chosen) + 1_000_000, "known": known,
+                ask = {"do": "run", "mutant": k, "cases": chosen, "turns": 100 * max(turns[i] for i in chosen) + 1_000_000, "known": known + sorted(broken if len(chosen) == len(cases) else ()),
                        "fresh": bool(mutants[k][9]) or k in outside or os.environ.get("SUPERCOV_WARM") == "0"}
                 # The worker limits each test; this is for what hangs outside them.
                 limit = 12 * sum(seconds[i] for i in chosen) + 60
@@ -300,9 +300,13 @@ class Prototype:
                     if answer["memory"] > 1.5e9:
                         process.stop()
                         process = None
-                    if answer.get("confirmed") != "no":
+                    if answer.get("confirmed") not in ("no", "without"):
                         break
-                    ask["known"] = ask["known"] + [answer["killer"]]
+                    # A test that fails in this order without any mutant fails for every mutant that needs all tests.
+                    if answer["confirmed"] == "without" and len(chosen) == len(cases):
+                        with lock:
+                            broken.add(answer["killer"])
+                    ask["known"] = [*{*ask["known"], answer["killer"], *(broken if len(chosen) == len(cases) else ())}]
                 answer["status"] = ("Timeout" if answer.get("timeout") or answer.get("spent") else "Crash" if "mutant" not in answer else "Killed" if answer["killer"] or answer["error"] else "Survived")
                 answer.update(candidates=len(chosen), took=round(time.monotonic() - began, 3), **({"lost": lost} if lost else {}))
                 with lock:
@@ -337,6 +341,7 @@ class Prototype:
             print("  ", k, mutants[k][6:8], r["status"], (r.get("error") or r.get("stderr") or "")[:600], flush=True)
         tried = [r for r in results.values() if "took" in r]
         print("  processes started:", dict(started_as), flush=True)
+        print("  fail without a mutant when all tests run, the quickest first:", sorted(broken), flush=True)
         print("  confirmed by:", dict(Counter((r.get("where"), r.get("confirmed")) for r in tried if r.get("killer"))), flush=True)
         print("  first in a warm copy, then in a fresh one:", dict(Counter((r.get("warm"), r["status"]) for r in tried if r.get("where") == "fresh")), flush=True)
         print("  processes lost:", dict(Counter(("hang" if x["hang"] else "crash", x["stage"], "used" if x["used"] else "new", r["status"]) for r in tried for x in r.get("lost", []))), flush=True)

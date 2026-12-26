@@ -1,17 +1,22 @@
 {
-  "baselines": [],
-  "prototypes": [
-    {"project": "humanizer", "steps": "mutate", "tag": "part-0", "shard": "0/8", "limit": "5400"},
-    {"project": "humanizer", "steps": "mutate", "tag": "part-1", "shard": "1/8", "limit": "5400"},
-    {"project": "humanizer", "steps": "mutate", "tag": "part-2", "shard": "2/8", "limit": "5400"},
-    {"project": "humanizer", "steps": "mutate", "tag": "part-3", "shard": "3/8", "limit": "5400"},
-    {"project": "humanizer", "steps": "mutate", "tag": "part-4", "shard": "4/8", "limit": "5400"},
-    {"project": "humanizer", "steps": "mutate", "tag": "part-5", "shard": "5/8", "limit": "5400"},
-    {"project": "humanizer", "steps": "mutate", "tag": "part-6", "shard": "6/8", "limit": "5400"},
-    {"project": "humanizer", "steps": "mutate", "tag": "part-7", "shard": "7/8", "limit": "5400"},
-    {"project": "guardclauses", "steps": "mutate isolate", "tag": "isolate"},
-    {"project": "fluentvalidation", "steps": "mutate isolate", "tag": "isolate"},
-    {"project": "mediatr", "steps": "mutate isolate", "tag": "isolate"},
-    {"project": "polly", "steps": "mutate isolate", "tag": "isolate"}
-  ]
+ "baselines": [],
+ "prototypes": [
+  {
+   "project": "serilog",
+   "steps": "mutate",
+   "tag": "mutate"
+  },
+  {
+   "project": "serilog",
+   "script": "final.py",
+   "steps": "mutation",
+   "tag": "final-mutation"
+  },
+  {
+   "project": "serilog",
+   "script": "final.py",
+   "steps": "mutation -c 4",
+   "tag": "final-mutation-c4"
+  }
+ ]
 }

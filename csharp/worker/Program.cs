@@ -293,10 +293,14 @@ static class Program
         if (o.Killer is { } killer && !o.Spent)
         {
             // What the mutant changed while a type was set up stays in the copy, and sometimes the tests before it matter.
-            sure = Certain(() => copy, killer, "fresh") ? "alone"
-                : Certain(() => new Copy(), killer, "new") ? "alone, new"
-                : Fails(Attempt(new Copy(), mutant, turns, chosen, flaky, "order"), killer) && Attempt(new Copy(), 0, long.MaxValue, chosen, flaky, "order, without").Killer == null ? "in order"
-                : "no";
+            sure = Certain(() => copy, killer, "fresh") ? "alone" : Certain(() => new Copy(), killer, "new") ? "alone, new" : InOrder(killer);
+        }
+
+        string InOrder(string[] killer)
+        {
+            if (!Fails(Attempt(new Copy(), mutant, turns, chosen, flaky, "order"), killer)) return "no";
+            var without = Attempt(new Copy(), 0, long.MaxValue, chosen, flaky, "order, without");
+            return without.Killer == null ? "in order" : Fails(without, killer) ? "without" : "no";
         }
         Reply(o, sure, "fresh");
     }
