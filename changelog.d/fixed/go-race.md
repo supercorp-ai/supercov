@@ -1,1 +1,0 @@
-- `go test -race` no longer fails under Supercov. The race detector reported Supercov's own writes as data races of the project, and failed the test, as soon as two goroutines ran the same measured line at the same time. It now reports the project's own races only.

@@ -1,1 +1,0 @@
-- JavaScript: a measured server no longer reads the headers of each request to see which test sent it, so a framework that leaves them unread, as Fastify does, still does. A request costs less to measure.

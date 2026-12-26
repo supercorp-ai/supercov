@@ -1,1 +1,0 @@
-- `node:test`: a test whose stand-in for a function of `fs` that writes (`t.mock.method(fs, "writeFileSync", …)`) is still in place as it ends is recorded, and its stand-in sees no call of Supercov's. It was missing from the report.
