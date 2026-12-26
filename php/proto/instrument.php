@@ -256,7 +256,7 @@ final class Instrumenter
         }
         $otherwise = $node->else === null ? null : $this->body($node->else, $node->else->stmts, $scope);
         // When every body leaves, what follows runs only if no condition held.
-        $falls = !array_all($parts, static fn (Node $part): bool => self::leaves($part->stmts));
+        $falls = array_filter($parts, static fn (Node $part): bool => !self::leaves($part->stmts)) !== [];
         foreach ($parts as $index => $part) {
             $compound = $this->full && count($this->flat($part->cond)) > 1;
             $refused = null;
