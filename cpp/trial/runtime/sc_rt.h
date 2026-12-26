@@ -181,8 +181,6 @@ SC_WEAK int __sc_once(int framework) {
 #define SC_M(i, lo, n) (__sc_h[i] = 1, (unsigned)(__sc_m - (lo)) < (n))
 /* The same where the compiler may evaluate the code itself */
 #define SC_XK(i) (__builtin_is_constant_evaluated() ? (void)0 : (void)(__sc_h[i] = 1))
-#define SC_TK(i) (SC_XK(i), true)
-#define SC_FK(i) (SC_XK(i), false)
 #define SC_MK(i, lo, n) (__builtin_is_constant_evaluated() ? false : (__sc_h[i] = 1, (unsigned)(__sc_m - (lo)) < (n)))
 #else
 #define SC_X(i) (void)(__sc_h[i] = 1)
@@ -206,54 +204,58 @@ SC_WEAK int __sc_once(int framework) {
 #if defined(__cplusplus) && __cplusplus >= 201103L
 #define SC_XC(i) (__builtin_is_constant_evaluated() ? (void)0 : __sc::mark<i>())
 namespace __sc {
-template <int I> inline void mark() {
-    SC_SITE(I);
-    __sc_h[I] = 1;
+/* Which way through a decision was taken: its number if true, the complement if false */
+constexpr inline __attribute__((always_inline)) bool way(int n) {
+    return (__builtin_is_constant_evaluated() ? (void)0 : (void)(__sc_h[n < 0 ? ~n : n] = 1)), n >= 0;
 }
-template <bool, class T = void> struct on {};
-template <class T> struct on<true, T> { typedef T type; };
-template <class T> struct bare { typedef T type; };
-template <class T> struct bare<T &> : bare<T> {};
-template <class T> struct bare<T &&> : bare<T> {};
-template <class T> struct bare<const T> : bare<T> {};
-template <class T> struct bare<volatile T> : bare<T> {};
-template <class T> struct bare<const volatile T> : bare<T> {};
+template <int __sc_I> inline void mark() {
+    SC_SITE(__sc_I);
+    __sc_h[__sc_I] = 1;
+}
+template <bool, class __sc_T = void> struct on {};
+template <class __sc_T> struct on<true, __sc_T> { typedef __sc_T type; };
+template <class __sc_T> struct bare { typedef __sc_T type; };
+template <class __sc_T> struct bare<__sc_T &> : bare<__sc_T> {};
+template <class __sc_T> struct bare<__sc_T &&> : bare<__sc_T> {};
+template <class __sc_T> struct bare<const __sc_T> : bare<__sc_T> {};
+template <class __sc_T> struct bare<volatile __sc_T> : bare<__sc_T> {};
+template <class __sc_T> struct bare<const volatile __sc_T> : bare<__sc_T> {};
 /* 0 a class, 1 a pointer, 2 an array, a function or nullptr, 3 a number, 4 an enum */
-template <class T> struct sort { enum { v = __is_class(T) || __is_union(T) ? 0 : __is_enum(T) ? 4 : 3 }; };
-template <class T> struct sort<T *> { enum { v = 1 }; };
-template <class T> struct sort<T[]> { enum { v = 2 }; };
-template <class T, decltype(sizeof 0) N> struct sort<T[N]> { enum { v = 2 }; };
-template <class R, class... A> struct sort<R(A...)> { enum { v = 2 }; };
+template <class __sc_T> struct sort { enum { v = __is_class(__sc_T) || __is_union(__sc_T) ? 0 : __is_enum(__sc_T) ? 4 : 3 }; };
+template <class __sc_T> struct sort<__sc_T *> { enum { v = 1 }; };
+template <class __sc_T> struct sort<__sc_T[]> { enum { v = 2 }; };
+template <class __sc_T, decltype(sizeof 0) N> struct sort<__sc_T[N]> { enum { v = 2 }; };
+template <class __sc_R, class... __sc_A> struct sort<__sc_R(__sc_A...)> { enum { v = 2 }; };
 template <> struct sort<decltype(nullptr)> { enum { v = 2 }; };
-template <class A> struct kind { enum { v = sort<typename bare<A>::type>::v }; };
+template <class __sc_A> struct kind { enum { v = sort<typename bare<__sc_A>::type>::v }; };
 /* Built-in operands go by value: in C++11 a `static constexpr` member has no definition, and a
    reference to it would not link. Classes go by reference and keep their operator. */
-template <class A> struct number { enum { v = int(kind<A>::v) >= 3 }; };
-template <class A> struct object { enum { v = int(kind<A>::v) == 0 }; };
-template <class A, class B> struct basic { enum { v = !object<A>::v && !object<B>::v }; };
+template <class __sc_A> struct number { enum { v = int(kind<__sc_A>::v) >= 3 }; };
+template <class __sc_A> struct object { enum { v = int(kind<__sc_A>::v) == 0 }; };
+template <class __sc_A, class __sc_B> struct basic { enum { v = !object<__sc_A>::v && !object<__sc_B>::v }; };
 /* `p == 0`: the zero is no null pointer once it went through a parameter */
-template <class A, class B> struct null { enum { v = int(kind<A>::v) == 1 && int(kind<B>::v) == 3 }; };
+template <class __sc_A, class __sc_B> struct null { enum { v = int(kind<__sc_A>::v) == 1 && int(kind<__sc_B>::v) == 3 }; };
 
 #define SC_KEEP(name, op, by_left, by_right, by_both)                                                               \
-    template <int I, class A, class B>                                                                              \
-    inline auto name(A &&a, B b)->typename on<by_left, decltype(static_cast<A &&>(a) op b)>::type {                 \
-        return static_cast<A &&>(a) op b;                                                                           \
+    template <int __sc_I, class __sc_A, class __sc_B>                                                                              \
+    inline auto name(__sc_A &&a, __sc_B b)->typename on<by_left, decltype(static_cast<__sc_A &&>(a) op b)>::type {                 \
+        return static_cast<__sc_A &&>(a) op b;                                                                           \
     }                                                                                                               \
-    template <int I, class A, class B>                                                                              \
-    inline auto name(A a, B &&b)->typename on<by_right, decltype(a op static_cast<B &&>(b))>::type {                \
-        return a op static_cast<B &&>(b);                                                                           \
+    template <int __sc_I, class __sc_A, class __sc_B>                                                                              \
+    inline auto name(__sc_A a, __sc_B &&b)->typename on<by_right, decltype(a op static_cast<__sc_B &&>(b))>::type {                \
+        return a op static_cast<__sc_B &&>(b);                                                                           \
     }                                                                                                               \
-    template <int I, class A, class B>                                                                              \
-    inline auto name(A &&a, B &&b)->typename on<by_both, decltype(static_cast<A &&>(a) op static_cast<B &&>(b))>::type { \
-        return static_cast<A &&>(a) op static_cast<B &&>(b);                                                        \
+    template <int __sc_I, class __sc_A, class __sc_B>                                                                              \
+    inline auto name(__sc_A &&a, __sc_B &&b)->typename on<by_both, decltype(static_cast<__sc_A &&>(a) op static_cast<__sc_B &&>(b))>::type { \
+        return static_cast<__sc_A &&>(a) op static_cast<__sc_B &&>(b);                                                        \
     }
 #define SC_MATH(name, op, other)                                                                                    \
-    template <int I, class A, class B>                                                                              \
-    inline auto name(A a, B b)->typename on<number<A>::v && number<B>::v, decltype(a op b)>::type {                 \
-        SC_SITE(I);                                                                                                 \
+    template <int __sc_I, class __sc_A, class __sc_B>                                                                              \
+    inline auto name(__sc_A a, __sc_B b)->typename on<number<__sc_A>::v && number<__sc_B>::v, decltype(a op b)>::type {                 \
+        SC_SITE(__sc_I);                                                                                                 \
         return a other b;                                                                                           \
     }                                                                                                               \
-    SC_KEEP(name, op, (!number<A>::v && number<B>::v), (number<A>::v && !number<B>::v), (!number<A>::v && !number<B>::v))
+    SC_KEEP(name, op, (!number<__sc_A>::v && number<__sc_B>::v), (number<__sc_A>::v && !number<__sc_B>::v), (!number<__sc_A>::v && !number<__sc_B>::v))
 SC_MATH(add, +, -)
 SC_MATH(sub, -, +)
 SC_MATH(mul, *, /)
@@ -261,21 +263,21 @@ SC_MATH(div, /, *)
 SC_MATH(rem, %, /)
 
 #define SC_TEST(name, op, first, second)                                                                            \
-    template <int I, class A, class B>                                                                              \
-    inline auto name(A a, B b)                                                                                      \
-        ->typename on<basic<A, B>::v && !null<A, B>::v && !null<B, A>::v, decltype(a op b)>::type {                 \
-        SC_SITE(I);                                                                                                 \
-        return __sc_m == I ? a first b : a second b;                                                                \
+    template <int __sc_I, class __sc_A, class __sc_B>                                                                              \
+    inline auto name(__sc_A a, __sc_B b)                                                                                      \
+        ->typename on<basic<__sc_A, __sc_B>::v && !null<__sc_A, __sc_B>::v && !null<__sc_B, __sc_A>::v, decltype(a op b)>::type {                 \
+        SC_SITE(__sc_I);                                                                                                 \
+        return __sc_m == __sc_I ? a first b : a second b;                                                                \
     }                                                                                                               \
-    template <int I, class A, class B> inline typename on<null<A, B>::v, bool>::type name(A a, B b) {               \
-        SC_SITE(I);                                                                                                 \
-        return __sc_m == I ? a first(A) b : a second(A) b;                                                          \
+    template <int __sc_I, class __sc_A, class __sc_B> inline typename on<null<__sc_A, __sc_B>::v, bool>::type name(__sc_A a, __sc_B b) {               \
+        SC_SITE(__sc_I);                                                                                                 \
+        return __sc_m == __sc_I ? a first(__sc_A) b : a second(__sc_A) b;                                                          \
     }                                                                                                               \
-    template <int I, class A, class B> inline typename on<null<B, A>::v, bool>::type name(A a, B b) {               \
-        SC_SITE(I);                                                                                                 \
-        return __sc_m == I ? (B)a first b : (B)a second b;                                                          \
+    template <int __sc_I, class __sc_A, class __sc_B> inline typename on<null<__sc_B, __sc_A>::v, bool>::type name(__sc_A a, __sc_B b) {               \
+        SC_SITE(__sc_I);                                                                                                 \
+        return __sc_m == __sc_I ? (__sc_B)a first b : (__sc_B)a second b;                                                          \
     }                                                                                                               \
-    SC_KEEP(name, op, (object<A>::v && number<B>::v), (number<A>::v && object<B>::v), (!basic<A, B>::v && !number<A>::v && !number<B>::v))
+    SC_KEEP(name, op, (object<__sc_A>::v && number<__sc_B>::v), (number<__sc_A>::v && object<__sc_B>::v), (!basic<__sc_A, __sc_B>::v && !number<__sc_A>::v && !number<__sc_B>::v))
 SC_TEST(eq, ==, !=, !=)
 SC_TEST(ne, !=, ==, ==)
 SC_TEST(lt, <, <=, >=)
@@ -283,34 +285,34 @@ SC_TEST(le, <=, <, >)
 SC_TEST(gt, >, >=, <=)
 SC_TEST(ge, >=, >, <)
 
-template <int I, class A> inline auto neg(A a)->typename on<int(kind<A>::v) == 3, decltype(-a)>::type {
-    SC_SITE(I);
+template <int __sc_I, class __sc_A> inline auto neg(__sc_A a)->typename on<int(kind<__sc_A>::v) == 3, decltype(-a)>::type {
+    SC_SITE(__sc_I);
     return +a;
 }
-template <int I, class A>
-inline auto neg(A &&a)->typename on<int(kind<A>::v) != 3, decltype(-static_cast<A &&>(a))>::type {
-    return -static_cast<A &&>(a);
+template <int __sc_I, class __sc_A>
+inline auto neg(__sc_A &&a)->typename on<int(kind<__sc_A>::v) != 3, decltype(-static_cast<__sc_A &&>(a))>::type {
+    return -static_cast<__sc_A &&>(a);
 }
 
 #define SC_STEP(name, before, after, other, otherafter)                                                             \
-    template <int I, class A> inline typename on<int(kind<A>::v) == 3, A &>::type name(A &a) {                      \
-        SC_SITE(I);                                                                                                 \
+    template <int __sc_I, class __sc_A> inline typename on<int(kind<__sc_A>::v) == 3, __sc_A &>::type name(__sc_A &a) {                      \
+        SC_SITE(__sc_I);                                                                                                 \
         return other a otherafter;                                                                                  \
     }                                                                                                               \
-    template <int I, class A>                                                                                       \
-    inline auto name(A &&a)->typename on<int(kind<A>::v) != 3, decltype(before static_cast<A &&>(a) after)>::type { \
-        return before static_cast<A &&>(a) after;                                                                   \
+    template <int __sc_I, class __sc_A>                                                                                       \
+    inline auto name(__sc_A &&a)->typename on<int(kind<__sc_A>::v) != 3, decltype(before static_cast<__sc_A &&>(a) after)>::type { \
+        return before static_cast<__sc_A &&>(a) after;                                                                   \
     }
 SC_STEP(prei, ++, , --, )
 SC_STEP(pred, --, , ++, )
 #define SC_STEPPED(name, op, other)                                                                                 \
-    template <int I, class A> inline auto name(A &a)->typename on<int(kind<A>::v) == 3, decltype(a op)>::type {     \
-        SC_SITE(I);                                                                                                 \
+    template <int __sc_I, class __sc_A> inline auto name(__sc_A &a)->typename on<int(kind<__sc_A>::v) == 3, decltype(a op)>::type {     \
+        SC_SITE(__sc_I);                                                                                                 \
         return a other;                                                                                             \
     }                                                                                                               \
-    template <int I, class A>                                                                                       \
-    inline auto name(A &&a)->typename on<int(kind<A>::v) != 3, decltype(static_cast<A &&>(a) op)>::type {           \
-        return static_cast<A &&>(a) op;                                                                             \
+    template <int __sc_I, class __sc_A>                                                                                       \
+    inline auto name(__sc_A &&a)->typename on<int(kind<__sc_A>::v) != 3, decltype(static_cast<__sc_A &&>(a) op)>::type {           \
+        return static_cast<__sc_A &&>(a) op;                                                                             \
     }
 SC_STEPPED(posi, ++, --)
 SC_STEPPED(posd, --, ++)

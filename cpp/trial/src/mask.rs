@@ -5,7 +5,7 @@
 //! replacement keeps the byte length, so positions in the parse are positions in the source.
 
 use crate::lex::{closing, lex, Kind, Token};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
@@ -36,7 +36,7 @@ pub struct Macros {
 
 const SPECIFIERS: &[&str] = &[
     "constexpr", "inline", "static", "virtual", "explicit", "friend", "extern", "const", "volatile", "noexcept",
-    "consteval", "constinit", "thread_local", "_Thread_local", "register", "restrict", "__restrict", "__restrict__",
+    "consteval", "constinit", "_NOEXCEPT", "thread_local", "_Thread_local", "register", "restrict", "__restrict", "__restrict__",
     "__inline", "__inline__", "__forceinline", "_Noreturn", "mutable", "final", "override", "__extension__",
     "__cdecl", "__stdcall", "__fastcall", "__vectorcall", "__thiscall", "WINAPI", "export", "__host__", "__device__",
 ];
@@ -167,7 +167,7 @@ impl Macros {
         }
         let left = self.residue(definition.body.as_bytes());
         let words: Vec<&str> = left.iter().map(|(_, t)| t.as_str()).collect();
-        if words.is_empty() {
+        if words.is_empty() || (words[0] == "," && definition.params.is_none()) {
             return Class::Blank;
         }
         let opens = words.iter().filter(|w| **w == "{").count();
@@ -207,8 +207,8 @@ impl Macros {
     }
 
     /// Macros that stand for a word anywhere in one of their definitions, other macros followed
-    pub fn with_word(&self, word: &str) -> std::collections::HashSet<String> {
-        let mut found = std::collections::HashSet::from([word.to_string()]);
+    pub fn with_word(&self, word: &str) -> HashSet<String> {
+        let mut found = HashSet::from([word.to_string()]);
         for _ in 0..6 {
             let before = found.len();
             for (name, definitions) in &self.definitions {
@@ -297,6 +297,8 @@ impl Macros {
         }
         let kept = out.clone();
         types(&kept, &mut out);
+        let kept = out.clone();
+        comparisons(&kept, &mut out);
         frozen.sort_unstable();
         (out, frozen, fragile)
     }
@@ -505,7 +507,25 @@ fn types(src: &[u8], out: &mut [u8]) {
                         continue;
                     }
                 }
-                b"typename" => blank(out, token.start, token.end),
+                b"typename" => {
+                    // One word with the name it stands before, so that an expression starts at it
+                    let gap = tokens.get(i + 1).map_or(token.end, |t| t.start);
+                    let named = tokens.get(i + 1).is_some_and(|t| t.kind == Kind::Ident || src[t.start] == b':');
+                    if named && gap > token.end && src[token.end..gap].iter().all(|b| *b == b' ') {
+                        out[token.end..gap].fill(b'_');
+                    } else {
+                        blank(out, token.start, token.end);
+                    }
+                }
+                b"template" if text(i + 1) != b"<" && (i == 0 || !matches!(text(i - 1), b":" | b"." | b">")) => {
+                    // `template class Foo<int>;` has nothing to measure
+                    let from = if i > 0 && text(i - 1) == b"extern" { tokens[i - 1].start } else { token.start };
+                    if let Some(end) = (i..tokens.len()).find(|j| matches!(text(*j), b";" | b"{" | b"}")).filter(|j| text(*j) == b";") {
+                        blank(out, from, tokens[end].start);
+                        i = end;
+                        continue;
+                    }
+                }
                 b"template" if i > 0 && matches!(text(i - 1), b":" | b"." | b">") && text(i + 1) != b"<" => blank(out, token.start, token.end),
                 b"unsigned" | b"signed" | b"int" | b"char" | b"bool" | b"long" | b"short" | b"double" | b"float"
                     if text(i + 1) == b"(" && i > 0 && !matches!(text(i - 1), b"<" | b"operator" | b"const" | b"unsigned" | b"long")
@@ -573,6 +593,9 @@ fn types(src: &[u8], out: &mut [u8]) {
                 }
                 _ => {}
             }
+        } else if word == b"=" && text(i + 1) == b"{" && text(i + 2) == b"}" && matches!(text(i + 3), b")" | b",") {
+            // A default argument the grammar does not know
+            blank(out, token.start, tokens[i + 2].end);
         } else if word == b"[" && text(i + 1) == b"[" && tokens[i + 1].start == token.end {
             let inner = tokens.get(i + 2).is_some_and(|t| t.kind == Kind::Ident);
             if let Some(close) = closing(src, &tokens, i).filter(|_| inner) {
@@ -584,5 +607,65 @@ fn types(src: &[u8], out: &mut [u8]) {
             }
         }
         i += 1;
+    }
+}
+
+const NOT_TYPES: &[&[u8]] = &[
+    b"return", b"else", b"case", b"goto", b"new", b"delete", b"throw", b"class", b"struct", b"enum", b"union", b"namespace", b"using",
+    b"typename", b"operator", b"template", b"co_return", b"co_yield", b"co_await", b"sizeof", b"do", b"and", b"or", b"not",
+];
+
+/// `a < b && c > d` reads as well as the template `a<b && c>` followed by `d`, and a grammar
+/// cannot tell. When names or what follows show a comparison, its `>` becomes a second `<` in
+/// the text to parse, which reads only one way.
+fn comparisons(src: &[u8], out: &mut [u8]) {
+    let tokens: Vec<Token> = lex(src, true).into_iter().filter(|t| !matches!(t.kind, Kind::Comment | Kind::Directive)).collect();
+    let text = |i: usize| tokens.get(i).map_or(&b""[..], |t| &src[t.start..t.end]);
+    let mut templates: HashSet<&[u8]> = HashSet::new();
+    let mut variables: HashSet<&[u8]> = HashSet::new();
+    for i in 0..tokens.len() {
+        if text(i) == b"template" && text(i + 1) == b"<" {
+            let Some(close) = closing_angle(src, &tokens, i + 1) else { continue };
+            let end = (close + 1..tokens.len()).find(|j| matches!(text(*j), b"(" | b";" | b"{" | b"=")).unwrap_or(tokens.len());
+            templates.extend((close + 1..end).filter(|j| tokens[*j].kind == Kind::Ident).map(text));
+        } else if tokens[i].kind == Kind::Ident && i > 0 && matches!(text(i + 1), b"=" | b";" | b"," | b")" | b"[") {
+            let before = text(i - 1);
+            if matches!(before, b"*" | b"&" | b">") || (tokens[i - 1].kind == Kind::Ident && !NOT_TYPES.contains(&before)) {
+                variables.insert(text(i));
+            }
+        }
+    }
+    for i in 0..tokens.len() {
+        if tokens[i].kind != Kind::Ident || text(i + 1) != b"<" || matches!(text(i), b"template" | b"operator") {
+            continue;
+        }
+        let (open, after) = (tokens[i + 1], src.get(tokens[i + 1].end).copied().unwrap_or(0));
+        if matches!(after, b'=' | b'<') || src[open.start - 1] == b'<' {
+            continue;
+        }
+        let Some(close) = closing_angle(src, &tokens, i + 1) else { continue };
+        if matches!(src.get(tokens[close].end), Some(b'=' | b'>')) {
+            continue;
+        }
+        // `&&` or `||` between the two, outside of brackets
+        let (mut depth, mut logical) = (0i64, false);
+        for j in i + 2..close {
+            match text(j) {
+                b"(" | b"[" | b"{" => depth += 1,
+                b")" | b"]" | b"}" => depth -= 1,
+                b"&" | b"|" if depth == 0 && text(j) == text(j + 1) && tokens[j].end == tokens[j + 1].start => logical = true,
+                _ => {}
+            }
+        }
+        if !logical || templates.contains(text(i)) {
+            continue;
+        }
+        let name = text(i);
+        let member = i > 0 && (text(i - 1) == b"." || (text(i - 1) == b">" && i > 1 && text(i - 2) == b"-"));
+        let next = tokens.get(close + 1);
+        let operand = next.is_some_and(|t| matches!(t.kind, Kind::Number | Kind::Str | Kind::Char)) || matches!(text(close + 1), b"-" | b"+" | b"!" | b"~");
+        if member || operand || text(close - 1) == name || variables.contains(name) {
+            out[tokens[close].start] = b'<';
+        }
     }
 }

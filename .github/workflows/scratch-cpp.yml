@@ -17,18 +17,44 @@ jobs:
     timeout-minutes: 5
     outputs:
       jobs: ${{ steps.plan.outputs.jobs }}
+      survey: ${{ steps.plan.outputs.survey }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
           sparse-checkout: cpp
       - id: plan
-        run: echo "jobs=$(jq -c .jobs cpp/plan.json)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "jobs=$(jq -c .jobs cpp/plan.json)" >> "$GITHUB_OUTPUT"
+          echo "survey=$(jq -r '.survey // false' cpp/plan.json)" >> "$GITHUB_OUTPUT"
+
+  # How much of other projects' source the masked parse loses. Reads only
+  survey:
+    needs: plan
+    if: ${{ needs.plan.outputs.survey == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: cpp
+      - run: cargo build --release --manifest-path cpp/trial/Cargo.toml
+      - name: Clone and parse
+        run: |
+          mkdir -p "$RUNNER_TEMP/survey" out && root="$PWD" && cd "$RUNNER_TEMP/survey"
+          xargs -P 8 -I{} sh -c 'mkdir -p "$(dirname {})" && git clone -q --depth 1 "https://github.com/{}.git" "{}" || echo "no {}"' < "$root/cpp/survey.txt"
+          xargs "$root/cpp/trial/target/release/cpp-trial" survey < "$root/cpp/survey.txt" | tee "$root/out/survey.tsv"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: survey
+          path: out
+          retention-days: 7
 
   bench:
     needs: plan
     if: ${{ needs.plan.outputs.jobs != '[]' }}
-    name: ${{ matrix.job.project }} ${{ matrix.job.args }}
+    name: ${{ matrix.job.name }}
     runs-on: ubuntu-26.04
     timeout-minutes: 300
     strategy:
@@ -67,10 +93,14 @@ jobs:
       - name: Build the prototype
         run: cargo build --release --manifest-path cpp/trial/Cargo.toml
       - name: Run
-        run: python3 -u cpp/bench.py ${{ matrix.job.project }} out ${{ matrix.job.args }}
+        env:
+          FILTER: ${{ matrix.job.filter }}
+        run: |
+          if [ -n "$FILTER" ]; then export GTEST_FILTER="$FILTER"; fi
+          python3 -u cpp/bench.py ${{ matrix.job.project }} out ${{ matrix.job.args }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: ${{ matrix.job.project }}
+          name: ${{ matrix.job.name }}
           path: out
           retention-days: 7

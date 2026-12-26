@@ -82,8 +82,14 @@ fn repair(state: &Path, command: &mut Command, source: &str, first: std::process
         }
     }
     let _ = std::io::stderr().write_all(&output.stderr);
-    let _ = std::fs::OpenOptions::new().create(true).append(true).open(state.join("failed.log")).and_then(|mut f| writeln!(f, "{source}"));
-    output.status.code().unwrap_or(1)
+    // The last resort: the original file, unmeasured
+    let (work, original) = (project.config.work.to_string_lossy().to_string(), project.config.original.to_string_lossy().to_string());
+    let mut plain = Command::new(command.get_program());
+    plain.args(command.get_args().map(|a| a.to_string_lossy().replace(&work, &original)));
+    let saved = plain.stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    let word = if saved { "compiled as it was" } else { "failed" };
+    let _ = std::fs::OpenOptions::new().create(true).append(true).open(state.join("failed.log")).and_then(|mut f| writeln!(f, "{word}: {source}"));
+    if saved { 0 } else { output.status.code().unwrap_or(1) }
 }
 
 fn log(state: &Path, source: &str, round: usize, text: &str, blamed: &HashSet<u32>) {

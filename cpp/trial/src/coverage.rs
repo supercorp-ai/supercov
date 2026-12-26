@@ -1,6 +1,6 @@
 //! Lines, branches, conditions and MC/DC from the probes, in all and per test.
 
-use crate::drive::{baseline, build, compiled, Options};
+use crate::drive::{baseline, build, compiled, owner, Options};
 use crate::evidence::Kind;
 use crate::rewrite::{Cover, Decision, Mode};
 use serde::Serialize;
@@ -68,13 +68,16 @@ pub fn run(options: &Options) -> Result<serde_json::Value, String> {
     let processes = baseline(options, &mut built)?;
     let started = Instant::now();
     let mut hits: HashSet<u32> = HashSet::new();
-    let mut tests: BTreeMap<String, HashSet<u32>> = BTreeMap::new();
+    // By program, then by test, or by suite for what ran outside the tests
+    let mut tests: BTreeMap<(String, bool, String), (u32, HashSet<u32>, u64)> = BTreeMap::new();
     for process in &processes {
+        let program = owner(&built.tests, process).map_or(String::new(), |t| built.tests[t].name.clone());
         for record in &process.records {
             hits.extend(&record.hits);
-            if record.kind == Kind::Test {
-                tests.entry(record.name.clone()).or_default().extend(&record.hits);
-            }
+            let entry = tests.entry((program.clone(), record.kind == Kind::Test, record.name.clone())).or_default();
+            entry.0 = process.framework;
+            entry.1.extend(&record.hits);
+            entry.2 += record.wall;
         }
     }
     let compiled = compiled(&built);
@@ -138,7 +141,7 @@ pub fn run(options: &Options) -> Result<serde_json::Value, String> {
         }
     }
     // Which lines each test ran
-    let mut per_test: BTreeMap<&String, BTreeMap<&String, Vec<usize>>> = BTreeMap::new();
+    let mut per_test = Vec::new();
     let mut at: HashMap<u32, Vec<(&String, usize)>> = HashMap::new();
     for (path, of) in &lines {
         for (line, cover) in of {
@@ -147,15 +150,16 @@ pub fn run(options: &Options) -> Result<serde_json::Value, String> {
             }
         }
     }
-    for (name, reached) in &tests {
-        let entry = per_test.entry(name).or_default();
+    for ((program, is_test, name), (framework, reached, wall)) in &tests {
+        let mut by: BTreeMap<&String, Vec<usize>> = BTreeMap::new();
         for (path, line) in reached.iter().filter_map(|h| at.get(h)).flatten() {
-            entry.entry(path).or_default().push(*line);
+            by.entry(path).or_default().push(*line);
         }
-        for lines in entry.values_mut() {
+        for lines in by.values_mut() {
             lines.sort_unstable();
             lines.dedup();
         }
+        per_test.push(serde_json::json!({"program": program, "test": is_test, "name": name, "framework": framework, "ms": *wall as f64 / 1e6, "lines": by}));
     }
     std::fs::write(options.out.join("coverage.json"), serde_json::to_vec(&files).unwrap()).unwrap();
     std::fs::write(options.out.join("tests.json"), serde_json::to_vec(&per_test).unwrap()).unwrap();
@@ -163,7 +167,7 @@ pub fn run(options: &Options) -> Result<serde_json::Value, String> {
     built.times.push(("report".into(), took));
     let sum: f64 = built.times.iter().map(|t| t.1).sum();
     Ok(serde_json::json!({
-        "times": built.times, "total": sum, "coverage": total, "tests": tests.len(), "dropped": built.dropped.len(), "not_measured": lost, "left_out_by_the_preprocessor": excluded,
+        "times": built.times, "total": sum, "coverage": total, "tests": tests.keys().filter(|t| t.1).count(), "dropped": built.dropped.len(), "not_measured": lost, "left_out_by_the_preprocessor": excluded,
         "parse_errors": built.state.files.iter().map(|f| f.plan.parse_errors).sum::<usize>(), "probes": built.state.hits,
     }))
 }

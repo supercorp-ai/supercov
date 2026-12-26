@@ -95,6 +95,10 @@ pub struct File<'a> {
     /// Where one of them stands inside a statement
     fragile: Vec<usize>,
     region: Option<u32>,
+    /// The `constexpr` body whose returns take their probe into their expression
+    lone: Option<usize>,
+    /// Probes at the top of that body
+    entries: Cover,
     constexpr_macros: HashSet<String>,
     tree: Tree,
     cpp: bool,
@@ -120,6 +124,9 @@ const SKIP: &[&str] = &[
     "parameter_list", "generic_expression", "fold_expression", "string_literal", "raw_string_literal", "comment", "type_descriptor",
     "import_declaration", "module_declaration", "ERROR",
 ];
+
+/// Nothing to run
+const TYPES: &[&str] = &["static_assert_declaration", "using_declaration", "alias_declaration", "type_definition", "friend_declaration", "preproc_call"];
 
 /// Copied as they stand: a space inside would change them
 const WHOLE: &[&str] = &["char_literal", "string_literal", "raw_string_literal", "user_defined_literal", "number_literal", "operator_name"];
@@ -157,7 +164,7 @@ impl<'a> File<'a> {
         };
         let branches = directives.iter().filter(conditional).map(|d| d.0).collect();
         let mut file = File {
-            src, masked, frozen, directives, branches, fragile, region: None, constexpr_macros: macros.with_word("constexpr"), tree: tree.clone(), cpp, mode,
+            src, masked, frozen, directives, branches, fragile, region: None, lone: None, entries: vec![], constexpr_macros: macros.with_word("constexpr"), tree: tree.clone(), cpp, mode,
             first_hit, first_mutant, next_hit: first_hit, next_mutant: first_mutant, guard: false, plan: Plan::default(),
             sites: HashMap::new(), decided: HashMap::new(), before: HashMap::new(), after: HashMap::new(),
         };
@@ -338,7 +345,8 @@ impl<'a> File<'a> {
         if node.has_error() || self.crosses(node.start_byte(), node.end_byte()) {
             return;
         }
-        let op = self.text(operator).to_string();
+        // The text to parse may hold another operator here, see `comparisons`
+        let op = String::from_utf8_lossy(&self.src[operator.byte_range()]).to_string();
         let (op, mutators): (&'static str, &[&str]) = match (node.kind(), op.as_str()) {
             ("binary_expression", "+") => ("add", &["cxx_add_to_sub"]),
             ("binary_expression", "-") => ("sub", &["cxx_sub_to_add"]),
@@ -475,40 +483,35 @@ impl<'a> File<'a> {
         if constexpr && statements.is_empty() {
             return;
         }
-        if constexpr && statements.len() == 1 && statements[0].kind() == "return_statement" {
-            // Before C++14 a constexpr function holds one return statement and nothing else
-            let statement = statements[0];
-            let value = statement.named_child(0);
-            let Some(value) = value.filter(|v| v.kind() != "initializer_list" && v.kind() != "identifier" && !v.has_error()) else { return };
-            let before = self.plan.decisions.len();
-            self.expressions(statement);
-            let cover = if value.kind() == "conditional_expression" && self.plan.decisions.len() > before {
-                self.outcome(before, None)
-            } else if self.decided.contains_key(&value.id()) {
-                self.outcome(before, None)
-            } else {
-                let hit = self.hit();
-                self.put_before(value, format!("(SC_XK({hit}),"), hit);
-                self.put_after(value, ")".to_string(), hit);
-                vec![hit]
-            };
-            self.statement(statement, &cover);
-            self.plan.functions.push(Statement { line: place.row + 1, column: place.column + 1, cover, region: self.region });
+        if constexpr {
+            // Before C++14 such a function holds one return statement and nothing else
+            self.lone = Some(body.id());
+            self.entries.clear();
+            self.block(&statements, vec![]);
+            self.lone = None;
+            let cover = std::mem::take(&mut self.entries);
+            if !cover.is_empty() {
+                self.plan.functions.push(Statement { line: place.row + 1, column: place.column + 1, cover, region: self.region });
+            }
             return;
         }
         let hit = self.hit();
         if let Some(open) = body.child(0) {
             self.put_after(open, self.probe(hit), hit);
         }
-        if self.fragile.iter().any(|f| (body.start_byte()..body.end_byte()).contains(f)) {
-            // `if (x)` and then `#if`: a statement put in would become the body
-            self.plan.functions.push(Statement { line: place.row + 1, column: place.column + 1, cover: vec![hit], region: self.region });
-            self.unmeasured(body);
-            self.expressions_in(body);
-            return;
-        }
         self.plan.functions.push(Statement { line: place.row + 1, column: place.column + 1, cover: vec![hit], region: self.region });
         self.block(&statements, vec![hit]);
+    }
+
+    /// `if (x)` and then `#if`: a statement put in would become the body
+    fn split(&self, node: Node) -> bool {
+        fn held(node: Node, at: usize) -> bool {
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            children.into_iter().any(|c| (c.start_byte()..c.end_byte()).contains(&at) && (c.kind() == "compound_statement" || held(c, at)))
+        }
+        let from = self.fragile.partition_point(|f| *f < node.start_byte());
+        self.fragile[from..].iter().take_while(|f| **f < node.end_byte()).any(|f| !held(node, *f))
     }
 
     fn unmeasured(&mut self, node: Node) {
@@ -563,15 +566,43 @@ impl<'a> File<'a> {
         let mut last = statements.first().and_then(|s| s.prev_sibling()).map_or(usize::MAX, |s| s.end_byte());
         for statement in statements {
             let next = self.branches.partition_point(|b| *b < last);
-            let branched = self.branches.get(next).is_some_and(|b| *b < statement.start_byte());
+            let mut branched = self.branches.get(next).is_some_and(|b| *b < statement.start_byte());
+            if TYPES.contains(&statement.kind()) {
+                continue;
+            }
             last = statement.end_byte();
+            let lone = self.lone.is_some() && statement.parent().map(|p| p.id()) == self.lone;
+            if lone && (branched || now.is_empty()) {
+                let hit = self.hit();
+                self.entries.push(hit);
+                let probe = if branched { format!("SC_XC({hit})") } else { format!("SC_XK({hit})") };
+                self.region = if branched { Some(hit) } else { self.region };
+                branched = false;
+                now = vec![hit];
+                if statement.kind() == "return_statement" {
+                    let value = statement.named_child(0).filter(|v| !matches!(v.kind(), "initializer_list" | "identifier" | "comment") && !v.has_error());
+                    match value {
+                        Some(value) => {
+                            self.put_before(value, format!("({probe},"), hit);
+                            self.put_after(value, ")".to_string(), hit);
+                        }
+                        None => {
+                            // Nothing may stand here: not measured
+                            self.entries.pop();
+                            now = vec![];
+                        }
+                    }
+                } else {
+                    self.put_before(*statement, format!("{probe};"), hit);
+                }
+            }
             if branched {
                 // The preprocessor may leave this out: its own probe, with a mark that it was compiled
                 let hit = self.hit();
                 self.put_before(*statement, format!("SC_XC({hit});"), hit);
                 self.region = Some(hit);
                 now = vec![hit];
-            } else if now.is_empty() || now.len() > 6 {
+            } else if !lone && (now.is_empty() || now.len() > 6) {
                 let hit = self.hit();
                 self.put_before(*statement, self.probe(hit), hit);
                 now = vec![hit];
@@ -618,6 +649,11 @@ impl<'a> File<'a> {
     }
 
     fn one(&mut self, node: Node, reached: Cover) -> Cover {
+        if node.kind() != "compound_statement" && self.split(node) {
+            self.statement(node, &reached);
+            self.unmeasured(node);
+            return vec![];
+        }
         match node.kind() {
             "compound_statement" => {
                 let mut cursor = node.walk();
@@ -1047,6 +1083,20 @@ struct Writer<'f, 'a> {
     copy: bool,
 }
 
+/// Where the compiler may evaluate a condition itself, the way through is a number that a call
+/// records. Clang decides whether to run both sides of a `?:` as if in a constant expression,
+/// where a guarded store is nothing, and then runs both stores.
+const WAY: &str = " ::__sc::way(";
+
+fn ending(hit: u32, outcome: bool, guard: bool) -> String {
+    match (guard, outcome) {
+        (true, true) => format!("{hit}"),
+        (true, false) => format!("~{hit}"),
+        (false, true) => format!("SC_T({hit})"),
+        (false, false) => format!("SC_F({hit})"),
+    }
+}
+
 impl<'f, 'a> Writer<'f, 'a> {
     fn raw(&mut self, start: usize, end: usize) {
         if start >= end {
@@ -1073,10 +1123,12 @@ impl<'f, 'a> Writer<'f, 'a> {
     }
 
     fn node(&mut self, node: Node) {
-        if WHOLE.contains(&node.kind()) {
-            return self.raw(node.start_byte(), node.end_byte());
-        }
         self.extra(self.file.before.get(&node.id()));
+        if WHOLE.contains(&node.kind()) {
+            self.raw(node.start_byte(), node.end_byte());
+            self.extra(self.file.after.get(&node.id()));
+            return;
+        }
         if let Some(way) = self.file.decided.get(&node.id()) {
             let hits = &self.file.plan.decisions[way.decision];
             let first = hits.conditions.iter().flat_map(|c| c.yes.iter().chain(&c.no)).min().copied().unwrap_or(0);
@@ -1124,10 +1176,11 @@ impl<'f, 'a> Writer<'f, 'a> {
             let mut at = node.start_byte();
             for (leaf, condition) in leaves.iter().zip(&decision.conditions) {
                 self.raw(at, leaf.start_byte());
+                self.text.push_str(if way.guard { WAY } else { "" });
                 self.text.push_str("((");
                 self.inner(*leaf);
-                let k = if way.guard { "K" } else { "" };
-                self.text.push_str(&format!(")?SC_T{k}({}):SC_F{k}({}))", condition.yes[0], condition.no[0]));
+                self.text.push_str(&format!(")?{}:{})", ending(condition.yes[0], true, way.guard), ending(condition.no[0], false, way.guard)));
+                self.text.push_str(if way.guard { ")" } else { "" });
                 at = leaf.end_byte();
             }
             self.raw(at, node.end_byte());
@@ -1137,10 +1190,12 @@ impl<'f, 'a> Writer<'f, 'a> {
             formula.uses(&mut uses, &mut |_, _| {});
             let mut at = node.start_byte();
             let mut paths = decision.paths.iter();
+            self.text.push_str(if way.guard { WAY } else { "" });
             self.way(&formula, &leaves, &mut uses, &mut at, copy, &mut |w, outcome| {
                 let hit = paths.next().expect("as many ways as planned").0;
-                w.text.push_str(&format!("{}{}({hit})", if outcome { "SC_T" } else { "SC_F" }, if way.guard { "K" } else { "" }));
+                w.text.push_str(&ending(hit, outcome, way.guard));
             });
+            self.text.push_str(if way.guard { ")" } else { "" });
             self.copy = copy;
             // Lines after the last condition, closing parentheses mostly
             self.lines(at, node.end_byte());

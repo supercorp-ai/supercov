@@ -118,10 +118,12 @@ impl Project {
     }
 
     pub fn is_cpp(&self, path: &Path) -> bool {
-        // A header of a project with no C++ product file is C
+        let kind = |p: &PathBuf| p.extension().and_then(|e| e.to_str()).map(|e| if matches!(e, "c" | "h") { e.to_string() } else { "cpp".into() });
+        let has = |files: &[PathBuf], wanted: &str| files.iter().any(|p| kind(p).as_deref() == Some(wanted));
         match path.extension().and_then(|e| e.to_str()) {
             Some("c") => false,
-            Some("h") => self.product.iter().any(|p| !matches!(p.extension().and_then(|e| e.to_str()), Some("c" | "h"))),
+            // A header is C where the product is; headers alone go by the code that uses them
+            Some("h") => has(&self.product, "cpp") || !has(&self.product, "c") && has(&self.others, "cpp"),
             _ => true,
         }
     }

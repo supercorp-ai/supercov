@@ -70,3 +70,72 @@ pub fn show(arguments: &[String]) {
         file.plan.parse_errors, source.len(), text.len()
     );
 }
+
+struct Loss {
+    files: usize,
+    bytes: usize,
+    lost: usize,
+    functions: usize,
+    broken: usize,
+}
+
+fn functions(node: Node, loss: &mut Loss) {
+    if node.is_error() {
+        loss.lost += node.end_byte() - node.start_byte();
+        return;
+    }
+    if node.kind() == "function_definition" {
+        loss.functions += 1;
+        if node.has_error() {
+            loss.broken += 1;
+            let mut found = vec![];
+            errors(node, &mut found);
+            loss.lost += found.iter().map(|x| x.3 - x.2).sum::<usize>();
+        }
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        functions(child, loss);
+    }
+}
+
+/// survey <directory>...: how much of other projects parses, with and without the masking
+pub fn survey(arguments: &[String]) {
+    for directory in arguments {
+        let root = std::path::Path::new(directory);
+        let files: Vec<_> = crate::project::list(root, &[]).into_iter().filter(|f| crate::project::is_source(f)).collect();
+        let sources: Vec<(String, Vec<u8>)> = files
+            .iter()
+            .map(|f| (f.to_string_lossy().to_string(), std::fs::read(root.join(f)).unwrap_or_default()))
+            .filter(|(_, s)| s.len() < 4_000_000 && std::str::from_utf8(s).is_ok())
+            .collect();
+        let has_cpp = sources.iter().any(|(n, _)| !n.ends_with(".c") && !n.ends_with(".h") && !n.ends_with(".inc"));
+        let mut macros = Macros::default();
+        for (_, source) in &sources {
+            macros.collect(source);
+        }
+        macros.classify();
+        let mut line = format!("{directory}");
+        for masked in [false, true] {
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let losses = crate::project::parallel(sources.len(), workers, |i| {
+                let (name, source) = &sources[i];
+                let text = if masked { macros.mask(source).0 } else { source.clone() };
+                let mut parser = Parser::new();
+                let language = if name.ends_with(".c") || (!has_cpp && name.ends_with(".h")) { tree_sitter_c::LANGUAGE } else { tree_sitter_cpp::LANGUAGE };
+                parser.set_language(&language.into()).unwrap();
+                let tree = parser.parse(&text, None).unwrap();
+                let mut loss = Loss { files: 1, bytes: source.len(), lost: 0, functions: 0, broken: 0 };
+                functions(tree.root_node(), &mut loss);
+                loss
+            });
+            let sum = |f: fn(&Loss) -> usize| losses.iter().map(f).sum::<usize>();
+            if !masked {
+                line += &format!("\t{}\t{}", sum(|l| l.files), sum(|l| l.bytes));
+            }
+            line += &format!("\t{}\t{}\t{}", sum(|l| l.functions), sum(|l| l.broken), sum(|l| l.lost));
+        }
+        println!("{line}");
+    }
+}

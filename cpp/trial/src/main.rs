@@ -7,6 +7,7 @@ mod mask;
 mod parse;
 mod project;
 mod rewrite;
+mod yard;
 
 use std::path::PathBuf;
 
@@ -44,6 +45,7 @@ fn main() {
         "cc" => std::process::exit(launcher::run(&PathBuf::from(&rest[0]), &rest[1..])),
         "parse" => return parse::check(rest),
         "rewrite" => return parse::show(rest),
+        "survey" => return parse::survey(rest),
         "coverage" => coverage::run(&options(rest)),
         "mutants" => drive::mutants(&options(rest)),
         other => panic!("unknown command {other}"),

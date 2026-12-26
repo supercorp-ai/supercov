@@ -1,28 +1,71 @@
 {
+  "survey": true,
   "jobs": [
     {
       "project": "cJSON",
-      "args": "cov,mutants rounds=1 variants=llvm-mcdc+supercov+supercov-gcc compilers=clang+gcc"
+      "name": "cJSON-coverage",
+      "args": "cov,credit rounds=7 tests=24"
     },
     {
       "project": "yaml-cpp",
-      "args": "cov,mutants rounds=1 variants=llvm-mcdc+supercov+supercov-gcc compilers=clang+gcc"
+      "name": "yaml-cpp-coverage",
+      "args": "cov,credit rounds=5 tests=24"
     },
     {
       "project": "fmt",
-      "args": "cov,mutants rounds=1 variants=llvm-mcdc+supercov+supercov-gcc compilers=clang+gcc"
+      "name": "fmt-coverage",
+      "args": "cov,credit rounds=5 tests=24"
     },
     {
       "project": "CLI11",
-      "args": "cov,mutants rounds=1 variants=llvm-mcdc+supercov+supercov-gcc compilers=clang+gcc"
+      "name": "CLI11-coverage",
+      "args": "cov,credit rounds=4 tests=24"
     },
     {
       "project": "leveldb",
-      "args": "cov,mutants rounds=1 variants=llvm-mcdc+supercov+supercov-gcc compilers=clang+gcc"
+      "name": "leveldb-coverage",
+      "args": "cov,credit rounds=4 tests=24"
     },
     {
       "project": "json",
-      "args": "cov,mutants rounds=1 variants=llvm-mcdc+supercov+supercov-gcc compilers=clang+gcc"
+      "name": "json-coverage",
+      "args": "cov,credit rounds=3 tests=24"
+    },
+    {
+      "project": "cJSON",
+      "name": "cJSON-mutants",
+      "args": "mutants,mull,mull-full repeat=5 compilers=clang+gcc"
+    },
+    {
+      "project": "yaml-cpp",
+      "name": "yaml-cpp-mutants",
+      "args": "mutants,mull,mull-full repeat=4 compilers=clang+gcc"
+    },
+    {
+      "project": "fmt",
+      "name": "fmt-mutants",
+      "args": "mutants,mull,mull-full repeat=4 compilers=clang+gcc"
+    },
+    {
+      "project": "CLI11",
+      "name": "CLI11-mutants",
+      "args": "mutants,mull,mull-full repeat=4 compilers=clang+gcc"
+    },
+    {
+      "project": "leveldb",
+      "name": "leveldb-mutants",
+      "args": "warm,mutants,mull repeat=1 compilers=clang+gcc apart=1 budget=14000",
+      "filter": "-DBTest.MultiThreaded:AutoCompactTest.*:DBTest.Randomized:Harness.Randomized*:DBTest.GetEncountersEmptyLevel:DBTest.SparseMerge:DBTest.L0_CompactionBug*:DBTest.NonWritableFileSystem:DBTest.RepeatedWritesToSameKey:DBTest.ApproximateSizes*:DBTest.HiddenValuesAreRemoved:DBTest.Fflush_Issue474:SkipTest.Concurrent*"
+    },
+    {
+      "project": "leveldb",
+      "name": "leveldb-all-tests",
+      "args": "warm,mutants repeat=3 compilers=clang"
+    },
+    {
+      "project": "json",
+      "name": "json-mutants",
+      "args": "warm,mutants,mull repeat=1 compilers=clang budget=12600"
     }
   ]
 }

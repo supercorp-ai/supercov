@@ -3,6 +3,7 @@
 use crate::evidence::{self, Kind, Process};
 use crate::project::{copy, is_unit, list, parallel, Config, Project, State};
 use crate::rewrite::Mode;
+use crate::yard::Yard;
 use object::{Object, ObjectSection};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -10,7 +11,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default)]
@@ -193,6 +194,13 @@ fn same(path: &str, directory: &Path, other: &str) -> bool {
     path == other || resolve(path).is_some_and(|a| Some(a) == resolve(other))
 }
 
+/// Which of ctest's tests a process belongs to
+pub fn owner(tests: &[Test], process: &Process) -> Option<usize> {
+    let name = process.arguments.first()?;
+    let program = |t: &Test| same(&t.command[0], &t.directory, name);
+    tests.iter().position(|t| t.command[1..] == process.arguments[1..] && program(t)).or_else(|| tests.iter().position(program))
+}
+
 fn programs(built: &Built, processes: &[Process]) -> (Vec<Program>, usize) {
     let mut out: Vec<Program> = built
         .tests
@@ -201,12 +209,10 @@ fn programs(built: &Built, processes: &[Process]) -> (Vec<Program>, usize) {
         .collect();
     let mut unknown = 0;
     for process in processes {
-        let Some(name) = process.arguments.first() else { continue };
-        let exact = out.iter().position(|p| {
-            p.test.command[1..] == process.arguments[1..] && same(&p.test.command[0], &p.test.directory, name)
-        });
-        let position = exact.or_else(|| out.iter().position(|p| same(&p.test.command[0], &p.test.directory, name)));
-        let Some(position) = position else {
+        if process.arguments.is_empty() {
+            continue;
+        }
+        let Some(position) = owner(&built.tests, process) else {
             // A program that some test started: any test may depend on it
             unknown += 1;
             for program in &mut out {
@@ -334,8 +340,23 @@ fn arguments(program: &Program, cases: Option<&[usize]>) -> (Vec<String>, Option
     (rest, None)
 }
 
-fn execute(program: &Program, cases: Option<&[usize]>, mutant: Option<u32>, watch: &Watch) -> (Ended, f64) {
-    let started = Instant::now();
+thread_local! {
+    static YARD: std::cell::RefCell<Option<Yard>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs a program in the worker's own copy of its directory, or in the real one
+fn execute(program: &Program, cases: Option<&[usize]>, mutant: Option<u32>, watch: &Watch, yards: &Path, real: bool) -> Ended {
+    static WORKERS: AtomicUsize = AtomicUsize::new(0);
+    YARD.with_borrow_mut(|yard| {
+        let yard = yard.get_or_insert_with(|| Yard::new(yards.join(WORKERS.fetch_add(1, Ordering::Relaxed).to_string())));
+        let directory = if real { program.test.directory.clone() } else { yard.enter(&program.test.directory) };
+        let ended = start(program, cases, mutant, watch, &directory, &yard.temporary());
+        yard.restore(&program.test.directory);
+        ended
+    })
+}
+
+fn start(program: &Program, cases: Option<&[usize]>, mutant: Option<u32>, watch: &Watch, directory: &Path, temporary: &Path) -> Ended {
     let (rest, extra) = arguments(program, cases);
     let (wall, cpu) = match cases {
         Some(c) => (c.iter().map(|c| program.cases[*c].wall).sum::<f64>() + program.start, c.iter().map(|c| program.cases[*c].cpu).sum::<f64>() + program.start),
@@ -344,7 +365,8 @@ fn execute(program: &Program, cases: Option<&[usize]>, mutant: Option<u32>, watc
     // Mull's rule, ten times the plain run and 30 ms at least, in CPU time: other work on the machine does not count
     let limit = (cpu * 10.0).max(0.03);
     let mut command = Command::new(&program.test.command[0]);
-    command.args(rest).current_dir(&program.test.directory).envs(program.test.environment.iter().cloned()).envs(extra);
+    command.args(rest).current_dir(directory).envs(["TMPDIR", "TEST_TMPDIR", "TEMP", "TMP"].map(|n| (n, temporary)));
+    command.envs(program.test.environment.iter().cloned()).envs(extra);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     command.env("SC_MUTANT", mutant.unwrap_or(u32::MAX >> 1).to_string());
     unsafe {
@@ -366,7 +388,7 @@ fn execute(program: &Program, cases: Option<&[usize]>, mutant: Option<u32>, watc
             Ok(())
         });
     }
-    let Ok(child) = command.spawn() else { return (Ended::Failed, 0.0) };
+    let Ok(child) = command.spawn() else { return Ended::Failed };
     let pid = child.id() as i32;
     watch.running.lock().unwrap().insert(pid, Instant::now() + Duration::from_secs_f64((wall * 10.0).max(limit * 4.0).max(0.3)));
     let mut status = 0;
@@ -378,15 +400,83 @@ fn execute(program: &Program, cases: Option<&[usize]>, mutant: Option<u32>, watc
         libc::waitpid(pid, &mut status, 0);
     }
     std::mem::forget(child);
-    let took = started.elapsed().as_secs_f64();
-    let ended = if libc::WIFSIGNALED(status) && matches!(libc::WTERMSIG(status), libc::SIGPROF | libc::SIGKILL) {
+    if libc::WIFSIGNALED(status) && matches!(libc::WTERMSIG(status), libc::SIGPROF | libc::SIGKILL) {
         Ended::TimedOut
     } else if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
         Ended::Passed
     } else {
         Ended::Failed
-    };
-    (ended, took)
+    }
+}
+
+fn program_name(program: &Program) -> String {
+    program.test.name.clone()
+}
+
+/// Runs mutants and says whether a failure is the mutant's doing
+struct Judge<'a> {
+    programs: &'a [Program],
+    watch: &'a Watch,
+    yards: &'a Path,
+    /// Whether these tests pass with no mutant, by program and tests; no tests stands for all
+    controls: Mutex<HashMap<(usize, Vec<usize>, bool), bool>>,
+    locks: Vec<RwLock<()>>,
+    /// Programs that only pass with no other copy of them running, in their real directory
+    alone: Vec<std::sync::atomic::AtomicBool>,
+    runs: AtomicUsize,
+    controlled: AtomicUsize,
+    unstable: AtomicUsize,
+}
+
+impl Judge<'_> {
+    fn execute(&self, p: usize, cases: Option<&[usize]>, mutant: Option<u32>, alone: bool) -> Ended {
+        let program = &self.programs[p];
+        if alone {
+            let _held = self.locks[p].write().unwrap();
+            return execute(program, cases, mutant, self.watch, self.yards, true);
+        }
+        let _held = self.locks[p].read().unwrap();
+        execute(program, cases, mutant, self.watch, self.yards, false)
+    }
+
+    fn sound(&self, p: usize, cases: Option<&[usize]>, alone: bool) -> bool {
+        let key = (p, cases.map_or(vec![], |c| c.to_vec()), alone);
+        if let Some(known) = self.controls.lock().unwrap().get(&key).copied() {
+            return known;
+        }
+        self.controlled.fetch_add(1, Ordering::Relaxed);
+        let sound = self.execute(p, cases, None, alone) == Ended::Passed;
+        self.controls.lock().unwrap().insert(key, sound);
+        sound
+    }
+
+    /// How the tests end with the mutant, and whether the program had to run alone
+    fn run(&self, p: usize, cases: Option<&[usize]>, mutant: u32) -> (Ended, bool) {
+        let mut alone = self.alone[p].load(Ordering::Relaxed);
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        let ended = self.execute(p, cases, Some(mutant), alone);
+        if ended == Ended::Passed || self.sound(p, cases, alone) {
+            return (ended, alone);
+        }
+        self.unstable.fetch_add(1, Ordering::Relaxed);
+        // Tests that lean on others fail by themselves: then the whole program can tell
+        if cases.is_some() {
+            let ended = self.execute(p, None, Some(mutant), alone);
+            if ended == Ended::Passed || self.sound(p, None, alone) {
+                return (ended, alone);
+            }
+        }
+        if !alone {
+            self.alone[p].store(true, Ordering::Relaxed);
+            alone = true;
+            let ended = self.execute(p, None, Some(mutant), alone);
+            if ended == Ended::Passed || self.sound(p, None, alone) {
+                return (ended, alone);
+            }
+        }
+        // Fails without a mutant as well: it shows nothing
+        (Ended::Passed, alone)
+    }
 }
 
 pub fn mutants(options: &Options) -> Result<serde_json::Value, String> {
@@ -437,48 +527,42 @@ pub fn mutants(options: &Options) -> Result<serde_json::Value, String> {
 
     let started = Instant::now();
     let watch = Watch::default();
-    let controls: Mutex<HashMap<(usize, Vec<usize>), bool>> = Mutex::new(HashMap::new());
-    let (runs, controlled, unstable) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let yards = built.project.config.state.join("yards");
+    let judge = Judge { programs: &programs, watch: &watch, yards: &yards, controls: Mutex::default(), locks: programs.iter().map(|_| RwLock::new(())).collect(),
+        alone: programs.iter().map(|_| Default::default()).collect(), runs: AtomicUsize::new(0), controlled: AtomicUsize::new(0), unstable: AtomicUsize::new(0) };
     let settled = std::thread::scope(|scope| {
         scope.spawn(|| watch.patrol());
-        let settled = parallel(work.len(), options.jobs, |i| {
+        let settle = |i: usize| {
             let (id, hit, mut verdict) = work[i].clone();
             let began = Instant::now();
             verdict.status = "survived";
+            let mut shared = false;
             for (p, cases) in chunks(&programs, &reach[&hit]) {
-                let program = &programs[p];
-                runs.fetch_add(1, Ordering::Relaxed);
                 verdict.runs += 1;
-                let (mut ended, _) = execute(program, cases.as_deref(), Some(id), &watch);
-                if ended == Ended::Failed {
-                    if let Some(chosen) = &cases {
-                        // Tests that lean on others fail by themselves; then only the whole program can tell
-                        let key = (p, chosen.clone());
-                        let known = controls.lock().unwrap().get(&key).copied();
-                        let sound = known.unwrap_or_else(|| {
-                            controlled.fetch_add(1, Ordering::Relaxed);
-                            let sound = execute(program, Some(chosen), None, &watch).0 == Ended::Passed;
-                            controls.lock().unwrap().insert(key, sound);
-                            sound
-                        });
-                        if !sound {
-                            unstable.fetch_add(1, Ordering::Relaxed);
-                            ended = execute(program, None, Some(id), &watch).0;
-                        }
-                    }
-                }
+                let (ended, alone) = judge.run(p, cases.as_deref(), id);
+                shared |= !alone;
                 if ended != Ended::Passed {
                     verdict.status = if ended == Ended::TimedOut { "timeout" } else { "killed" };
-                    verdict.by = program.test.name.clone();
+                    verdict.by = program_name(&programs[p]);
+                    shared = !alone;
                     break;
                 }
             }
             verdict.ms = began.elapsed().as_secs_f64() * 1000.0;
-            verdict
-        });
+            (verdict, shared)
+        };
+        let mut settled = parallel(work.len(), options.jobs, settle);
+        // Kills from before a program turned out to need the machine to itself count for nothing
+        let alone: HashSet<String> = programs.iter().zip(&judge.alone).filter(|(_, a)| a.load(Ordering::Relaxed)).map(|(p, _)| program_name(p)).collect();
+        let again: Vec<usize> = settled.iter().enumerate().filter(|(_, (v, shared))| *shared && alone.contains(&v.by)).map(|(i, _)| i).collect();
+        for (i, new) in again.iter().zip(parallel(again.len(), options.jobs, |k| settle(again[k]))) {
+            settled[*i] = new;
+        }
         watch.stop.store(true, Ordering::Relaxed);
-        settled
+        settled.into_iter().map(|(v, _)| v).collect::<Vec<_>>()
     });
+    let (runs, controlled, unstable) = (judge.runs.into_inner(), judge.controlled.into_inner(), judge.unstable.into_inner());
+    let alone = judge.alone.iter().filter(|a| a.load(Ordering::Relaxed)).count();
     verdicts.extend(settled);
     step(&mut built.times, "mutant runs", started);
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -489,7 +573,7 @@ pub fn mutants(options: &Options) -> Result<serde_json::Value, String> {
     std::fs::write(options.out.join("verdicts.json"), serde_json::to_vec(&verdicts).unwrap()).unwrap();
     Ok(serde_json::json!({
         "times": built.times, "total": total, "counts": counts, "planned": built.state.mutants, "not_compiled": absent,
-        "dropped": built.dropped.len(), "runs": runs.into_inner(), "controls": controlled.into_inner(), "unstable": unstable.into_inner(),
+        "dropped": built.dropped.len(), "runs": runs, "controls": controlled, "unstable": unstable, "alone": alone,
         "tests": programs.iter().map(|p| p.cases.len()).sum::<usize>(), "programs": programs.len(), "unknown_processes": unknown,
         "parse_errors": built.state.files.iter().map(|f| f.plan.parse_errors).sum::<usize>(),
     }))
