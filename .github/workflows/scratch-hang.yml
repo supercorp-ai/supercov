@@ -1,0 +1,38 @@
+name: scratch hang
+on:
+  push:
+    branches: [scratch/hang]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          CARGO_PROFILE_DEV_DEBUG=1 cargo test --locked -p supercov --test cli --no-run --message-format=json > build.json
+          mkdir -p bin; cp target/debug/supercov bin/supercov
+          cp "$(python3 -c "import json;print([m['executable'] for l in open('build.json') for m in [json.loads(l)] if m.get('reason')=='compiler-artifact' and m['target']['name']=='cli' and m.get('executable')][-1])")" bin/cli
+          ls -la bin
+      - uses: actions/upload-artifact@v4
+        with: { name: hang-bin, path: bin, retention-days: 3 }
+  loop:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: { at: [1, 2, 3, 4, 5, 6] }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - run: npm ci --no-audit --no-fund --silent; npx playwright install --with-deps chromium | tail -2; sudo apt-get install -y -q gdb > /dev/null
+      - uses: actions/download-artifact@v4
+        with: { name: hang-bin, path: bin }
+      - env: { SUPERCOV_REQUIRE_BROWSER: "1", CRATE: "${{ github.workspace }}/crates/supercov-cli" }
+        run: |
+          chmod +x bin/*; mkdir -p target/debug; cp bin/supercov target/debug/supercov
+          mkdir -p w && cd w && python3 ../st/hang.py ../bin/cli mutants_test_runs_vitest_browser_mode_mutants_one_job_at_a_time 90 $(( ${{ matrix.at }} % 3 + 2 )) 600
