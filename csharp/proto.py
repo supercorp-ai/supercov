@@ -7,6 +7,7 @@
 import json
 import os
 import queue
+import random
 import re
 import shutil
 import subprocess
@@ -217,18 +218,21 @@ class Prototype:
         for k in outside:
             reach[k] = everything
 
-        results, history, lock = {}, Counter(), threading.Lock()
+        results, lock = {}, threading.Lock()
         jobs = queue.Queue()
-        for k in built:
+        # In random order, so that a run stopped by the limit is still a fair sample.
+        limit_all = float(os.environ.get("MUTANT_LIMIT", "2400"))
+        for k in random.Random(1).sample(built, len(built)):
             if reach.get(k):
                 jobs.put(k)
             else:
                 results[k] = {"status": "NoCoverage"}
+        waiting = jobs.qsize()
         started = time.monotonic()
 
         def work():
             process = None
-            while True:
+            while time.monotonic() - started < limit_all:
                 try:
                     k = jobs.get_nowait()
                 except queue.Empty:
@@ -263,7 +267,7 @@ class Prototype:
             t.start()
         for t in threads:
             t.join()
-        self.note(f"mutants-{label}", round(time.monotonic() - started, 2), workers=workers, ran=len(built) - sum(r["status"] == "NoCoverage" for r in results.values()))
+        self.note(f"mutants-{label}", round(time.monotonic() - started, 2), workers=workers, ran=sum(r["status"] != "NoCoverage" for r in results.values()), of=waiting)
         self.note(f"all-{label}", round(time.monotonic() - whole, 2))
         counts = Counter(r["status"] for r in results.values())
         print(dict(counts), "confirmed:", dict(Counter(r.get("confirmed") for r in results.values() if r.get("killer"))), flush=True)

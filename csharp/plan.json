@@ -2,11 +2,11 @@
  "baselines": [],
  "prototypes": [
   {
-   "project": "mediatr",
-   "steps": "coverage rust mutate"
+   "project": "guardclauses",
+   "steps": "coverage mutate"
   },
   {
-   "project": "polly",
+   "project": "humanizer",
    "steps": "coverage rust mutate"
   }
  ]
