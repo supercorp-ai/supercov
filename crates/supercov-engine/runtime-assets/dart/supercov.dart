@@ -7,6 +7,7 @@ library supercov;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' show Timeline;
 import 'dart:typed_data';
 
 import 'record_none.dart' if (dart.library.io) 'record.dart';
@@ -296,7 +297,10 @@ Uint8List _frame(String letter, List<int> numbers, [String text = '']) {
 List<int> _halves(int number) =>
     [number % 0x100000000, number ~/ 0x100000000];
 
-List<int> _now() => _halves(DateTime.now().microsecondsSinceEpoch);
+/// Now, by the machine's own clock, which every process of it shares: what an
+/// isolate did is given to the test that ran at the time. The time of day moves
+/// in steps of 15 ms on some Windows machines, long enough for several tests.
+List<int> _now() => _halves(Timeline.now);
 
 Uint8List _began(_Unit unit, int by, int instead) => _frame(
     'T', [unit.id, by, instead, unit.setUp ? 1 : 0, ..._now()], unit.name);

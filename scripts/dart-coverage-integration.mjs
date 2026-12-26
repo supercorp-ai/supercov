@@ -178,8 +178,11 @@ function dart() {
   assert.equal(query(project, []).tests, 3);
 
   // What the command writes is in the project, about the project.
-  measured(project, ['dart', 'test', '--file-reporter=json:report.json', '--coverage-path=coverage/lcov.info']);
-  for (const file of ['report.json', 'coverage/lcov.info']) {
+  // An older package:test writes no lcov.info itself.
+  const lcov = run('dart', ['test', '--help'], project).stdout.includes('--coverage-path');
+  const reports = lcov ? ['report.json', 'coverage/lcov.info'] : ['report.json'];
+  measured(project, ['dart', 'test', '--file-reporter=json:report.json', ...(lcov ? ['--coverage-path=coverage/lcov.info'] : [])]);
+  for (const file of reports) {
     const report = readFileSync(resolve(project, file), 'utf8');
     assert.match(report, /shapes(_test)?\.dart/u, file);
     assert.doesNotMatch(report, /\.supercov/u, `${file}\n${report.slice(0, 3000)}`);
