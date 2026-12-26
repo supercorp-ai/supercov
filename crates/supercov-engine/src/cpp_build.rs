@@ -171,7 +171,10 @@ pub(crate) fn builds(root: &Path, files: &CppFiles, says: &Says) -> Vec<Build> {
     let asked = asked.filter(|directory| !directory.is_empty() && !directory.contains(".."));
     let asked = asked.collect::<BTreeSet<_>>();
     if !asked.is_empty() && root.join("CMakeLists.txt").is_file() {
-        return asked.into_iter().map(|directory| of(directory, false)).collect();
+        return asked
+            .into_iter()
+            .map(|directory| of(directory, false))
+            .collect();
     }
     // A makefile somebody wrote builds what it tests.
     let makes = MAKEFILES.iter().any(|name| root.join(name).is_file());
@@ -209,7 +212,9 @@ impl Build {
         let slashed = |path: &Path| path.to_string_lossy().replace('\\', "/");
         let to = slashed(workspace);
         // CMake was started in a directory that a link may lead to.
-        let named = entries.iter().find(|entry| entry.name == "CMAKE_CACHEFILE_DIR");
+        let named = entries
+            .iter()
+            .find(|entry| entry.name == "CMAKE_CACHEFILE_DIR");
         let named = named.and_then(|entry| entry.value.strip_suffix(&self.directory));
         let named = named.map(|named| named.trim_end_matches('/').to_owned());
         let roots = std::iter::once(slashed(root)).chain(named.filter(|named| !named.is_empty()));
@@ -240,7 +245,11 @@ impl Build {
             }
             script.push_str(&format!(
                 "set({name} [==[{value}]==] CACHE {} \"\")\n",
-                if kind == "UNINITIALIZED" { "STRING" } else { &kind }
+                if kind == "UNINITIALIZED" {
+                    "STRING"
+                } else {
+                    &kind
+                }
             ));
         }
         // What was downloaded once need not be again.
@@ -326,7 +335,9 @@ fn moved(value: &str, roots: &BTreeSet<String>, to: &str) -> String {
     let mut moved = String::with_capacity(value.len());
     let mut rest = value;
     let first = |rest: &str| {
-        let found = roots.iter().filter_map(|root| Some((rest.find(root)?, root.len())));
+        let found = roots
+            .iter()
+            .filter_map(|root| Some((rest.find(root)?, root.len())));
         found.min_by_key(|(at, length)| (*at, std::cmp::Reverse(*length)))
     };
     while let Some((at, length)) = first(rest) {
@@ -475,9 +486,10 @@ const REPORTS: [&str; 6] = ["html", "junit", "sarif", "tap", "trx", "xml"];
 /// Whether a file a command wrote in the copy is of the build with probes, and
 /// no part of what the command was run for.
 pub(crate) fn is_of_the_copy(workspace: &Path, relative: &Path) -> bool {
-    let build = relative.ancestors().skip(1).find(|directory| {
-        workspace.join(directory).join("CMakeCache.txt").is_file()
-    });
+    let build = relative
+        .ancestors()
+        .skip(1)
+        .find(|directory| workspace.join(directory).join("CMakeCache.txt").is_file());
     if let Some(build) = build {
         let local = relative.strip_prefix(build).unwrap_or(relative);
         let mut parts = local.components().map(|part| part.as_os_str());
@@ -488,7 +500,9 @@ pub(crate) fn is_of_the_copy(workspace: &Path, relative: &Path) -> bool {
             )
         });
         let report = local.extension().is_some_and(|ending| {
-            REPORTS.iter().any(|report| ending.eq_ignore_ascii_case(report))
+            REPORTS
+                .iter()
+                .any(|report| ending.eq_ignore_ascii_case(report))
         });
         // In a build beside the sources a file may be anything.
         if own || !build.as_os_str().is_empty() && !report {

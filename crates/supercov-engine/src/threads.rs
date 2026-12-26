@@ -245,7 +245,9 @@ pub(crate) fn parallel_deep<'a, T: Sync, R: Send>(
                 let index = next();
                 Some((index, items.get(index)?))
             });
-            items.map(|(index, item)| (index, work(item))).collect::<Vec<_>>()
+            items
+                .map(|(index, item)| (index, work(item)))
+                .collect::<Vec<_>>()
         };
         let workers = (0..threads.min(items.len()))
             .map(|_| {

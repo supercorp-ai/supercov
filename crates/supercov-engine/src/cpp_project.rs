@@ -193,7 +193,7 @@ pub(crate) fn has_a_build(root: &Path) -> bool {
     let is_file = |name: &&str| root.join(name).is_file();
     if ["CMakeLists.txt", "meson.build", "configure", "configure.ac"]
         .iter()
-        .any(|name| is_file(&name))
+        .any(is_file)
     {
         return true;
     }
@@ -204,7 +204,7 @@ pub(crate) fn has_a_build(root: &Path) -> bool {
             .into_iter()
             .any(|entry| is_unit(&entry.file_name().to_string_lossy()))
     };
-    crate::cpp_build::MAKEFILES.iter().any(|name| is_file(&name))
+    crate::cpp_build::MAKEFILES.iter().any(is_file)
         && ["", "src", "source", "lib", "test", "tests"]
             .iter()
             .any(|directory| holds(root.join(directory)))
@@ -469,7 +469,10 @@ fn speaks_cpp(source: &[u8]) -> bool {
     let words = words.filter(|token| !matches!(token.kind, TokenKind::Text | TokenKind::Character));
     let words = words.map(|token| &seen[token.start..token.end]);
     let words = words.collect::<Vec<_>>();
-    let named = |word: &[u8]| word.first().is_some_and(|byte| crate::cpp_lex::starts_a_word(*byte));
+    let named = |word: &[u8]| {
+        word.first()
+            .is_some_and(|byte| crate::cpp_lex::starts_a_word(*byte))
+    };
     words.iter().any(|word| {
         matches!(
             *word,
@@ -485,7 +488,9 @@ fn speaks_cpp(source: &[u8]) -> bool {
     }) || words.windows(2).any(|words| {
         matches!(
             words,
-            [b"template", b"<"] | [b"public" | b"private" | b"protected", b":"] | [b"enum", b"class"]
+            [b"template", b"<"]
+                | [b"public" | b"private" | b"protected", b":"]
+                | [b"enum", b"class"]
         )
     }) || words.windows(3).any(|words| {
         matches!(words, [b"namespace" | b"class", _, b"{" | b":"])
@@ -771,7 +776,10 @@ pub(crate) fn prepare_cpp_project(
         if is_a_module(&source) {
             return Ok(None);
         }
-        replace(&workspace.join(file), &state.hooked(&source, ending(name) != "c"))?;
+        replace(
+            &workspace.join(file),
+            &state.hooked(&source, ending(name) != "c"),
+        )?;
         Ok::<_, String>(Some(file.clone()))
     });
     for file in hooks {

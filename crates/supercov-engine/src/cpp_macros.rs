@@ -1502,11 +1502,7 @@ mod tests {
             ),
             ("a +\n#if A\nb\n#endif\n;", "a +\n     \nb\n      \n;", 0),
             // A macro that is nothing ends nothing.
-            (
-                "a; API\n#if A\nb;\n#endif",
-                "a;    \n     \nb;\n      ",
-                0,
-            ),
+            ("a; API\n#if A\nb;\n#endif", "a;    \n     \nb;\n      ", 0),
             (
                 "a; OPT(1)\n#if A\nb;\n#endif",
                 "a;       \n     \nb;\n      ",

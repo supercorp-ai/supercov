@@ -65,7 +65,10 @@ fn around_both(file: &CppFile, mut one: usize, mut other: usize) -> usize {
 /// `ran` says of a number whether it was written.
 fn fates(file: &CppFile, marks: &BTreeSet<u32>, ran: impl Fn(u32) -> bool) -> Vec<Fate> {
     let mut reached = vec![false; file.regions.len()];
-    let points = file.points.iter().map(|point| (point.region, &point.numbers));
+    let points = file
+        .points
+        .iter()
+        .map(|point| (point.region, &point.numbers));
     let arms = file.branches.iter().flat_map(|branch| &branch.arms);
     let arms = arms.map(|arm| (arm.region, &arm.numbers));
     // The first statement in an `#if` may be known by the number of the one

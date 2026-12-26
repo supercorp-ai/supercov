@@ -78,7 +78,9 @@ fn name_of(program: &Path) -> String {
 /// Every name in `PATH` that is a compiler's or runs one.
 fn compiler_names(paths: &OsStr) -> BTreeSet<String> {
     let known = COMPILERS.iter().chain(&LAUNCHERS);
-    let mut names = known.map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+    let mut names = known
+        .map(|name| (*name).to_owned())
+        .collect::<BTreeSet<_>>();
     for directory in std::env::split_paths(paths) {
         for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
             let name = name_of(Path::new(&entry.file_name()));
@@ -86,9 +88,12 @@ fn compiler_names(paths: &OsStr) -> BTreeSet<String> {
                 continue;
             };
             let numbered = version.starts_with(|first: char| first.is_ascii_digit())
-                && version.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.');
+                && version
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'.');
             // `x86_64-linux-gnu-gcc`, and with a version `…-gcc-14`.
-            let compiler = |name: &str| COMPILERS.contains(&name.rsplit('-').next().unwrap_or(name));
+            let compiler =
+                |name: &str| COMPILERS.contains(&name.rsplit('-').next().unwrap_or(name));
             if numbered && compiler(kind) || compiler(&name) {
                 names.insert(name);
             }
@@ -154,7 +159,9 @@ pub fn called_as_a_compiler() -> Option<i32> {
         directory.file_name().is_some_and(|name| name == "tools")
             && directory.with_file_name("place.json").is_file()
     };
-    let beside = program.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let beside = program
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
     let tools = match beside {
         Some(directory) => is_tools(directory).then(|| directory.to_owned()),
         None => std::env::split_paths(&paths)
@@ -182,9 +189,9 @@ fn real_program(tools: &Path, name: &OsStr, paths: &OsStr) -> Option<PathBuf> {
 
 fn run(tools: &Path, name: &str, paths: &OsStr, mut arguments: Vec<OsString>) -> i32 {
     let launches = name == LAUNCHER || LAUNCHERS.contains(&name);
-    let given = arguments.first().filter(|first| {
-        launches && !first.to_string_lossy().starts_with('-') && !first.is_empty()
-    });
+    let given = arguments
+        .first()
+        .filter(|first| launches && !first.to_string_lossy().starts_with('-') && !first.is_empty());
     let compiler = match given.cloned() {
         Some(compiler) => {
             arguments.remove(0);
@@ -366,9 +373,14 @@ impl Asked {
     fn is_a_check(&self, place: &Place) -> bool {
         let source = absolute(self.source());
         let text = source.to_string_lossy();
-        ["/CMakeScratch/", "/CMakeTmp/", "/CompilerId", "/meson-private/"]
-            .iter()
-            .any(|part| text.contains(part))
+        [
+            "/CMakeScratch/",
+            "/CMakeTmp/",
+            "/CompilerId",
+            "/meson-private/",
+        ]
+        .iter()
+        .any(|part| text.contains(part))
             || source.file_stem().is_some_and(|stem| stem == "conftest")
             || !source.starts_with(&place.workspace)
     }
@@ -434,13 +446,20 @@ impl Compile {
         // What probes make of the code is nothing to warn of, and where a
         // constant became none, a warning may be an error.
         let quiet = ["-w", "-Wno-narrowing", "-Wno-invalid-constexpr"];
-        let quiet = if self.is_cpp() { &quiet[..] } else { &quiet[..1] };
+        let quiet = if self.is_cpp() {
+            &quiet[..]
+        } else {
+            &quiet[..1]
+        };
         let more = quiet.iter().chain(more).map(OsString::from);
         self.command(kept.chain(more)).launch_output()
     }
 
     fn is_cpp(&self) -> bool {
-        self.asked.source().extension().is_none_or(|ending| ending != "c")
+        self.asked
+            .source()
+            .extension()
+            .is_none_or(|ending| ending != "c")
     }
 
     fn run(&self) -> i32 {
@@ -477,11 +496,17 @@ impl Compile {
             show(&plain.stderr);
             return Ok(plain.status.code().unwrap_or(1));
         }
-        let version = Command::new(&self.compiler).arg("--version").launch_output();
+        let version = Command::new(&self.compiler)
+            .arg("--version")
+            .launch_output();
         let version = version.map_err(said)?.stdout;
         let clang = memchr::memmem::find(&version, b"clang").is_some();
         let precise: &[&str] = if clang {
-            &["-ferror-limit=0", "-fno-caret-diagnostics", "-fno-color-diagnostics"]
+            &[
+                "-ferror-limit=0",
+                "-fno-caret-diagnostics",
+                "-fno-color-diagnostics",
+            ]
         } else {
             &[
                 "-fmax-errors=0",
@@ -570,7 +595,9 @@ impl Compile {
     fn plain_arguments(&self) -> Vec<OsString> {
         let of_a_build = |local: &Path| {
             let builds = self.place.builds.iter();
-            builds.filter(|build| !build.is_empty()).any(|build| local.starts_with(build))
+            builds
+                .filter(|build| !build.is_empty())
+                .any(|build| local.starts_with(build))
         };
         let own = |path: &Path| {
             let path = absolute(path);
@@ -613,7 +640,9 @@ impl Compile {
     /// read has no marks, and what is in it counts as never compiled.
     fn note(&self, plain: Vec<String>) {
         let source = absolute(self.asked.source());
-        let source = source.strip_prefix(&self.place.workspace).unwrap_or(&source);
+        let source = source
+            .strip_prefix(&self.place.workspace)
+            .unwrap_or(&source);
         let layout = self.state.json::<Layout>("layout.json");
         let digests = self.state.json::<BTreeMap<String, String>>("digests.json");
         let firsts = layout.files.iter();
@@ -643,7 +672,9 @@ impl Compile {
                 }
             }
             let name = crate::cpp_project::digest(compiled.object.as_os_str().as_encoded_bytes());
-            let _ = self.state.keep_json(&format!("marks/{name}.json"), &compiled);
+            let _ = self
+                .state
+                .keep_json(&format!("marks/{name}.json"), &compiled);
         }
     }
 

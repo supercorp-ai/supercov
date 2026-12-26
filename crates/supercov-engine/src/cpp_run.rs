@@ -110,10 +110,11 @@ fn files_below(root: &Path, at: &Path, found: &mut Vec<PathBuf>) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         match entry.file_type() {
-            Ok(kind) if kind.is_dir() => {
-                if !matches!(name.as_ref(), ".git" | ".supercov" | "node_modules") {
-                    files_below(root, &path, found);
-                }
+            Ok(kind)
+                if kind.is_dir()
+                    && !matches!(name.as_ref(), ".git" | ".supercov" | "node_modules") =>
+            {
+                files_below(root, &path, found);
             }
             Ok(kind) if kind.is_file() => {
                 found.extend(path.strip_prefix(root).ok().map(Path::to_owned));
@@ -221,16 +222,34 @@ pub fn run_direct_cpp(
         let reused = carried(&root, &previous, &configured_in(&previous), current);
         // The project's own builds are of sources without probes.
         let mut left = built_files(&root);
-        left.extend(files.builds.iter().filter(|build| !build.is_empty()).cloned());
+        left.extend(
+            files
+                .builds
+                .iter()
+                .filter(|build| !build.is_empty())
+                .cloned(),
+        );
         left.extend(files.products.iter().cloned());
-        left.extend(reused.iter().map(|path| path.to_string_lossy().replace('\\', "/")));
+        left.extend(
+            reused
+                .iter()
+                .map(|path| path.to_string_lossy().replace('\\', "/")),
+        );
         if files.builds.iter().any(String::is_empty) {
             left.insert("CMakeCache.txt".into());
         }
         let own = files.sources.iter().chain(&files.tests).map(String::as_str);
-        let settings = files.configuration_files.iter().filter_map(|file| file.to_str());
-        let kept = own.chain(settings).filter_map(|file| Some(file.split_once('/')?.0));
-        let kept = kept.collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        let settings = files
+            .configuration_files
+            .iter()
+            .filter_map(|file| file.to_str());
+        let kept = own
+            .chain(settings)
+            .filter_map(|file| Some(file.split_once('/')?.0));
+        let kept = kept
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
         let asked = Asked {
             linked: &[],
             kept: &kept,
@@ -239,8 +258,8 @@ pub fn run_direct_cpp(
             replace_workspace_as_asked(&root, &lock, &reused, &left, asked).map_err(said)?;
         let workspace_preparation_ms = elapsed_ms(workspace_started);
 
-        let roots = ExplicitSourceRoots::from_environment_in(&root, &workspace, &ambient)
-            .map_err(said)?;
+        let roots =
+            ExplicitSourceRoots::from_environment_in(&root, &workspace, &ambient).map_err(said)?;
         let evidence = state.evidence();
         remove_scratch_tree_deferred(&root, &evidence).map_err(said)?;
         // fault-site: cpp-run.evidence
@@ -269,14 +288,11 @@ pub fn run_direct_cpp(
         );
 
         let names = console_names(&root, &workspace);
-        let inherited = crate::rust_runtime::measured_environment(
-            std::env::vars_os(),
-            None,
-            &request.run_id,
-        );
+        let inherited =
+            crate::rust_runtime::measured_environment(std::env::vars_os(), None, &request.run_id);
         let environment = environment(&state, inherited);
-        let command = |program: OsString, arguments: Vec<OsString>, captured: Option<PathBuf>| {
-            CommandSpec {
+        let command =
+            |program: OsString, arguments: Vec<OsString>, captured: Option<PathBuf>| CommandSpec {
                 program,
                 arguments,
                 cwd: workspace.clone(),
@@ -284,12 +300,13 @@ pub fn run_direct_cpp(
                 captured_output: captured,
                 keep_failed_output: false,
                 console: Some(names.clone()),
-            }
-        };
+            };
         let mut preparation = Vec::new();
         for build in &needed {
             for step in build.steps(&state, &root, &workspace, &says)? {
-                let log = state.0.join(format!("{}-{}.log", step.name, preparation.len()));
+                let log = state
+                    .0
+                    .join(format!("{}-{}.log", step.name, preparation.len()));
                 let _ = fs::remove_file(&log);
                 preparation.push(ExecutionPhase {
                     name: step.name,
@@ -300,7 +317,9 @@ pub fn run_direct_cpp(
         }
         let test = request.command[1..].iter().map(OsString::from).collect();
         let mut test = command(request.command[0].clone().into(), test, None);
-        test.environment.get_or_insert_default().push(recording(&state));
+        test.environment
+            .get_or_insert_default()
+            .push(recording(&state));
         let plan = ExecutionPlan {
             preparation,
             test: ExecutionPhase {
@@ -316,8 +335,7 @@ pub fn run_direct_cpp(
         let source_inputs = source_inputs.manifest_beside_tests(&root);
         crate::lifecycle::sweep_replaced_beside_tests(&root);
         let started = SystemTime::now();
-        let execution =
-            execute_plan(&plan, options, diagnostics, |_, _| Ok(())).map_err(said)?;
+        let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(())).map_err(said)?;
         let phases = execution.phases.iter();
         let prepared = phases.filter(|phase| phase.kind != PhaseKind::Test);
         let instrumented_build_ms = prepared.map(|phase| phase.duration_ms as f64).sum::<f64>();

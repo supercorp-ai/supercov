@@ -336,7 +336,9 @@ pub(crate) fn listed(text: &str) -> Vec<Listed> {
             test.directory = PathBuf::from(directory);
         } else if let Some(time) = line.strip_prefix("Test time =") {
             let seconds = time.trim().trim_end_matches("sec").trim().parse::<f64>();
-            test.milliseconds = seconds.ok().map(|seconds| (seconds * 1000.0).round() as u64);
+            test.milliseconds = seconds
+                .ok()
+                .map(|seconds| (seconds * 1000.0).round() as u64);
         } else if line == "Output:" {
             printed = true;
         } else if line.starts_with("Test Passed.") {
@@ -493,9 +495,9 @@ pub(crate) fn credit(
     let last = roots.iter().map(|process| process.began).max();
     let runs = |test: &Listed, words: &[String]| words == test.command.as_slice();
     for process in roots {
-        let own = listed.iter().position(|test| {
-            runs(test, &process.arguments) && test.directory == process.directory
-        });
+        let own = listed
+            .iter()
+            .position(|test| runs(test, &process.arguments) && test.directory == process.directory);
         let own = own.or_else(|| {
             listed.iter().position(|test| {
                 let mut ancestors = process.ancestors.iter();
@@ -515,7 +517,11 @@ pub(crate) fn credit(
                     file: naming.file(&test.file),
                     runner: process.framework,
                     setup: false,
-                    status: if crashed { "failed".into() } else { test.status },
+                    status: if crashed {
+                        "failed".into()
+                    } else {
+                        test.status
+                    },
                     milliseconds: (!crashed).then_some(time),
                     reached: test.reached,
                 };

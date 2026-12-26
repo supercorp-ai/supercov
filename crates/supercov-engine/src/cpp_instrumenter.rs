@@ -2245,8 +2245,7 @@ impl<'s> Collector<'s> {
         let groups = regions.iter().map(|region| self.regions.all[*region].group);
         for group in groups.collect::<BTreeSet<_>>() {
             let lines = &self.regions.groups[group];
-            let mut branches = lines.iter().enumerate().peekable();
-            while let Some((place, index)) = branches.next() {
+            for (place, index) in lines.iter().enumerate() {
                 let line = self.lexed.tokens[*index];
                 if self.lexed.directive(*index) == b"endif" {
                     break;
