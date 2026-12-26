@@ -1,0 +1,84 @@
+name: scratch TypeScript 7, files that stand alone, and Effect
+on:
+  push:
+    branches: [scratch/ts7c]
+concurrency: { group: scratch-ts7c, cancel-in-progress: true }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, fetch-depth: 3 }
+      - run: git checkout -q $(git rev-parse HEAD~1)
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: scratch-measure }
+      - run: git log --oneline -2; npm run -s sync:rust-assets; cargo build --locked --profile measure --bin supercov; mkdir out; cp target/measure/supercov out/alone
+      - uses: actions/upload-artifact@v4
+        with: { name: bin-alone, path: out, retention-days: 3 }
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", COREPACK_ENABLE_STRICT: "0" }
+        run: |
+          npm install -g --silent corepack@latest; corepack enable
+          mkdir $RUNNER_TEMP/tsc; (cd $RUNNER_TEMP/tsc; npm init -y >/dev/null; npm install --silent typescript@7.1.2)
+          T=$RUNNER_TEMP/tsc/node_modules/typescript/bin/tsc; mkdir $RUNNER_TEMP/r; cd $RUNNER_TEMP/r
+          for r in unjs/h3 TanStack/query reduxjs/redux-toolkit colinhacks/zod trpc/trpc pmndrs/zustand pmndrs/jotai vitejs/vite vitest-dev/vitest vercel/swr elysiajs/elysia remix-run/react-router vuejs/core immerjs/immer sindresorhus/ky apollographql/apollo-client drizzle-team/drizzle-orm typeorm/typeorm mswjs/msw honojs/hono; do
+            n=$(basename $r); timeout 60 git clone -q --depth 1 https://github.com/$r $n || continue
+            (cd $n
+              if [ -f pnpm-lock.yaml ]; then timeout 240 pnpm install --frozen-lockfile --ignore-scripts --silent >/dev/null 2>&1
+              elif [ -f yarn.lock ]; then timeout 240 yarn install --silent >/dev/null 2>&1
+              elif [ -f package-lock.json ]; then timeout 240 npm ci --ignore-scripts --silent --legacy-peer-deps >/dev/null 2>&1
+              else timeout 240 npm install --ignore-scripts --silent --legacy-peer-deps >/dev/null 2>&1; fi; echo "$r installed: $?, $(ls node_modules 2>/dev/null | wc -l) packages")
+            timeout 420 python3 $GITHUB_WORKSPACE/st/alone.py $n $T 2>&1 | cut -c1-420 || echo "$r stopped"
+            rm -rf $n
+          done
+  effect:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: { actions: read, contents: read }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-ts7, path: bin, run-id: 51991530831, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-alone, path: bin }
+      - env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: "0" }
+        run: |
+          chmod +x bin/*; ls -l bin; git clone -q --depth 1 https://github.com/Effect-TS/effect $RUNNER_TEMP/p
+          cd $RUNNER_TEMP/p; git log --oneline -1; npm install -g --silent corepack@latest; corepack enable; pnpm install --frozen-lockfile --silent || true
+          node -p "require(require.resolve('typescript/package.json')).version"
+          echo "store entries that lead to a package of the repository:"; for l in $(find node_modules/.pnpm -mindepth 3 -maxdepth 4 -type l); do case "$(readlink $l)" in *../packages/*) echo "$l -> $(readlink $l)";; esac; done | grep -v "^node_modules/.pnpm/node_modules/" | head -20; ls node_modules/.pnpm | wc -l
+      - name: Plain, twice here and once elsewhere
+        run: |
+          P=$RUNNER_TEMP/p; C=node_modules/typescript/bin/tsc
+          keep() { (cd $1 && find packages -path '*/dist/*' -name '*.d.ts' -not -path '*/node_modules/*' | sort | xargs sha256sum > $RUNNER_TEMP/$2.sums; wc -l < $RUNNER_TEMP/$2.sums); }
+          one() { (cd $1 && git clean -qfdx -e node_modules -e .supercov; s=$(date +%s.%N); node $C -b tsconfig.packages.json $3 > $RUNNER_TEMP/$2.log 2>&1; echo "$2 exit $? $(echo "$(date +%s.%N) - $s" | bc) s"; head -c 600 $RUNNER_TEMP/$2.log); keep $1 $2; }
+          one $P plain1; one $P plain2
+          mkdir -p $RUNNER_TEMP/some/other/place; cp -a $P $RUNNER_TEMP/some/other/place/named; one $RUNNER_TEMP/some/other/place/named plain3; one $P plain4 "--builders 1"; one $P plain5 "--checkers 1"
+          for n in 2 3 4 5; do echo "plain1 against plain$n:"; diff $RUNNER_TEMP/plain1.sums $RUNNER_TEMP/plain$n.sums | grep '^[<>]' | awk '{print $3}' | sort -u | head; done
+          rm -rf $RUNNER_TEMP/some
+      - name: Proof
+        if: always()
+        run: |
+          echo '{"args": ["-b", "tsconfig.packages.json"], "tree": true}' > $RUNNER_TEMP/sets; mkdir -p $RUNNER_TEMP/out
+          python3 st/proof7.py $RUNNER_TEMP/p $PWD/bin/ts7 $PWD/bin/alone $RUNNER_TEMP/out $RUNNER_TEMP/p/node_modules/typescript/bin/tsc -- $RUNNER_TEMP/sets 2>&1 | cut -c1-2500 || true
+      - name: Time of a whole build
+        if: always()
+        env: { SUPERCOV_PHASE_TIMING: "1" }
+        run: |
+          P=$RUNNER_TEMP/p; B=$GITHUB_WORKSPACE/bin; C=node_modules/typescript/bin/tsc; N="git clean -qfdx -e node_modules -e .supercov"
+          python3 st/rounds.py 3 "plain=$P==$N; node $C -b tsconfig.packages.json" "before=$P==$N; $B/ts7 -- node $C -b tsconfig.packages.json" "after=$P==$N; $B/alone -- node $C -b tsconfig.packages.json" 2>&1 | grep -E "^(plain|before|after) |^-?[0-9]+ (plain|before|after) .*(exit|timings)" | cut -c1-520
