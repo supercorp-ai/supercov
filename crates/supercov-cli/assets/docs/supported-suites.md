@@ -717,6 +717,12 @@ it as **undetermined**: nothing can say a change missed it, so `--names`
 includes it in the set to run. A package where every test calls `t.Parallel()`
 is published like any other.
 
+`-race` works as in a plain run. What a probe writes lies where the race
+detector does not look, so it reports your code's races and none of
+Supercov's. A test that runs several times (`-count=3`, `-cpu 1,4`) is one
+test in the run: with what any of its runs reached, and failed where one of
+them failed.
+
 A file Supercov cannot parse is a hole, not the end of the run. It is named on
 the line that reports the result and recorded in the run, and a run is refused
 only when nothing is left to measure.
@@ -897,6 +903,14 @@ project never wrote a style policy for. Warnings are still reported. For the
 same reason a Maven build's checks of its sources and classes are skipped in
 the copy, and the run names them: license headers, formatters, linters, and
 which APIs may be called. Your own build still runs them.
+
+Gradle skips a test task whose inputs are what they were, and a test that does
+not run records no coverage. In the copy every task that runs tests or a
+program (`Test`, `JavaExec`) therefore always runs; every other task runs only
+where something changed, so a second run compiles what you edited and nothing
+else. A task of your own that starts the tests another way, and that Gradle
+finds up to date, needs `--rerun-tasks` in your command:
+`npx supercov -- ./gradlew integrationTest --rerun-tasks`.
 
 If tests do run concurrently anyway, Supercov says so and stops attributing
 rather than reporting numbers nobody can trust: statements and branches still

@@ -115,6 +115,45 @@ pub fn detect_build(root: &Path) -> JvmBuild {
     JvmBuild::Plain
 }
 
+/// Whether `relative` of a Gradle build in `root` is one of its projects: it
+/// holds a build script, `build.gradle` or one of another name (each of
+/// Spring Framework's is named after its project), or its sources lie beside
+/// what Gradle built from them, as in Apache Kafka, whose root script builds
+/// every project. A script among a project's sources is a plugin it writes.
+pub(crate) fn is_gradle_project(root: &Path, relative: &Path) -> bool {
+    let directory = root.join(relative);
+    let named = [
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    ]
+    .iter()
+    .any(|name| directory.join(name).is_file());
+    if named {
+        return true;
+    }
+    if relative.iter().any(|part| part == "src") {
+        return false;
+    }
+    // A directory that cannot be read holds no project to build.
+    // fault-site: jvm-project.is-gradle-project.read-dir
+    let script = crate::fault_fs::read_dir(&directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name.ends_with(".gradle") || name.ends_with(".gradle.kts"))
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        });
+    script
+        || directory.join("src").is_dir()
+            && ["classes", "kotlin", "tmp"]
+                .iter()
+                .any(|made| directory.join("build").join(made).is_dir())
+}
+
 fn language_of(name: &str) -> Option<JvmLanguage> {
     if name.ends_with(".java") {
         return Some(JvmLanguage::Java);
@@ -633,6 +672,45 @@ mod tests {
         assert_eq!(role("lib/A.java"), None);
     }
     use std::fs;
+
+    /// A script of any name, or sources beside what Gradle built from them.
+    /// The state directory `.gradle` is no script, and a script among a
+    /// project's sources is a plugin's.
+    #[test]
+    fn a_gradle_project_has_a_script_or_what_gradle_built() {
+        let root = fixture("gradle-projects");
+        for file in [
+            "core/build.gradle",
+            "beans/spring-beans.gradle",
+            "web/web.gradle.kts",
+            "state/.gradle/checksums.lock",
+            "clients/src/Client.java",
+            "clients/build/classes/Client.class",
+            "docs/src/index.adoc",
+            "docs/build/html/index.html",
+            "core/src/plugins/lint.gradle",
+        ] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), "").unwrap();
+        }
+        for (directory, project) in [
+            ("core", true),
+            ("beans", true),
+            ("web", true),
+            ("clients", true),
+            ("state", false),
+            ("docs", false),
+            ("core/src/plugins", false),
+            ("missing", false),
+        ] {
+            assert_eq!(
+                is_gradle_project(&root, Path::new(directory)),
+                project,
+                "{directory}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// An Ant build whose `<javac>` compiles `java/`, not a `src` directory,
     /// is measured there; its tests are what its batch scans; a build that

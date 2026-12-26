@@ -1,11 +1,6 @@
-//go:build !race
-
-// This test deliberately provokes the concurrent access the runtime is built
-// to notice and discard, so the race detector reports it — correctly. Running
-// it under -race would fail on the very condition it exists to verify, so it
-// is excluded there rather than the detector being talked out of its finding.
-// What the runtime promises is not that the access cannot happen; it is that
-// nothing the access could corrupt is ever reported.
+// These tests provoke the concurrent access the runtime is built to notice and
+// discard. Run them with -race too: a project's suite does, and none of what
+// the runtime does may be a race the detector fails that suite for.
 
 package supercov
 
@@ -64,5 +59,43 @@ func TestConcurrentTestsLoseAttributionRatherThanGetItWrong(t *testing.T) {
 	}
 	if len(runWide[0]) != 0 {
 		t.Errorf("condition vectors a race can corrupt should be dropped, got %d", len(runWide[0]))
+	}
+}
+
+// Goroutines a test starts run one line, and evaluate one decision, at the
+// same time, while the test's end or a server's clock sweeps what they wrote.
+func TestGoroutinesRunOneLineAtTheSameTime(t *testing.T) {
+	Arm(6, []uint8{2, 2})
+	done := EnterTest("goroutines")
+	var group sync.WaitGroup
+	for n := 0; n < 8; n++ {
+		group.Add(1)
+		go func(n int) {
+			defer group.Done()
+			for i := 0; i < 300; i++ {
+				Hits[0] = 1
+				if BD(1, 2, 0, C(0, 0, i%2 == 0) && C(0, 1, n%2 == 0)) {
+					A(3)
+				}
+				if B(4, 5, i > 100) && CV(1, 0, n > 2) {
+					BDV(1, 2, 1, CV(1, 1, i > 200))
+				}
+			}
+		}(n)
+	}
+	for i := 0; i < 50; i++ {
+		mu.Lock()
+		harvest()
+		mu.Unlock()
+	}
+	group.Wait()
+	done()
+	for index, value := range global {
+		if value == 0 {
+			t.Errorf("probe %d was reached and is not recorded", index)
+		}
+	}
+	if len(records) != 1 || len(records[0].probes) < len(global) {
+		t.Errorf("the test ran every line: %v", records)
 	}
 }
