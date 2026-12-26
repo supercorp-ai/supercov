@@ -164,6 +164,11 @@ const mappings = [
     "record_none.dart",
     "supercov.dart",
   ]),
+  ...runtimeFiles("php", [
+    "supercov_runtime.php",
+    "supercov_phpunit.php",
+    "supercov_phpunit9.php",
+  ]),
   ...runtimeFiles("ruby", [
     "supercov_cucumber.rb",
     "supercov_minitest.rb",

@@ -449,6 +449,7 @@ const WORKFLOWS = {
         'scripts/python-benchmark.mjs', 'scripts/python-startup-benchmark.py', 'crates/supercov-engine/src/python_*.rs'],
     },
     ruby: { os: EVERY_OS, gates: ['ruby_coverage', 'failure_output_ruby', 'side_by_side_ruby'] },
+    php: { os: EVERY_OS, gates: ['php_coverage', 'failure_output_php', 'side_by_side_php'], testFiles: ['crates/supercov-cli/tests/php.rs'] },
     dart: { os: EVERY_OS, gates: ['dart_coverage', 'failure_output_dart', 'side_by_side_dart'], testFiles: ['crates/supercov-cli/tests/dart.rs'] },
     rust: { os: EVERY_OS, gates: ['rust_public_cargo', 'failure_output_rust', 'side_by_side_rust'] },
     go: {
