@@ -28,7 +28,11 @@ final class SupercovTests
             if ($test instanceof TestSuite) {
                 self::number($test);
             } else {
-                self::$numbers[self::id($test)] ??= count(self::$numbers);
+                $number = self::$numbers[self::id($test)] ??= count(self::$numbers);
+                if (getenv('SUPERCOV_COVERS') !== false && $test instanceof TestCase) {
+                    require_once __DIR__ . '/covers.php';
+                    SupercovCovers::add($number, $test::class, $test->getName(false));
+                }
             }
         }
     }

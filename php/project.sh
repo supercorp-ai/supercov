@@ -7,6 +7,7 @@ case $name in
   psr7) repo=guzzle/psr7 ref=82a3b59 ;;
   php-parser) repo=nikic/PHP-Parser ref=de4244d ;;
   math | math-part | math13) repo=brick/math ref=07741d2 ;;
+  termwind) repo=nunomaduro/termwind ref=9b85ae4 ;;
 esac
 mkdir -p "$HOME/work"
 git clone -q "https://github.com/$repo" "$HOME/work/$name"
@@ -26,12 +27,14 @@ case $name in
 esac
 # turbocov is loaded by the commands that name it, so composer must not ask for it.
 composer update --no-progress --prefer-dist --no-interaction --ignore-platform-req=ext-turbocov
+[ -z "${PARATEST:-}" ] || composer require --dev brianium/paratest --no-progress --no-interaction --ignore-platform-req=ext-turbocov -W
 composer show | grep -E "phpunit/phpunit|php-code-coverage|turbocov" || true
 # Infection shuffles the tests of its first run unless the order is written down.
 # PHP-Parser's suite fails when shuffled, and verdicts must be repeatable.
 case $name in
   psr7 | php-parser) sed 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml.dist > phpunit.xml ;;
   math | math-part | math13) sed -i 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml ;;
+  termwind) cp phpunit.xml.dist phpunit.xml ;;
 esac
 grep -n -A3 "<phpunit" phpunit.xml
 # The same configuration with turbocov's driver named in it.

@@ -27,7 +27,8 @@ final class SupercovExtension implements BeforeFirstTestHook, AfterLastTestHook
     public function executeAfterLastTest(): void
     {
         file_put_contents(getenv('SUPERCOV_EVIDENCE') . '/tests.json', json_encode(
-            ['tests' => array_keys(SupercovTests::$numbers), 'times' => SupercovRecorder::times()],
+            ['tests' => array_keys(SupercovTests::$numbers), 'times' => SupercovRecorder::times()]
+                + (class_exists('SupercovCovers', false) ? ['covers' => SupercovCovers::$tests, 'declared' => SupercovCovers::$lines, 'root' => getcwd()] : []),
             JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR | JSON_FORCE_OBJECT,
         ));
     }

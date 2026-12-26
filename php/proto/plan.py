@@ -51,6 +51,11 @@ for path in glob.glob(f"{coverage}/*.bin"):
                 wanted[key].add(test)
         at += 8 + 4 * count
 
+# A test that declares what it covers is only run for those lines, when asked.
+declared = [entry and {file.removeprefix(listed["root"] + "/"): set(lines.values()) for file, lines in entry.items()} if entry is not None else None
+            for entry in listed.get("declared", {}).values()]
+covers = {int(test): declared[entry] for test, entry in listed.get("covers", {}).items()}
+
 reach, number, planned = [], {}, []
 uncovered = 0
 for mutant in mutants:
@@ -58,9 +63,12 @@ for mutant in mutants:
     tests = set().union(*(wanted[key] for key in keys)) if keys else set()
     built = NO_TEST in tests
     tests.discard(NO_TEST)
+    if covers:
+        tests = {test for test in tests if covers.get(test) is None or mutant["line"] in covers[test].get(mutant["file"], ())}
     if not tests:
         uncovered += 1
         continue
+    keys = tuple(sorted(tests)) if covers else keys
     if keys not in number:
         number[keys] = len(reach)
         reach.append(sorted(tests))

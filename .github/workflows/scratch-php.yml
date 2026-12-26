@@ -57,10 +57,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: psr7, rounds: 3, skip: "", tools: ours default covering }
-          - { project: php-parser, rounds: 3, skip: "", tools: ours default covering }
-          - { project: diff, rounds: 2, skip: "", tools: ours default covering }
-          - { project: math-part, rounds: 1, skip: "", tools: ours covering default }
+          - { project: psr7, rounds: 3, skip: "", tools: ours ours-covers default covering }
+          - { project: php-parser, rounds: 3, skip: "", tools: ours ours-covers default covering }
+          - { project: diff, rounds: 2, skip: "", tools: ours ours-covers default phar-default phar-covering }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -147,5 +146,69 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: trial-${{ matrix.project }}
+          path: out
+          retention-days: 7
+
+  whole:
+    name: whole ${{ matrix.project }}
+    if: contains(github.event.head_commit.message, '[whole]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [math]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+          tools: composer, pie
+          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/tools-light.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/project.sh ${{ matrix.project }}
+      - run: php/mutants.sh ${{ matrix.project }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: whole-${{ matrix.project }}
+          path: out
+          retention-days: 7
+
+  runners:
+    name: runners ${{ matrix.project }}
+    if: contains(github.event.head_commit.message, '[runners]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [termwind, math13]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+          tools: composer, pie
+          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/tools-light.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/project.sh ${{ matrix.project }}
+        env:
+          PARATEST: ${{ matrix.project == 'math13' && '1' || '' }}
+      - run: php/runners.sh ${{ matrix.project }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: runners-${{ matrix.project }}
           path: out
           retention-days: 7

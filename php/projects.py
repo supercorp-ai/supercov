@@ -18,6 +18,7 @@ PROJECTS = {
     # The files whose mutants need seconds of tests, not minutes.
     "math-part": {"source": "src", "env": {"CALCULATOR": "Native"}, "phpunit": 11, "driver": False,
                   "filter": "^src/(BigRational|BigInteger|RoundingMode|Exception/)", "excludes": ["BigDecimal.php", "BigNumber.php", "Internal"]},
+    "termwind": {"source": "src", "env": {}, "phpunit": 13, "driver": True, "runner": "vendor/bin/pest"},
     "math13": {"source": "src", "env": {"CALCULATOR": "Native"}, "phpunit": 13, "driver": True},
 }
 
@@ -76,7 +77,7 @@ def coverage_commands(name):
     return commands
 
 
-def infection_config(name):
+def infection_config(name, phar=""):
     path = directory(name) / "infection.json"
     where = {"directories": [PROJECTS[name]["source"]]}
     if "excludes" in PROJECTS[name]:
@@ -84,6 +85,7 @@ def infection_config(name):
     path.write_text(json.dumps({
         "source": where,
         "mutators": {"@default": True},
+        **({"phpUnit": {"customPath": phar}} if phar else {}),
     }))
     return path
 

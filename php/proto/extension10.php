@@ -29,7 +29,11 @@ final class SupercovTests
             if ($test instanceof TestSuite) {
                 self::number($test);
             } elseif ($test instanceof TestCase) {
-                self::$numbers[$test->valueObjectForEvents()->id()] ??= count(self::$numbers);
+                $number = self::$numbers[$test->valueObjectForEvents()->id()] ??= count(self::$numbers);
+                if (getenv('SUPERCOV_COVERS') !== false) {
+                    require_once __DIR__ . '/covers.php';
+                    SupercovCovers::add($number, $test::class, $test->name());
+                }
             } else {
                 self::$numbers[spl_object_hash($test)] ??= count(self::$numbers);
             }
@@ -55,7 +59,10 @@ final class SupercovExtension implements Extension
                             }
                         }
                     }
-                    throw new RuntimeException('no suite');
+                    // A ParaTest worker is handed one file after another, so it numbers tests as they come.
+                    if (getenv('TEST_TOKEN') === false) {
+                        throw new RuntimeException('no suite');
+                    }
                 }
             },
             new class implements PreparationStartedSubscriber {
@@ -74,8 +81,10 @@ final class SupercovExtension implements Extension
             new class implements ExecutionFinishedSubscriber {
                 public function notify(ExecutionFinished $event): void
                 {
-                    file_put_contents(getenv('SUPERCOV_EVIDENCE') . '/tests.json', json_encode(
-                        ['tests' => array_keys(SupercovTests::$numbers), 'times' => SupercovRecorder::times()],
+                    $name = getenv('TEST_TOKEN') === false ? 'tests' : 'tests-' . getmypid();
+                    file_put_contents(getenv('SUPERCOV_EVIDENCE') . "/{$name}.json", json_encode(
+                        ['tests' => array_keys(SupercovTests::$numbers), 'times' => SupercovRecorder::times()]
+                            + (class_exists('SupercovCovers', false) ? ['covers' => SupercovCovers::$tests, 'declared' => SupercovCovers::$lines, 'root' => getcwd()] : []),
                         JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR | JSON_FORCE_OBJECT,
                     ));
                 }

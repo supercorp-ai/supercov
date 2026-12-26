@@ -171,10 +171,15 @@ final class SupercovMutants
             static fn (int $reach): array => $plan['reach'][$reach], array_unique(array_column($plan['mutants'], 'reach')),
         ))));
         sort($needed);
-        $size = $parts = [];
+        // A class that takes long by itself is shared out too.
+        $most = max(50_000_000, array_sum(array_intersect_key($plan['times'], array_flip($needed))) / (4 * $slots));
+        $size = $parts = $spent = [];
         foreach ($needed as $test) {
-            $size[$groups[$test]] = ($size[$groups[$test]] ?? 0) + ($plan['times'][$test] ?? 0);
-            $parts[$groups[$test]][] = $test;
+            $part = $groups[$test] . '#' . (int) (($spent[$groups[$test]] ?? 0) / $most);
+            $time = $plan['times'][$test] ?? 0;
+            $spent[$groups[$test]] = ($spent[$groups[$test]] ?? 0) + $time;
+            $size[$part] = ($size[$part] ?? 0) + $time;
+            $parts[$part][] = $test;
         }
         arsort($size);
         $load = array_fill(0, $slots, 0);
@@ -220,6 +225,9 @@ final class SupercovMutants
         $warm = new SplQueue();
         $switch = new SplQueue();
         $cold = new SplQueue();
+        // The one with the most to run first, so that none is left alone at the end.
+        $length = array_map(static fn (array $tests): int => array_sum(array_intersect_key($state['times'], array_flip($tests))), $plan['reach']);
+        usort($plan['mutants'], static fn (array $a, array $b): int => [$length[$b['reach']], $a['n']] <=> [$length[$a['reach']], $b['n']]);
         foreach ($plan['mutants'] as $mutant) {
             if ($mutant['kind'] === 'switch') {
                 $switch[] = $mutant;
