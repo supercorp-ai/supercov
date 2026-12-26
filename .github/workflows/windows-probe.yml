@@ -33,7 +33,6 @@ jobs:
           shared-key: ci
           save-if: false
       - run: time cargo build --locked -p supercov
-      - run: time cargo test --locked -p supercov-engine --lib -- a_lock_gradle_holds_is_not_copied
       - name: Gradle, several modules
         if: ${{ !cancelled() }}
         run: |
@@ -48,7 +47,7 @@ jobs:
             @TaskAction
             fun run() {
               val result = exec.exec {
-                commandLine("$BINARY", "--", "gradlew.bat", ":kotlinpoet:test", ":interop:javapoet:test")
+                commandLine("$BINARY", "--", "./gradlew", ":kotlinpoet:test", ":interop:javapoet:test")
                 isIgnoreExitValue = true
               }
               println("NESTED EXIT " + result.exitValue)
@@ -62,5 +61,10 @@ jobs:
             echo "::endgroup::"
           done
           "$BINARY" runs latest || true
-          "$BINARY" -- gradlew.bat :kotlinpoet:test :interop:javapoet:test > /dev/null 2>&1; echo "PLAIN EXIT $?"
+          "$BINARY" -- ./gradlew :kotlinpoet:test :interop:javapoet:test > /dev/null 2>&1; echo "PLAIN EXIT $?"
           "$BINARY" runs latest || true
+          echo "::group::supercov test, as it finds the command itself"
+          mkdir -p "$RUNNER_TEMP/found/src/test/java" && cd "$RUNNER_TEMP/found" && cp ../kotlinpoet/gradlew* . && cp -r ../kotlinpoet/gradle .
+          echo 'plugins { java }' > build.gradle.kts; echo 'rootProject.name = "found"' > settings.gradle.kts
+          "$BINARY" test --plan; "$BINARY" test || echo "FOUND EXIT $?"
+          echo "::endgroup::"
