@@ -51,14 +51,18 @@ if (is_file("{$project}/vendor/autoload.php")) {
     require "{$project}/vendor/autoload.php";
 }
 
-/** Forgets comments, layout and the way a value is written. */
+/** Forgets comments, layout, the way a value is written, and braces that only hold statements together. */
 final class Plain extends NodeVisitorAbstract
 {
-    public function leaveNode(Node $node): ?int
+    public function leaveNode(Node $node): int|array|null
     {
         $node->setAttributes([]);
 
-        return $node instanceof Node\Stmt\Nop ? NodeVisitor::REMOVE_NODE : null;
+        return match (true) {
+            $node instanceof Node\Stmt\Nop => NodeVisitor::REMOVE_NODE,
+            $node instanceof Node\Stmt\Block => $node->stmts,
+            default => null,
+        };
     }
 }
 
