@@ -1295,6 +1295,12 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
            supercovBrowserMode(config)\n\
              ? {{ browser: {{ commands: supercovBrowserCommands(process.cwd()) }} }}\n\
              : {{}};\n\
+         // A server finds each file in this copy that is there, and serves\n\
+         // what lies around the project. A browser's is made from this file\n\
+         // too, once there is one.\n\
+         const serveFromCopy = (server) => {{\n\
+           if (server) process.__SUPERCOV_SERVE_FROM_COPY__?.(server);\n\
+         }};\n\
          // Child projects do not inherit root setupFiles. Resolve each project's\n\
          // environment after Vitest has loaded file/glob/inline configs and\n\
          // applied --project, preserving the runner's own config semantics.\n\
@@ -1314,7 +1320,9 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
                // Their parent generates the browser command exports.\n\
                const server = project.browser?.parent ?? project.browser;\n\
                if (server?.commands) Object.assign(server.commands, commands);\n\
+               serveFromCopy(server?.vite);\n\
              }}\n\
+             serveFromCopy(project.vite ?? project.server);\n\
            }}\n\
          }};\n\
          // Vitest's coverage measures the instrumented copy, probes included:\n\
@@ -1335,6 +1343,7 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
            const loaded = originalPath ? await loadConfigFromFile(env, originalPath, process.cwd(), undefined, undefined, process.__SUPERCOV_VITEST_CONFIG_LOADER__) : undefined;\n\
            const config = mergeConfig(loaded?.config ?? {{}}, {{\n\
              cacheDir: resolve(process.cwd(), '.supercov/vitest-cache'),\n\
+             plugins: [{{ name: 'supercov:copy', configureServer: serveFromCopy }}],\n\
              test: {{ setupFiles: [resolve(process.cwd(), supercovSetupFile(loaded?.config))], maxConcurrency: 1, ...supercovBrowserTest(loaded?.config) }},\n\
            }});\n\
            supercovSkipCoverageThresholds(config.test?.coverage);\n\

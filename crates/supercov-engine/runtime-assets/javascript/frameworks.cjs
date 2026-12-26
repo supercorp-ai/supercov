@@ -204,6 +204,57 @@ const jestRuntime = `
 })((module.exports.default ?? module.exports).prototype, process.__SUPERCOV_JEST_MODULE__); } catch {}
 `.replace(/\n\s*/g, " ");
 
+// Jest finds a file by its real path, so one that lies outside the package in
+// its repository, a setup file the packages share, finds the checkout's package
+// from there and not the copy's (moduleHooks.cjs). All that Jest finds, its
+// configuration's files too, comes from two functions of its resolver.
+const jestResolver = `
+;try { ((resolver, inCopy) => {
+    const given = (found) => (typeof found === "string" && inCopy(found)) || found;
+    const { findNodeModule: find, findNodeModuleAsync: findAsync } = resolver;
+    if (find.name === "supercovFind")
+        return;
+    resolver.findNodeModule = function supercovFind(...args) {
+        return given(find.apply(this, args));
+    };
+    if (findAsync)
+        resolver.findNodeModuleAsync = async function supercovFind(...args) {
+            return given(await findAsync.apply(this, args));
+        };
+})(module.exports.default ?? module.exports, process.__SUPERCOV_IN_COPY__); } catch {}
+`.replace(/\n\s*/g, " ");
+
+// Vite, as well, and what it finds in a directory its options do not allow it
+// refuses to serve: it allows the repository, which is the copy's where it runs.
+const served = new WeakSet();
+/** Has `server`, Vite's, find what the copy has there, and serve what lies around it. */
+function serveFromCopy(server) {
+    const { inCopy } = require("./moduleHooks.cjs");
+    const { inTheCheckout } = require("./runnerEvidence.cjs");
+    const slashed = (path) => (sep === "/" ? path : path.replaceAll(sep, "/"));
+    const { allow } = server.config.server.fs;
+    for (const directory of [...allow]) {
+        const around = slashed(inTheCheckout(resolve(directory)));
+        if (!allow.includes(around))
+            allow.push(around);
+    }
+    // Before Vite 6 a server has one container, and one for each of its
+    // environments since.
+    const containers = server.environments
+        ? Object.values(server.environments).map((environment) => environment.pluginContainer)
+        : [server.pluginContainer];
+    for (const container of containers.filter((container) => !served.has(container))) {
+        served.add(container);
+        const { resolveId } = container;
+        container.resolveId = async function (...args) {
+            const found = await resolveId.apply(this, args);
+            const [, file, query] = /^([^?]*)(.*)$/s.exec(found?.id ?? "");
+            const copied = file && inCopy(sep === "/" ? file : resolve(file));
+            return copied ? { ...found, id: slashed(copied) + query } : found;
+        };
+    }
+}
+
 // `next build` type-checks in a worker of its own instead of running tsc. A
 // probe in a condition stops TypeScript narrowing through it, so an inferred
 // return type widens, and a file outside the source roots that calls the
@@ -253,6 +304,10 @@ function appended(content, filename) {
         return append(content, `${widened}${unchecked}`);
     if (sendAsProject && SEND.test(filename))
         return `${content}\n${sendAsProject}`;
+    if (/[\\/]jest-resolve[\\/]build[\\/](?:index|resolver)\.js$/.test(filename)) {
+        Object.defineProperty(process, "__SUPERCOV_IN_COPY__", { configurable: true, enumerable: false, writable: true, value: require("./moduleHooks.cjs").inCopy });
+        return `${content}\n${jestResolver}`;
+    }
     if (/[\\/]jest-runtime[\\/]build[\\/]index\.js$/.test(filename)) {
         for (const [name, value] of [["__SUPERCOV_JEST_MODULE__", jestModule], ["__SUPERCOV_PARSED_MAPPINGS__", parsedMappings]])
             Object.defineProperty(process, name, { configurable: true, enumerable: false, writable: true, value });
@@ -261,4 +316,4 @@ function appended(content, filename) {
     return content;
 }
 
-module.exports = { appended };
+module.exports = { appended, serveFromCopy };

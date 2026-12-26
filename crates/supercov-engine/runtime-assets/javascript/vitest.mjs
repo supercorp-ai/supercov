@@ -2,8 +2,11 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { relative, resolve, sep } from "node:path";
 import { afterAll, afterEach, beforeEach } from "vitest";
-// Supercov's own files as this process has them, past Node's loader.
-const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
+// Supercov's own files as this process has them, past Node's loader. For an
+// environment that is a page's, Vite makes `new URL("./", import.meta.url)` a
+// place on the page's server, or a name that is not there: so not in one piece.
+const here = import.meta.url;
+const { part } = process[Symbol.for(`supercov ${new URL("./", here).href}`)] ?? { part: createRequire(here) };
 const { inferTestProvenance, testTags } = part("./provenance.cjs");
 const { strongJob } = part("./strongJob.cjs");
 const { appendEvidenceRecord, ownCrypto } = part("./atomic.cjs");
