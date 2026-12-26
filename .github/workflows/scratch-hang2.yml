@@ -1,0 +1,29 @@
+name: scratch hang2
+on:
+  push:
+    branches: [scratch/hang2]
+permissions: { actions: read, contents: read }
+jobs:
+  loop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { mode: plain, at: 6 }
+          - { mode: plain, at: 9 }
+          - { mode: measured, at: 6 }
+          - { mode: measured, at: 9 }
+          - { mode: measured, at: 7 }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - run: npm ci --no-audit --no-fund --silent; npx playwright install --with-deps chromium | tail -2
+      - uses: actions/download-artifact@v4
+        with: { name: supercov, path: bin, run-id: 51944233916, github-token: "${{ github.token }}" }
+      - run: |
+          chmod +x bin/*; ls -la bin; mkdir -p "$RUNNER_TEMP/w" && cd "$RUNNER_TEMP/w"
+          python3 "$GITHUB_WORKSPACE/st/hang2.py" ${{ matrix.mode }} 75 ${{ matrix.at }} 240 "$GITHUB_WORKSPACE/bin/supercov" "$GITHUB_WORKSPACE/node_modules"
