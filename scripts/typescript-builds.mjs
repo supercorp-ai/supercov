@@ -9,9 +9,11 @@
 //     where the command alone stops: the copy says `@ts-nocheck`;
 //   - JavaScript checked by its JSDoc types (`checkJs`) had errors it has not:
 //     the types of a parameter are lost in the copy;
-//   - a declaration could name a type otherwise than the author's file does;
-//   - `tsc -b` left the notes of the copy's build in the project, by which its
-//     next build had nothing to do and wrote no output.
+//   - a declaration could name a type otherwise than the author's file does.
+//
+// A build of the authors' files keeps notes that say nothing of the copy its
+// output is in. They must not reach the project, whose next build would find
+// nothing to do and write no output.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
