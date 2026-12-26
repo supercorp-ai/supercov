@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -301,13 +301,17 @@ test("where a package of types is, is asked once of each directory", t => {
 // of a file what the author's or the copy's text of it is. Before TypeScript
 // 5.0 all of its code is on one object, `ts`.
 const COMMAND = `
-const { readFileSync } = require('node:fs');
+const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const said = [];
 const file = (name) => process.cwd().replaceAll('\\\\', '/') + '/src/' + name;
-@var sys = { args: process.argv.slice(2), readFile(name) { try { return readFileSync(name, 'utf8'); } catch {} } };
+@var sys = {
+  args: process.argv.slice(2),
+  readFile(name) { try { return readFileSync(name, 'utf8'); } catch {} },
+  writeFile(name, text) { mkdirSync(require('node:path').dirname(name), { recursive: true }); writeFileSync(name, text); },
+};
 @function createSourceFile(fileName, text) { return { fileName, text }; }
 @function bindSourceFile(source) { source.bound = true; }
-@function getTsBuildInfoEmitOutputFilePath(options) { return options.incremental ? options.tsBuildInfoFile ?? process.cwd() + '/packages/tsconfig.tsbuildinfo' : undefined; }
+@function getTsBuildInfoEmitOutputFilePath(options) { return options.incremental ? options.tsBuildInfoFile ?? process.cwd().replaceAll('\\\\', '/') + '/packages/tsconfig.tsbuildinfo' : undefined; }
 @function getParsedCommandLineOfConfigFile(name) { return name ? { options: JSON.parse(name) } : undefined; }
 @function createProgram(...given) {
   const { options, host } = given.length > 1 ? { options: given[1], host: given[2] } : given[0];
@@ -331,7 +335,11 @@ const file = (name) => process.cwd().replaceAll('\\\\', '/') + '/src/' + name;
         write(written.fileName + '.js.map', 'map of ' + written.text, 'mark', 'onError', from, 'more');
         if (declaration) write(written.fileName + '.d.ts', 'types of ' + written.text, 'mark', 'onError', from, 'more');
       }
-      if (options.incremental) write(options.tsBuildInfoFile, 'notes', 'mark');
+      const notes = @getTsBuildInfoEmitOutputFilePath(options);
+      if (notes) {
+        write(notes, 'notes after ' + @sys.readFile(notes), 'mark');
+        @sys.writeFile(notes, 'notes');
+      }
       return 'emitted';
     },
   };
@@ -349,10 +357,10 @@ const file = (name) => process.cwd().replaceAll('\\\\', '/') + '/src/' + name;
 const LATEST = `"use strict";${COMMAND.replaceAll("@function", "function").replace("@var", "var").replace("@noop", "() => {}").replaceAll("@", "")}`;
 const EARLIER = `"use strict";var ts = {};${COMMAND.replace(/^@(?:function|var) (\w+)( =)?/gmu, (_, name, assigned) => assigned ? `ts.${name} =` : `ts.${name} = function ${name}`).replaceAll("@", "ts.")}`;
 
-function commands(t, { text = LATEST, file = "tsc.js", env = {}, kept = true } = {}) {
+function commands(t, { text = LATEST, file = "tsc.js", env = {}, kept = true, at = "app", parts = false } = {}) {
   const root = realpathSync(mkdtempSync(resolve(tmpdir(), "supercov-tsc-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const copy = resolve(root, ".supercov/workspaces/workspace-2/app");
+  const copy = resolve(root, ".supercov/workspaces/workspace-2", at);
   const write = (name, contents) => {
     mkdirSync(dirname(resolve(copy, name)), { recursive: true });
     writeFileSync(resolve(copy, name), contents);
@@ -364,7 +372,7 @@ function commands(t, { text = LATEST, file = "tsc.js", env = {}, kept = true } =
   write("src/plain.ts", "plain");
   write(".supercov/node_modules/authored-sources.json", JSON.stringify(["src/a.ts"]));
   const runtime = (name) => resolve(copy, ".supercov/node_modules", name);
-  return (options, form = "array") => {
+  const tsc = (options, form = "array") => {
     const result = spawnSync(process.execPath, [
       "--require", runtime("v8CoverageHook.cjs"), `--import=${pathToFileURL(runtime("register.mjs")).href}`,
       resolve(copy, "node_modules/typescript/lib", file), form, options === undefined ? "" : JSON.stringify(options),
@@ -377,6 +385,7 @@ function commands(t, { text = LATEST, file = "tsc.js", env = {}, kept = true } =
     const notes = answer.options.tsBuildInfoFile?.replace(root.replaceAll("\\", "/"), "<project>");
     return { ...answer, said: answer.said.map((line) => line.replace(root.replaceAll("\\", "/"), "<project>")), notes };
   };
+  return parts ? { copy, tsc } : tsc;
 }
 
 test("tsc checks files as written, and writes the code of the copies", t => {
@@ -414,18 +423,55 @@ test("a tsc that is none of these runs as it is", t => {
   assert.deepEqual(commands(t, { text: LATEST.replaceAll("executeCommandLine", "run") })({}), nothing);
 });
 
-test("tsc's notes on a build stay in the copy, and those on a check are kept for the next run's", t => {
-  const tsc = commands(t);
-  const built = tsc({ incremental: true });
-  assert.equal(built.notes, "/.supercov/typescript/packages/tsconfig.tsbuildinfo");
-  assert.equal(built.said.at(-1), "/.supercov/typescript/packages/tsconfig.tsbuildinfo notes mark");
+test("a build goes by the notes of the builds before it in the copy, until the command removes them", t => {
+  const { copy, tsc } = commands(t, { parts: true });
+  const notes = resolve(copy, "packages/tsconfig.tsbuildinfo");
+  const place = (path, text) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+  };
+  // What it went by, and where it wrote.
+  const build = (options) => tsc({ incremental: true, ...options }).said.at(-1);
+  // The project's own say what the project has.
+  place(notes, "the project's");
+  assert.equal(build(), "/packages/tsconfig.tsbuildinfo notes after undefined mark");
+  for (const _ of ["again", "and again"])
+    assert.equal(build(), "/packages/tsconfig.tsbuildinfo notes after notes mark");
+  // Touched, as a build that has nothing to do does, they are the same.
+  utimesSync(notes, 4e9, 4e9);
+  assert.equal(build(), "/packages/tsconfig.tsbuildinfo notes after notes mark");
+  assert.ok(existsSync(resolve(copy, ".supercov/typescript/packages/tsconfig.tsbuildinfo")));
+  assert.equal(tsc({ incremental: true }).notes, undefined);
+  // Removed, or others in their place.
+  rmSync(notes);
+  assert.equal(build(), "/packages/tsconfig.tsbuildinfo notes after undefined mark");
+  renameSync(notes, `${notes}.moved`);
+  place(notes, "another's");
+  assert.equal(build(), "/packages/tsconfig.tsbuildinfo notes after undefined mark");
+  // Where nothing is yet, and nothing is asked for.
+  assert.equal(build({ tsBuildInfoFile: resolve(copy, "made/for/notes").replaceAll("\\", "/") }), "/made/for/notes notes after undefined mark");
+  assert.equal(tsc({}).notes, undefined);
+  // Out of the copy, by another name or through a link: nothing is written
+  // there, and what is there now is not read, whoever wrote it.
+  mkdirSync(resolve(copy, "../../../../node_modules/.tmp"), { recursive: true });
+  symlinkSync(resolve(copy, "../../../../node_modules/.tmp"), resolve(copy, "node_modules/.tmp"), "junction");
+  const linked = `${copy.replaceAll("\\", "/")}/node_modules/.tmp/app.tsbuildinfo`;
+  for (const [asked, given] of [["/elsewhere/kept", "outside/elsewhere/kept"], [linked, "node_modules/.tmp/app.tsbuildinfo"]])
+    for (const _ of ["once", "again"])
+      assert.equal(build({ tsBuildInfoFile: asked }), `/.supercov/typescript/${given} notes after undefined mark`);
+  assert.deepEqual(readdirSync(resolve(copy, "node_modules/.tmp")), []);
+  // A mutation pass checks nothing: it builds.
+  assert.equal(commands(t, { env: { SUPERCOV_STRONG: "1" } })({ incremental: true, noEmit: true }).notes, undefined);
+});
+
+test("tsc's notes on a check are kept for the next run's", t => {
   // Named by the way to it from the copy, which is another for each copy.
-  assert.equal(tsc({ incremental: true, noEmit: true }).notes, "<project>/.supercov/cache/typescript/workspace-2/packages/tsconfig.tsbuildinfo");
-  assert.equal(tsc({ incremental: true, tsBuildInfoFile: "/elsewhere/kept" }).notes, "/.supercov/typescript/outside/elsewhere/kept");
-  assert.equal(tsc({ noEmit: true }).notes, undefined);
-  // A mutation pass checks nothing, and a container may have the copy alone.
-  assert.equal(commands(t, { env: { SUPERCOV_STRONG: "1" } })({ incremental: true, noEmit: true }).notes, "/.supercov/typescript/packages/tsconfig.tsbuildinfo");
-  assert.equal(commands(t, { kept: false })({ incremental: true, noEmit: true }).notes, "/packages/tsconfig.tsbuildinfo");
+  assert.equal(commands(t)({ incremental: true, noEmit: true }).notes, "<project>/.supercov/cache/typescript/workspace-2/packages/tsconfig.tsbuildinfo");
+  assert.equal(commands(t, { at: "repo/packages/app" })({ incremental: true, noEmit: true }).notes, "<project>/.supercov/cache/typescript/workspace-2/packages/tsconfig.tsbuildinfo");
+  assert.equal(commands(t)({ incremental: true, noEmit: true, tsBuildInfoFile: "/elsewhere/kept" }).notes, "<project>/.supercov/cache/typescript/workspace-2/outside/elsewhere/kept");
+  assert.equal(commands(t)({ noEmit: true }).notes, undefined);
+  // A container may have the copy alone.
+  assert.equal(commands(t, { kept: false })({ incremental: true, noEmit: true }).notes, undefined);
   // Before TypeScript 3.6 the function that names them has another name.
   assert.equal(commands(t, { text: EARLIER.replaceAll("getTsBuildInfoEmitOutputFilePath", "getOutputPathForBuildInfo") })({ incremental: true, tsBuildInfoFile: "own" }).notes, "own");
 });

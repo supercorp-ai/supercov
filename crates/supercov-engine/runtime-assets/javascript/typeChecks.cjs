@@ -15,6 +15,7 @@
 // only a type, a `const enum`, a decorator's metadata) is as a program of the
 // copies has it. One of those beside one of the authors' files, which ts-jest had,
 // resolves, reads and binds all a project imports a second time.
+const { dirname } = require("node:path");
 const { files, part } = require("./processStart.cjs");
 const { authoredFile, inCopy, workspace } = part("./sourceText.cjs");
 
@@ -189,21 +190,65 @@ function forTypeChecks(ts) {
     return given;
 }
 
-// Where `tsc` keeps its notes for the next build (`.tsbuildinfo`), instead of in
-// `file`. They say which files need no output again, and what a run puts out
-// stays in its copy: by the project's own notes the copy would miss an output,
-// and by the copy's the project. So a build's are the copy's. A check puts out
-// nothing, and its notes are kept for the next run's: they name each package by
-// the way to it, which is another from the copy than from the project.
-const notesAt = (file, checks) => {
-    const copy = workspace.replaceAll("\\", "/");
-    const local = inCopy(file) ?? `outside/${file.split(/[:\\/]+/).filter(Boolean).join("/")}`;
-    if (!checks || strong)
-        return `${copy}.supercov/typescript/${local}`;
-    // A container that has the copy alone keeps them there.
+// `tsc` keeps notes for the next time (`.tsbuildinfo`), which say of a build what
+// needs no output again. What a run puts out stays in its copy: by the project's
+// own notes the copy would miss an output, and by the copy's the project.
+const copy = workspace.replaceAll("\\", "/");
+const local = (file) => inCopy(file) ?? `outside/${file.split(/[:\\/]+/).filter(Boolean).join("/")}`;
+
+// Each file of notes this process builds by, with its record in
+// `.supercov/typescript`: which file it is that a build in this copy wrote there.
+// The next build writes over it. One that is removed and made again is another.
+const records = new Map();
+const identity = (file) => {
+    const { ino, birthtimeMs } = files.statSync(file, { throwIfNoEntry: false }) ?? {};
+    return `${ino} ${birthtimeMs}`;
+};
+const keep = (file) => files.writeFileSync(records.get(file), identity(file));
+/** Whether a file lies in the copy, and where no link leads out of it. */
+const ofCopy = (file) => {
+    if (inCopy(file) === undefined)
+        return false;
+    let directory = dirname(file);
+    while (!files.existsSync(directory))
+        directory = dirname(directory);
+    return inCopy(files.realpathSync(directory)) !== undefined;
+};
+
+/**
+ * Where a build has its notes: in `file`, as without Supercov, so a command that
+ * removes them with its last output builds everything again. Those there that no
+ * build in this copy wrote are the project's, and go. By their record they stay in
+ * the copy when the command's files are brought to the project (workspace.rs).
+ */
+const ofBuild = (file) => {
+    const record = `${copy}.supercov/typescript/${local(file)}`;
+    // Elsewhere, whether the command removed them is not to be known: a build
+    // goes by its own alone.
+    if (!ofCopy(file)) {
+        if (!records.has(file))
+            files.rmSync(record, { force: true });
+        records.set(file);
+        return record;
+    }
+    if (!files.existsSync(record) || files.readFileSync(record, "utf8") !== identity(file))
+        files.rmSync(file, { force: true });
+    records.set(file, record);
+    files.mkdirSync(dirname(record), { recursive: true });
+    keep(file);
+    return file;
+};
+
+/**
+ * Where a check has its notes. It puts out nothing, and they are kept for the
+ * next run's: they name each package by the way to it, which is another from the
+ * copy than from the project. A container that has the copy alone has them there.
+ */
+const ofCheck = (file) => {
     const kept = `${process.env.SUPERCOV_SOURCE_PROJECT_ROOT}/.supercov`.replaceAll("\\", "/");
     // Runs at the same time have a copy each, `workspace-2` the second.
-    return files.existsSync(kept) ? `${kept}/cache/typescript/${copy.split("/").at(-3)}/${local}` : file;
+    const [, name] = copy.slice(copy.lastIndexOf("/.supercov/") + "/.supercov/".length).split("/");
+    return files.existsSync(kept) ? `${kept}/cache/typescript/${name}/${local(file)}` : file;
 };
 
 // A program's outputs that run.
@@ -216,16 +261,22 @@ const CODE = /\.[cm]?jsx?(?:\.map)?$/;
  */
 function forCommand(ts) {
     const { createProgram, getParsedCommandLineOfConfigFile, getTsBuildInfoEmitOutputFilePath, sys } = ts;
-    const { readFile } = sys;
+    const { readFile, writeFile } = sys;
     const authored = written(readFile);
     let bundled = false;
     sys.readFile = (name, ...rest) => (bundled ? undefined : authored(name)) ?? readFile(name, ...rest);
+    sys.writeFile = (name, ...rest) => {
+        writeFile(name, ...rest);
+        if (records.get(name))
+            keep(name);
+    };
     const withNotes = (...asked) => {
         const parsed = getParsedCommandLineOfConfigFile(...asked);
         // TypeScript has had this function since 3.6, and notes since 3.4.
         const notes = parsed && getTsBuildInfoEmitOutputFilePath?.(parsed.options);
-        if (notes)
-            parsed.options.tsBuildInfoFile = notesAt(notes, parsed.options.noEmit);
+        const at = notes && (parsed.options.noEmit && !strong ? ofCheck : ofBuild)(notes);
+        if (at !== notes)
+            parsed.options.tsBuildInfoFile = at;
         return parsed;
     };
     const create = (...asked) => {

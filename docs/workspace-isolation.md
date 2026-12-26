@@ -39,8 +39,9 @@ and the instrumented copy is not what you wrote:
   with `--noEmit`, by the check `next build` runs, and by ts-node and ts-jest
   as they compile: a type error in your files stops the command as it does
   without Supercov. The code they write or run is compiled from the
-  instrumented copy. `tsc` keeps its notes for the next build or check
-  (`.tsbuildinfo`) in `.supercov`, and leaves your project's own alone.
+  instrumented copy. The notes `tsc` takes on a build (`.tsbuildinfo`) stay in
+  that copy with what it built. Those on a check are kept in `.supercov` for the
+  next run. Your project's own are left alone.
   TypeScript 7's `tsc` is a native program that still checks the instrumented
   copy, where an error in a file Supercov measures goes unreported.
 - Biome, oxlint, dprint, cspell and knip run on your source as you wrote it:

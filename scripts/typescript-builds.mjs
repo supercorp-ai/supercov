@@ -71,6 +71,9 @@ try {
   ].join('\n'));
   write('tsconfig.json', options({ outDir: 'dist', rootDir: 'src', declaration: true, sourceMap: true }).replace(/\}$/u, ', "include": ["src"] }'));
   write('tsconfig.kept.json', '{ "extends": "./tsconfig.json", "compilerOptions": { "composite": true } }');
+  // Its notes beside what it says of: cleaned up with that, or not.
+  write('tsconfig.inside.json', '{ "extends": "./tsconfig.json", "compilerOptions": { "composite": true, "tsBuildInfoFile": "dist/notes.tsbuildinfo" } }');
+  write('clean.js', 'for (const path of process.argv.slice(2)) require("node:fs").rmSync(path, { recursive: true, force: true });\n');
   write('tsconfig.types.json', '{ "extends": "./tsconfig.json", "compilerOptions": { "noEmit": true, "declaration": false, "incremental": true } }');
   // What a parameter is, and that it may be left out, its JSDoc says.
   write('lib/half.js', '/** @param {number | null} [n] */\nexports.half = (n) => n && n > 1 ? n / 2 : 0;\n');
@@ -145,6 +148,17 @@ try {
     clean();
     assert.deepEqual((({ status, tests }) => [status, tests])(run([[tsc, '-b', 'tsconfig.kept.json'], TESTS], true)), [0, '3']);
     assert.ok(!existsSync(resolve(project, 'tsconfig.kept.tsbuildinfo')), `${version}: the copy's notes in the project`);
+    // One built again in a command, after the last output was removed: with
+    // the notes on it everything is written again, and without them nothing.
+    for (const [removed, tests] of [[[], '3'], [['dist', 'tsconfig.kept.tsbuildinfo'], '3'], [['dist'], undefined]]) {
+      clean();
+      const cleaned = removed.length ? [['clean.js', ...removed]] : [];
+      const { plain } = same(`${version}: --build after removing ${removed.join(' and ') || 'nothing'}`, [[tsc, '-b', 'tsconfig.kept.json'], ...cleaned, [tsc, '-b', 'tsconfig.kept.json'], TESTS]);
+      if (tests)
+        assert.equal(plain.tests, tests, plain.all);
+    }
+    clean();
+    assert.equal(same(`${version}: notes in the output`, [[tsc, '-b', 'tsconfig.inside.json'], ['clean.js', 'dist'], [tsc, '-b', 'tsconfig.inside.json'], TESTS]).plain.tests, '3');
     // JavaScript whose types are its comments'.
     clean();
     assert.equal(same(`${version}: checkJs`, [[tsc, '-p', 'tsconfig.js.json']]).plain.status, 0);
