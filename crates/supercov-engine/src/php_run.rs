@@ -347,6 +347,54 @@ fn nothing_recorded(command: &str, exit_code: i32) -> String {
 mod tests {
     use super::*;
 
+    fn request(root: &Path, command: &[&str]) -> DirectPhpRunRequest {
+        DirectPhpRunRequest {
+            root: root.to_owned(),
+            command: command.iter().map(|word| (*word).to_owned()).collect(),
+            run_id: "run_of_this_test".into(),
+            started_at: "2026-12-26T00:00:00.000Z".into(),
+        }
+    }
+
+    #[test]
+    fn a_run_refuses_an_empty_command() {
+        let refused = run_direct_php(&request(Path::new("nowhere"), &[]), &mut Vec::new());
+        assert_eq!(refused.unwrap_err(), "test command must not be empty");
+    }
+
+    /// A run whose process died is cleaned up by the next one, which says so
+    /// whatever comes of its own.
+    #[test]
+    fn a_run_recovers_one_that_died() {
+        use crate::lifecycle::{RunState, RunStateStatus, write_run_state};
+        let root = tempfile::tempdir().unwrap().keep();
+        let root = crate::test_directory::TestDirectory::adopt(root);
+        let abandoned = "2026-01-01T00-00-00-000Z";
+        std::fs::create_dir_all(root.join(".supercov/work").join(abandoned)).unwrap();
+        let state = RunState {
+            id: abandoned.into(),
+            pid: u32::MAX,
+            root: root.display().to_string(),
+            workspace: root.display().to_string(),
+            started_at: "start".into(),
+            updated_at: "update".into(),
+            status: RunStateStatus::Testing,
+            signal: None,
+            error: None,
+        };
+        write_run_state(&root, &state).unwrap();
+        let mut diagnostics = Vec::new();
+        let refused = run_direct_php(&request(&root, &["phpunit"]), &mut diagnostics);
+        let refused = refused.unwrap_err();
+        assert!(
+            refused.starts_with("no PHP source files were found to measure"),
+            "{refused}"
+        );
+        let said = String::from_utf8(diagnostics).unwrap();
+        let recovered = format!("[supercov] recovered abandoned run(s): {abandoned}\n");
+        assert_eq!(said, recovered);
+    }
+
     #[test]
     fn a_copy_keeps_the_directories_the_project_s_files_are_in() {
         let of = |files: &[&str]| files.iter().map(|file| (*file).to_owned()).collect();
