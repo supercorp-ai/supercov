@@ -499,7 +499,20 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
         var none = Enumerable.Repeat(-1, leaves.Count).ToArray();
         var text = only != null ? Leaf(0, none, True, False) : Build(e, none, True, False);
         map.Decisions[e.Span] = d;
-        // The lines that the conditions no longer take.
-        return Lead(e) + text + (Flat > 0 ? "" : new string('\n', Math.Max(0, Lines(e.ToString()) - Lines(text)))) + Trail(e);
+        return Lead(e) + text + (Flat > 0 ? "" : Rest(e, Lines(text))) + Trail(e);
+    }
+
+    /// <summary>The lines that an expression takes and `taken` of which its one line of code has: empty, but for each `#if`, `#else` and `#endif` in it with what they leave out.</summary>
+    string Rest(ExpressionSyntax e, int taken)
+    {
+        var kept = e.DescendantTrivia().Where(t => (t.IsDirective || t.IsKind(SyntaxKind.DisabledTextTrivia)) && e.Span.Contains(t.Span)).Select(t => t.FullSpan).ToList();
+        var (first, last) = (Text.Lines.IndexOf(e.SpanStart), Text.Lines.IndexOf(e.Span.End));
+        var text = new StringBuilder();
+        for (var line = first + 1 + taken; line <= last; line++)
+        {
+            var span = Text.Lines[line].Span;
+            text.Append('\n').Append(kept.Any(k => k.OverlapsWith(span)) ? Text.ToString(span) : "");
+        }
+        return text.ToString();
     }
 }

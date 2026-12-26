@@ -206,4 +206,12 @@ public static class Table
         0 => 1,
         _ => 2,
     };
+
+    public static bool Both(int a, int b) =>
+#if !NEVER
+        a > 1 &&
+#else
+        a > 2 &&
+#endif
+        b > 1;
 }
