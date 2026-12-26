@@ -1,14 +1,17 @@
 <?php
 // Checks that the shared copy with mutant N switched on is the program Infection
-// writes to disk for it: both are parsed and compared without comments, layout
-// or the way a string is quoted.
+// writes to disk for it: the text comes from Infection's own printer (which leaves
+// out parentheses the source did not have), and both are parsed and compared
+// without comments, layout or the way a string is quoted.
 //
 //   php exact.php <project> <source directory> <part> <parts> [file filter] [every Nth mutant]
 declare(strict_types=1);
 
 require __DIR__ . '/mutate.php';
 
-use Infection\PhpParser\Visitor\MutatorVisitor;
+use Infection\Mutant\MutantCodeFactory;
+use Infection\Mutant\MutantCodePrinter;
+use Infection\PhpParser\InfectionPrettyPrinter;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Stmt;
@@ -117,7 +120,9 @@ if (is_file('vendor/autoload.php')) {
     require 'vendor/autoload.php';
 }
 $parser = (new PhpParser\ParserFactory())->createForHostVersion();
+$writer = new MutantCodeFactory(new MutantCodePrinter(new InfectionPrettyPrinter()));
 $same = $different = $unmutated = 0;
+$kinds = [];
 foreach (php_files("{$project}/{$directory}") as $index => $path) {
     if ($index % (int) $parts !== (int) $part || $filter !== '' && preg_match("#{$filter}#", $path) !== 1) {
         continue;
@@ -135,17 +140,19 @@ foreach (php_files("{$project}/{$directory}") as $index => $path) {
             continue;
         }
         $ours = isset($files[$n]) ? printed($parser->parse($files[$n])) : printed($tree, new Decide($n));
-        // Infection's own step from a mutation to the statements it prints.
-        $theirs = printed($mutation->getOriginalFileAst(), new MutatorVisitor($mutation));
-        // What it prints is what runs, so what cannot be printed and read back does not count.
-        $theirs = printed($parser->parse('<?php ' . $theirs));
+        try {
+            $theirs = printed($parser->parse($writer->createCode($mutation)));
+        } catch (PhpParser\Error $error) {
+            $theirs = "not PHP: {$error->getMessage()}";
+        }
         $ours = printed($parser->parse('<?php ' . $ours));
         if ($ours === $theirs) {
             ++$same;
             continue;
         }
         ++$different;
-        if ($different < 6) {
+        $kinds[$mutation->getMutatorName()] = ($kinds[$mutation->getMutatorName()] ?? 0) + 1;
+        if ($kinds[$mutation->getMutatorName()] < 3) {
             $a = explode("\n", $ours);
             $b = explode("\n", $theirs);
             foreach ($a as $line => $text) {
@@ -157,4 +164,4 @@ foreach (php_files("{$project}/{$directory}") as $index => $path) {
         }
     }
 }
-echo "part {$part}: {$same} the same, {$different} different, {$unmutated} files not the same without a mutant\n";
+echo "part {$part}: {$same} the same, {$different} different, {$unmutated} files not the same without a mutant ", json_encode($kinds), "\n";

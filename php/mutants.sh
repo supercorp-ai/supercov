@@ -26,14 +26,10 @@ tail -5 "$out/coverage.log"
 fresh
 timed compile php "$here/proto/mutate.php" "$work" "$source" "$copy" "$out/mutants.json" "$filter"
 timed plan python3 "$here/proto/plan.py" "$out/ours" "$out/mutants.json" "$out/judge"
-# Judged twice: as PHP comes, and with its compiled code shared between the processes.
-mkdir -p "$HOME/ini/mutants-opcache" "$out/judge-opcache"
-{ cat "$HOME/ini/mutants/90.ini"; printf 'opcache.enable_cli=1\nopcache.file_update_protection=0\n'; } > "$HOME/ini/mutants-opcache/90.ini"
-cp "$out/judge/plan.json" "$out/judge-opcache/"
-for variant in "" -opcache; do
-  ( cd "$copy" && PHP_INI_SCAN_DIR=":$HOME/ini/mutants$variant" SUPERCOV_OUT="$out/judge$variant" SUPERCOV_THREADS=$(nproc) \
-      timed "judge$variant" php vendor/bin/phpunit $(extension SupercovMutantExtension) --stop-on-defect --fail-on-risky --fail-on-warning --do-not-cache-result ) > "$out/judge$variant.log" 2>&1 || true
-  tail -c 600 "$out/judge$variant.log"
-  head -40 "$out/judge$variant/crash.txt" 2>/dev/null || true
-  python3 "$here/show.py" "$out" "$variant" || true
-done
+# The project's order and history options are set aside: tests are chosen by number.
+flags="--order-by default --stop-on-defect --fail-on-risky --fail-on-warning $([ "$major" = 13 ] && echo --do-not-record-test-run-history || echo --do-not-cache-result)"
+( cd "$copy" && PHP_INI_SCAN_DIR=":$HOME/ini/mutants" SUPERCOV_OUT="$out/judge" SUPERCOV_THREADS=$(nproc) \
+    timed judge php vendor/bin/phpunit $(extension SupercovMutantExtension) $flags ) > "$out/judge.log" 2>&1 || echo "judge failed" >> "$out/judge.log"
+tail -c 600 "$out/judge.log"
+head -40 "$out/judge/crash.txt" 2>/dev/null || true
+python3 "$here/show.py" "$out" || true

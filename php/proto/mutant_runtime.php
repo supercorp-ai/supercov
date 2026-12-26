@@ -19,7 +19,7 @@ final class SupercovProbe
 
 final class SupercovMutants
 {
-    /** A mutant that takes longer than this is counted as endless, as in Infection. */
+    /** A mutant may take three times its tests' own time and this, as in Supercov's other drivers. */
     private const SECONDS = 10;
     /** A loop may turn this much more often than it does unmutated. */
     private const TURNS = 1_000_000;
@@ -124,7 +124,8 @@ final class SupercovMutants
             file_put_contents(self::$out . '/crash.txt', self::$role . ' ' . SupercovProbe::$m . "\n" . $error . "\n", FILE_APPEND);
             self::leave();
         }
-        exit(0);
+        pcntl_exec('/bin/true');
+        exit(1);
     }
 
     /**
@@ -198,6 +199,7 @@ final class SupercovMutants
         while (pcntl_wait($status) > 0) {
         }
         $state = ['times' => [], 'turns' => []];
+        $later = [];
         $memory = 0;
         foreach (array_keys($share) as $slot) {
             $part = unserialize(file_get_contents(self::$out . "/baseline-{$slot}.bin"));
@@ -207,7 +209,7 @@ final class SupercovMutants
             if ($part['failed'][0]) {
                 throw new RuntimeException("part {$slot} fails without a mutant: " . $part['failed'][1]);
             }
-            self::learn($part['classes'], $source);
+            $later += self::learn($part['classes'], $source, false);
         }
         self::$turns = $state['turns'];
         file_put_contents(self::$out . '/baseline.bin', serialize($state));
@@ -229,7 +231,7 @@ final class SupercovMutants
         $clock['warm'] = count($warm);
         $clock['switch'] = count($switch);
         $clock['cold'] = count($cold);
-        $orders = [];
+        $orders = $limits = [];
         $preloaded = false;
         $running = [];
         $reader = fopen(self::$out . '/records.jsonl', 'rb');
@@ -239,10 +241,16 @@ final class SupercovMutants
             while (count($running) < $slots) {
                 if (!$warm->isEmpty()) {
                     $mutant = $warm->dequeue();
+                    if (array_filter($plan['files'][$mutant['file']], self::isLoaded(...)) !== []) {
+                        // Something loaded since then brought them in.
+                        $cold[] = $mutant;
+                        continue;
+                    }
                 } elseif (!$preloaded) {
                     foreach (array_keys($source) as $class) {
                         class_exists($class);
                     }
+                    self::learn($later, $source, true);
                     gc_collect_cycles();
                     $preloaded = true;
                     continue;
@@ -254,9 +262,10 @@ final class SupercovMutants
                     break;
                 }
                 $tests = $orders[$mutant['reach']] ??= self::order($plan['reach'][$mutant['reach']], $state['times']);
+                $seconds = $limits[$mutant['reach']] ??= self::SECONDS + (int) ceil(3e-9 * array_sum(array_intersect_key($state['times'], array_flip($tests))));
                 $pid = pcntl_fork();
                 if ($pid === 0) {
-                    self::child($mutant, $plan['files'][$mutant['file']], $tests, $execute, $limit);
+                    self::child($mutant, $plan['files'][$mutant['file']], $tests, $execute, $limit, $seconds);
                 }
                 $running[$pid] = [$mutant, hrtime(true)];
             }
@@ -272,7 +281,7 @@ final class SupercovMutants
             while (($end = strpos($unread, "\n")) !== false) {
                 $read = json_decode(substr($unread, 0, $end), true, flags: JSON_THROW_ON_ERROR);
                 $unread = substr($unread, $end + 1);
-                self::learn($read['classes'], $source);
+                $later += self::learn($read['classes'], $source, $preloaded);
                 self::$results[$read['n']] = $read;
             }
             $record = self::$results[$mutant['n']] ?? null;
@@ -299,7 +308,7 @@ final class SupercovMutants
     /** @var array<int, array> */
     private static array $results = [];
 
-    private static function child(array $mutant, array $classes, array $tests, Closure $execute, string $limit): never
+    private static function child(array $mutant, array $classes, array $tests, Closure $execute, string $limit, int $seconds): never
     {
         posix_setpgid(0, 0);
         self::$role = 'warm';
@@ -312,7 +321,7 @@ final class SupercovMutants
         if ($mutant['kind'] === 'file') {
             putenv('SUPERCOV_VARIANT=' . implode('|', [$file, ...$classes]));
         }
-        pcntl_alarm(self::SECONDS);
+        pcntl_alarm($seconds);
         if (isset($mutant['cold'])) {
             putenv('SUPERCOV_COLD=1');
             pcntl_exec(PHP_BINARY, $_SERVER['argv']);
@@ -369,26 +378,40 @@ final class SupercovMutants
         return class_exists($class, false) || interface_exists($class, false) || trait_exists($class, false) || enum_exists($class, false);
     }
 
-    /** The classes loaded from files since then, which the next fork can start with. */
+    /**
+     * The classes loaded from files since then, which the next fork can start
+     * with, and whether each is a dependency's.
+     *
+     * @return array<string, bool>
+     */
     private static function learnt(int $known): array
     {
         $classes = [];
         foreach (array_slice(get_declared_classes(), $known) as $class) {
             $file = (new ReflectionClass($class))->getFileName();
             if ($file !== false && !str_contains($class, '@') && !str_contains($file, "eval()'d")) {
-                $classes[] = $class;
+                $classes[$class] = str_contains($file, '/vendor/');
             }
         }
         return $classes;
     }
 
-    private static function learn(array $classes, array $source): void
+    /**
+     * Loads them here, but for the project's own while mutants have files to
+     * replace: a test's class must not bring in the original it extends.
+     *
+     * @return array<string, bool> those left for later
+     */
+    private static function learn(array $classes, array $source, bool $all): array
     {
-        foreach ($classes as $class) {
-            if (!isset($source[$class])) {
-                class_exists($class);
+        $left = [];
+        foreach ($classes as $class => $dependency) {
+            if (isset($source[$class])) {
+                continue;
             }
+            $all || $dependency ? class_exists($class) : $left[$class] = false;
         }
+        return $left;
     }
 }
 
