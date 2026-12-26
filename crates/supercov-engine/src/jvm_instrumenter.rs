@@ -2738,6 +2738,9 @@ class Outer {
             "fun f() {\n    try {\n        g()\n    } catch (\n        @Suppress(\"x\") t: Throwable,\n    ) {\n        h()\n    }\n}\n",
             "val a = b[1] as String?\n\n/** c */\nval d = 1\n",
             "@JvmName(\"get\") public fun Type.asTypeName(): TypeName = TypeName.get(this, m())\n",
+            "fun f(c: Char) = when (c) {\n    'a' -> 1\n    else if c.isDigit() -> 2\n    else -> 3\n}\n",
+            "fun <\n    reified A,\n    B : Any,\n> f(): Pair<\n    A,\n    B,\n> {\n    return g(1)\n}\n",
+            "val which = names(df).(this)().toList()\n",
             "@JvmName(\"get\") open fun Type.asTypeName(): TypeName = TypeName.get(this, m())\n",
         ] {
             parse(source, JvmLanguage::Kotlin)
