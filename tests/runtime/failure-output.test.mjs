@@ -97,6 +97,17 @@ test("what Vitest itself reads of a rewritten file is the text it was rewritten 
   assert.match(readFileSync(resolve(copy, "lib/crypto.ts"), "utf8"), /^probe\n/);
 });
 
+test("a frame in a file the command made again has the code that is there under it", t => {
+  const { copy, write } = project(t);
+  const { length } = readFileSync(resolve(copy, "lib/crypto.ts"));
+  write(".supercov/node_modules/authored-sizes.json", JSON.stringify([length, length]));
+  for (const runner of ["vitest", "jest"])
+    assert.equal(run(copy, runner)[runner], "authored one\nauthored two\n");
+  write("lib/crypto.ts", "made again\n");
+  for (const runner of ["vitest", "jest"])
+    assert.equal(run(copy, runner)[runner], "made again\n");
+});
+
 test("Vite loads a rewritten file with a map that names the file itself", t => {
   // The map on disk names the project's file. Vitest prints a frame relative
   // to its root, the copy: `../../../../lib/crypto.ts:3:11`, and a file

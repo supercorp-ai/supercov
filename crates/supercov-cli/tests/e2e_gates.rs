@@ -143,6 +143,7 @@ gates! {
     test262_equivalence => "scripts/test262-equivalence.mjs" ["--shard", "1/16"],
     clang_mcdc_oracle => "scripts/clang-mcdc-oracle.mjs",
     mocha_failure_output => "scripts/mocha-failure-output.mjs",
+    typescript_builds => "scripts/typescript-builds.mjs",
     python_servers => "scripts/python-server-playwright.mjs",
     ruby_servers => "scripts/ruby-server-playwright.mjs",
     go_servers => "scripts/go-server-playwright.mjs",

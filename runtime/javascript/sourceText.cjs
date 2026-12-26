@@ -14,7 +14,7 @@
 // copy with the process's runtime there, so a sandboxed script is measured.
 const { isAbsolute, resolve, sep } = require("node:path");
 const { fileURLToPath } = require("node:url");
-const { callSites, files, measuredFiles, part, relativePath } = require("./processStart.cjs");
+const { callSites, files, isRewritten, measuredFiles, part, relativePath } = require("./processStart.cjs");
 const { existsSync, readFileSync, realpathSync, statSync } = files;
 
 const workspace = resolve(__dirname, "../..") + sep;
@@ -30,6 +30,7 @@ const roots = [...new Set([workspace, (() => {
             }
         })()])];
 const prefixes = sep === "/" ? roots.map((root) => root.endsWith("/") ? root : `${root}/`) : undefined;
+/** The path a file has in the copy, by `/`: undefined for one outside it. */
 const local = (file) => {
     // Absolute and with nothing to resolve: inside a root it starts with it.
     if (prefixes && typeof file === "string" && file[0] === "/" && !/\/\.{0,2}(?:\/|$)/.test(file)) {
@@ -122,12 +123,12 @@ const readByTest = (above) => {
 /** Where the author's text of a file is: the copy's own if it is as written. */
 function authoredFile(file) {
     const inside = local(file);
-    return inside !== undefined && authored.has(inside) ? authoredText(inside) : file;
+    return inside !== undefined && isRewritten(inside) ? authoredText(inside) : file;
 }
 /** The file to read for `target`, which `above` was called with. */
 function asAuthored(target, above) {
     const inside = local(target);
-    return inside !== undefined && authored.has(inside) && readByTest(above)
+    return inside !== undefined && authored.has(inside) && readByTest(above) && isRewritten(inside)
         ? authoredText(inside)
         : target;
 }
@@ -210,4 +211,4 @@ function listName(files) {
     return `${text.length}-${(hash >>> 0).toString(16)}`;
 }
 
-module.exports = { asAuthored, authoredFile, copyOf };
+module.exports = { asAuthored, authoredFile, copyOf, inCopy: local, workspace };

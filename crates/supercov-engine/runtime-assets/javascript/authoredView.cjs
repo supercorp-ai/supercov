@@ -9,10 +9,9 @@ const Module = require("node:module");
 const fs = require("node:fs");
 const { dirname, isAbsolute, relative, resolve, sep } = require("node:path");
 const { fileURLToPath } = require("node:url");
-const { files, measuredFiles } = require("./processStart.cjs");
+const { files, isRewritten } = require("./processStart.cjs");
 
 function installAuthoredSourceView() {
-    const authored = measuredFiles();
     const authoredRoot = resolve(__dirname, ".authored") + sep;
     // What a tool of the command wrote to a rewritten file: `--fix`, `--write`.
     const changedRoot = resolve(__dirname, ".changed") + sep;
@@ -47,7 +46,7 @@ function installAuthoredSourceView() {
     // tools made of it, or what its author wrote.
     const authoredPath = (path) => {
         const local = inside(path);
-        if (local === undefined || !authored.has(local))
+        if (local === undefined || !isRewritten(local))
             return path;
         const changed = resolve(changedRoot, local);
         return exists(changed) ? changed : resolve(authoredRoot, local);
@@ -59,7 +58,7 @@ function installAuthoredSourceView() {
     // command ends.
     const changedPath = (path) => {
         const local = inside(path);
-        if (local === undefined || !authored.has(local))
+        if (local === undefined || !isRewritten(local))
             return path;
         const changed = resolve(changedRoot, local);
         makeDirectory(dirname(changed), { recursive: true });
