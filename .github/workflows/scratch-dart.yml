@@ -1,0 +1,60 @@
+name: scratch dart
+
+# The Dart and Flutter trial's baselines and prototype. Lives on scratch/dart only.
+on:
+  push:
+    branches: [scratch/dart]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-dart
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        run: echo "jobs=$(jq -c . dart/plan.json)" >> "$GITHUB_OUTPUT"
+
+  measure:
+    needs: plan
+    name: ${{ matrix.job.project }} ${{ matrix.job.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.job.minutes || 40 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Flutter 3.50.4
+        run: |
+          git clone -q --depth 1 -b 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics --no-cli-animations
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --universal
+          "$RUNNER_TEMP/flutter/bin/dart" --disable-analytics
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
+      - name: Measure
+        env:
+          WORK: ${{ runner.temp }}/work
+          CI: 'true'
+        run: python3 -u dart/${{ matrix.job.script || 'bench.py' }} ${{ matrix.job.project }} out ${{ matrix.job.steps }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.job.project }}-${{ matrix.job.tag }}
+          path: out
+          retention-days: 7
