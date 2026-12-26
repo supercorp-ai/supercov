@@ -166,6 +166,7 @@ for (const name of [
   "__SUPERCOV_EMITTER_CONTEXT_MAPS__",
   "__SUPERCOV_EMITTER_PATCHED_INSTANCES__",
   "__SUPERCOV_FETCH_PATCHED__",
+  "__SUPERCOV_HANDED_ON__",
   "__SUPERCOV_MCDC_SNAPSHOT__",
   "__SUPERCOV_MCDC_STATES__",
   "__SUPERCOV_MCDC_TEST_ID__",
@@ -517,7 +518,7 @@ function activateProbeV2Context(given) {
 var serverTiming = !isBrowser && typeof process !== "undefined" && process.env && process.env["SUPERCOV_PHASE_TIMING"] === "1" ? { asyncHookCallbacks: 0, contextResolutions: 0 } : void 0;
 if (serverTiming) {
   try {
-    process.once("exit", () => {
+    process.once("exit", function supercovTells() {
       if (serverTiming.asyncHookCallbacks || serverTiming.contextResolutions)
         process.stderr.write(`[supercov-timing] server ${process.pid} asyncHookCallbacks=${serverTiming.asyncHookCallbacks} contextResolutions=${serverTiming.contextResolutions}\n`);
     });
@@ -1126,7 +1127,7 @@ function openLog(open, epoch) {
       described.phaseId = phaseId;
     if (request !== void 0)
       described.request = request;
-    const once = phaseId !== void 0 || scope === void 0 || log === state.snapshot || String(scope.testId).startsWith("node:test:");
+    const once = phaseId !== void 0 || scope === void 0 || log === state.snapshot || String(scope.workerId).startsWith("node:test-");
     context = { described, log: 0, index: 0, start: 0, end: 0, once, seen: void 0 };
     if (context.once && log.journal)
       context.seen = /* @__PURE__ */ new Set();
@@ -1148,6 +1149,7 @@ function attemptLog(scope) {
   if (log === void 0) {
     log = newLog(scope.runId, scope, location, true);
     builtinMapSet.call(state.journals, location.path, log);
+    runtimeGlobal.__SUPERCOV_HANDED_ON__ = true;
   }
   return log;
 }
@@ -1273,6 +1275,12 @@ function beginBufferedServerEvidence(scope) {
   state.buffers.set(key, newLog(scope.runId, scope, scopedEvidenceLocation(scope), false));
   state.open.epoch = Number.NaN;
 }
+// Whether anything but this copy of the runtime can write of its attempts: a
+// process or a server told of one, another copy of the runtime in this
+// process, or a clone of the process, which knows what this one did.
+function attemptsKnownElsewhere() {
+  return runtimeGlobal.__SUPERCOV_HANDED_ON__ || process.env["SUPERCOV_EXECUTION_LOG_SHARD"] !== void 0;
+}
 // Ends an attempt's log. `inline` asks for its tables, for the attempt's
 // result to carry in its own single append; undefined where there is nothing,
 // or the attempt's journal has it.
@@ -1292,8 +1300,8 @@ function flushBufferedServerEvidence(scope, inline = false) {
   // Where another writer has started the attempt's journal, that one's order
   // is kept. A later writer starts it with its own scope, and the report joins
   // it after the result's.
-  if (inline && !state.journals.has(path) && !getFs().existsSync(path))
-    return { scope, log: tablesOf(log) };
+  if (inline && !state.journals.has(path) && !(attemptsKnownElsewhere() && getFs().existsSync(path)))
+    return { log: tablesOf(log) };
   flushJournals();
   writeLog(log);
   return void 0;
@@ -1481,7 +1489,15 @@ function flushOnTermination(flush) {
     return;
   runtimeGlobal.__SUPERCOV_TERMINATION_INSTALLED__ = true;
   try {
-    process.on("exit", drainBeforeEnd);
+    // processStart.cjs has these, where it started the process.
+    const ending = process[Symbol.for("supercov.ending")];
+    if (ending)
+      ending.noteListeners();
+    process.on("exit", function supercovDrains(code) {
+      drainBeforeEnd();
+      if (ending)
+        ending.leaveAtOnce(code);
+    });
   } catch (e) {
   }
   beforeCall("execve", drainBeforeEnd);
@@ -2284,13 +2300,17 @@ function coverageContextHeaders() {
   const context = currentRequestContext();
   if (!context.scope)
     return {};
+  runtimeGlobal.__SUPERCOV_HANDED_ON__ = true;
   return {
     [COVERAGE_SCOPE_HEADER]: encodeCoverageScope(context.scope),
     ...(context.phaseId ? { [COVERAGE_PHASE_HEADER]: context.phaseId } : {})
   };
 }
 function coverageContextEnvironment() {
-  return { [COVERAGE_CARRIER_ENV]: encodeCoverageCarrier(coverageCarrier()) };
+  const carrier = coverageCarrier();
+  if (carrier.scope)
+    runtimeGlobal.__SUPERCOV_HANDED_ON__ = true;
+  return { [COVERAGE_CARRIER_ENV]: encodeCoverageCarrier(carrier) };
 }
 function installServerFetchPropagation() {
   if (isBrowser || runtimeGlobal.__SUPERCOV_FETCH_PATCHED__ || typeof globalThis.fetch !== "function")
@@ -2504,6 +2524,12 @@ if (runtimeGlobal.__SUPERCOV_EMITTER_CONTEXT_MAPS__ == null)
 const emitterContextMaps = runtimeGlobal.__SUPERCOV_EMITTER_CONTEXT_MAPS__;
 const emitterCoverageContexts = emitterContextMaps.get(runtimeInstance) || new WeakMap();
 emitterContextMaps.set(runtimeInstance, emitterCoverageContexts);
+// The listeners of `emitter` run in `context` from here on.
+function carryContext(emitter, context) {
+  const { patchEmit } = emitterCoverageContexts;
+  if (patchEmit) patchEmit();
+  emitterCoverageContexts.set(emitter, context);
+}
 if (runtimeGlobal.__SUPERCOV_EMITTER_PATCHED_INSTANCES__ == null)
   runtimeGlobal.__SUPERCOV_EMITTER_PATCHED_INSTANCES__ = new Set();
 const patchedEmitterInstances = runtimeGlobal.__SUPERCOV_EMITTER_PATCHED_INSTANCES__;
@@ -2587,7 +2613,6 @@ function installNodeRequestPropagation() {
     return SecureServer && emitter instanceof SecureServer;
   };
   if (!EventEmitter) return;
-  const original = EventEmitter.prototype.emit;
   // The test a request is for, worked out once, from whichever sees it first.
   const requestContexts = new WeakMap();
   const owningRequest = (server, request, response) => {
@@ -2614,7 +2639,7 @@ function installNodeRequestPropagation() {
     if (incoming && context) {
       for (const emitter of [request, response]) {
         if (emitter && typeof emitter === "object" && typeof emitter.emit === "function")
-          emitterCoverageContexts.set(emitter, context);
+          carryContext(emitter, context);
       }
     }
     if (request && typeof request === "object")
@@ -2634,22 +2659,40 @@ function installNodeRequestPropagation() {
           owningRequest(message.server, message.request, message.response);
       });
   } catch {}
-  EventEmitter.prototype.emit = function(event) {
-    let context = emitterCoverageContexts.get(this);
-    if ((event === "request" || event === "upgrade") && isServer(this)) {
-      const owner = owningRequest(this, arguments[1], arguments[2]);
-      if (owner) context = owner;
-    }
-    try {
-      if (!context) return Reflect.apply(original, this, arguments);
-      const invoke = () => Reflect.apply(original, this, arguments);
-      if (context.request && !context.scope)
-        return serverPhaseStorage.run(context, () => withProbeV2Context(context, invoke));
-      return withCoverageCarrier({ version: 1, ...context }, invoke);
-    } finally {
-      if (event === "close") emitterCoverageContexts.delete(this);
-    }
+  // Every event of a process went through this function, a test runner's own
+  // among them, and most processes serve no request. It is put in place
+  // before the program can make an HTTP server, or else before the first
+  // emitter carries a context.
+  let patched = false;
+  const patchEmit = emitterCoverageContexts.patchEmit = () => {
+    if (patched) return;
+    patched = true;
+    const original = EventEmitter.prototype.emit;
+    EventEmitter.prototype.emit = function(event) {
+      let context = emitterCoverageContexts.get(this);
+      if ((event === "request" || event === "upgrade") && isServer(this)) {
+        const owner = owningRequest(this, arguments[1], arguments[2]);
+        if (owner) context = owner;
+      }
+      try {
+        if (!context) return Reflect.apply(original, this, arguments);
+        const invoke = () => Reflect.apply(original, this, arguments);
+        if (context.request && !context.scope)
+          return serverPhaseStorage.run(context, () => withProbeV2Context(context, invoke));
+        return withCoverageCarrier({ version: 1, ...context }, invoke);
+      } finally {
+        if (event === "close") emitterCoverageContexts.delete(this);
+      }
+    };
   };
+  // Where Node tells of no `import`, waiting for one would load these now.
+  const onBuiltin = nodeModule("node:module").registerHooks && process[Symbol.for("supercov.onBuiltin")];
+  if (onBuiltin) {
+    for (const name of ["http", "https", "_http_server"])
+      onBuiltin(name, patchEmit);
+  } else {
+    patchEmit();
+  }
   patchedEmitterInstances.add(runtimeInstance);
 }
 installNodeRequestPropagation();
@@ -2693,7 +2736,7 @@ function withRequestPhase(handler, event) {
     const invoke = () => {
       if (event === "connection" && context.scope && args[0] &&
           typeof args[0] === "object" && typeof args[0].emit === "function")
-        emitterCoverageContexts.set(args[0], context);
+        carryContext(args[0], context);
       return Reflect.apply(handler, this, args);
     };
     return requestContext !== void 0 || context.scope || context.phaseId ? serverPhaseStorage.run(context, () => withProbeV2Context(context, invoke)) : invoke();

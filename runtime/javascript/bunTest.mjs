@@ -5,7 +5,7 @@
 // existing API so both keep native test registration and execution semantics.
 import * as runtime from "./runtime.mjs";
 import { modules } from "./processStart.cjs";
-import { registrationLocation, runnerExecutionScope, runnerTestId, writeRunnerEvidence } from "./runnerEvidence.cjs";
+import { registeredAs, registrationLocation, runnerExecutionScope, writeRunnerEvidence } from "./runnerEvidence.cjs";
 import { adaptRunnerEntry } from "./runnerEntry.cjs";
 import { strongJob } from "./strongJob.cjs";
 
@@ -69,9 +69,9 @@ function adapt(api) {
                 ...(location.line === undefined ? {} : { column: 1 }),
                 ...(kind === "test" ? {} : { role: "setup" }),
             };
-            const key = runnerTestId(identity);
-            identity.registrationOrdinal = registrations.get(key) ?? 0;
-            registrations.set(key, identity.registrationOrdinal + 1);
+            const known = registeredAs(identity);
+            identity.registrationOrdinal = registrations.get(known) ?? 0;
+            registrations.set(known, identity.registrationOrdinal + 1);
             const effective = {};
             for (const active of [...suites.map(suite => suite.flags), flags]) {
                 for (const [key, value] of Object.entries(active)) effective[key] ||= value;

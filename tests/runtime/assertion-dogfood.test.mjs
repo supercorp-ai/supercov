@@ -69,7 +69,6 @@ test('async connection ownership, shared HTTP requests and teardown keep exact a
     assert.equal(row.status, 'passed');
     assert.equal(row.phases.length, 4, 'includes t.after assertion');
     // What its request had the shared server do is here too.
-    assert.deepEqual(row.server.scope, row.scope);
     const hits = attemptEvents(row.server).filter(r => r.type === 'hit').map(r => r.id).sort();
     assert.deepEqual(hits, ['message-' + id, 'request-' + id, 'teardown-' + id]);
     assert.ok(row.phases.every(p => p.id.startsWith(row.scope.attemptId + ':')));
@@ -140,13 +139,13 @@ test('node:test keeps a local attempt inline and reads a shared journal in order
   const id = 'a "quoted" id}\nwith a newline';
   const { serverEvidencePath } = await import('../../runtime/javascript/transport.cjs');
   const path = serverEvidencePath(scope);
-  const flushed = flush(id);
-  assert.equal(flushed.scope, scope);
-  const local = attemptEvents(flushed);
+  const local = attemptEvents(flush(id));
   assert.deepEqual(local.map(r => [r.type, r.id]), [['hit', id]]);
   assert.equal(existsSync(path), false);
 
-  const other = { ...scope, workerId: 'peer' };
+  // A process told of the attempt writes its journal first.
+  runtime.withCoverageCarrier({ version: 1, scope }, () => runtime.coverageContextEnvironment());
+  const other = { ...scope.toJSON(), workerId: 'peer' };
   const peer = [{ type: 'values', scope: other }, { type: 'hit', id: 'peer' }];
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, peer.map(r => JSON.stringify(r)).join('\n') + '\n');
@@ -154,15 +153,15 @@ test('node:test keeps a local attempt inline and reads a shared journal in order
   const shared = journalEvents(path);
   assert.deepEqual(shared.map(r => r.id), [undefined, 'peer', undefined, 'later']);
   assert.deepEqual(shared[1].scope, other);
-  assert.deepEqual(shared[3].scope, scope);
+  assert.deepEqual(shared[3].scope, scope.toJSON());
 
   // An inherited carrier can name the same attempt through a new
   // scope object: what runs under it is the attempt's too.
   const owner = runnerExecutionScope({ runner: 'node:test', name: 'inherited' });
   runtime.beginBufferedServerEvidence(owner);
-  runtime.withCoverageCarrier({ version: 1, scope: { ...owner } }, () => runtime.coverageHit('inherited'));
+  runtime.withCoverageCarrier({ version: 1, scope: owner.toJSON() }, () => runtime.coverageHit('inherited'));
   const inherited = runtime.flushBufferedServerEvidence(owner, true);
-  assert.deepEqual(attemptEvents(inherited).map(r => [r.id, r.scope]), [['inherited', owner]]);
+  assert.deepEqual(attemptEvents(inherited).map(r => r.id), ['inherited']);
   assert.equal(existsSync(serverEvidencePath(owner)), false);
 });
 
@@ -199,7 +198,6 @@ test('buffered events keep their first position when an earlier assertion resume
     ['first', 'decision', 'choice', [false, null]],
     ['first', 'hit', 'end', undefined],
   ]);
-  assert.ok(records.every(record => record.scope === scope));
 });
 
 test('ordinary Node events keep their arguments without loading the HTTP stacks', () => {

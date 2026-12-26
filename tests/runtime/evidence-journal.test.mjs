@@ -56,8 +56,8 @@ for (const durable of [false, true]) {
 
 test('a journal another writer appended to is left to it', () => {
   // VMs restored from one snapshot share every token the process drew, and
-  // can share the evidence directory. A writer that finds its journal grown by
-  // someone else starts a new one rather than interleaving with it.
+  // can share the evidence directory. A writer in one that finds its journal
+  // grown by someone else starts a new one rather than interleaving with it.
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-evidence-foreign-'));
   try {
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
@@ -67,7 +67,7 @@ test('a journal another writer appended to is left to it', () => {
       const [journal] = fs.readdirSync(${JSON.stringify(directory)});
       fs.appendFileSync(${JSON.stringify(directory)} + '/' + journal, JSON.stringify({ testId: 'clone' }) + '\\n');
       appendEvidenceRecord(${JSON.stringify(directory)}, 'vitest-worker', { testId: 'two' });
-    `], { encoding: 'utf8', env: { ...process.env, SUPERCOV_EVIDENCE_DIR: directory } });
+    `], { encoding: 'utf8', env: { ...process.env, SUPERCOV_EVIDENCE_DIR: directory, SUPERCOV_EXECUTION_LOG_SHARD: 'guest' } });
     assert.equal(result.status, 0, result.stderr);
     const journals = fs.readdirSync(directory);
     assert.equal(journals.length, 2);
@@ -200,7 +200,7 @@ test('a test with thousands of assertions says the same in its result and its jo
   const result = path.join(root, 'results');
   writeRunnerEvidence(identity, 'passed', scope, result, [], log);
   const [record] = records(result);
-  const local = attemptEvents(record.server);
+  const local = attemptEvents(record.server, scope);
   assert.equal(local.length, 250 * 81 + 1);
   // Each probe is described once, and each phase.
   assert.equal(record.server.log.probes.length, 82);
@@ -212,8 +212,8 @@ test('a test with thousands of assertions says the same in its result and its jo
   const other = observe('in its journal', false);
   assert.equal(other.log, undefined);
   const [header, ...journal] = journalEvents(serverEvidencePath(other.scope));
-  assert.deepEqual(header, { type: 'values', scope: other.scope });
-  assert.deepEqual(journal, local.map((event) => ({ ...event, scope: other.scope })));
+  assert.deepEqual(header, { type: 'values', scope: other.scope.toJSON() });
+  assert.deepEqual(journal, local.map((event) => ({ ...event, scope: other.scope.toJSON() })));
 });
 
 test('an assertion that resumes adds what it had not seen, and keeps when it saw the rest', async t => {
@@ -253,7 +253,7 @@ test('an assertion that resumes adds what it had not seen, and keeps when it saw
     visit('third', 15, true);
     visit('first', 16, true);
   } finally { Date.now = original; }
-  const events = attemptEvents(runtime.flushBufferedServerEvidence(scope, true));
+  const events = attemptEvents(runtime.flushBufferedServerEvidence(scope, true), scope);
   assert.deepEqual(events, [['first', 10, true], ['second', 11, true], ['first', 12, false], ['third', 15, true]]
     .flatMap(([phaseId, timestampMs, outcome]) => widths.flatMap((width, i) => ['~dresume.' + i, 'wide' + width].map((id) => ({
       type: 'decision', id, timestampMs, phaseId, scope,
@@ -290,10 +290,10 @@ async function recorded(t, name, work) {
       let events;
       if (inline) {
         if (!flushed) return { events: [] };
-        events = attemptEvents(flushed);
+        events = attemptEvents(flushed, scope);
         const results = path.join(root, `results-${test}`);
         writeRunnerEvidence(identities[test], 'passed', scope, results, [], flushed);
-        assert.deepEqual(attemptEvents(records(results)[0].server), events);
+        assert.deepEqual(attemptEvents(records(results)[0].server, scope), events);
       } else {
         const journal = serverEvidencePath(scope);
         events = fs.existsSync(journal) ? journalEvents(journal).slice(1) : [];
@@ -474,7 +474,7 @@ test('whichever test is active, a line is of the test whose code reached it', as
     file.hit(3);
   });
 
-  const reached = [first, second, other].map((scope) => attemptEvents(runtime.flushBufferedServerEvidence(scope, true))
+  const reached = [first, second, other].map((scope) => attemptEvents(runtime.flushBufferedServerEvidence(scope, true), scope)
     .map(({ id, phaseId: phase }) => [id, phase]));
   assert.deepEqual(reached, [
     [['~pactive.0', undefined], ['~pactive.1', undefined]],
@@ -547,7 +547,7 @@ test('repeated probes stay with the attempt that is active when they run', async
   reach(a, 'before', 20);
   const check = (scope, before, after) => {
     const flushed = runtime.flushBufferedServerEvidence(scope, true);
-    assert.deepEqual(attemptEvents(flushed), [['before', before], ['after', after]].flatMap(([phaseId, timestampMs]) => [
+    assert.deepEqual(attemptEvents(flushed, scope), [['before', before], ['after', after]].flatMap(([phaseId, timestampMs]) => [
       { type: 'hit', id: '~poverlap.0', timestampMs, phaseId, scope },
       { type: 'decision', id: '~doverlap.0', vector: { values: [true, null], outcome: true }, timestampMs, phaseId, scope },
     ]));

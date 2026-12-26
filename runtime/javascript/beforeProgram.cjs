@@ -5,7 +5,7 @@
 // here; the rest is in files that load when something first needs them.
 const { sep } = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { askBuiltin, askEveryBuiltin, builtin, commandSummary, installRuntime, isNpm, maps, measuredFiles, modules, onBuiltin, own: compiled, part, programLoad, recordExecution, registerHooks, setRuntime, writeNodeTestProcessTime, writePlaywrightCacheWhole } = require("./processStart.cjs");
+const { askBuiltin, askEveryBuiltin, builtin, commandSummary, installRuntime, isNpm, leaveAtOnce, maps, measuredFiles, modules, noteListeners, onBuiltin, own: compiled, part, programLoad, recordExecution, registerHooks, setRuntime, writeNodeTestProcessTime, writePlaywrightCacheWhole } = require("./processStart.cjs");
 
 module.exports = async function beforeProgram() {
     const own = pathToFileURL(__dirname + sep).href;
@@ -522,10 +522,12 @@ module.exports = async function beforeProgram() {
         const timed = env.NODE_TEST_CONTEXT === "child-v8" && !env.SUPERCOV_STRONG;
         const runId = env.SUPERCOV_RUN_ID;
         let endTopLevel;
-        process.once("exit", (code) => {
+        noteListeners();
+        process.once("exit", function supercovEnds(code) {
             if (timed)
                 writeNodeTestProcessTime(entrypoint, uptime() * 1e3, part("./runtime.mjs").flushBufferedBackgroundEvidence(runId));
             endTopLevel?.(code);
+            leaveAtOnce(code);
         });
         // An assertion outside any test: the file may be a test of its own
         // (nodeTestTopLevel.cjs).

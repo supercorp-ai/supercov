@@ -8,7 +8,7 @@ const native = require("node:test");
 const { pathToFileURL } = require("node:url");
 const vm = require("node:vm");
 const { beginBufferedServerEvidence, coverageCarrier, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, withStackRoom, } = require("./runtime.mjs");
-const { registrationLocation, runnerExecutionScope, runnerTestId, stackAsWritten, writeRunnerEvidence, } = require("./runnerEvidence.cjs");
+const { registeredAs, registrationLocation, runnerExecutionScope, stackAsWritten, writeRunnerEvidence, } = require("./runnerEvidence.cjs");
 const { strongJob } = require("./strongJob.cjs");
 
 // Milliseconds, by a clock taken before a test can replace it. Reading the
@@ -275,7 +275,6 @@ const ENDS_WITH_BODY = new Set(["constructor", "diagnostic", "log", "runOnly", "
 // Whether a hook was registered that runs after each test: such a test's time
 // has the hook's in it.
 let afterEachTest = false;
-const registrationCounts = new Map();
 function wrappedRegistration(original, ofContext = false, forcedStatus = undefined) {
     const wrapped = function supercovNodeTest(...args) {
         const index = callbackIndex(args);
@@ -301,7 +300,7 @@ function wrappedRegistration(original, ofContext = false, forcedStatus = undefin
             name: parent
                 ? testName(args, callback)
                 : [...(suite?.path ?? []), testName(args, callback)].join(" > "),
-            ...(parent ? { parentTestId: parent.scope.testId } : {}),
+            ...(parent ? { parent: parent.scope } : {}),
             ...location,
             // Source-map producers disagree about whether a call expression maps to
             // its first token or the first token on its source line. The line and
@@ -316,11 +315,9 @@ function wrappedRegistration(original, ofContext = false, forcedStatus = undefin
             const counted = Symbol.for("supercov.nodeTestRegistrations");
             globalThis[counted] = (globalThis[counted] ?? 0) + 1;
         }
-        const firstId = runnerTestId(identity);
-        const registrationOrdinal = registrationCounts.get(firstId) ?? 0;
-        registrationCounts.set(firstId, registrationOrdinal + 1);
-        identity.registrationOrdinal = registrationOrdinal;
-        const scope = runnerExecutionScope(identity, registrationOrdinal === 0 ? firstId : undefined);
+        const known = registeredAs(identity);
+        identity.registrationOrdinal = known.count++;
+        const scope = runnerExecutionScope(identity, known);
         const options = testOptions(args, index < 0 ? args.length : index);
         const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
         const marked = suite?.mark ?? markOf(options, forcedStatus);

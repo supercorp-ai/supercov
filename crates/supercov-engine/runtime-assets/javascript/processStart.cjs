@@ -19,7 +19,7 @@ const { fileURLToPath, pathToFileURL } = require("node:url");
 const { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, } = fs;
 const files = { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync };
 const { random } = Math;
-const { hrtime, getBuiltinModule: nodeBuiltin } = process;
+const { dlopen, hrtime, getBuiltinModule: nodeBuiltin, reallyExit } = process;
 const { _load: load, registerHooks } = Module;
 const { _compile: compile } = Module.prototype;
 
@@ -292,6 +292,84 @@ function start(npm) {
     // the runtime, which also runs where there is no such file.
     Object.defineProperty(process, Symbol.for(`supercov ${pathToFileURL(__dirname + sep).href}`), { value: module.exports, configurable: true });
     process[ON_BUILTIN] ?? Object.defineProperty(process, ON_BUILTIN, { value: onBuiltin, configurable: true });
+    // And for the end of the process.
+    Object.defineProperty(process, Symbol.for("supercov.ending"), { value: { leaveAtOnce, noteListeners }, configurable: true });
+    mayLeave();
+}
+
+// ---- How a process ends ---------------------------------------------------
+
+// Before a process whose work is done ends, Node takes apart all it made for
+// it: each handle, each module, the heap. That takes two or three milliseconds,
+// and nothing outside the process shows it. `process.exit()` leaves it to the
+// system, and so does a process here that ended well, once every listener for
+// its "exit" has run. Not one that has more to do then, or may have:
+// - promises that a listener of the program's made, which Node still runs;
+// - what an addon does as Node takes it apart;
+// - a database that Node closes, a server whose socket's file it removes, or
+//   what else was open without keeping the process alive.
+// Threads still at work are none of these: both ways stop them first. (An
+// `import` of `node:util` loads `worker_threads`.)
+const TAKEN_APART = /^NativeModule (?:cluster|ffi|https?|http2|inspector|quic|repl|sqlite|tls|trace_events|wasi)\b/;
+const SHOWS_THE_END = /--(?:build[-_]snapshot|inspect|trace[-_]exit)/;
+let nodeEnds = true;
+function mayLeave() {
+    const { chdir, execArgv, moduleLoadList, platform, versions } = process;
+    // The `net` a process has for what it prints is there once it prints, and
+    // one that is there by now is that of its channel to who started it. A
+    // Node that tells of no `import` could not say when the program asks.
+    if (typeof reallyExit !== "function" || typeof Module.registerHooks !== "function" ||
+        versions.bun || versions.electron || platform === "win32" || chdir.disabled ||
+        (moduleLoadList?.includes("NativeModule net") ?? true) ||
+        SHOWS_THE_END.test(`${execArgv.join(" ")} ${process.env.NODE_OPTIONS}`))
+        return;
+    nodeEnds = false;
+    onBuiltin("net", () => {
+        nodeEnds = true;
+    });
+    process.dlopen = {
+        dlopen(...args) {
+            nodeEnds = true;
+            return Reflect.apply(dlopen, this, args);
+        },
+    }.dlopen;
+    for (const name of ["prependListener", "prependOnceListener"]) {
+        const { [name]: prepend } = process;
+        Object.defineProperty(process, name, {
+            configurable: true,
+            writable: true,
+            value: {
+                [name](...args) {
+                    nodeEnds ||= args[0] === "exit";
+                    return Reflect.apply(prepend, this, args);
+                },
+            }[name],
+        });
+    }
+}
+/**
+ * Whether the program listens for the end of the process: Supercov's own
+ * listeners have names that say whose they are. Asked before one of those is
+ * put in, too: what is called before it can be gone when its turn comes.
+ */
+function noteListeners() {
+    nodeEnds ||= process.listeners("exit").some(({ name }) => !String(name).startsWith("supercov"));
+}
+/** Ends the process, from a listener for its "exit", where nothing is left to do after those. */
+async function leaveAtOnce(code) {
+    try {
+        noteListeners();
+        if (nodeEnds || code !== 0 || process.reallyExit !== reallyExit || Object.hasOwn(process, "emit") ||
+            process.moduleLoadList.some((name) => TAKEN_APART.test(name)))
+            return;
+        // Node still runs what waits for a promise after the last listener.
+        await undefined;
+        if (!process.exitCode)
+            Reflect.apply(reallyExit, process, [code]);
+    }
+    catch {
+        // Node ends it.
+    }
 }
 
 // ---- What a process writes ------------------------------------------------
@@ -492,7 +570,9 @@ function recordExecution(value) {
     try {
         const path = executionLogPath(configuredPath);
         const line = JSON.stringify({
-            at: new Date().toISOString(),
+            // As a number: the first date a process writes out has V8 read
+            // the machine's time zone, half a millisecond of each process.
+            at: String(Date.now()),
             pid: process.pid,
             ppid: process.ppid,
             ...value,
@@ -536,11 +616,13 @@ module.exports = {
     instanceToken,
     isMeasured,
     isNpm,
+    leaveAtOnce,
     localFile,
     makeDirectory,
     maps,
     measuredFiles,
     modules,
+    noteListeners,
     onBuiltin,
     openToAll,
     own,
@@ -554,6 +636,7 @@ module.exports = {
     relativePath,
     safeArgument,
     setRuntime,
+    sharesFiles,
     start,
     writeNodeTestProcessTime,
     writePlaywrightCacheWhole,

@@ -16,6 +16,7 @@ import { allMutants } from './mutant-pages.mjs';
 import { logRecords } from './log-records.mjs';
 import { readArchive } from './archive.mjs';
 import { unpacked } from './snapshot-events.mjs';
+import { recordedTestId } from '../../runtime/javascript/runnerEvidence.cjs';
 import assert from 'node:assert/strict';
 import { constants as bufferConstants } from 'node:buffer';
 import { createHash } from 'node:crypto';
@@ -107,6 +108,15 @@ function* logBatches({ scope, log }) {
   for (const record of logRecords(log)) yield [{ ...record, scope: 'previous' }];
 }
 
+// The last of them say what names a test, and once whose its record is: the
+// same with the test's id written out, where it was.
+const named = '{"registration":';
+function withId({ registration, scope, ...record }) {
+  const testId = recordedTestId({ registration, ...record });
+  const { testKey, retry, attemptId, ...writer } = scope ?? {};
+  return { testId, ...(scope ? { scope: { ...writer, testId, testKey, retry, attemptId } } : {}), ...record };
+}
+
 // The same of a journal, each record a line of its own as those wrote it.
 function journalText(text) {
   if (!text.includes('{"log":')) return text;
@@ -148,20 +158,26 @@ function largeEntry(entries, path, bytes) {
     assert.ok(end > start);
     const line = bytes.subarray(start, end);
     start = end + 1;
+    const own = line.indexOf(named) === 0 && withId(JSON.parse(line));
     const compact = line.includes(compactField);
-    if (!compact && line.length <= bufferConstants.MAX_STRING_LENGTH) {
-      entries.push({ path, text: line.toString() });
+    if (own ? !own.server?.log : !compact && line.length <= bufferConstants.MAX_STRING_LENGTH) {
+      entries.push({ path, text: own ? JSON.stringify(own) : line.toString() });
       continue;
     }
-    const field = compact ? compactField : ',"server":[';
-    const at = line.indexOf(field);
-    const tail = compact ? '}}' : ']}';
-    assert.ok(at > 0 && line.subarray(-tail.length).toString() === tail);
-    const result = JSON.parse(line.subarray(0, at).toString() + ',"server":[]}');
-    const data = line.subarray(at + field.length, -tail.length);
-    const records = !compact ? batches(data, true)
-      : data.includes(',"blocks":[') ? blockBatches(data.subarray(0, -1))
-        : logBatches(JSON.parse(`{"scope":${data}}`));
+    let result = own;
+    let records;
+    if (own) records = logBatches({ scope: own.scope, log: own.server.log });
+    else {
+      const field = compact ? compactField : ',"server":[';
+      const at = line.indexOf(field);
+      const tail = compact ? '}}' : ']}';
+      assert.ok(at > 0 && line.subarray(-tail.length).toString() === tail);
+      result = JSON.parse(line.subarray(0, at).toString() + ',"server":[]}');
+      const data = line.subarray(at + field.length, -tail.length);
+      records = !compact ? batches(data, true)
+        : data.includes(',"blocks":[') ? blockBatches(data.subarray(0, -1))
+          : logBatches(JSON.parse(`{"scope":${data}}`));
+    }
     // A small result as the array of events older writers kept, and what a
     // larger one holds beside it.
     const first = [];
@@ -172,7 +188,7 @@ function largeEntry(entries, path, bytes) {
     }
     const attempt = largeAttempt((function* () { yield first; yield* records; })(), true);
     assert.deepEqual(result.scope, attempt.header.scope);
-    entries.push({ path, text: JSON.stringify(result) });
+    entries.push({ path, text: JSON.stringify({ ...result, server: [] }) });
     entries.push({ path: `server/attempts/${result.scope.attemptId}.jsonl`, text: JSON.stringify(attempt) });
   }
 }
@@ -181,7 +197,7 @@ function archive() {
   const entries = [];
   for (const { path, bytes } of readArchive(join(runDir, 'evidence.raw.gz'))) {
     if (bytes.length > bufferConstants.MAX_STRING_LENGTH ||
-        (path.endsWith('.mcdc.jsonl') && bytes.includes(compactField))) largeEntry(entries, path, bytes);
+        (path.endsWith('.mcdc.jsonl') && [compactField, named].some((field) => bytes.includes(field)))) largeEntry(entries, path, bytes);
     else entries.push({ path, text: path.startsWith('server/') ? journalText(bytes.toString()) : bytes.toString() });
   }
   return entries;
@@ -193,7 +209,7 @@ const names = new Map();
 names.set(run, 'RUN');
 const keys = new Map();
 for (const { text } of entries)
-  for (const [, test, key, retry, attempt] of text.matchAll(/"testId":"([^"]+)","testKey":"([0-9a-f]+)","retry":(\d+),"attemptId":"([0-9a-z-]+)"/g)) {
+  for (const [, test, key, retry, attempt] of text.matchAll(/"testId":"([^"]+)","testKey":"([0-9a-z-]+)","retry":(\d+),"attemptId":"([0-9a-z-]+)"/g)) {
     names.set(attempt, `ATTEMPT(${test}#${retry})`);
     keys.set(key, test);
   }
@@ -202,11 +218,10 @@ for (const { text } of entries)
 // test. For a while builds of main wrote its random half without the leading
 // zeros.
 for (const { path, text } of entries)
-  for (const [attempt, key, retry] of `${path}\n${text}`.matchAll(/\b([0-9a-f]{24})-(\d+)-([0-9a-z]{6,11})\b/g))
-    if (!names.has(attempt)) names.set(attempt, `ATTEMPT(${keys.get(key) ?? key}#${retry})`);
-// Its key is the digits its id ends with. Up to 5.2.13 it was a hash of the
-// id, as other runners' still are: named after the attempts, which begin
-// with it.
+  for (const [attempt, key, retry] of `${path}\n${text}`.matchAll(/\b([0-9a-f]{24}|[0-9a-z]{7,}(?:-\d+)?)-(\d+)-([0-9a-z]{6,11})\b/g))
+    if (!names.has(attempt) && (keys.has(key) || key.length === 24)) names.set(attempt, `ATTEMPT(${keys.get(key) ?? key}#${retry})`);
+// A key is named after the attempts, which begin with it. For a while it was
+// the digits its test's id ends with.
 for (const [key, test] of keys) if (!test.endsWith(key)) names.set(key, `KEY(${test})`);
 const workspace = /\/\.supercov\/workspaces\/[^"\s]*/g;
 

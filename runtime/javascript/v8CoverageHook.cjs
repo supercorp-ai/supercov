@@ -75,7 +75,8 @@ function ownFiles(directory, ofRun) {
     const file = `${__dirname}${sep}own.cjs`;
     let text;
     try {
-        text = readFileSync(file, "utf8");
+        // As ASCII, which it is: Node reads UTF-8 into one buffer after another.
+        text = readFileSync(file).latin1Slice();
     }
     catch {
         return undefined;
@@ -102,7 +103,7 @@ function ownFiles(directory, ofRun) {
     if (script.cachedDataRejected)
         generation = 0;
     const settled = generation >= GENERATIONS;
-    const write = () => {
+    const supercovWrites = () => {
         try {
             const next = generation + 1;
             // Of the processes that end with as much, one writes.
@@ -129,13 +130,13 @@ function ownFiles(directory, ofRun) {
         /** The code with what has run by now: of a worker that a signal will end, without an "exit". */
         keep() {
             if (!settled)
-                write();
+                supercovWrites();
         },
         /** Again after each file that has work of its own at exit: V8 gives what has run by then. */
         keepAtExit() {
             if (!settled) {
-                process.removeListener("exit", write);
-                process.once("exit", write);
+                process.removeListener("exit", supercovWrites);
+                process.once("exit", supercovWrites);
             }
         },
     };

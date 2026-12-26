@@ -148,7 +148,8 @@ fn read_journals(evidence_directory: &Path, wanted: impl Fn(&str) -> bool) -> Ve
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Attempt {
-        test_id: String,
+        test_id: Option<String>,
+        registration: Option<crate::registration::Registration>,
         /// None for an outcome's record alone (Jest's reporter).
         #[serde(default)]
         scope: Option<Scope>,
@@ -167,6 +168,19 @@ fn read_journals(evidence_directory: &Path, wanted: impl Fn(&str) -> bool) -> Ve
         /// `background` for a record of work between tests: no test.
         #[serde(default)]
         role: Option<String>,
+    }
+    impl Attempt {
+        fn id(&mut self) -> Option<String> {
+            let (runner, file) = (&self.provenance.runner, Some(self.test_file.as_str()));
+            let role = self.role.as_deref().unwrap_or("test");
+            self.test_id.take().or_else(|| {
+                Some(
+                    self.registration
+                        .as_ref()?
+                        .test_id(runner, file, &self.test, role),
+                )
+            })
+        }
     }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -196,13 +210,14 @@ fn read_journals(evidence_directory: &Path, wanted: impl Fn(&str) -> bool) -> Ve
         let Ok(text) = crate::fault_fs::read_to_string(&file) else {
             continue;
         };
-        for attempt in text
+        for (test_id, attempt) in text
             .lines()
             .filter_map(|line| serde_json::from_str::<Attempt>(line).ok())
             .filter(|attempt| attempt.role.as_deref().is_none_or(|role| role == "test"))
+            .filter_map(|mut attempt| attempt.id().map(|id| (id, attempt)))
         {
             let Some(scope) = attempt.scope else {
-                outcomes.insert((attempt.test_id, attempt.retry), attempt.status);
+                outcomes.insert((test_id, attempt.retry), attempt.status);
                 continue;
             };
             let worker = format!("playwright:{}", scope.worker_id);
@@ -222,10 +237,10 @@ fn read_journals(evidence_directory: &Path, wanted: impl Fn(&str) -> bool) -> Ve
                 ),
             };
             served
-                .entry((worker.clone(), attempt.test_id.clone(), attempt.retry))
+                .entry((worker.clone(), test_id.clone(), attempt.retry))
                 .or_insert(ServedTest {
                     worker,
-                    test_id: attempt.test_id,
+                    test_id,
                     retry: attempt.retry,
                     name: attempt.test,
                     title: attempt.title,
@@ -365,6 +380,23 @@ mod tests {
         // A status the evidence knew is kept.
         assert_eq!(statuses["stated"], "failed");
         assert_eq!(statuses.len(), 4);
+        // A node:test test's record leaves its id to be worked out. A line
+        // that names no test is none's.
+        let mut own = serde_json::json!({
+            "registration": {"line": 3, "column": 1}, "scope": {"workerId": "w0"},
+            "test": "a", "testFile": "tests/a.test.js", "title": "a", "retry": 0,
+            "status": "passed",
+            "provenance": {"runner": "node:test", "kind": "unit", "source": "explicit"},
+        });
+        let mut lines = own.to_string();
+        own.as_object_mut().unwrap().remove("registration");
+        lines.push_str(&format!("\n{own}\n"));
+        std::fs::write(directory.join("node_test-0.mcdc.jsonl"), lines).unwrap();
+        let ids = read_attempts(&directory)
+            .into_iter()
+            .map(|test| test.test_id)
+            .filter(|id| id.starts_with("node:test"));
+        assert!(ids.eq(["node:test:17f8744adf50ed407fe28617"]));
         std::fs::remove_dir_all(directory).unwrap();
     }
 

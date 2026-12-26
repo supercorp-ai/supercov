@@ -5,24 +5,62 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { runnerTestId, runnerExecutionScope } from "../../runtime/javascript/runnerEvidence.cjs";
+import { recordedTestId, registrationOf, runnerTestId, runnerExecutionScope } from "../../runtime/javascript/runnerEvidence.cjs";
 import { decodeCoverageScope, encodeCoverageScope } from "../../runtime/javascript/transport.cjs";
 
 test("registration identity preserves unique tests and keeps retries separate", () => {
   const identity = { runner: "node:test", file: import.meta.filename, line: 1, column: 1, name: "same" };
   assert.equal(runnerTestId(identity), runnerTestId({ ...identity, registrationOrdinal: 0 }));
   const variants = [identity, { ...identity, registrationOrdinal: 1 },
-    { ...identity, parentTestId: "a" }, { ...identity, parentTestId: "b" }];
+    { ...identity, parent: { testId: "a", testKey: "a" } }, { ...identity, parent: { testId: "b", testKey: "b" } }];
   assert.equal(new Set(variants.map(runnerTestId)).size, variants.length);
+  assert.equal(new Set(variants.map((variant) => runnerExecutionScope(variant).attemptId)).size, variants.length);
   assert.notEqual(runnerTestId({ ...identity, registrationOrdinal: 1 }),
     runnerTestId({ ...identity, name: "same\u0000registration\u00001" }));
-  assert.notEqual(runnerTestId({ ...identity, parentTestId: "a" }),
+  assert.notEqual(runnerTestId({ ...identity, parent: { testId: "a" } }),
     runnerTestId({ ...identity, name: "same\u0000parent\u0000a" }));
   const first = runnerExecutionScope(identity);
   const retry = runnerExecutionScope({ ...identity, retry: 1 });
   assert.equal(first.testId, retry.testId);
   assert.notEqual(first.attemptId, retry.attemptId);
-  assert.deepEqual(decodeCoverageScope(encodeCoverageScope(first)), first);
+  assert.equal(runnerExecutionScope(identity).attemptId, first.attemptId);
+  assert.deepEqual(decodeCoverageScope(encodeCoverageScope(first)), first.toJSON());
+  assert.deepEqual(JSON.parse(JSON.stringify(first)), first.toJSON());
+});
+
+// A record says what names its test, and who reads it works the id out: the
+// engine (registration.rs) gives the same for these.
+test("a test's id is worked out of its record", () => {
+  const shared = JSON.parse(readFileSync(resolve(import.meta.dirname, "fixtures/registrations.json"), "utf8"));
+  for (const { id, record } of shared) {
+    const { registration, test: name, testFile, role, provenance } = record;
+    const { line, column, parent, ordinal } = registration;
+    const identity = {
+      runner: provenance.runner, name, file: testFile && resolve(testFile), line, column, role,
+      registrationOrdinal: ordinal, ...(parent ? { parent: { testId: parent } } : {}),
+    };
+    assert.equal(recordedTestId(record), id);
+    assert.equal(runnerTestId(identity), id);
+    assert.deepEqual(JSON.parse(JSON.stringify(registrationOf(identity))), registration);
+  }
+  assert.equal(recordedTestId({ testId: "given", registration: {} }), "given");
+});
+
+// Names whose short keys are the same: 32 bits tell few apart.
+test("tests whose names have one short key are attempts of their own", () => {
+  const identity = (name) => ({ runner: "node:test", file: import.meta.filename, line: 1, column: 1, name });
+  const names = new Map();
+  let same;
+  for (let at = 0; same === undefined; at++) {
+    const { testKey } = runnerExecutionScope(identity(`test ${at}`));
+    // A key that is longer than the rest was another's.
+    if (testKey.length > 7) same = [names.get(testKey.slice(0, 7)), `test ${at}`];
+    names.set(testKey, `test ${at}`);
+  }
+  const [first, second] = same.map((name) => runnerExecutionScope(identity(name)));
+  assert.equal(second.testKey, `${first.testKey}0`);
+  assert.notEqual(first.attemptId, second.attemptId);
+  assert.notEqual(first.testId, second.testId);
 });
 
 test("duplicate and nested registrations retain separate witnesses across executions", t => {
@@ -55,7 +93,7 @@ test("duplicate and nested registrations retain separate witnesses across execut
     const groups = Map.groupBy(records, r => r.scope.workerId);
     assert.equal(groups.size, run);
     for (const rows of groups.values()) {
-      assert.equal(new Set(rows.map(r => r.testId)).size, 10);
+      assert.equal(new Set(rows.map(recordedTestId)).size, 10);
       const duplicates = rows.filter(r => r.test === "duplicate registration");
       assert.deepEqual(duplicates.map(r => r.status).sort(), ["failed", "passed"]);
       for (const row of duplicates) {
@@ -65,7 +103,7 @@ test("duplicate and nested registrations retain separate witnesses across execut
       }
       assert.equal(rows.filter(r => r.test === "same child").length, 4);
       assert.equal(rows.filter(r => r.test === "done callback").length, 2);
-      const ids = rows.map(r => r.testId).sort();
+      const ids = rows.map(recordedTestId).sort();
       if (!first) first = ids;
       else assert.deepEqual(ids, first, "test IDs stay stable across process executions");
     }
@@ -96,5 +134,5 @@ test("worker threads with a shared pid cannot overwrite one another's attempts",
   assert.equal(new Set(records.map(r => r.scope.attemptId)).size, 20);
   const groups = [...Map.groupBy(records, r => r.scope.workerId).values()];
   assert.deepEqual(groups.map(rows => rows.length), [10, 10]);
-  assert.deepEqual(groups[0].map(r => r.testId).sort(), groups[1].map(r => r.testId).sort());
+  assert.deepEqual(groups[0].map(recordedTestId).sort(), groups[1].map(recordedTestId).sort());
 });

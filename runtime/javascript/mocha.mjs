@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
 const { appendEvidenceRecord } = part("./atomic.cjs");
 const { inferTestProvenance, testTags } = part("./provenance.cjs");
-const { runnerExecutionScope, runnerTestId } = part("./runnerEvidence.cjs");
+const { registrationOf, runnerExecutionScope, runnerTestId } = part("./runnerEvidence.cjs");
 const { strongJob } = part("./strongJob.cjs");
 
 const SETUP_HOOK = /^"(?:before|after) all" hook/;
@@ -218,8 +218,8 @@ function observe(runner, runtime, write) {
     function record(id, status, scope, snapshot, durationMs) {
         const testFile = localFile(id.file);
         write({
-            testId: scope ? scope.testId : runnerExecutionScope(id).testId,
-            ...(scope ? { scope } : {}),
+            registration: registrationOf(id),
+            ...(scope ? { scope: { ...scope } } : {}),
             test: id.name,
             ...(testFile ? { testFile } : {}),
             title: id.name.split(" > ").at(-1) ?? id.name,
@@ -268,7 +268,7 @@ function observe(runner, runtime, write) {
         const scope = runnerExecutionScope(id);
         active = { test, id, scope, status: "unknown" };
         runtime.activateCoverageScope(scope);
-        runtime.resetCoverage(scope.testId);
+        runtime.resetCoverage(scope.attemptId);
     });
     runner.on("pass", (test) => {
         if (active?.test === test)

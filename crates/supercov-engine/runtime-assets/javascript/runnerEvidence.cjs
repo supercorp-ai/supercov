@@ -22,54 +22,112 @@ function recordedFile(runner, file, kind) {
             // shows. Order files independently of the workers' names, keeping
             // the writer token and the observations in each file intact.
             journal: runner === "node:test" && file
-                ? `node_test-${sha256Hex(file).slice(0, 24)}`
+                ? `node_test-${inFileName(file)}`
                 : runner.replace(/[^A-Za-z0-9_-]/g, "_"),
         };
     return lastRecorded;
 }
-// What a test's id has of the hash of what names it. They name its files too.
-const ID_DIGITS = 24;
-function runnerTestId(identity) {
-    const parts = [
-        identity.runner,
-        localFile(identity.file) ?? "unknown",
-        identity.line ?? 0,
-        identity.column ?? 0,
-        identity.name,
-    ];
+function inFileName(file) {
+    const name = file.replace(/[^\w.-]/g, (unit) => `%${unit.charCodeAt(0).toString(16)}`);
+    return name.length <= 120 ? name : `${name.slice(0, 120)}-${shortHash(file)}`;
+}
+// FNV-1a: a few digits that are the same for a text in every run.
+function shortHash(text) {
+    let hash = 0x811c9dc5;
+    for (let at = 0; at < text.length; at += 1)
+        hash = Math.imul(hash ^ text.charCodeAt(at), 0x01000193);
+    return (hash >>> 0).toString(36).padStart(7, "0");
+}
+// What names a test or a setup, whose id is a hash of it.
+function idOf({ runner, file, line, column, name, role, parent, ordinal }) {
+    const parts = [runner, file ?? "unknown", line ?? 0, column ?? 0, name];
     // Preserve existing top-level, uniquely registered test IDs. Nested tests
     // and repeated registrations need more than a shared source/name identity.
-    if (identity.role === "setup")
+    if (role === "setup")
         parts.push("role", "setup");
-    if (identity.parentTestId)
-        parts.push("parent", identity.parentTestId);
-    if (identity.registrationOrdinal)
-        parts.push("registration", identity.registrationOrdinal);
+    if (parent)
+        parts.push("parent", parent);
+    if (ordinal)
+        parts.push("registration", ordinal);
     // Titles can themselves contain separator text. Domain-separate and encode
     // the extended identity structurally so it cannot alias a literal title.
-    const key = identity.role === "setup" || identity.parentTestId || identity.registrationOrdinal
-        ? JSON.stringify(["registration-v2", ...parts])
-        : parts.join("\0");
-    return `${identity.runner}:${sha256Hex(key).slice(0, ID_DIGITS)}`;
+    const key = parts.length > 5 ? JSON.stringify(["registration-v2", ...parts]) : parts.join("\0");
+    return `${runner}:${sha256Hex(key).slice(0, 24)}`;
 }
-/** `testId` is given where it has been worked out: the hash behind it is most of what a scope costs. */
-function runnerExecutionScope(identity, testId = runnerTestId(identity)) {
-    const retry = identity.retry ?? 0;
-    // Same hazard as the Playwright shim: a pooled runner's fresh workers can
-    // share a pid, so the worker identity carries a per-process token.
-    const workerId = `${identity.runner}-${process.env["JEST_WORKER_ID"] ?? process.pid}-${processInstanceToken()}`;
-    const testKey = testId.slice(-ID_DIGITS);
+/**
+ * What names a test beside what every record says of it: its place, the test
+ * it is a subtest of, and which of the registrations alike in all that it is.
+ *
+ * A record has this in place of the test's id, and its reader works that out
+ * (registration.rs, `recordedTestId`): it is a SHA-256, and in a process that
+ * runs ten tests V8 has not compiled one by the last of them.
+ */
+function registrationOf({ line, column, parent, registrationOrdinal }) {
     return {
-        version: 1,
-        runId: process.env["SUPERCOV_RUN_ID"] ?? "unscoped",
-        workerId,
-        testId,
-        testKey,
-        retry,
+        line,
+        column,
+        ...(parent ? { parent: parent.testId } : {}),
+        ...(registrationOrdinal ? { ordinal: registrationOrdinal } : {}),
+    };
+}
+/** The id of the test a record is of. */
+function recordedTestId({ testId, registration, provenance, testFile: file, test: name, role }) {
+    return testId ?? idOf({ runner: provenance.runner, file, name, role, ...registration });
+}
+function runnerTestId(identity) {
+    const { runner, file, name, role } = identity;
+    return idOf({ runner, file: localFile(file), name, role, ...registrationOf(identity) });
+}
+// What this process registered, by a key of its own for each: what names it,
+// and how many were.
+const registered = new Map();
+/** What is known of `identity`, whichever of the registrations alike it is. */
+function registeredAs(identity) {
+    const { runner, role, parent, line, column, name } = identity;
+    const text = [runner, role, parent?.testKey, localFile(identity.file), line, column, name].join("\0");
+    let key = shortHash(text);
+    let known;
+    while ((known = registered.get(key)) !== undefined && known.text !== text)
+        key += "0";
+    if (known === undefined)
+        registered.set(key, known = { key, text, count: 0 });
+    return known;
+}
+/**
+ * An attempt at a test or a setup, as all that is told of it knows it. The
+ * test's id is worked out for what asks for it: a process or a server told of
+ * the attempt, a strong pass, a subtest.
+ */
+class RunnerScope {
+    #identity;
+    #testId;
+    constructor(identity, { key }) {
+        const retry = identity.retry ?? 0;
+        // Same hazard as the Playwright shim: a pooled runner's fresh workers
+        // can share a pid, so the worker identity carries a per-process token.
+        const token = processInstanceToken();
+        this.#identity = identity;
+        this.version = 1;
+        this.runId = process.env["SUPERCOV_RUN_ID"] ?? "unscoped";
+        this.workerId = `${identity.runner}-${process.env["JEST_WORKER_ID"] ?? process.pid}-${token}`;
+        // The files named by it are read in its order, which is the same in
+        // every run.
+        this.testKey = identity.registrationOrdinal ? `${key}-${identity.registrationOrdinal}` : key;
+        this.retry = retry;
         // Different processes/worker threads can execute the same registration.
         // Their files must not collide even though the stable test ID is shared.
-        attemptId: `${testKey}-${retry}-${processInstanceToken()}`,
-    };
+        this.attemptId = `${this.testKey}-${retry}-${token}`;
+    }
+    get testId() {
+        return this.#testId ??= runnerTestId(this.#identity);
+    }
+    toJSON() {
+        return { ...this, testId: this.testId };
+    }
+}
+/** `known` is what `registeredAs` gives, where it has been asked. */
+function runnerExecutionScope(identity, known = registeredAs(identity)) {
+    return new RunnerScope(identity, known);
 }
 // A frame's location: a path, then `:line:column`. Bun 1.2 writes a module's
 // top-level frame with a line and no column; the column is tried first, as a
@@ -273,16 +331,17 @@ function syncAttemptJournal(scope) {
 // `server` is the log of what the test reached in this process
 // (flushBufferedServerEvidence). What its journal has, the report joins.
 function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride, phases = [], server = [], snapshot = false, durationMs = undefined) {
-    const evidenceDirectory = evidenceDirectoryOverride ?? process.env["SUPERCOV_EVIDENCE_DIR"];
-    if (!evidenceDirectory)
+    const given = evidenceDirectoryOverride ?? process.env["SUPERCOV_EVIDENCE_DIR"];
+    if (!given)
         return;
+    const evidenceDirectory = isAbsolute(given) ? given : resolve(given);
     const testFile = localFile(identity.file);
     const kind = process.env["SUPERCOV_TEST_KIND"];
     const recorded = recordedFile(identity.runner, testFile, kind);
     const tags = identity.role ? [] : testTags(identity.tags, [identity.name]);
     const payload = {
-        testId: scope.testId,
-        scope,
+        ...(identity.testId ? { testId: identity.testId } : { registration: registrationOf(identity) }),
+        scope: { ...scope },
         test: identity.name,
         ...(testFile ? { testFile } : {}),
         title: identity.name.split(" > ").at(-1) ?? identity.name,
@@ -301,9 +360,9 @@ function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride,
     if (process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1")
         syncAttemptJournal(scope);
     if (snapshot) {
-        atomicWriteFileSync(resolve(process.cwd(), evidenceDirectory, `attempt-${scope.attemptId}`, "mcdc.json"), JSON.stringify(payload));
+        atomicWriteFileSync(resolve(evidenceDirectory, `attempt-${scope.attemptId}`, "mcdc.json"), JSON.stringify(payload));
     } else {
-        appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), recorded.journal, payload);
+        appendEvidenceRecord(evidenceDirectory, recorded.journal, payload);
     }
 }
 
@@ -385,7 +444,10 @@ function stackAsWritten(stack, whereItRan = false) {
 module.exports = {
     framesAbove,
     placeOf,
+    recordedTestId,
+    registeredAs,
     registrationLocation,
+    registrationOf,
     runnerExecutionScope,
     runnerTestId,
     stackAsWritten,

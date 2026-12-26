@@ -40,6 +40,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSyn
 import { availableParallelism, constants, cpus, freemem, totalmem } from "node:os";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { recordedTestId } from "./runnerEvidence.cjs";
 
 // A file whose baseline job took at most this long, the start of the command
 // included, runs all its baseline's tests beside a mutant's own candidates
@@ -211,19 +212,20 @@ export function outcomes(directory) {
     }
     const tests = new Map();
     for (const record of records) {
-        if (typeof record?.testId !== "string" || (record.role && record.role !== "test"))
+        if (!(record?.testId || record?.registration) || (record.role && record.role !== "test"))
             continue;
-        const seen = tests.get(record.testId);
+        const testId = recordedTestId(record);
+        const seen = tests.get(testId);
         const retry = record.retry ?? 0;
         const status = record.status ?? "unknown";
         if (!seen) {
-            tests.set(record.testId, { status, retry });
+            tests.set(testId, { status, retry });
             continue;
         }
         if (status === "unknown" && seen.status !== "unknown")
             continue;
         if (retry >= seen.retry || seen.status === "unknown")
-            tests.set(record.testId, { status, retry: Math.max(retry, seen.retry) });
+            tests.set(testId, { status, retry: Math.max(retry, seen.retry) });
     }
     return new Map([...tests].map(([id, { status }]) => [id, status]));
 }

@@ -1,7 +1,7 @@
 "use strict";
 const { Buffer } = require("node:buffer");
 const { dirname, resolve } = require("node:path");
-const { appendJsonLineSync, fileMode, files, instanceToken, makeDirectory, openToAll, ownCrypto } = require("./processStart.cjs");
+const { appendJsonLineSync, fileMode, files, instanceToken, makeDirectory, openToAll, ownCrypto, sharesFiles } = require("./processStart.cjs");
 const { appendFileSync, closeSync, existsSync, fsyncSync, openSync, renameSync, rmSync, statSync, writeFileSync } = files;
 
 const { random } = Math;
@@ -153,9 +153,9 @@ function appendJsonLineDurableSync(path, data) {
  * per line, as Playwright writes them.
  *
  * A journal is named by a token, never by the pid alone: worker threads share
- * a pid, and VMs restored from one snapshot share the token too, so a journal
- * that grew by anything but this writer's own appends is left to its other
- * writer and a new one is started.
+ * a pid. VMs restored from one snapshot share the token too, so in one a
+ * journal that grew by anything but this writer's own appends is left to its
+ * other writer and a new one is started.
  */
 const journals = new Map();
 function journalOf(directory, prefix) {
@@ -165,7 +165,7 @@ function journalOf(directory, prefix) {
     const journalKey = `${directory}\0${prefix}`;
     let journal = journals.get(journalKey);
     const met = journal !== undefined;
-    if (journal) {
+    if (journal && !sharesFiles()) {
         let size = -1;
         try {
             size = statSync(journal.path).size;
@@ -188,7 +188,7 @@ function appendTo(journal, lines) {
     // A journal just looked at is there, and so is its directory.
     const append = process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1"
         ? appendJsonLineDurableSync
-        : journal.size > 0 ? appendFileSync : appendJsonLineSync;
+        : journal.size > 0 && !sharesFiles() ? appendFileSync : appendJsonLineSync;
     append(journal.path, lines);
     journal.size += Buffer.byteLength(lines);
 }

@@ -598,7 +598,16 @@ const NOT_IN_OWN_SCRIPT: &[&str] = &[
 ];
 
 fn own_script(collector_id: &str) -> String {
-    let parts = RUNTIME_FILES
+    // One build of Supercov has one such text: its own digest stands for it.
+    format!(
+        "/*{} {collector_id}*/ ({{\n{}}})\n",
+        env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
+        without_comments(&own_functions())
+    )
+}
+
+fn own_functions() -> String {
+    RUNTIME_FILES
         .iter()
         .filter(|(name, _)| {
             (name.ends_with(".cjs") || *name == "runtime.mjs") && !NOT_IN_OWN_SCRIPT.contains(name)
@@ -622,12 +631,26 @@ fn own_script(collector_id: &str) -> String {
                 "\"./{name}\": function (exports, require, module, __filename, __dirname) {{ {body}\n}},\n"
             )
         })
-        .collect::<String>();
-    // One build of Supercov has one such text: its own digest stands for it.
-    format!(
-        "/*{} {collector_id}*/ ({{\n{parts}}})\n",
-        env!("SUPERCOV_ENGINE_SOURCE_SHA256")
-    )
+        .collect()
+}
+
+/// `script` without its lines of comments and the indentation of the rest,
+/// two fifths of what each process of a run would read of ours. What a
+/// template literal has on lines of its own is its text.
+fn without_comments(script: &str) -> String {
+    let (mut comment, mut literal) = (false, false);
+    let mut code = String::with_capacity(script.len());
+    for line in script.split_inclusive('\n') {
+        let text = if literal { line } else { line.trim_start() };
+        if !literal && (comment || text.starts_with("/*")) {
+            comment = !text.contains("*/");
+        } else if literal || !(text.is_empty() || text.starts_with("//")) {
+            code.push_str(text);
+            let marks = text.matches('`').count() - text.matches("\\`").count();
+            literal ^= marks % 2 == 1;
+        }
+    }
+    code
 }
 
 /// The runtime of the run whose collector `collector_id` names.
@@ -4308,6 +4331,23 @@ for (const x of [1]) { break; }\n";
                 || (name.ends_with(".cjs") && !NOT_IN_OWN_SCRIPT.contains(name));
             assert_eq!(there, wanted, "{name}");
         }
+        // What is left out of it is comments and spacing, which is a third
+        // and more, and a process reads each of its bytes as a character.
+        let printed = |functions: &str| {
+            let script = format!("({{{functions}}})");
+            let allocator = oxc_allocator::Allocator::default();
+            let parsed =
+                oxc_parser::Parser::new(&allocator, &script, oxc_span::SourceType::cjs()).parse();
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            oxc_codegen::Codegen::new()
+                .with_options(oxc_codegen::CodegenOptions::minify())
+                .build(&parsed.program)
+                .code
+        };
+        let functions = own_functions();
+        let small = without_comments(&functions);
+        assert!(printed(&small) == printed(&functions));
+        assert!(small.len() < functions.len() * 2 / 3 && script.is_ascii());
     }
 
     /// The collector's id replaces the runtime's marker in either quote;
