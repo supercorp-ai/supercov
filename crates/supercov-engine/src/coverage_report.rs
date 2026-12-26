@@ -244,10 +244,12 @@ pub struct RuntimeSnapshot {
     pub phase_id: Option<String>,
 }
 
-/// A snapshot as a frontend writes it: its events either one record each, or
-/// as columns (`eventColumns`), which a page's thousands of hits per test make
-/// a quarter of the size. The columns decode to exactly the events they hold,
-/// so nothing that reads a snapshot sees which form it was written in.
+/// A snapshot as a frontend writes it: its events one record each, or as
+/// columns (`eventColumns`), which a page's thousands of hits per test make a
+/// quarter of the size, or in runs (`eventRuns`: Rust's, and those of Mocha,
+/// Vitest and Jest in releases up to 5.2.13), or all of it but the comparisons
+/// as a `log`. Each decodes to exactly the events it holds, so nothing that
+/// reads a snapshot sees which form it was written in.
 ///
 /// A reader keeps each text and each list of vectors as `T`, `D` and `L`:
 /// one that only checks a snapshot (`Checked`) keeps none of them.
@@ -267,6 +269,8 @@ struct RuntimeSnapshotWire<T = String, D = Vec<u64>, L = Vec<u8>> {
     #[serde(default)]
     event_runs: Option<EventRuns<T, D, L>>,
     #[serde(default)]
+    log: Option<ProbeLog>,
+    #[serde(default)]
     logicals: Vec<LogicalSnapshot>,
     #[serde(default)]
     comparisons: Vec<ComparisonSnapshot>,
@@ -274,7 +278,7 @@ struct RuntimeSnapshotWire<T = String, D = Vec<u64>, L = Vec<u8>> {
     phase_id: Option<String>,
 }
 
-/// Consecutive Vitest worker events with a common clock and phase.
+/// Consecutive events with a common clock and phase.
 /// A run starts with a timestamp delta, phase (-1 for none), and count.
 /// Nonnegative references index hits. The complement of a negative
 /// reference indexes vectors in decision order, then observation order.
@@ -550,6 +554,12 @@ impl TryFrom<RuntimeSnapshotWire> for RuntimeSnapshot {
     type Error = String;
 
     fn try_from(mut wire: RuntimeSnapshotWire) -> Result<Self, Self::Error> {
+        if let Some(log) = wire.log_alone()? {
+            return Ok(RuntimeSnapshot {
+                comparisons: wire.comparisons,
+                ..log.into_snapshot()?
+            });
+        }
         wire.unpack_vectors()?;
         let mut events = std::mem::take(&mut wire.events);
         events.reserve(wire.event_columns.as_ref().map_or(0, |held| held.id.len()));
@@ -566,6 +576,28 @@ impl TryFrom<RuntimeSnapshotWire> for RuntimeSnapshot {
 }
 
 impl<T, D, L> RuntimeSnapshotWire<T, D, L> {
+    /// Its log, which holds all but its comparisons where it has one.
+    fn log_alone(&mut self) -> Result<Option<ProbeLog>, String> {
+        let Some(log) = self.log.take() else {
+            return Ok(None);
+        };
+        let alone = self.hits.is_empty()
+            && self.decisions.is_empty()
+            && self.logicals.is_empty()
+            && self.events.is_empty()
+            && self.event_columns.is_none()
+            && self.event_runs.is_none()
+            && self.phase_id.is_none();
+        if !alone {
+            return Err("a snapshot mixing a log with other events".into());
+        }
+        let requests = log.contexts.iter().any(|at| at.request.is_some());
+        if requests || log.probes.iter().any(|probe| probe.of_test().is_none()) {
+            return Err("a snapshot's log holding what no snapshot does".into());
+        }
+        Ok(Some(log))
+    }
+
     /// Its event runs, which hold all its events and vectors where it has
     /// any.
     fn runs_alone(&mut self) -> Result<Option<&mut EventRuns<T, D, L>>, String> {
@@ -725,6 +757,12 @@ impl TryFrom<RuntimeSnapshotWire<Said, Vectors<u64>, Vectors<u8>>> for Checked {
     fn try_from(
         mut wire: RuntimeSnapshotWire<Said, Vectors<u64>, Vectors<u8>>,
     ) -> Result<Self, Self::Error> {
+        if let Some(log) = wire.log_alone()? {
+            log.check()?;
+            return Ok(Self {
+                observed: log.observed(),
+            });
+        }
         let hits = wire.hits.len();
         let mut observed = hits > 0 || !wire.decisions.is_empty() || !wire.events.is_empty();
         if let Some(runs) = wire.runs_alone()? {
@@ -786,6 +824,47 @@ pub struct ServerProbe {
     /// short or right side, falsy or truthy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+}
+
+/// Which way a selection went, by its record's outcome: whether the right
+/// side was evaluated, and whether the result was truthy.
+const SELECTIONS: [(&str, bool, bool); 4] = [
+    ("SF", false, false),
+    ("ST", false, true),
+    ("RF", true, false),
+    ("RT", true, true),
+];
+
+/// What of a probe a test's own snapshot keeps under its id.
+enum Kept<'a> {
+    Hit,
+    Vector(&'a McdcVector),
+    Selection(LogicalVector),
+}
+
+impl ServerProbe {
+    /// Its id with what a test's snapshot keeps of it, if it is of a kind
+    /// that has a place there.
+    fn of_test(&self) -> Option<(&str, Kept<'_>)> {
+        let kept = match (
+            self.record_type.as_str(),
+            &self.vector,
+            self.outcome.as_deref(),
+        ) {
+            ("hit", None, None) => Kept::Hit,
+            ("decision", Some(vector), None) => Kept::Vector(vector),
+            ("logical", None, Some(outcome)) => Kept::Selection(selection(outcome)?),
+            _ => return None,
+        };
+        self.id.as_deref().zip(Some(kept))
+    }
+}
+
+fn selection(outcome: &str) -> Option<LogicalVector> {
+    SELECTIONS
+        .iter()
+        .find(|(name, ..)| *name == outcome)
+        .map(|&(_, right, truthy)| LogicalVector { right, truthy })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1053,7 +1132,7 @@ const SERVER_BLOCK_SIZE: usize = 16_384;
 pub(crate) struct InlineAttempt {
     scope: ExecutionScope,
     #[serde(default)]
-    log: ServerLog,
+    log: ProbeLog,
     #[serde(default)]
     blocks: Vec<ServerBlock>,
 }
@@ -1070,10 +1149,10 @@ struct ServerBlock {
     rows: Vec<(usize, i64, Vec<usize>)>,
 }
 
-/// What a process reached, as numbers ("The log" in the runtime): `ids` has
-/// one for each probe a context reached, in order. Its lowest two bits say
-/// which of these it is; `point` and `decision` count through the process's
-/// modules.
+/// What a process or a test reached, as numbers ("The log" in the runtime):
+/// `ids` has one for each probe a context reached, in order. Its lowest two
+/// bits say which of these it is; `point` and `decision` count through the
+/// process's modules.
 ///
 /// - 0: the hit of a point, `4 * point`
 /// - 1: what a selection at a point gave, `4 * (4 * point + outcome) + 1`
@@ -1082,7 +1161,7 @@ struct ServerBlock {
 #[derive(Default, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-struct ServerLog {
+struct ProbeLog {
     modules: Vec<LogModule>,
     /// What no module numbers.
     probes: Vec<ServerProbe>,
@@ -1113,7 +1192,7 @@ struct LogContext {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ServerLogLine {
-    log: ServerLog,
+    log: ProbeLog,
 }
 
 /// Four for each vector of a decision of six conditions, the widest a module
@@ -1184,7 +1263,7 @@ impl<'a> NumberedModules<'a> {
                 record_type: "logical".into(),
                 vector: None,
                 id: named('p'),
-                outcome: Some(["SF", "ST", "RF", "RT"][rest % 4].into()),
+                outcome: Some(SELECTIONS[rest % 4].0.into()),
             },
             _ => {
                 let key = rest % DECISION_KEYS;
@@ -1204,7 +1283,7 @@ impl<'a> NumberedModules<'a> {
     }
 }
 
-impl ServerLog {
+impl ProbeLog {
     /// Each mark's context and time since the one before, with the numbers
     /// up to the next mark. The first is at the first number, and each of
     /// the others later than the one before it, at a number.
@@ -1213,22 +1292,19 @@ impl ServerLog {
         mut mark: impl FnMut(&LogContext, i64, &[usize]) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         if !self.ids.is_empty() && self.marks.first().is_none_or(|first| first.0 != 0) {
-            return Err("a server log without a first mark");
+            return Err("a log without a first mark");
         }
         for (index, &(start, context, later)) in self.marks.iter().enumerate() {
             let end = self
                 .marks
                 .get(index + 1)
                 .map_or(self.ids.len(), |next| next.0);
-            let context = self
-                .contexts
-                .get(context)
-                .ok_or("unknown server log context")?;
+            let context = self.contexts.get(context).ok_or("unknown log context")?;
             let ids = self
                 .ids
                 .get(start..end)
                 .filter(|ids| !ids.is_empty())
-                .ok_or("a server log mark out of place")?;
+                .ok_or("a log mark out of place")?;
             mark(context, later, ids)?;
         }
         Ok(())
@@ -1245,9 +1321,93 @@ impl ServerLog {
             if ids.iter().all(known) {
                 Ok(())
             } else {
-                Err("unknown server log probe")
+                Err("unknown log probe")
             }
         })
+    }
+
+    /// Whether its test reached a point or a decision, of a log found whole:
+    /// which way a selection went is neither.
+    fn observed(&self) -> bool {
+        self.ids.iter().any(|&id| match id % 4 {
+            1 => false,
+            3 => self.probes[id / 4].record_type != "logical",
+            _ => true,
+        })
+    }
+
+    /// The snapshot of the test whose log it is: each hit and each vector is
+    /// an event, and the snapshot has each once, as it does what each
+    /// selection gave, in the order they were first seen.
+    fn into_snapshot(self) -> Result<RuntimeSnapshot, &'static str> {
+        /// Which of `held` is the one of `id`: the last, by `new`, if it is
+        /// the first of its id.
+        fn of_id<'a, 'id, S>(
+            held: &'a mut Vec<S>,
+            places: &mut FastMap<&'id str, usize>,
+            id: &'id str,
+            new: impl FnOnce(String) -> S,
+        ) -> &'a mut S {
+            let place = *places.entry(id).or_insert_with(|| {
+                held.push(new(id.to_owned()));
+                held.len() - 1
+            });
+            &mut held[place]
+        }
+        let mut records = Vec::new();
+        self.read(&None, &mut records)?;
+        let mut snapshot = RuntimeSnapshot::default();
+        let (mut decisions, mut logicals) = (FastMap::default(), FastMap::default());
+        let mut seen = crate::interned::FastSet::default();
+        let kept = records.iter().flat_map(|record| {
+            let kept = record.probe.of_test();
+            kept.map(|(id, kept)| (record, id, kept))
+        });
+        for (record, id, kept) in kept {
+            let first = seen.insert(std::sync::Arc::as_ptr(&record.probe));
+            let vector = match kept {
+                Kept::Hit => {
+                    if first {
+                        snapshot.hits.push(id.to_owned());
+                    }
+                    None
+                }
+                Kept::Vector(vector) => {
+                    if first {
+                        let vectors = Vec::new();
+                        of_id(&mut snapshot.decisions, &mut decisions, id, |id| {
+                            DecisionSnapshot { id, vectors }
+                        })
+                        .vectors
+                        .push(vector.clone());
+                    }
+                    Some(vector)
+                }
+                Kept::Selection(gave) => {
+                    if first {
+                        let vectors = Vec::new();
+                        of_id(&mut snapshot.logicals, &mut logicals, id, |id| {
+                            LogicalSnapshot { id, vectors }
+                        })
+                        .vectors
+                        .push(gave);
+                    }
+                    continue;
+                }
+            };
+            snapshot.events.push(
+                EventAt {
+                    event_type: &record.record_type,
+                    id,
+                    vector,
+                    timestamp_ms: record.context.timestamp_ms.unwrap_or_default(),
+                    phase_id: record.context.phase_id.as_deref(),
+                    environment: "server",
+                }
+                .into(),
+            );
+        }
+        Ok(snapshot)
     }
 
     /// Adds its records, of the attempt `scope` if of one: a probe seen in
@@ -1277,7 +1437,7 @@ impl ServerLog {
                 let probe = match described.entry(id) {
                     Entry::Occupied(probe) => probe.get().clone(),
                     Entry::Vacant(place) => {
-                        let probe = modules.probe(id).ok_or("unknown server log probe")?;
+                        let probe = modules.probe(id).ok_or("unknown log probe")?;
                         place.insert(probe.into()).clone()
                     }
                 };
@@ -5324,12 +5484,6 @@ fn read_server_journal(contents: &[u8]) -> TolerantJsonLines<ServerRecord> {
 /// `logicals`, read as a test process's are. Its hits and decisions stay
 /// records, and so does the writer's note that it records values.
 fn fold_server_values(raw_results: &mut [RawTestResult]) -> Result<(), ReportError> {
-    const SELECTIONS: [(&str, bool, bool); 4] = [
-        ("SF", false, false),
-        ("ST", false, true),
-        ("RF", true, false),
-        ("RT", true, true),
-    ];
     for raw in raw_results.iter_mut() {
         let mut comparisons = BTreeMap::<String, BTreeSet<String>>::new();
         let mut logicals = BTreeMap::<String, BTreeSet<(bool, bool)>>::new();
@@ -5358,10 +5512,7 @@ fn fold_server_values(raw_results: &mut [RawTestResult]) -> Result<(), ReportErr
                     .insert(outcome.clone());
                 continue;
             }
-            let Some(&(_, right, truthy)) = SELECTIONS
-                .iter()
-                .find(|(name, _, _)| *name == outcome.as_str())
-            else {
+            let Some(LogicalVector { right, truthy }) = selection(outcome) else {
                 return Err(ReportError::InvalidServerRecord(format!(
                     "logical outcome {outcome}"
                 )));
@@ -6738,6 +6889,165 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             assert!(read_result(&invalid).is_err());
         }
+    }
+
+    /// Mocha's, Vitest's and Jest's snapshot of a test is a log: it reads as
+    /// the same snapshot with each of its events written out.
+    #[test]
+    fn a_snapshot_s_log_reads_as_its_events_written_out() {
+        use serde_json::json;
+        let vector = |values, outcome| json!({"values": values, "outcome": outcome});
+        let [one, other] = [
+            vector(json!([true, null]), true),
+            vector(json!([false, true]), false),
+        ];
+        let comparisons = json!([{"id": "c", "outcomes": ["lt"]}]);
+        let mut record = serde_json::to_value(raw("a", 0, "passed", &[])).unwrap();
+        record["runtime"] = json!([{"comparisons": comparisons, "log": {
+            "modules": [["m", 1, 3, 1, 2]],
+            "probes": [
+                {"type": "hit", "id": "a"},
+                {"type": "decision", "id": "d", "vector": one},
+                {"type": "decision", "id": "d", "vector": other},
+                {"type": "logical", "id": "b", "outcome": "SF"},
+                {"type": "logical", "id": "b", "outcome": "RT"},
+            ],
+            "contexts": [{}, {"phaseId": "p"}, {"phaseId": "q"}],
+            "marks": [[0, 0, 1000], [4, 1, 5], [9, 2, 0]],
+            "ids": [
+                numbered_hit(1),
+                described_probe(0),
+                numbered_selection(2, 1),
+                numbered_vector(1, 3 + 2, 1),
+                described_probe(3),
+                described_probe(1),
+                numbered_hit(1),
+                numbered_vector(1, 3 + 1, 0),
+                described_probe(2),
+                // All of it seen before, but the last two.
+                numbered_vector(1, 3 + 2, 1),
+                described_probe(1),
+                described_probe(0),
+                numbered_selection(2, 1),
+                described_probe(3),
+                numbered_selection(2, 2),
+                described_probe(4),
+            ]
+        }}]);
+        let event = |id: &str, vector: Option<&serde_json::Value>, at: i64, phase: Option<&str>| {
+            json!({
+                "type": if vector.is_some() { "decision" } else { "hit" },
+                "id": id, "vector": vector, "timestampMs": at, "phaseId": phase,
+                "environment": "server"
+            })
+        };
+        let [yes, no] = [vector(json!([true]), true), vector(json!([false]), false)];
+        let mut written_out = record.clone();
+        written_out["runtime"] = json!([{
+            "comparisons": comparisons,
+            "hits": ["~pm.0", "a"],
+            "decisions": [
+                {"id": "~dm.0", "vectors": [yes, no]},
+                {"id": "d", "vectors": [one, other]},
+            ],
+            "logicals": [
+                {"id": "~pm.1", "vectors": [
+                    {"right": false, "truthy": true}, {"right": true, "truthy": false}]},
+                {"id": "b", "vectors": [
+                    {"right": false, "truthy": false}, {"right": true, "truthy": true}]},
+            ],
+            "events": [
+                event("~pm.0", None, 1000, None),
+                event("a", None, 1000, None),
+                event("~dm.0", Some(&yes), 1000, None),
+                event("d", Some(&one), 1005, Some("p")),
+                event("~pm.0", None, 1005, Some("p")),
+                event("~dm.0", Some(&no), 1005, Some("p")),
+                event("d", Some(&other), 1005, Some("p")),
+                event("~dm.0", Some(&yes), 1005, Some("q")),
+                event("d", Some(&one), 1005, Some("q")),
+                event("a", None, 1005, Some("q")),
+            ]
+        }]);
+        let read = read_result(&record).unwrap();
+        assert_eq!(read, read_result(&written_out).unwrap());
+        // Whether a test observed anything: `read_result` compares the two
+        // readers' answers. Which way a selection went is no observation.
+        for (ids, events) in [
+            (vec![], 0),
+            (vec![numbered_selection(2, 1)], 0),
+            (vec![described_probe(3)], 0),
+            (vec![numbered_selection(2, 1), numbered_hit(1)], 1),
+            (vec![numbered_vector(1, 3 + 2, 1)], 1),
+            (vec![described_probe(0)], 1),
+            (vec![described_probe(3), described_probe(1)], 1),
+        ] {
+            let mut one = record.clone();
+            let log = &mut one["runtime"][0]["log"];
+            let marks = usize::from(!ids.is_empty());
+            log["marks"] = json!(vec![(0, 0, 1000); marks]);
+            log["ids"] = json!(ids);
+            let read = read_result(&one).unwrap();
+            assert_eq!(read.runtime[0].events.len(), events, "{ids:?}");
+        }
+        let refused = |change: &dyn Fn(&mut serde_json::Value), message: &str| {
+            let mut changed = record.clone();
+            change(&mut changed["runtime"][0]);
+            let snapshot = changed["runtime"][0].clone();
+            let said = read_result(&changed).unwrap_err();
+            assert!(said.contains(message), "{said}: {snapshot}");
+        };
+        // Its events are in the log, or none of them is.
+        for (field, value) in [
+            ("hits", json!(["a"])),
+            ("decisions", json!([{"id": "d", "vectors": []}])),
+            ("logicals", json!([{"id": "b", "vectors": []}])),
+            ("events", json!([event("a", None, 1, None)])),
+            (
+                "eventColumns",
+                json!({"types":[],"phases":[],"environments":[],"id":[],"type":[],"phase":[],"environment":[],"t":[]}),
+            ),
+            (
+                "eventRuns",
+                json!({"phases":[],"data":[],"decisions":[],"logicals":[]}),
+            ),
+            ("phaseId", json!("p")),
+        ] {
+            refused(
+                &|snapshot| snapshot[field] = value.clone(),
+                "a snapshot mixing a log with other events",
+            );
+        }
+        // What only a server's log has: a request, and a comparison's outcome.
+        let nothing_of_a_server = "a snapshot's log holding what no snapshot does";
+        refused(
+            &|snapshot| snapshot["log"]["contexts"][0] = json!({"request": 1}),
+            nothing_of_a_server,
+        );
+        for probe in [
+            json!({"type": "comparison", "id": "a", "outcome": "lt"}),
+            json!({"type": "hit"}),
+            json!({"type": "hit", "id": "a", "vector": one}),
+            json!({"type": "hit", "id": "a", "outcome": "RT"}),
+            json!({"type": "decision", "id": "a"}),
+            json!({"type": "decision", "id": "a", "vector": one, "outcome": "RT"}),
+            json!({"type": "logical", "id": "a"}),
+            json!({"type": "logical", "id": "a", "outcome": "lt"}),
+            json!({"type": "logical", "id": "a", "outcome": "RT", "vector": one}),
+        ] {
+            refused(
+                &|snapshot| snapshot["log"]["probes"][0] = probe.clone(),
+                nothing_of_a_server,
+            );
+        }
+        refused(
+            &|snapshot| snapshot["log"]["ids"][0] = json!(numbered_hit(0)),
+            "unknown log probe",
+        );
+        refused(
+            &|snapshot| snapshot["log"]["marks"][0][1] = json!(3),
+            "unknown log context",
+        );
     }
 
     #[test]
@@ -10183,7 +10493,7 @@ mod tests {
         assert!(
             read_result(&result)
                 .unwrap_err()
-                .contains("unknown server log probe")
+                .contains("unknown log probe")
         );
     }
 
@@ -10191,7 +10501,7 @@ mod tests {
     fn a_server_log_that_names_what_it_does_not_hold_is_refused() {
         let read = |marks: &[(usize, usize, i64)], ids: &[usize]| {
             let mut records = Vec::new();
-            let log = ServerLog {
+            let log = ProbeLog {
                 modules: vec![
                     ("m".to_owned(), 1, 3, 1, 3),
                     ("n".to_owned(), 5, usize::MAX, 5, 2),
@@ -10231,20 +10541,20 @@ mod tests {
         ] {
             assert_eq!(
                 read(&start, &[numbered_hit(3), unknown]),
-                Err("unknown server log probe"),
+                Err("unknown log probe"),
                 "{unknown}"
             );
         }
         let ids = [numbered_hit(1); 3];
         for (marks, message) in [
-            (&[(0, 1, 1)][..], "unknown server log context"),
-            (&[], "a server log without a first mark"),
-            (&[(1, 0, 1)], "a server log without a first mark"),
-            (&[(0, 0, 1), (3, 0, 1)], "a server log mark out of place"),
-            (&[(0, 0, 1), (0, 0, 1)], "a server log mark out of place"),
+            (&[(0, 1, 1)][..], "unknown log context"),
+            (&[], "a log without a first mark"),
+            (&[(1, 0, 1)], "a log without a first mark"),
+            (&[(0, 0, 1), (3, 0, 1)], "a log mark out of place"),
+            (&[(0, 0, 1), (0, 0, 1)], "a log mark out of place"),
             (
                 &[(0, 0, 1), (2, 0, 1), (1, 0, 1)],
-                "a server log mark out of place",
+                "a log mark out of place",
             ),
         ] {
             assert_eq!(read(marks, &ids), Err(message), "{marks:?}");

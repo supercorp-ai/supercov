@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { expandSnapshot, mergeSnapshots } from "../../runtime/javascript/snapshots.mjs";
+import { columnarEvents, eventsOfColumns, expandSnapshot, mergeSnapshots } from "../../runtime/javascript/snapshots.mjs";
+import { unpacked } from "../../scripts/speed/snapshot-events.mjs";
+import { inPage } from "./fixtures/snapshots.mjs";
 
 // What every event's JSON names once, in first-seen order: the merge as it
 // was before it compared repeated prefixes.
@@ -90,46 +92,42 @@ test("comparison outcomes are kept, each once per probe, and left out when there
   assert.equal("comparisons" in mergeSnapshots([{ hits: ["a"] }]), false);
 });
 
-test("a snapshot read as columns is what the collector made of a compact one, and its events come back for a merge", async () => {
-  const runtime = await import(pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href);
-  const { columnarEvents, eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
-  const columns = () => JSON.parse(globalThis.__SUPERCOV_COLUMNS_SNAPSHOT__());
-  // What the collector stored before: the compact text expanded, then as columns.
-  const before = () => columnarEvents(expandSnapshot(JSON.parse(globalThis.__SUPERCOV_COMPACT_SNAPSHOT__(globalThis.__SUPERCOV_COVERAGE_SNAPSHOT__()))));
-  runtime.enableRuntimeSnapshotEvidence();
-  runtime.resetCoverage();
-  // Nothing recorded: no columns, an empty list of events.
-  assert.equal(JSON.stringify(columns()), JSON.stringify(before()));
-  assert.equal(JSON.stringify(eventsOfColumns(columns())), JSON.stringify(globalThis.__SUPERCOV_COVERAGE_SNAPSHOT__()));
-  const file = runtime.registerProbeV2({ key: "00000000000000cc", points: 3, decisionWidths: [2], defaultCount: 0, selectionPoints: [3, 0], selectionTrees: [] });
-  const previous = globalThis.__SUPERCOV_PHASE_ID__;
-  try {
+test("a snapshot read as columns is what the collector made of a compact one, and its events come back for a merge", () => {
+  const [none, some] = inPage(`
+    // What the page gives as columns, as a compact text, and as objects.
+    const read = () => [globalThis.__SUPERCOV_COLUMNS_SNAPSHOT__(), globalThis.__SUPERCOV_COMPACT_SNAPSHOT__(globalThis.__SUPERCOV_COVERAGE_SNAPSHOT__()), JSON.stringify(globalThis.__SUPERCOV_COVERAGE_SNAPSHOT__())];
+    const results = [read()];
+    const file = runtime.registerProbeV2({ key: "00000000000000cc", points: 3, decisionWidths: [2], defaultCount: 0, selectionPoints: [3, 0], selectionTrees: [] });
     runtime.coverageHit("outside-a-phase");
-    globalThis.__SUPERCOV_PHASE_ID__ = "attempt:phase:1";
-    runtime.activateCoverageScope();
+    phase("attempt:phase:1");
     file.hit(0);
     file.hit(1);
     runtime.mcdcEndV2(file, 0, 1 + 2 + 3, false);
     runtime.compareV2("f.ts:1:2", 1, 2, "<");
-    globalThis.__SUPERCOV_PHASE_ID__ = "attempt:phase:2";
-    runtime.activateCoverageScope();
+    phase("attempt:phase:2");
     file.hit(0);
     runtime.mcdcEndV2(file, 0, 1 + 1, true);
-  } finally {
-    globalThis.__SUPERCOV_PHASE_ID__ = previous;
-  }
-  const read = columns();
-  assert.ok(read.eventColumns.id.length >= 5, JSON.stringify(read));
-  assert.equal(JSON.stringify(read), JSON.stringify(before()));
+    results.push(read());
+    console.log(JSON.stringify(results));
+  `).map(([columns, compact, objects]) => ({
+    columns: JSON.parse(columns),
+    // What the collector stored before: the compact text expanded, then as
+    // columns.
+    before: columnarEvents(expandSnapshot(JSON.parse(compact))),
+    objects: JSON.parse(objects),
+  }));
+  // Nothing recorded: no columns, an empty list of events.
+  assert.equal(JSON.stringify(none.columns), JSON.stringify(none.before));
+  assert.equal(JSON.stringify(eventsOfColumns(none.columns)), JSON.stringify(none.objects));
+  assert.ok(some.columns.eventColumns.id.length >= 5, JSON.stringify(some.columns));
+  assert.equal(JSON.stringify(some.columns), JSON.stringify(some.before));
   // The events as the runtime built them, which a merge with a document that
   // left reads.
-  const objects = globalThis.__SUPERCOV_COVERAGE_SNAPSHOT__();
-  assert.equal(JSON.stringify(eventsOfColumns(read).events), JSON.stringify(objects.events));
-  assert.equal(JSON.stringify(mergeSnapshots([eventsOfColumns(read)])), JSON.stringify(mergeSnapshots([objects])));
+  assert.equal(JSON.stringify(eventsOfColumns(some.columns).events), JSON.stringify(some.objects.events));
+  assert.equal(JSON.stringify(mergeSnapshots([eventsOfColumns(some.columns)])), JSON.stringify(mergeSnapshots([some.objects])));
   // Anything without columns passes through.
-  assert.equal(eventsOfColumns(objects), objects);
+  assert.equal(eventsOfColumns(some.objects), some.objects);
   assert.equal(eventsOfColumns(undefined), undefined);
-  runtime.resetCoverage();
 });
 
 test("a test's record written with its pages' kept texts is its JSON.stringify", async () => {
@@ -163,42 +161,99 @@ test("a test's record written with its pages' kept texts is its JSON.stringify",
   assert.equal(recordLine({ ...record, browser: [] }), JSON.stringify({ ...record, browser: [] }));
 });
 
-test("Vitest decision references restore interleaved vectors and repeated phases in event order", async () => {
+test("a test's own snapshot is a log of numbers, which reads as its events, its hits and each vector once", async () => {
   const runtime = await import("../../runtime/javascript/runtime.mjs");
-  const { eventsOfColumns } = await import("../../runtime/javascript/snapshots.mjs");
   runtime.enableRuntimeSnapshotEvidence();
-  runtime.resetCoverage("references");
+  runtime.resetCoverage("numbers");
   const file = runtime.registerProbeV2({
-    file: "src/ref.js", key: "ref", points: 4, selectionPoints: [0, 1], pointAliases: [1, 0, 3, 2], decisionWidths: [2, 1, 30, 31], decisionAliases: [],
+    file: "src/ref.js", key: "ref", points: 4, selectionPoints: [0, 1], pointAliases: [1, 0, 3, 2], decisionWidths: [2, 1, 30], decisionAliases: [],
   });
   const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
+  const now = Date.now;
+  let clock = 1000;
+  Date.now = () => clock;
   try {
     for (const phaseId of ["t-0:before", "t-0:after"]) {
       runtime.withCoverageCarrier({ scope, phaseId }, () => {
         runtime.coverageHitV2(file, 0);
         runtime.mcdcEndV2(file, 0, 2, true);
-        runtime.mcdcEndV2(file, 1, 2, true);
         runtime.mcdcEndV2(file, 0, 1, false);
+        runtime.mcdcEndV2(file, 1, 2, true);
+        clock += 5;
+        // Too wide to be numbered: described once, whichever phase it is in.
         runtime.mcdcEndV2(file, 2, 3 ** 30 - 1, true);
-        for (let i = 1; i < 4; i++) runtime.coverageHitV2(file, i);
+        for (let place = 1; place < 4; place += 1) runtime.coverageHitV2(file, place);
       });
     }
-    const packed = JSON.parse(JSON.stringify(runtime.coverageSnapshotColumns(true)));
-    assert.deepEqual(packed.eventRuns.phases, ["t-0:before", "t-0:after"]);
-    assert.deepEqual(eventsOfColumns(packed), runtime.coverageSnapshot());
-    assert.deepEqual(packed.eventRuns.logicals.map(([, keys]) => keys), [[0, 1], [2, 3]]);
-    runtime.mcdcEndV2(file, 3, 1, true);
-    const wide = runtime.coverageSnapshotColumns(true);
-    assert.ok(wide.eventColumns);
-    assert.deepEqual(eventsOfColumns(wide), runtime.coverageSnapshot());
-    for (const data of [[0, "0", 1, 0], [1.5, 0, 1, 0], [Number.MAX_SAFE_INTEGER, 0, 1, 0, 1, 1, 1, 0]]) {
-      assert.throws(() => eventsOfColumns({ ...packed, eventRuns: { ...packed.eventRuns, data } }), /invalid event run/);
-    }
-    packed.eventRuns.data[3] = -5;
-    assert.throws(() => eventsOfColumns(packed), /invalid event reference/);
-    packed.eventRuns.data[2] = 0;
-    assert.throws(() => eventsOfColumns(packed), /invalid event run/);
+    runtime.compareV2("site", 1, 2, 0);
+    const { log, ...rest } = runtime.runtimeSnapshot();
+    assert.deepEqual(rest, { comparisons: [{ id: "site", outcomes: ["lt"] }] });
+    assert.deepEqual(log.modules.map(([key]) => key), ["ref"]);
+    assert.deepEqual(log.contexts, [{ phaseId: "t-0:before" }, { phaseId: "t-0:after" }]);
+    assert.deepEqual(log.marks.map(([, ...mark]) => mark), [[0, 1000], [0, 5], [1, 0], [1, 5]]);
+    assert.deepEqual(log.probes.map(({ type, id }) => [type, id]), [["decision", "~dref.2"]]);
+    const wide = { values: Array(30).fill(true), outcome: true };
+    const both = { values: [true, null], outcome: true };
+    const neither = { values: [false, null], outcome: false };
+    const one = { values: [true], outcome: true };
+    const seen = unpacked(runtime.runtimeSnapshot());
+    // Points 0 and 1 are one, as 2 and 3 are, but not which way each went.
+    assert.deepEqual(seen.hits, ["~pref.0", "~pref.2"]);
+    assert.deepEqual(seen.decisions, [
+      { id: "~dref.0", vectors: [both, neither] }, { id: "~dref.1", vectors: [one] }, { id: "~dref.2", vectors: [wide] },
+    ]);
+    assert.deepEqual(seen.logicals, [
+      { id: "~pref.0", vectors: [{ right: false, truthy: false }, { right: false, truthy: true }] },
+      { id: "~pref.2", vectors: [{ right: true, truthy: false }, { right: true, truthy: true }] },
+    ]);
+    const events = (phaseId, from) => [
+      ["hit", "~pref.0", undefined, from], ["decision", "~dref.0", both, from], ["decision", "~dref.0", neither, from],
+      ["decision", "~dref.1", one, from], ["decision", "~dref.2", wide, from + 5], ["hit", "~pref.2", undefined, from + 5],
+    ].map(([type, id, vector, timestampMs]) => ({ type, id, ...(vector ? { vector } : {}), timestampMs, phaseId, environment: "server" }));
+    assert.deepEqual(seen.events, [...events("t-0:before", 1000), ...events("t-0:after", 1005)]);
+    // The next test's is its own.
+    runtime.resetCoverage("next");
+    assert.deepEqual(runtime.runtimeSnapshot(), { log: { modules: [], probes: [], contexts: [], marks: [], ids: [] } });
   } finally {
+    Date.now = now;
     runtime.resetCoverage();
   }
+});
+
+test("a snapshot reads the same, whichever way its writer packed its events", () => {
+  const vector = { values: [true, null], outcome: true };
+  const plain = {
+    comparisons: [{ id: "site", outcomes: ["lt"] }],
+    decisions: [{ id: "~dm.0", vectors: [vector] }],
+    hits: ["~pm.1", "text"],
+    logicals: [{ id: "~pm.1", vectors: [{ right: true, truthy: false }] }],
+    events: [
+      { type: "hit", id: "~pm.1", timestampMs: 10, environment: "server" },
+      { type: "decision", id: "~dm.0", vector, timestampMs: 10, environment: "server" },
+      { type: "hit", id: "text", timestampMs: 7, phaseId: "p", environment: "server" },
+      { type: "hit", id: "~pm.1", timestampMs: 7, phaseId: "p", environment: "server" },
+    ],
+  };
+  const { comparisons, hits, decisions, logicals } = plain;
+  // Base three under a leading 1, the first condition lowest, and then the
+  // outcome: 1 0 2 is 11.
+  const key = 2 * 11 + 1;
+  const log = {
+    modules: [["m", 0, 2, 0, 1]], probes: [{ type: "hit", id: "text" }], contexts: [{}, { phaseId: "p" }],
+    marks: [[0, 0, 10], [3, 1, -3]], ids: [4 * 1, 4 * (4 * 1 + 2) + 1, 4 * key + 2, 3, 4 * 1],
+  };
+  const eventRuns = { phases: ["p"], data: [10, -1, 2, 0, -1, -3, 0, 2, 1, 0], decisions: [["~dm.0", [key]]], logicals: [["~pm.1", [2]]] };
+  for (const packed of [plain, columnarEvents(plain), { comparisons, log }, { comparisons, hits, eventRuns }])
+    assert.deepEqual(unpacked(packed), plain);
+  assert.equal(unpacked(undefined), undefined);
+  for (const [field, value, reason] of [
+    ["log", { ...log, probes: [{ type: "comparison", id: "site", outcome: "lt" }] }, /holds a comparison/],
+    ["log", { ...log, probes: [] }, /describes no probe 0/],
+    ["eventRuns", { ...eventRuns, data: [10, -1, 0] }, /invalid event run/],
+    ["eventRuns", { ...eventRuns, data: [0.5, -1, 1, 0] }, /invalid event run/],
+    ["eventRuns", { ...eventRuns, data: [10, -1, 1, -5] }, /invalid event reference/],
+    ["eventRuns", { ...eventRuns, decisions: [["~dm.0", [0]]] }, /invalid decision key/],
+    ["eventRuns", { ...eventRuns, logicals: [["~pm.1", [4]]] }, /invalid logical outcome/],
+  ])
+    assert.throws(() => unpacked({ hits, [field]: value }), reason);
 });

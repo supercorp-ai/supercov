@@ -52,10 +52,10 @@ test("the probe of + and - on strings says differs without working the other out
     for (let index = 0; index < 50000; index += 1)
       path = runtime.arithV2("p:1:1-1:5#arith", path, ".segment" + index, 0);
     const elapsed = Date.now() - started;
-    const outcomes = [...new Set(runtime.coverageSnapshot().comparisons.flatMap((entry) => entry.outcomes))];
+    const outcomes = [...new Set(runtime.runtimeSnapshot().comparisons.flatMap((entry) => entry.outcomes))];
     const minus = runtime.arithV2("m:1:1-1:5#arith", "5", 2, 1);
     const numbers = runtime.arithV2("n:1:1-1:5#arith", 2, 2, 2);
-    const later = runtime.coverageSnapshot().comparisons.map((entry) => [entry.id, entry.outcomes]);
+    const later = runtime.runtimeSnapshot().comparisons.map((entry) => [entry.id, entry.outcomes]);
     console.log(JSON.stringify({ length: path.length > 0, elapsed, outcomes, minus, numbers, later }));
   `], { encoding: "utf8", env: { ...process.env, SUPERCOV_RUN_ID: "run" } });
   assert.equal(result.status, 0, result.stderr);

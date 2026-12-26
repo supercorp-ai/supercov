@@ -21,6 +21,7 @@ import {
   wrapImportedCapability,
 } from "../../runtime/javascript/launchSupervisor.cjs";
 import { journalEvents } from "./fixtures/attempt-events.mjs";
+import { inPage, testSnapshot, TEST_SNAPSHOT } from "./fixtures/snapshots.mjs";
 
 test("a test is in the file that led to it, past a library, a helper and the module loader", () => {
   const original = Error.prepareStackTrace;
@@ -1248,12 +1249,12 @@ test("assertion callee binding preserves receivers, await order and synchronous 
   assert.deepEqual(phases.map(p => [p.source, p.status]), [['test.js:1:1', 'passed'], ['test.js:2:1', 'failed']], 'rejected arguments do not create an assertion occurrence');
 });
 
-// The runtime of a process whose evidence is its snapshot, as a page's or a
-// Vitest worker's is.
+// The runtime of a process whose evidence is its snapshot, as a Vitest
+// worker's is, with what reads one.
 async function snapshotRuntime() {
   const runtime = await import("../../runtime/javascript/runtime.mjs");
   runtime.enableRuntimeSnapshotEvidence();
-  return runtime;
+  return { ...runtime, testSnapshot: () => testSnapshot(runtime) };
 }
 
 // A module as the instrumenter registers it: the key of its table of ids, how
@@ -1312,7 +1313,7 @@ function resolvedSnapshot(snapshot) {
 }
 
 test("a default records whether it was taken or a value was provided, per slot", async () => {
-  const { registerProbeV2, defaultSelectedV2, defaultEnteredV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
+  const { registerProbeV2, defaultSelectedV2, defaultEnteredV2, resetCoverage, testSnapshot } = await snapshotRuntime();
   const file = registerProbeV2(probeDefinition({
     file: "src/cache.js",
     pointIds: ["statement", "ttl:default", "ttl:provided", "cb:default", "cb:provided"],
@@ -1325,12 +1326,12 @@ test("a default records whether it was taken or a value was provided, per slot",
   // the entry after the parameters are bound spends the count.
   assert.equal(defaultSelectedV2(file, 0, 10), 10);
   defaultEnteredV2(file, 0, 1, 2);
-  assert.deepEqual(resolvedSnapshot(coverageSnapshot()).hits.filter((id) => id.startsWith("ttl")), ["ttl:default"]);
+  assert.deepEqual(resolvedSnapshot(testSnapshot()).hits.filter((id) => id.startsWith("ttl")), ["ttl:default"]);
   resetCoverage("default-provided");
   // The count is spent, so the next entry without a taken default is a value
   // the caller provided.
   defaultEnteredV2(file, 0, 1, 2);
-  assert.deepEqual(resolvedSnapshot(coverageSnapshot()).hits.filter((id) => id.startsWith("ttl")), ["ttl:provided"]);
+  assert.deepEqual(resolvedSnapshot(testSnapshot()).hits.filter((id) => id.startsWith("ttl")), ["ttl:provided"]);
   // A function default keeps the name the binding gives it, and each slot
   // counts on its own: a nested call taking the same default spends its own.
   resetCoverage("default-nested");
@@ -1340,12 +1341,12 @@ test("a default records whether it was taken or a value was provided, per slot",
   defaultEnteredV2(file, 1, 3, 4);
   defaultEnteredV2(file, 1, 3, 4);
   defaultEnteredV2(file, 1, 3, 4);
-  assert.deepEqual(resolvedSnapshot(coverageSnapshot()).hits.filter((id) => id.startsWith("cb")).sort(), ["cb:default", "cb:provided"]);
+  assert.deepEqual(resolvedSnapshot(testSnapshot()).hits.filter((id) => id.startsWith("cb")).sort(), ["cb:default", "cb:provided"]);
   assert.equal(file.pendingDefaults[1], 0);
 });
 
 test("V2 selections and optional chains record what their frame-based forms recorded", async () => {
-  const { registerProbeV2, selectShortV2, selectRightV2, optionalSelectV2, optionalCallEndV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
+  const { registerProbeV2, selectShortV2, selectRightV2, optionalSelectV2, optionalCallEndV2, resetCoverage, testSnapshot } = await snapshotRuntime();
   // One selection (points 0-3: short falsy, short truthy, right falsy, right
   // truthy), one optional member (4-5) and one optional call (6-7).
   const file = registerProbeV2(probeDefinition({
@@ -1360,7 +1361,7 @@ test("V2 selections and optional chains record what their frame-based forms reco
   // right operand decides, and comes out falsy.
   assert.equal(selectShortV2(file, 0, "a", 0), "a");
   assert.equal(selectShortV2(file, 0, "", 0) || selectRightV2(file, 0, 0), 0);
-  const snapshot = resolvedSnapshot(coverageSnapshot());
+  const snapshot = resolvedSnapshot(testSnapshot());
   assert.deepEqual(snapshot.hits.filter((id) => id.startsWith("pick")).sort(), ["pick:right", "pick:short"]);
   const pick = snapshot.logicals.find((logical) => logical.id === "pick");
   assert.deepEqual(
@@ -1373,14 +1374,14 @@ test("V2 selections and optional chains record what their frame-based forms reco
   // State 0: the chain stopped before the call site, which records nothing.
   assert.equal(optionalCallEndV2(file, 6, undefined, 0), undefined);
   assert.deepEqual(
-    resolvedSnapshot(coverageSnapshot()).hits.filter((id) => /^(member|call):/.test(id)).sort(),
+    resolvedSnapshot(testSnapshot()).hits.filter((id) => /^(member|call):/.test(id)).sort(),
     ["call:continued", "member:short"],
   );
   assert.equal([...file.none].length, 0);
 });
 
 test("a nested selection's leaves record every selection their value decides", async () => {
-  const { registerProbeV2, selectPathV2, selectRightV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
+  const { registerProbeV2, selectPathV2, selectRightV2, resetCoverage, testSnapshot } = await snapshotRuntime();
   // `(a && b) || c`: the `||` is points 0-3, the `&&` points 4-7. A step is
   // `first * 4 + code`: 3 on a right side, the operator's kind on a left one.
   const file = registerProbeV2(probeDefinition({
@@ -1395,7 +1396,7 @@ test("a nested selection's leaves record every selection their value decides", a
   resetCoverage("v2-path");
   // a falsy: the `&&` short-circuits, and the `||` goes on to c.
   assert.equal(ok(0, 1, "c"), "c");
-  let snapshot = resolvedSnapshot(coverageSnapshot());
+  let snapshot = resolvedSnapshot(testSnapshot());
   assert.deepEqual(
     snapshot.logicals.map((logical) => [logical.id, logical.vectors.map((vector) => [vector.right, vector.truthy])]).sort(),
     [["and", [[false, false]]], ["or", [[true, true]]]],
@@ -1403,7 +1404,7 @@ test("a nested selection's leaves record every selection their value decides", a
   resetCoverage("v2-path-truthy");
   // a and b truthy: b is the `&&`'s right side, and decides the `||` short.
   assert.equal(ok(1, "b", "c"), "b");
-  snapshot = resolvedSnapshot(coverageSnapshot());
+  snapshot = resolvedSnapshot(testSnapshot());
   assert.deepEqual(
     snapshot.logicals.map((logical) => [logical.id, logical.vectors.map((vector) => [vector.right, vector.truthy])]).sort(),
     [["and", [[true, true]]], ["or", [[false, true]]]],
@@ -1411,7 +1412,7 @@ test("a nested selection's leaves record every selection their value decides", a
 });
 
 test("a tree recorded around itself records what a call around each leaf did", async () => {
-  const { registerProbeV2, selectPathV2, selectRightV2, selectShortV2, selectEnd2V2, selectEndV2, selectNextV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
+  const { registerProbeV2, selectPathV2, selectRightV2, selectShortV2, selectEnd2V2, selectEndV2, selectNextV2, resetCoverage, testSnapshot } = await snapshotRuntime();
   // `(a && b) || c` again, and `a ?? b`, points 8-11. The leaves are the
   // program's own expressions in a comma that names them in a frame; the
   // call around the tree records for the leaf that produced its value, and
@@ -1445,7 +1446,7 @@ test("a tree recorded around itself records what a call around each leaf did", a
   const recorded = (form, name, args) => {
     resetCoverage(`tree-${name}-${JSON.stringify(args)}`);
     const value = forms[form][name](...args);
-    return [value, resolvedSnapshot(coverageSnapshot()).logicals.map((logical) => [logical.id, logical.vectors.map((vector) => [vector.right, vector.truthy])]).sort()];
+    return [value, resolvedSnapshot(testSnapshot()).logicals.map((logical) => [logical.id, logical.vectors.map((vector) => [vector.right, vector.truthy])]).sort()];
   };
   let compared = 0;
   for (const a of values) for (const b of values) {
@@ -1460,7 +1461,7 @@ test("a tree recorded around itself records what a call around each leaf did", a
 });
 
 test("V2 logical assignments record the outcomes their frame-based form recorded", async () => {
-  const { registerProbeV2, selectRightV2, selectNamedRightV2, selectAssignEndV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
+  const { registerProbeV2, selectRightV2, selectNamedRightV2, selectAssignEndV2, resetCoverage, testSnapshot } = await snapshotRuntime();
   const file = registerProbeV2(probeDefinition({
     file: "src/fill.js",
     pointIds: ["fill:short", "fill:short", "fill:right", "fill:right"],
@@ -1476,7 +1477,7 @@ test("V2 logical assignments record the outcomes their frame-based form recorded
   assert.equal((right = 0, selectAssignEndV2(file, 0, options.name ||= selectRightV2(file, 0, "anon", right = 1), right)), "anon");
   assert.equal((right = 0, selectAssignEndV2(file, 0, options.kept ||= selectRightV2(file, 0, "never", right = 1), right)), "set");
   assert.equal(options.name, "anon");
-  const snapshot = resolvedSnapshot(coverageSnapshot());
+  const snapshot = resolvedSnapshot(testSnapshot());
   assert.deepEqual(snapshot.hits.filter((id) => id.startsWith("fill")).sort(), ["fill:right", "fill:short"]);
   const fill = snapshot.logicals.find((logical) => logical.id === "fill");
   assert.deepEqual(
@@ -1490,7 +1491,7 @@ test("V2 logical assignments record the outcomes their frame-based form recorded
 });
 
 test("a rendered JSX expression records its own evaluation and passes the value through", async () => {
-  const { registerProbeV2, renderedValueV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
+  const { registerProbeV2, renderedValueV2, resetCoverage, testSnapshot } = await snapshotRuntime();
   const file = registerProbeV2(probeDefinition({
     file: "src/button.tsx",
     pointIds: ["attribute", "child"],
@@ -1502,7 +1503,7 @@ test("a rendered JSX expression records its own evaluation and passes the value 
   // The probe has to carry the value through unchanged: it sits inside JSX,
   // where the expression's result is what gets rendered.
   assert.equal(renderedValueV2(file, 0, "Copied!"), "Copied!");
-  const covered = new Set(resolvedSnapshot(coverageSnapshot()).hits);
+  const covered = new Set(resolvedSnapshot(testSnapshot()).hits);
   assert.ok(covered.has("attribute"), "the evaluated attribute is recorded");
   // A rendered expression that never evaluates is not recorded, which is the
   // whole point: the enclosing JSX statement alone used to imply both.
@@ -1525,7 +1526,7 @@ for (const kind of ["records", "a snapshot"]) {
         ? { AsyncLocalStorage: real("node:async_hooks").AsyncLocalStorage }
         : real(name);
       const runtime = await import(${JSON.stringify(runtimeUrl)});
-      if (${kind === "a snapshot"}) runtime.enableRuntimeSnapshotEvidence();
+      ${kind === "a snapshot" ? TEST_SNAPSHOT + "runtime.enableRuntimeSnapshotEvidence();" : "const testSnapshot = () => runtime.coverageSnapshot();"}
       const file = runtime.registerProbeV2({
         file: "src/served.js", key: "served", points: 1, decisionWidths: [], pointAliases: [], decisionAliases: [],
       });
@@ -1548,7 +1549,7 @@ for (const kind of ["records", "a snapshot"]) {
         });
       }
       look("after");
-      console.log(JSON.stringify({ seen, slowPaths, hits: runtime.coverageSnapshot().hits.length }));
+      console.log(JSON.stringify({ seen, slowPaths, hits: testSnapshot(runtime).hits.length }));
     `;
     try {
       const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
@@ -1794,10 +1795,10 @@ test("a worker compiles instrumented modules from the code the worker before it 
 });
 
 test("every and some that stop at the first of several elements are decided by a pure callback's copy", async () => {
-  const { methodV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
+  const { methodV2, resetCoverage, testSnapshot } = await snapshotRuntime();
   resetCoverage("pure-callbacks");
   const outcomes = () =>
-    Object.fromEntries((coverageSnapshot().comparisons ?? []).map(({ id, outcomes }) => [id, [...outcomes].sort()]));
+    Object.fromEntries((testSnapshot().comparisons ?? []).map(({ id, outcomes }) => [id, [...outcomes].sort()]));
   // A real bug: useState(items.every((item) => item.enabled)), with
   // lists of two that agree, and a mixed one.
   let calls = 0;
@@ -1822,10 +1823,10 @@ test("every and some that stop at the first of several elements are decided by a
 });
 
 test("the mutants' probes record whether Stryker's replacement would differ, running the program's code once", async () => {
-  const { arithV2, assignV2, methodV2, valueV2, resetCoverage, coverageSnapshot } = await snapshotRuntime();
+  const { arithV2, assignV2, methodV2, valueV2, resetCoverage, testSnapshot } = await snapshotRuntime();
   resetCoverage("infection-probes");
   const outcomes = () =>
-    Object.fromEntries((coverageSnapshot().comparisons ?? []).map(({ id, outcomes }) => [id, [...outcomes].sort()]));
+    Object.fromEntries((testSnapshot().comparisons ?? []).map(({ id, outcomes }) => [id, [...outcomes].sort()]));
   // Arithmetic: 3 + 0 is 3 - 0; 6 * 2 is not 6 / 2; 2n / 0n throws, so it
   // differs; an object operand is unknown, and its valueOf runs once.
   assert.equal(arithV2("a", 3, 0, 0), 3);
@@ -2052,6 +2053,7 @@ test("a test's spy on Map, Set or Array methods sees none of the runtime's calls
   const runtimeUrl = new URL("../../runtime/javascript/runtime.mjs", import.meta.url).href;
   const script = `
     const runtime = await import(${JSON.stringify(runtimeUrl)});
+    ${TEST_SNAPSHOT}
     runtime.enableRuntimeSnapshotEvidence();
     const file = runtime.registerProbeV2({ key: "spied", points: 8, decisionWidths: [2], selectionPoints: [4, 1] });
     runtime.resetCoverage("spied");
@@ -2067,7 +2069,7 @@ test("a test's spy on Map, Set or Array methods sees none of the runtime's calls
     runtime.mcdcEndV2(file, 0, 1 + 3, true);
     runtime.selectShortV2(file, 4, 0, "or");
     restore.forEach((undo) => undo());
-    const snapshot = runtime.coverageSnapshot();
+    const snapshot = testSnapshot(runtime);
     console.log(JSON.stringify({ counts, hits: snapshot.hits.length, decisions: snapshot.decisions.length }));
   `;
   const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
@@ -2078,10 +2080,10 @@ test("a test's spy on Map, Set or Array methods sees none of the runtime's calls
   assert.equal(decisions, 1);
 });
 
-test("decision events distinguish width, outcome, phase and decision across both probe APIs", async () => {
-  const runtime = await import("../../runtime/javascript/runtime.mjs");
-  const { columnarEvents } = await import("../../runtime/javascript/snapshots.mjs");
-  runtime.enableRuntimeSnapshotEvidence();
+// A decision of more than 32 conditions is recorded by its name, any other by
+// its place in its module, never one of them both ways.
+test("decision events distinguish width, outcome, phase and decision, by name and by place", async () => {
+  const runtime = await snapshotRuntime();
   const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
   const widths = [1, 2, 30, 31, 32];
   const files = widths.map(width => runtime.registerProbeV2({ key: "vectors", points: 0, decisionWidths: [width, width] }));
@@ -2092,17 +2094,21 @@ test("decision events distinguish width, outcome, phase and decision across both
         for (const [i, width] of widths.entries()) {
           for (const index of [0, 1]) {
             for (const outcome of [true, false]) {
-              const frame = runtime.mcdcBegin("~dvectors." + index, width);
-              runtime.mcdcCondition(frame, 0, true);
-              if (index === 0) runtime.mcdcEnd(frame, outcome);
-              files[i].end(index, 2, outcome);
-              if (index === 1) runtime.mcdcEnd(frame, outcome);
+              for (let evaluated = 0; evaluated < 2; evaluated += 1) {
+                if (index === 1) {
+                  files[i].end(index, 2, outcome);
+                  continue;
+                }
+                const frame = runtime.mcdcBegin("~dvectors." + index, width);
+                runtime.mcdcCondition(frame, 0, true);
+                assert.equal(runtime.mcdcEnd(frame, outcome), outcome);
+              }
             }
           }
         }
       });
     }
-    const snapshot = runtime.coverageSnapshot();
+    const snapshot = runtime.testSnapshot();
     assert.equal(snapshot.decisions.length, 2);
     for (const [index, decision] of snapshot.decisions.entries()) {
       assert.equal(decision.id, "~dvectors." + index);
@@ -2115,14 +2121,11 @@ test("decision events distinguish width, outcome, phase and decision across both
       }
     }
     assert.equal(snapshot.events.length, 40);
-    assert.deepEqual(runtime.coverageSnapshotColumns(), columnarEvents(snapshot));
   }
 });
 
 test("hit positions and decision vectors stay local to each test across aliases and phases", async () => {
-  const runtime = await import("../../runtime/javascript/runtime.mjs");
-  const { columnarEvents } = await import("../../runtime/javascript/snapshots.mjs");
-  runtime.enableRuntimeSnapshotEvidence();
+  const runtime = await snapshotRuntime();
   const definition = { key: "shared", points: 3, pointAliases: [2, 0], decisionWidths: [2] };
   const first = runtime.registerProbeV2(definition);
   const second = runtime.registerProbeV2(definition);
@@ -2133,65 +2136,56 @@ test("hit positions and decision vectors stay local to each test across aliases 
       runtime.withCoverageCarrier({ scope, phaseId }, () => {
         for (const index of order) first.hit(index);
         second.hit(2);
-        runtime.coverageHit("~pshared.0");
+        // As a `case` of a switch says it, by its name.
+        runtime.coverageHit("case");
+        runtime.coverageHit("case");
         first.end(0, 2, true);
         second.end(0, 2, true);
         second.end(0, 5, false);
       });
     }
-    const snapshot = runtime.coverageSnapshot();
-    assert.deepEqual(snapshot.hits, order.map(index => "~pshared." + index));
+    const snapshot = runtime.testSnapshot();
+    assert.deepEqual(snapshot.hits, [...order.map(index => "~pshared." + index), "case"]);
     assert.deepEqual(snapshot.decisions, [{ id: "~dshared.0", vectors: [
       { values: [true, null], outcome: true }, { values: [true, false], outcome: false },
     ] }]);
     assert.deepEqual(snapshot.events.map(event => event.phaseId), [
-      "before", "before", "before", "before", "after", "after", "after", "after",
+      ...Array(5).fill("before"), ...Array(5).fill("after"),
     ]);
-    assert.deepEqual(runtime.coverageSnapshotColumns(), columnarEvents(snapshot));
   }
 });
 
-// Events are kept as columns, not an object each. What a snapshot-kept run
-// writes (coverageSnapshotColumns) is what columnarEvents made of the
-// snapshot's events, byte for byte, and coverageSnapshot still gives every
-// event as the object it was: hits and decisions, with and without a phase,
-// an empty phase, in and out of a request's carrier.
-test("a snapshot's events kept as columns are what columnarEvents made of them", () => {
-  const runtimeUrl = new URL("../../runtime/javascript/runtime.mjs", import.meta.url).href;
+// A page keeps its events as columns, not an object each. What is read of it
+// (coverageSnapshotColumns) is what columnarEvents made of the snapshot's
+// events, byte for byte, and coverageSnapshot still gives every event as the
+// object it was: hits and decisions, with and without a phase, an empty phase.
+test("a page's events kept as columns are what columnarEvents made of them", () => {
   const snapshotsUrl = new URL("../../runtime/javascript/snapshots.mjs", import.meta.url).href;
-  const script = `
-    const runtime = await import(${JSON.stringify(runtimeUrl)});
+  const { results, events } = inPage(`
     const { columnarEvents } = await import(${JSON.stringify(snapshotsUrl)});
-    runtime.enableRuntimeSnapshotEvidence();
-    runtime.resetCoverage("columns");
     const compare = () => [JSON.stringify(runtime.coverageSnapshotColumns()), JSON.stringify(columnarEvents(runtime.coverageSnapshot()))];
     const results = [compare()];
     const file = runtime.registerProbeV2({
       file: "src/columns.js", key: "columns", points: 4, decisionWidths: [1], pointAliases: [], decisionAliases: [],
     });
-    const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
     runtime.coverageHitV2(file, 0);
-    runtime.withCoverageCarrier({ scope, phaseId: "first" }, () => {
-      runtime.coverageHitV2(file, 1);
-      runtime.mcdcEndV2(file, 0, 2, true);
-    });
-    runtime.withCoverageCarrier({ scope, phaseId: "" }, () => runtime.coverageHitV2(file, 2));
-    runtime.withCoverageCarrier({ scope, phaseId: "second" }, () => {
-      runtime.coverageHitV2(file, 1);
-      runtime.coverageHitV2(file, 3);
-      runtime.mcdcEndV2(file, 0, 1, false);
-    });
+    phase("first");
+    runtime.coverageHitV2(file, 1);
+    runtime.mcdcEndV2(file, 0, 2, true);
+    phase("");
+    runtime.coverageHitV2(file, 2);
+    phase("second");
+    runtime.coverageHitV2(file, 1);
+    runtime.coverageHitV2(file, 3);
+    runtime.mcdcEndV2(file, 0, 1, false);
     results.push(compare());
-    const events = runtime.coverageSnapshot().events;
-    console.log(JSON.stringify({ results, events }));
-  `;
-  const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
-  assert.equal(ran.status, 0, ran.stdout + ran.stderr);
-  const { results, events } = JSON.parse(ran.stdout.trim().split("\n").at(-1));
+    console.log(JSON.stringify({ results, events: runtime.coverageSnapshot().events }));
+  `);
   for (const [columns, converted] of results) assert.equal(columns, converted);
   // The second comparison had events to put in columns, of both kinds.
   assert.match(results[1][0], /"eventColumns"/u);
   assert.deepEqual([...new Set(events.map((event) => event.type))].sort(), ["decision", "hit"]);
+  assert.deepEqual([...new Set(events.map((event) => event.phaseId))], [undefined, "first", "second"]);
   for (const event of events) {
     assert.deepEqual(Object.keys(event), event.type === "hit"
       ? ["type", "id", "timestampMs", ...(event.phaseId ? ["phaseId"] : []), "environment"]
@@ -2238,7 +2232,7 @@ test("a process writing records writes each value its probes see once per contex
          // From here on its values are in its snapshot: nothing more is written.
          runtime.enableRuntimeSnapshotEvidence();
          runtime.compareV2("src/a.js:1:1", 3, 2, 0);
-         process.stdout.write(JSON.stringify(runtime.coverageSnapshot().comparisons));`,
+         process.stdout.write(JSON.stringify(runtime.runtimeSnapshot().comparisons));`,
       ],
       {
         cwd: process.cwd(),

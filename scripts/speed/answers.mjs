@@ -15,7 +15,7 @@
 import { allMutants } from './mutant-pages.mjs';
 import { logRecords } from './log-records.mjs';
 import { readArchive } from './archive.mjs';
-import { eventsOfColumns } from '../../runtime/javascript/snapshots.mjs';
+import { unpacked } from './snapshot-events.mjs';
 import assert from 'node:assert/strict';
 import { constants as bufferConstants } from 'node:buffer';
 import { createHash } from 'node:crypto';
@@ -231,25 +231,13 @@ function scrub(value, key) {
     const items = value.map((item) => scrub(item, key));
     return items.map((item) => [JSON.stringify(item), item]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, item]) => item);
   }
-  if (value?.eventRuns) {
-    const { events, ...rest } = eventsOfColumns(value);
-    return scrub({ ...rest, events: events.map(({ id, type, phaseId, environment, vector }) =>
-      ({ id, type, phaseId, environment, vector })) }, key);
-  }
-  if (value && typeof value === 'object' && value.eventColumns && Array.isArray(value.eventColumns.id)) {
-    // Columns as one row per event, so sorting keeps each event whole: a
-    // hit's id by name, its phase and kind by name, its time left out: as an
-    // event written on its own reads, so either form compares with the other.
-    const columns = value.eventColumns;
-    const { eventColumns: _columns, ...rest } = value;
-    const rows = columns.id.map((id, position) => ({
-      id: typeof id === 'number' ? value.hits[id] : id,
-      type: columns.types[columns.type[position]],
-      phaseId: columns.phase[position] === -1 ? undefined : columns.phases[columns.phase[position]],
-      environment: columns.environments[columns.environment[position]],
-      vector: columns.vector?.[position],
-    }));
-    return scrub({ ...rest, events: rows }, key);
+  // Each event whole, by name and without its time, so that a sorted snapshot
+  // compares with one whose writer packed the same events another way. Some of
+  // those leave out what there is none of.
+  if ((key === 'runtime' || key === 'browser') && (value?.hits || value?.log)) {
+    const { decisions = [], hits = [], events = [], logicals = [], ...rest } = unpacked(value);
+    return scrub({ ...rest, decisions, hits, logicals, events: events.map(({ id, type, phaseId, environment, vector }) =>
+      ({ id, type, phaseId, environment, vector })) });
   }
   if (value && typeof value === 'object') {
     const object = {};

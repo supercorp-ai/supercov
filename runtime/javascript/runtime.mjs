@@ -223,12 +223,12 @@ function getFs() {
 function emptyEventLog() {
   return { type: [], id: [], vector: [], timestampMs: [], phaseId: [], environment: [] };
 }
-// One slot per point, shared by aliases, repeated evaluations of a file and
-// calls by id. Slots keep neither a file nor an old snapshot alive.
+// One slot per point of a page, shared by aliases, repeated evaluations of a
+// file and calls by id. Slots keep neither a file nor an old snapshot alive.
 function pointSlot(into, id) {
   let slot = builtinMapGet.call(into.points, id);
   if (slot === void 0) {
-    slot = { id, epoch: 0, reset: void 0, position: -1, phase: void 0 };
+    slot = { id, epoch: 0, reset: void 0, position: -1 };
     builtinMapSet.call(into.points, id, slot);
   }
   return slot;
@@ -237,7 +237,6 @@ function includePoint(into, slot) {
   if (slot.reset !== into.reset) {
     slot.reset = into.reset;
     slot.position = into.hits.length;
-    slot.phase = void 0;
     into.hits[slot.position] = slot.id;
   }
 }
@@ -279,10 +278,13 @@ function createState() {
     modules: /* @__PURE__ */ new Map(),
     nextPoint: 0,
     nextDecision: 0,
-    // What a process that writes records keeps instead of the above (see "The
-    // log"): the logs of the attempts that end here, by attempt; every other
-    // attempt's journal, by its file; each run's work of no attempt; which of
-    // those have something to write; and the log the running code records in.
+    // What a process that is no page keeps instead of the above (see "The
+    // log"), but for the comparisons of a snapshot: the log of the test whose
+    // snapshot is read here; the logs of the attempts that end here, by
+    // attempt; every other attempt's journal, by its file; each run's work of
+    // no attempt; which of those have something to write; and the log the
+    // running code records in.
+    snapshot: void 0,
     buffers: /* @__PURE__ */ new Map(),
     journals: /* @__PURE__ */ new Map(),
     backgrounds: /* @__PURE__ */ new Map(),
@@ -291,7 +293,7 @@ function createState() {
     open: { epoch: Number.NaN, given: void 0, active: void 0, log: void 0, context: void 0, seen: void 0 },
     // The probes a log describes rather than numbers (describedProbe): points
     // by id, comparisons by site and outcome, and the vectors of a decision by
-    // its id.
+    // its id (moduleVectors for those of a module's).
     pointsById: /* @__PURE__ */ new Map(),
     outcomes: /* @__PURE__ */ new Map(),
     vectors: /* @__PURE__ */ new Map(),
@@ -299,7 +301,6 @@ function createState() {
     backgroundShardSizes: /* @__PURE__ */ new Map(),
     backgroundDescriptors: /* @__PURE__ */ new Map(),
     backgroundSequence: 0,
-    runtimeSnapshots: false,
     assertionPhases: /* @__PURE__ */ new Map(),
     // `e` is the epoch: every statement probe reads it by name, and a
     // minifier keeps a property's name, so it is one letter in every bundle.
@@ -488,10 +489,13 @@ function recordedContext(context) {
       state.activeContext = { scope };
     return state.activeContext;
   }
-  // A snapshot keeps an event once, whichever request it came from.
-  return over || context.request === void 0 || state.runtimeSnapshots ? emptyProbeV2Context : context;
+  return over || context.request === void 0 ? emptyProbeV2Context : context;
 }
 function activateProbeV2Context(given) {
+  // A snapshot is one test's, whichever test, request or process its work was
+  // done for, and keeps a probe once a phase: that is all its contexts are.
+  if (state.snapshot !== void 0)
+    return activateProbeV2Key(currentPhaseId(answered(given) ? void 0 : given) || void 0);
   const context = recordedContext(given);
   // Work no request owns is keyed by the test running when it runs, which
   // changes under the same context: only a request's context keeps its epoch.
@@ -690,77 +694,14 @@ function coverageSnapshot() {
     snapshot.comparisons = comparisonSnapshot();
   return snapshot;
 }
-// A Vitest worker has one environment. Consecutive events often have
-// the same millisecond and phase too. Write those once per run, retaining
-// the order and every individual hit and decision, including clock jumps.
-function snapshotEventRuns(log) {
-  const vectors = new Map();
-  const decisions = [];
-  for (const decision of state.decisions.values()) {
-    const keys = [];
-    for (const [key, vector] of decision.vectors) {
-      // Wider vectors have a text key. Keep their full columns.
-      if (typeof key !== "number")
-        return;
-      keys.push(key);
-      builtinMapSet.call(vectors, vector, -1 - vectors.size);
-    }
-    decisions.push([decision.id, keys]);
-  }
-  const logicals = [];
-  for (const [id, observations] of state.logicals) {
-    const keys = [];
-    for (const value of observations.values())
-      keys.push((value.right ? 2 : 0) + (value.truthy ? 1 : 0));
-    logicals.push([id, keys]);
-  }
-  const phases = new Map();
-  const data = [];
-  let timestamp = 0;
-  let phase;
-  let count;
-  for (let position = 0; position < log.id.length; position += 1) {
-    if (log.environment[position] !== "server")
-      return;
-    const time = log.timestampMs[position];
-    const current = log.phaseId[position] || void 0;
-    if (position === 0 || time !== timestamp || current !== phase) {
-      let at = -1;
-      if (current !== void 0) {
-        at = builtinMapGet.call(phases, current);
-        if (at === void 0) {
-          at = phases.size;
-          builtinMapSet.call(phases, current, at);
-        }
-      }
-      if (!Number.isSafeInteger(time - timestamp))
-        return;
-      data.push(time - timestamp, at, 0);
-      count = data.length - 1;
-      timestamp = time;
-      phase = current;
-    }
-    const id = log.type[position] === "hit" ? log.id[position] : builtinMapGet.call(vectors, log.vector[position]);
-    if (typeof id !== "number")
-      return;
-    data[count] += 1;
-    data.push(id);
-  }
-  return { phases: [...phases.keys()], data, decisions, logicals };
-}
 // coverageSnapshot as snapshots.mjs's columnarEvents gives it, built from the
 // columns the events are kept in rather than from an object per event.
-function coverageSnapshotColumns(groupEvents = false) {
+function coverageSnapshotColumns() {
   const log = state.eventLog;
   const hits = [...state.hits];
   // The comparisons go with the columns as with the objects: a snapshot
   // without them reads as if no comparison ran.
   const comparisons = state.comparisons.size ? { comparisons: comparisonSnapshot() } : {};
-  if (groupEvents && log.id.length) {
-    const eventRuns = snapshotEventRuns(log);
-    if (eventRuns)
-      return { hits, ...comparisons, eventRuns };
-  }
   const decisions = decisionSnapshot();
   const logicals = logicalSnapshot();
   if (log.id.length === 0)
@@ -811,6 +752,8 @@ function resetCoverage(testId2) {
   state.logicals.clear();
   state.comparisons.clear();
   state.eventKeys.clear();
+  if (state.snapshot !== void 0)
+    enableRuntimeSnapshotEvidence();
   state.probeV2ContextEpochs.clear();
   renewEpochs();
   activateNextProbeV2Epoch();
@@ -1060,13 +1003,14 @@ function attemptKey(scope) {
 }
 // The log
 //
-// A process whose tests are read from what it writes -- node:test, AVA, tap, a
-// server -- keeps what it reaches as numbers. A test reaches hundreds of
-// probes, each for the first time in its attempt: described one by one, by name
-// and in full, they were most of what recording a test cost, in the tests'
-// processes and in what those wrote.
+// A process that is no page keeps what it reaches as numbers. A test reaches
+// hundreds of probes, each for the first time in its attempt: described one by
+// one, by name and in full, they were most of what recording a test cost, in
+// the tests' processes and in what those wrote.
 //
-// A log is one attempt's, or a run's work of no attempt. `ids` has a number for
+// A log is one attempt's (node:test, AVA, tap, a server), a run's work of no
+// attempt, or what a process did since it was last asked, which its runner's
+// adapter says whose it was (Mocha, Vitest, Jest). `ids` has a number for
 // each probe a context reached, once, in the order they were. Its lowest two
 // bits say what it is (coverage_report.rs reads them):
 //
@@ -1086,7 +1030,8 @@ const NARROW_DECISION = 6;
 // One more than the largest vectorOffsets key of a narrow decision.
 const DECISION_KEYS = 4 * 3 ** NARROW_DECISION;
 // An attempt that ends in this process keeps its log until then, and hands it
-// to its result. A journal's leaves with every turn.
+// to its result. A journal's leaves with every turn. A snapshot's is of no
+// attempt, and names none of the requests its work was done for.
 function newLog(runId, scope, location, journal) {
   return startTables({
     runId,
@@ -1095,7 +1040,7 @@ function newLog(runId, scope, location, journal) {
     journal,
     // By phase; the background's of a request by the request's context first.
     contextsByPhase: /* @__PURE__ */ new Map(),
-    contextsByRequest: scope === void 0 ? /* @__PURE__ */ new WeakMap() : void 0,
+    contextsByRequest: journal && scope === void 0 ? /* @__PURE__ */ new WeakMap() : void 0,
     // What a process notes beside its work, as lines (noteServedAttempt).
     notes: "",
     // Which tables these are: a module, a probe or a context knows by it
@@ -1154,7 +1099,7 @@ function openLog(open, epoch) {
   const carried = carriedRequestContext();
   const phaseId = currentPhaseId(carried) || void 0;
   const scope = carried ? carried.scope : open.active;
-  const log = open.log = scope ? attemptLog(scope) : backgroundLog(process.env["SUPERCOV_RUN_ID"]);
+  const log = open.log = state.snapshot !== void 0 ? state.snapshot : scope ? attemptLog(scope) : backgroundLog(process.env["SUPERCOV_RUN_ID"]);
   if (log === void 0)
     return;
   let contexts = log.contextsByPhase;
@@ -1181,7 +1126,7 @@ function openLog(open, epoch) {
       described.phaseId = phaseId;
     if (request !== void 0)
       described.request = request;
-    const once = phaseId !== void 0 || scope === void 0 || String(scope.testId).startsWith("node:test:");
+    const once = phaseId !== void 0 || scope === void 0 || log === state.snapshot || String(scope.testId).startsWith("node:test:");
     context = { described, log: 0, index: 0, start: 0, end: 0, once, seen: void 0 };
     if (context.once && log.journal)
       context.seen = /* @__PURE__ */ new Set();
@@ -1353,8 +1298,18 @@ function flushBufferedServerEvidence(scope, inline = false) {
   writeLog(log);
   return void 0;
 }
+// From here on this process keeps what it does as one test's, until it is
+// reset: the next one's.
 function enableRuntimeSnapshotEvidence() {
-  state.runtimeSnapshots = true;
+  state.snapshot = newLog(void 0, void 0, void 0, false);
+  state.open.epoch = Number.NaN;
+}
+// What it did since then, as a test's record carries it.
+function runtimeSnapshot() {
+  const snapshot = { log: tablesOf(state.snapshot) };
+  if (state.comparisons.size)
+    snapshot.comparisons = comparisonSnapshot();
+  return snapshot;
 }
 function flushAllBufferedServerEvidence() {
   for (const log of Array.from(state.buffers.values()))
@@ -2744,9 +2699,9 @@ function withRequestPhase(handler, event) {
     return requestContext !== void 0 || context.scope || context.phaseId ? serverPhaseStorage.run(context, () => withProbeV2Context(context, invoke)) : invoke();
   };
 }
-// Whether `event` was already recorded, recording it if not. Kept per phase,
-// so a first hit looks up its id alone: one key joining the phase, the type
-// and the id was built and hashed for every first hit of every test.
+// Whether a page already recorded `event`, recording it if not. Kept per
+// phase, so a first hit looks up its id alone: one key joining the phase, the
+// type and the id was built and hashed for every first hit of every test.
 function eventSeen(seen, type, id, vector, phaseId, decisionKey) {
   const phase = phaseId != null ? phaseId : "unscoped";
   let keys = builtinMapGet.call(seen, phase);
@@ -2754,10 +2709,7 @@ function eventSeen(seen, type, id, vector, phaseId, decisionKey) {
     keys = /* @__PURE__ */ new Set();
     builtinMapSet.call(seen, phase, keys);
   }
-  // A Node snapshot gives every decision and distinct vector its own
-  // object. Its identity already includes both the decision and outcome.
-  // Restored browser events have separate objects and compare by value.
-  const key = type === "hit" ? id : typeof decisionKey === "object" ? decisionKey : `${type}\0${type === "decision" ? `${id}:${decisionKey === void 0 ? vectorKey(vector) : decisionKey}` : id}`;
+  const key = type === "hit" ? id : `${type}\0${type === "decision" ? `${id}:${decisionKey === void 0 ? vectorKey(vector) : decisionKey}` : id}`;
   if (builtinSetHas.call(keys, key))
     return true;
   builtinSetAdd.call(keys, key);
@@ -2796,13 +2748,12 @@ function recordBrowserEvent(type, id, vector, timestampMs, phaseId, environment,
 // each built and serialized its record before the transport dropped it as a
 // repeat.
 function coverageHit(id) {
-  const records = !isBrowser && !state.runtimeSnapshots;
-  const point = records ? describedProbe(state.pointsById, id) : pointSlot(state, id);
+  const point = isBrowser ? pointSlot(state, id) : describedProbe(state.pointsById, id);
   // NaN where the clock does not say, which no recorded epoch equals.
   if (point.epoch === state.probeV2Clock.e)
     return;
   const epoch = contextEpoch();
-  if (!records)
+  if (isBrowser)
     return recordPoint(point, epoch);
   if (point.epoch === epoch)
     return;
@@ -2811,31 +2762,14 @@ function coverageHit(id) {
     point.probe = { type: "hit", id };
   record(epoch, void 0, 0, point);
 }
-// A point's hit in a process whose snapshot is read.
+// A point's hit in a page.
 function recordPoint(slot, epoch) {
   if (slot.epoch === epoch)
     return;
   slot.epoch = epoch;
   includePoint(state, slot);
-  const id = slot.id;
-  const timestampMs = Date.now();
-  const phaseId = currentPhaseId(isBrowser ? void 0 : carriedRequestContext());
-  if (isBrowser) {
-    if (recordBrowserEvent("hit", id, void 0, timestampMs, phaseId, "browser"))
-      persistBrowser();
-  } else {
-    // Most points are reached in just one phase of a test. Keep that phase
-    // on the point and use the per-phase sets only for additional phases.
-    const phase = phaseId || "unscoped";
-    if (slot.phase === phase)
-      return;
-    if (slot.phase === void 0)
-      slot.phase = phase;
-    else if (eventSeen(state.eventKeys, "hit", id, void 0, phase))
-      return;
-    appendEvent(state.eventLog, "hit", slot.position, void 0, timestampMs, phaseId, "server");
-    workerEvidenceChanged();
-  }
+  if (recordBrowserEvent("hit", slot.id, void 0, Date.now(), currentPhaseId(void 0), "browser"))
+    persistBrowser();
 }
 // A first hit's event, built as one literal in the order the spread helpers
 // gave its keys: they walked every key of three objects for each first hit
@@ -2918,10 +2852,11 @@ function moduleOf(definition) {
     pointEpochs: new Uint32Array(points),
     vectorStarts,
     vectorEpochs,
-    // The names of its points and decisions, where a snapshot or a wide
-    // decision asks for one.
+    // The names of its points and decisions, where a page or a wide decision
+    // asks for one.
     pointSlots: [],
     decisionNames: [],
+    wideVectors: [],
     // What a probe calls: this module's hit, by place alone. Outside a loop
     // the probe is the call alone and this makes its check, so it stays small
     // enough for V8 to inline where the code is hot. The epoch is NaN wherever
@@ -2951,6 +2886,12 @@ function modulePointSlot(module, index) {
 }
 function moduleDecisionName(module, decision) {
   return module.decisionNames[decision] || (module.decisionNames[decision] = `~d${module.key}.${firstPlace(module.decisionFirsts, decision)}`);
+}
+// What is kept of a wide decision's vectors, by their numbers, which say the
+// same of the first conditions of any width: another version of the file can
+// have more of them in that place.
+function moduleVectors(module, decision) {
+  return module.wideVectors[decision] || (module.wideVectors[decision] = mapIn(state.vectors, `${moduleDecisionName(module, decision)}\0${module.widths[decision]}`));
 }
 function registerProbeV2(definition) {
   var _a8, _b;
@@ -3018,7 +2959,7 @@ function recordHit(module, index) {
   hitEpochs[index] = epoch;
   const selection = index - module.selection;
   const selected = selection >= 0 && selection < module.selections;
-  if (isBrowser || state.runtimeSnapshots) {
+  if (isBrowser) {
     const slot = modulePointSlot(module, index);
     recordPoint(slot, epoch);
     if (selected)
@@ -3071,15 +3012,15 @@ function recordVector(module, decision, encoded, value) {
       return;
     module.vectorEpochs[place] = epoch;
   } else {
-    known = describedProbe(mapIn(state.vectors, moduleDecisionName(module, decision)), vector);
+    known = describedProbe(moduleVectors(module, decision), vector);
     if (known.epoch === epoch)
       return;
     known.epoch = epoch;
   }
-  if (isBrowser || state.runtimeSnapshots) {
+  if (isBrowser) {
     const observed = decodeProbeV2Vector(width, encoded, outcome);
     if (observed)
-      recordDecision(moduleDecisionName(module, decision), observed, width <= 30 ? vectorOffsets[width] + vector : void 0);
+      recordDecision(moduleDecisionName(module, decision), observed);
   } else if (narrow) {
     record(epoch, module, 4 * (DECISION_KEYS * (module.decision + firstPlace(module.decisionFirsts, decision)) + vectorOffsets[width] + vector) + 2);
   } else {
@@ -3112,7 +3053,7 @@ function parenthesizedAssignmentValue(value, inferredName) {
   return hostNamesParenthesizedAssignments ? applyInferredName(value, inferredName) : value;
 }
 var selectionOutcomeKeys = ["SF", "ST", "RF", "RT"];
-// A selection's outcome in a snapshot, by the name of its point that was hit,
+// A selection's outcome in a page, by the name of its point that was hit,
 // whose branch the report reads from the point's id.
 function recordLogicalOutcome(point, outcome) {
   const vectors = mapIn(state.logicals, point);
@@ -3169,7 +3110,7 @@ function compareV2(site, left, right, op) {
 // a snapshot keeps each outcome once per test, a process writing records
 // once per context, and the report reads those as it reads a snapshot's.
 function recordProbeOutcome(site, outcome) {
-  if (isBrowser || state.runtimeSnapshots) {
+  if (isBrowser || state.snapshot !== void 0) {
     let outcomes = state.comparisons.get(site);
     if (outcomes === void 0) {
       outcomes = /* @__PURE__ */ new Set();
@@ -4043,7 +3984,7 @@ function snapshotVectorKey(vector) {
 }
 function mcdcEnd(frame, value) {
   const vector = { values: frame.values, outcome: Boolean(value) };
-  if (isBrowser || state.runtimeSnapshots) {
+  if (isBrowser) {
     recordDecision(frame.id, vector);
     return value;
   }
@@ -4057,27 +3998,17 @@ function mcdcEnd(frame, value) {
   }
   return value;
 }
-// A decision's vector in a snapshot.
-function recordDecision(id, vector, encoded) {
+// A decision's vector in a page.
+function recordDecision(id, vector) {
   let decision = builtinMapGet.call(state.decisions, id);
   if (decision === void 0) {
     decision = { id, vectors: /* @__PURE__ */ new Map() };
     builtinMapSet.call(state.decisions, id, decision);
   }
-  const key = isBrowser ? vectorKey(vector) : encoded === void 0 ? snapshotVectorKey(vector) : encoded;
-  const known = isBrowser ? void 0 : builtinMapGet.call(decision.vectors, key);
-  if (known)
-    vector = known;
-  else
-    builtinMapSet.call(decision.vectors, key, vector);
-  const timestampMs = Date.now();
-  const phaseId = currentPhaseId(isBrowser ? void 0 : carriedRequestContext());
-  if (isBrowser) {
-    if (recordBrowserEvent("decision", id, vector, timestampMs, phaseId, "browser", key))
-      persistBrowser();
-  } else {
-    recordBrowserEvent("decision", id, vector, timestampMs, phaseId, "server", vector);
-  }
+  const key = vectorKey(vector);
+  builtinMapSet.call(decision.vectors, key, vector);
+  if (recordBrowserEvent("decision", id, vector, Date.now(), currentPhaseId(void 0), "browser", key))
+    persistBrowser();
 }
 const directRuntimeApi = {
   activateCoverageScope,
@@ -4109,6 +4040,7 @@ const directRuntimeApi = {
   phaseBelongsToAttempt,
   registerProbeV2,
   resetCoverage,
+  runtimeSnapshot,
   selectShortV2,
   selectRightV2,
   compareV2,
@@ -4178,6 +4110,7 @@ export {
   phaseBelongsToAttempt,
   registerProbeV2,
   resetCoverage,
+  runtimeSnapshot,
   selectShortV2,
   selectRightV2,
   compareV2,

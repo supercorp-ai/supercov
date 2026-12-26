@@ -3,15 +3,18 @@ import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { TEST_SNAPSHOT } from "./fixtures/snapshots.mjs";
 
 const runtimeUrl = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href;
 
 // Each case runs in its own process: the runtime keeps its state on the
-// process's global, and one of them pollutes Object.prototype.
-function run(body) {
+// process's global, and one of them pollutes Object.prototype. The process
+// is a test's, whose adapter reads a snapshot of it, but where `server`.
+function run(body, { server = false } = {}) {
   const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
     const runtime = await import(${JSON.stringify(runtimeUrl)});
-    runtime.enableRuntimeSnapshotEvidence();
+    ${TEST_SNAPSHOT}
+    if (${!server}) runtime.enableRuntimeSnapshotEvidence();
     const scope = (attempt) => ({ version: 1, runId: "run", workerId: "worker", testId: attempt, testKey: attempt, retry: 0, attemptId: attempt + "-0" });
     ${body}
   `], { encoding: "utf8", env: { ...process.env, SUPERCOV_RUN_ID: "run" } });
@@ -31,7 +34,7 @@ test("recording survives a polluted Object.prototype", () => {
     try {
       runtime.coverageHit("before");
       runtime.withNodeAssertionPhase("assert.ok", "t.js:1:1", () => runtime.coverageHit("inside"));
-      const snapshot = runtime.coverageSnapshot();
+      const snapshot = testSnapshot(runtime);
       console.log(JSON.stringify({ hits: [...snapshot.hits].sort(), events: snapshot.events.length }));
     } finally {
       delete Object.prototype.get;
@@ -55,11 +58,11 @@ test("work an earlier test left running does not carry its phase into the next t
       runtime.coverageHit("own");
       return true;
     });
-    const own = runtime.coverageSnapshot().events.filter((event) => event.id === "own").map((event) => event.phaseId ?? null);
+    const own = testSnapshot(runtime).events.filter((event) => event.id === "own").map((event) => event.phaseId ?? null);
     runtime.activateCoverageScope(scope("b"));
     runtime.resetCoverage("b");
     await later;
-    const late = runtime.coverageSnapshot().events.filter((event) => event.id === "late").map((event) => event.phaseId ?? null);
+    const late = testSnapshot(runtime).events.filter((event) => event.id === "late").map((event) => event.phaseId ?? null);
     console.log(JSON.stringify({ own, late }));
   `);
   assert.deepEqual(recorded.own, ["a-0:assertion:1"], "a test's own phase is kept");
@@ -90,7 +93,7 @@ test("recording survives a test that removes Buffer", () => {
     }
     const journals = readdirSync(directory).length;
     rmSync(directory, { recursive: true, force: true });
-    console.log(JSON.stringify({ hits: [...runtime.coverageSnapshot().hits], carrier: Object.keys(carrier), journals }));
+    console.log(JSON.stringify({ hits: [...testSnapshot(runtime).hits], carrier: Object.keys(carrier), journals }));
   `);
   assert.deepEqual(recorded.hits, ["inside"]);
   assert.deepEqual(recorded.carrier, ["SUPERCOV_CONTEXT"]);
@@ -195,7 +198,7 @@ test("interleaved requests each keep their own phase, before and after a reset",
         runtime.coverageHitV2(file, point);
       }
     });
-    const phasesOf = (id) => runtime.coverageSnapshot().events.filter((event) => event.id === id).map((event) => event.phaseId).sort();
+    const phasesOf = (id) => testSnapshot(runtime).events.filter((event) => event.id === id).map((event) => event.phaseId).sort();
     await Promise.all([request("a-0:phase:1", 0, 3), request("a-0:phase:2", 0, 3), request("a-0:phase:2", 1, 2)]);
     const before = { first: phasesOf("~pk.0"), second: phasesOf("~pk.1") };
     let resume;
@@ -241,7 +244,7 @@ test("a reset from another copy of the runtime reaches the async hook's epochs",
     other.resetCoverage("a");
     resume();
     await crossing;
-    console.log(JSON.stringify(other.coverageSnapshot().events.filter((event) => event.id === "~pb.0").map((event) => event.phaseId)));
+    console.log(JSON.stringify(testSnapshot(other).events.filter((event) => event.id === "~pb.0").map((event) => event.phaseId)));
   `);
   assert.deepEqual(recorded, ["a-0:phase:1"], "a hit after the other copy's reset is recorded again");
 });
@@ -263,7 +266,7 @@ test("work outside any request is recorded again for each test", () => {
     runtime.coverageHitV2(file, 0);
     epochs.push(file.hitEpochs[0]);
     console.log(JSON.stringify(epochs));
-  `);
+  `, { server: true });
   assert.notEqual(recorded[1], recorded[0], "the second test's hit is recorded at its own epoch");
 });
 
@@ -279,7 +282,7 @@ test("a carrier started before registration keeps its phase when it resumes", ()
     file = runtime.registerProbeV2({ key: "k", points: 1, decisionWidths: [] });
     file.hit(0);
     await pending;
-    console.log(JSON.stringify(runtime.coverageSnapshot().events.map(event => event.phaseId)));
+    console.log(JSON.stringify(testSnapshot(runtime).events.map(event => event.phaseId)));
   `);
   assert.deepEqual(recorded, [null, "a-0:phase:1"]);
 });
@@ -296,7 +299,7 @@ test("an assertion started before registration keeps its own decisions after awa
     await pending;
     const phases = runtime.takeNodeAssertionPhases(scope("a"));
     console.log(JSON.stringify({
-      events: runtime.coverageSnapshot().events.map(event => [event.type, event.phaseId]),
+      events: testSnapshot(runtime).events.map(event => [event.type, event.phaseId]),
       phases: phases.map(phase => [phase.id, phase.status]),
     }));
   `);
