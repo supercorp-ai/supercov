@@ -310,3 +310,370 @@ return require $argv[0];
 "#
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::php_project::{discover_php_files, prepare_php_project};
+    use crate::test_directory::TestDirectory;
+
+    const AUTOLOAD: &str = "<?php\n\nif (PHP_VERSION_ID < 50600) {\n    exit(1);\n}\n\nrequire_once __DIR__ . '/composer/autoload_real.php';\n\nreturn ComposerAutoloaderInit0123::getLoader();\n";
+
+    /// A project whose packages Composer installed, and its copy.
+    struct Copied {
+        root: TestDirectory,
+        workspace: TestDirectory,
+        places: Vec<(String, String)>,
+    }
+
+    fn directory() -> TestDirectory {
+        let made = tempfile::tempdir().unwrap().keep();
+        TestDirectory::adopt(canonicalize_simplified(&made).unwrap())
+    }
+
+    fn write(root: &Path, file: &str, text: &str) {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn text(root: &Path, file: &str) -> String {
+        fs::read_to_string(root.join(file)).unwrap()
+    }
+
+    impl Copied {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let (root, workspace) = (directory(), directory());
+            let installed = [
+                ("vendor/autoload.php", AUTOLOAD),
+                ("vendor/composer/autoload_real.php", "<?php\n"),
+                ("src/a.php", "<?php f();\n"),
+            ];
+            for (file, text) in installed.iter().chain(files) {
+                write(&root, file, text);
+                write(&workspace, file, text);
+            }
+            let places = vec![(
+                workspace.to_string_lossy().into_owned(),
+                root.to_string_lossy().into_owned(),
+            )];
+            Self {
+                root,
+                workspace,
+                places,
+            }
+        }
+
+        fn furnish(&self) -> Result<(), String> {
+            let files = discover_php_files(&self.root, "phpunit", false)?;
+            let project = prepare_php_project(&self.workspace, files, None)?;
+            furnish(&self.root, &self.workspace, &project, &self.places)
+        }
+    }
+
+    /// The copy has the runtime, and its autoloader loads it. A source has
+    /// its probes, and what somebody wrote is beside the runtime.
+    #[test]
+    fn a_copy_is_given_the_runtime_and_the_probes() {
+        let copy = Copied::new(&[]);
+        copy.furnish().unwrap();
+        for (name, written) in RUNTIME_FILES {
+            assert_eq!(text(&copy.workspace, &format!("{RUNTIME}/{name}")), written);
+        }
+        assert!(copy.workspace.join(RUNTIME).join("evidence").is_dir());
+        let source = text(&copy.workspace, "src/a.php");
+        assert!(
+            source.contains("\\PHPUnit_Supercov::$h[1]=1;f();"),
+            "{source}"
+        );
+        assert_eq!(
+            text(&copy.workspace, &format!("{RUNTIME}/authored/src/a.php")),
+            "<?php f();\n"
+        );
+        assert_eq!(text(&copy.root, "src/a.php"), "<?php f();\n");
+
+        let autoload = text(&copy.workspace, "vendor/autoload.php");
+        let (before, after) = autoload.split_once("return ").unwrap();
+        assert!(AUTOLOAD.starts_with(before));
+        assert!(
+            after.starts_with("(static function ($loader) {if("),
+            "{after}"
+        );
+        let ends = "\\PHPUnit_Supercov::watch();return $loader;})(ComposerAutoloaderInit0123::getLoader());\n";
+        assert!(after.ends_with(ends), "{after}");
+    }
+
+    /// Where the packages' autoloader is not as Composer writes one, it is
+    /// left as it is.
+    #[test]
+    fn an_autoloader_somebody_wrote_is_left_alone() {
+        for written in [
+            "<?php\nreturn require 'other.php';\n",
+            "<?php\nreturn ComposerAutoloaderInit0123::getLoader()",
+        ] {
+            let copy = Copied::new(&[]);
+            write(&copy.workspace, "vendor/autoload.php", written);
+            copy.furnish().unwrap();
+            assert_eq!(text(&copy.workspace, "vendor/autoload.php"), written);
+        }
+    }
+
+    /// A file that was linked into the copy is the project's by another name.
+    #[test]
+    fn a_file_linked_into_the_copy_stays_as_it_was_in_the_project() {
+        let copy = Copied::new(&[]);
+        for file in ["src/a.php", "vendor/autoload.php"] {
+            fs::remove_file(copy.workspace.join(file)).unwrap();
+            fs::hard_link(copy.root.join(file), copy.workspace.join(file)).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = std::fs::Permissions::from_mode(0o755);
+            fs::set_permissions(copy.root.join("src/a.php"), executable).unwrap();
+        }
+        copy.furnish().unwrap();
+        assert_eq!(text(&copy.root, "src/a.php"), "<?php f();\n");
+        assert_eq!(text(&copy.root, "vendor/autoload.php"), AUTOLOAD);
+        assert_ne!(text(&copy.workspace, "vendor/autoload.php"), AUTOLOAD);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let kept = fs::metadata(copy.workspace.join("src/a.php")).unwrap();
+            assert_eq!(kept.permissions().mode() & 0o777, 0o755);
+        }
+    }
+
+    /// What reads source as text asks the runtime for what somebody wrote.
+    #[test]
+    fn what_reads_source_as_text_reads_what_was_written() {
+        let reads = "<?php\nfunction f($file) { return file_get_contents($file); }\n";
+        let copy = Copied::new(&[
+            (
+                "vendor/phpunit/php-code-coverage/src/deep/Parser.php",
+                reads,
+            ),
+            ("vendor/phpunit/php-code-coverage/src/Other.php", "<?php\n"),
+            ("vendor/phpunit/php-code-coverage/tests/Test.php", reads),
+            ("vendor/phpunit/phpunit/src/Runner.php", reads),
+        ]);
+        copy.furnish().unwrap();
+        let asks = "<?php\nfunction f($file) { return file_get_contents(\\PHPUnit_Supercov::authored($file)); }\n";
+        let of = |file: &str| text(&copy.workspace, &format!("vendor/phpunit/{file}"));
+        assert_eq!(of("php-code-coverage/src/deep/Parser.php"), asks);
+        assert_eq!(of("php-code-coverage/src/Other.php"), "<?php\n");
+        assert_eq!(of("php-code-coverage/tests/Test.php"), reads);
+        assert_eq!(of("phpunit/src/Runner.php"), reads);
+    }
+
+    #[test]
+    fn a_file_named_by_a_variable_is_asked_of_the_runtime() {
+        for (reads, asks) in [
+            ("$a = file($b);", "$a = file(@($b));"),
+            (
+                "\\file_get_contents($this->file, true)",
+                "\\file_get_contents(@($this->file), true)",
+            ),
+            ("file($a) . file($b)", "file(@($a)) . file(@($b))"),
+            ("(file($a", "(file(@($a)"),
+        ] {
+            let asks = asks.replace('@', "\\PHPUnit_Supercov::authored");
+            assert_eq!(asking_for_authored(reads), Some(asks), "{reads}");
+        }
+        for other in [
+            "file('a.php')",
+            "file(__FILE__)",
+            "file($a . 'b')",
+            "file($a['b'])",
+            "a_file($b)",
+            "is_file($b)",
+            "$this->file($b)",
+            "A::file($b)",
+            "function file($b)",
+            "fopen($b)",
+            "($b)",
+            "$c = 1;",
+        ] {
+            assert_eq!(asking_for_authored(other), None, "{other}");
+        }
+    }
+
+    /// A linter that is part of the command reads the project, not the copy.
+    #[test]
+    fn a_linter_is_sent_to_the_project() {
+        let tool = "#!/usr/bin/env php\n<?php\n";
+        let manifest = r#"{"config": {"bin-dir": "bin"}}"#;
+        let copy = Copied::new(&[
+            ("composer.json", manifest),
+            ("bin/phpcs", tool),
+            ("vendor/bin/phpstan", tool),
+            ("vendor/bin/pint", "#!/bin/sh\n"),
+            ("vendor/bin/ecs", ""),
+            ("vendor/bin/phpunit", tool),
+        ]);
+        copy.furnish().unwrap();
+        for file in ["bin/phpcs", "vendor/bin/phpstan"] {
+            let launcher = text(&copy.workspace, file);
+            let home = copy.root.join(file);
+            let home = home.to_string_lossy().replace('\\', "\\\\");
+            assert!(launcher.starts_with("#!/usr/bin/env php\n<?php\n\n"));
+            assert!(
+                launcher.contains(&format!("$argv[0] = '{home}';")),
+                "{launcher}"
+            );
+        }
+        for (file, written) in [
+            ("vendor/bin/pint", "#!/bin/sh\n"),
+            ("vendor/bin/ecs", ""),
+            ("vendor/bin/phpunit", tool),
+        ] {
+            assert_eq!(text(&copy.workspace, file), written);
+        }
+        let quoted = launcher("/it's", &[("C:\\w".into(), "/it's".into())]);
+        assert!(
+            quoted.contains(r"$homes = ['C:\\w' => '/it\'s'];"),
+            "{quoted}"
+        );
+        assert!(quoted.contains(r"$argv[0] = '/it\'s';"), "{quoted}");
+    }
+
+    /// A package that is a directory of the project's is the copy's there, and
+    /// one from elsewhere is where it was.
+    #[test]
+    fn a_link_to_a_package_leads_to_the_copy_s_own() {
+        let copy = Copied::new(&[
+            ("packages/own/a.php", "<?php\n"),
+            ("packages/right/a.php", "<?php\n"),
+            ("vendor/acme/installed/a.php", "<?php\n"),
+            ("vendor/acme/file.txt", ""),
+        ]);
+        let elsewhere = directory();
+        write(&elsewhere, "a.php", "<?php\n");
+        let link = |root: &Path, target: &Path, name: &str| {
+            create_link(target, &root.join("vendor/acme").join(name), true).unwrap();
+        };
+        let (root, workspace) = (&*copy.root, &*copy.workspace);
+        link(root, &root.join("packages/own"), "own");
+        link(root, &root.join("packages/right"), "right");
+        link(root, &elsewhere, "other");
+        link(root, &root.join("packages/gone"), "gone");
+        // As a copy finds them: one leads into the project, one is right as
+        // it is, and one is missing.
+        link(workspace, &root.join("packages/own"), "own");
+        link(workspace, &workspace.join("packages/right"), "right");
+        copy.furnish().unwrap();
+        let leads = |name: &str| {
+            let link = workspace.join("vendor/acme").join(name);
+            canonicalize_simplified(&link).ok()
+        };
+        assert_eq!(leads("own"), Some(workspace.join("packages/own")));
+        assert_eq!(leads("right"), Some(workspace.join("packages/right")));
+        assert_eq!(leads("other"), Some(elsewhere.to_path_buf()));
+        assert_eq!(leads("gone"), None);
+        assert_eq!(
+            leads("installed"),
+            Some(workspace.join("vendor/acme/installed"))
+        );
+    }
+
+    /// Every step that fails says which file it was at.
+    #[test]
+    fn a_step_that_fails_names_the_file() {
+        let reads = "<?php f(file($a));\n";
+        for (fault, file) in [
+            (
+                "fs.create_dir_all#php-workspace.furnish.create-dir-all",
+                ".supercov/php/evidence",
+            ),
+            (
+                "fs.write#php-workspace.furnish.write",
+                ".supercov/php/supercov_runtime.php",
+            ),
+            ("fs.metadata#php-workspace.rewrite.metadata", "src/a.php"),
+            (
+                "fs.create_dir_all#php-workspace.rewrite.create-dir-all",
+                "src/a.php",
+            ),
+            ("fs.rename#php-workspace.rewrite.rename", "src/a.php"),
+            ("fs.write#php-workspace.rewrite.write", "src/a.php"),
+            (
+                "fs.set_permissions#php-workspace.rewrite.set-permissions",
+                "src/a.php",
+            ),
+            (
+                "fs.read_dir#php-workspace.link-packages.read-dir",
+                "~vendor",
+            ),
+            (
+                "fs.read_dir entry#php-workspace.link-packages.read-dir@2",
+                "~vendor/",
+            ),
+            (
+                "fs.symlink#php-workspace.link-packages.create-link",
+                "vendor/pestphp/own",
+            ),
+            (
+                "fs.read_to_string#php-workspace.read",
+                "vendor/autoload.php",
+            ),
+            (
+                "fs.rename#php-workspace.rewrite.rename@2",
+                "vendor/autoload.php",
+            ),
+            (
+                "fs.read_to_string#php-workspace.read@2",
+                "vendor/pestphp/pest/src/A.php",
+            ),
+            (
+                "fs.rename#php-workspace.rewrite.rename@3",
+                "vendor/pestphp/pest/src/A.php",
+            ),
+            (
+                "fs.rename#php-workspace.rewrite.rename@4",
+                "vendor/bin/phpcs",
+            ),
+        ] {
+            let link = fault.contains("symlink");
+            if link && cfg!(windows) {
+                continue;
+            }
+            let copy = Copied::new(&[
+                ("vendor/pestphp/pest/src/A.php", reads),
+                ("vendor/bin/phpcs", "#!/usr/bin/env php\n"),
+            ]);
+            if link {
+                let target = copy.root.join("src");
+                create_link(&target, &copy.root.join("vendor/pestphp/own"), true).unwrap();
+            }
+            let error = crate::fault::during(fault, || copy.furnish()).unwrap_err();
+            // It lists the project's own directories, in any order.
+            let named = match file.strip_prefix('~') {
+                Some(own) => copy.root.join(own),
+                None => copy.workspace.join(file),
+            };
+            let mut named = named.display().to_string();
+            if !file.ends_with('/') {
+                named.push_str(": ");
+            }
+            let error = error.replace('\\', "/");
+            assert!(
+                error.starts_with(&named.replace('\\', "/")),
+                "{fault}: {error}"
+            );
+        }
+    }
+
+    /// A directory of a package that reads source is listed before anything
+    /// in it is read.
+    #[test]
+    fn a_package_that_cannot_be_listed_fails_the_run() {
+        let copy = Copied::new(&[("vendor/pestphp/pest/src/A.php", "<?php\n")]);
+        let files = discover_php_files(&copy.root, "phpunit", false).unwrap();
+        let project = prepare_php_project(&copy.workspace, files, None).unwrap();
+        let failed = crate::fault::during("fs.read_dir#php-project.walk.read-dir", || {
+            furnish(&copy.root, &copy.workspace, &project, &copy.places)
+        });
+        let error = failed.unwrap_err();
+        assert!(error.starts_with("could not read "), "{error}");
+    }
+}
