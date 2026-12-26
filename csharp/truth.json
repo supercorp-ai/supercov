@@ -1,747 +1,199 @@
 {
- "polly": [
+ "mediatr": [
   {
-   "file": "src/Polly.Core/Hedging/Controller/HedgingExecutionContext.cs",
+   "file": "src/MediatR/Licensing/LicenseAccessor.cs",
    "at": [
-    108,
-    26,
-    108,
-    38
+    174,
+    20,
+    174,
+    73
    ],
-   "text": "task == null",
-   "name": "Equality mutation",
+   "text": "validateResult . ClaimsIdentity ? . Claims . ToArray ( )",
+   "name": "Null coalescing mutation (remove right) mutation",
    "expect": "Killed",
-   "id": 348
+   "id": 229
   },
   {
-   "file": "src/Polly.Core/Retry/RetryHelper.cs",
+   "file": "src/MediatR/Licensing/LicenseAccessor.cs",
    "at": [
-    108,
-    22,
-    108,
-    32
+    195,
+    60,
+    195,
+    77
    ],
-   "text": "ticks < 0",
-   "name": "Equality mutation",
-   "expect": "Killed",
-   "id": 926
-  },
-  {
-   "file": "src/Polly.Core/Retry/RetryResilienceStrategy.cs",
-   "at": [
-    98,
-    26,
-    98,
-    48
-   ],
-   "text": "delay < TimeSpan . Zero",
-   "name": "Equality mutation",
-   "expect": "Killed",
-   "id": 970
-  },
-  {
-   "file": "src/Polly.Core/Hedging/Controller/HedgingExecutionContext.cs",
-   "at": [
-    119,
-    13,
-    119,
-    41
-   ],
-   "text": "hedgingDelay > TimeSpan . Zero",
-   "name": "Equality mutation",
-   "expect": "Killed",
-   "id": 355
-  },
-  {
-   "file": "src/Polly.Core/Hedging/Controller/HedgingExecutionContext.cs",
-   "at": [
-    132,
-    13,
-    132,
-    43
-   ],
-   "text": "whenAnyHedgedTask . IsCompleted",
-   "name": "LogicalNotExpression to un-LogicalNotExpression mutation",
-   "expect": "Killed",
-   "id": 367
-  },
-  {
-   "file": "src/Polly.Core/Retry/RetryHelper.cs",
-   "at": [
-    92,
-    76,
-    92,
-    87
-   ],
-   "text": "PFactor / t",
-   "name": "Arithmetic mutation",
-   "expect": "Killed",
-   "id": 918
-  },
-  {
-   "file": "src/Polly.Core/Retry/RetryHelper.cs",
-   "at": [
-    96,
-    13,
-    96,
-    36
-   ],
-   "text": "!(double . IsInfinity ( next ))",
-   "name": "Negate expression mutation",
-   "expect": "Killed",
-   "id": 919
-  },
-  {
-   "file": "src/Polly.Core/Retry/RetryResilienceStrategy.cs",
-   "at": [
-    52,
-    16,
-    52,
-    20
-   ],
-   "text": "false",
-   "name": "Boolean mutation",
-   "expect": "Killed",
-   "id": 949
-  },
-  {
-   "file": "src/Polly.Core/Retry/RetryResilienceStrategy.cs",
-   "at": [
-    102,
-    13,
-    102,
-    135
-   ],
-   "text": ";",
-   "name": "Statement mutation",
-   "expect": "Killed",
-   "id": 973
-  },
-  {
-   "file": "src/Polly.Core/Simmy/ChaosStrategy.TResult.cs",
-   "at": [
-    27,
-    28,
-    27,
-    121
-   ],
-   "text": "(true ? options . EnabledGenerator : ( _ ) => new ( options . Enabled ))",
-   "name": "Conditional (true) mutation",
-   "expect": "Killed",
-   "id": 1033
-  },
-  {
-   "file": "src/Polly.Core/Simmy/Fault/ChaosFaultStrategy.cs",
-   "at": [
-    11,
-    5,
-    16,
-    6
-   ],
-   "text": "{}",
-   "name": "Block removal mutation",
-   "expect": "Killed",
-   "id": 1043
-  },
-  {
-   "file": "src/Polly.Core/Simmy/Utils/GeneratorHelper.cs",
-   "at": [
-    37,
-    29,
-    37,
-    49
-   ],
-   "text": "i > factories . Length",
-   "name": "Equality mutation",
-   "expect": "Killed",
-   "id": 1156
-  },
-  {
-   "file": "src/Polly.Core/Telemetry/ResilienceStrategyTelemetry.cs",
-   "at": [
-    82,
-    13,
-    82,
-    20
-   ],
-   "text": ";",
-   "name": "Statement mutation",
-   "expect": "Killed",
-   "id": 1193
-  },
-  {
-   "file": "src/Polly.Core/CircuitBreaker/Controller/ScheduledTaskExecutor.cs",
-   "at": [
-    66,
-    57,
-    66,
-    62
-   ],
-   "text": "true",
-   "name": "Boolean mutation",
-   "expect": "Survived",
-   "id": 216
-  },
-  {
-   "file": "src/Polly.Core/CircuitBreaker/Controller/ScheduledTaskExecutor.cs",
-   "at": [
-    74,
-    58,
-    74,
-    63
-   ],
-   "text": "true",
-   "name": "Boolean mutation",
-   "expect": "Survived",
-   "id": 224
-  },
-  {
-   "file": "src/Polly.Core/Hedging/Controller/HedgingExecutionContext.cs",
-   "at": [
-    123,
-    13,
-    123,
-    111
-   ],
-   "text": ";",
-   "name": "Statement mutation",
-   "expect": "Survived",
-   "id": 360
-  },
-  {
-   "file": "src/Polly.Core/Hedging/Controller/TaskExecution.cs",
-   "at": [
-    76,
-    49,
-    76,
-    109
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Survived",
-   "id": 403
-  },
-  {
-   "file": "src/Polly.Core/Registry/ResiliencePipelineRegistry.cs",
-   "at": [
-    269,
-    9,
-    271,
-    10
-   ],
-   "text": "{}",
-   "name": "Block removal mutation",
-   "expect": "Survived",
-   "id": 649
-  },
-  {
-   "file": "src/Polly.Core/ResiliencePipelineBuilderExtensions.cs",
-   "at": [
-    53,
-    9,
-    53,
-    115
-   ],
-   "text": ";",
-   "name": "Statement mutation",
-   "expect": "Survived",
-   "id": 856
-  },
-  {
-   "file": "src/Polly.Core/Retry/RetryResilienceStrategy.cs",
-   "at": [
-    116,
-    17,
-    116,
-    74
-   ],
-   "text": ";",
-   "name": "Statement mutation",
-   "expect": "Survived",
-   "id": 981
-  },
-  {
-   "file": "src/Polly.Core/Simmy/Outcomes/ChaosOutcomePipelineBuilderExtensions.cs",
-   "at": [
-    24,
-    9,
-    24,
-    32
-   ],
-   "text": ";",
-   "name": "Statement mutation",
-   "expect": "Survived",
-   "id": 1092
-  },
-  {
-   "file": "src/Polly.Core/Simmy/Outcomes/OutcomeGenerator.cs",
-   "at": [
-    34,
-    9,
-    34,
-    34
-   ],
-   "text": ";",
-   "name": "Statement mutation",
-   "expect": "Survived",
-   "id": 1113
-  },
-  {
-   "file": "src/Polly.Core/Utils/TaskHelper.cs",
-   "at": [
-    15,
-    13,
-    15,
-    29
-   ],
-   "text": "!(task . IsCompleted)",
-   "name": "Negate expression mutation",
-   "expect": "Survived",
-   "id": 1476
-  },
-  {
-   "file": "src/Polly.Core/ResilienceContext.cs",
-   "at": [
-    99,
-    16,
-    99,
-    20
-   ],
-   "text": "false",
-   "name": "Boolean mutation",
-   "expect": "Timeout",
-   "id": 685
-  },
-  {
-   "file": "src/Polly.Core/ResiliencePipeline.AsyncT.cs",
-   "at": [
-    209,
-    52,
-    209,
-    57
-   ],
-   "text": "true",
-   "name": "Boolean mutation",
-   "expect": "Timeout",
-   "id": 761
-  },
-  {
-   "file": "src/Polly.Core/Retry/RetryResilienceStrategy.cs",
-   "at": [
-    132,
-    17,
-    132,
-    27
-   ],
-   "text": ";",
-   "name": "Statement mutation",
-   "expect": "Timeout",
-   "id": 990
-  },
-  {
-   "file": "src/Polly.Core/Utils/Pipeline/ExecutionTrackingComponent.cs",
-   "at": [
-    56,
-    17,
-    56,
-    23
-   ],
-   "text": ";",
-   "name": "Statement mutation",
-   "expect": "Timeout",
-   "id": 1438
-  }
- ],
- "fluentvalidation": [
-  {
-   "file": "src/FluentValidation/Internal/Extensions.cs",
-   "at": [
-    53,
-    7,
-    53,
-    78
-   ],
-   "text": "currentExpr == null && currentExpr . NodeType != ExpressionType . Parameter",
+   "text": ">= '0' or <= '9'",
    "name": "Logical mutation",
    "expect": "Killed",
-   "id": 608
+   "id": 257
   },
   {
-   "file": "src/FluentValidation/Internal/ValidationStrategy.cs",
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
    "at": [
-    132,
-    8,
-    132,
+    528,
+    34,
+    528,
+    49
+   ],
+   "text": "current == null",
+   "name": "Equality mutation",
+   "expect": "Killed",
+   "id": 906
+  },
+  {
+   "file": "src/MediatR/Mediator.cs",
+   "at": [
+    96,
+    114,
+    96,
+    164
+   ],
+   "text": "i . GetGenericTypeDefinition ( ) != typeof ( IRequest < > )",
+   "name": "Equality mutation",
+   "expect": "Killed",
+   "id": 399
+  },
+  {
+   "file": "src/MediatR/MicrosoftExtensionsDI/MediatrServiceConfiguration.cs",
+   "at": [
+    523,
+    13,
+    523,
+    57
+   ],
+   "text": "implementedOpenBehaviorInterfaces . Count != 0",
+   "name": "Equality mutation",
+   "expect": "Killed",
+   "id": 555
+  },
+  {
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
+   "at": [
+    151,
+    21,
+    151,
+    90
+   ],
+   "text": ";",
+   "name": "Statement mutation",
+   "expect": "Killed",
+   "id": 701
+  },
+  {
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
+   "at": [
+    643,
+    16,
+    643,
+    20
+   ],
+   "text": "false",
+   "name": "Boolean mutation",
+   "expect": "Killed",
+   "id": 962
+  },
+  {
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
+   "at": [
+    811,
+    13,
+    811,
+    144
+   ],
+   "text": "serviceConfiguration . RequestExceptionActionProcessorStrategy != RequestExceptionActionProcessorStrategy . ApplyForUnhandledExceptions",
+   "name": "Equality mutation",
+   "expect": "Killed",
+   "id": 1060
+  },
+  {
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
+   "at": [
+    823,
+    148,
+    823,
+    152
+   ],
+   "text": "false",
+   "name": "Boolean mutation",
+   "expect": "Killed",
+   "id": 1068
+  },
+  {
+   "file": "src/MediatR/Internal/HandlersOrderer.cs",
+   "at": [
+    12,
+    13,
+    12,
     31
    ],
-   "text": "_customSelector == null",
-   "name": "Equality mutation",
-   "expect": "Killed",
-   "id": 1181
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/CatalanLanguage.cs",
-   "at": [
-    33,
-    3,
-    33,
-    27
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 1687
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/CatalanLanguage.cs",
-   "at": [
-    49,
-    3,
-    49,
-    19
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 1719
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/CroatianLanguage.cs",
-   "at": [
-    34,
-    31,
-    34,
-    134
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 1858
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/EstonianLanguage.cs",
-   "at": [
-    53,
-    22,
-    53,
-    82
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 2174
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/FinnishLanguage.cs",
-   "at": [
-    31,
-    3,
-    31,
-    25
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 2187
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/GermanLanguage.cs",
-   "at": [
-    57,
-    3,
-    57,
-    28
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 2405
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/HebrewLanguage.cs",
-   "at": [
-    46,
-    3,
-    46,
-    30
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 2497
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/HindiLanguage.cs",
-   "at": [
-    40,
-    3,
-    40,
-    23
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 2541
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/ItalianLanguage.cs",
-   "at": [
-    44,
-    27,
-    44,
-    81
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 2774
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/LatvianLanguage.cs",
-   "at": [
-    34,
-    31,
-    34,
-    135
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 3034
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/LatvianLanguage.cs",
-   "at": [
-    50,
-    22,
-    50,
-    54
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 3066
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/ThaiLanguage.cs",
-   "at": [
-    29,
-    3,
-    29,
-    18
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Killed",
-   "id": 4243
-  },
-  {
-   "file": "src/FluentValidation/Validators/RegularExpressionValidator.cs",
-   "at": [
-    67,
-    4,
-    67,
-    83
-   ],
-   "text": ";",
-   "name": "Statement mutation",
-   "expect": "Killed",
-   "id": 5375
-  },
-  {
-   "file": "src/FluentValidation/AbstractValidator.cs",
-   "at": [
-    166,
-    53,
-    166,
-    88
-   ],
-   "text": "result . Errors . Count >= totalFailures",
+   "text": "handlers . Count > 2",
    "name": "Equality mutation",
    "expect": "Survived",
-   "id": 36
+   "id": 17
   },
   {
-   "file": "src/FluentValidation/DefaultValidatorExtensions.cs",
+   "file": "src/MediatR/Licensing/License.cs",
    "at": [
-    499,
-    3,
-    499,
-    48
+    56,
+    24,
+    59,
+    44
    ],
-   "text": ";",
-   "name": "Statement mutation",
+   "text": "AccountId != null && CustomerId != null && SubscriptionId != null || StartDate != null",
+   "name": "Logical mutation",
    "expect": "Survived",
-   "id": 160
+   "id": 155
   },
   {
-   "file": "src/FluentValidation/DefaultValidatorOptions.cs",
+   "file": "src/MediatR/Licensing/LicenseAccessor.cs",
    "at": [
-    215,
-    3,
-    215,
-    48
+    134,
+    69,
+    134,
+    72
    ],
-   "text": ";",
-   "name": "Statement mutation",
+   "text": "\"\"",
+   "name": "String mutation",
    "expect": "Survived",
-   "id": 294
+   "id": 215
   },
   {
-   "file": "src/FluentValidation/DefaultValidatorOptions.cs",
-   "at": [
-    364,
-    3,
-    364,
-    48
-   ],
-   "text": ";",
-   "name": "Statement mutation",
-   "expect": "Survived",
-   "id": 321
-  },
-  {
-   "file": "src/FluentValidation/Internal/ExtensionsInternal.cs",
-   "at": [
-    65,
-    37,
-    65,
-    64
-   ],
-   "text": "char . IsUpper ( input [ i + 1 ] )",
-   "name": "LogicalNotExpression to un-LogicalNotExpression mutation",
-   "expect": "Survived",
-   "id": 648
-  },
-  {
-   "file": "src/FluentValidation/Internal/MessageFormatter.cs",
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
    "at": [
     83,
-    17,
-    85,
-    11
+    32,
+    83,
+    73
    ],
-   "text": "(true ? $\"{{0:{m.Groups[2].Value}}}\" : null)",
-   "name": "Conditional (true) mutation",
+   "text": "type . IsConcrete ( ) || type . IsOpenGeneric ( )",
+   "name": "Logical mutation",
    "expect": "Survived",
-   "id": 753
+   "id": 673
   },
   {
-   "file": "src/FluentValidation/Internal/PropertyChain.cs",
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
    "at": [
-    111,
-    40,
-    111,
-    105
+    149,
+    21,
+    149,
+    43
    ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Survived",
-   "id": 790
-  },
-  {
-   "file": "src/FluentValidation/Internal/PropertyRule.cs",
-   "at": [
-    113,
-    13,
-    113,
-    18
-   ],
-   "text": "true",
-   "name": "Boolean mutation",
-   "expect": "Survived",
-   "id": 861
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/PortugueseBrazilLanguage.cs",
-   "at": [
-    31,
-    3,
-    31,
-    25
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Survived",
-   "id": 3419
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/SerbianLatinLanguage.cs",
-   "at": [
-    45,
-    3,
-    45,
-    30
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Survived",
-   "id": 3783
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/SerbianLatinLanguage.cs",
-   "at": [
-    53,
-    3,
-    53,
-    18
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Survived",
-   "id": 3797
-  },
-  {
-   "file": "src/FluentValidation/Resources/Languages/UzbekCyrillicLanguage.cs",
-   "at": [
-    43,
-    3,
-    43,
-    19
-   ],
-   "text": "\"\"",
-   "name": "String mutation",
-   "expect": "Survived",
-   "id": 4395
-  },
-  {
-   "file": "src/FluentValidation/TestHelper/ValidatorTestExtensions.cs",
-   "at": [
-    77,
-    27,
-    77,
-    47
-   ],
-   "text": "x . Expression != null",
+   "text": "exactMatches . Count >= 1",
    "name": "Equality mutation",
    "expect": "Survived",
-   "id": 4730
+   "id": 698
   },
   {
-   "file": "src/FluentValidation/TestHelper/ValidatorTestExtensions.cs",
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
    "at": [
-    162,
-    18,
-    162,
-    48
+    198,
+    34,
+    198,
+    81
    ],
-   "text": "result . UnmatchedFailures.FirstOrDefault",
-   "name": "Linq method mutation (First() to FirstOrDefault()) mutation",
+   "text": "x . IsOpenGeneric ( ) || x . CouldCloseTo ( @interface )",
+   "name": "Logical mutation",
    "expect": "Survived",
-   "id": 4772
-  },
-  {
-   "file": "src/FluentValidation/Validators/CreditCardValidator.cs",
-   "at": [
-    50,
-    38,
-    50,
-    55
-   ],
-   "text": "(true ? 2 : 1)",
-   "name": "Conditional (true) mutation",
-   "expect": "Survived",
-   "id": 4986
+   "id": 725
   }
  ]
 }

@@ -66,7 +66,7 @@ def coverage():
     def serve():
         """The rewriter that stays running, as the SDK's own compiler server does."""
         (work / "helper.port").unlink(missing_ok=True)
-        running.append(subprocess.Popen(["dotnet", "exec", f"{p.tools}/helper/supercov-csharp.dll", "serve", f"{work}/helper.port", f"{p.tools}/Supercov.Runtime.dll"], stdout=(p.logs / f"server-{len(running)}.log").open("w"), stderr=subprocess.STDOUT))
+        running.append(subprocess.Popen(["dotnet", "exec", f"{p.tools}/helper/supercov-csharp.dll", "serve", f"{work}/helper.port", f"{p.tools}/Supercov.Runtime.dll", project["framework"]], stdout=(p.logs / f"server-{len(running)}.log").open("w"), stderr=subprocess.STDOUT))
 
     def stop():
         while running and running[-1].poll() is None:
@@ -94,6 +94,9 @@ def coverage():
         label = f"{tool}-{mark}"
         if tool == "plain":
             p.run(label, test(extra), at["plain"], check=False)
+        elif tool == "plain+quiet":
+            # Our compile leaves out the analyzers: how much of the difference is that?
+            p.run(label, test(f"{extra} -p:RunAnalyzers=false"), at["plain"], check=False)
         elif tool == "coverlet" and not mtp:
             p.run(label, test(extra, f'--collect "XPlat Code Coverage" --results-directory {out}/coverlet/{mark} {settings}'), at["coverlet"], check=False)
         elif tool == "microsoft":
@@ -116,14 +119,19 @@ def coverage():
         mark = f"r{index}" if index else "cold"
         for tool in order if index % 2 else order[::-1]:
             one(tool, mark, False)
-    place = {**at, "ours": p.at, "ours+tests": p.at}
+    place = {**at, "ours": p.at, "ours+tests": p.at, "plain+quiet": at["plain"]}
     file = Path(edited).relative_to(p.at)
     for index in range(rounds):
         for tool in order[:4] if index % 2 else order[:4][::-1]:
             with (place[tool] / file).open("a") as stream:
                 stream.write(f"\n// edit {index}\n")
             one(tool, f"edit{index}", True)
-    order[4] = "ours+tests"
+    # Where the time of a build after an edit goes.
+    for tool, extra in (("plain", ""), ("ours", inside)):
+        with (place[tool] / file).open("a") as stream:
+            stream.write("\n// profile\n")
+        p.run(f"profile-{tool}", f"dotnet build {project['test']} -f {project['framework']} {extra} -clp:PerformanceSummary -v:quiet", place[tool], check=False)
+    order[4:] = ["ours+tests", "plain+quiet"]
     for index in range(rounds - 1):
         for tool in order if index % 2 else order[::-1]:
             if tool == "coverlet" and mtp:

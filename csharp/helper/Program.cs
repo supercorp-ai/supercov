@@ -37,7 +37,7 @@ static class Program
     /// <summary>SUPERCOV_REPEAT does the same work several times in one process: what it would cost in a helper that stays running.</summary>
     static int Main(string[] argv)
     {
-        if (argv[0] == "serve") return Serve(argv[1], argv[2]);
+        if (argv[0] == "serve") return Serve(argv[1], argv[2], argv[3]);
         if (argv[0] == "places") return Places(argv[1], argv[2], argv[3]);
         var code = Once(argv);
         for (var i = 1; i < (int.TryParse(Environment.GetEnvironmentVariable("SUPERCOV_REPEAT"), out var n) ? n : 1); i++) Again(argv);
@@ -84,16 +84,16 @@ static class Program
     }
 
     /// <summary>
-    /// serve &lt;port file&gt; &lt;Supercov.Runtime.dll&gt; : stays running, as the SDK's compiler server does. It is started together
+    /// serve &lt;port file&gt; &lt;Supercov.Runtime.dll&gt; &lt;target framework&gt; : stays running, as the SDK's compiler server does. It is started together
     /// with the build and gets ready on a sample while the build is still finding out what to compile.
     /// </summary>
-    static int Serve(string file, string runtime)
+    static int Serve(string file, string runtime, string target)
     {
         var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
         listener.Start();
         File.WriteAllText(file + ".new", ((System.Net.IPEndPoint)listener.LocalEndpoint).Port.ToString());
         File.Move(file + ".new", file, true);
-        Sample.Run(Path.GetDirectoryName(Path.GetFullPath(file))!, runtime, Again);
+        Sample.Run(Path.GetDirectoryName(Path.GetFullPath(file))!, runtime, target, Again);
         while (true)
         {
             using var client = listener.AcceptTcpClient();

@@ -1,17 +1,14 @@
 {
   "baselines": [],
   "prototypes": [
-    {"project": "fluentvalidation", "script": "final.py", "steps": "mutation", "tag": "final-mutation"},
-    {"project": "fluentvalidation", "script": "final.py", "steps": "mutation -c 4", "tag": "final-mutation-c4"},
-    {"project": "polly", "script": "final.py", "steps": "mutation", "tag": "final-mutation"},
-    {"project": "polly", "script": "final.py", "steps": "mutation -c 4", "tag": "final-mutation-c4"},
-    {"project": "guardclauses", "script": "final.py", "steps": "mutation", "tag": "final-mutation"},
-    {"project": "polly", "script": "truth.py", "tag": "truth"},
-    {"project": "fluentvalidation", "script": "truth.py", "tag": "truth"},
-    {"project": "guardclauses", "steps": "coverage rust", "tag": "rust"},
-    {"project": "fluentvalidation", "steps": "coverage rust", "tag": "rust"},
-    {"project": "serilog", "steps": "coverage rust", "tag": "rust"},
-    {"project": "mediatr", "steps": "coverage rust", "tag": "rust"},
-    {"project": "polly", "steps": "coverage rust", "tag": "rust"}
+    {"project": "guardclauses", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
+    {"project": "fluentvalidation", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
+    {"project": "mediatr", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
+    {"project": "serilog", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
+    {"project": "polly", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
+    {"project": "humanizer", "script": "final.py", "steps": "coverage 2", "tag": "final-coverage"},
+    {"project": "serilog", "script": "final.py", "steps": "mutation", "tag": "final-mutation"},
+    {"project": "serilog", "script": "final.py", "steps": "mutation -c 4", "tag": "final-mutation-c4"},
+    {"project": "mediatr", "script": "truth.py", "tag": "truth"}
   ]
 }
