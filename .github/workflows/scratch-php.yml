@@ -1,26 +1,26 @@
-name: scratch php
+name: scratch php prototype
 
 # Temporary: the PHP go or no-go trial. The branch is deleted afterwards.
 on:
   push:
-    branches: [scratch/php]
+    branches: [scratch/php-proto]
 
 permissions:
   contents: read
 
 concurrency:
-  group: scratch-php-${{ github.ref }}
+  group: scratch-php-proto
   cancel-in-progress: true
 
 jobs:
-  probe:
-    name: probe ${{ matrix.project }}
+  trial:
+    name: trial ${{ matrix.project }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        project: [diff, psr7, php-parser, math, math13]
+        project: [diff, psr7, php-parser, math]
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -35,10 +35,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - run: php/project.sh ${{ matrix.project }}
-      - run: python3 php/probe.py ${{ matrix.project }}
+      - run: php/trial.sh ${{ matrix.project }}
+      - run: tar -C "$HOME/work" -czf out/project.tgz --exclude .git ${{ matrix.project }} && if [ ${{ matrix.project }} = diff ]; then tar -C "$HOME/tools" -czf out/infection.tgz infection; fi
+        if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: probe-${{ matrix.project }}
+          name: trial-${{ matrix.project }}
           path: out
           retention-days: 7
