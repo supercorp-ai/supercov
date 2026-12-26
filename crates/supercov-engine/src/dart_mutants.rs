@@ -424,6 +424,10 @@ impl<'s> Finder<'s> {
                 self.operator(node, "EqualityOperator", around);
                 self.numbers(node, around);
             }
+            "bitwise_and_expression"
+            | "bitwise_or_expression"
+            | "bitwise_xor_expression"
+            | "shift_expression" => self.numbers(node, around),
             "additive_expression" | "multiplicative_expression" if !is_text(node) => {
                 self.operator(node, "ArithmeticOperator", around);
                 self.numbers(node, around);
@@ -550,11 +554,19 @@ impl<'s> Finder<'s> {
     /// The whole numbers a sum or a comparison is made with.
     fn numbers(&mut self, node: Node, around: &Around<'s>) {
         for operand in children(node) {
-            if operand.kind() == "decimal_integer_literal"
-                && let Ok(value) = self.text(operand).replace('_', "").parse::<i64>()
-                && let Some(next) = value.checked_add(1)
-            {
-                let next = next.to_string();
+            let written = self.text(operand).replace('_', "");
+            let next = match operand.kind() {
+                "decimal_integer_literal" => {
+                    let value = written.parse::<i64>().ok();
+                    value.and_then(|value| Some(value.checked_add(1)?.to_string()))
+                }
+                "hex_integer_literal" => {
+                    let value = i64::from_str_radix(&written[2..], 16).ok();
+                    value.and_then(|value| Some(format!("0x{:x}", value.checked_add(1)?)))
+                }
+                _ => None,
+            };
+            if let Some(next) = next {
                 self.replace(operand, "NumberLiteral", &next, vec![next.clone()], around);
             }
         }
@@ -1191,6 +1203,10 @@ mod tests {
                     "LogicalOperator `a && b` > a || b",
                     "BooleanLiteral `true` > false",
                 ],
+            ),
+            (
+                "f() => [a & 0x7F, 1 << b, a ^ b, 0xFFFFFFFFFFFFFFFF | a];",
+                &["NumberLiteral `0x7F` > 0x80", "NumberLiteral `1` > 2"],
             ),
             (
                 "Future<bool?> f(a) async { return a > b; } Stream<int> g() async* { return 1; }",
