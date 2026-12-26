@@ -262,9 +262,16 @@ fn frameworks(build_file: &str) -> Option<Frameworks> {
     })
 }
 
-/// The names a Java or Kotlin file imports.
+/// The names a Java or Kotlin file imports. A line of a multi-line string
+/// imports nothing: a linter's tests hold whole files in theirs.
 fn imports(source: &str) -> impl Iterator<Item = &str> {
-    source.lines().filter_map(|line| {
+    let mut in_string = false;
+    source.lines().filter_map(move |line| {
+        let was_in_string = in_string;
+        in_string ^= line.matches("\"\"\"").count() % 2 == 1;
+        if was_in_string {
+            return None;
+        }
         let name = line.trim_start().strip_prefix("import ")?.trim_start();
         Some(name.strip_prefix("static ").unwrap_or(name).trim_start())
     })
@@ -600,13 +607,57 @@ fn kotlin_helper_files<'a>(
         .collect()
 }
 
-/// The source root Supercov's own Java lands in for a given source set.
+/// The source root Supercov's own Java lands in for a module's source set.
 ///
 /// Maven, Gradle and a plain tree have meant the same thing by these paths for
 /// long enough that the convention is more reliable than reading a build file,
-/// and a Kotlin project compiles Java from here too.
-fn source_root(source_set: &str) -> String {
-    format!("src/{source_set}/java")
+/// and a Kotlin project compiles Java from here too. A pom may name one other
+/// directory in its place, as Kotlin's own template does with
+/// `src/main/kotlin`, and Maven then compiles no Java from anywhere else.
+fn source_root(module: &Path, source_set: &str) -> PathBuf {
+    let named = fs::read_to_string(module.join("pom.xml"))
+        .ok()
+        .and_then(|pom| maven_source_directory(&maven_effective(module, &pom), source_set));
+    module.join(named.unwrap_or_else(|| format!("src/{source_set}/java")))
+}
+
+/// The directory an effective pom names for a source set, from its module;
+/// none where it names none, or one that cannot be told from the pom.
+fn maven_source_directory(effective: &str, source_set: &str) -> Option<String> {
+    let element = match source_set {
+        "main" => "sourceDirectory",
+        _ => "testSourceDirectory",
+    };
+    // A profile's `<build>` is read as any other: which one is on is not known.
+    let text = without_xml_comments(effective);
+    let named = text.split("<build>").skip(1).find_map(|build| {
+        let build = build.split("</build>").next().unwrap_or_default();
+        xml_children(build)
+            .into_iter()
+            .find(|(name, _)| name == element)
+            .map(|(_, value)| value)
+    })?;
+    let relative = ["${project.basedir}/", "${basedir}/", "./"]
+        .iter()
+        .find_map(|base| named.strip_prefix(base))
+        .unwrap_or(&named)
+        .trim_end_matches('/');
+    let inside = !relative.is_empty()
+        && !relative.contains("${")
+        && Path::new(relative)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+    inside.then(|| relative.to_owned())
+}
+
+/// XML without its comments.
+fn without_xml_comments(text: &str) -> String {
+    let mut parts = text.split("<!--");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        out.push_str(part.split_once("-->").map_or("", |(_, after)| after));
+    }
+    out
 }
 
 /// Java source escaping for a string literal, so a Windows path or a name with
@@ -752,6 +803,8 @@ fn maven_launcher_version(directory: &Path, pom: &str) -> Option<String> {
 fn jupiter_version(build_file: &str) -> Option<String> {
     build_file
         .match_indices("junit-jupiter")
+        // `mockito-junit-jupiter` has a version of its own.
+        .filter(|(at, _)| !build_file[..*at].ends_with('-'))
         .find_map(|(at, _)| {
             let rest = &build_file[at..];
             // Gradle: `org.junit.jupiter:junit-jupiter-api:5.13.1`.
@@ -1374,6 +1427,7 @@ fn ignores_jvm_target_mismatch(
     }
     let path = workspace.join("gradle.properties");
     let existing = fs::read_to_string(&path).unwrap_or_default();
+    // fault-site: jvm-run.instrument-workspace.jvm-target
     write(
         &path,
         &format!("{existing}\nkotlin.jvm.target.validation.mode=ignore\n"),
@@ -1485,9 +1539,28 @@ fn gradle_tests_always_run(kotlin: bool) -> String {
         )
     };
     format!(
-        "\n// Added by Supercov: a test task Gradle finds up to date runs no test, and a\n// test that does not run records no coverage.\nallprojects {{\n{}{}}}\n",
+        "\n// Added by Supercov: a test task Gradle finds up to date runs no test, and a\n// test that does not run records no coverage.\nallprojects {{\n{}{}}}\n{}",
         tasks("org.gradle.api.tasks.testing.Test"),
         tasks("org.gradle.api.tasks.JavaExec"),
+        java_compiles_for_its_target(kotlin),
+    )
+}
+
+/// What lets a Kotlin module that targets an older JVM than its JDK compile
+/// Supercov's Java. Such a build may set the target of its Java tasks alone,
+/// which nothing minds while it has no Java, and `javac` refuses a source
+/// level above the target. Set once every script has run, so that it is the
+/// last word and nothing is left to do as the task starts, which the
+/// configuration cache would refuse.
+fn java_compiles_for_its_target(kotlin: bool) -> String {
+    let class = "org.gradle.api.tasks.compile.JavaCompile";
+    let class = if kotlin {
+        format!("<{class}>()")
+    } else {
+        format!("({class})")
+    };
+    format!(
+        "gradle.projectsEvaluated {{\n    allprojects {{\n        tasks.withType{class}.configureEach {{\n            if (org.gradle.api.JavaVersion.toVersion(sourceCompatibility) > org.gradle.api.JavaVersion.toVersion(targetCompatibility)) {{\n                sourceCompatibility = targetCompatibility\n            }}\n        }}\n    }}\n}}\n"
     )
 }
 
@@ -1924,10 +1997,7 @@ fn instrument_prepared(
         .try_for_each(|module| -> Result<(), String> {
             let frameworks = module.frameworks;
             let at = |source_set: &str| {
-                workspace
-                    .join(&module.directory)
-                    .join(source_root(source_set))
-                    .join(PACKAGE_DIRECTORY)
+                source_root(&workspace.join(&module.directory), source_set).join(PACKAGE_DIRECTORY)
             };
             // The runtime goes in every module's main source set: instrumented
             // product code stores into its array, and a module compiles only its
@@ -1957,9 +2027,7 @@ fn instrument_prepared(
             // it. gson's test-jpms is exactly this, and it tests module boundaries
             // rather than product logic, so leaving it alone costs the report
             // nothing it could have had.
-            if workspace
-                .join(&module.directory)
-                .join(source_root(module.test()))
+            if source_root(&workspace.join(&module.directory), module.test())
                 .join("module-info.java")
                 .exists()
             {
@@ -3626,9 +3694,7 @@ impl JvmServer {
             };
             // fault-site: jvm-run.prepare.write-2
             write(
-                &workspace
-                    .join(module)
-                    .join(source_root(main))
+                &source_root(&workspace.join(module), main)
                     .join(PACKAGE_DIRECTORY)
                     .join("Supercov.java"),
                 &runtime,
@@ -4533,6 +4599,77 @@ mod tests {
             "{kotlin}"
         );
         assert!(kotlin.contains("\nallprojects {\n"), "{kotlin}");
+        for (script, java) in [
+            (groovy, "(org.gradle.api.tasks.compile.JavaCompile)"),
+            (kotlin, "<org.gradle.api.tasks.compile.JavaCompile>()"),
+        ] {
+            assert!(
+                script.contains(&format!("        tasks.withType{java}.configureEach {{\n")),
+                "{script}"
+            );
+        }
+    }
+
+    /// A pom that names its source directories compiles no Java from anywhere
+    /// else, and Supercov's own is Java.
+    #[test]
+    fn supercov_s_java_goes_where_the_pom_says() {
+        let root = temporary_root("maven-source-directory");
+        let build = |main: &str, test: &str| {
+            format!(
+                "<build><!-- <sourceDirectory>old</sourceDirectory> --><plugins><plugin><configuration><sourceDirectory>not/this</sourceDirectory></configuration></plugin></plugins><sourceDirectory>{main}</sourceDirectory><testSourceDirectory>{test}</testSourceDirectory></build>"
+            )
+        };
+        let pom = |inside: &str| {
+            format!("<project><artifactId>p</artifactId><version>1</version>{inside}</project>")
+        };
+        let named = |main: &str, test: &str| {
+            let text = pom(&build(main, test));
+            ["main", "test"].map(|set| maven_source_directory(&text, set))
+        };
+        assert_eq!(
+            named("src/main/kotlin", "${project.basedir}/src/test/kotlin/"),
+            [
+                Some("src/main/kotlin".into()),
+                Some("src/test/kotlin".into())
+            ]
+        );
+        assert_eq!(named("${elsewhere}/kotlin", "../shared"), [None, None]);
+        assert_eq!(named("./", "./tests"), [None, Some("tests".into())]);
+
+        assert_eq!(source_root(&root, "main"), root.join("src/main/java"));
+        write(&root.join("pom.xml"), &pom(&build("kotlin", "tests"))).unwrap();
+        assert_eq!(source_root(&root, "main"), root.join("kotlin"));
+        assert_eq!(source_root(&root, "test"), root.join("tests"));
+        // Taken from the parent, as Maven does.
+        write(
+            &root.join("child/pom.xml"),
+            "<project><parent><artifactId>p</artifactId><version>1</version></parent><artifactId>c</artifactId></project>",
+        )
+        .unwrap();
+        assert_eq!(
+            source_root(&root.join("child"), "test"),
+            root.join("child/tests")
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn mockito_s_jupiter_extension_says_nothing_of_jupiter() {
+        let mockito = "org.mockito:mockito-junit-jupiter:5.16.1";
+        assert_eq!(jupiter_version(mockito), None);
+        assert_eq!(
+            jupiter_version(&format!(
+                "{mockito}\norg.junit.jupiter:junit-jupiter:5.11.4"
+            )),
+            Some("1.11.4".into())
+        );
+    }
+
+    #[test]
+    fn a_file_held_in_a_string_imports_nothing() {
+        let source = "import a.B\nval code = \"\"\"\n    import org.testng.annotations.Test\n\"\"\"\nval one = \"\"\"x\"\"\"\nimport c.D\n";
+        assert_eq!(imports(source).collect::<Vec<_>>(), ["a.B", "c.D"]);
     }
 
     /// `buildSrc` and an included build are builds of their own: the root's
@@ -6033,6 +6170,7 @@ mod tests {
             "jvm-run.instrument-workspace.write-4",
             "jvm-run.instrument-workspace.write-5",
             "jvm-run.instrument-workspace.kotlin-conditions",
+            "jvm-run.instrument-workspace.jvm-target",
         ] {
             let root = make();
             let fault = format!("fs.write#{place}");
@@ -8574,7 +8712,8 @@ fn run_strong_jvm_with(
             // No switch was refused, and the copy does not compile: a switch
             // changed what the code around it means to the compiler. Those
             // beside the errors are left out, and the build runs again.
-            if refused.is_empty() && !unexplained.is_empty() {
+            let mut again = !refused.is_empty();
+            if !again && !unexplained.is_empty() {
                 let (places, beside) =
                     switches_beside_errors(&unexplained, &switched, &enumerated, &mut unsettled);
                 let places = places.join("\n  ");
@@ -8592,7 +8731,7 @@ fn run_strong_jvm_with(
                     "[supercov] the strong copy did not compile beside {} mutant(s), which get no verdict; the build runs again without them:\n  {places}",
                     beside.len()
                 );
-                for ((file, index), reason) in beside {
+                beside.into_iter().for_each(|((file, index), reason)| {
                     let mutant = &enumerated[&file].1[index];
                     let id = crate::jvm_strong::mutant_id(&file, mutant);
                     results.verdict(&id, "error", &reason);
@@ -8600,12 +8739,9 @@ fn run_strong_jvm_with(
                         .get_mut(&file)
                         .expect("a switched file is placed")
                         .retain(|placed| *placed != index);
-                }
-                switched = switch(&placed);
-                write_switched(&workspace, &switched)?;
-                continue;
+                });
+                again = true;
             }
-            let any_refused = !refused.is_empty();
             for (file, index, message) in refused {
                 // A refused switch is one placed in a switched file, and
                 // so one of its listed mutants.
@@ -8620,7 +8756,7 @@ fn run_strong_jvm_with(
                     &format!("the compiler refused it: {}", message.trim()),
                 );
             }
-            if any_refused {
+            if again {
                 switched = switch(&placed);
                 write_switched(&workspace, &switched)?;
                 continue;
@@ -8680,12 +8816,13 @@ fn switches_beside_errors(
     unsettled: &mut BTreeMap<String, usize>,
 ) -> (Vec<String>, BTreeMap<(String, usize), String>) {
     let files = errors.iter().map(|error| &error.file);
-    for file in files.collect::<BTreeSet<_>>() {
-        *unsettled.entry(file.clone()).or_default() += 1;
-    }
+    let files = files.collect::<BTreeSet<_>>();
+    files
+        .into_iter()
+        .for_each(|file| *unsettled.entry(file.clone()).or_default() += 1);
     let mut places = Vec::new();
     let mut beside = BTreeMap::new();
-    for error in errors {
+    errors.iter().for_each(|error| {
         let mut at = (error.line, error.column);
         let mut near = Vec::new();
         if let Some(switched) = switched.get(&error.file) {
@@ -8712,7 +8849,7 @@ fn switches_beside_errors(
                 .or_insert_with(|| format!("the compiler refused the copy beside it: {place}"));
         }
         places.push(place);
-    }
+    });
     (places, beside)
 }
 
