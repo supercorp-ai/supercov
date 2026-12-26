@@ -40,7 +40,7 @@ for number in range(rounds):
         where.mkdir()
         mode = tool.removeprefix("phar-")
         script = [here / "mutants.sh", name] if tool.startswith("ours") else [here / "infection.sh", name, mode]
-        extra = {"COVERS": "1"} if tool == "ours-covers" else {"SUPERCOV_NO_FORK": "1"} if tool == "ours-no-fork" else {"PHAR": "1"} if tool != mode else {}
+        extra = {"COVERS": "1"} if tool == "ours-covers" else {"SUPERCOV_NO_FORK": "1"} if tool == "ours-no-fork" else {"SUPERCOV_ORDER": "suite"} if tool == "ours-suite-order" else {"PHAR": "1"} if tool != mode else {}
         with open(where / "script.log", "wb") as log:
             subprocess.run(script, env={**os.environ, "OUT": str(where), **extra}, stdout=log, stderr=log)
         steps = times(where / "times.txt")

@@ -55,7 +55,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: pennant, first: 0, tools: ours default covering }
+          - { project: psr7, first: 0, rounds: 2, tools: ours ours-suite-order }
+          - { project: php-parser, first: 0, rounds: 2, tools: ours ours-suite-order }
+          - { project: math-part, first: 0, rounds: 2, tools: ours ours-suite-order }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -70,7 +72,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - run: php/project.sh ${{ matrix.project }}
-      - run: python3 php/${{ github.job }}.py ${{ matrix.project }} 1 out ${{ matrix.tools }}
+      - run: python3 php/${{ github.job }}.py ${{ matrix.project }} ${{ matrix.rounds || 1 }} out ${{ matrix.tools }}
         env:
           FIRST: ${{ matrix.first }}
       - uses: actions/upload-artifact@v4

@@ -55,6 +55,8 @@ final class SupercovMutants
     private static string $root = '';
     /** @var resource */
     private static $counter;
+    /** @var array<int, int> how many of the plan's sets each test is in */
+    private static array $width = [];
 
     /** In a process that is started with a mutant already on. */
     public static function prepare(): void
@@ -545,8 +547,9 @@ final class SupercovMutants
 
     /**
      * The tests a mutant runs, in this order: those that reach it, quick ones
-     * first and otherwise as in the suite. Where one of them needs a test that
-     * is not among them, whole classes in the suite's order.
+     * first, of those the ones that reach little else, and otherwise as in the
+     * suite. Where one of them needs a test that is not among them, whole
+     * classes in the suite's order.
      */
     private static function selection(array $plan, array $state, int $reach): array
     {
@@ -555,13 +558,23 @@ final class SupercovMutants
             $classes = array_intersect_key($state['groups'], array_flip($tests));
             return array_keys(array_diff_key(array_intersect($state['groups'], $classes), $state['whole'][$reach]));
         }
+        if (self::$width === []) {
+            foreach ($plan['reach'] as $all) {
+                foreach ($all as $test) {
+                    self::$width[$test] = (self::$width[$test] ?? 0) + 1;
+                }
+            }
+            if (getenv('SUPERCOV_ORDER') === 'suite') {
+                self::$width = array_fill_keys(array_keys(self::$width), 0);
+            }
+        }
         // Rough steps, so that two runs put the same tests in the same order.
         $step = [];
         foreach ($tests as $test) {
             $time = $state['times'][$test] ?? 0;
             $step[$test] = $time < 2_000_000 ? 0 : 1 + (int) log($time / 2_000_000, 4);
         }
-        usort($tests, static fn (int $a, int $b): int => [$step[$a], $a] <=> [$step[$b], $b]);
+        usort($tests, static fn (int $a, int $b): int => [$step[$a], self::$width[$a], $a] <=> [$step[$b], self::$width[$b], $b]);
         return $tests;
     }
 
