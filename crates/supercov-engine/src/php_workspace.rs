@@ -142,11 +142,11 @@ pub(crate) fn furnish(
     let evidence = runtime.join("evidence");
     // fault-site: php-workspace.furnish.create-dir-all
     at(&evidence, fs::create_dir_all(&evidence))?;
-    for (name, text) in runtime_files {
+    runtime_files.iter().try_for_each(|(name, text)| {
         let file = runtime.join(name);
         // fault-site: php-workspace.furnish.write
-        at(&file, fs::write(&file, text))?;
-    }
+        at(&file, fs::write(&file, text))
+    })?;
     crate::threads::parallel_map(rewritten, |(file, text)| rewrite(workspace, file, text))
         .into_iter()
         .collect::<Result<(), _>>()?;
@@ -745,6 +745,18 @@ mod tests {
                 "{fault}: {error}"
             );
         }
+    }
+
+    /// Where mutants are tested, a tool of the project that a test starts
+    /// does nothing: its mutants would change what it says.
+    #[test]
+    fn a_tool_does_nothing_where_mutants_are_tested() {
+        let copy = Copied::new(&[("vendor/bin/phpcs", "#!/usr/bin/env php\n<?php run();\n")]);
+        let files = discover_php_files(&copy.root, "phpunit", false).unwrap();
+        let (root, workspace) = (&copy.root, &copy.workspace);
+        furnish(root, workspace, &files, &[], Purpose::Mutants, &copy.places).unwrap();
+        let tool = std::fs::read_to_string(workspace.join("vendor/bin/phpcs")).unwrap();
+        assert_eq!(tool, "#!/usr/bin/env php\n<?php\n");
     }
 
     /// A directory of a package that reads source is listed before anything

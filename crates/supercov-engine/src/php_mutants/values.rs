@@ -6,7 +6,7 @@ use mago_syntax::ast::{
     UnaryPrefixOperator, VariadicArrayElement, YieldPair,
 };
 
-use super::tree::{self, Text, called, elements, function_name, taken_apart, tight};
+use super::tree::{self, Text, called, function_name, taken_apart, tight};
 use super::{Kind, Walker};
 use crate::php_instrumenter::{range, unparenthesized};
 
@@ -604,10 +604,12 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
     }
 
     /// An array without its first value, and `[...$x]` as `$x`.
-    pub(super) fn array(&mut self, node: Node<'ast, 'arena>) {
-        let Some((items, end)) = elements(node) else {
-            return;
-        };
+    pub(super) fn array(
+        &mut self,
+        node: Node<'ast, 'arena>,
+        items: &'ast [ArrayElement<'arena>],
+        end: usize,
+    ) {
         let Some(first) = items.first() else {
             return;
         };
@@ -632,7 +634,7 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
             _ => false,
         };
         if !as_many {
-            let next = items.get(1).map_or(end.0, |next| range(next).0);
+            let next = items.get(1).map_or(end, |next| range(next).0);
             self.removed("ArrayItemRemoval", range(first), (range(first).0, next));
         }
     }
@@ -671,10 +673,11 @@ fn is_pattern<'ast, 'arena: 'ast>(
             Some(Node::KeyValueArrayElement(_) | Node::ValueArrayElement(_)) => {}
             _ => return false,
         }
-        match around.next() {
-            Some(outer @ (Node::Array(_) | Node::LegacyArray(_))) => array = range(&outer),
-            outer => return matches!(outer, Some(Node::List(_))),
+        let outer = around.next().expect("an element is of an array");
+        if matches!(outer, Node::List(_)) {
+            return true;
         }
+        array = range(&outer);
     }
 }
 

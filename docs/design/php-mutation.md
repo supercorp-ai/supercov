@@ -67,7 +67,7 @@ which takes the original's place on disk while its mutant runs: who may call a
 method, a parameter's default, what is assigned to, and code that a
 function can have only once (a `static` declaration, a named function).
 
-A test turns on the switch of each of the fixture's 1,819 mutants, and of 228
+A test turns on the switch of each of the fixture's 1,819 mutants, and of 254
 more in `switches`, a file of the places that no switch may take. It compares
 the tree that is left with the tree of the mutant's own text, and the copy with
 nothing on with the source. PHP has to take each such copy too, or every
@@ -118,7 +118,10 @@ rule here comes from one of them:
   the mutant.** Tests that depend on the one before them fail when it is left
   out, whatever the mutant. Each run that passes leaves the orders it proved;
   a failure in an order nobody has proved is run again without the mutant, up
-  to the test that failed.
+  to the test that failed. That leaves one difference from a run of the whole
+  suite: a mutant can fail a test only because a quicker test ran before it and
+  left something behind. In Laravel's Pennant one mutant of 675 does, through a
+  static map of names another test fills.
 - **Where that run fails too, the classes run whole, in the suite's order.**
   Tests that fail even so are left out one after another. If none of the
   mutant's own is left, the mutant is an `error` and says why.
@@ -138,6 +141,15 @@ rule here comes from one of them:
 
 ## Validation
 
+- On five projects each mutant of Infection's was also put into a plain copy of
+  the project by hand, and the project's own command run with
+  `--fail-on-risky --fail-on-warning`. Of 12,980 places (one mutator on one
+  line) 12,976 have the same verdict. The four others: one mutant of Pennant
+  needs the other order (above). One of PHP-Parser's is killed here, and plain
+  PHPUnit fails with it too, so the verdict by hand was wrong. One of psr7's
+  makes a file PHP refuses at a line no test runs: by hand every test fails,
+  here it has no coverage. And one of termwind's breaks how Pest prints, since
+  Pest prints with termwind: its tests pass and the command fails.
 - `scripts/php-coverage-integration.mjs` runs the 66 mutants of a small
   project under PHPUnit 8 to 13, Pest 1 to 5 and ParaTest 6 and 7, with and
   without `--parallel`, on each PHP that CI has. Every mutant has one known

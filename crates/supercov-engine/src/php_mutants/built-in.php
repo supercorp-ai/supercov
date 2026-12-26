@@ -356,7 +356,7 @@ class Connection {}
 class Result {}
 }
 namespace Openssl {
-class OpensslException extends Exception {}
+class OpensslException extends \Exception {}
 class Psk {}
 class Session {}
 }

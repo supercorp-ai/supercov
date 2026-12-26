@@ -369,10 +369,10 @@ pub fn run_direct_php(
 /// Each measured file's points, by which its mutants are listed.
 fn points_of(manifest: &CoverageManifest) -> BTreeMap<String, BTreeSet<String>> {
     let mut points = BTreeMap::<String, BTreeSet<String>>::new();
-    for point in &manifest.points {
+    manifest.points.iter().for_each(|point| {
         let ids = points.entry(point.file.clone()).or_default();
         ids.insert(point.id.clone());
-    }
+    });
     points
 }
 

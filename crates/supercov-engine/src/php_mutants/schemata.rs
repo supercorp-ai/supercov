@@ -536,9 +536,7 @@ fn composed(
     let mut written = Text::with_capacity(source.len() * 2);
     let mut at = range.0;
     // What goes to where the edit begins goes before it.
-    let before = pieces.partition_point(|piece| {
-        edit.is_none_or(|edit| piece.at <= edit.range.0 || piece.at < edit.range.1)
-    });
+    let before = pieces.partition_point(|piece| edit.is_none_or(|edit| piece.at <= edit.range.0));
     let edit = edit.map(|edit| (edit.range, edit.text.as_slice()));
     let first = pieces[..before].iter().map(Piece::put);
     let last = pieces[before..].iter().map(Piece::put);
@@ -881,7 +879,8 @@ impl Nested {
         while let Some(at) = place {
             let site = &sites[self.order[at]];
             let empty = nothing && edit.range == site.range;
-            if !site.once && !empty && end <= site.range.1 && start < site.range.1 {
+            // What is only put in goes before something that is here.
+            if !site.once && !empty && end.max(start + 1) <= site.range.1 {
                 break;
             }
             place = self.outer[at];

@@ -14,6 +14,8 @@ function &reaches(array &$list, ?object $of, string $name)
     $of::$made[1 + 1]->with(1 + 2)->name = 1;
     $first = $of?->list()[0]->name::NAME;
     $second = reaches($of?->list[0], $of?->a::$b, $of?->c::make(1)->d());
+    $third = $of?->c()->d()->e;
+    $fourth = $of?->a::NAME->b;
     [$a, ['k' => $c]] = $list;
     list('a' => $a, 1 + 1 => list($b)) = $list;
     [&$a, $b] = $list;
@@ -35,6 +37,8 @@ function &reaches(array &$list, ?object $of, string $name)
     $all = get_defined_vars();
     $all = array_filter(get_defined_vars(), fn ($each) => $each > 1);
     assert($count > 1 && $first);
+    assert((function () { return 1 > 0; })());
+    $all = get_defined_vars()['a'] . 'b';
     $object = new ($name . 'a')(1 + 1);
     echo "a{$list[1 + 1]}b $list[1]", $object instanceof $name;
 
@@ -58,8 +62,11 @@ function loops(iterable $each, int $most): \Generator
         $most--;
     endwhile;
     do $most++; while ($most < 9);
+    foreach ($each as $one) continue;
+    foreach ($each as $one) break;
+    while ($most > 1) {--$most; $most -= 1;}
     if ($most > 3) {
-        static $seen = [];
+        static $seen = [1];
         $seen[] = $most * 2;
     }
     if ($most > 4) {
@@ -80,6 +87,7 @@ function late()
     if (yield) {
         yield 1;
     }
+    send(yield 1);
     throw new \Exception('a' . 'b');
 }
 

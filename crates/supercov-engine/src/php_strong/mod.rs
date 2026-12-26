@@ -130,7 +130,7 @@ pub fn run_strong_php(request: &StrongPass, diagnostics: &mut dyn Write) -> Resu
     let turns = std::env::var(MUTANT_HIT_LIMIT).ok();
     let limits = Limits {
         workers,
-        turns: turns.and_then(|turns| turns.parse().ok()).unwrap_or(TURNS),
+        turns: turns.unwrap_or_default().parse().unwrap_or(TURNS),
         seconds: 600,
     };
     run_within(request, limits, PATIENCE, diagnostics)

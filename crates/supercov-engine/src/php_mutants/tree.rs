@@ -6,8 +6,8 @@
 //! past those, so "the parent" means here what it means there.
 
 use mago_syntax::ast::{
-    Access, ArrayElement, Assignment, Binary, BinaryOperator, Call, Construct, Expression, Literal,
-    Node, UnaryPrefixOperator,
+    Access, Assignment, Binary, BinaryOperator, Call, Construct, Expression, Literal, Node,
+    UnaryPrefixOperator,
 };
 
 use crate::php_instrumenter::range;
@@ -101,7 +101,6 @@ pub(super) fn tightness(expression: &Expression) -> u8 {
         Expression::Pipe(_) => tight::PIPE,
         Expression::UnaryPrefix(unary) => match unary.operator {
             UnaryPrefixOperator::Not(_) => tight::NOT,
-            UnaryPrefixOperator::Reference(_) => tight::PREFIX,
             _ => tight::UNARY,
         },
         Expression::Assignment(_) => tight::ASSIGNMENT,
@@ -298,19 +297,6 @@ pub(super) fn function_name(function: &Expression) -> Option<Text> {
 pub(super) fn called(node: Option<Node>) -> Option<Text> {
     match node {
         Some(Node::FunctionCall(call)) => function_name(call.function),
-        _ => None,
-    }
-}
-
-/// An array's elements, however it is written.
-pub(super) fn elements<'b, 'arena>(
-    node: Node<'b, 'arena>,
-) -> Option<(&'b [ArrayElement<'arena>], (usize, usize))> {
-    match node {
-        Node::Array(array) => Some((array.elements.as_slice(), range(&array.right_bracket))),
-        Node::LegacyArray(array) => {
-            Some((array.elements.as_slice(), range(&array.right_parenthesis)))
-        }
         _ => None,
     }
 }

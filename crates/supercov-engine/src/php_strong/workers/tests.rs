@@ -24,13 +24,17 @@ struct Stage {
 /// The first of its mutants, by their places in the list, each with its
 /// candidates among `tests`.
 fn stage(tests: &[&str], mutants: &[&[usize]]) -> Stage {
+    stage_of(SOURCE, tests, mutants)
+}
+
+fn stage_of(source: &str, tests: &[&str], mutants: &[&[usize]]) -> Stage {
     let directory = tempfile::tempdir().unwrap().keep();
     let root = directory.join("project");
     let work = root.join(".supercov/strong/pass");
     std::fs::create_dir_all(&work).unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("composer.json"), "{}").unwrap();
-    std::fs::write(root.join("src/a.php"), SOURCE).unwrap();
+    std::fs::write(root.join("src/a.php"), source).unwrap();
     let ids = crate::php_mutants::ids_of(&root, "src/a.php");
     let mutants = mutants.iter().zip(&ids).enumerate();
     let mutants = mutants.map(|(index, (candidates, id))| {
@@ -339,6 +343,75 @@ fn a_mutant_whose_tests_are_in_two_suites() {
         }
     });
     assert_eq!(verdicts(&stage, &results), ["killed", "survived"]);
+}
+
+/// The same where one suite runs after the other: what the first has said is
+/// not asked of the second.
+#[test]
+fn a_mutant_whose_tests_are_in_one_suite_after_the_other() {
+    let stage = stage(&["one", "two"], &[&[0, 1], &[0]]);
+    let (_, results) = stage.with(1, |_, process| {
+        process.has(&["one"]).does_the_rest(None);
+        let mut talker = process.has(&["two"]);
+        while let Some((job, tests)) = talker.job() {
+            assert!(job["mutant"].as_u64() < Some(2));
+            talker.answers("passed", &tests, &[]);
+        }
+    });
+    assert_eq!(verdicts(&stage, &results), ["survived", "survived"]);
+}
+
+/// A mutant with a file of its own needs a process that has not loaded the
+/// original: only the dependencies' classes are loaded before it, and one
+/// that has the file by then starts again.
+#[test]
+fn a_mutant_with_a_file_of_its_own_comes_before_its_class_is_loaded() {
+    const CLASS: &str =
+        "<?php\nclass A\n{\n    public function a($b)\n    {\n        return $b + 1;\n    }\n}\n";
+    for has_the_file in [false, true] {
+        let stage = stage_of(CLASS, &["one"], &[&[0], &[0]]);
+        let asked = std::sync::Mutex::new(Vec::new());
+        let (_, results) = stage.with(1, |_, process| {
+            let mut talker = process.has(&["one"]);
+            let mut asked = asked.lock().unwrap();
+            while let Some(heard) = talker.hears() {
+                if let Some(classes) = heard.get("load") {
+                    asked.push(format!("load {classes} of {}", heard["files"]));
+                    let files = if has_the_file {
+                        &["src/a.php"][..]
+                    } else {
+                        &[]
+                    };
+                    talker.says(&json!({ "loaded": files }));
+                } else if heard.get("job").is_some() {
+                    let file = std::fs::read_to_string(process.copy.join("src/a.php")).unwrap();
+                    let own = file.contains("protected function a");
+                    let (mutant, cold) = (&heard["mutant"], &heard["cold"]);
+                    asked.push(format!("mutant {mutant}, own {own}, cold {cold}"));
+                    talker.says(&json!({
+                        "outcome": "passed", "why": "", "ran": [0], "failed": [],
+                        "times": [[1, 1, 1]], "strict": true, "ms": 1,
+                        "classes": { "A": false, "Theirs": true },
+                    }));
+                } else if heard.get("end").is_some() {
+                    break;
+                }
+            }
+        });
+        assert_eq!(verdicts(&stage, &results), ["survived", "survived"]);
+        let asked = asked.into_inner().unwrap();
+        assert_eq!(
+            asked,
+            [
+                "load [] of [\"src/a.php\"]".to_owned(),
+                "mutant 0, own false, cold false".to_owned(),
+                "load [\"Theirs\"] of [\"src/a.php\"]".to_owned(),
+                format!("mutant 2, own true, cold {has_the_file}"),
+                "load [\"A\",\"Theirs\"] of [\"src/a.php\"]".to_owned(),
+                "mutant 1, own false, cold false".to_owned(),
+            ]
+        );
+    }
 }
 
 /// Tests that fail without a mutant as well say nothing of one, a test that

@@ -432,10 +432,11 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
             }),
             Node::PropertyHook(hook) => {
                 // What `get` gives back is what the property holds.
-                let property = match self.around.grandparent() {
-                    Some(Node::HookedProperty(property)) => property.hint.as_ref(),
+                let hint = self.around.parents().find_map(|node| match node {
+                    Node::HookedProperty(property) => Some(property.hint.as_ref()),
                     _ => None,
-                };
+                });
+                let property = hint.flatten();
                 let gets = hook.name.value.eq_ignore_ascii_case(b"get");
                 Some(Function {
                     named: true,
@@ -501,7 +502,14 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
             Node::FunctionPartialApplication(call) => self.partial(call),
             Node::KeyValueArrayElement(item) => self.item(item),
             Node::VariadicArrayElement(item) => self.spread(item),
-            Node::Array(_) | Node::LegacyArray(_) => self.array(node),
+            Node::Array(array) => {
+                let end = range(&array.right_bracket).0;
+                self.array(node, array.elements.as_slice(), end);
+            }
+            Node::LegacyArray(array) => {
+                let end = range(&array.right_parenthesis).0;
+                self.array(node, array.elements.as_slice(), end);
+            }
             Node::YieldPair(pair) => self.pair(pair),
             Node::Return(statement) => self.returned(statement),
             Node::ExpressionStatement(statement) => self.statement(statement),
@@ -804,16 +812,16 @@ impl<'p> Points<'p> {
             self.begun.push(next);
         }
         let mut statement = None;
-        for (id, kind, _, end) in self.begun.iter().rev() {
-            if *end < at.1 {
-                continue;
+        let begun = self.begun.iter().rev();
+        let mut around = begun.filter(|(_, _, _, end)| *end >= at.1);
+        let function = around.find(|(id, kind, _, _)| {
+            let found = *kind == PointKind::Function;
+            if !found {
+                statement.get_or_insert_with(|| id.clone());
             }
-            if *kind == PointKind::Function {
-                return (statement, Some(id.clone()));
-            }
-            statement.get_or_insert_with(|| id.clone());
-        }
-        (statement, None)
+            found
+        });
+        (statement, function.map(|(id, ..)| id.clone()))
     }
 }
 
@@ -873,7 +881,7 @@ fn candidates(
 
 /// A file as it is now, and what a run would measure in it, if PHP takes it.
 fn measured_as(root: &Path, file: &str) -> Option<(Vec<u8>, PhpFileObligations)> {
-    let source = std::fs::read(root.join(file)).unwrap_or_default();
+    let source = std::fs::read(root.join(file)).ok()?;
     let obligations = build_php_obligations(file, &source).ok();
     obligations.map(|obligations| (source, obligations))
 }

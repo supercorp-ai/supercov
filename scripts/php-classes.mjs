@@ -42,6 +42,13 @@ for (const file of stubs) {
   }
 }
 
+// A stub can name PHP's own class without the `\\` that its namespace asks for.
+const known = (namespace, name) => namespaces.get(namespace)?.has(name);
+for (const [namespace, classes] of namespaces)
+  for (const declaration of classes.values())
+    declaration.above = declaration.above.replaceAll(/(?<![\\\w])\w+(?![\\\w])/g, (name) =>
+      namespace && !known(namespace, name) && known("", name) ? `\\${name}` : name);
+
 let written = "<?php\n// PHP's own classes, written by scripts/php-classes.mjs from php-src's stubs.\n";
 for (const [namespace, classes] of [...namespaces].sort(([a], [b]) => (a < b ? -1 : 1))) {
   written += `namespace ${namespace}${namespace ? " " : ""}{\n`;

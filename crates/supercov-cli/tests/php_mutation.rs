@@ -324,6 +324,10 @@ fn a_php_pass_whose_own_step_fails_says_so() {
         assert!(stderr.contains(said), "{fault}: {stderr}");
         assert!(!stderr.contains("panicked at"), "{fault}: {stderr}");
     }
+    // A connection that breaks as it is taken up is a process that is gone.
+    let broken = ("SUPERCOV_TEST_FAULT", "php-strong-line");
+    let ran = measured.supercov_with(&pass, &[broken, one]);
+    assert!(!ran.stderr().contains("panicked at"), "{}", ran.stderr());
     // The file a mutant has of its own, put in its place and taken away.
     for fault in ["own-file.write", "own-file.restore"] {
         let fault = format!("fs.write#php-strong.{fault}");

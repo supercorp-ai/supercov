@@ -153,7 +153,7 @@ fn a_run_s_files_are_listed_with_what_is_around_each_mutant() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let write = |file: &str, text: &str| std::fs::write(root.join(file), text).unwrap();
-    let source = "<?php\n\nfunction a($b)\n{\n    if ($b) {\n        return static fn ($c) => $c + 1;\n    }\n    b(2);\n}\n";
+    let source = "<?php\n\nfunction a($b)\n{\n    if ($b) {\n        return static fn ($c) => $c + 1;\n    }\n    do {\n        b();\n    } while ($b < b());\n    b(2);\n}\n";
     write("a.php", source);
     write("calls.php", "<?php\n\na(1);\n");
     write("changed.php", "<?php\n\nfunction b() { return 1; }\n");
@@ -186,12 +186,14 @@ fn a_run_s_files_are_listed_with_what_is_around_each_mutant() {
     assert_eq!(
         around.iter().map(String::as_str).collect::<Vec<_>>(),
         [
+            "10:14 `$b < b()` in 8 `do {`, 3",
+            "11:5 `b(2);` in 11 `b(2);`, 3",
+            "11:7 `2` in 11 `b(2);`, 3",
             "5:9 `$b` in 5 `if ($b) {`, 3",
             "6:34 `$c + 1` in 6 `$c + 1`, 6",
             "6:39 `1` in 6 `$c + 1`, 6",
             "6:9 `return static fn ($c) => $c + 1;` in 6 `return static fn ($c) => $c + 1;`, 3",
-            "8:5 `b(2);` in 8 `b(2);`, 3",
-            "8:7 `2` in 8 `b(2);`, 3",
+            "9:9 `b();` in 9 `b();`, 3",
         ]
     );
 }
@@ -240,6 +242,52 @@ fn of_statement(statement: &str) -> Vec<String> {
         made.strip_suffix(" }").unwrap_or(&made).to_owned()
     });
     made.collect()
+}
+
+/// Code outside every named function, and what a property's hooks give back.
+#[test]
+fn what_a_function_is_called_and_gives_back_counts() {
+    let casts = |source: &str| {
+        let made = made(source).into_iter();
+        let made = made.filter(|made| made.starts_with("Cast"));
+        made.count()
+    };
+    let strict = "<?php declare(strict_types=1); ";
+    // In strict code a function takes no value of another type.
+    let call = "function ($b) { f((int) $b); }";
+    assert_eq!(casts(&format!("{strict} $a = {call};")), 1);
+    assert_eq!(
+        casts(&format!("{strict} function a() {{ return {call}; }}")),
+        0
+    );
+    let hook = |hint: &str, name: &str| {
+        let hook = format!("{name} {{ return (int) $b; }}");
+        casts(&format!(
+            "{strict} class A {{ public {hint} $a {{ {hook} }} }}"
+        ))
+    };
+    assert_eq!((hook("int", "get"), hook("string", "get")), (0, 1));
+    assert_eq!((hook("", "get"), hook("int", "set")), (1, 1));
+}
+
+/// Two mutants with one name at one place are told apart by a number, and a
+/// file that is gone has none.
+#[test]
+fn a_mutant_s_name_is_its_own() {
+    let nowhere = tempfile::tempdir().unwrap();
+    let classes = Classes::of(nowhere.path(), &[]);
+    let source = b"<?php function a($b) { f($b); }";
+    let twice = [0, 1].map(|_| mutants_of("a.php", source, &classes).1);
+    let twice = twice.into_iter().flatten().collect::<Vec<_>>();
+    let names = described(source, &twice).into_iter();
+    let names = names.map(|each| each.id("a.php", "M")).collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        ["a.php:1:24-1:30:M:removed", "a.php:1:24-1:30:M:removed#2"]
+    );
+    let named = BTreeMap::from([(0, "gone.php:1:1-1:2:M:removed".to_owned())]);
+    let gone = BTreeMap::from([("gone.php".to_owned(), named)]);
+    assert!(mutated(nowhere.path(), &[], &gone).is_empty());
 }
 
 /// What is made of each statement of `statements.txt`: how a mutant is written
@@ -311,13 +359,16 @@ fn composer_s_maps_lead_to_the_classes_above() {
 namespace App;
 use Lib\\{Of\\It, More, function f, const G};
 use Older\\A\\B_C as C;
+interface Again extends It, More, namespace\\Nobody\\Knows {}
 trait T { protected function theirs() {} private function none() {} abstract protected function __construct(); }
 class Above implements namespace\\Nobody\\Knows {}
-class A extends \\Mapped implements It, More, \\Old_One, C, \\Its\\Own {
+class A extends \\Mapped implements Its, It, More, \\Old_One, C, \\Its\\Own {
     use T { theirs as public ours; theirs as protected; T::theirs insteadof S; theirs as again; theirs as private own; }
     use U;
 }
+interface Its extends It {}
 final class B extends A {
+    use T {}
     public function mapped() {}
     public function lib() {}
     public function more() {}
@@ -338,6 +389,11 @@ final class B extends A {
     let (public, protected) = (Some("Public".to_owned()), Some("Protected".to_owned()));
     assert_eq!(above("\\Gone", "a"), Err(()));
     assert_eq!(above("App\\Above", "a"), Err(()));
+    let twice = ["App\\Its", "Lib\\Of\\It"].map(str::to_owned);
+    assert_eq!(
+        classes.above(&twice, "lib"),
+        Ok(Some(classes::Visibility::Public))
+    );
     assert_eq!(above("App\\A", "ours"), Err(()), "nobody has U");
     assert_eq!(above("mapped", "mapped"), Ok(public.clone()));
     assert_eq!(above("Lib\\of\\It", "lib"), Ok(public.clone()));
@@ -597,7 +653,7 @@ fn a_switch_does_what_its_mutant_would() {
     std::fs::write(written.path().join("long.php"), long(400)).unwrap();
     for (root, expected) in [
         (root.as_path(), (1819, 108)),
-        (switches.as_path(), (228, 24)),
+        (switches.as_path(), (254, 28)),
         (written.path(), (402, 401)),
     ] {
         let files = php_files(root, root);

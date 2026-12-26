@@ -7548,6 +7548,17 @@ mod tests {
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
+    /// A copy in a directory of the caller's: of nothing there is none.
+    #[test]
+    fn a_copy_into_a_directory_says_what_it_could_not_read() {
+        let project = project();
+        let to = project.join("to");
+        let asked = Asked::default();
+        assert!(copy_into(Path::new("/"), &to, asked).is_err());
+        assert!(copy_into(&project.join("gone"), &to, asked).is_err());
+        fs::remove_dir_all(&project).unwrap();
+    }
+
     /// A scan that finds sources the way Git lists them, as Tailwind's does,
     /// starting inside the copy, finds the copied sources: the store's own
     /// `*` hid every one. Git, from the project, still sees none of the store.

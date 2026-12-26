@@ -917,6 +917,15 @@ mod tests {
         );
     }
 
+    /// A test that is a file has no name but the file's.
+    #[test]
+    fn a_test_without_a_name_is_called_by_its_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = discover_php_files(directory.path(), "phpunit", false).unwrap();
+        let called = identity(&files, &[], "/copy", "", "/copy/tests/a.phpt");
+        assert_eq!(called.1, "tests/a.phpt");
+    }
+
     /// Pest runs PHPUnit's classes too, so where one test is Pest's the
     /// runner is Pest.
     #[test]
