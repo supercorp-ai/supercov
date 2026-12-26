@@ -1,8 +1,6 @@
 //! Isolated project snapshots and crash-recoverable stable build cache.
 
-#[cfg(unix)]
 use crate::ant_build::normalized;
-#[cfg(unix)]
 use crate::dependents::{Dependents, Packages};
 use crate::fault_process::Launch;
 use std::{
@@ -7930,6 +7928,45 @@ mod tests {
             let original = fs::read_to_string(tree.join("packages/helper/index.js"));
             assert_eq!(original.unwrap(), "as it was");
         }
+        lock.release().unwrap();
+    }
+
+    /// A link of a package that leads to something else in its repository leads
+    /// there from the copy too: a configuration that the packages share.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_stays_in_the_repository_is_in_the_copy_of_a_package() {
+        let tree = repository();
+        let elsewhere = repository();
+        let root = tree.join("packages/own");
+        let link = |link: &str, to: &str| {
+            std::os::unix::fs::symlink(to, tree.join("packages").join(link)).unwrap();
+        };
+        link("far", elsewhere.to_str().unwrap());
+        let shared = "../../tsconfig.base.json";
+        let absolute = tree.join("tsconfig.base.json").display().to_string();
+        let links = [
+            ("base.json", shared, shared),
+            ("absolute.json", &absolute, shared),
+            ("beside", "../other", "../other"),
+            ("gone.json", "../../gone.json", "../../gone.json"),
+            // It leads out of the repository, by itself or through another.
+            ("far.json", "../far/tsconfig.base.json", "no link"),
+            ("outside", "../../../outside", "no link"),
+        ];
+        for (name, to, _) in links {
+            link(&format!("own/{name}"), to);
+        }
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        let copy = timed(&root, &lock, &NOTHING).unwrap().workspace;
+        for (name, _, text) in links {
+            assert_eq!(text_of(&copy.join(name)), text, "{name}");
+        }
+        let read = fs::read_to_string(copy.join("absolute.json"));
+        assert_eq!(read.unwrap(), "as it was");
+        let fault = "fs.symlink#workspace.walk.link-around";
+        let copy = crate::fault::during(fault, || timed(&root, &lock, &NOTHING));
+        assert!(matches!(copy, Err(WorkspaceError::Io { .. })));
         lock.release().unwrap();
     }
 

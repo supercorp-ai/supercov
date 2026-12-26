@@ -1008,10 +1008,14 @@ mod tests {
             "node_modules/third",
         ];
         assert_eq!(of(&tree, "", &VITEST).packages, paths(&hoisted));
+        // `nested` uses it too, but nothing that the project uses needs that.
         let own = of(&tree, "packages/own", &VITEST);
-        let mut found = paths(&hoisted);
-        found.insert("packages/helper".into());
-        assert_eq!(own.packages, found);
+        let found = [
+            "node_modules/@s/fourth",
+            "node_modules/third",
+            "packages/helper",
+        ];
+        assert_eq!(own.packages, paths(&found));
         assert_eq!(own.around, paths(&["node_modules"]));
     }
 

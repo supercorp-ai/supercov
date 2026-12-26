@@ -12002,6 +12002,90 @@ fn what_a_command_writes_in_a_package_beside_the_project_is_brought_there() {
     contains_all(&said, &["../helper/ 1"]);
 }
 
+/// The packages of a repository share a configuration, which names what is in
+/// them by where it is itself: in the checkout. So does the setup file it
+/// names. Both led to the checkout's package, a second one beside the copy's,
+/// and where Vitest's tests run as in a page it refused to read the setup
+/// file: no test ran.
+#[cfg(unix)]
+#[test]
+fn a_package_is_the_same_one_from_what_its_repository_shares() {
+    let repository = linked_project(
+        "shared-setup",
+        &[
+            // Vite reads files of the whole workspace, and of no other place.
+            (
+                "package.json",
+                r#"{ "name": "all", "private": true, "workspaces": ["packages/*"] }"#,
+            ),
+            (
+                "vitest.shared.mjs",
+                "import { fileURLToPath } from 'node:url';\nimport { defineConfig } from 'vitest/config';\nconst at = (path) => fileURLToPath(new URL(path, import.meta.url));\nexport default defineConfig({\n  test: {\n    include: ['test/*.test.mjs'],\n    environment: process.env.PAGE ? at('./tools/page.mjs') : 'node',\n    setupFiles: [at('./tools/setup.mjs')],\n    alias: { money: at('./packages/money/src/money.mjs') },\n  },\n});\n",
+            ),
+            (
+                "jest.shared.cjs",
+                "const { join } = require('node:path');\nmodule.exports = {\n  testMatch: ['<rootDir>/test/*.test.cjs'],\n  setupFiles: [join(__dirname, 'tools/setup.cjs')],\n  moduleNameMapper: { '^coins$': join(__dirname, 'packages/money/src/coins.cjs') },\n};\n",
+            ),
+            // An environment that Vitest runs as a page's, without a page.
+            (
+                "tools/page.mjs",
+                "export default { name: 'page', viteEnvironment: 'client', setup: () => ({ teardown() {} }) };\n",
+            ),
+            (
+                "tools/setup.mjs",
+                "import { started } from '../packages/money/src/money.mjs';\nstarted.push('setup');\n",
+            ),
+            (
+                "tools/setup.cjs",
+                "require('../packages/money/src/coins.cjs').started.push('setup');\n",
+            ),
+            ("rules.mjs", "export const rules = [];\n"),
+            ("packages/money/package.json", r#"{ "name": "money" }"#),
+            (
+                "packages/money/vitest.config.mjs",
+                "export { default } from '../../vitest.shared.mjs';\n",
+            ),
+            (
+                "packages/money/jest.config.cjs",
+                "module.exports = require('../../jest.shared.cjs');\n",
+            ),
+            (
+                "packages/money/src/money.mjs",
+                "export const started = [];\nexport class Money {}\nexport function starts() {\n  return started.length;\n}\n",
+            ),
+            (
+                "packages/money/src/coins.cjs",
+                "exports.started = [];\nexports.Coin = class {};\nexports.starts = () => {\n  return exports.started.length;\n};\n",
+            ),
+            (
+                "packages/money/test/money.test.mjs",
+                "import { expect, test } from 'vitest';\nimport { Money } from 'money';\nimport { Money as Same, starts } from '../src/money.mjs';\nimport { rules } from '../rules.mjs';\ntest('same', () => expect(Money).toBe(Same));\ntest('started', () => expect(starts() + rules.length).toBe(1));\n",
+            ),
+            (
+                "packages/money/test/coins.test.cjs",
+                "const { Coin } = require('coins');\nconst { Coin: Same, starts } = require('../src/coins.cjs');\ntest('same', () => expect(Coin).toBe(Same));\ntest('started', () => expect(starts()).toBe(1));\n",
+            ),
+        ],
+    );
+    let project = Project {
+        root: repository.root.join("packages/money"),
+    };
+    std::os::unix::fs::symlink("../../rules.mjs", project.root.join("rules.mjs")).unwrap();
+    repository.commit("rules");
+    for (command, page, line) in [
+        ("vitest run", "", "src/money.mjs:4"),
+        ("vitest run", "1", "src/money.mjs:4"),
+        ("jest", "", "src/coins.cjs:4"),
+    ] {
+        let mut args = vec!["--", "npx"];
+        args.extend(command.split(' '));
+        let ran = project.supercov_with(&args, &[("PAGE", page)]);
+        assert_eq!(ran.code(), 0, "{command}: {}{}", ran.stdout(), ran.stderr());
+        let line = project.supercov(&["runs", "latest", "line", line]);
+        contains_all(&line.succeeds(), &["started ["]);
+    }
+}
+
 /// A run in one package of a repository has the rest of that around its copy,
 /// and a tool that judges the package finds it there too: the configuration
 /// they share.
