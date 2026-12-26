@@ -7,9 +7,10 @@
 //          a release, from its verified set of archives
 //        node scripts/jvm-release.mjs --binary target/debug/supercov
 //          for the tests: this machine's platform alone. Its archive is packed
-//          as a release's is and left in packaging/jvm/build/release.
+//          as a release's is, without symbols, and left in
+//          packaging/jvm/build/release.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,6 +40,9 @@ function packed(binary, directory) {
   try {
     const node = (...args) => execFileSync(process.execPath, args, { cwd: repository, encoding: "utf8" });
     const root = node("scripts/package-native.mjs", "--target", rustTarget, "--binary", binary, "--out", scratch).trim();
+    // A debug build holds hundreds of megabytes of symbols, which would be
+    // packed and unpacked for nothing. Windows keeps them in a file beside it.
+    if (process.platform !== "win32") spawnSync("strip", [resolve(root, "bin/supercov")]);
     rmSync(directory, { recursive: true, force: true });
     mkdirSync(directory, { recursive: true });
     // npm is a batch file on Windows, which only a shell starts.
