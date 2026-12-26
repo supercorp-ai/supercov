@@ -155,6 +155,9 @@ class MavenIT {
         // Without what CI says of its own run: the branch a pull request
         // merges into is not one of these projects'.
         builder.environment().keySet().removeIf(name -> name.startsWith("GITHUB_") || name.startsWith("SUPERCOV_"));
+        // What it says, the tests' build is told by it too, and not by its
+        // command. GitHub's setup-java has it say -ntp.
+        builder.environment().merge("MAVEN_ARGS", "-Dsaid=1 -ntp", (given, more) -> given + " " + more);
         Process process = builder.start();
         process.getOutputStream().close();
         ByteArrayOutputStream output = new ByteArrayOutputStream();

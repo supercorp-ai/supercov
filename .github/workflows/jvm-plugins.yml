@@ -72,7 +72,7 @@ jobs:
       - if: matrix.what == 'tests'
         name: The Maven plugin's tests
         working-directory: packaging/jvm/maven-plugin
-        run: ./mvnw -B -ntp install
+        run: ./mvnw${{ runner.os == 'Windows' && '.cmd' || '' }} -B -ntp install
       # What a release publishes on the two registries: made, signed with a
       # key of this job's own, and not uploaded. Once is enough.
       - if: matrix.what == 'tests' && runner.os == 'Linux'
@@ -90,7 +90,7 @@ jobs:
         name: Build the plugins
         run: |
           (cd packaging/jvm/gradle-plugin && ./gradlew publishAllPublicationsToTestRepository)
-          (cd packaging/jvm/maven-plugin && ./mvnw -B -ntp install -DskipTests -DskipITs)
+          (cd packaging/jvm/maven-plugin && ./mvnw${{ runner.os == 'Windows' && '.cmd' || '' }} -B -ntp install -DskipTests -DskipITs)
       - if: matrix.what == 'proof'
         run: node scripts/jvm-plugins-proof.mjs
       # A failure here ends this commit's other runs too: no waiting on them.

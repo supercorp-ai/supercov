@@ -158,15 +158,18 @@ abstract class SupercovMojo extends AbstractMojo {
 
     /**
      * The words of Maven's command line, as the JVM keeps them, but for those
-     * of MAVEN_ARGS: the build started here has these again, as it has what
-     * the project's and Maven's own files say. None where Maven is not a
-     * process of its own, as under its daemon.
+     * of MAVEN_ARGS, which Maven puts first since 3.9: the build started here
+     * has these again, as it has what the project's and Maven's own files say.
+     * None where Maven is not a process of its own, as under its daemon.
      */
     private static List<String> typed() {
         String line = System.getProperty("sun.java.command", "");
         boolean own = line.contains("classworlds") || line.contains("MavenWrapperMain");
         List<String> typed = new ArrayList<>(own ? Arrays.asList(line.split(" ")) : Collections.<String>emptyList());
-        typed.removeAll(Words.of(Objects.toString(System.getenv("MAVEN_ARGS"), "")));
+        List<String> first = Words.of(Objects.toString(System.getenv("MAVEN_ARGS"), ""));
+        if (typed.size() > first.size() && typed.subList(1, first.size() + 1).equals(first)) {
+            typed.subList(1, first.size() + 1).clear();
+        }
         return typed;
     }
 

@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.gradle.testkit.runner.BuildResult;
 import org.gradle.testkit.runner.GradleRunner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -176,11 +177,16 @@ class GradleTest {
     }
 
     private String succeeds(String... arguments) {
-        return runner(arguments).build().getOutput().replace("\r\n", "\n");
+        return said(runner(arguments).build());
     }
 
     private String fails(String... arguments) {
-        return runner(arguments).buildAndFail().getOutput().replace("\r\n", "\n");
+        return said(runner(arguments).buildAndFail());
+    }
+
+    /** The same on every system: on Windows the test kit gives each build one option more. */
+    private static String said(BuildResult result) {
+        return result.getOutput().replace("\r\n", "\n").replace(" -Dorg.gradle.vfs.watch=false", "");
     }
 
     private GradleRunner runner(String... arguments) {
