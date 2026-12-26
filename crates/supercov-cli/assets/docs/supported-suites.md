@@ -895,6 +895,11 @@ leaving any task the build already put on the platform or on TestNG as it was.
 Tests that use Kotlin's own annotations alone (`kotlin.test`) are JUnit 4 tests
 too, until your build calls `useJUnitPlatform()`, and are measured the same way.
 
+Kotlin 1.4 or newer is needed: the copy holds a little Kotlin of Supercov's own
+that 1.3 does not compile. A JUnit 4 test that names the exact exception
+Mockito throws for wrong arguments may fail in the copy, since Mockito throws
+another one where JUnit's platform is on the classpath.
+
 A Kotlin Multiplatform module is measured in its JVM target: `src/jvmMain` and
 `src/jvmTest` as another module's `main` and `test`. The code its targets share,
 `src/commonMain`, is measured where the command builds it for the JVM alone:

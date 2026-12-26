@@ -789,8 +789,8 @@ public final class Supercov {
     if (!on(file, index)) {
       return value;
     }
-    type.cast(value);
-    return null;
+    // What the cast returns is used: Error Prone refuses one that is not.
+    return type.cast(value) == null ? value : null;
   }
 
   /** Evaluates a choice made as a statement. */

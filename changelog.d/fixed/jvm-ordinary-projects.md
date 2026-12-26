@@ -14,6 +14,16 @@
     build's Java would ("Inconsistent JVM Target Compatibility").
   - Maven modules whose parent has a parent of its own, and JUnit dependencies
     declared on one line in a Gradle script.
+  - Kotlin loops whose body is one statement on the next line (`for (x in xs)`
+    without braces): the copy ran the statement once, after the loop.
+  - A `pom.xml` that names its source directory (`src/main/kotlin`, as Kotlin's
+    own template does), builds that run Error Prone on every source, Kotlin
+    modules that set an older target for Java alone, `mockito-junit-jupiter`
+    taken for JUnit's version, and a linter's test texts taken for TestNG tests.
+  - Files left out because they could not be read: Java's `T @NonNull ... x`,
+    and in Kotlin `override`, `internal`, `inline`, `public` and `private` as
+    names, `[]`, `as String?` before a comment, a comma after what `catch`
+    names, and a class that delegates (`class A(b: B) : B by b {`).
   - `supercov mutants`: values returned to a written type (`fun size(): Long =
     5`), functions that never return, divisions, `return` before a comment or a
     parenthesis, and assignments in a lambda.
