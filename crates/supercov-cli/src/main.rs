@@ -2589,7 +2589,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
             ecosystem.language, ecosystem.evidence, ecosystem.language
         );
         eprintln!(
-            "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, and Kotlin test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
+            "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, and PHP test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
             ecosystem.language
         );
         return ExitCode::from(2);
@@ -2602,7 +2602,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                     ecosystem.language, ecosystem.evidence, ecosystem.language
                 );
                 eprintln!(
-                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, and Kotlin test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
+                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, and PHP test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
                     ecosystem.language
                 );
             }
@@ -2611,7 +2611,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                     "[supercov] Supercov could not recognize this project's language or test framework: no supported test files or manifests were found, and the command does not launch a runner Supercov knows."
                 );
                 eprintln!(
-                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, and Kotlin test runs. Alternatively, Supercov may simply not support your test suite yet — if so, please open an issue or PR: https://github.com/supercorp-ai/supercov"
+                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, and PHP test runs. Alternatively, Supercov may simply not support your test suite yet — if so, please open an issue or PR: https://github.com/supercorp-ai/supercov"
                 );
             }
         }
@@ -2813,6 +2813,37 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                     result.interpreters,
                     result.ruby_versions.join(", ")
                 );
+                print_run_timings(&result.metadata, command_ms());
+                process_exit_code(result.exit_code)
+            }
+            Err(error) => {
+                eprintln!("[supercov] {error}");
+                could_not_measure(&error)
+            }
+        };
+    }
+    if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::Php] {
+        let request = supercov_engine::php_run::DirectPhpRunRequest {
+            root: root.clone(),
+            command,
+            run_id,
+            started_at,
+        };
+        let mut diagnostics = supercov_engine::fault::diagnostics();
+        let result = supercov_engine::php_run::run_direct_php(&request, &mut diagnostics);
+        finish_trash_sweep(&root);
+        return match result {
+            Ok(result) => {
+                published(&result.run_directory);
+                eprintln!(
+                    "[supercov] PHP coverage: {} test(s) across {} source file(s)",
+                    result.tests, result.source_files
+                );
+                if result.tests == 0 {
+                    eprintln!(
+                        "[supercov] no test could be told apart, so what the command reached counts for the run as a whole; Supercov is told of each test by PHPUnit 10.1 and later, by PHPUnit 9 and earlier where Composer installed it, and by Pest"
+                    );
+                }
                 print_run_timings(&result.metadata, command_ms());
                 process_exit_code(result.exit_code)
             }
@@ -3024,6 +3055,7 @@ enum Frontend {
     Python,
     Go,
     Jvm,
+    Php,
     JavaScript,
 }
 
@@ -3043,6 +3075,7 @@ fn frontend_of(instrumenter_version: &str) -> Frontend {
         ("supercov-python-", Frontend::Python),
         ("supercov-go-", Frontend::Go),
         ("supercov-jvm-", Frontend::Jvm),
+        ("supercov-php-", Frontend::Php),
     ] {
         if instrumenter_version.starts_with(prefix) {
             return frontend;
@@ -3112,6 +3145,7 @@ fn current_integrity_for_run(
         }
         Frontend::Go => supercov_engine::go_run::current_go_integrity(root, command, roots).ok(),
         Frontend::Jvm => supercov_engine::jvm_run::current_jvm_integrity(root, command, roots).ok(),
+        Frontend::Php => supercov_engine::php_run::current_php_integrity(root, command, roots).ok(),
         Frontend::JavaScript => current_javascript_integrity(root, command, roots),
     }
 }
@@ -4592,6 +4626,7 @@ mod tests {
             ("supercov-python-python-owned-v1", Frontend::Python),
             ("supercov-go-go-owned-v1", Frontend::Go),
             ("supercov-jvm-jvm-owned-v1", Frontend::Jvm),
+            ("supercov-php-php-owned-v1", Frontend::Php),
             ("javascript-v1", Frontend::JavaScript),
         ] {
             assert_eq!(frontend_of(version), expected, "{version}");

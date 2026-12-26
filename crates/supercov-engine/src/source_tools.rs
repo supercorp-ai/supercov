@@ -46,13 +46,18 @@ pub const SOURCE_TOOLS: &[&str] = &["biome", "cspell", "dprint", "knip", "oxlint
 
 /// The names a launcher is written for.
 pub fn source_tools() -> BTreeSet<String> {
-    source_tools_naming(std::env::var_os(SOURCE_TOOLS_VARIABLE))
+    tools_and_those_named(SOURCE_TOOLS)
 }
 
-/// [`SOURCE_TOOLS`] and the names in `named`, the value of
-/// [`SOURCE_TOOLS_VARIABLE`]. A name with a path in it names no tool.
-fn source_tools_naming(named: Option<OsString>) -> BTreeSet<String> {
-    let mut tools = SOURCE_TOOLS
+/// `tools`, and those that somebody named beside them.
+pub(crate) fn tools_and_those_named(tools: &[&str]) -> BTreeSet<String> {
+    source_tools_naming(tools, std::env::var_os(SOURCE_TOOLS_VARIABLE))
+}
+
+/// `tools` and the names in `named`, the value of [`SOURCE_TOOLS_VARIABLE`].
+/// A name with a path in it names no tool.
+fn source_tools_naming(tools: &[&str], named: Option<OsString>) -> BTreeSet<String> {
+    let mut tools = tools
         .iter()
         .map(|tool| (*tool).to_owned())
         .collect::<BTreeSet<_>>();
@@ -1338,11 +1343,15 @@ mod tests {
 
     #[test]
     fn tools_named_by_the_variable_are_judges_too() {
-        let tools = source_tools_naming(Some(OsString::from("eslint, ,../bin/x,a\\b,stylelint")));
+        let named = OsString::from("eslint, ,../bin/x,a\\b,stylelint");
+        let tools = source_tools_naming(SOURCE_TOOLS, Some(named));
         assert!(tools.contains("eslint") && tools.contains("stylelint"));
         assert!(tools.contains("biome"));
         assert_eq!(tools.len(), SOURCE_TOOLS.len() + 2, "{tools:?}");
-        assert_eq!(source_tools_naming(None).len(), SOURCE_TOOLS.len());
+        assert_eq!(
+            source_tools_naming(SOURCE_TOOLS, None).len(),
+            SOURCE_TOOLS.len()
+        );
     }
 
     #[test]

@@ -97,6 +97,18 @@ impl FrontendIntegrityInputs {
         }
     }
 
+    pub fn embedded_php() -> Self {
+        Self {
+            language: "php".into(),
+            version: "php-owned-v1".into(),
+            root: PathBuf::from("."),
+            instrumenter_files: Vec::new(),
+            execution_files: Vec::new(),
+            engine_instrumenter_sha256: env!("SUPERCOV_PHP_FRONTEND_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
+        }
+    }
+
     pub fn embedded_ruby() -> Self {
         Self {
             language: "ruby".into(),
@@ -662,6 +674,8 @@ const TRACKED_MANIFESTS: &[&str] = &[
     "Pipfile.lock",
     "bun.lock",
     "bun.lockb",
+    "composer.json",
+    "composer.lock",
     "npm-shrinkwrap.json",
     "package-lock.json",
     "package.json",

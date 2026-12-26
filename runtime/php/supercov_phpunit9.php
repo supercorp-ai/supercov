@@ -1,0 +1,91 @@
+<?php
+
+// Tells Supercov of each test PHPUnit 9 and before run, by the listener its
+// `TestResult` in the copy asks for (`PHPUnit_Supercov::listen`).
+
+declare(strict_types=1);
+
+use PHPUnit\Framework\AssertionFailedError;
+use PHPUnit\Framework\Test;
+use PHPUnit\Framework\TestCase;
+use PHPUnit\Framework\TestListener;
+use PHPUnit\Framework\TestSuite;
+use PHPUnit\Framework\Warning;
+
+final class PHPUnit_SupercovListener implements TestListener
+{
+    public function startTestSuite(TestSuite $suite): void
+    {
+        if (class_exists($suite->getName(), false)) {
+            PHPUnit_Supercov::enterClass($suite->getName(), self::file($suite->getName()));
+        }
+    }
+
+    public function endTestSuite(TestSuite $suite): void
+    {
+        if (class_exists($suite->getName(), false)) {
+            PHPUnit_Supercov::leaveClass();
+        }
+    }
+
+    public function startTest(Test $test): void
+    {
+        $class = get_class($test);
+        if (!$test instanceof TestCase) {
+            // A `.phpt` file, named by where it is.
+            PHPUnit_Supercov::begin('', (string) $test->getName());
+        } elseif (strncmp($class, 'PHPUnit\\', 8) === 0) {
+            // It stands for a test that cannot be made, and says for which.
+            PHPUnit_Supercov::begin($test->toString(), '');
+        } elseif (method_exists($class, 'getPrintableTestCaseName')) {
+            // Pest: a class it made up, for a file and descriptions somebody wrote.
+            $name = $class::getPrintableTestCaseName() . '::' . $test->getName();
+            PHPUnit_Supercov::begin($name, self::file($class), 'p');
+        } else {
+            PHPUnit_Supercov::begin($class . '::' . $test->getName(), self::file($class));
+        }
+    }
+
+    public function endTest(Test $test, float $time): void
+    {
+        PHPUnit_Supercov::finish($time);
+    }
+
+    public function addError(Test $test, Throwable $t, float $time): void
+    {
+        PHPUnit_Supercov::ended('failed');
+    }
+
+    public function addFailure(Test $test, AssertionFailedError $e, float $time): void
+    {
+        PHPUnit_Supercov::ended('failed');
+    }
+
+    public function addSkippedTest(Test $test, Throwable $t, float $time): void
+    {
+        PHPUnit_Supercov::ended('skipped');
+    }
+
+    public function addIncompleteTest(Test $test, Throwable $t, float $time): void
+    {
+        PHPUnit_Supercov::ended('skipped');
+    }
+
+    public function addWarning(Test $test, Warning $e, float $time): void
+    {
+    }
+
+    public function addRiskyTest(Test $test, Throwable $t, float $time): void
+    {
+    }
+
+    private static function file(string $class): string
+    {
+        if (property_exists($class, '__filename')) {
+            return Closure::bind(static function (): string {
+                return self::$__filename;
+            }, null, $class)();
+        }
+        return (string) (new ReflectionClass($class))->getFileName();
+    }
+}
