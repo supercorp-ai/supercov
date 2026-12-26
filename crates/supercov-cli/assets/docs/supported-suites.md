@@ -1042,6 +1042,9 @@ What counts as source is the Dart in the `lib`, `bin` and `web` of each
 package. Generated files are left out: those named as generators name them
 (`.g.dart`, `.freezed.dart` and others), those that say so at their top, and
 what `flutter gen-l10n` writes.
+A package inside yours counts too when it has tests, when another package
+depends on it by its path, or when yours is a workspace; to measure less, name
+what you want in `SUPERCOV_SOURCE_ROOTS`.
 
 Every statement, function, branch and decision is measured: `if` and loops,
 also in a list, `?:`, `??`, `??=` and `?.`, each `case` and its `when`, each

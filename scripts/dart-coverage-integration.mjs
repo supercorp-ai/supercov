@@ -39,7 +39,7 @@ const GAPS = {
     '69 branch _ when month.isNegative',
     '72 branch true',
   ],
-  'lib/src/totals.dart': ['5 branch zero', '11 branch true', '12 statement total -= 100;', '14 branch true'],
+  'lib/src/totals.dart': ['5 branch zero iterations', '11 branch true', '12 statement total -= 100;', '14 branch true'],
 };
 const FLUTTER_GAPS = {
   'lib/counter.dart': [
@@ -47,8 +47,11 @@ const FLUTTER_GAPS = {
     '21 branch null, the rest skipped',
     '36 branch true',
     '36 mcdc TT -> T',
-    '38 function',
-    '38 function',
+    '36 mcdc TF -> F and TT -> T',
+    '38 function () => setState(() => _count = 0)',
+    '38 function () => _count = 0',
+    '38 statement setState(() => _count = 0)',
+    '38 statement _count = 0',
   ],
 };
 
@@ -202,14 +205,14 @@ function dart() {
 
 function flutter() {
   const project = installed('flutter');
-  const before = listed(project);
   const plain = run('flutter', ['test'], project);
   assert.equal(plain.status, 0, `${plain.stdout}\n${plain.stderr}`);
+  const before = listed(project);
   for (const command of [['flutter', 'test'], ['flutter', 'test', '--coverage']]) {
     const told = measured(project, command);
     assert.match(told.stderr, /\[supercov\] Dart coverage: 3 test\(s\) across 2 source file\(s\)/u, told.stderr);
     assertCoverage(project, { totals: [10, 12, 7, 10, 0, 2], tests: 3, gaps: FLUTTER_GAPS, runner: 'flutter-test' });
-    assert.deepEqual(testsOf(project, 'lib/counter.dart:32'), ['says when it is full']);
+    assert.deepEqual(testsOf(project, 'lib/counter.dart:17'), ['counts', 'says when it is full']);
     assert.deepEqual(testsOf(project, 'lib/main.dart:12'), ['counts']);
   }
   const report = resolve(project, 'coverage/lcov.info');

@@ -45,7 +45,7 @@ num grown(num? x, int y) { x ??= y; x += x > 1 ? 1 : 0.5; return x; }
 int stepped(List<int?> of) {
   var n = 1;
   n += of[0] ??= 4;
-  n = n * (of[1] ??= 5) - (of[0] ?? 0);
+  n = n * (of[1] ??= 5) - (of.last ?? 0);
   return n;
 }
 

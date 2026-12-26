@@ -53,7 +53,7 @@ Future<void> main() async {
   say('mapped', [mapped(null, twice: false), mapped(2, twice: true), mapped(null, twice: true)]);
   final cache = Cache();
   say('cache', [cache.of('a', () => 1), cache.of('a', () => 2), cache.once(5), Cache().once(5), cache.fill(3).kept, Cache().fill(null).last]);
-  say('filled', [filled(null, 1), filled(2, 1), grown(null, 1), grown(2, 1), stepped([null, null]), stepped([1, 2])]);
+  say('filled', [filled(null, 1), filled(2, 1), grown(null, 1), grown(2, 1), stepped([null, null]), stepped([1, 2, null])]);
   for (final a in both_) for (final b in both_) for (final c in both_) say('decided', decided(a, b, c));
   say('both', [for (final a in both_) for (final b in both_) for (final c in both_) for (final d in both_) '${both(a, b, c, d)} ${narrowed(a, b, c, d)}']);
   say('nested', [nested([1, 2, 3], true), nested([1, 2], false), nested([3], true), nested([], true)]);
@@ -66,7 +66,7 @@ Future<void> main() async {
   Node node(int size) => switch (size) { 1 => Node(1), 2 => Node(1, Node(2)), 3 => Node(1, Node(2, Node(3))..tags = [4]), _ => Node(1, Node(2, Node(3)..tags = [7])..tags = [4, 9])..tags = [5] };
   say('chained', [chained(null), chained(node(1)), chained(node(3)), chained(node(4)), chained(Node(1))]);
   say('no tags', [refused(() => chained(node(2)))]);
-  say('changed', [changed(null, 1), changed(node(1), null), changed(node(2), 4), changed(node(4), null), changed(Node(1), null)]);
+  say('changed', [changed(null, 1), changed(node(1), null), changed(node(2), 4), changed(node(4), null), changed(Node(1), null), changed(node(4), 7)]);
   say('again', [again(null), again(node(1)), again(node(2))]);
   say('leaf', [Leaf(2)(3), (Leaf(2)..next = node(1))(3), (node(4)..[0] = 6)[0]]);
 
