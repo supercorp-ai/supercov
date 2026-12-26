@@ -1,70 +1,75 @@
 name: Windows probe
 
-# Throwaway probe on a scratch branch: Supercov built from this branch, started
-# from inside a Gradle task on Windows.
+# The Gradle and Maven plugins (packaging/jvm) on each system a build may run
+# on: their own tests, then public projects measured through the plugin and by
+# the command itself, `supercov -- ./gradlew test` or `supercov -- mvn test`,
+# which must say the same (scripts/jvm-plugins-proof.mjs). For a pull request
+# that changes them; what else could break them is a change to the CLI, and
+# main runs their own tests beside its own (compatibility.yml, the JVM jobs).
+
 on:
   workflow_dispatch:
-    inputs:
-      architectures:
-        required: false
-        type: string
-        default: x64
+  pull_request:
+    paths:
+      - packaging/jvm/**
+      # A release changes nothing in it but the version.
+      - "!packaging/jvm/maven-plugin/pom.xml"
+      - scripts/jvm-release.mjs
+      - scripts/jvm-plugins-proof.mjs
+      - .github/workflows/jvm-plugins.yml
 
 permissions:
   contents: read
+  # The stop-on-failure step cancels this commit's runs.
+  actions: write
+
+concurrency:
+  group: jvm-plugins-${{ github.ref }}
+  cancel-in-progress: true
+
+# A cache whose download stalls is given up after three minutes a segment, and
+# the job goes on without it: a cache only saves time.
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
 
 jobs:
-  nested:
-    name: nested ${{ matrix.os }}
+  prove:
+    name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      # Maven Central through a mirror that limits no runner, more retries, and
+      # what main's JVM jobs fetched. Nothing is saved: the projects' own
+      # libraries would crowd that cache.
+      - uses: ./.github/actions/jvm-dependencies
+        with:
+          step: restore
+          java-version: 17
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci
           save-if: false
-      - run: time cargo build --locked -p supercov
-      - name: Gradle, several modules
-        if: ${{ !cancelled() }}
-        run: |
-          export JAVA_HOME="$JAVA_HOME_17_X64" PATH="$JAVA_HOME_17_X64/bin:$PATH"
-          BINARY=$(cygpath -m "$PWD/target/debug/supercov.exe")
-          cd "$RUNNER_TEMP"
-          git -c core.autocrlf=false clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet.git
-          cd kotlinpoet
-          cat >> build.gradle.kts <<KTS
-
-          abstract class Nested @javax.inject.Inject constructor(private val exec: org.gradle.process.ExecOperations) : DefaultTask() {
-            @TaskAction
-            fun run() {
-              val result = exec.exec {
-                commandLine("$BINARY", "--", "./gradlew", ":kotlinpoet:test", ":interop:javapoet:test")
-                isIgnoreExitValue = true
-              }
-              println("NESTED EXIT " + result.exitValue)
-            }
-          }
-          tasks.register<Nested>("nested")
-          KTS
-          for round in first second; do
-            echo "::group::$round"
-            time ./gradlew nested || echo "FAILED $?"
-            echo "::endgroup::"
-          done
-          "$BINARY" runs latest || true
-          "$BINARY" -- ./gradlew :kotlinpoet:test :interop:javapoet:test > /dev/null 2>&1; echo "PLAIN EXIT $?"
-          "$BINARY" runs latest || true
-          echo "::group::supercov test, as it finds the command itself"
-          mkdir -p "$RUNNER_TEMP/found/src/test/java" && cd "$RUNNER_TEMP/found" && cp ../kotlinpoet/gradlew* . && cp -r ../kotlinpoet/gradle .
-          echo 'plugins { java }' > build.gradle.kts; echo 'rootProject.name = "found"' > settings.gradle.kts
-          "$BINARY" test --plan; "$BINARY" test || echo "FOUND EXIT $?"
-          echo "::endgroup::"
+      - run: cargo build -p supercov
+      - run: node scripts/jvm-release.mjs --binary target/debug/supercov
+      - name: The Gradle plugin's tests
+        working-directory: packaging/jvm/gradle-plugin
+        run: ./gradlew build
+      - name: The Maven plugin's tests
+        working-directory: packaging/jvm/maven-plugin
+        run: ./mvnw -B -ntp install
+      - run: node scripts/jvm-plugins-proof.mjs
+      # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
