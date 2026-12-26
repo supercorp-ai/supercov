@@ -29,7 +29,8 @@ use serde::Serialize;
 use crate::{
     evidence_archive::EvidenceArchiveEntry,
     js_instrumenter::{
-        CandidateError, CandidateLimitation, CandidateOutput, instrument_with_import_policy,
+        CandidateError, CandidateLimitation, CandidateOutput, INLINE_MAP,
+        instrument_with_import_policy,
     },
     js_kept::{Asked, Kept, Made, Making, Part},
     project_discovery::CoverageProject,
@@ -53,6 +54,10 @@ const RUNTIME_DIRECTORY: &str = ".supercov/node_modules";
 /// walk into.
 const AUTHORED_DIRECTORY: &str = ".supercov/node_modules/.authored";
 const AUTHORED_LIST: &str = ".supercov/node_modules/authored-sources.json";
+/// Of each file of that list how many bytes of its copy are code, and how many
+/// it has with its map: a process that needs no map reads only the code
+/// (moduleHooks.cjs).
+const AUTHORED_SIZES: &str = ".supercov/node_modules/authored-sizes.json";
 const CHANGED_DIRECTORY: &str = ".supercov/node_modules/.changed";
 /// Where each copy's layout is kept (`inline_instrumentation_map`), apart
 /// from the copy: the copy's own map is read by every tool that loads it, the
@@ -574,16 +579,19 @@ fn inline_instrumentation_map(
     let payload = serde_json::to_string(&map).expect("a JSON value serializes");
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
-    Some((
-        format!("{code}\n//# sourceMappingURL=data:application/json;base64,{encoded}\n"),
-        layout,
-    ))
+    Some((format!("{code}{INLINE_MAP}{encoded}\n"), layout))
 }
 
 /// The files a Node process may load of Supercov, as one script whose code
 /// V8 gives and takes back (`v8CoverageHook.cjs`): an object of functions by
 /// name, each what Node makes of a CommonJS file.
 const OWN_SCRIPT: &str = "own.cjs";
+/// The global names those files read most, which are parameters of the script:
+/// V8 looks a global name up anew wherever one is read, until the function
+/// that reads it has run some times, and most of theirs run a few times in a
+/// process.
+const OWN_SCRIPT_GLOBALS: &str = "Array, Boolean, Buffer, Error, JSON, Map, Math, Number, Object, \
+     Proxy, Reflect, Set, String, Symbol, WeakMap, globalThis, process";
 /// CommonJS files that are loaded some other way: by Node, by an instrumented
 /// file, by Jest in its own module system, on their own for V8's coverage, or
 /// as a program.
@@ -598,7 +606,16 @@ const NOT_IN_OWN_SCRIPT: &[&str] = &[
 ];
 
 fn own_script(collector_id: &str) -> String {
-    let parts = RUNTIME_FILES
+    // One build of Supercov has one such text: its own digest stands for it.
+    format!(
+        "/*{} {collector_id}*/ (({OWN_SCRIPT_GLOBALS}) => ({{\n{}}}))({OWN_SCRIPT_GLOBALS})\n",
+        env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
+        without_comments(&own_functions())
+    )
+}
+
+fn own_functions() -> String {
+    RUNTIME_FILES
         .iter()
         .filter(|(name, _)| {
             (name.ends_with(".cjs") || *name == "runtime.mjs") && !NOT_IN_OWN_SCRIPT.contains(name)
@@ -608,8 +625,8 @@ fn own_script(collector_id: &str) -> String {
             // `part` (processStart.cjs) makes of it, but for its collector,
             // which differs between runs of one text.
             let body = match text.rsplit_once("\nexport {") {
-                Some((body, exports)) => Cow::Owned(format!(
-                    "\"use strict\";{}\nmodule.exports = {{{exports}",
+                Some((body, _)) => Cow::Owned(format!(
+                    "\"use strict\";{}\nmodule.exports = directRuntimeApi;",
                     body.replacen(
                         &format!("\"{RUNTIME_INSTANCE_MARKER}\""),
                         "module.instance",
@@ -622,12 +639,26 @@ fn own_script(collector_id: &str) -> String {
                 "\"./{name}\": function (exports, require, module, __filename, __dirname) {{ {body}\n}},\n"
             )
         })
-        .collect::<String>();
-    // One build of Supercov has one such text: its own digest stands for it.
-    format!(
-        "/*{} {collector_id}*/ ({{\n{parts}}})\n",
-        env!("SUPERCOV_ENGINE_SOURCE_SHA256")
-    )
+        .collect()
+}
+
+/// `script` without its lines of comments and the indentation of the rest,
+/// two fifths of what each process of a run would read of ours. What a
+/// template literal has on lines of its own is its text.
+fn without_comments(script: &str) -> String {
+    let (mut comment, mut literal) = (false, false);
+    let mut code = String::with_capacity(script.len());
+    for line in script.split_inclusive('\n') {
+        let text = if literal { line } else { line.trim_start() };
+        if !literal && (comment || text.starts_with("/*")) {
+            comment = !text.contains("*/");
+        } else if literal || !(text.is_empty() || text.starts_with("//")) {
+            code.push_str(text);
+            let marks = text.matches('`').count() - text.matches("\\`").count();
+            literal ^= marks % 2 == 1;
+        }
+    }
+    code
 }
 
 /// The runtime of the run whose collector `collector_id` names.
@@ -2446,10 +2477,13 @@ impl MadeFrontend<'_> {
             .collect::<BTreeMap<_, _>>();
         let names = rewritten.keys().cloned().collect::<Vec<_>>();
         let list = serde_json::to_vec(&names).expect("plain data serializes");
+        let sizes = rewritten.values().flat_map(|made| made.sizes());
+        let sizes = serde_json::to_vec(&sizes.collect::<Vec<_>>()).expect("plain data serializes");
         let typescript = typescript_list(placed.iter().map(|placed| placed.file));
         let (_, strong) = crate::js_instrumenter::probe_options();
         let mut own: Vec<(String, Cow<[u8]>)> = vec![
             (AUTHORED_LIST.into(), list.into()),
+            (AUTHORED_SIZES.into(), sizes.into()),
             (
                 PLAYWRIGHT_CONFIG.into(),
                 playwright_config(workspace, self.project)
@@ -2817,6 +2851,14 @@ mod tests {
                 "test/example.test.mjs",
             ]
         );
+        // A process reads the code of each without the map after it.
+        let sizes = fs::read(workspace.join(AUTHORED_SIZES)).unwrap();
+        let sizes: Vec<usize> = serde_json::from_slice(&sizes).unwrap();
+        let written = rewritten_files(&workspace).into_iter().flat_map(|file| {
+            let copy = fs::read_to_string(workspace.join(file)).unwrap();
+            [copy.find(INLINE_MAP).unwrap(), copy.len()]
+        });
+        assert_eq!(sizes, written.collect::<Vec<_>>());
         assert_eq!(
             fs::read(workspace.join("test/latin.test.mjs")).unwrap(),
             latin
@@ -2945,6 +2987,7 @@ mod tests {
             [
                 ".supercov/node_modules/.authored/src/example.mjs",
                 ".supercov/node_modules/.layout/src/example.mjs.json",
+                ".supercov/node_modules/authored-sizes.json",
                 "src/example.mjs",
             ]
         );
@@ -4308,6 +4351,28 @@ for (const x of [1]) { break; }\n";
                 || (name.ends_with(".cjs") && !NOT_IN_OWN_SCRIPT.contains(name));
             assert_eq!(there, wanted, "{name}");
         }
+        // What is left out of it is comments and spacing, which is a third
+        // and more, and a process reads each of its bytes as a character.
+        let printed = |functions: &str| {
+            let script = format!("({{{functions}}})");
+            let allocator = oxc_allocator::Allocator::default();
+            let parsed =
+                oxc_parser::Parser::new(&allocator, &script, oxc_span::SourceType::cjs()).parse();
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            oxc_codegen::Codegen::new()
+                .with_options(oxc_codegen::CodegenOptions::minify())
+                .build(&parsed.program)
+                .code
+        };
+        let functions = own_functions();
+        let small = without_comments(&functions);
+        assert!(printed(&small) == printed(&functions));
+        assert!(small.len() < functions.len() * 2 / 3 && script.is_ascii());
+        assert_eq!(
+            without_comments("/* a\n * b */\n\n  // c\n  let d = `\n  // e\n`;\n"),
+            "let d = `\n  // e\n`;\n"
+        );
+        assert_eq!(without_comments(""), "");
     }
 
     /// The collector's id replaces the runtime's marker in either quote;

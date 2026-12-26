@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
+import { recordedTestId } from "../../runtime/javascript/runnerEvidence.cjs";
 
 const bun = process.env.BUN_BINARY ?? "bun";
 const available = spawnSync(bun, ["--version"], { encoding: "utf8" }).status === 0;
@@ -32,7 +33,7 @@ test("Bun proxied registration keeps each source file, including call/apply/bind
       JSON.parse(readFileSync(join(evidence, name, "mcdc.json"), "utf8")));
     assert.equal(records.length, modes.length);
     assert.deepEqual(records.map(record => record.testFile).sort(), [...files].sort());
-    assert.equal(new Set(records.map(record => record.testId)).size, modes.length,
+    assert.equal(new Set(records.map(recordedTestId)).size, modes.length,
       "same-title registrations in different files must not share an identity");
   } finally {
     rmSync(directory, { recursive: true, force: true });

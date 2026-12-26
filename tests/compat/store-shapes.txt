@@ -459,7 +459,7 @@ type GitIntegrity, written and read = closed {
 }
 
 type InlineAttempt, read = closed {
-  scope: ExecutionScope
+  scope?: ExecutionScope | null
   log?: ProbeLog
   blocks?: [ServerBlock]
 }
@@ -598,6 +598,16 @@ type MutantsFile, read = closed {
   testsWithoutValues?: [string]
 }
 
+type OwnScope, read = closed {
+  version: uint
+  runId: string
+  workerId: string
+  testId?: string | null
+  testKey: string
+  retry: uint
+  attemptId: string
+}
+
 type PersistedCoverageModel, written and read = closed {
   schemaVersion: uint
   language: string
@@ -692,7 +702,8 @@ type RawTestResult, written = closed {
 
 type RawTestResult, read = closed {
   testId?: string | null
-  scope?: ExecutionScope | null
+  registration?: Registration | null
+  scope?: OwnScope | null
   test: string
   testFile?: string | null
   title?: string | null
@@ -718,6 +729,13 @@ type ReadLink, written and read = closed {
 
 type RecordedDecision, read = {
   id: string
+}
+
+type Registration, read = closed {
+  line?: uint | null
+  column?: uint | null
+  parent?: string | null
+  ordinal?: uint | null
 }
 
 type RunFingerprint, written and read = closed {

@@ -34,5 +34,6 @@ describe("a suite with a hook that fails", () => {
   it("is failed by its suite's hook", () => {});
 });
 test("runs out of time before it ends", { timeout: 10 }, async () => { await wait(50); });
-test("runs out of time", { timeout: 10 }, () => new Promise(() => {}));
+// Node's own timer for a test's time keeps no process alive.
+test("runs out of time", { timeout: 10 }, () => new Promise(() => { setTimeout(() => {}, 50); }));
 test("waits for those", async () => { await wait(100); });

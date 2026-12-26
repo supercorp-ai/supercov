@@ -5,7 +5,7 @@
 // here; the rest is in files that load when something first needs them.
 const { sep } = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { askBuiltin, askEveryBuiltin, builtin, commandSummary, installRuntime, isNpm, maps, measuredFiles, modules, onBuiltin, own: compiled, part, programLoad, recordExecution, registerHooks, setRuntime, writeNodeTestProcessTime, writePlaywrightCacheWhole } = require("./processStart.cjs");
+const { askBuiltin, askEveryBuiltin, builtin, commandSummary, hidesBuiltins, installRuntime, isNpm, leaveAtOnce, maps, measuredFiles, modules, noteListeners, onBuiltin, own: compiled, part, programLoad, recordExecution, registerHooks, setRuntime, setup, writeNodeTestProcessTime, writePlaywrightCacheWhole } = require("./processStart.cjs");
 
 module.exports = async function beforeProgram() {
     const own = pathToFileURL(__dirname + sep).href;
@@ -17,7 +17,8 @@ module.exports = async function beforeProgram() {
     // `performance`, the global too, loads all of `node:perf_hooks`.
     const { uptime } = process;
     const entrypoint = process.argv[1]?.replaceAll("\\", "/") ?? "";
-    const projectRoot = env.SUPERCOV_PROJECT_ROOT?.replaceAll("\\", "/").replace(/\/$/, "");
+    const root = env.SUPERCOV_PROJECT_ROOT?.replaceAll("\\", "/");
+    const projectRoot = root?.endsWith("/") ? root.slice(0, -1) : root;
     // Each child a program starts gets this run's settings, and what became of it
     // is noted (launchSupervisor.cjs). This goes before the runtime loads: its own
     // change, which passes on the test a child is started for, goes around it.
@@ -41,7 +42,7 @@ module.exports = async function beforeProgram() {
         entrypoint: process.argv[1],
     });
     // The flag is Supercov's where the command has not given one of its own.
-    const ownMapsFlag = (env.NODE_OPTIONS ?? "").split(/\s+/).filter((option) => option === "--enable-source-maps").length === 1 &&
+    const ownMapsFlag = (env.NODE_OPTIONS ?? "").split(" ").filter((option) => option === "--enable-source-maps").length === 1 &&
         !execArgv.includes("--enable-source-maps");
     const leaveMaps = () => typeof Module.setSourceMapsSupport === "function"
         ? Module.setSourceMapsSupport(false)
@@ -54,6 +55,7 @@ module.exports = async function beforeProgram() {
             leaveMaps();
         return;
     }
+    setup.underway = true;
     // Playwright's compile cache, written whole (processStart.cjs says why).
     writePlaywrightCacheWhole();
     // Instrumented sources import the browser-safe capability seam, which finds
@@ -322,7 +324,7 @@ module.exports = async function beforeProgram() {
     // walk passes over; an array (not a proxy, whose traps the list would run)
     // with its first 200 indices present has exactly those as its first keys.
     const EXPORT_KEY_LIMIT = 200;
-    const FIRST_INDEX_KEYS = Array.from({ length: EXPORT_KEY_LIMIT }, (_, index) => String(index));
+    let firstIndexKeys;
     const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length").get;
     function firstOwnKeys(object) {
         if (ArrayBuffer.isView(object)) {
@@ -337,7 +339,7 @@ module.exports = async function beforeProgram() {
             while (present < EXPORT_KEY_LIMIT && Object.hasOwn(object, present))
                 present++;
             if (present === EXPORT_KEY_LIMIT)
-                return FIRST_INDEX_KEYS;
+                return firstIndexKeys ??= Array.from({ length: EXPORT_KEY_LIMIT }, (_, index) => String(index));
         }
         return Reflect.ownKeys(object);
     }
@@ -482,6 +484,7 @@ module.exports = async function beforeProgram() {
         Module.registerHooks = function (...args) {
             resolveBack();
             resolveOffDuringRequire = false;
+            hidesBuiltins();
             // A tool whose hook reads a file through this one reads its map.
             if (args[0]?.load)
                 hooks.leaveToNode();
@@ -509,23 +512,26 @@ module.exports = async function beforeProgram() {
         Module.register(new URL("./resolve-loader.mjs", own), { data: loaderData });
         askEveryBuiltin();
     }
+    setup.underway = false;
     Module.syncBuiltinESMExports();
     if (env.SUPERCOV_DEBUG === "1") {
         console.error("[supercov] preload", { entrypoint });
     }
     // ---- The program's runner -------------------------------------------------
     if (installed || env.SUPERCOV_STRONG === "1" || env.SUPERCOV_STRONG_JOB || env.TAP_CHILD_ID ||
-        /\/vitest(?:\.m?js)?$/.test(entrypoint))
+        ["/vitest", "/vitest.js", "/vitest.mjs"].some((name) => entrypoint.endsWith(name)))
         await part("./runnerEntry.cjs").adaptRunnerEntry(entrypoint);
     // A test file `node --test` runs, or a program one of its tests starts.
     if (env.NODE_TEST_CONTEXT && env.SUPERCOV_EVIDENCE_DIR && entrypoint) {
         const timed = env.NODE_TEST_CONTEXT === "child-v8" && !env.SUPERCOV_STRONG;
         const runId = env.SUPERCOV_RUN_ID;
         let endTopLevel;
-        process.once("exit", (code) => {
+        noteListeners();
+        process.once("exit", function supercovEnds(code) {
             if (timed)
                 writeNodeTestProcessTime(entrypoint, uptime() * 1e3, part("./runtime.mjs").flushBufferedBackgroundEvidence(runId));
             endTopLevel?.(code);
+            leaveAtOnce(code);
         });
         // An assertion outside any test: the file may be a test of its own
         // (nodeTestTopLevel.cjs).
@@ -604,5 +610,5 @@ module.exports = async function beforeProgram() {
     else if (maps.stack !== undefined)
         for (const name of ["assert", "node:assert", "assert/strict", "node:assert/strict"])
             replacements.set(name, (parent) => hooks.beforeNodeAsserts(maps.held.get(parent?.filename)));
-    compiled?.keepAtExit();
+    compiled?.keepAtExit?.();
 };

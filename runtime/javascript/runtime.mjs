@@ -103,8 +103,12 @@ function decodeCoverageCarrier(encoded) {
     return void 0;
   }
 }
+// A process mostly has one of these, for each of its tests.
+var lastRunDirectory = {};
 function serverRunEvidenceDirectory(runId, root = configuredServerEvidenceRoot()) {
-  return `${root.replace(/\/+$/, "")}/${pathComponent(runId)}`;
+  if (lastRunDirectory.runId !== runId || lastRunDirectory.root !== root)
+    lastRunDirectory = { runId, root, directory: `${root.replace(/\/+$/, "")}/${pathComponent(runId)}` };
+  return lastRunDirectory.directory;
 }
 function serverEvidenceDirectory(scope, root = configuredServerEvidenceRoot()) {
   return `${serverRunEvidenceDirectory(scope.runId, root)}/attempts`;
@@ -147,7 +151,10 @@ var runtimeGlobal = globalThis;
 // Supercov keeps its state on globals, some first set while a test runs
 // (the test's id, an async scope). A suite that checks for globals its tests
 // add (Mocha's --check-leaks) lists the global object's enumerable keys, so
-// each is made here, before any test, and never enumerable.
+// each is made here, before any test, and never enumerable. One that is there
+// keeps its value.
+const { defineProperty } = Object;
+const unlisted = { writable: true, configurable: true, enumerable: false };
 for (const name of [
   "__SUPERCOV_ACTIVATE_PROBE_CONTEXT__",
   "__SUPERCOV_ACTIVE_SCOPE__",
@@ -162,10 +169,10 @@ for (const name of [
   "__SUPERCOV_COLUMNS_SNAPSHOT__",
   "__SUPERCOV_COMPACT_SNAPSHOT__",
   "__SUPERCOV_COVERAGE_SNAPSHOT__",
-  "__SUPERCOV_DIRECT_RUNTIME__",
   "__SUPERCOV_EMITTER_CONTEXT_MAPS__",
   "__SUPERCOV_EMITTER_PATCHED_INSTANCES__",
   "__SUPERCOV_FETCH_PATCHED__",
+  "__SUPERCOV_HANDED_ON__",
   "__SUPERCOV_MCDC_SNAPSHOT__",
   "__SUPERCOV_MCDC_STATES__",
   "__SUPERCOV_MCDC_TEST_ID__",
@@ -181,10 +188,8 @@ for (const name of [
   "__SUPERCOV_WASM_STRONG__",
   "__SUPERCOV_WORKER_EVIDENCE__",
   "__SUPERCOV_WORKER_TOKEN__",
-]) {
-  if (!Object.prototype.hasOwnProperty.call(runtimeGlobal, name))
-    Object.defineProperty(runtimeGlobal, name, { value: void 0, writable: true, configurable: true, enumerable: false });
-}
+])
+  defineProperty(runtimeGlobal, name, unlisted);
 var runtimeInstanceToken = "__SUPERCOV_RUNTIME_INSTANCE__";
 var runtimeInstance = runtimeInstanceToken === "__SUPERCOV_RUNTIME_INSTANCE__" ? "application" : runtimeInstanceToken;
 var _a;
@@ -204,13 +209,14 @@ function vectorKey(vector) {
   }
   return key + (vector.outcome ? ":T" : ":F");
 }
-// One of Node's own modules, where this is Node. Before 20.16 and 22.3 it has
-// no `process.getBuiltinModule`, and Supercov's preload has one for it
-// (processStart.cjs): without, a run there recorded no coverage at all.
+// One of Node's own modules, where this is Node. Supercov's preload has a way
+// to them that does not count as the program asking (processStart.cjs), and the
+// only one before 20.16 and 22.3, where there is no `process.getBuiltinModule`:
+// without, a run there recorded no coverage at all.
 function nodeModule(id) {
   if (isBrowser || typeof process === "undefined")
     return void 0;
-  const get = process.getBuiltinModule || process[Symbol.for("supercov.builtin")];
+  const get = process[Symbol.for("supercov.builtin")] || process.getBuiltinModule;
   return get ? get(id) : void 0;
 }
 function getFs() {
@@ -290,7 +296,7 @@ function createState() {
     backgrounds: /* @__PURE__ */ new Map(),
     pendingLogs: /* @__PURE__ */ new Set(),
     logSerial: 0,
-    open: { epoch: Number.NaN, given: void 0, active: void 0, log: void 0, context: void 0, seen: void 0 },
+    open: { epoch: Number.NaN, given: void 0, active: void 0, log: void 0, context: void 0, seen: void 0, lane: Number.NaN, serial: 0, ids: void 0 },
     // The probes a log describes rather than numbers (describedProbe): points
     // by id, comparisons by site and outcome, and the vectors of a decision by
     // its id (moduleVectors for those of a module's).
@@ -302,9 +308,14 @@ function createState() {
     backgroundDescriptors: /* @__PURE__ */ new Map(),
     backgroundSequence: 0,
     assertionPhases: /* @__PURE__ */ new Map(),
-    // `e` is the epoch: every statement probe reads it by name, and a
-    // minifier keeps a property's name, so it is one letter in every bundle.
-    probeV2Clock: { e: Number.NaN, fast: false },
+    // See "The clock". `e` is the epoch: every statement probe reads it by
+    // name, and a minifier keeps a property's name, so it is one letter in
+    // every bundle.
+    probeV2Clock: { e: Number.NaN, fast: true },
+    clockKeeper: void 0,
+    everyCallbackTold: false,
+    contextsWorkedOut: 0,
+    unwatchScopes: void 0,
     // Each context's epoch, by its key and by its object, and which giving out
     // of them this is (renewEpochs).
     probeV2ContextEpochs: /* @__PURE__ */ new Map(),
@@ -313,7 +324,6 @@ function createState() {
     // What the async hook puts back when the callbacks it interrupted go on.
     probeV2SavedEpochs: [],
     probeV2NextEpoch: 1,
-    probeV2HookInstalled: false,
     createdEvidenceDirectories: /* @__PURE__ */ new Set(),
     serverFlushScheduled: false,
     serverExitHookInstalled: false,
@@ -361,13 +371,18 @@ var _a6;
 var serverPhaseStorage = (_a6 = serverPhaseStorages.get(runtimeInstance)) != null ? _a6 : createServerPhaseStorage();
 if (serverPhaseStorage)
   serverPhaseStorages.set(runtimeInstance, serverPhaseStorage);
-// Made before any test runs: what runs in its scope runs in no test's context.
-var outsideContexts = createOutsideContexts();
-function createOutsideContexts() {
+// Runs a callback in no test's context: in that of a resource made before any
+// test runs, by the function its class had then.
+var runOutside = createRunOutside();
+function createRunOutside() {
   if (!serverPhaseStorage)
     return void 0;
   const { AsyncResource } = nodeModule("node:async_hooks");
-  return AsyncResource ? new AsyncResource("SUPERCOV") : void 0;
+  if (!AsyncResource)
+    return void 0;
+  const outside = new AsyncResource("SUPERCOV");
+  const { runInAsyncScope } = AsyncResource.prototype;
+  return (callback) => Reflect.apply(runInAsyncScope, outside, [callback]);
 }
 // A request's work, until its response has finished: what an attempt's
 // request set off and left running after it was answered -- a promise no one
@@ -441,24 +456,28 @@ function renewEpochs() {
 }
 function nextProbeV2Epoch() {
   state.probeV2NextEpoch += 1;
-  if (state.probeV2NextEpoch >= 4294967295) {
-    state.probeV2NextEpoch = 1;
-    state.probeV2ContextEpochs.clear();
-    renewEpochs();
-    for (const module of state.modules.values()) {
-      module.hitEpochs.fill(0);
-      module.pointEpochs.fill(0);
-      module.vectorEpochs.fill(0);
-    }
-    for (const slot of state.points.values())
-      slot.epoch = 0;
-    for (const probes of [state.pointsById, ...state.outcomes.values(), ...state.vectors.values()]) {
-      for (const known of probes.values())
-        known.epoch = 0;
-    }
-    state.open.epoch = Number.NaN;
-  }
+  if (state.probeV2NextEpoch >= 4294967295)
+    beginEpochsAgain();
   return state.probeV2NextEpoch;
+}
+// A module's epochs are 32 bits each. V8 compiles all of a function that runs
+// often, so what runs once in so many times is apart from it.
+function beginEpochsAgain() {
+  state.probeV2NextEpoch = 1;
+  state.probeV2ContextEpochs.clear();
+  renewEpochs();
+  for (const module of state.modules.values()) {
+    module.hitEpochs.fill(0);
+    module.pointEpochs.fill(0);
+    module.vectorEpochs.fill(0);
+  }
+  for (const slot of state.points.values())
+    slot.epoch = 0;
+  for (const probes of [state.pointsById, ...state.outcomes.values(), ...state.vectors.values()]) {
+    for (const known of probes.values())
+      known.epoch = 0;
+  }
+  closeLog();
 }
 // The async hook activates the current request's context before every
 // callback the server runs, and building its key and looking it up was most of
@@ -517,7 +536,7 @@ function activateProbeV2Context(given) {
 var serverTiming = !isBrowser && typeof process !== "undefined" && process.env && process.env["SUPERCOV_PHASE_TIMING"] === "1" ? { asyncHookCallbacks: 0, contextResolutions: 0 } : void 0;
 if (serverTiming) {
   try {
-    process.once("exit", () => {
+    process.once("exit", function supercovTells() {
       if (serverTiming.asyncHookCallbacks || serverTiming.contextResolutions)
         process.stderr.write(`[supercov-timing] server ${process.pid} asyncHookCallbacks=${serverTiming.asyncHookCallbacks} contextResolutions=${serverTiming.contextResolutions}\n`);
     });
@@ -539,39 +558,58 @@ function resolveProbeV2Epoch() {
     serverTiming.contextResolutions += 1;
   return activateProbeV2Context(runningContext());
 }
-// The epoch of the context a probe runs in. The clock says it once a
-// callback's first probe has worked it out; while the clock is not fast it is
-// worked out for every probe, and the clock left as it was (below).
+// The clock
+//
+// A probe is recorded once in each context, so the first thing it does is to
+// compare the epoch it was last recorded in with the clock's: the epoch of the
+// context whose code is running, or NaN, which equals none, and then the probe
+// works it out (`contextEpoch`). It trusts the clock with no check of anything
+// else. What keeps it (`clockKeeper`):
+//
+// - Nothing, until the process enters a context: a test's, an assertion's, a
+//   request's. All of its code is of the one it began with till then, and so
+//   is what that code left to go on later: the first probe's epoch stays. Most
+//   programs a test starts end so.
+// - "hook": an async hook of Node's. As a callback begins the epoch goes, and
+//   as it ends the one from before is back (`fast`: a callback's first probe
+//   leaves the epoch it worked out). Node calls a hook around every callback
+//   and every promise.
+// - "calls": in a file of Node's own test runner. It enters a context for each
+//   test, most of which end in the same call, and there can be hundreds of
+//   such files, each a process, which a hook costs more than all they record.
+//   There is an epoch while a call that entered a context runs, and none
+//   outside one, until the program could be called back inside such a call,
+//   or has worked out so many epochs that a hook costs less (`keepByCalls`).
+// - "none": there is no hook, and each probe works out its own.
 function contextEpoch() {
   const clock = state.probeV2Clock;
   const epoch = clock.e;
-  if (!clock.fast) {
-    const worked = activateProbeV2Context(runningContext());
-    clock.e = epoch;
-    return worked;
-  }
-  return epoch === epoch ? epoch : resolveProbeV2Epoch();
+  if (epoch === epoch)
+    return epoch;
+  const worked = resolveProbeV2Epoch();
+  if (!clock.fast && !worthAHook())
+    clock.e = Number.NaN;
+  return worked;
 }
-// A statement probe trusts the clock's epoch with no check of `fast`: while
-// the clock is not fast -- no async hook keeps it -- its epoch is NaN wherever
-// instrumented code can run, which no recorded epoch equals, so every probe
-// takes the slow path and works out its context there, as it did when probes
-// checked `fast` first. What sets the epoch while not fast restores it before
-// instrumented code runs, or does not set it.
+// Whether to keep the clock's epoch while the call that enters a context runs.
+// It is asked before each is entered, and at the first it is settled how: no
+// hook made later is told of an `await` that began before there was any.
+function keepsEpoch() {
+  if (state.clockKeeper === void 0 && !keepByCalls())
+    installProbeV2AsyncHook();
+  return state.clockKeeper !== "none";
+}
 function withProbeV2Context(context, callback) {
-  // A request can schedule its continuation before the first instrumented
-  // module registers. A hook enabled at registration can miss that pending
-  // promise, leaving its probes on the caller's epoch when it resumes.
-  installProbeV2AsyncHook();
-  if (!state.probeV2Clock.fast)
+  if (!keepsEpoch())
     return callback();
-  const previous = state.probeV2Clock.e;
+  const clock = state.probeV2Clock;
+  const previous = clock.e;
   const generation = state.probeV2EpochGeneration;
   activateProbeV2Context(context);
   try {
     return callback();
   } finally {
-    state.probeV2Clock.e = generation === state.probeV2EpochGeneration ? previous : Number.NaN;
+    clock.e = generation === state.probeV2EpochGeneration ? previous : Number.NaN;
   }
 }
 // Where no async hook says that a callback begins, the epoch is worked out
@@ -612,23 +650,23 @@ function followStoredContext(storage) {
       }
     }
   });
-  state.probeV2HookInstalled = true;
-  clock.fast = true;
 }
 function installProbeV2AsyncHook() {
-  if (isBrowser || state.probeV2HookInstalled || typeof process === "undefined")
+  if (state.clockKeeper !== void 0 && state.clockKeeper !== "calls")
     return;
+  const clock = state.probeV2Clock;
+  if (state.unwatchScopes)
+    state.unwatchScopes();
+  state.clockKeeper = "hook";
+  clock.fast = true;
   try {
-    const hooks = nodeModule("node:async_hooks");
-    const createHook = hooks == null ? void 0 : hooks.createHook;
     // Bun makes a hook, says on stderr that it will never call it, and never
     // does. It need not be asked.
-    if (process.versions && process.versions.bun && serverPhaseStorage) {
+    if (process.versions && process.versions.bun) {
       followStoredContext(serverPhaseStorage);
       return;
     }
-    if (!createHook)
-      return;
+    const { createHook } = nodeModule("node:async_hooks");
     const epochs = state.probeV2SavedEpochs;
     let called = false;
     createHook({
@@ -641,29 +679,98 @@ function installProbeV2AsyncHook() {
         called = true;
         if (serverTiming)
           serverTiming.asyncHookCallbacks += 1;
-        epochs.push(state.probeV2Clock.e);
-        state.probeV2Clock.e = NaN;
+        epochs.push(clock.e);
+        clock.e = NaN;
       },
+      // The hook can be made in the middle of a callback, which then ends here
+      // and did not begin above: what comes after it works out its own.
       after() {
-        var _a9;
-        state.probeV2Clock.e = (_a9 = epochs.pop()) != null ? _a9 : state.probeV2Clock.e;
+        clock.e = epochs.length === 0 ? NaN : epochs.pop();
       }
     }).enable();
     // Another host may make hooks it never calls: Node calls one here.
-    outsideContexts.runInAsyncScope(() => {
+    runOutside(() => {
     });
-    if (!called && serverPhaseStorage) {
+    if (!called)
       followStoredContext(serverPhaseStorage);
-      return;
-    }
-    state.probeV2HookInstalled = true;
-    state.probeV2Clock.fast = true;
   } catch (e) {
+    state.clockKeeper = "none";
+    clock.fast = false;
+    clock.e = Number.NaN;
   }
 }
+// Has the clock kept by the calls that enter a context, where that is exact:
+//
+// - Node's test runner has an async hook from its first test on, and with it
+//   every callback begun since is one that a hook made later is told of. A
+//   promise says that there is such a hook, as Node numbers it. The runner of
+//   24.23 and 26.14 and later has none, and there a hook of ours is made.
+// - Within a call the context changes only through a scope of Node's (the
+//   function every one of them is run by is seen here as it is read), or where
+//   Node itself calls the program back, which takes a module the program has
+//   to ask for (processStart.cjs).
+function keepByCalls() {
+  const beforeCallbacks = process[Symbol.for("supercov.beforeCallbacks")];
+  if (!state.everyCallbackTold || !beforeCallbacks || Object.getOwnPropertySymbols((async () => {
+  })()).length === 0)
+    return false;
+  const { prototype } = nodeModule("node:async_hooks").AsyncResource;
+  const native = Object.getOwnPropertyDescriptor(prototype, "runInAsyncScope");
+  if (!native || !native.configurable || !native.value || !beforeCallbacks(installProbeV2AsyncHook))
+    return false;
+  const clock = state.probeV2Clock;
+  Object.defineProperty(prototype, "runInAsyncScope", {
+    configurable: true,
+    enumerable: native.enumerable,
+    // What runs in the scope, and what the running call does after it, works
+    // out its own context. The function can be kept and called later where the
+    // program has the scope in hand: not that of a test or of one of Node's
+    // own callbacks.
+    get() {
+      clock.e = Number.NaN;
+      if (NODE_SCOPES.indexOf(scopeClass(this)) < 0)
+        installProbeV2AsyncHook();
+      return native.value;
+    },
+    set(value) {
+      installProbeV2AsyncHook();
+      this.runInAsyncScope = value;
+    }
+  });
+  state.unwatchScopes = () => {
+    state.unwatchScopes = void 0;
+    Object.defineProperty(prototype, "runInAsyncScope", native);
+  };
+  state.clockKeeper = "calls";
+  clock.fast = false;
+  clock.e = Number.NaN;
+  return true;
+}
+const NODE_SCOPES = ["AsyncResource", "Test", "TestHook", "Suite"];
+function scopeClass(scope) {
+  try {
+    return scope.constructor.name;
+  } catch (e) {
+    return void 0;
+  }
+}
+// Node's test runner runs the tests of this process (nodeTest.cjs).
+function followNodeTests() {
+  state.everyCallbackTold = true;
+}
+// A loop that goes on after an `await` can reach a probe millions of times,
+// and each one works its epoch out. This many take about as long as a hook
+// costs a file of short tests, so from then on there is one.
+const WORTH_A_HOOK = 4096;
+function worthAHook() {
+  if (state.clockKeeper !== "calls" || (state.contextsWorkedOut += 1) < WORTH_A_HOOK)
+    return false;
+  installProbeV2AsyncHook();
+  return state.probeV2Clock.fast;
+}
 runtimeGlobal.__SUPERCOV_ACTIVATE_PROBE_CONTEXT__ = (browserTestId, browserPhaseId) => {
-  state.probeV2Clock.fast = true;
-  activateProbeV2Key(`browser\0${browserTestId}\0${browserPhaseId != null ? browserPhaseId : "unscoped"}`);
+  if (state.probeV2Clock.fast)
+    activateProbeV2Key(`browser\0${browserTestId}\0${browserPhaseId != null ? browserPhaseId : "unscoped"}`);
 };
 function decisionSnapshot() {
   return [...state.decisions.values()].map((decision) => ({
@@ -1027,8 +1134,12 @@ function attemptKey(scope) {
 // into `contexts` (a phase, and the request of work no attempt names), and the
 // time since the mark before.
 const NARROW_DECISION = 6;
-// One more than the largest vectorOffsets key of a narrow decision.
-const DECISION_KEYS = 4 * 3 ** NARROW_DECISION;
+// How many vectors a narrow decision has, by its conditions, and one more than
+// the largest key of any: a vector's under a leading 1 (recordVector). Written
+// out: V8 takes what `**` gives for a fraction, and then so each number made
+// with it, an object each.
+const NARROW_VECTORS = [2, 6, 18, 54, 162, 486, 1458];
+const DECISION_KEYS = 2916;
 // An attempt that ends in this process keeps its log until then, and hands it
 // to its result. A journal's leaves with every turn. A snapshot's is of no
 // attempt, and names none of the requests its work was done for.
@@ -1052,7 +1163,9 @@ function newLog(runId, scope, location, journal) {
     marks: void 0,
     ids: void 0,
     time: 0,
-    context: void 0
+    context: void 0,
+    // When the last assertion phase of the test, or of the snapshot's, started.
+    phaseAt: 0
   });
 }
 function startTables(log) {
@@ -1092,7 +1205,22 @@ function recordedIn(log, context) {
 // The log of the running code, and its context there. An epoch is one context's,
 // but for the phase a runner gives its process and the test it has active,
 // which `record` compares as well.
+//
+// Hundreds of records follow one another in one context of a test. The first
+// of them leaves the others a lane: while the epoch is `lane`, a probe of a
+// module the log lists goes straight into its `ids` (recordHit, recordVector),
+// under the mark that is there. Its time is then the first one's, which serves:
+// what a time is read for is the last phase that had started (coverage_report.rs,
+// phase_at), and a phase that starts ends the lane (openAssertionPhase). Only
+// what is recorded in the millisecond the phase started in can be read as of the
+// phase before it, so none begins there. A journal has none: what it is told, it
+// writes by the turn.
+function closeLog() {
+  state.open.epoch = Number.NaN;
+  state.open.lane = Number.NaN;
+}
 function openLog(open, epoch) {
+  open.lane = Number.NaN;
   open.epoch = epoch;
   open.given = runtimeGlobal.__SUPERCOV_PHASE_ID__;
   open.active = runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__;
@@ -1126,7 +1254,7 @@ function openLog(open, epoch) {
       described.phaseId = phaseId;
     if (request !== void 0)
       described.request = request;
-    const once = phaseId !== void 0 || scope === void 0 || log === state.snapshot || String(scope.testId).startsWith("node:test:");
+    const once = phaseId !== void 0 || scope === void 0 || log === state.snapshot || String(scope.workerId).startsWith("node:test-");
     context = { described, log: 0, index: 0, start: 0, end: 0, once, seen: void 0 };
     if (context.once && log.journal)
       context.seen = /* @__PURE__ */ new Set();
@@ -1148,6 +1276,7 @@ function attemptLog(scope) {
   if (log === void 0) {
     log = newLog(scope.runId, scope, location, true);
     builtinMapSet.call(state.journals, location.path, log);
+    runtimeGlobal.__SUPERCOV_HANDED_ON__ = true;
   }
   return log;
 }
@@ -1188,8 +1317,13 @@ function record(epoch, module, number, known) {
     }
   }
   log.ids[log.ids.length] = known === void 0 ? number : 4 * known.index + 3;
-  if (seen !== void 0)
+  if (seen !== void 0) {
     builtinSetAdd.call(seen, name);
+  } else if (!log.journal && now > log.phaseAt) {
+    open.lane = epoch;
+    open.serial = log.serial;
+    open.ids = log.ids;
+  }
 }
 // What comes after is of `context`, at `now`.
 function markLog(log, context, now) {
@@ -1271,7 +1405,13 @@ function beginBufferedServerEvidence(scope) {
   if (state.buffers.has(key))
     return;
   state.buffers.set(key, newLog(scope.runId, scope, scopedEvidenceLocation(scope), false));
-  state.open.epoch = Number.NaN;
+  closeLog();
+}
+// Whether anything but this copy of the runtime can write of its attempts: a
+// process or a server told of one, another copy of the runtime in this
+// process, or a clone of the process, which knows what this one did.
+function attemptsKnownElsewhere() {
+  return runtimeGlobal.__SUPERCOV_HANDED_ON__ || process.env["SUPERCOV_EXECUTION_LOG_SHARD"] !== void 0;
 }
 // Ends an attempt's log. `inline` asks for its tables, for the attempt's
 // result to carry in its own single append; undefined where there is nothing,
@@ -1285,15 +1425,15 @@ function flushBufferedServerEvidence(scope, inline = false) {
   if (log === void 0)
     return void 0;
   state.buffers.delete(key);
-  state.open.epoch = Number.NaN;
+  closeLog();
   if (log.ids.length === 0)
     return void 0;
   const { path } = log.location;
   // Where another writer has started the attempt's journal, that one's order
   // is kept. A later writer starts it with its own scope, and the report joins
   // it after the result's.
-  if (inline && !state.journals.has(path) && !getFs().existsSync(path))
-    return { scope, log: tablesOf(log) };
+  if (inline && !state.journals.has(path) && !(attemptsKnownElsewhere() && getFs().existsSync(path)))
+    return { log: tablesOf(log) };
   flushJournals();
   writeLog(log);
   return void 0;
@@ -1302,7 +1442,10 @@ function flushBufferedServerEvidence(scope, inline = false) {
 // reset: the next one's.
 function enableRuntimeSnapshotEvidence() {
   state.snapshot = newLog(void 0, void 0, void 0, false);
-  state.open.epoch = Number.NaN;
+  closeLog();
+  // What was recorded elsewhere until now is not in it.
+  renewEpochs();
+  state.probeV2Clock.e = Number.NaN;
 }
 // What it did since then, as a test's record carries it.
 function runtimeSnapshot() {
@@ -1481,7 +1624,15 @@ function flushOnTermination(flush) {
     return;
   runtimeGlobal.__SUPERCOV_TERMINATION_INSTALLED__ = true;
   try {
-    process.on("exit", drainBeforeEnd);
+    // processStart.cjs has these, where it started the process.
+    const ending = process[Symbol.for("supercov.ending")];
+    if (ending)
+      ending.noteListeners();
+    process.on("exit", function supercovDrains(code) {
+      drainBeforeEnd();
+      if (ending)
+        ending.leaveAtOnce(code);
+    });
   } catch (e) {
   }
   beforeCall("execve", drainBeforeEnd);
@@ -1567,7 +1718,7 @@ function holdSignals() {
     real.emit = endBySignal;
     // What handles a signal runs in the context that began to watch it: in
     // no test's.
-    outsideContexts.runInAsyncScope(() => ENDING_SIGNALS.forEach((name) => start(name)));
+    runOutside(() => ENDING_SIGNALS.forEach((name) => start(name)));
   } catch (e) {
   } finally {
     if (own)
@@ -1973,7 +2124,7 @@ function activateCoverageScope(scope) {
   // What carries no test is this one's from now on, and what does stays its
   // own: the running code can be either.
   renewEpochs();
-  activateProbeV2Context(runningContext());
+  state.probeV2Clock.e = Number.NaN;
 }
 function coverageCarrier() {
   const context = currentRequestContext();
@@ -1984,7 +2135,7 @@ function withCoverageCarrier(carrier, callback) {
   if (!serverPhaseStorage || !decoded)
     return callback();
   const context = contextOf(decoded);
-  return serverPhaseStorage.run(context, () => withProbeV2Context(context, callback));
+  return serverPhaseStorage.run(context, withProbeV2Context, context, callback);
 }
 function assertionPhaseState(scope) {
   const key = attemptKey(scope);
@@ -2008,6 +2159,12 @@ function openAssertionPhase(attempt, scope, operation, source) {
   };
   attempt.phases.push(phase);
   attempt.phaseIds.add(phase.id);
+  // The records from here on may be this phase's (openLog).
+  const open = state.open;
+  open.lane = Number.NaN;
+  const log = state.snapshot !== void 0 ? state.snapshot : open.log !== void 0 && open.log.scope === scope ? open.log : builtinMapGet.call(state.buffers, cachedAttemptKey(scope));
+  if (log !== void 0)
+    log.phaseAt = phase.startedAtMs;
   return phase;
 }
 function finishAssertionPhase(phase, error) {
@@ -2189,20 +2346,19 @@ function enterCoverageCarrier(carrier) {
   if (!serverPhaseStorage)
     return () => {
     };
-  // An in-place assertion can start async work before registration too.
-  installProbeV2AsyncHook();
+  const keeps = keepsEpoch();
+  const clock = state.probeV2Clock;
   const previousStore = serverPhaseStorage.getStore();
-  const previousEpoch = state.probeV2Clock.e;
+  const previousEpoch = clock.e;
   const generation = state.probeV2EpochGeneration;
-  const fast = state.probeV2Clock.fast;
   const context = contextOf(carrier);
   serverPhaseStorage.enterWith(context);
-  if (fast)
+  if (keeps)
     activateProbeV2Context(context);
   return () => {
     serverPhaseStorage.enterWith(previousStore);
-    if (fast)
-      state.probeV2Clock.e = generation === state.probeV2EpochGeneration ? previousEpoch : Number.NaN;
+    if (keeps)
+      clock.e = generation === state.probeV2EpochGeneration ? previousEpoch : Number.NaN;
   };
 }
 var inertAssertionPhase = { close: (value) => value, fail: (error) => error };
@@ -2284,13 +2440,17 @@ function coverageContextHeaders() {
   const context = currentRequestContext();
   if (!context.scope)
     return {};
+  runtimeGlobal.__SUPERCOV_HANDED_ON__ = true;
   return {
     [COVERAGE_SCOPE_HEADER]: encodeCoverageScope(context.scope),
     ...(context.phaseId ? { [COVERAGE_PHASE_HEADER]: context.phaseId } : {})
   };
 }
 function coverageContextEnvironment() {
-  return { [COVERAGE_CARRIER_ENV]: encodeCoverageCarrier(coverageCarrier()) };
+  const carrier = coverageCarrier();
+  if (carrier.scope)
+    runtimeGlobal.__SUPERCOV_HANDED_ON__ = true;
+  return { [COVERAGE_CARRIER_ENV]: encodeCoverageCarrier(carrier) };
 }
 function installServerFetchPropagation() {
   if (isBrowser || runtimeGlobal.__SUPERCOV_FETCH_PATCHED__ || typeof globalThis.fetch !== "function")
@@ -2520,6 +2680,13 @@ if (runtimeGlobal.__SUPERCOV_EMITTER_CONTEXT_MAPS__ == null)
 const emitterContextMaps = runtimeGlobal.__SUPERCOV_EMITTER_CONTEXT_MAPS__;
 const emitterCoverageContexts = emitterContextMaps.get(runtimeInstance) || new WeakMap();
 emitterContextMaps.set(runtimeInstance, emitterCoverageContexts);
+// The listeners of `emitter` run in `context`, which is as `contextOf` gives
+// it, from here on.
+function carryContext(emitter, context) {
+  const { patchEmit } = emitterCoverageContexts;
+  if (patchEmit) patchEmit();
+  emitterCoverageContexts.set(emitter, context);
+}
 if (runtimeGlobal.__SUPERCOV_EMITTER_PATCHED_INSTANCES__ == null)
   runtimeGlobal.__SUPERCOV_EMITTER_PATCHED_INSTANCES__ = new Set();
 const patchedEmitterInstances = runtimeGlobal.__SUPERCOV_EMITTER_PATCHED_INSTANCES__;
@@ -2603,7 +2770,6 @@ function installNodeRequestPropagation() {
     return SecureServer && emitter instanceof SecureServer;
   };
   if (!EventEmitter) return;
-  const original = EventEmitter.prototype.emit;
   // The test a request is for, worked out once, from whichever sees it first.
   const requestContexts = new WeakMap();
   const owningRequest = (server, request, response) => {
@@ -2630,7 +2796,7 @@ function installNodeRequestPropagation() {
     if (incoming && context) {
       for (const emitter of [request, response]) {
         if (emitter && typeof emitter === "object" && typeof emitter.emit === "function")
-          emitterCoverageContexts.set(emitter, context);
+          carryContext(emitter, context);
       }
     }
     if (request && typeof request === "object")
@@ -2650,22 +2816,40 @@ function installNodeRequestPropagation() {
           owningRequest(message.server, message.request, message.response);
       });
   } catch {}
-  EventEmitter.prototype.emit = function(event) {
-    let context = emitterCoverageContexts.get(this);
-    if ((event === "request" || event === "upgrade") && isServer(this)) {
-      const owner = owningRequest(this, arguments[1], arguments[2]);
-      if (owner) context = owner;
-    }
-    try {
-      if (!context) return Reflect.apply(original, this, arguments);
-      const invoke = () => Reflect.apply(original, this, arguments);
-      if (context.request && !context.scope)
-        return serverPhaseStorage.run(context, () => withProbeV2Context(context, invoke));
-      return withCoverageCarrier({ version: 1, ...context }, invoke);
-    } finally {
-      if (event === "close") emitterCoverageContexts.delete(this);
-    }
+  // Every event of a process went through this function, a test runner's own
+  // among them, and most processes serve no request. It is put in place
+  // before the program can make an HTTP server, or else before the first
+  // emitter carries a context.
+  let patched = false;
+  const patchEmit = emitterCoverageContexts.patchEmit = () => {
+    if (patched) return;
+    patched = true;
+    const original = EventEmitter.prototype.emit;
+    EventEmitter.prototype.emit = function(event) {
+      let context = emitterCoverageContexts.get(this);
+      if ((event === "request" || event === "upgrade") && isServer(this)) {
+        const owner = owningRequest(this, arguments[1], arguments[2]);
+        if (owner) context = owner;
+      }
+      try {
+        // Most of what a request and its response tell is told by code that
+        // runs in their context already.
+        if (!context || !serverPhaseStorage || serverPhaseStorage.getStore() === context)
+          return Reflect.apply(original, this, arguments);
+        return serverPhaseStorage.run(context, withProbeV2Context, context, () => Reflect.apply(original, this, arguments));
+      } finally {
+        if (event === "close") emitterCoverageContexts.delete(this);
+      }
+    };
   };
+  // Where Node tells of no `import`, waiting for one would load these now.
+  const onBuiltin = nodeModule("node:module").registerHooks && process[Symbol.for("supercov.onBuiltin")];
+  if (onBuiltin) {
+    for (const name of ["http", "https", "_http_server"])
+      onBuiltin(name, patchEmit);
+  } else {
+    patchEmit();
+  }
   patchedEmitterInstances.add(runtimeInstance);
 }
 installNodeRequestPropagation();
@@ -2709,10 +2893,10 @@ function withRequestPhase(handler, event) {
     const invoke = () => {
       if (event === "connection" && context.scope && args[0] &&
           typeof args[0] === "object" && typeof args[0].emit === "function")
-        emitterCoverageContexts.set(args[0], context);
+        carryContext(args[0], context);
       return Reflect.apply(handler, this, args);
     };
-    return requestContext !== void 0 || context.scope || context.phaseId ? serverPhaseStorage.run(context, () => withProbeV2Context(context, invoke)) : invoke();
+    return requestContext !== void 0 || context.scope || context.phaseId ? serverPhaseStorage.run(context, withProbeV2Context, context, invoke) : invoke();
   };
 }
 // Whether a page already recorded `event`, recording it if not. Kept per
@@ -2801,11 +2985,14 @@ function decisionEvent(id, vector, timestampMs, phaseId, environment) {
 // and its place, `~p<key>.<place>` or `~d<key>.<place>`, and the report reads
 // the id there. A place whose id an earlier place has is named as that one,
 // as it was one id: a selection's two short outcomes are one point. Each
-// place's first, plus one; zero where it is its own.
+// place's first, plus one; zero where the id is its alone.
 function firstPlaces(count, repeated) {
   const firsts = new Uint32Array(count);
-  for (let index = 0; repeated && index + 1 < repeated.length; index += 2)
-    firsts[repeated[index]] = repeated[index + 1] + 1;
+  for (let index = 0; repeated && index + 1 < repeated.length; index += 2) {
+    const first = repeated[index + 1];
+    firsts[repeated[index]] = first + 1;
+    firsts[first] = first + 1;
+  }
   return firsts;
 }
 function firstPlace(firsts, place) {
@@ -2842,7 +3029,7 @@ function moduleOf(definition) {
       vectorStarts[place] = vectorStarts[first];
     } else {
       vectorStarts[place] = vectors;
-      vectors += vectorOffsets[widths[place]];
+      vectors += NARROW_VECTORS[widths[place]];
     }
   }
   const hitEpochs = new Uint32Array(points);
@@ -2936,18 +3123,8 @@ function registerProbeV2(definition) {
     } catch {
     }
   };
-  if (isBrowser) {
-    state.probeV2Clock.fast = true;
+  if (isBrowser)
     activateProbeV2Key(`browser\0${(_a8 = runtimeGlobal.__SUPERCOV_MCDC_TEST_ID__) != null ? _a8 : testId}\0${(_b = runtimeGlobal.__SUPERCOV_PHASE_ID__) != null ? _b : "unscoped"}`);
-  } else {
-    installProbeV2AsyncHook();
-    // The hook sets the epoch when an async callback begins. Code that runs
-    // before any did -- a script's own top level -- found it NaN, which no
-    // epoch equals, so every probe there took the slow path every time: a
-    // million-iteration loop ran 1,700 times slower than without Supercov.
-    if (state.probeV2Clock.fast && Number.isNaN(state.probeV2Clock.e))
-      activateProbeV2Context(runningContext());
-  }
   return file;
 }
 // Every repeat of a probe in the same context ends at the first check, so it
@@ -2967,6 +3144,16 @@ function coverageHitV2(file, index) {
 // hits as calls, 2 s of one worker's time.
 var recordHitApart = typeof Proxy === "function" ? new Proxy(recordHit, {}) : recordHit;
 function recordHit(module, index) {
+  const open = state.open;
+  // The lane of the test that is running (openLog).
+  if (open.lane === state.probeV2Clock.e && open.serial === module.log && module.pointFirsts[index] === 0) {
+    const ids = open.ids, point = module.point + index, selection = index - module.selection;
+    module.hitEpochs[index] = open.lane;
+    ids[ids.length] = 4 * point;
+    if (selection >= 0 && selection < module.selections)
+      ids[ids.length] = 4 * (4 * point + (selection & 3)) + 1;
+    return;
+  }
   const epoch = contextEpoch();
   const hitEpochs = module.hitEpochs;
   // Undefined where the module has no such place.
@@ -3010,15 +3197,22 @@ function mcdcEndV2(file, decision, encoded, value) {
 // Keep the recorder out of the hot probe's inlining budget, as for hits.
 var recordVectorApart = typeof Proxy === "function" ? new Proxy(recordVector, {}) : recordVector;
 function recordVector(module, decision, encoded, value) {
+  const open = state.open;
   const width = module.widths[decision];
-  if (width === void 0 || !Number.isSafeInteger(encoded) || encoded < 0)
-    return;
   const outcome = Boolean(value);
   const vector = encoded * 2 + (outcome ? 1 : 0);
-  // A short decision has a bounded set of vectors: this one's epoch, and its
-  // key under a leading 1 (vectorOffsets).
   const narrow = width <= NARROW_DECISION;
-  if (narrow && vector >= vectorOffsets[width])
+  if (narrow && open.lane === state.probeV2Clock.e && open.serial === module.log && encoded >>> 0 === encoded && vector < NARROW_VECTORS[width]) {
+    const ids = open.ids, first = module.decisionFirsts[decision];
+    module.vectorEpochs[module.vectorStarts[decision] + vector] = open.lane;
+    ids[ids.length] = 4 * (DECISION_KEYS * (module.decision + (first === 0 ? decision : first - 1)) + NARROW_VECTORS[width] + vector) + 2;
+    return;
+  }
+  if (width === void 0 || !Number.isSafeInteger(encoded) || encoded < 0)
+    return;
+  // A short decision has a bounded set of vectors: this one's epoch, and its
+  // key under a leading 1.
+  if (narrow && vector >= NARROW_VECTORS[width])
     return;
   const epoch = contextEpoch();
   let known;
@@ -3038,7 +3232,7 @@ function recordVector(module, decision, encoded, value) {
     if (observed)
       recordDecision(moduleDecisionName(module, decision), observed);
   } else if (narrow) {
-    record(epoch, module, 4 * (DECISION_KEYS * (module.decision + firstPlace(module.decisionFirsts, decision)) + vectorOffsets[width] + vector) + 2);
+    record(epoch, module, 4 * (DECISION_KEYS * (module.decision + firstPlace(module.decisionFirsts, decision)) + NARROW_VECTORS[width] + vector) + 2);
   } else {
     if (known.probe === void 0) {
       const observed = decodeProbeV2Vector(width, encoded, outcome);
@@ -3643,16 +3837,24 @@ function isMutantTimeout(error) {
   return error instanceof MutantTimeoutError || error != null && error.code === "SUPERCOV_MUTANT_TIMEOUT";
 }
 const probeArray = Array.prototype, probeString = String.prototype, probeDate = Date.prototype;
+// Undefined where the engine has none of that name.
+function builtinsOf(prototype, names) {
+  const builtins = { __proto__: null };
+  for (const name of names)
+    builtins[name] = prototype[name];
+  return builtins;
+}
 const probeBuiltins = {
-  array: new Map(["some", "every", "filter", "reverse", "slice", "sort", "find", "findIndex", "findLast", "findLastIndex"].filter((name) => typeof probeArray[name] === "function").map((name) => [name, probeArray[name]])),
-  string: new Map(["charAt", "endsWith", "startsWith", "substr", "substring", "slice", "toLocaleLowerCase", "toLocaleUpperCase", "toLowerCase", "toUpperCase", "trim", "trimEnd", "trimStart"].filter((name) => typeof probeString[name] === "function").map((name) => [name, probeString[name]])),
-  date: new Map(["setDate", "setTime", "setFullYear", "setMonth", "setHours", "setMinutes", "setSeconds", "setMilliseconds", "setUTCDate", "setUTCFullYear", "setUTCMonth", "setUTCHours", "setUTCMinutes", "setUTCSeconds", "setUTCMilliseconds"].map((name) => [name, probeDate[name]])),
+  array: builtinsOf(probeArray, ["some", "every", "filter", "reverse", "slice", "sort", "find", "findIndex", "findLast", "findLastIndex"]),
+  string: builtinsOf(probeString, ["charAt", "endsWith", "startsWith", "substr", "substring", "slice", "toLocaleLowerCase", "toLocaleUpperCase", "toLowerCase", "toUpperCase", "trim", "trimEnd", "trimStart"]),
+  date: builtinsOf(probeDate, ["setDate", "setTime", "setFullYear", "setMonth", "setHours", "setMinutes", "setSeconds", "setMilliseconds", "setUTCDate", "setUTCFullYear", "setUTCMonth", "setUTCHours", "setUTCMinutes", "setUTCSeconds", "setUTCMilliseconds"]),
   min: Math.min,
   max: Math.max,
   getTime: probeDate.getTime
 };
 // Stryker's swaps (StrykerJS 10.1.1); a name it removes has none.
 const probeSwaps = {
+  __proto__: null,
   endsWith: "startsWith", startsWith: "endsWith", every: "some", some: "every",
   toLocaleLowerCase: "toLocaleUpperCase", toLocaleUpperCase: "toLocaleLowerCase",
   toLowerCase: "toUpperCase", toUpperCase: "toLowerCase", trimEnd: "trimStart", trimStart: "trimEnd",
@@ -3685,7 +3887,7 @@ function probeObservedCallback(callback, arrow, observe) {
 // the program's probes: where the call stopped at the first of several
 // elements, the probe runs it through the other method to decide.
 function probeArrayCall(site, receiver, name, arrow, args, pure) {
-  const builtin = probeBuiltins.array.get(name);
+  const builtin = probeBuiltins.array[name];
   const length = receiver.length;
   if (name === "some" || name === "every" || name === "filter" || name.startsWith("find")) {
     if (typeof args[0] !== "function") return Reflect.apply(builtin, receiver, args);
@@ -3714,7 +3916,7 @@ function probeArrayCall(site, receiver, name, arrow, args, pure) {
         else if (typeof pure === "function") {
           // A throw from the copy (a property of null) is no answer.
           try {
-            const other = Reflect.apply(probeBuiltins.array.get(name === "some" ? "every" : "some"), receiver, [pure]);
+            const other = Reflect.apply(name === "some" ? probeBuiltins.array.every : probeBuiltins.array.some, receiver, [pure]);
             outcome = other === result ? "same" : "differs";
           } catch {
             outcome = "unknown";
@@ -3727,7 +3929,7 @@ function probeArrayCall(site, receiver, name, arrow, args, pure) {
     return result;
   }
   if (name === "sort" || name === "reverse") {
-    const before = probeBuiltins.array.get("slice").call(receiver);
+    const before = probeBuiltins.array.slice.call(receiver);
     const result = Reflect.apply(builtin, receiver, args);
     try {
       let changed = before.length !== receiver.length;
@@ -3745,7 +3947,7 @@ function probeArrayCall(site, receiver, name, arrow, args, pure) {
   return result;
 }
 function probeStringCall(site, receiver, name, args) {
-  const builtin = probeBuiltins.string.get(name);
+  const builtin = probeBuiltins.string[name];
   const result = Reflect.apply(builtin, receiver, args);
   try {
     if (probeRemoved.has(name)) recordProbeOutcome(site, Object.is(result, receiver) ? "same" : "differs");
@@ -3754,7 +3956,7 @@ function probeStringCall(site, receiver, name, args) {
       else {
         let other, threw = false;
         try {
-          other = Reflect.apply(probeBuiltins.string.get(probeSwaps[name]), receiver, args);
+          other = Reflect.apply(probeBuiltins.string[probeSwaps[name]], receiver, args);
         } catch {
           threw = true;
         }
@@ -3766,7 +3968,7 @@ function probeStringCall(site, receiver, name, args) {
   return result;
 }
 function probeDateCall(site, receiver, name, args) {
-  const builtin = probeBuiltins.date.get(name);
+  const builtin = probeBuiltins.date[name];
   let copy;
   try {
     copy = probeAllPrimitive(args) ? new Date(probeBuiltins.getTime.call(receiver)) : void 0;
@@ -3778,7 +3980,7 @@ function probeDateCall(site, receiver, name, args) {
     else {
       let other, threw = false;
       try {
-        other = Reflect.apply(probeBuiltins.date.get(probeSwaps[name]), copy, args);
+        other = Reflect.apply(probeBuiltins.date[probeSwaps[name]], copy, args);
       } catch {
         threw = true;
       }
@@ -3807,13 +4009,13 @@ function methodV2(site, receiver, name, arrow, pure) {
   try {
     let call;
     if (Array.isArray(receiver)) {
-      if (Object.getPrototypeOf(receiver) === probeArray && probeBuiltins.array.has(name) && receiver[name] === probeBuiltins.array.get(name))
+      if (Object.getPrototypeOf(receiver) === probeArray && probeBuiltins.array[name] !== void 0 && receiver[name] === probeBuiltins.array[name])
         call = (args) => probeArrayCall(site, receiver, name, arrow, args, pure);
     } else if (typeof receiver === "string") {
-      if (probeBuiltins.string.has(name) && probeString[name] === probeBuiltins.string.get(name))
+      if (probeBuiltins.string[name] !== void 0 && probeString[name] === probeBuiltins.string[name])
         call = (args) => probeStringCall(site, receiver, name, args);
     } else if (receiver instanceof Date) {
-      if (Object.getPrototypeOf(receiver) === probeDate && probeBuiltins.date.has(name) && receiver[name] === probeBuiltins.date.get(name))
+      if (Object.getPrototypeOf(receiver) === probeDate && probeBuiltins.date[name] !== void 0 && receiver[name] === probeBuiltins.date[name])
         call = (args) => probeDateCall(site, receiver, name, args);
     } else if (receiver === Math) {
       if ((name === "min" || name === "max") && Math[name] === probeBuiltins[name])
@@ -3986,7 +4188,6 @@ function mcdcCondition(frame, index, value) {
 // A leading ternary 1 preserves unevaluated trailing conditions. The
 // outcome is the low bit. Through width 30 the whole key is exact in a
 // Number. Wider vectors and browser storage keep text keys.
-var vectorOffsets = Array.from({ length: 31 }, (_, width) => 2 * 3 ** width);
 function snapshotVectorKey(vector) {
   const values = vector.values;
   if (values.length > 30)
@@ -4026,7 +4227,11 @@ function recordDecision(id, vector) {
   if (recordBrowserEvent("decision", id, vector, Date.now(), currentPhaseId(void 0), "browser", key))
     persistBrowser();
 }
+// All that is exported below, by the same names, where no `import` reaches: the
+// files of a program, and Supercov's own that Node loads as CommonJS (`part` in
+// processStart.cjs).
 const directRuntimeApi = {
+  __proto__: null,
   activateCoverageScope,
   beginBufferedServerEvidence,
   bindCoverageContext,
@@ -4045,6 +4250,9 @@ const directRuntimeApi = {
   enableRuntimeSnapshotEvidence,
   flushBufferedBackgroundEvidence,
   flushBufferedServerEvidence,
+  flushOnTermination,
+  followNodeTests,
+  holdSignals,
   mcdcBegin,
   mcdcCondition,
   mcdcEnd,
@@ -4091,7 +4299,7 @@ const directRuntimeApi = {
   writeExclusiveBackgroundRecord
 };
 if (globalThis.__SUPERCOV_DIRECT_RUNTIME__ == null)
-  globalThis.__SUPERCOV_DIRECT_RUNTIME__ = directRuntimeApi;
+  defineProperty(globalThis, "__SUPERCOV_DIRECT_RUNTIME__", { ...unlisted, value: directRuntimeApi });
 if (typeof process !== "undefined" && process.__SUPERCOV_DIRECT_RUNTIME__ == null)
   process.__SUPERCOV_DIRECT_RUNTIME__ = directRuntimeApi;
 export {
@@ -4114,6 +4322,7 @@ export {
   flushBufferedBackgroundEvidence,
   flushBufferedServerEvidence,
   flushOnTermination,
+  followNodeTests,
   holdSignals,
   mcdcBegin,
   mcdcCondition,

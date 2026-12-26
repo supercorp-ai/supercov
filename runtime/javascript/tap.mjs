@@ -148,7 +148,7 @@ export async function adaptTap(testFile) {
     process.once("exit", (code) => {
         // libtap passes or fails a subtest's point on its parent too.
         const asserts = topLevel.points > (topLevel.libtap ? topLevel.subtests : 0);
-        const written = asserts ? identity : { ...identity, role: "setup" };
+        const written = asserts ? identity : { ...identity, role: "setup", testId: scope.testId };
         writeRunnerEvidence(written, !asserts || code === 0 ? "passed" : "failed", scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushBufferedServerEvidence(scope, true));
     });
 }

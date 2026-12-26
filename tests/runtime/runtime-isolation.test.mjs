@@ -225,8 +225,9 @@ test("a reset from another copy of the runtime reaches the async hook's epochs",
   // state, and the async hook is the first copy's: a reset from another copy
   // has to clear the epochs that hook keeps for each request.
   const recorded = run(`
-    // The first copy records first, and so installs the hook.
-    runtime.coverageHitV2(runtime.registerProbeV2({ key: "a", points: 1, decisionWidths: [] }), 0);
+    // The first copy enters a context first, and so makes the hook.
+    const first = runtime.registerProbeV2({ key: "a", points: 1, decisionWidths: [] });
+    runtime.withCoverageCarrier({ version: 1, scope: scope("a") }, () => runtime.coverageHitV2(first, 0));
     const other = await import(${JSON.stringify(runtimeUrl + "?copy")});
     const file = other.registerProbeV2({ key: "b", points: 1, decisionWidths: [] });
     other.activateCoverageScope(scope("a"));
@@ -249,26 +250,30 @@ test("a reset from another copy of the runtime reaches the async hook's epochs",
   assert.deepEqual(recorded, ["a-0:phase:1"], "a hit after the other copy's reset is recorded again");
 });
 
-test("work outside any request is recorded again for each test", () => {
-  // Work no request owns is keyed by the test running when it runs: a timer
-  // the server set records again, at a new epoch, for each new test.
-  const recorded = run(`
-    delete process.env.SUPERCOV_RUN_ID;
-    const file = runtime.registerProbeV2({ key: "k", points: 1, decisionWidths: [] });
-    const tick = () => new Promise((done) => setTimeout(done, 1));
-    const epochs = [];
-    globalThis.__SUPERCOV_MCDC_TEST_ID__ = "first";
-    await tick();
-    runtime.coverageHitV2(file, 0);
-    epochs.push(file.hitEpochs[0]);
-    globalThis.__SUPERCOV_MCDC_TEST_ID__ = "second";
-    await tick();
-    runtime.coverageHitV2(file, 0);
-    epochs.push(file.hitEpochs[0]);
-    console.log(JSON.stringify(epochs));
-  `, { server: true });
-  assert.notEqual(recorded[1], recorded[0], "the second test's hit is recorded at its own epoch");
-});
+for (const hooked of [false, true])
+  test(`work outside any request is recorded again for each test${hooked ? ", with an async hook" : ""}`, () => {
+    // Work no request owns is of the test running when it runs: a timer the
+    // program set records again, at a new epoch, for each new test. There is a
+    // hook once a request, or another context, has been entered.
+    const recorded = run(`
+      const file = runtime.registerProbeV2({ key: "k", points: 1, decisionWidths: [] });
+      if (${hooked}) runtime.withCoverageCarrier({ version: 1, scope: scope("request") }, () => {});
+      const tick = () => new Promise((done) => setTimeout(done, 1));
+      const epochs = [];
+      const timer = setInterval(() => {
+        runtime.coverageHitV2(file, 0);
+        epochs.push(file.hitEpochs[0]);
+      }, 1);
+      for (const name of ["first", "second"]) {
+        runtime.activateCoverageScope(scope(name));
+        runtime.resetCoverage(name);
+        for (const { length } = epochs; epochs.length < length + 2;) await tick();
+      }
+      clearInterval(timer);
+      console.log(JSON.stringify([...new Set(epochs)].map((epoch) => epochs.filter((other) => other === epoch).length >= 2)));
+    `, { server: true });
+    assert.deepEqual(recorded, [true, true], "each test's hits are recorded at an epoch of its own");
+  });
 
 test("a carrier started before registration keeps its phase when it resumes", () => {
   const recorded = run(`

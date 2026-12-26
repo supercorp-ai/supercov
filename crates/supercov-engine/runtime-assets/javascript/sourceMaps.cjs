@@ -71,13 +71,90 @@ function mappedCallSites(getCallSites, args) {
 
 // ---- What the author wrote ------------------------------------------------
 
+const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const DIGITS = new Uint8Array(128);
+for (let digit = 0; digit < 64; digit += 1)
+    DIGITS[BASE64.charCodeAt(digit)] = digit;
+const COMMA = 44;
+const SEMICOLON = 59;
+/**
+ * A source map that is read as far as the lines it is asked for. Node's
+ * `SourceMap` answers the same, but first makes an object of each place in
+ * the file, and a stack names a few.
+ */
+class LineMap {
+    // Where each line read so far starts, with the last place before it, and
+    // the last place of all once that is known.
+    #lines = [{ at: 0, source: 0, line: 0, column: 0, isMapped: false }];
+    #end;
+    constructor(payload) {
+        this.payload = payload;
+    }
+    /** What the map has last at or before a place of the file: the line and the column count from zero. */
+    findEntry(line, column) {
+        const lines = this.#lines;
+        const { mappings, sources } = this.payload;
+        while (lines.length <= line && this.#end === undefined) {
+            const end = this.#follow(lines.at(-1), Infinity);
+            if (end.at < mappings.length)
+                lines.push({ ...end, at: end.at + 1 });
+            else
+                this.#end = end;
+        }
+        const found = line < lines.length ? this.#follow(lines[line], column) : this.#end;
+        return found.isMapped ? { originalSource: sources[found.source], originalLine: found.line, originalColumn: found.column } : {};
+    }
+    /** From the start of a line to its last place at or before `until`. */
+    #follow({ at, source, line, column, isMapped }, until) {
+        const { mappings } = this.payload;
+        const { length } = mappings;
+        const moved = [0, 0, 0, 0, 0];
+        let own = 0;
+        while (at < length && mappings.charCodeAt(at) !== SEMICOLON) {
+            if (mappings.charCodeAt(at) === COMMA) {
+                at += 1;
+                continue;
+            }
+            let next = at;
+            let fields = 0;
+            let unit;
+            do {
+                let value = 0;
+                let shift = 0;
+                let digit;
+                do {
+                    digit = DIGITS[mappings.charCodeAt(next)];
+                    next += 1;
+                    value |= (digit & 31) << shift;
+                    shift += 5;
+                } while (digit & 32);
+                moved[fields] = value & 1 ? -(value >>> 1) : value >>> 1;
+                fields += 1;
+                unit = mappings.charCodeAt(next);
+            } while (next < length && unit !== COMMA && unit !== SEMICOLON);
+            if (own + moved[0] > until)
+                break;
+            own += moved[0];
+            at = next;
+            if (fields > 1) {
+                source += moved[1];
+                line += moved[2];
+                column += moved[3];
+            }
+            // With a column of its own alone it is code no author wrote. Node
+            // reads the last one of a map as if zeros followed.
+            isMapped = fields > 1 || at === length;
+        }
+        return { at, source, line, column, isMapped };
+    }
+}
 /** The map of a held file: Node's, if it was given that, or one for Supercov alone. */
 function ownMap(name, file) {
     if (file.sourceMap === undefined && file.given)
         file.sourceMap = Module.findSourceMap(name);
     if (file.sourceMap === undefined) {
         const text = String(file.map);
-        file.sourceMap = new Module.SourceMap(JSON.parse(Buffer.from(text.slice(text.indexOf(",") + 1), "base64").toString("utf8")));
+        file.sourceMap = new LineMap(JSON.parse(Buffer.from(text.slice(text.indexOf(",") + 1), "base64").toString("utf8")));
     }
     return file.sourceMap;
 }
@@ -98,7 +175,7 @@ function authoredPlace(name, line, column, callsOwn = false) {
         return undefined;
     const { sources, sourcesContent } = map.payload;
     const { originalSource } = entry;
-    const file = sourcePath(originalSource, name);
+    const file = held === undefined ? sourcePath(originalSource, name) : heldSource(held, originalSource, name);
     const text = sourcesContent?.[sources.indexOf(originalSource)];
     let at = entry.originalColumn;
     if (callsOwn) {
@@ -115,31 +192,70 @@ function sourcePath(source, name) {
     const { href } = new URL(source, name.startsWith("file:") ? name : pathToFileURL(name).href);
     return href.startsWith("file:") ? fileURLToPath(href) : href;
 }
+/** The same of a held file, asked for each of its places: most have one source. */
+function heldSource(held, source, name) {
+    const paths = held.sources ??= new Map();
+    if (!paths.has(source))
+        paths.set(source, sourcePath(source, name));
+    return paths.get(source);
+}
 const lineOf = (text, line) => text?.split(/\r?\n/, line)[line - 1];
+const OWN_DIRECTORY = __dirname + sep;
+let ownName;
 /** Whether a stack's name for a file is that of one of Supercov's. */
-const isOwn = (name) => typeof name === "string" && pathOf(name)?.startsWith(__dirname + sep) === true;
+function isOwn(name) {
+    if (typeof name !== "string")
+        return false;
+    // Most of them are of one script.
+    if (name === ownName)
+        return true;
+    if (pathOf(name)?.startsWith(OWN_DIRECTORY) !== true)
+        return false;
+    ownName = name;
+    return true;
+}
 
 /** A stack as Node writes it, with each frame of a held file where the author has it. */
 function stackOf(error, trace) {
+    const frames = [];
+    let above;
+    for (const site of trace) {
+        const name = site?.getFileName?.();
+        frames.push(authoredFrame(site, name, above));
+        above = name;
+    }
     // Node's own formatter makes each frame a string, as these are.
-    const stack = maps.nodeStack(error, trace.map(authoredFrame));
+    const stack = maps.nodeStack(error, frames);
     if (trace[0]?.getFileName?.() === LINKING)
         correctImport(error, stack);
     return stack;
 }
-function authoredFrame(site, index, trace) {
-    const name = site?.getFileName?.();
+/** A frame in the file `name`, under one in the file `above`. */
+function authoredFrame(site, name, above) {
     const origin = typeof name === "string" ? undefined : site?.getEvalOrigin?.();
     if (origin !== undefined)
         return authoredOrigin(String(site));
-    const [line, column] = heldFile(name) === undefined ? [] : [site.getLineNumber(), site.getColumnNumber()];
-    const place = line && column && authoredName(name, line, column, index > 0 && isOwn(trace[index - 1]?.getFileName?.()));
-    if (!place)
+    const file = heldFile(name);
+    const [line, column] = file === undefined ? [] : [site.getLineNumber(), site.getColumnNumber()];
+    if (!line || !column)
+        return site;
+    const callsOwn = isOwn(above);
+    // The stacks of a program name the same few places over and over, each
+    // file by one name, but for one that is both imported and required.
+    if (file.seenAs !== name) {
+        file.seenAs = name;
+        file.seen = new Map();
+    }
+    const key = (line * 0x1000000 + column) * 2 + Number(callsOwn);
+    let seen = file.seen.get(key);
+    if (seen === undefined)
+        file.seen.set(key, seen = { written: `${name}:${line}:${column}`, authored: authoredName(name, line, column, callsOwn) });
+    const { written, authored } = seen;
+    if (authored === undefined)
         return site;
     const text = String(site);
-    const written = `${name}:${line}:${column}`;
     const at = text.lastIndexOf(written);
-    return at < 0 ? text : text.slice(0, at) + place + text.slice(at + written.length);
+    return at < 0 ? text : text.slice(0, at) + authored + text.slice(at + written.length);
 }
 /** A frame of code that was evaluated: `eval (eval at run (/app/a.js:3:5), <anonymous>:1:7)`. */
 function authoredOrigin(text) {
@@ -344,9 +460,9 @@ function encoded(column) {
     do {
         const digit = rest % 32;
         rest = Math.floor(rest / 32);
-        text += "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[rest > 0 ? digit + 32 : digit];
+        text += BASE64[rest > 0 ? digit + 32 : digit];
     } while (rest > 0);
     return text;
 }
 
-module.exports = { assertionText, authoredPlace, correctFatal, giveNode, mappedCallSites, release, stackOf };
+module.exports = { __proto__: null, LineMap, assertionText, authoredPlace, correctFatal, giveNode, mappedCallSites, release, stackOf };

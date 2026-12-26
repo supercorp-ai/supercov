@@ -8,9 +8,9 @@ const fs = require("node:fs");
 const { dirname, resolve: resolvePath, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const util = require("node:util");
-const { askBuiltin, builtin, files, heldFile, isMeasured, maps, onBuiltin, part } = require("./processStart.cjs");
+const { askBuiltin, builtin, files, heldFile, isMeasured, maps, onBuiltin, part, sizesOf } = require("./processStart.cjs");
 const { registerHooks } = Module;
-const { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } = files;
+const { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync } = files;
 // Whether this thread can have a `load` hook. Before 22.22.3, 24.11.1 and
 // 25.1, Node runs a CommonJS file that is imported while there is one with a
 // `require` of its own making, which has no `require.cache` and goes past
@@ -29,6 +29,9 @@ const REPLACEMENT = process.env.SUPERCOV_PLAYWRIGHT_WRAPPER ??
     "./.supercov/node_modules/playwright.mjs";
 const PROJECT_ROOT = process.env.SUPERCOV_PROJECT_ROOT;
 const ORIGINAL_CONFIG = process.env.SUPERCOV_ORIGINAL_PLAYWRIGHT_CONFIG;
+const withSlash = (url) => (url.endsWith("/") ? url : `${url}/`);
+const withoutSeparator = (path) => (path.endsWith("/") || path.endsWith("\\") ? path.slice(0, -1) : path);
+let projectURL;
 function belongsToProject(parentURL) {
     if (!parentURL || parentURL.includes("/node_modules/"))
         return false;
@@ -43,9 +46,8 @@ function belongsToProject(parentURL) {
     // Derive the URL the way Node derives parentURL, or the two never match on
     // Windows: a hand-built `file://C:/...` is not the `file:///C:/...` that
     // pathToFileURL produces, and every project module would read as foreign.
-    const projectURL = pathToFileURL(PROJECT_ROOT).href.replace(/\/?$/, "/");
-    const generatedURL = `${projectURL}.supercov/`;
-    return (parentURL.startsWith(projectURL) && !parentURL.startsWith(generatedURL));
+    projectURL ??= withSlash(pathToFileURL(PROJECT_ROOT).href);
+    return parentURL.startsWith(projectURL) && !parentURL.startsWith(".supercov/", projectURL.length);
 }
 // Supercov's own files, `nodeTest.mjs` among them, which takes the runner's
 // API as it is. Any other module gets the adapter for `node:test`, a
@@ -75,7 +77,7 @@ const supportModules = new Set();
 function projectFile(file) {
     if (!PROJECT_ROOT || !file.startsWith(PROJECT_ROOT))
         return false;
-    const local = file.slice(PROJECT_ROOT.replace(/[\\/]$/, "").length);
+    const local = file.slice(withoutSeparator(PROJECT_ROOT).length);
     return /^[\\/]./.test(local) && !/^[\\/]\.supercov[\\/]/.test(local) && !/[\\/]node_modules[\\/]/.test(local);
 }
 function noteLoaded(url) {
@@ -144,7 +146,7 @@ const checkoutRoots = (() => {
     catch {
         // As named.
     }
-    return roots.map((root) => root.replace(/[\\/]$/, "") + sep);
+    return roots.map((root) => withoutSeparator(root) + sep);
 })();
 // The file in the copy for a file of the checkout outside it, or undefined
 // for any other file. Dependencies and Supercov's own directory (the copy
@@ -174,7 +176,7 @@ function inCopy(file) {
 }
 // The checkout's roots as URLs: a resolved module's URL is compared as it
 // is, and only one in the checkout is made a path.
-const checkoutURLs = checkoutRoots.map((root) => pathToFileURL(root).href.replace(/\/?$/, "/"));
+const checkoutURLs = checkoutRoots.map((root) => withSlash(pathToFileURL(root).href));
 function intoCopy(resolved) {
     const url = resolved?.url;
     if (typeof url !== "string")
@@ -341,9 +343,9 @@ async function resolve(specifier, context, nextResolve) {
 let start;
 const START_ENDED = Symbol.for("supercov.resolvedStart");
 function rememberStart(path) {
-    const options = `${process.execArgv.join(" ")} ${process.env.NODE_OPTIONS ?? ""}`;
-    if (!RESOLVE_HOOK || LOADERS.test(options))
+    if (!RESOLVE_HOOK || nodeHas(LOADERS))
         return;
+    const options = `${process.execArgv.join(" ")} ${process.env.NODE_OPTIONS ?? ""}`;
     let kept;
     try {
         kept = JSON.parse(readFileSync(path, "utf8"));
@@ -426,7 +428,7 @@ function resolveSync(specifier, context, nextResolve) {
 // are given, the map this process caches names the copy's own path instead;
 // its embedded original text is what Node reports. Nothing is written: other
 // coverage tools read the file as it is on disk.
-const NODE_COVERAGE_FILTERS = process.execArgv.some((argument) => /^--test-coverage-(?:include|exclude)(?:=|$)/.test(argument)) &&
+const NODE_COVERAGE_FILTERS = process.execArgv.some((argument) => argument.startsWith("--test-coverage-") && /^--test-coverage-(?:include|exclude)(?:=|$)/.test(argument)) &&
     (Boolean(process.env.NODE_V8_COVERAGE) || process.execArgv.includes("--experimental-test-coverage"));
 const INLINE_MAP = "//# sourceMappingURL=data:application/json;base64,";
 function mapToCopy(source, filename) {
@@ -460,15 +462,19 @@ function mapToCopy(source, filename) {
 const MAP_COMMENT = `\n${INLINE_MAP}`;
 // Node looks up where a fatal error is in a file that says it has a map.
 const HELD_COMMENT = "\n//# sourceMappingURL=held";
-const IN_PACKAGE = /[\\/]node_modules[\\/]/;
+const inPackage = (name) => name.includes("node_modules") && /[\\/]node_modules[\\/]/.test(name);
 // Node throws here what an import did not find in a module.
 const LINKING = "node:internal/modules/esm/module_job";
 // Options with which Node's debugger or its test coverage reads the maps.
 // `node --test` gives each test file's process every option it has a value
 // for, `--inspect-port` among them.
-const READS_MAPS = /(?:^|\s)--(?:inspect(?:-brk|-wait)?|experimental-test-coverage)(?:[\s=]|$)/;
+const READS_MAPS = ["--inspect", "--inspect-brk", "--inspect-wait", "--experimental-test-coverage"];
 // Those that give Node module hooks to load a file by, in a thread of theirs.
-const LOADERS = /(?:^|\s)--(?:experimental-)?loader(?:[\s=]|$)/;
+const LOADERS = ["--loader", "--experimental-loader"];
+/** Whether Node was given one of these options, on its command line or in NODE_OPTIONS. */
+function nodeHas(options) {
+    return [...process.execArgv, ...(process.env.NODE_OPTIONS ?? "").split(" ")].some((given) => options.includes(given.split("=", 1)[0]));
+}
 /**
  * Whether this process runs code it was given in place of a file: on its
  * command line (`-e`), or through its standard input.
@@ -478,11 +484,10 @@ const runsGivenCode = () => process._eval !== undefined ||
 /** Holds this process's maps, unless something reads them where these hooks do not see it. */
 function holdMaps() {
     const { prepareStackTrace: nodeStack } = Error;
-    const options = `${process.execArgv.join(" ")} ${process.env.NODE_OPTIONS ?? ""}`;
     if (!LOAD_HOOK || maps.support !== Module.getSourceMapsSupport() ||
         nodeStack?.name !== "ErrorPrepareStackTrace" || process.features.typescript === "transform" ||
         process.env.NODE_V8_COVERAGE || process.env.VSCODE_INSPECTOR_OPTIONS || runsGivenCode() ||
-        READS_MAPS.test(options))
+        nodeHas(READS_MAPS))
         return false;
     const asked = () => part("./sourceMaps.cjs");
     const { findSourceMap, setSourceMapsSupport } = Module;
@@ -490,7 +495,7 @@ function holdMaps() {
     const { getCallSites } = util;
     maps.setSourceMapsSupport = setSourceMapsSupport;
     maps.nodeStack = nodeStack;
-    maps.hooked ||= LOADERS.test(options);
+    maps.hooked ||= nodeHas(LOADERS);
     maps.stack = {
         // By the name Node's own has.
         ErrorPrepareStackTrace(error, trace) {
@@ -652,8 +657,59 @@ function decoded(bytes) {
     const text = bytes.toString("utf8");
     return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
 }
+// The copy's directory, with the separator after it.
+const COPY = __dirname.slice(0, -".supercov/node_modules".length);
+let room;
+/**
+ * What `splitMap` gives of the file at `path`, where Supercov wrote that and
+ * nothing changed it since: its code alone is read. The map is most of the
+ * file, and is there to be read when something asks for it.
+ */
+function readCode(path) {
+    const sizes = path.startsWith(COPY) ? sizesOf(path.slice(COPY.length).split(sep).join("/")) : undefined;
+    if (sizes === undefined)
+        return undefined;
+    const { code, whole } = sizes;
+    const length = code + MAP_COMMENT.length;
+    let descriptor;
+    try {
+        descriptor = openSync(path, "r");
+        // One room for all of them, and as much of it in use as the longest is.
+        if (room === undefined || room.length < length)
+            room = Buffer.allocUnsafeSlow(Math.max(length, 1 << 18));
+        if (fstatSync(descriptor).size !== whole || readSync(descriptor, room, 0, length, 0) !== length || room.latin1Slice(code, length) !== MAP_COMMENT)
+            return undefined;
+    }
+    catch {
+        // Node says what is wrong with it.
+        return undefined;
+    }
+    finally {
+        if (descriptor !== undefined)
+            closeSync(descriptor);
+    }
+    return {
+        code: decoded(room.subarray(0, code)),
+        get map() {
+            return mapAt(path, code, whole);
+        },
+    };
+}
+/** The map after the first `code` bytes of a file, or one that maps nothing where the file has another text by now. */
+function mapAt(path, code, whole) {
+    try {
+        const bytes = readFileSync(path);
+        if (bytes.length === whole && bytes.latin1Slice(code, code + MAP_COMMENT.length) === MAP_COMMENT)
+            return bytes.subarray(code);
+    }
+    catch {
+        // It is gone.
+    }
+    const map = { version: 3, sources: [path], names: [], mappings: "" };
+    return `${MAP_COMMENT}${Buffer.from(JSON.stringify(map)).toString("base64")}\n`;
+}
 /** Whether a file's map is for Supercov to hold, or to give to Node. */
-const holdsMapOf = (name) => maps.stack !== undefined && !maps.others && !IN_PACKAGE.test(name);
+const holdsMapOf = (name) => maps.stack !== undefined && !maps.others && !inPackage(name);
 /** The text of the last file that was required, and of each that is imported, until it is compiled. */
 let required;
 const imported = new Map();
@@ -703,7 +759,10 @@ function countLoad() {
 let loading = false;
 const isLoading = () => loading;
 function loadSync(url, context, nextLoad) {
-    if (!url.startsWith("node:"))
+    // One that a hook of the program's resolved comes here alone.
+    if (url.startsWith("node:"))
+        askBuiltin(url);
+    else
         countLoad();
     const isRequired = context.conditions?.includes("require");
     if (!isRequired && url === RUNTIME)
@@ -712,8 +771,16 @@ function loadSync(url, context, nextLoad) {
     loading = true;
     let result;
     try {
-        if (!isRequired && context.format == null && readsAsNode() && url.startsWith("file:") && !IN_PACKAGE.test(url))
+        if (!isRequired && context.format == null && readsAsNode() && url.startsWith("file:") && !inPackage(url))
             return loadUntyped(url, context, nextLoad);
+        // An attribute no ES module can have is Node's to refuse.
+        if (!isRequired && context.format === "module" && !NODE_COVERAGE_FILTERS && readsAsNode() && url.startsWith("file:") && holdsMapOf(url) && Object.keys(context.importAttributes ?? {}).length === 0) {
+            const file = readCode(fileURLToPath(url));
+            if (file !== undefined) {
+                noteLoaded(url);
+                return { format: "module", shortCircuit: true, source: withoutMap(url, undefined, file) };
+            }
+        }
         result = nextLoad(url, context);
     }
     finally {
@@ -777,6 +844,7 @@ function loaded(url, result, file) {
 const RESOLVE_HOOK = typeof registerHooks === "function" && (LOAD_HOOK || !NODE_COVERAGE_FILTERS);
 
 module.exports = {
+    __proto__: null,
     LINKING,
     LOAD_HOOK,
     NODE_COVERAGE_FILTERS,

@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { sha256Hex } from "../../runtime/javascript/atomic.cjs";
+import { recordedTestId } from "../../runtime/javascript/runnerEvidence.cjs";
 
 const EVIDENCE = ".supercov/evidence";
 // Lists what Node loaded, and leaves the process as it was.
@@ -73,7 +74,7 @@ test("a test file whose top level stubs Node's cryptography is recorded as itsel
   });
   run(root, "stub.cjs");
   const [record] = records(root);
-  assert.match(record.testId ?? record.scope?.testId, UNSTUBBED);
+  assert.match(recordedTestId(record), UNSTUBBED);
   assert.ok(readdirSync(resolve(root, EVIDENCE)).every((name) => !name.includes("stubbed")));
 });
 
@@ -91,9 +92,9 @@ test("a file of tests loads neither Node's cryptography nor its timers' module",
   assert.deepEqual(loaded.filter((name) => /^NativeModule (?:crypto|perf_hooks)$/.test(name)), []);
   const found = records(root);
   assert.deepEqual(found.map((record) => record.test), ["one", "two"]);
-  assert.equal(new Set(found.map((record) => record.testId)).size, 2);
+  assert.equal(new Set(found.map(recordedTestId)).size, 2);
   for (const record of found) {
-    assert.match(record.testId, UNSTUBBED);
+    assert.match(recordedTestId(record), UNSTUBBED);
     assert.ok(Number.isInteger(record.durationMs));
   }
 });

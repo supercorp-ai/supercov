@@ -1594,12 +1594,12 @@ test("a rendered JSX expression records its own evaluation and passes the value 
   assert.ok(!covered.has("child"), "the unevaluated child is not recorded");
 });
 
-// A statement probe is `hits[place] === clock.e || hit(file, place)`: it
-// no longer checks `clock.fast` first. Where no async hook keeps the epoch
-// current (no `createHook`), the clock is not fast, and its epoch stays NaN
-// wherever instrumented code can run -- after registration, after a reset,
-// inside a request's carrier -- so every probe still takes the slow path and
-// works out its own context, and each request's scope still gets its hit.
+// A statement probe is `hits[place] === clock.e || hit(file, place)`, and
+// checks nothing else. Until a context is entered there is one, whose epoch
+// stays. Where no async hook can keep the epoch from then on (no
+// `createHook`), it is NaN wherever instrumented code can run -- inside a
+// request's carrier and after it -- so every probe takes the slow path and
+// works out its own context, and each request's scope gets its hit.
 for (const kind of ["records", "a snapshot"]) {
   test(`without an async hook a probe's epoch is NaN, so each request works out its own context (${kind})`, () => {
     const root = mkdtempSync(resolve(tmpdir(), "supercov-no-hook-"));
@@ -1641,10 +1641,10 @@ for (const kind of ["records", "a snapshot"]) {
       });
       assert.equal(ran.status, 0, ran.stdout + ran.stderr);
       const { seen, slowPaths, hits } = JSON.parse(ran.stdout.trim().split("\n").at(-1));
-      for (const [where, fast, isNaN] of seen) {
-        assert.equal(fast, false, where);
-        assert.equal(isNaN, true, where);
-      }
+      assert.deepEqual(seen, [
+        ["registered", true, true], ["reset", true, false],
+        ["carrier first", false, true], ["carrier second", false, true], ["after", false, true],
+      ]);
       // Every probe went to the runtime, as with the `fast` check: none was
       // taken for already seen in another request's context.
       assert.equal(slowPaths, 4);

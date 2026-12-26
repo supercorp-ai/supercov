@@ -8,18 +8,33 @@
 // - one of Supercov's own files when something first needs it (`part`);
 // - a built-in module that Supercov changes when the program first asks for
 //   it (`onBuiltin`).
-const { Buffer } = require("node:buffer");
-const Module = require("node:module");
-const fs = require("node:fs");
-const { basename, dirname, relative: relativePath, resolve, sep } = require("node:path");
-const { fileURLToPath, pathToFileURL } = require("node:url");
+// And some of what V8 does anew in each process takes it longer than most of
+// what is done here:
+// - it makes each regular expression: where words tell most cases, they do;
+// - it makes a class of objects for each name added to an object: one of many
+//   names has no prototype, and V8 keeps it as a table.
+const { hrtime, getBuiltinModule: nodeBuiltin, reallyExit } = process;
+const nodes = nodeBuiltin ?? require;
+const { Buffer } = nodes("node:buffer");
+const Module = nodes("node:module");
+const fs = nodes("node:fs");
+const { basename, dirname, relative: relativePath, resolve, sep } = nodes("node:path");
+const { fileURLToPath, pathToFileURL } = nodes("node:url");
 
 // Node's functions as they are before the program runs. A test may put its
 // own in their place, and what Supercov reads and writes goes past those.
-const { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, } = fs;
-const files = { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync };
+const { chmodSync, closeSync, constants: { O_APPEND, O_CREAT, O_WRONLY }, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = fs;
+const ADDING = O_APPEND | O_CREAT | O_WRONLY;
+/**
+ * Adds a text to a file, or makes it. Node's own calls whatever is
+ * `fs.writeFileSync` at the time: a test that had a stand-in there, which
+ * writes nothing, lost the record of itself.
+ */
+function appendFileSync(path, text, { mode } = {}) {
+    writeFileSync(path, text, { encoding: "utf8", flag: ADDING, mode });
+}
+const files = { __proto__: null, appendFileSync, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync };
 const { random } = Math;
-const { hrtime, getBuiltinModule: nodeBuiltin } = process;
 const { _load: load, registerHooks } = Module;
 const { _compile: compile } = Module.prototype;
 
@@ -44,8 +59,9 @@ const { own } = module;
  * cache has it too, so an `import` or `require` of the file gives this one.
  *
  * The runtime is an ES module, for browsers and for the contexts Vitest loads
- * it into. Here its exports become CommonJS ones as it is read: each ES
- * module costs a process several times what a CommonJS one does.
+ * it into. Here the object of all it exports becomes a CommonJS module's as it
+ * is read: each ES module costs a process several times what a CommonJS one
+ * does.
  */
 function part(name) {
     let module = parts.get(name);
@@ -54,10 +70,8 @@ function part(name) {
         // The hook and this file came by Node's own `require`.
         module = name === RUNTIME ? undefined : Module._cache[file];
         if (module === undefined) {
-            module = new Module(file);
-            module.filename = file;
-            module.paths = [];
-            module.require = requirePart;
+            // As `new Module(file)` has it, which works the directory out each time.
+            module = { __proto__: Module.prototype, id: file, path: __dirname, exports: {}, filename: file, loaded: false, children: [], paths: [], require: requirePart };
             const compiled = own?.files[name];
             let text;
             if (compiled === undefined) {
@@ -83,7 +97,7 @@ function part(name) {
             }
             module.loaded = true;
             if (name === RUNTIME)
-                own?.keepAtExit();
+                own?.keepAtExit?.();
         }
         else
             parts.set(name, module);
@@ -94,8 +108,7 @@ function requirePart(id) {
     return id.startsWith("./") ? part(id) : builtin(id);
 }
 function asCommonJs(text) {
-    const at = text.lastIndexOf("\nexport {");
-    return `"use strict";${text.slice(0, at)}\nmodule.exports = {${text.slice(at + "\nexport {".length)}`;
+    return `"use strict";${text.slice(0, text.lastIndexOf("\nexport {"))}\nmodule.exports = directRuntimeApi;`;
 }
 // Node gives `import()` to the files it loads itself, and register.mjs, which
 // is one, lends its own: Supercov's ES modules, by their names here.
@@ -110,18 +123,41 @@ function installRuntime() {
     process.__SUPERCOV_DIRECT_RUNTIME__ ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
 }
 
+/** A list the engine left beside the runtime, empty where it left none. */
+function listed(name) {
+    try {
+        return JSON.parse(readFileSync(`${__dirname}${sep}${name}`, "utf8"));
+    }
+    catch {
+        return [];
+    }
+}
+let rewritten;
 let measured;
 /** The files of the copy that Supercov rewrote, by path from its root. */
 function measuredFiles() {
-    if (measured === undefined) {
-        try {
-            measured = new Set(JSON.parse(readFileSync(`${__dirname}${sep}authored-sources.json`, "utf8")));
-        }
-        catch {
-            measured = new Set();
-        }
+    rewritten ??= listed("authored-sources.json");
+    return measured ??= new Set(rewritten);
+}
+let sizes;
+/**
+ * How many bytes of such a file are its code, which its map follows, and how
+ * many it has with that. Undefined for another file.
+ */
+function sizesOf(file) {
+    rewritten ??= listed("authored-sources.json");
+    // Two for each file, in the order of the names, which are sorted.
+    sizes ??= listed("authored-sizes.json");
+    let low = 0;
+    let high = rewritten.length;
+    while (low < high) {
+        const middle = (low + high) >> 1;
+        if (rewritten[middle] < file)
+            low = middle + 1;
+        else
+            high = middle;
     }
-    return measured;
+    return rewritten[low] === file && low * 2 < sizes.length ? { code: sizes[low * 2], whole: sizes[low * 2 + 1] } : undefined;
 }
 
 // ---- The copies' source maps ----------------------------------------------
@@ -198,6 +234,9 @@ function callSites(above, limit) {
 // `child_process` alone brings 37 of Node's own modules, and most processes
 // start no other.
 const changes = new Map();
+// Whether what comes before the program (beforeProgram.cjs) is being done,
+// which tells Node of all it changed at its end.
+const setup = { underway: false };
 const named = (id) => (id.startsWith("node:") ? id.slice(5) : id);
 /**
  * Changes a built-in module before the program first sees it. One that is
@@ -206,7 +245,8 @@ const named = (id) => (id.startsWith("node:") ? id.slice(5) : id);
 function onBuiltin(name, change) {
     if (process.moduleLoadList?.includes(`NativeModule ${name}`) ?? true) {
         change(builtin(name));
-        Module.syncBuiltinESMExports();
+        if (!setup.underway)
+            Module.syncBuiltinESMExports();
         return;
     }
     const waiting = changes.get(name);
@@ -217,9 +257,9 @@ function onBuiltin(name, change) {
 }
 /** The program asks for a module: it is changed first. */
 function askBuiltin(id) {
-    if (changes.size === 0)
-        return;
     const name = named(id);
+    if (!callsBack && CALLS_BACK.has(name))
+        callsBackNow();
     // These take `child_process`'s functions as they load.
     if (name === "cluster" || name === "test")
         askBuiltin("child_process");
@@ -233,9 +273,47 @@ function askBuiltin(id) {
 }
 /** Every change, now: where Node tells this thread of no `import`. */
 function askEveryBuiltin() {
+    callsBackNow();
     for (const name of [...changes.keys()])
         askBuiltin(name);
     Module.syncBuiltinESMExports();
+}
+// By these Node can call a program's functions in the middle of a call of the
+// program's own, and in another context than that call's: from its parsers and
+// its sessions, from an inspector, from a script whose promises go on as it
+// ends. With `async_hooks` the program does so itself, and with a flag of V8's.
+// So can what it finds in Node's bindings, and an addon (`start`).
+const CALLS_BACK = new Set(["_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server", "_stream_wrap", "_tls_common", "_tls_wrap", "async_hooks", "ffi", "http", "http2", "https", "inspector", "inspector/promises", "quic", "tls", "v8", "vm"]);
+// Whether that can be by now. Where Node does not tell of each `import`, it can.
+let callsBack = typeof registerHooks !== "function";
+const untold = [];
+function callsBackNow() {
+    callsBack = true;
+    for (const tell of untold.splice(0))
+        tell();
+}
+/** A resolve hook of the program's can name a built-in, and only a load hook sees that. */
+function hidesBuiltins() {
+    if (!part("./moduleHooks.cjs").LOAD_HOOK)
+        callsBackNow();
+}
+/** Has `tell` called before that can be. False where it can be by now. */
+function beforeCallbacks(tell) {
+    if (callsBack)
+        return false;
+    untold.push(tell);
+    return true;
+}
+/** Has `first` called before each call of a function of `process`'s. */
+function beforeCall(name, first) {
+    const native = process[name];
+    if (typeof native === "function")
+        process[name] = {
+            [native.name](...args) {
+                first();
+                return Reflect.apply(native, this, args);
+            },
+        }[native.name];
 }
 // `require` and `process.getBuiltinModule` ask for a module here, `import` in
 // the resolve hook register.mjs has.
@@ -257,12 +335,18 @@ let started = false;
 function start(npm) {
     // Another preload can turn maps on for a tool of its own: Node makes this
     // anew each time. One that ran before this may have.
-    if (process._preload_modules?.[0]?.endsWith("v8CoverageHook.cjs"))
+    const first = process._preload_modules?.[0]?.endsWith("v8CoverageHook.cjs");
+    if (first)
         maps.support = Module.getSourceMapsSupport?.();
     if (started)
         return;
     started = true;
     ofNpm = npm === true;
+    const here = pathToFileURL(__dirname + sep).href;
+    const options = `${process.env.NODE_OPTIONS} ${process.execArgv.join(" ")}`;
+    // What a preload that ran before these asked for, nothing here has seen.
+    callsBack ||= !first || ["-loader", "--expose", "natives"].some((option) => options.includes(option)) ||
+        options.indexOf("--import") !== options.lastIndexOf("--import", options.indexOf(`${here}register.mjs`));
     Module._load = supercovStartLoad;
     // Hooks registered before Supercov's are called by them, and those of a
     // thread of their own by all others.
@@ -272,6 +356,7 @@ function start(npm) {
             Module[name] = {
                 [name](...args) {
                     maps.hooked = true;
+                    hidesBuiltins();
                     return Reflect.apply(native, this, args);
                 },
             }[name];
@@ -285,13 +370,94 @@ function start(npm) {
             }
             return Reflect.apply(nodeBuiltin, this, [id]);
         };
-    else
-        // The runtime asks for Node's own modules by it, or by this.
-        Object.defineProperty(process, Symbol.for("supercov.builtin"), { value: builtin, configurable: true });
+    if (typeof registerHooks === "function") {
+        beforeCall("_tickCallback", callsBackNow);
+        beforeCall("binding", callsBackNow);
+        // An addon can have more to do as Node takes it apart.
+        beforeCall("dlopen", () => {
+            nodeEnds = true;
+            callsBackNow();
+        });
+    }
+    // The runtime asks for Node's own modules by this, not in the program's name.
+    Object.defineProperty(process, Symbol.for("supercov.builtin"), { value: builtin, configurable: true });
+    Object.defineProperty(process, Symbol.for("supercov.beforeCallbacks"), { value: beforeCallbacks, configurable: true });
     // For the files that Node loads as ES modules, by their directory, and for
     // the runtime, which also runs where there is no such file.
-    Object.defineProperty(process, Symbol.for(`supercov ${pathToFileURL(__dirname + sep).href}`), { value: module.exports, configurable: true });
+    Object.defineProperty(process, Symbol.for(`supercov ${here}`), { value: module.exports, configurable: true });
     process[ON_BUILTIN] ?? Object.defineProperty(process, ON_BUILTIN, { value: onBuiltin, configurable: true });
+    // And for the end of the process.
+    Object.defineProperty(process, Symbol.for("supercov.ending"), { value: { leaveAtOnce, noteListeners }, configurable: true });
+    mayLeave(options);
+}
+
+// ---- How a process ends ---------------------------------------------------
+
+// Before a process whose work is done ends, Node takes apart all it made for
+// it: each handle, each module, the heap. That takes two or three milliseconds,
+// and nothing outside the process shows it. `process.exit()` leaves it to the
+// system, and so does a process here that ended well, once every listener for
+// its "exit" has run. Not one that has more to do then, or may have:
+// - promises that a listener of the program's made, which Node still runs;
+// - what an addon does as Node takes it apart;
+// - a database that Node closes, a server whose socket's file it removes, or
+//   what else was open without keeping the process alive.
+// Threads still at work are none of these: both ways stop them first. (An
+// `import` of `node:util` loads `worker_threads`.)
+const TAKEN_APART = new Set(["cluster", "ffi", "http", "https", "http2", "inspector", "quic", "repl", "sqlite", "tls", "trace_events", "wasi"].map((name) => `NativeModule ${name}`));
+const SHOWS_THE_END = ["--build-snapshot", "--build_snapshot", "--inspect", "--trace-exit", "--trace_exit"];
+let nodeEnds = true;
+function mayLeave(options) {
+    const { chdir, moduleLoadList, platform, versions } = process;
+    // The `net` a process has for what it prints is there once it prints, and
+    // one that is there by now is that of its channel to who started it. A
+    // Node that tells of no `import` could not say when the program asks.
+    if (typeof reallyExit !== "function" || typeof Module.registerHooks !== "function" ||
+        versions.bun || versions.electron || platform === "win32" || chdir.disabled ||
+        (moduleLoadList?.includes("NativeModule net") ?? true) ||
+        SHOWS_THE_END.some((option) => options.includes(option)))
+        return;
+    nodeEnds = false;
+    onBuiltin("net", () => {
+        nodeEnds = true;
+    });
+    for (const name of ["prependListener", "prependOnceListener"]) {
+        const { [name]: prepend } = process;
+        Object.defineProperty(process, name, {
+            configurable: true,
+            writable: true,
+            value: {
+                [name](...args) {
+                    nodeEnds ||= args[0] === "exit";
+                    return Reflect.apply(prepend, this, args);
+                },
+            }[name],
+        });
+    }
+}
+/**
+ * Whether the program listens for the end of the process: Supercov's own
+ * listeners have names that say whose they are. Asked before one of those is
+ * put in, too: what is called before it can be gone when its turn comes.
+ */
+function noteListeners() {
+    nodeEnds ||= process.listeners("exit").some(({ name }) => !String(name).startsWith("supercov"));
+}
+/** Ends the process, from a listener for its "exit", where nothing is left to do after those. */
+async function leaveAtOnce(code) {
+    try {
+        noteListeners();
+        if (nodeEnds || code !== 0 || process.reallyExit !== reallyExit || Object.hasOwn(process, "emit") ||
+            process.moduleLoadList.some((name) => TAKEN_APART.has(name)))
+            return;
+        // Node still runs what waits for a promise after the last listener.
+        await undefined;
+        if (!process.exitCode)
+            Reflect.apply(reallyExit, process, [code]);
+    }
+    catch {
+        // Node ends it.
+    }
 }
 
 // ---- What a process writes ------------------------------------------------
@@ -324,11 +490,17 @@ let cachedProcessInstanceToken;
 function processInstanceToken() {
     return cachedProcessInstanceToken ??= instanceToken();
 }
+// A process is in a container from its start, and its environment says so then:
+// a read of that takes a call into Node, and each test's record asks.
+const inContainer = process.env.SUPERCOV_CONTAINER === "1";
+// Whether each test's record is on the disk before the next test runs, for a
+// process whose machine can be gone at any moment.
+const SYNCS_EACH_TEST = process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1";
 // In a container Supercov's `docker` launcher mounts the run's directory
 // into, its user (root) owns what it creates there; a directory made with
 // the usual mask would keep the run, outside, from removing what goes in it.
 function makeDirectory(directory) {
-    if (process.env.SUPERCOV_CONTAINER !== "1")
+    if (!inContainer)
         return mkdirSync(directory, { recursive: true });
     const previous = process.umask(0);
     try {
@@ -341,10 +513,9 @@ function makeDirectory(directory) {
 // And a file made there is readable by every user, whatever the process's
 // mask: a container's root wrote evidence only it could read, and the run,
 // as another user, recorded nothing ("Permission denied", 4.24.1).
-const inContainer = () => process.env.SUPERCOV_CONTAINER === "1";
-const fileMode = () => (inContainer() ? 0o666 : 0o600);
+const FILE_MODE = inContainer ? 0o666 : 0o600;
 function openToAll(path) {
-    if (!inContainer())
+    if (!inContainer)
         return;
     try {
         chmodSync(path, 0o666);
@@ -355,17 +526,17 @@ function openToAll(path) {
 }
 /** Append a complete local record; process exit closes it before publication. */
 function appendJsonLineSync(path, data) {
-    const opening = inContainer() && !existsSync(path);
+    const opening = inContainer && !existsSync(path);
     const line = data.endsWith("\n") ? data : `${data}\n`;
     try {
-        appendFileSync(path, line, { mode: fileMode() });
+        appendFileSync(path, line, { mode: FILE_MODE });
     }
     catch (error) {
         // Its directory is mostly there: the first to write makes it.
         if (error.code !== "ENOENT")
             throw error;
         makeDirectory(dirname(path));
-        appendFileSync(path, line, { mode: fileMode() });
+        appendFileSync(path, line, { mode: FILE_MODE });
     }
     if (opening)
         openToAll(path);
@@ -374,7 +545,7 @@ function appendJsonLineSync(path, data) {
 // write, and the system puts it after what the file holds then. A guest or a
 // container writes through a mount, which need not promise that, and clones
 // of one guest share even a pid: there each process has a file of its own.
-const sharesFiles = () => process.env.SUPERCOV_EXECUTION_LOG_SHARD === undefined && !inContainer();
+const SHARES_FILES = process.env.SUPERCOV_EXECUTION_LOG_SHARD === undefined && !inContainer;
 let lastFile = {};
 /** A test file as its records name it: from the working directory. */
 function localFile(file) {
@@ -384,7 +555,15 @@ function localFile(file) {
     const directory = process.cwd();
     if (file !== lastFile.file || directory !== lastFile.directory) {
         const absolute = file.startsWith("file:") ? fileURLToPath(file) : file;
-        lastFile = { file, directory, local: relativePath(directory, absolute).split(sep).join("/") };
+        // Mostly the rest of its path, unless there is something to work out in it.
+        const rest = sep === "/" && absolute.startsWith(`${directory}/`) ? absolute.slice(directory.length) : "/.";
+        lastFile = {
+            file,
+            directory,
+            local: rest.includes("/.") || rest.includes("//") || rest.endsWith("/")
+                ? relativePath(directory, absolute).split(sep).join("/")
+                : rest.slice(1),
+        };
     }
     return lastFile.local;
 }
@@ -394,7 +573,7 @@ const nodeTestEntry = Symbol.for("supercov.nodeTestEntry");
 function writeNodeTestProcessTime(file, durationMs, writer) {
     const background = writer && file === process[nodeTestEntry] ? basename(writer) : undefined;
     const name = `${process.pid}-${processInstanceToken()}`;
-    const path = resolve(process.env.SUPERCOV_EVIDENCE_DIR, sharesFiles() ? "node-test-processes.jsonl" : `node-test-process-${name}.jsonl`);
+    const path = resolve(process.env.SUPERCOV_EVIDENCE_DIR, SHARES_FILES ? "node-test-processes.jsonl" : `node-test-process-${name}.jsonl`);
     // The worker its tests' records name (runnerEvidence.cjs).
     appendJsonLineSync(path, JSON.stringify({ worker: `node:test-${name}`, file: localFile(file), durationMs: Math.ceil(durationMs), background }));
 }
@@ -451,7 +630,8 @@ function writePlaywrightCacheWhole() {
             rmSync(partial, { force: true });
         }
     };
-    Module.syncBuiltinESMExports();
+    if (!setup.underway)
+        Module.syncBuiltinESMExports();
 }
 
 // A pid is not an identity: pool VMs restored from one snapshot run clones
@@ -463,10 +643,10 @@ function writePlaywrightCacheWhole() {
 // share their entropy state.
 let executionLog;
 function executionLogPath(configured) {
-    const named = (suffix) => `${configured.replace(/\.jsonl$/, "")}.${suffix}.jsonl`;
+    const named = (suffix) => `${configured.endsWith(".jsonl") ? configured.slice(0, -".jsonl".length) : configured}.${suffix}.jsonl`;
+    if (SHARES_FILES)
+        return named("host");
     const shard = (process.env["SUPERCOV_EXECUTION_LOG_SHARD"] ?? "host").replace(/[^A-Za-z0-9_.-]/g, "_");
-    if (sharesFiles())
-        return named(shard);
     const own = (token) => named(`${shard}.${process.pid}-${token}`);
     executionLog ??= { token: instanceToken(), path: undefined, size: 0 };
     const path = own(executionLog.token);
@@ -492,7 +672,9 @@ function recordExecution(value) {
     try {
         const path = executionLogPath(configuredPath);
         const line = JSON.stringify({
-            at: new Date().toISOString(),
+            // As a number: the first date a process writes out has V8 read
+            // the machine's time zone, half a millisecond of each process.
+            at: String(Date.now()),
             pid: process.pid,
             ppid: process.ppid,
             ...value,
@@ -522,6 +704,10 @@ function commandSummary(argv) {
 }
 
 module.exports = {
+    __proto__: null,
+    FILE_MODE,
+    SHARES_FILES,
+    SYNCS_EACH_TEST,
     appendJsonLineSync,
     askBuiltin,
     askEveryBuiltin,
@@ -529,18 +715,20 @@ module.exports = {
     callSites,
     commandSummary,
     compile,
-    fileMode,
     files,
     heldFile,
+    hidesBuiltins,
     installRuntime,
     instanceToken,
     isMeasured,
     isNpm,
+    leaveAtOnce,
     localFile,
     makeDirectory,
     maps,
     measuredFiles,
     modules,
+    noteListeners,
     onBuiltin,
     openToAll,
     own,
@@ -552,8 +740,10 @@ module.exports = {
     recordExecution,
     registerHooks,
     relativePath,
+    sizesOf,
     safeArgument,
     setRuntime,
+    setup,
     start,
     writeNodeTestProcessTime,
     writePlaywrightCacheWhole,
