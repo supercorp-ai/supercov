@@ -172,36 +172,38 @@ struct Record {
 
 impl Record {
     /// What something other than a test did.
-    fn setup(failed: bool, probes: Vec<u32>) -> Self {
+    fn setup(probes: Vec<u32>) -> Self {
         Self {
             setup: true,
-            status: if failed { "failed" } else { "passed" },
+            status: "passed",
             probes,
             ..Self::default()
+        }
+    }
+
+    /// The same test once more: it ran what it ran in any of its attempts.
+    fn and(&mut self, other: Self) {
+        self.probes = union(&[std::mem::take(&mut self.probes), other.probes]);
+        self.mixed |= other.mixed;
+        if let Some(milliseconds) = other.milliseconds {
+            *self.milliseconds.get_or_insert_default() += milliseconds;
         }
     }
 
     /// The same test in another process, as one for another framework is: it
     /// passed where it did so in each.
     fn elsewhere(&mut self, other: Self) {
-        self.probes = union(&[std::mem::take(&mut self.probes), other.probes]);
-        self.mixed |= other.mixed;
         if ended(other.status) > ended(self.status) {
             self.status = other.status;
         }
-        if let Some(milliseconds) = other.milliseconds {
-            *self.milliseconds.get_or_insert_default() += milliseconds;
-        }
+        self.and(other);
     }
 
     /// The same test in the same process: tried again after it failed, or
     /// repeated for good measure. How it ended last is how it ended.
-    fn again(&mut self, mut other: Self) {
-        if other.status == self.status {
-            other.probes = union(&[std::mem::take(&mut self.probes), other.probes]);
-        }
-        other.mixed |= self.mixed;
-        *self = other;
+    fn again(&mut self, other: Self) {
+        self.status = other.status;
+        self.and(other);
     }
 }
 
@@ -224,14 +226,27 @@ impl Records {
             None => self.all.push((identity, record)),
         }
     }
+
+    /// What ran most of the tests.
+    fn most(&self) -> String {
+        let mut runners = BTreeMap::<&str, usize>::new();
+        for (_, record) in &self.all {
+            *runners.entry(&record.runner).or_default() += 1;
+        }
+        let most = runners.into_iter().max_by_key(|(_, tests)| *tests);
+        most.map(|(runner, _)| runner.to_owned())
+            .unwrap_or_default()
+    }
 }
 
 /// What one process wrote.
 #[derive(Default)]
 struct Process {
     records: Records,
-    /// Of each group of tests, whether one of them passed.
-    groups: BTreeMap<Identity, bool>,
+    /// Of each group of tests, whether one of them passed, and what ran them.
+    groups: BTreeMap<Identity, (bool, String)>,
+    /// The group of each record that is one's own work.
+    setups: Vec<(Identity, Identity)>,
     outside: Vec<Vec<u32>>,
 }
 
@@ -245,11 +260,24 @@ impl Process {
             process.take(*kind, content);
             bytes = rest;
         }
+        for (identity, group) in std::mem::take(&mut process.setups) {
+            let Some((works, runner)) = process.groups.get(&group) else {
+                continue;
+            };
+            let record = &mut process.records.all[process.records.places[&identity]].1;
+            record.runner.clone_from(runner);
+            // Where every test of a group failed, what the group did is no
+            // evidence that it works.
+            if !works {
+                record.status = "failed";
+            }
+        }
         process
     }
 
-    /// A test's frame (`T`) comes as the test ends, a group's (`G`) after
-    /// those of its tests, and what ran outside them (`O`) when it is known.
+    /// A test's frame (`T`) comes as the test ends, a group's (`G`) before
+    /// those of its tests, after them or both, and what ran outside them (`O`)
+    /// when it is known.
     fn take(&mut self, kind: u8, content: &[u8]) -> Option<()> {
         if kind == b'O' {
             self.outside.push(End::read(content)?.probes);
@@ -259,11 +287,9 @@ impl Process {
         let (group, rest) = text(rest)?;
         let of = (package.clone(), group);
         if kind == b'G' {
-            // Where every test of a group failed, what the group did is no
-            // evidence that it works.
-            let failed = self.groups.get(&of) == Some(&false);
-            let record = Record::setup(failed, End::read(rest)?.probes);
+            let record = Record::setup(End::read(rest)?.probes);
             let identity = (package, legible(&of.1) + GROUP_SETUP);
+            self.setups.push((identity.clone(), of));
             self.records.put(identity, record, Record::again);
             return Some(());
         }
@@ -274,7 +300,9 @@ impl Process {
         let (tags, rest) = text(rest)?;
         let (mixed, rest) = text(rest)?;
         let end = End::read(rest)?;
-        *self.groups.entry(of).or_default() |= end.status != "failed";
+        let group = self.groups.entry(of).or_default();
+        group.0 |= end.status != "failed";
+        group.1.clone_from(&runner);
         let record = Record {
             case: (class, method),
             runner,
@@ -371,13 +399,19 @@ impl Recorded {
                 outside.push(std::mem::take(&mut record.probes));
             }
         }
-        let outside = union(&outside);
+        let mut outside = union(&outside);
+        // A program beside the product has probes too, and proves nothing.
+        outside.retain(|probe| measured.probes.contains_key(&u64::from(*probe)));
         if !outside.is_empty() {
             // Where no test was told of, all of the run is here, and what ran
             // in a run that failed is no evidence that anything works.
             let failed = exit_code != 0 && records.all.is_empty();
             let identity = (".".to_owned(), OUTSIDE.to_owned());
-            let record = Record::setup(failed, outside);
+            let mut record = Record::setup(outside);
+            record.runner = records.most();
+            if failed {
+                record.status = "failed";
+            }
             records.all.push((identity, record));
         }
         let (tests, outcomes) = records
@@ -394,7 +428,11 @@ impl Recorded {
                     attributed: !record.mixed,
                     setup: record.setup,
                 };
-                let probes = record.probes.into_iter().map(|probe| (probe, 1));
+                let second = |probe: &u32| measured.both.get(probe).copied();
+                let more = record.probes.iter().filter_map(second);
+                let more = more.collect::<Vec<_>>();
+                let probes = record.probes.into_iter().chain(more);
+                let probes = probes.map(|probe| (probe, 1));
                 let test = OwnedTestEvidence {
                     name,
                     package,
@@ -417,5 +455,284 @@ impl Recorded {
         };
         read_ends(&mut evidence, &measured.probes);
         CSharpRecorded { evidence, outcomes }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::csharp_map::{Build, measured};
+    use crate::csharp_project::CSharpFiles;
+    use crate::test_directory::TestDirectory;
+
+    fn directory() -> TestDirectory {
+        TestDirectory::adopt(tempfile::tempdir().unwrap().keep())
+    }
+
+    /// A frame as `runtime/csharp/runtime/Supercov.cs` writes it: `probes` is
+    /// the gap before each probe, in the bytes it is written with.
+    fn frame(kind: u8, names: &[&str], status: u8, microseconds: u64, probes: &[u8]) -> Vec<u8> {
+        let mut content = Vec::new();
+        for name in names {
+            content.extend((name.len() as u32).to_le_bytes());
+            content.extend(name.as_bytes());
+        }
+        content.push(status);
+        content.extend(microseconds.to_le_bytes());
+        content.extend(probes);
+        let mut frame = vec![kind];
+        frame.extend((content.len() as u32).to_le_bytes());
+        frame.extend(content);
+        frame
+    }
+
+    fn test(name: &str, status: u8, probes: &[u8]) -> Vec<u8> {
+        let names = [
+            "Tests",
+            "Group",
+            name,
+            "Class",
+            "Method",
+            "xunit",
+            "slow\nsize=1",
+            "",
+        ];
+        frame(b'T', &names, status, 1_500, probes)
+    }
+
+    /// The same, of a test that ran along with others of its group.
+    fn beside_others(name: &str, status: u8, probes: &[u8]) -> Vec<u8> {
+        let names = [
+            "Tests", "Group", name, "Class", "Method", "xunit", "", "mixed",
+        ];
+        frame(b'T', &names, status, 0, probes)
+    }
+
+    /// A project of one file, in which each of the first 256 probes stands
+    /// for a statement.
+    fn project() -> Measured {
+        let copy = directory();
+        let path = copy.join("M.cs");
+        std::fs::write(&path, "x".repeat(256)).unwrap();
+        let statements = (0..256).map(|probe| json!([probe, probe, probe + 1]));
+        let build = json!({
+            "project": copy.join("M.csproj"),
+            "framework": "net8.0",
+            "assembly": "M",
+            "tests": false,
+            "unmeasured": [],
+            "untold": [],
+            "files": [{
+                "path": path,
+                "functions": [],
+                "statements": Vec::from_iter(statements),
+                "branches": [],
+                "decisions": [],
+                "limitations": [],
+            }],
+            "cases": [],
+        });
+        let builds = [serde_json::from_value::<Build>(build).unwrap()];
+        let files = CSharpFiles {
+            sources: vec!["M.cs".into()],
+            ..CSharpFiles::default()
+        };
+        measured(&copy, &builds, &[], files, None, &BTreeMap::new()).unwrap()
+    }
+
+    /// What a run has to say whose processes wrote `files`: of each test its
+    /// name, how it ended, how long it took and what it reached.
+    fn told(files: &[Vec<Vec<u8>>], exit_code: i32) -> Vec<String> {
+        let run = directory();
+        for (index, frames) in files.iter().enumerate() {
+            std::fs::write(run.join(index.to_string()), frames.concat()).unwrap();
+        }
+        let recorded = read_csharp_evidence(&run).unwrap();
+        let recorded = recorded.assemble(&project(), exit_code);
+        let tests = recorded.evidence.tests.iter().zip(&recorded.outcomes);
+        tests
+            .map(|(test, outcome)| {
+                assert_eq!((&test.name, &test.status), (&outcome.name, &outcome.status));
+                assert_eq!(test.unattributed, !outcome.attributed);
+                let kind = if outcome.setup { "setup" } else { "test" };
+                let time = test.duration_ms.map(|time| format!(" {time} ms"));
+                let probes = Vec::from_iter(test.probes.keys());
+                format!(
+                    "{kind} {}/{} {}{} {probes:?}",
+                    test.package,
+                    test.name,
+                    test.status,
+                    time.unwrap_or_default()
+                )
+            })
+            .collect()
+    }
+
+    /// A probe is written as how many are between it and the one before, in
+    /// as many bytes as that takes.
+    #[test]
+    fn every_test_has_what_it_reached() {
+        let files = [vec![
+            test("First", 1, &[0, 0, 2]),
+            test("Second", 0, &[200, 1]),
+            test("Third", 2, &[]),
+            frame(b'O', &[], 0, 0, &[3]),
+        ]];
+        assert_eq!(
+            told(&files, 0),
+            [
+                "test Tests/First passed 2 ms [0, 1, 4]",
+                "test Tests/Second failed 2 ms [200]",
+                "test Tests/Third skipped 2 ms []",
+                "setup ./#<outside every test> passed [3]",
+            ]
+        );
+    }
+
+    /// In one process a test runs again because it failed, or to be sure: it
+    /// ended as it ended last. In another it is the same test for another
+    /// framework, and passed where it did in both.
+    #[test]
+    fn a_test_that_runs_more_than_once_is_one() {
+        let files = [
+            vec![
+                test("Retried", 0, &[0]),
+                test("Retried", 1, &[1]),
+                test("Repeated", 1, &[2]),
+                test("Repeated", 1, &[3]),
+                test("Elsewhere", 1, &[4]),
+                test("Failing", 0, &[5]),
+            ],
+            vec![test("Elsewhere", 0, &[6]), test("Failing", 1, &[7])],
+        ];
+        assert_eq!(
+            told(&files, 1),
+            [
+                "test Tests/Retried passed 4 ms [0, 1]",
+                "test Tests/Repeated passed 4 ms [2, 3]",
+                "test Tests/Elsewhere failed 4 ms [4, 6]",
+                "test Tests/Failing failed 4 ms [5, 7]",
+            ]
+        );
+    }
+
+    /// What a fixture does is its group's. Where every test of the group
+    /// failed, that is no evidence that it works.
+    #[test]
+    fn a_group_s_own_work_is_beside_its_tests() {
+        let group = |probes: &[u8]| frame(b'G', &["Tests", "Group"], 0, 0, probes);
+        assert_eq!(
+            told(&[vec![test("A", 0, &[0]), group(&[1])]], 1)[1],
+            "setup Tests/Group#<fixture setup> failed [1]"
+        );
+        let files = [vec![test("A", 0, &[0]), test("B", 1, &[0]), group(&[1])]];
+        assert_eq!(
+            told(&files, 1)[2],
+            "setup Tests/Group#<fixture setup> passed [1]"
+        );
+        // Its tests are another process's, or were never told of.
+        assert_eq!(
+            told(&[vec![group(&[1])]], 0),
+            ["setup Tests/Group#<fixture setup> passed [1]"]
+        );
+    }
+
+    /// What is no test's is listed with the tests of one framework: those of
+    /// its group, or most of them.
+    #[test]
+    fn what_is_no_test_s_is_listed_with_the_tests_beside_it() {
+        let by = |runner: &str, group: &str, name: &str| {
+            let names = ["Tests", group, name, "", "", runner, "", ""];
+            frame(b'T', &names, 1, 0, &[])
+        };
+        let run = directory();
+        let frames = [
+            by("xunit", "One", "A"),
+            frame(b'G', &["Tests", "Two"], 0, 0, &[1]),
+            by("nunit", "Two", "B"),
+            frame(b'G', &["Tests", "One"], 0, 0, &[1]),
+            by("nunit", "Two", "C"),
+            frame(b'G', &["Tests", "Three"], 0, 0, &[1]),
+            frame(b'O', &[], 0, 0, &[1]),
+        ];
+        std::fs::write(run.join("1"), frames.concat()).unwrap();
+        let recorded = read_csharp_evidence(&run).unwrap();
+        let outcomes = recorded.assemble(&project(), 0).outcomes;
+        let runners = outcomes.iter().filter(|outcome| outcome.setup);
+        let runners = runners.map(|outcome| (outcome.name.as_str(), outcome.runner.as_str()));
+        assert_eq!(
+            Vec::from_iter(runners),
+            [
+                ("Two#<fixture setup>", "nunit"),
+                ("One#<fixture setup>", "xunit"),
+                ("Three#<fixture setup>", ""),
+                ("#<outside every test>", "nunit"),
+            ]
+        );
+    }
+
+    /// Nobody can say which of the tests that share their probes reached
+    /// what: the run did, by those that passed.
+    #[test]
+    fn what_tests_did_together_the_run_did() {
+        let files = [vec![
+            beside_others("A", 1, &[0]),
+            beside_others("B", 0, &[1]),
+            // Alone the second time, and still not told apart from the first.
+            test("A", 1, &[2]),
+        ]];
+        assert_eq!(
+            told(&files, 1),
+            [
+                "test Tests/A passed 2 ms []",
+                "test Tests/B failed 0 ms [1]",
+                "setup ./#<outside every test> passed [0, 2]",
+            ]
+        );
+    }
+
+    /// Where no test was told of, all of the run is its work outside them,
+    /// and a run that failed proves nothing. Neither does one that reached
+    /// only what is not measured: the program that tests the product.
+    #[test]
+    fn a_run_without_tests_counts_as_a_whole() {
+        let program = [vec![frame(b'O', &[], 0, 0, &[0, 1])]];
+        assert_eq!(
+            told(&program, 0),
+            ["setup ./#<outside every test> passed [0, 2]"]
+        );
+        assert_eq!(
+            told(&program, 3),
+            ["setup ./#<outside every test> failed [0, 2]"]
+        );
+        assert_eq!(told(&[], 0), [""; 0]);
+        let beside = [vec![frame(b'O', &[], 0, 0, &[172, 2])]];
+        assert_eq!(told(&beside, 0), [""; 0]);
+    }
+
+    /// A process that is ended leaves all but what it was in the middle of,
+    /// and a test's name can have anything in it.
+    #[test]
+    fn a_frame_that_is_cut_short_is_left_out() {
+        let whole = test("Said(text: \"a\nb\u{1}\")", 1, &[0]);
+        let cut = test("Cut", 1, &[1]);
+        for length in 0..cut.len() {
+            let files = [vec![whole.clone(), cut[..length].to_vec()]];
+            assert_eq!(
+                told(&files, 0),
+                [r#"test Tests/Said(text: "a\nb\u{1}") passed 2 ms [0]"#]
+            );
+        }
+        // Whole frames whose content is not: a name longer than what is left,
+        // no outcome, no time, and a probe whose last byte is missing.
+        let long = [b"T\x08\0\0\0\xFF\0\0\0name".to_vec()];
+        let no_outcome = [b"O\0\0\0\0".to_vec()];
+        let no_time = [b"O\x01\0\0\0\x01".to_vec()];
+        let no_end = [frame(b'O', &[], 0, 0, &[128])];
+        for frames in [long, no_outcome, no_time, no_end] {
+            assert_eq!(told(&[frames.to_vec()], 0), [""; 0]);
+        }
     }
 }

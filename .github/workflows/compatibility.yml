@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, rust, go, jvm, released). Empty runs every job except released."
+        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, rust, go, jvm, csharp, released). Empty runs every job except released."
         default: ""
         type: string
       os:
@@ -618,6 +618,45 @@ jobs:
         uses: ./.github/actions/jvm-dependencies
         with:
           step: save
+      # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  csharp:
+    needs: plan
+    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',csharp,')) && fromJSON(needs.plan.outputs.jobs)['csharp'].run }}
+    name: .NET ${{ matrix.dotnet }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).csharp.os }}
+        # Each compiles with a compiler of its own, which Supercov's part is
+        # built against: C# 12, 13, 14 and 15.
+        dotnet: ["8.0.x", "9.0.x", "10.0.x", "11.0.x"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/stable-rust
+      # The Compatibility jobs' Rust cache, kept by main; restored only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compatibility
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/npm-ci
+      - run: cargo test --no-run -p supercov --test csharp && cargo build -p supercov
+        timeout-minutes: 25
+      - uses: ./.github/actions/dotnet-sdk
+        with:
+          version: ${{ matrix.dotnet }}
+      - run: npm run test:csharp
+        timeout-minutes: 18
+        env:
+          SUPERCOV_REQUIRE_DOTNET: "1"
       # A failure here ends this commit's other runs too: no waiting on them.
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure

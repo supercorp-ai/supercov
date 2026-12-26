@@ -624,6 +624,36 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A .NET application has a `package.json` for what it builds its pages
+    /// with: it is JavaScript's too where that has tests.
+    #[test]
+    fn a_dotnet_solution_decides_where_the_command_says_nothing() {
+        let root = fixture("dotnet");
+        fs::write(root.join("Shop.sln"), "").unwrap();
+        let command = ["make".to_owned(), "test".to_owned()];
+        for (manifest, languages) in [
+            (None, vec![FrontendLanguage::CSharp]),
+            (Some("no JSON"), vec![FrontendLanguage::CSharp]),
+            (Some("{}"), vec![FrontendLanguage::CSharp]),
+            (
+                Some(r#"{"scripts": {"build": "vite build", "more": 1}}"#),
+                vec![FrontendLanguage::CSharp],
+            ),
+            (
+                Some(r#"{"scripts": {"build": "vite build", "check": "vitest run"}}"#),
+                vec![FrontendLanguage::CSharp, FrontendLanguage::JavaScript],
+            ),
+        ] {
+            if let Some(manifest) = manifest {
+                fs::write(root.join("package.json"), manifest).unwrap();
+            }
+            let detected = detect_frontends(&root, &command);
+            assert_eq!(detected.frontends, languages, "{manifest:?}");
+        }
+        assert!(detect_unsupported_ecosystem(&root, &command).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn an_explicit_unsupported_command_is_authoritative_over_manifests() {
         let root = fixture("swift-with-package-json");
@@ -709,6 +739,13 @@ mod tests {
             ("ruby -Itest a.rb", vec![Ruby]),
             ("ruby -ispec a.rb", vec![Ruby]),
             ("ruby script.rb", vec![]),
+            ("dotnet test Shop.sln", vec![CSharp]),
+            ("dotnet vstest Shop.Tests.dll", vec![CSharp]),
+            ("vstest.console.exe Shop.Tests.dll", vec![CSharp]),
+            ("dotnet run --project tests/Shop.Tests", vec![CSharp]),
+            // The server that another language's tests are for.
+            ("dotnet run & npx playwright test", vec![JavaScript]),
+            ("dotnet test && npx vitest run", vec![CSharp, JavaScript]),
             ("playwright-ct test", vec![JavaScript]),
             ("ts-node a.ts", vec![JavaScript]),
             ("make test", vec![]),

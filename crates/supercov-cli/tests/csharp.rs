@@ -62,7 +62,8 @@ fn fired_at(stderr: &str, place: &str) -> bool {
 }
 
 /// What a program reached is the run's: no test framework says which test it
-/// was for. What it wrote in the copy is in the project afterwards.
+/// was for, and where the project says it has tests, the run does. What the
+/// program wrote in the copy is in the project afterwards.
 #[test]
 fn a_program_s_run_counts_as_a_whole() {
     let Some(framework) = framework() else {
@@ -76,12 +77,15 @@ fn a_program_s_run_counts_as_a_whole() {
             "System.IO.File.WriteAllText(\"report.txt\", $\"{Shop.Price.Double(4)}\");\n",
         )],
     );
+    let tests = "<IsTestProject>true</IsTestProject></PropertyGroup>";
+    project.edit("tests/Checks/Checks.csproj", "</PropertyGroup>", tests);
     let ran = project.supercov(&CHECKS);
     contains_all(
         &ran.stderr(),
         &[
             "[supercov] detected C#; instrumenting 1 source file(s)",
             "[supercov] synced 1 file(s) the command created or changed back to the project: report.txt",
+            "[supercov] tests/Checks/Checks.csproj: the project uses no test framework that Supercov knows (xUnit, NUnit, MSTest), and its tests are not told apart",
             "[supercov] C# coverage: 0 test(s) across 1 source file(s)",
             "[supercov] no test could be told apart",
         ],
@@ -233,9 +237,10 @@ fn a_csharp_run_whose_own_step_fails_says_so() {
     project.supercov(&CHECKS).succeeds();
 }
 
-/// Where Supercov's own part cannot be had, the project is built as ever and
-/// the run says what was not measured; the library that code with probes
-/// calls is the one thing a build cannot do without.
+/// Supercov's own part of the compiler is started again where it did not
+/// start. Where it never does, the library that code with probes calls is the
+/// one thing a build cannot do without; with that there from another run, the
+/// project is built as ever and the run says what was not measured.
 #[cfg(unix)]
 #[test]
 fn a_project_that_cannot_be_compiled_with_probes_is_named() {
@@ -243,11 +248,33 @@ fn a_project_that_cannot_be_compiled_with_probes_is_named() {
         return;
     };
     let project = project("csharp-unmeasured", &framework, &[]);
-    let fault = [("SUPERCOV_TEST_FAULT", "spawn#csharp-tools.compiler.start")];
-    let ran = project.supercov_with(&CHECKS, &fault);
-    let said = format!("{}{}", ran.stdout(), ran.stderr());
-    assert_ne!(ran.code(), 0, "{said}");
+    let start = "spawn#csharp-tools.compiler.start";
+    let every = Vec::from_iter((1..=12).map(|call| format!("{start}@{call}"))).join(",");
+    let run = |fault: &str| {
+        let ran = project.supercov_with(&CHECKS, &[("SUPERCOV_TEST_FAULT", fault)]);
+        let said = format!("{}{}", ran.stdout(), ran.stderr());
+        assert!(
+            fired_at(&ran.stderr(), "csharp-tools.compiler.start"),
+            "{said}"
+        );
+        (ran.code(), said)
+    };
+    let (code, said) = run(&every);
+    assert_eq!(code, 1, "{said}");
     contains_all(&said, &["error SC0001: C# cannot be measured here"]);
+    let (code, said) = run(start);
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains("is not measured"), "{said}");
+    project.edit("src/Shop/Price.cs", "n * 2", "2 * n");
+    let (code, said) = run(&every);
+    assert_eq!(code, 1, "{said}");
+    contains_all(
+        &said,
+        &[
+            "[supercov] src/Shop/Shop.csproj: it is not measured, and was compiled as it is: ",
+            "no project that Supercov measures could be compiled with probes; no run was published",
+        ],
+    );
 }
 
 /// A run refuses source roots that name nothing, lead elsewhere or are links,
@@ -284,6 +311,32 @@ fn a_csharp_run_refuses_what_it_cannot_use() {
     assert_eq!(runs["data"]["runs"].as_array().map(Vec::len), Some(0));
 }
 
+/// What is not measured is said before anything runs: F# and Visual Basic,
+/// and a repository of tests alone that names no source.
+#[test]
+fn a_dotnet_project_without_csharp_of_its_own_says_so() {
+    for (file, text, named) in [
+        (
+            "src/Shop/Shop.fsproj",
+            "<Project />\n",
+            "are F#'s or Visual Basic's",
+        ),
+        (
+            "samples/Shop/Shop.csproj",
+            "<Project />\n",
+            "no C# source files were found",
+        ),
+    ] {
+        let project = Project::empty("csharp-none");
+        project.write(file, text);
+        project.write("samples/Shop/Shop.cs", "class Shop;\n");
+        let ran = project.supercov(&["--", "dotnet", "test"]);
+        let said = ran.stderr();
+        assert_eq!(ran.code(), 1, "{said}");
+        assert!(said.contains(named), "{said}");
+    }
+}
+
 /// A project that does not compile says what the compiler says without
 /// Supercov, and there is no run.
 #[test]
@@ -296,6 +349,8 @@ fn a_csharp_project_that_does_not_compile_says_why() {
     let ran = project.supercov(&CHECKS);
     let said = format!("{}{}", ran.stdout(), ran.stderr());
     assert_eq!(ran.code(), 1, "{said}");
+    // The compiler names the project's own file.
+    assert!(!ran.stdout().contains(".supercov"), "{said}");
     contains_all(
         &said,
         &[
@@ -303,7 +358,6 @@ fn a_csharp_project_that_does_not_compile_says_why() {
             "the test command exited 1 before any test reported an outcome",
         ],
     );
-    assert!(!said.contains(".supercov/workspaces"), "{said}");
 }
 
 /// A command that runs none of the measured source has nothing to publish,

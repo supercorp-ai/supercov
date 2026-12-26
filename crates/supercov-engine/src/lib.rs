@@ -33,6 +33,7 @@ pub mod coverage_report;
 mod csharp_command;
 pub mod csharp_evidence;
 pub mod csharp_map;
+mod csharp_outline;
 pub mod csharp_project;
 pub mod csharp_run;
 pub mod csharp_tools;

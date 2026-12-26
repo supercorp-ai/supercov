@@ -191,7 +191,7 @@ sealed class Compile(string home, string copy, List<string> request)
                 if (hooks.FirstOrDefault(h => h.Tree == tree) is { Tree: not null } hook)
                 {
                     hooks.Remove(hook);
-                    untold.Add($"tests of {hook.Name} are not told apart: {error.GetMessage(CultureInfo.InvariantCulture)}");
+                    untold.Add($"its tests are not told apart, as Supercov's {hook.Name}.cs does not compile in it: {error.GetMessage(CultureInfo.InvariantCulture)}");
                     better = true;
                 }
                 else if (byTree.TryGetValue(tree, out var piece)) better |= Refuse(piece, error);

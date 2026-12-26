@@ -12,6 +12,7 @@ namespace System
     public class Object
     {
         public Object() { }
+        ~Object() { }
         public virtual bool Equals(object other) { return false; }
         public virtual int GetHashCode() { return 0; }
         public virtual string ToString() { return null; }
@@ -52,7 +53,7 @@ namespace System
     public class Exception { public virtual string Message { get { return null; } } }
     public class SystemException : Exception { }
     public interface IDisposable { void Dispose(); }
-    public class WeakReference { public WeakReference(object target) { } public virtual object Target { get { return null; } set { } } }
+    public class WeakReference { public WeakReference(object target, bool evenOnceFinalized) { } public virtual object Target { get { return null; } set { } } }
     public struct Guid { public static Guid NewGuid() { return default(Guid); } public string ToString(string format) { return null; } }
     public abstract class Array : Collections.IEnumerable
     {
@@ -152,4 +153,9 @@ namespace System.Runtime.CompilerServices
     public class CompilationRelaxationsAttribute : Attribute { public CompilationRelaxationsAttribute(int relaxations) { } }
     public sealed class RuntimeCompatibilityAttribute : Attribute { public bool WrapNonExceptionThrows { get { return false; } set { } } }
     public static class RuntimeHelpers { public static void InitializeArray(Array array, RuntimeFieldHandle field) { } }
+    public sealed class ConditionalWeakTable<TKey, TValue> where TKey : class where TValue : class
+    {
+        public delegate TValue CreateValueCallback(TKey key);
+        public TValue GetValue(TKey key, CreateValueCallback make) { return null; }
+    }
 }

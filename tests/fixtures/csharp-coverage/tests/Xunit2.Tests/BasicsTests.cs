@@ -93,7 +93,13 @@ public class BasicsTests
         Assert.Equal("a", a + b);
         Assert.Equal("b", a[1]!.Name);
         Assert.Null(a[2]);
+        Forget();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
     }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static void Forget() => new Node("c").Raise();
 
     [Fact(Skip = "not now")] public void Skipped() { }
 
@@ -125,7 +131,8 @@ public class Collected : IClassFixture<Collected.Fixture>
 
 public class LeftRunning : IClassFixture<LeftRunning.Stopper>
 {
-    public class Stopper : IDisposable { public void Dispose() { Basics.Go.Set(); Basics.Left.Join(); } }
+    // What the test left running is over too, and nothing of it is left when the process ends.
+    public class Stopper : IDisposable { public void Dispose() { Basics.Go.Set(); Basics.Left.Join(); Basics.Left = null; GC.Collect(); GC.WaitForPendingFinalizers(); } }
     [Fact] public void Starts() => Basics.Leave();
 }
 

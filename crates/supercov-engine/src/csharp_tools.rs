@@ -130,10 +130,16 @@ fn failed(path: &Path, error: io::Error) -> String {
     format!("{}: {error}", path.display())
 }
 
+/// `path` with its parts joined one way: Windows takes either, but a build
+/// that compares it with a path of its own does not.
+pub(crate) fn joined_one_way(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 /// Where Supercov keeps its part of the project's C# builds, with its sources
 /// in it: another version has a place of its own.
 pub(crate) fn home(root: &Path) -> Result<PathBuf, String> {
-    let home = root.join(".supercov/cache/csharp").join(version());
+    let home = joined_one_way(&root.join(".supercov/cache/csharp").join(version()));
     made_whole(&home, |making| {
         for (path, text) in SOURCES {
             let file = making.join(path);
@@ -611,6 +617,7 @@ impl Shared {
             Ok(answer) => return answer,
         };
         let project = request.get(1).cloned().unwrap_or_default();
+        let why = format!("it is not measured, and was compiled as it is: {why}");
         held(&self.trouble).insert(project, why);
         (NOT_MEASURED, String::new())
     }
@@ -807,4 +814,213 @@ pub fn library() -> i32 {
     let why = why.lines().collect::<Vec<_>>().join(" ");
     println!("supercov : error SC0001: C# cannot be measured here: {why}");
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_directory::TestDirectory;
+
+    fn directory() -> TestDirectory {
+        let made = tempfile::tempdir().unwrap().keep();
+        TestDirectory::adopt(crate::workspace::canonicalize_simplified(&made).unwrap())
+    }
+
+    fn file(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// The Roslyn of an SDK in `at`, a directory with these runtimes and
+    /// nothing that runs.
+    fn installed(at: &Path, runtimes: &[&str]) -> PathBuf {
+        let roslyn = at.join("sdk/10.0.100/Roslyn");
+        file(&roslyn.join("bincore/csc.dll"), "");
+        for version in runtimes {
+            std::fs::create_dir_all(at.join(RUNTIMES).join(version)).unwrap();
+        }
+        roslyn
+    }
+
+    #[test]
+    fn what_is_made_is_there_as_a_whole_or_not_at_all() {
+        let root = directory();
+        let place = root.join("place");
+        let left = || std::fs::read_dir(&*root).unwrap().count();
+        // It fails halfway.
+        let made = made_whole(&place, |making| {
+            file(&making.join("half"), "");
+            Err("no more".into())
+        });
+        assert_eq!((made, left()), (Err("no more".into()), 0));
+        // What was made is gone before it has its name.
+        let made = made_whole(&place, |making| {
+            std::fs::remove_dir(making).map_err(|error| error.to_string())
+        });
+        assert!(made.unwrap_err().starts_with(&place.display().to_string()));
+        // Another run was faster, and what it made stays.
+        let made = made_whole(&place, |_| {
+            file(&place.join("whole"), "another's");
+            Ok(())
+        });
+        assert_eq!((made, left()), (Ok(()), 1));
+        let made = made_whole(&place, |_| Err("it is there already".into()));
+        assert_eq!((made, left()), (Ok(()), 1));
+        let whole = std::fs::read_to_string(place.join("whole"));
+        assert_eq!(whole.unwrap(), "another's");
+    }
+
+    #[test]
+    fn a_build_names_its_compiler_by_a_directory() {
+        let root = directory();
+        let of = |name: &str, runtimes: &[&str]| installed(&root.join(name), runtimes);
+        let named = |targets: &Path, host: &str| {
+            let found = Roslyn::named(&targets.to_string_lossy(), host)?;
+            assert_eq!(found.directory, targets.join("bincore"));
+            Some(found.installation)
+        };
+        let whole = of("whole", &["10.0.1"]);
+        assert_eq!(named(&whole, ""), Some(root.join("whole")));
+        // A package's compiler runs on the .NET that runs the build.
+        let package = of("package", &[]);
+        let host = root.join("whole/dotnet");
+        file(&host, "");
+        assert_eq!(named(&package, ""), None);
+        let host = host.to_string_lossy();
+        assert_eq!(named(&package, &host), Some(root.join("whole")));
+        // One with no .NET program in it, and one that is not there.
+        std::fs::remove_file(whole.join("bincore/csc.dll")).unwrap();
+        assert_eq!(named(&whole, &host), None);
+        assert_eq!(named(&root.join("missing"), &host), None);
+    }
+
+    /// The runtime that Supercov's part is compiled for, and what is said
+    /// where there is none, for a compiler that asks for `asked`.
+    fn runtime(root: &Path, runtimes: &[&str], asked: &str) -> Result<String, String> {
+        let roslyn = installed(root, runtimes);
+        file(&roslyn.join("bincore/csc.runtimeconfig.json"), asked);
+        let roslyn = Roslyn::named(&roslyn.to_string_lossy(), "").unwrap();
+        let (runtime, configuration) = roslyn.runtime()?;
+        let options = &configuration["runtimeOptions"];
+        assert_eq!(options["configProperties"]["System.GC.Concurrent"], false);
+        assert_eq!(options["rollForward"], "Major");
+        let name = runtime.file_name().unwrap();
+        Ok(name.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn supercovs_part_runs_where_the_compiler_does() {
+        const ONE: &str =
+            r#"{"runtimeOptions": {"rollForward": "Major", "framework": {"version": "9.0.0"}}}"#;
+        const SEVERAL: &str = r#"{"runtimeOptions": {"rollForward": "Major", "frameworks": [{"version": "9.0.0"}, {"version": "10.0.0"}]}}"#;
+        for asked in [ONE, SEVERAL] {
+            for (runtimes, expected) in [
+                // The newest of its own version, not by its name's letters.
+                (&["8.0.11", "9.0.2", "9.0.10", "10.0.1"][..], Some("9.0.10")),
+                (&["8.0.11", "10.0.1", "11.0.0-rc.1"], Some("10.0.1")),
+                (&["8.0.11"], None),
+            ] {
+                let root = directory();
+                let found = runtime(&root, runtimes, asked);
+                assert_eq!(found.as_deref().ok(), expected, "{runtimes:?}");
+                if let Err(why) = found {
+                    assert!(
+                        why.starts_with("no .NET 9 runtime is installed in "),
+                        "{why}"
+                    );
+                }
+            }
+        }
+        let root = directory();
+        let why = runtime(&root, &["9.0.2"], "{").unwrap_err();
+        assert!(why.contains("csc.runtimeconfig.json: EOF"), "{why}");
+    }
+
+    #[test]
+    fn a_program_is_compiled_against_dotnets_own_libraries() {
+        let root = directory();
+        for name in [
+            "System.Runtime.dll",
+            "System.IO.Compression.Native.dll",
+            "Microsoft.CSharp.dll",
+            "Microsoft.DiaSymReader.dll",
+            "coreclr.dll",
+            "System.Private.CoreLib.xml",
+        ] {
+            file(&root.join(name), "");
+        }
+        let found = libraries(&root).unwrap();
+        let expected = ["Microsoft.CSharp.dll", "System.Runtime.dll"];
+        assert_eq!(found, expected.map(|name| root.join(name)));
+        assert!(libraries(&root.join("missing")).is_err());
+    }
+
+    #[test]
+    fn the_end_of_what_a_program_said_is_kept() {
+        let said = Vec::from_iter((1..=12).map(|line| format!("{line}\r\n\n"))).concat();
+        assert_eq!(last_lines(said.as_bytes()), "5\n6\n7\n8\n9\n10\n11\n12");
+        assert_eq!(last_lines(b" \n"), "");
+    }
+
+    #[test]
+    fn a_text_that_is_cut_short_is_no_text() {
+        let texts = ["one".to_owned(), String::new(), "zw\u{f6}lf".to_owned()];
+        let bytes = list(&texts);
+        let mut read = &bytes[..];
+        assert_eq!(number(&mut read).unwrap(), 3);
+        assert_eq!([(); 3].map(|()| text(&mut read).unwrap()), texts);
+        assert!(text(&mut read).is_err());
+        // It says that it is longer than what comes.
+        let error = text(&mut &[255, 255, 255, 255, b'a'][..]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A run's service with no .NET to answer with, and what one caller is
+    /// told by it.
+    fn told(service: &Service, asked: &[&str]) -> Option<Answer> {
+        let mut connection = TcpStream::connect(service.address).unwrap();
+        let asked = Vec::from_iter(asked.iter().map(|text| (*text).to_owned()));
+        connection.write_all(&list(&asked)).unwrap();
+        connection.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = Vec::new();
+        connection.read_to_end(&mut answer).unwrap();
+        let (code, said) = answer.split_first_chunk::<4>()?;
+        let said = String::from_utf8(said.to_vec()).unwrap();
+        Some((i32::from_le_bytes(*code), said))
+    }
+
+    #[test]
+    fn a_run_answers_its_own_builds_and_nobody_else() {
+        let root = directory();
+        let service = Service::start(&root, &root.join("copy"), &root.join("run")).unwrap();
+        assert!(service.shared.expected.set(None).is_ok());
+        let name = service.name();
+        let token = name.split_once(':').unwrap().1;
+        for asked in [
+            &[][..],
+            &["guess", "roslyn", "host", "directory", "project"],
+            &[token],
+            &[token, "roslyn"],
+        ] {
+            assert_eq!(told(&service, asked), None, "{asked:?}");
+        }
+        let why = "there is no C# compiler in roslyn, and no .NET SDK";
+        let library = told(&service, &[token, "roslyn", "host"]);
+        assert_eq!(library, Some((1, why.to_owned())));
+        assert_eq!(service.trouble(), BTreeMap::new());
+        // The project is left to the compiler it would have had.
+        let asked = [token, "roslyn", "host", "directory", "Shop.csproj"];
+        assert_eq!(told(&service, &asked), Some((NOT_MEASURED, String::new())));
+        let why = format!("it is not measured, and was compiled as it is: {why}");
+        let trouble = BTreeMap::from([("Shop.csproj".to_owned(), why)]);
+        assert_eq!(service.trouble(), trouble);
+        // It is there for as long as the run is.
+        let address = service.address;
+        drop(service);
+        let over = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while TcpStream::connect(address).is_ok() {
+            assert!(std::time::Instant::now() < over, "it still listens");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
 }

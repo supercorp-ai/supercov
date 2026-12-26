@@ -33,20 +33,31 @@ const RESTORED_AS: [&str; 6] = [
 ];
 
 /// Other options with a value, which is no project to build.
-const VALUED: [&str; 21] = [
+const VALUED: [&str; 32] = [
     "--blame-crash-dump-type",
     "--blame-hang-dump-type",
     "--blame-hang-timeout",
     "--collect",
+    "--config-file",
+    "--device",
     "--diag",
+    "--diagnostic-output-directory",
     "--environment",
     "--filter",
     "--launch-profile",
     "--logger",
     "--max-parallel-test-modules",
+    "--maximum-failed-tests",
+    "--minimum-expected-tests",
+    "--project",
     "--results-directory",
+    "--root-directory",
     "--settings",
+    "--show-test-results",
+    "--solution",
     "--test-adapter-path",
+    "--test-modules",
+    "--timeout",
     "--verbosity",
     "-d",
     "-e",
@@ -60,7 +71,12 @@ const VALUED: [&str; 21] = [
 /// A `dotnet test` or `dotnet run`, as far as it says what is built.
 #[derive(Default)]
 struct Launch {
-    targets: Vec<String>,
+    /// The project or the solution, or the directory it is in.
+    target: Option<String>,
+    /// Programs and tests that are there already, by their files.
+    files: Vec<String>,
+    /// The same, by a pattern of their files.
+    modules: Option<String>,
     /// The options that say how, as they are written.
     options: Vec<Vec<String>>,
     built: bool,
@@ -73,8 +89,12 @@ fn option_of(word: &str) -> &str {
     &word[..end]
 }
 
+fn is_program(word: &str) -> bool {
+    word.ends_with(".dll") || word.ends_with(".exe")
+}
+
 impl Launch {
-    fn read(words: &[String]) -> Self {
+    fn read(root: &Path, words: &[String]) -> Self {
         let mut launch = Self::default();
         let mut rest = words.iter();
         while let Some(word) = rest.next() {
@@ -82,25 +102,50 @@ impl Launch {
             // `/p:Name=value` as MSBuild has it, and no path.
             let is_property = matches!(name, "/p" | "/property" | "-property");
             if !word.starts_with('-') && !is_property {
-                launch.targets.push(word.clone());
+                if is_program(word) {
+                    launch.files.push(word.clone());
+                // A test framework's own options have values too.
+                } else if launch.target.is_none() && root.join(word).exists() {
+                    launch.target = Some(word.clone());
+                }
                 continue;
             }
             launch.built |= word == "--no-build";
             launch.restored |= word == "--no-restore";
-            let apart = name.len() == word.len();
-            let mut value = || if apart { rest.next().cloned() } else { None };
-            if matches!(name, "--project" | "--solution") {
-                let joined = word.get(name.len() + 1..).map(str::to_owned);
-                launch.targets.extend(joined.or_else(value));
-            } else if BUILT_AS.contains(&name) || is_property {
-                let option = std::iter::once(word.clone()).chain(value());
-                launch.options.push(option.collect());
-            } else if VALUED.contains(&name) {
-                value();
+            let says_how = BUILT_AS.contains(&name) || is_property;
+            let mut option = vec![word.clone()];
+            let mut value = word.get(name.len() + 1..).map(str::to_owned);
+            if value.is_none() && (says_how || VALUED.contains(&name)) {
+                value = rest.next().cloned();
+                option.extend(value.clone());
+            }
+            match name {
+                "--project" | "--solution" => launch.target = value,
+                "--test-modules" => launch.modules = value,
+                // Under Microsoft's testing platform it is how much is said.
+                "--output" if value.as_deref().is_some_and(is_verbosity) => {}
+                _ if says_how || name == "--use-current-runtime" || name == "--ucr" => {
+                    launch.options.push(option);
+                }
+                _ => {}
             }
         }
         launch
     }
+}
+
+fn is_verbosity(output: &str) -> bool {
+    output.eq_ignore_ascii_case("detailed") || output.eq_ignore_ascii_case("normal")
+}
+
+/// How the tests were built that a pattern of their files names, as far as it
+/// says so.
+fn configuration_of(modules: &str) -> Vec<String> {
+    let mut parts = modules.split(['/', '\\']);
+    let configuration = parts
+        .find(|part| part.eq_ignore_ascii_case("release") || part.eq_ignore_ascii_case("debug"));
+    let option = configuration.map(|configuration| ["-c", configuration]);
+    option.into_iter().flatten().map(str::to_owned).collect()
 }
 
 /// The build that made the program or the tests at `file`: `bin` is in the
@@ -157,22 +202,24 @@ pub(crate) fn builds_before(root: &Path, command: &[String]) -> Vec<Vec<String>>
             // What one command builds, those after it find.
             "build" | "msbuild" | "pack" | "publish" => break,
             "exec" | "run" | "test" | "vstest" => {}
-            program if program.ends_with(".dll") => {}
+            program if is_program(program) => {}
             _ => continue,
         }
         // What comes after it is for the program that is run.
         let own = rest.iter().position(|word| word == "--");
-        let launch = Launch::read(&rest[..own.unwrap_or(rest.len())]);
-        let files = std::iter::once(verb).chain(&launch.targets);
-        let files = files.filter(|target| target.ends_with(".dll") || target.ends_with(".exe"));
+        let launch = Launch::read(root, &rest[..own.unwrap_or(rest.len())]);
+        let files = std::iter::once(verb).chain(&launch.files);
+        let files = files.filter(|file| is_program(file));
         let made = files.filter_map(|file| Some(("build", build_of(root, file)?)));
         let mut asked = made.collect::<Vec<_>>();
-        if asked.is_empty() && (launch.built || launch.restored) {
+        if let Some(modules) = &launch.modules {
+            asked.push(("build", configuration_of(modules)));
+        } else if asked.is_empty() && (launch.built || launch.restored) {
             let options = launch
                 .options
                 .iter()
                 .filter(|option| launch.built || RESTORED_AS.contains(&option_of(&option[0])));
-            let target = launch.targets.first().into_iter();
+            let target = launch.target.iter();
             let arguments = target.chain(options.flatten()).cloned();
             let verb = if launch.built { "build" } else { "restore" };
             asked.push((verb, arguments.collect()));
@@ -193,6 +240,16 @@ mod tests {
     use super::*;
     use crate::test_directory::TestDirectory;
 
+    /// A solution with one project of tests.
+    fn shop() -> TestDirectory {
+        let root = TestDirectory::adopt(tempfile::tempdir().unwrap().keep());
+        std::fs::create_dir_all(root.join("tests/Shop.Tests")).unwrap();
+        for file in ["Shop.sln", "tests/Shop.Tests/Shop.Tests.csproj"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        root
+    }
+
     fn builds(root: &Path, command: &str) -> Vec<String> {
         let command = command.split(' ').map(str::to_owned).collect::<Vec<_>>();
         let builds = builds_before(root, &command);
@@ -201,7 +258,7 @@ mod tests {
 
     #[test]
     fn a_command_that_builds_for_itself_needs_no_build() {
-        let root = Path::new("/nowhere");
+        let root = shop();
         for command in [
             "dotnet test",
             "dotnet test Shop.sln -c Release --logger trx",
@@ -212,7 +269,7 @@ mod tests {
             "./build.sh --no-build",
             "sh -c 'dotnet",
         ] {
-            assert_eq!(builds(root, command), Vec::<String>::new(), "{command}");
+            assert_eq!(builds(&root, command), Vec::<String>::new(), "{command}");
         }
         // What one command built, the next one finds.
         let script = [
@@ -220,12 +277,12 @@ mod tests {
             "-c".to_owned(),
             "dotnet build && dotnet test --no-build".to_owned(),
         ];
-        assert_eq!(builds_before(root, &script), Vec::<Vec<String>>::new());
+        assert_eq!(builds_before(&root, &script), Vec::<Vec<String>>::new());
     }
 
     #[test]
     fn a_command_that_takes_the_build_for_done_has_it_done_as_it_says() {
-        let root = Path::new("/nowhere");
+        let root = shop();
         for (command, build) in [
             ("dotnet test --no-build", "dotnet build"),
             (
@@ -249,16 +306,45 @@ mod tests {
                 "dotnet restore tests -p:Version=2",
             ),
         ] {
-            assert_eq!(builds(root, command), [build], "{command}");
+            assert_eq!(builds(&root, command), [build], "{command}");
         }
+    }
+
+    /// `dotnet test` where the project asks for Microsoft's own testing
+    /// platform, which has options of other names, and those of the test
+    /// framework beside them.
+    #[test]
+    fn a_command_of_the_testing_platform_is_read_as_it_reads_it() {
+        let root = shop();
+        for (command, build) in [
+            (
+                "dotnet test --solution Shop.sln --no-build --output Detailed --ucr -c Release",
+                "dotnet build Shop.sln --ucr -c Release",
+            ),
+            (
+                "dotnet test --no-build --filter-class Shop.PriceTests --minimum-expected-tests 3",
+                "dotnet build",
+            ),
+            (
+                "dotnet test --test-modules **/bin/Release/net10.0/*.Tests.dll",
+                "dotnet build -c Release",
+            ),
+            (
+                "dotnet test --test-modules=artifacts/bin/**/*.Tests.dll --root-directory tests",
+                "dotnet build",
+            ),
+        ] {
+            assert_eq!(builds(&root, command), [build], "{command}");
+        }
+        assert_eq!(
+            builds(&root, "dotnet test --no-build --output out"),
+            ["dotnet build --output out"]
+        );
     }
 
     #[test]
     fn tests_that_are_named_by_their_file_are_built_from_the_project_above_it() {
-        let root = TestDirectory::adopt(tempfile::tempdir().unwrap().keep());
-        let project = root.join("tests/Shop.Tests");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join("Shop.Tests.csproj"), "<Project/>").unwrap();
+        let root = shop();
         for (command, build) in [
             (
                 "dotnet vstest tests/Shop.Tests/bin/Release/net8.0/Shop.Tests.dll",

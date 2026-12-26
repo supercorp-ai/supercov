@@ -25,8 +25,9 @@ namespace Supercov
         internal byte[] Hits;
         /// <summary>What the group did outside its tests; null for a test with a flow of its own.</summary>
         internal byte[] Group;
-        internal string Name;
-        /// <summary>How many of the group's tests run now, where they share its flow.</summary>
+        /// <summary>What the group is called; null for work that is no group's.</summary>
+        public string Name;
+        /// <summary>How many tests run on this flow now.</summary>
         internal int Running;
         /// <summary>Whether two of them ran at once: neither has its own probes then.</summary>
         internal bool Mixed;
@@ -40,8 +41,9 @@ namespace Supercov
         static readonly Holder Outside = Watched();
         static readonly AsyncLocal<Holder> Flow = new AsyncLocal<Holder>(Changed);
         static readonly object Gate = new object();
-        /// <summary>The probes of tests and groups that are over: work one left running may still set some.</summary>
+        /// <summary>The probes of tests and groups that are over: work one left running may still set some, for as long as it has them.</summary>
         static readonly List<WeakReference> Over = new List<WeakReference>();
+        static readonly ConditionalWeakTable<byte[], Left> Kept = new ConditionalWeakTable<byte[], Left>();
         static FileStream file;
 
         [ThreadStatic] static Holder here;
@@ -123,15 +125,28 @@ namespace Supercov
             Flow.Value = new Holder { Hits = hits, Group = hits, Name = name };
         }
 
-        public static void Close(string package)
+        /// <summary>
+        /// One of the group's test cases starts, and has this flow to itself: others may run at the same time, and what its tests leave
+        /// running is no work of the next one's.
+        /// </summary>
+        public static void Apart()
         {
             var group = Flow.Value;
-            if (group != null && group.Group != null) Write((byte)'G', new[] { package, group.Name }, 0, 0, group.Group);
+            var hits = group == null ? Outside.Hits : group.Group ?? group.Hits;
+            Flow.Value = new Holder { Hits = hits, Group = hits, Name = group == null ? "" : group.Name };
+        }
+
+        /// <summary>Writes what a group did outside its tests until now.</summary>
+        public static void Close(string package, Holder group)
+        {
+            if (group == null || group.Group == null) return;
+            if (group.Name == null) Write((byte)'O', new string[0], 0, 0, group.Group);
+            else Write((byte)'G', new[] { package, group.Name }, 0, 0, group.Group);
         }
 
         /// <summary>
         /// A test starts. With a flow of its own (`own`), what it leaves running stays its own; without, its framework runs it on
-        /// a flow the hook cannot reach, and the group's flow is told of it, as a group runs one test at a time.
+        /// a flow the hook cannot reach, and that of its case or its group is told of it, as either runs one test at a time.
         /// </summary>
         public static void Begin(bool own)
         {
@@ -164,6 +179,9 @@ namespace Supercov
         /// <summary>What the flow the test was started on goes on with, once it is over.</summary>
         public static void Leave() { Flow.Value = null; }
 
+        /// <summary>Whose probes this flow sets, for a hook that is told of what goes on in more than one flow.</summary>
+        public static Holder On { get { return Flow.Value; } set { Flow.Value = value; } }
+
         /// <summary>Writes what ran outside every test until now.</summary>
         public static void Rest() { Write((byte)'O', new string[0], 0, 0, Outside.Hits); }
 
@@ -179,6 +197,20 @@ namespace Supercov
                     if (hits != null) Write((byte)'O', new string[0], 0, 0, hits);
                 }
             }
+        }
+
+        /// <summary>Goes with an array of `Over`: once nobody else has it, what was set in it since its test was over is written.</summary>
+        sealed class Left
+        {
+            readonly byte[] hits;
+            public Left(byte[] hits) { this.hits = hits; }
+            ~Left() { Write((byte)'O', new string[0], 0, 0, hits); }
+        }
+
+        static Left Keep(byte[] hits)
+        {
+            Over.Add(new WeakReference(hits, true));
+            return new Left(hits);
         }
 
         // ---- evidence: a file for each process, a frame for each test, written at once as the test ends
@@ -220,7 +252,7 @@ namespace Supercov
             Number(frame, 1, at - 5);
             lock (Gate)
             {
-                if (kind != (byte)'O') Over.Add(new WeakReference(hits));
+                if (kind != (byte)'O') Kept.GetValue(hits, Keep);
                 try
                 {
                     if (file == null) file = new FileStream(Path.Combine(Folder, "evidence", Guid.NewGuid().ToString("N")), FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1);

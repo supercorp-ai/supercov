@@ -720,19 +720,19 @@ fn only_added_go(before: &Code, path: &str, source: &str) -> Option<Vec<String>>
 }
 
 /// One declaration the parser found, in bytes.
-struct Item {
-    name: String,
-    kind: &'static str,
-    start: usize,
-    end: usize,
-    inert: bool,
+pub(crate) struct Item {
+    pub(crate) name: String,
+    pub(crate) kind: &'static str,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) inert: bool,
 }
-struct Outline {
-    comments: Vec<(usize, usize)>,
+pub(crate) struct Outline {
+    pub(crate) comments: Vec<(usize, usize)>,
     /// String literals: whitespace inside them is content, not formatting.
-    strings: Vec<(usize, usize)>,
-    declarations: Vec<Item>,
-    separator: &'static str,
+    pub(crate) strings: Vec<(usize, usize)>,
+    pub(crate) declarations: Vec<Item>,
+    pub(crate) separator: &'static str,
 }
 
 /// The parser's view of a file, or `None` when Supercov has no parser for it
@@ -762,6 +762,7 @@ pub fn code(path: &str, source: &str) -> Option<Code> {
         "go" => go(source),
         "java" => java(source),
         "kt" | "kts" => kotlin(source),
+        "cs" => Some(crate::csharp_outline::outline(source)),
         _ => return None,
     }?;
     Some(build(source, outline))
@@ -790,7 +791,7 @@ fn short_digest(text: &str) -> String {
 }
 
 /// Comments any language keeps: Supercov's own pragmas.
-fn universally_significant(text: &str) -> bool {
+pub(crate) fn universally_significant(text: &str) -> bool {
     text.to_ascii_lowercase().contains("supercov")
 }
 

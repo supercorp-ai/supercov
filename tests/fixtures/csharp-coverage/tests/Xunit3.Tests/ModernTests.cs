@@ -80,3 +80,25 @@ public class ModernTests
     [Fact(Skip = "not now")] public void Skipped() { }
     [Fact] public void Dynamic() => Assert.Skip("not here");
 }
+
+// The first leaves something running, and the second waits for it, whichever that is.
+public class LeftRunning
+{
+    static bool left;
+    [Fact] public void One() => Next();
+    [Fact] public void Two() => Next();
+
+    static void Next()
+    {
+        if (left)
+        {
+            Basics.Go.Set();
+            Basics.Left.Join();
+            Basics.Left = null;
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        else Basics.Leave();
+        left = true;
+    }
+}

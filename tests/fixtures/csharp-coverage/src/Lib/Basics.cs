@@ -28,8 +28,8 @@ namespace Lib
         {
             return value >= low // the low end
                 && (value < high
-                    || !open
-                    && value == high);
+                    || !open /* only
+                    then */ && value == high);
         }
 
         public static int Loops(int n)
@@ -169,19 +169,19 @@ namespace Lib
 
         public static void Nothing() { }
 
-        public static readonly System.Threading.ManualResetEvent Go = new System.Threading.ManualResetEvent(false);
+        public static readonly System.Threading.ManualResetEvent Up = new System.Threading.ManualResetEvent(false), Go = new System.Threading.ManualResetEvent(false);
         public static System.Threading.Thread Left;
         public static bool Late;
-
+        static bool Ended() => true;
         // What it starts goes on when the test that called it is over.
         public static void Leave()
         {
             Left = new System.Threading.Thread(() =>
             {
-                Go.WaitOne();
-                Late = true;
+                Up.Set(); Go.WaitOne();
+                Late = Ended();
             });
-            Left.Start();
+            Left.Start(); Up.WaitOne();
         }
 
         static string cached;

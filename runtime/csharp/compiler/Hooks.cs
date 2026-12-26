@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection.Metadata;
 using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -33,10 +34,22 @@ static class Hooks
         {
             if (tests.Assembly.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "Xunit.TestFrameworkAttribute"))
                 lost.Add("the project has an xUnit test framework of its own, and its tests are not told apart");
-            else if (newer) Add("Xunit3");
+            else if (newer)
+            {
+                // Version 4 has more to say of an assembly, and keeps the way of version 3 beside it.
+                var isLater = Type("Xunit.v3.XunitTestAssembly")!.InstanceConstructors.Any(c => c.Parameters.Any(p => p.Name == "assemblyPath"));
+                Add("Xunit3", text => text.Replace("SUPERCOV_MEMBERS", Members(Type("Xunit.v3.IXunitTestCase")!)), isLater ? ["SUPERCOV_XUNIT_4"] : []);
+            }
             else Add("Xunit2", text => text.Replace("SUPERCOV_ASSEMBLY", tests.AssemblyName));
         }
-        if (Type("NUnit.Framework.ITestAction") != null) Add("NUnit");
+        if (Type("NUnit.Framework.Internal.TestExecutionContext") is { } context)
+        {
+            // NUnit keeps it to itself, so that only the library's own tables tell of it.
+            var library = ((AssemblyMetadata)((PortableExecutableReference)tests.GetMetadataReference(context.ContainingAssembly)!).GetMetadata()).GetModules()[0].GetMetadataReader();
+            if (!library.PropertyDefinitions.Any(p => library.GetString(library.GetPropertyDefinition(p).Name) == "Listener"))
+                lost.Add("Supercov does not know how this version of NUnit tells of tests, and they are not told apart");
+            else Add("NUnit", text => text.Replace("SUPERCOV_MEMBERS", Members(Type("NUnit.Framework.Interfaces.ITestListener")!, "TestStarted", "TestFinished")));
+        }
         if (Type($"{MSTest}.TestMethodAttribute") is { } attribute)
         {
             var symbols = new List<string>();
@@ -51,7 +64,7 @@ static class Hooks
             return hooks;
         }
         if (options.LanguageVersion >= LanguageVersion.CSharp9 && Type("System.Runtime.CompilerServices.ModuleInitializerAttribute") != null
-            && Type("Microsoft.AspNetCore.TestHost.TestServerOptions")?.GetMembers("PreserveExecutionContext").Any() == true) Add("AspNet");
+            && Type("Microsoft.AspNetCore.TestHost.TestServer")?.GetMembers("PreserveExecutionContext").Any() == true) Add("AspNet");
         Add("Tests");
         return hooks;
     }
@@ -64,6 +77,25 @@ static class Hooks
             + $"{p.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)} {p.Name}" + (p.HasExplicitDefaultValue ? " = " + SymbolDisplay.FormatPrimitive(p.ExplicitDefaultValue!, true, false) : "");
         return string.Join(' ', attribute.InstanceConstructors.Where(c => c.DeclaredAccessibility == Accessibility.Public)
             .Select(c => $"public TestAttribute({string.Join(", ", c.Parameters.Select(Parameter))}) : base({string.Join(", ", c.Parameters.Select(p => p.Name))}) {{ }}"));
+    }
+
+    /// <summary>
+    /// What a framework asks of a class, which differs from version to version, handed on to `inner`: all but what the hook has
+    /// itself. xUnit's `PreInvoke` tells on a test case's flow that it starts.
+    /// </summary>
+    static string Members(INamedTypeSymbol of, params string[] own)
+    {
+        static string Name(ISymbol type) => type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        var written = new List<string>();
+        foreach (var part in of.AllInterfaces.Prepend(of))
+            foreach (var member in part.GetMembers().Where(m => !own.Contains(m.Name)))
+            {
+                var (owner, inner) = (Name(part), $"(({Name(part)})inner).{member.Name}");
+                if (member is IPropertySymbol property) written.Add($"{Name(property.Type)} {owner}.{property.Name} {{ get {{ return {inner}; }} }}");
+                else if (member is IMethodSymbol { MethodKind: MethodKind.Ordinary } method)
+                    written.Add($"{Name(method.ReturnType)} {owner}.{method.Name}({string.Join(", ", method.Parameters.Select(p => $"{Name(p.Type)} {p.Name}"))}) {{ {(method.Name == "PreInvoke" ? "Supercov.S.Apart(); " : "")}{(method.ReturnsVoid ? "" : "return ")}{inner}({string.Join(", ", method.Parameters.Select(p => p.Name))}); }}");
+            }
+        return string.Join("\n        ", written);
     }
 
     /// <summary>The file with Supercov's attribute wherever MSTest's own says that a method is a test.</summary>

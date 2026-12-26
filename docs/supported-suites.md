@@ -1020,9 +1020,9 @@ npx supercov -- ../../../run-single-test.sh . ALL
 
 | Runner | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| xUnit 2 and 3 | Exact per test, each row of a theory its own | .NET 8 SDK or newer | Not yet |
-| NUnit 3 and 4 | Exact per test, each case its own | — | Not yet |
-| MSTest 2 to 4 | Exact per test; the rows of a data-driven test together before MSTest 3.10 | — | Not yet |
+| xUnit 2, 3 and 4 | Exact per test, each row of a theory its own | .NET 8 SDK or newer | Not yet |
+| NUnit 3 to 5 | Exact per test, each case its own | — | Not yet |
+| MSTest 2 to 4 | Exact per test, each row of data its own | — | Not yet |
 | TUnit, another framework, or a program of your own | Aggregate: its coverage counts run-wide | — | Not yet |
 
 Supercov runs your own command in an isolated copy of the project, and
@@ -1043,12 +1043,13 @@ handled in the name of the test that sent it.
 
 Every method, accessor, lambda and statement is measured, and every branch
 and decision: `if`, loops and `?:`; `&&` and `||` as a value; each `case`,
-each arm of a `switch` expression and its `when`; `??`, `??=` and `?.`. A
-pattern that declares a variable (`value is string s && s.Length > 2`) is a
-condition like any other. A few places allow no probe. They are left as they
-are, and the run names each: a lambda that is data for a query provider (an
-expression tree), a condition whose operands are no `bool`, and one of
-`dynamic`.
+each arm of a `switch` expression and its `when`; `??`, `??=` and `?.`. The
+value of an arm is a statement too, so an arm on a line of its own is a line
+that is covered or not. A pattern that declares a variable
+(`value is string s && s.Length > 2`) is a condition like any other. A few
+places allow no probe. They are left as they are, and the run names each: a
+lambda that is data for a query provider (an expression tree), a condition
+whose operands are no `bool`, and one of `dynamic`.
 
 A library built for several frameworks is compiled for each, and its code is
 counted once: covered where a test of any of them reached it.
@@ -1064,8 +1065,12 @@ A few things to know:
   does. A project that treats warnings as errors and has some passes here.
 - With `--no-build` or `--no-restore` Supercov builds or restores the same
   target in the copy first, as nothing is built there yet.
-- A test that NUnit or MSTest ignores is not in the list of tests: neither
-  tells anyone of it. xUnit's are there, as skipped.
+- `dotnet test` is measured through VSTest and, where your `global.json` says
+  so, through Microsoft's own testing platform.
+- A test that MSTest ignores is not in the list of tests: it tells no one of
+  it. xUnit's and NUnit's are there, as skipped.
+- A test that reads a method's compiled code, and does not only run it, sees
+  the probes in it, and may fail.
 - What a program that a test starts ran counts for the run, and for no test.
 - In Docker, run Supercov inside the container that has the SDK.
 

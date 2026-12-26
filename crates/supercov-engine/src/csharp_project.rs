@@ -466,3 +466,307 @@ pub fn csharp_integrity_inputs(files: &CSharpFiles, command: &[String]) -> Expli
         execution_configuration: command.join("\0").into_bytes(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_directory::TestDirectory;
+
+    const LIBRARY: &str = "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>";
+    const XUNIT: &str = "<Project><PackageReference Include=\"xunit\" /></Project>";
+
+    /// A project of `files`, each a path and what is in it.
+    fn project(files: &[(&str, &str)]) -> TestDirectory {
+        let root = TestDirectory::adopt(tempfile::tempdir().unwrap().keep());
+        for (file, text) in files {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    fn found(files: &[(&str, &str)]) -> CSharpFiles {
+        discover_csharp_files(&project(files)).unwrap()
+    }
+
+    /// Why each file that is not measured is not.
+    fn reasons(files: &CSharpFiles) -> Vec<String> {
+        let reasons = files.excluded.iter();
+        let reasons = reasons.map(|(file, reason)| format!("{file}: {reason}"));
+        reasons.collect()
+    }
+
+    fn paths(files: &[PathBuf]) -> Vec<&str> {
+        files.iter().map(|file| file.to_str().unwrap()).collect()
+    }
+
+    /// A project is what its name and its directories say, and else what it
+    /// asks NuGet for.
+    #[test]
+    fn a_project_is_the_product_its_tests_or_beside_it() {
+        let files = found(&[
+            ("src/Shop/Shop.csproj", LIBRARY),
+            ("src/Shop/Price.cs", ""),
+            ("src/Shop/Build/Contest.cs", ""),
+            ("src/Shop/Tests/Fixtures.cs", ""),
+            ("src/Shop.Testing/Shop.Testing.csproj", LIBRARY),
+            ("src/Shop.Testing/Latest.cs", ""),
+            ("src/Shop.UnitTests/Shop.UnitTests.csproj", LIBRARY),
+            ("src/Shop.UnitTests/Price.cs", ""),
+            ("src/TestHelpers/TestHelpers.csproj", LIBRARY),
+            ("src/TestHelpers/Clock.cs", ""),
+            ("src/Checks/Checks.csproj", XUNIT),
+            ("src/Checks/PriceChecks.cs", ""),
+            ("src/Shop.Sample/Shop.Sample.csproj", LIBRARY),
+            ("src/Shop.Sample/Program.cs", ""),
+            ("src/Shop.Benchmarks/Shop.Benchmarks.csproj", LIBRARY),
+            ("src/Shop.Benchmarks/Program.cs", ""),
+            ("docs/Site/Site.csproj", LIBRARY),
+            ("docs/Site/Program.cs", ""),
+            ("build/Targets/Targets.csproj", LIBRARY),
+            ("build/Targets/Program.cs", ""),
+            ("shared/Guard.cs", ""),
+            ("shared/tests/Fake.cs", ""),
+        ]);
+        assert!(!files.alone);
+        assert_eq!(
+            files.sources,
+            [
+                "shared/Guard.cs",
+                "src/Shop/Build/Contest.cs",
+                "src/Shop/Price.cs",
+                "src/Shop/Tests/Fixtures.cs",
+                "src/Shop.Testing/Latest.cs",
+            ]
+        );
+        assert_eq!(
+            reasons(&files),
+            [
+                "build/Targets/Program.cs: build script",
+                "docs/Site/Program.cs: documentation",
+                "shared/tests/Fake.cs: test file",
+                "src/Checks/PriceChecks.cs: test file",
+                "src/Shop.Benchmarks/Program.cs: benchmark",
+                "src/Shop.Sample/Program.cs: example",
+                "src/Shop.UnitTests/Price.cs: test file",
+                "src/TestHelpers/Clock.cs: test file",
+            ]
+        );
+    }
+
+    /// What every project below a directory asks for is written once, and one
+    /// of them may say that it is no project of tests.
+    #[test]
+    fn a_directory_s_projects_share_what_they_ask_for() {
+        let files = found(&[
+            ("Directory.Build.props", XUNIT),
+            ("src/Shop.csproj", LIBRARY),
+            ("src/Price.cs", ""),
+            ("checks/Directory.Build.targets", LIBRARY),
+            ("checks/Directory.Build.props", XUNIT),
+            ("checks/Prices/Prices.csproj", LIBRARY),
+            ("checks/Prices/Price.cs", ""),
+            (
+                "checks/Common/Common.csproj",
+                "<Project><IsTestProject>false</IsTestProject></Project>",
+            ),
+            ("checks/Common/Clock.cs", ""),
+            // Of several in one directory, the product's counts.
+            ("both/Both.csproj", LIBRARY),
+            ("both/Checks.csproj", XUNIT),
+            ("both/More.csproj", XUNIT),
+            ("both/Both.cs", ""),
+        ]);
+        assert_eq!(
+            files.sources,
+            ["both/Both.cs", "checks/Common/Clock.cs", "src/Price.cs"]
+        );
+        assert_eq!(reasons(&files), ["checks/Prices/Price.cs: test file"]);
+    }
+
+    /// Where no project is the product's, the tests are the files that have
+    /// some, and what is beside them is measured.
+    #[test]
+    fn a_project_of_tests_alone_is_measured_beside_them() {
+        let files = found(&[
+            ("Kata.csproj", XUNIT),
+            ("Bowling.cs", "class Bowling { }"),
+            ("BowlingShould.cs", "class A { [Fact] void B() { } }"),
+            ("Helpers/tests/Clock.cs", ""),
+            ("samples/Demo.cs", ""),
+        ]);
+        assert!(files.alone);
+        assert_eq!(files.sources, ["Bowling.cs"]);
+        assert_eq!(files.tests, ["BowlingShould.cs", "Helpers/tests/Clock.cs"]);
+        assert_eq!(
+            reasons(&files),
+            [
+                "BowlingShould.cs: test file",
+                "Helpers/tests/Clock.cs: test file",
+                "samples/Demo.cs: example",
+            ]
+        );
+        // No project, and so none of tests.
+        assert!(!found(&[("Bowling.cs", "")]).alone);
+    }
+
+    /// What a build wrote, what NuGet unpacked and what is hidden is nobody's
+    /// source; `bin` is a good name for scripts too.
+    #[test]
+    fn what_a_build_or_a_package_brought_is_left_out() {
+        let files = found(&[
+            ("Shop.sln", ""),
+            ("NuGet.config", ""),
+            ("global.json", ""),
+            ("Directory.Packages.props", ""),
+            (".editorconfig", ""),
+            ("src/Shop/Shop.csproj", LIBRARY),
+            ("src/Shop/packages.lock.json", ""),
+            ("src/Shop/Price.cs", ""),
+            ("src/Shop/Form.Designer.cs", ""),
+            ("src/Shop/Api.g.cs", ""),
+            ("src/Shop/Index.cshtml", ""),
+            ("src/Shop/Strings.resx", ""),
+            ("src/Shop/appsettings.Development.json", ""),
+            ("src/Shop/appsettings.txt", ""),
+            ("src/Shop/settings.json", ""),
+            ("src/Shop/bin/Debug/net8.0/Shop.dll", ""),
+            ("src/Shop/obj/Shop.AssemblyInfo.cs", ""),
+            ("src/Shop/node_modules/a/B.cs", ""),
+            ("src/Shop/.vs/C.cs", ""),
+            ("tests/Shop.Tests/Shop.Tests.csproj", XUNIT),
+            ("tests/Shop.Tests/xunit.runner.json", ""),
+            ("tests/Shop.Tests/TestResults/D.cs", ""),
+            ("tools/bin/Deploy.cs", ""),
+            ("tools/obj/Release/E.cs", ""),
+            ("tools/restored/project.assets.json", ""),
+            ("tools/out/Supercov.Runtime.dll", ""),
+            ("packages/Json/json.1.0.0.nupkg", ""),
+            ("packages/Json/src/F.cs", ""),
+            ("packages/Log/.nupkg.metadata", ""),
+            ("packages/Log/src/G.cs", ""),
+            ("artifacts/bin/Shop/debug/Shop.dll", ""),
+            ("mine/artifacts/obj/Shop/debug/Shop.cs", ""),
+            ("mine/kept/artifacts/Vase.cs", ""),
+        ]);
+        assert_eq!(
+            files.sources,
+            [
+                "mine/kept/artifacts/Vase.cs",
+                "src/Shop/Price.cs",
+                "tools/bin/Deploy.cs"
+            ]
+        );
+        assert_eq!(
+            reasons(&files),
+            [
+                "src/Shop/Api.g.cs: generated code",
+                "src/Shop/Form.Designer.cs: generated code",
+            ]
+        );
+        assert_eq!(
+            Vec::from_iter(&files.outputs),
+            [
+                "artifacts",
+                "mine/artifacts",
+                "src/Shop/bin",
+                "src/Shop/obj",
+                "tools/obj",
+                "tools/out",
+                "tools/restored",
+            ]
+        );
+        assert_eq!(
+            paths(&files.dependency_files),
+            [
+                "Directory.Packages.props",
+                "NuGet.config",
+                "Shop.sln",
+                "global.json",
+                "src/Shop/Shop.csproj",
+                "src/Shop/packages.lock.json",
+                "tests/Shop.Tests/Shop.Tests.csproj",
+            ]
+        );
+        assert_eq!(
+            paths(&files.configuration_files),
+            [
+                "src/Shop/Index.cshtml",
+                "src/Shop/Strings.resx",
+                "src/Shop/appsettings.Development.json",
+                "tests/Shop.Tests/xunit.runner.json",
+            ]
+        );
+    }
+
+    /// What is in the copy and has probes in it stays there: what a build made,
+    /// packed or not, and not the reports of the tests, wherever they are.
+    #[test]
+    fn what_a_build_made_stays_in_the_copy() {
+        let copy = project(&[
+            ("src/Shop/Shop.csproj", LIBRARY),
+            ("src/Shop/bin/Debug/Shop.dll", ""),
+            ("src/Shop/bin/Debug/TestResults/report.trx", ""),
+            ("out/shop", "\0Supercov.Runtime\0"),
+            ("out/image.png", "\0\0"),
+            ("out/notes.txt", "Supercov.Runtime"),
+            ("out/Shop.1.0.0.nupkg", ""),
+            ("out/Shop.1.0.0.SNUPKG", ""),
+        ]);
+        let mut builds = Builds::of(&copy);
+        for (file, made) in [
+            ("src/Shop/bin/Debug/Shop.dll", true),
+            ("src/Shop/bin/Debug/more/Shop.pdb", true),
+            ("src/Shop/bin/Debug/TestResults/report.trx", false),
+            ("out/shop", true),
+            ("out/image.png", false),
+            ("out/notes.txt", false),
+            ("out/gone", false),
+            ("out/Shop.1.0.0.nupkg", true),
+            ("out/Shop.1.0.0.SNUPKG", true),
+            ("root.txt", false),
+        ] {
+            assert_eq!(builds.made(Path::new(file)), made, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_solution_or_a_project_says_that_dotnet_is_here() {
+        assert!(is_here(&project(&[("Shop.sln", "")])));
+        assert!(is_here(&project(&[("Shop.csproj", LIBRARY)])));
+        assert!(!is_here(&project(&[("Program.cs", ""), ("Shop.slnf", "")])));
+        let (solutions, projects) = solutions_and_projects(&project(&[
+            ("B.slnx", ""),
+            ("A.sln", ""),
+            ("C.fsproj", ""),
+            ("D.csproj", ""),
+        ]));
+        assert_eq!(solutions, ["A.sln", "B.slnx"]);
+        assert_eq!(projects, ["C.fsproj", "D.csproj"]);
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_is_an_error() {
+        let root = project(&[]);
+        let missing = root.join("missing");
+        let error = discover_csharp_files(&missing).unwrap_err();
+        assert!(error.starts_with("could not read "), "{error}");
+        assert!(error.contains("missing"), "{error}");
+        // It has none, as a copy that is not there yet.
+        assert_eq!(outputs_of(&missing), BTreeSet::new());
+    }
+
+    /// What a link leads to is measured where it is, and a name that no
+    /// report could write is left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn links_and_names_that_are_no_text_are_left_alone() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = project(&[("src/Shop.csproj", LIBRARY), ("src/Price.cs", "")]);
+        std::os::unix::fs::symlink(root.join("src/Price.cs"), root.join("src/Link.cs")).unwrap();
+        fs::write(root.join(std::ffi::OsStr::from_bytes(b"src/\xff.cs")), "").unwrap();
+        let files = discover_csharp_files(&root).unwrap();
+        assert_eq!(files.sources, ["src/Price.cs"]);
+    }
+}

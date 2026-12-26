@@ -20,7 +20,7 @@ use crate::csharp_evidence::{
 };
 use crate::csharp_map::{Build, Measured, measured, read_builds};
 use crate::csharp_project::{CSharpFiles, csharp_integrity_inputs, discover_csharp_files};
-use crate::csharp_tools::{ALONE_VARIABLE, SERVER_VARIABLE, Service, TARGETS};
+use crate::csharp_tools::{ALONE_VARIABLE, SERVER_VARIABLE, Service, TARGETS, joined_one_way};
 use crate::fault_fs as fs;
 use crate::frontend_protocol::validate_frontend_report_request;
 use crate::integrity::{FrontendIntegrityInputs, create_explicit_run_integrity};
@@ -103,7 +103,7 @@ fn said(path: &Path) -> impl Fn(std::io::Error) -> String {
 }
 
 /// Copies the project, and gives the copy what the last run built in its own.
-fn copied(root: &Path, lock: &ProjectLock, files: &CSharpFiles) -> Result<PathBuf, String> {
+fn copied(root: &Path, lock: &ProjectLock, files: &CSharpFiles) -> Result<(), String> {
     // .NET projects keep what they build with, and some their sources, in
     // directories that are a build's output elsewhere.
     let own = files.sources.iter().chain(&files.tests);
@@ -115,7 +115,7 @@ fn copied(root: &Path, lock: &ProjectLock, files: &CSharpFiles) -> Result<PathBu
     let (workspace, replaced) = replace_workspace_as_asked(root, lock, &files.outputs, asked)
         .map_err(|error| error.to_string())?;
     let Some(replaced) = replaced else {
-        return Ok(workspace);
+        return Ok(());
     };
     // A build compiles what is newer than what it made: what is as it was
     // keeps the time it had. What was built comes after, times and all.
@@ -131,8 +131,9 @@ fn copied(root: &Path, lock: &ProjectLock, files: &CSharpFiles) -> Result<PathBu
             let _ = fs::rename(&from, &to);
         }
     }
-    remove_scratch_tree_deferred(root, &replaced).map_err(|error| error.to_string())?;
-    Ok(workspace)
+    remove_scratch_tree_deferred(root, &replaced)
+        .map(drop)
+        .map_err(|error| error.to_string())
 }
 
 /// Readies the numbers that the copy's builds give their probes.
@@ -179,11 +180,12 @@ fn number(state: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The variables a build finds Supercov by: `copy` is where the project is
-/// copied to, and `run` where the run keeps its files.
+/// The variables a build finds Supercov by: `copy` is where the project at
+/// `root` is copied to, and `run` where the run keeps its files.
 fn environment(
     request: &DirectCSharpRunRequest,
     service: &Service,
+    root: &Path,
     copy: &Path,
     run: &Path,
     alone: bool,
@@ -203,15 +205,19 @@ fn environment(
         name == IMPORTED && !Path::new(value).ends_with(TARGETS) && !value.is_empty()
     });
     environment.extend(imported.map(|(_, file)| ("SUPERCOV_CSHARP_AFTER".into(), file)));
-    let mut place = copy.as_os_str().to_owned();
-    place.push(std::path::MAIN_SEPARATOR_STR);
+    let directory = |path: &Path| {
+        let mut directory = path.as_os_str().to_owned();
+        directory.push(std::path::MAIN_SEPARATOR_STR);
+        directory
+    };
     environment.extend([
         (IMPORTED.into(), service.home().join(TARGETS).into()),
         (
             "SUPERCOV_CSHARP_CLIENT".into(),
             request.program.clone().into(),
         ),
-        ("SUPERCOV_CSHARP_COPY".into(), place),
+        ("SUPERCOV_CSHARP_COPY".into(), directory(copy)),
+        ("SUPERCOV_CSHARP_ORIGINAL".into(), directory(root)),
         ("SUPERCOV_CSHARP_RUN".into(), run.into()),
         (SERVER_VARIABLE.into(), service.name().into()),
         (ALONE_VARIABLE.into(), alone.to_string().into()),
@@ -233,7 +239,7 @@ pub fn run_direct_csharp(
         .map_err(|error| error.to_string())?;
     let initialization_ms = elapsed_ms(total_started);
     let work_directory = root.join(".supercov/work").join(&request.run_id);
-    let run = work_directory.join("csharp");
+    let run = joined_one_way(&work_directory.join("csharp"));
     // Where the processes wrote, once the tests were measured: a run that
     // fails after that has evidence that cost the suite its wall clock.
     let kept = std::cell::RefCell::new(None::<PathBuf>);
@@ -256,10 +262,7 @@ pub fn run_direct_csharp(
         let source_inputs = crate::source_capture::capture(&root, "csharp", paths)?;
         let integrity = integrity_of(&root, &files, &request.command, source_roots.as_deref())?;
         if files.sources.is_empty() {
-            return Err(
-                "no C# source files were found to measure: every one here is a test, generated, or beside the product. Name the directories that hold your own code in SUPERCOV_SOURCE_ROOTS"
-                    .into(),
-            );
+            return Err(nothing_to_measure(&files).into());
         }
 
         let workspace_started = Instant::now();
@@ -269,17 +272,17 @@ pub fn run_direct_csharp(
             // fault-site: csharp-run.create-dir-all
             fs::create_dir_all(&directory).map_err(said(&directory))?;
         }
-        let place = cached_workspace_path(&root, &lock);
-        let service = Service::start(&root, &place, &run)?;
+        let workspace = joined_one_way(&cached_workspace_path(&root, &lock));
+        let service = Service::start(&root, &workspace, &run)?;
         // The last build was of the same files, and there is nothing to
         // compile: what compiles starts if a build asks for it all the same.
         let inputs = serde_json::to_string(&integrity).expect("plain data serializes");
         let note = Path::new(STATE).join("built");
-        let is_built = fs::read_to_string(place.join(&note)).is_ok_and(|last| last == inputs);
+        let is_built = fs::read_to_string(workspace.join(&note)).is_ok_and(|last| last == inputs);
         if !is_built {
             service.prepare();
         }
-        let workspace = copied(&root, &lock, &files)?;
+        copied(&root, &lock, &files)?;
         number(&workspace.join(STATE))?;
         crate::workspace::keep_supercov_out_of_scans(&workspace);
         let workspace_preparation_ms = elapsed_ms(workspace_started);
@@ -287,7 +290,7 @@ pub fn run_direct_csharp(
         let roots = ExplicitSourceRoots::from_environment_in(&root, &workspace, &ambient)
             .map_err(|error| error.to_string())?;
         let names = console_names(&root, &workspace);
-        let environment = environment(request, &service, &workspace, &run, files.alone);
+        let environment = environment(request, &service, &root, &workspace, &run, files.alone);
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         let _ = writeln!(
             diagnostics,
@@ -351,7 +354,12 @@ pub fn run_direct_csharp(
             &BTreeSet::new(),
         )
         .map_err(|error| error.to_string())?;
-        for line in describe_command_outputs(&outputs) {
+        // What stayed is what the build made, which nobody asked for: only
+        // what flowed back is said.
+        for line in describe_command_outputs(&outputs)
+            .into_iter()
+            .filter(|line| !line.contains("stayed in the isolated workspace"))
+        {
             let _ = writeln!(diagnostics, "{line}");
         }
         if let Some(signal) = execution.interrupted_signal {
@@ -378,22 +386,17 @@ pub fn run_direct_csharp(
             roots.as_ref(),
             &trouble,
         )?;
+        for (project, why) in &measured.said {
+            let _ = writeln!(diagnostics, "[supercov] {project}: {why}");
+        }
         let recorded = recorded.assemble(&measured, exit_code);
         if recorded.evidence.tests.is_empty() {
-            return Err(nothing_recorded(&builds, &measured, exit_code));
+            let as_it_is = trouble.len();
+            return Err(nothing_recorded(&builds, as_it_is, &measured, exit_code));
         }
         kept.replace(Some(run.join("evidence")));
         // Best effort: without it the next run is ready to compile.
         let _ = fs::write(workspace.join(&note), &inputs);
-        for (project, why) in &trouble {
-            let project = Path::new(project);
-            let project = project.strip_prefix(&workspace).unwrap_or(project);
-            let _ = writeln!(
-                diagnostics,
-                "[supercov] {} is not measured, and was compiled as it is: {why}",
-                project.display()
-            );
-        }
         let mut published = build_frontend_run(OwnedRunInputs {
             declaration: csharp_declaration(),
             manifest: &measured.manifest,
@@ -478,12 +481,34 @@ pub fn run_direct_csharp(
     result.and_then(|result| release.map(|()| result))
 }
 
-/// Why a command that ran left nothing to publish.
-fn nothing_recorded(builds: &[Build], measured: &Measured, exit_code: i32) -> String {
+/// Why a project has no source that Supercov measures.
+fn nothing_to_measure(files: &CSharpFiles) -> &'static str {
+    let has = |language: &str| {
+        let mut extensions = files.dependency_files.iter().map(|file| file.extension());
+        extensions.any(|extension| extension.is_some_and(|it| it.eq_ignore_ascii_case(language)))
+    };
+    if !has("csproj") && (has("fsproj") || has("vbproj")) {
+        return "Supercov measures C#, and the .NET projects here are F#'s or Visual Basic's";
+    }
+    "no C# source files were found to measure: every one here is a test, generated, or beside the product. Name the directories that hold your own code in SUPERCOV_SOURCE_ROOTS"
+}
+
+/// Why a command that ran left nothing to publish: `builds` are the projects
+/// that were compiled with probes, and `as_it_is` how many could not be.
+fn nothing_recorded(
+    builds: &[Build],
+    as_it_is: usize,
+    measured: &Measured,
+    exit_code: i32,
+) -> String {
     if exit_code != 0 {
         return format!(
             "the test command exited {exit_code} before any test reported an outcome; its own output above says why, and no run was published"
         );
+    }
+    // The tests' own project may have been.
+    if measured.sources.is_empty() && as_it_is > 0 {
+        return "no project that Supercov measures could be compiled with probes; no run was published".into();
     }
     if builds.is_empty() {
         return "no C# project was built in Supercov's copy of the project, so nothing was measured, though the command passed. A command that tests what is built already, or in a container, does not test the copy: have it build what it tests, or run Supercov in the container; no run was published".into();

@@ -61,7 +61,7 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
             case CommonForEachStatementSyntax f: return ForEach(f);
             case SwitchStatementSyntax w: return Switch(w);
             case SwitchSectionSyntax c: return Section(c);
-            case LabeledStatementSyntax l: return Token(l.Identifier) + Token(l.ColonToken) + Listed(l.Statement);
+            case LabeledStatementSyntax l: return Labeled(l);
             case ArrowExpressionClauseSyntax a: return Arrow(a);
             case AnonymousFunctionExpressionSyntax { ExpressionBody: not null } f: return Lambda(f);
             case EqualsValueClauseSyntax e: return Initializer(e);
@@ -152,8 +152,23 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
         return text.Append(Token(b.CloseBraceToken)).ToString();
     }
 
+    /// <summary>A probe comes after the label of its statement, where a jump to the label reaches it. A loop that a `continue outer` names has to stay right after its label.</summary>
+    string Labeled(LabeledStatementSyntax l)
+    {
+        var (label, s) = (Token(l.Identifier) + Token(l.ColonToken), l.Statement);
+        if (!IsLeftByName(l)) return label + Listed(s);
+        var before = Lead(l) + Probe(s);
+        label = label[Lead(l).Length..];
+        return before + (s is CommonForEachStatementSyntax f && ForEach(f, label) is { } loop ? loop : label + Inner(s));
+    }
+
+    static bool IsLeftByName(LabeledStatementSyntax l) =>
+        l.Statement is ForStatementSyntax or CommonForEachStatementSyntax or WhileStatementSyntax or DoStatementSyntax or SwitchStatementSyntax
+        && l.Statement.DescendantNodes(n => !IsFunction(n)).Any(n => n is BreakStatementSyntax or ContinueStatementSyntax
+            && n.DescendantTokens().Any(t => t.IsKind(SyntaxKind.IdentifierToken) && t.ValueText == l.Identifier.ValueText));
+
     /// <summary>Whether a loop was entered, and whether it was ever left without: `{ var ran = false; foreach (...) { ran = true; ... } if (!ran) ...; }`.</summary>
-    string? ForEach(CommonForEachStatementSyntax f)
+    string? ForEach(CommonForEachStatementSyntax f, string label = "")
     {
         var none = map.Number(f, "for-each", 0, 2);
         if (!map.Accepts(f, none, 2)) return null;
@@ -162,7 +177,7 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
         var ran = $"__supercovRan{none}";
         var enter = $" {ran} = true; {Hit(none + 1)}";
         var body = f.Statement;
-        var text = new StringBuilder(Lead(f)).Append($"{{ var {ran} = false; ");
+        var text = new StringBuilder(label == "" ? Lead(f) : "").Append($"{{ var {ran} = false; ").Append(label).Append(label == "" ? "" : Lead(f));
         var loop = new StringBuilder();
         foreach (var c in f.ChildNodesAndTokens())
         {
@@ -262,6 +277,7 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
         var probe = map.Number(a, "case");
         if (!map.Accepts(a, probe)) return null;
         map.Arm("switch", whole, probe, $"case-{whole.Arms.IndexOf(a)}", Label(a.Pattern) + (a.WhenClause == null ? "" : " " + Label(a.WhenClause)));
+        map.Statements[probe] = a.Expression.Span;
         var text = new StringBuilder();
         foreach (var c in a.ChildNodesAndTokens())
         {
@@ -438,7 +454,9 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
         if (only != null)
         {
             if (!map.Accepts(e, first, 2)) return Node(e);
-            if (leaves.Count > 1) map.Limitations[(e.Span, "csharp-decision-kept-whole")] = only + "; only the outcome is measured";
+            // What a type's own `&&` does with its values is the type's to say: it is no decision that was missed.
+            var kind = only == OtherOperators ? "csharp-decision-of-another-type" : "csharp-decision-kept-whole";
+            if (leaves.Count > 1) map.Limitations[(e.Span, kind)] = only + "; only the outcome is measured";
             leaves = [(e, 1)];
         }
         Flat++;
