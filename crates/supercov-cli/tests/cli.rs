@@ -2257,14 +2257,6 @@ fn a_test_command_whose_separator_was_lost_is_measured() {
 /// a directory (`path/`).
 #[test]
 fn supercov_test_reads_the_test_command_from_the_projects_files() {
-    let maven = if cfg!(windows) { "mvnw.cmd" } else { "./mvnw" };
-    let gradle = if cfg!(windows) {
-        "gradlew.bat"
-    } else {
-        "./gradlew"
-    };
-    let maven_test = format!("{maven} test");
-    let gradle_test = format!("{gradle} test");
     // A case: what it is, its files, and the command and reason chosen, or
     // the refusal.
     type Case<'a> = (&'a str, Vec<&'a str>, Result<(&'a str, &'a str), &'a str>);
@@ -2390,7 +2382,7 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
         (
             "Maven's wrapper",
             vec!["pom.xml", "mvnw", "mvnw.cmd"],
-            Ok((maven_test.as_str(), "the Maven wrapper")),
+            Ok(("./mvnw test", "the Maven wrapper")),
         ),
         (
             "Gradle",
@@ -2400,10 +2392,7 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
         (
             "Gradle's wrapper, settings alone",
             vec!["settings.gradle", "gradlew", "gradlew.bat"],
-            Ok((
-                gradle_test.as_str(),
-                "settings.gradle and the Gradle wrapper",
-            )),
+            Ok(("./gradlew test", "settings.gradle and the Gradle wrapper")),
         ),
         (
             "Maven and Gradle",
