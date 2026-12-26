@@ -73,6 +73,10 @@ def settle(item):
             tests = ["--filter", f"/^{re.escape(found[1])}::{found[2]}( |#|$)/"]
         target = copy / mutant["file"]
         without = phpunit(copy, tests)
+        if tests and without[0] != "passes":
+            # It needs tests that run before it, so the whole suite decides.
+            tests = []
+            without = phpunit(copy, tests)
         target.unlink()
         shutil.copy(where / "files" / f"{mutant['id']}.php", target)
         with_it = phpunit(copy, tests)

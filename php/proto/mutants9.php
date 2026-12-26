@@ -21,8 +21,8 @@ final class SupercovMutantExtension implements BeforeFirstTestHook
                 $listeners = new ReflectionProperty(TestResult::class, 'listeners');
                 $own = clone $result;
                 $listeners->setValue($own, [new SupercovListener(
-                    static fn (Test $test) => SupercovMutants::test($tree->numbers[SupercovTests::id($test)] ?? -1),
-                    static fn (Test $test) => SupercovMutants::tested($tree->numbers[SupercovTests::id($test)] ?? -1),
+                    static fn (Test $test) => SupercovMutants::test($tree->numbers[$name = SupercovTests::id($test)] ?? -1, $name),
+                    static fn (Test $test) => SupercovMutants::tested($tree->numbers[$name = SupercovTests::id($test)] ?? -1, $name),
                 )]);
                 SupercovEntry::pass($suite, $tree->prune($selected), $own);
                 foreach ([$own->errors(), $own->failures(), $own->warnings(), $own->risky()] as $defects) {

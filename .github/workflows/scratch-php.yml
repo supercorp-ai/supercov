@@ -48,16 +48,23 @@ jobs:
           retention-days: 7
 
   mutation:
-    name: no-fork ${{ matrix.project }}
-    if: contains(github.event.head_commit.message, '[no-fork]')
+    name: mutation ${{ matrix.project }} ${{ matrix.first }}
+    if: contains(github.event.head_commit.message, '[mutation]')
     runs-on: ubuntu-24.04
     timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { project: psr7, rounds: 1, skip: "", tools: ours ours-no-fork default }
-          - { project: php-parser, rounds: 1, skip: "", tools: ours ours-no-fork default }
+          - { project: psr7, first: 0, tools: ours ours-covers default covering }
+          - { project: psr7, first: 1, tools: ours ours-covers default covering }
+          - { project: psr7, first: 2, tools: ours ours-covers default covering }
+          - { project: php-parser, first: 0, tools: ours ours-covers default covering }
+          - { project: php-parser, first: 1, tools: ours ours-covers default covering }
+          - { project: php-parser, first: 2, tools: ours ours-covers default covering }
+          - { project: diff, first: 0, tools: ours ours-covers default phar-default phar-covering }
+          - { project: diff, first: 1, tools: ours ours-covers default phar-default phar-covering }
+          - { project: math-part, first: 0, tools: ours default covering }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -72,13 +79,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - run: php/project.sh ${{ matrix.project }}
-      - run: python3 php/${{ github.job }}.py ${{ matrix.project }} ${{ matrix.rounds }} out ${{ matrix.tools }}
+      - run: python3 php/${{ github.job }}.py ${{ matrix.project }} 1 out ${{ matrix.tools }}
         env:
-          SKIP: ${{ matrix.skip }}
+          FIRST: ${{ matrix.first }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: ${{ github.job }}-${{ matrix.project }}
+          name: ${{ github.job }}-${{ matrix.project }}-${{ matrix.first }}
           path: |
             out
             !out/ours-*/ours/*.bin
@@ -186,7 +193,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [period]
+        project: [period, termwind]
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2

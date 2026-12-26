@@ -45,13 +45,15 @@ final class SupercovMutantExtension implements Extension
             new class implements PreparationStartedSubscriber {
                 public function notify(PreparationStarted $event): void
                 {
-                    SupercovMutants::test(SupercovMutantExtension::$numbers[$event->test()->id()] ?? -1);
+                    $name = $event->test()->id();
+                    SupercovMutants::test(SupercovMutantExtension::$numbers[$name] ?? -1, $name);
                 }
             },
             new class implements FinishedSubscriber {
                 public function notify(Finished $event): void
                 {
-                    SupercovMutants::tested(SupercovMutantExtension::$numbers[$event->test()->id()] ?? -1);
+                    $name = $event->test()->id();
+                    SupercovMutants::tested(SupercovMutantExtension::$numbers[$name] ?? -1, $name);
                 }
             },
         );

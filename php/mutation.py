@@ -6,6 +6,7 @@ line, as PHPUnit credits them), ours-no-fork (a new process for each mutant), de
 (Infection with --only-covering-test-cases), and those two with `phar-` in
 front (with PHPUnit's archive instead of the project's PHPUnit). Each total starts from nothing and holds one
 coverage run: PCOV's for Infection, the prototype's own for the prototype.
+Rounds can be split over machines, each with every tool: FIRST is this one's number.
 """
 
 import collections
@@ -33,7 +34,8 @@ def times(path):
 
 
 for number in range(rounds):
-    for tool in tools[number % len(tools):] + tools[: number % len(tools)]:
+    turn = (number + int(os.environ.get("FIRST", 0))) % len(tools)
+    for tool in tools[turn:] + tools[:turn]:
         where = out / f"{tool}-{number}"
         where.mkdir()
         mode = tool.removeprefix("phar-")
