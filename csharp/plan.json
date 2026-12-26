@@ -1,23 +1,29 @@
 {
- "baselines": [
+ "baselines": [],
+ "prototypes": [
   {
-   "project": "mediatr",
-   "leg": "stryker mtp",
-   "options": "env:AssemblyVersion=15.0.0.0",
-   "tag": "version"
+   "project": "guardclauses",
+   "steps": "coverage mutate"
+  },
+  {
+   "project": "fluentvalidation",
+   "steps": "coverage mutate"
+  },
+  {
+   "project": "serilog",
+   "steps": "coverage mutate"
   },
   {
    "project": "mediatr",
-   "leg": "stryker vstest",
-   "options": "env:AssemblyVersion=15.0.0.0",
-   "tag": "version"
+   "steps": "coverage mutate"
   },
   {
    "project": "polly",
-   "leg": "stryker mtp",
-   "options": "env:AssemblyVersion=8.0.0.0",
-   "tag": "version"
+   "steps": "coverage mutate"
+  },
+  {
+   "project": "humanizer",
+   "steps": "coverage mutate"
   }
- ],
- "prototypes": []
+ ]
 }

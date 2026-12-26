@@ -32,6 +32,14 @@ namespace SupercovHook
             using (var runner = new Runner(TestAssembly, cases, DiagnosticMessageSink, sink, options, null))
                 await runner.RunAsync();
         }
+
+        // Only the executor can read back every form a test case is written in.
+        public void Run(string[] cases, IMessageSink sink, ITestFrameworkExecutionOptions options, Func<string[], bool> each)
+        {
+            var list = cases.Select(c => (IXunitTestCase)Deserialize(c)).ToList();
+            using (var runner = new Runner(TestAssembly, list, DiagnosticMessageSink, sink, options, each))
+                runner.RunAsync().GetAwaiter().GetResult();
+        }
     }
 
     public sealed class Runner : XunitTestAssemblyRunner
@@ -134,10 +142,8 @@ namespace SupercovHook
             var options = new Options();
             options.SetValue<bool?>("xunit.execution.DisableParallelization", parallel ? (bool?)null : true);
             options.SetValue<bool?>("xunit.execution.SynchronousMessageReporting", true);
-            var list = cases.Select(c => SerializationHelper.Deserialize<IXunitTestCase>(c)).ToList();
             var sink = new Sink();
-            using (var runner = new Runner(new TestAssembly(Reflector.Wrap(assembly)), list, sink, sink, options, each))
-                runner.RunAsync().GetAwaiter().GetResult();
+            new Executor(assembly.GetName(), new NoSource(), sink).Run(cases, sink, options, each);
         }
     }
 }
