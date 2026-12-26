@@ -133,6 +133,7 @@ const RUNTIME_FILES: &[(&str, &str)] = runtime_files![
     "supportNotes.cjs",
     "tap.mjs",
     "transport.cjs",
+    "typeChecks.cjs",
     "v8Coverage.cjs",
     "v8CoverageHook.cjs",
     "vitest.mjs",
@@ -705,6 +706,7 @@ fn runtime_declarations() -> String {
         "registerProbeV2",
         "coverageHitV2",
         "mcdcEndV2",
+        "selectNextV2",
     ];
     // Generated files must be immune to the HOST project's lint policy --
     // the same rule the Rust runtime enforces with #[allow(warnings)].

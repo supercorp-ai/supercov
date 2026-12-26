@@ -5,7 +5,7 @@
 // here; the rest is in files that load when something first needs them.
 const { sep } = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { askBuiltin, askEveryBuiltin, builtin, commandSummary, hidesBuiltins, installRuntime, isNpm, leaveAtOnce, maps, measuredFiles, modules, noteListeners, onBuiltin, own: compiled, part, programLoad, recordExecution, registerHooks, setRuntime, setup, writeNodeTestProcessTime, writePlaywrightCacheWhole } = require("./processStart.cjs");
+const { askBuiltin, askEveryBuiltin, builtin, commandSummary, hidesBuiltins, installRuntime, isNpm, leaveAtOnce, maps, measuredFiles, modules, noteListeners, onBuiltin, own: compiled, part, programLoad, recordExecution, registerHooks, required, setRuntime, setup, writeNodeTestProcessTime, writePlaywrightCacheWhole } = require("./processStart.cjs");
 
 module.exports = async function beforeProgram() {
     const own = pathToFileURL(__dirname + sep).href;
@@ -437,7 +437,7 @@ module.exports = async function beforeProgram() {
             inspectExports(exports);
             if (named && request.includes("source-map-support"))
                 part("./failureOutput.cjs").adoptSourceMapSupport();
-            return exports;
+            return named ? required(request, parent, exports) : exports;
         }
         finally {
             resolveBack();

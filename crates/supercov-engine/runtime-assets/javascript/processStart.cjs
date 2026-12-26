@@ -318,9 +318,17 @@ function beforeCall(name, first) {
 // `require` and `process.getBuiltinModule` ask for a module here, `import` in
 // the resolve hook register.mjs has.
 function supercovStartLoad(request, parent, isMain, options = undefined) {
-    if (typeof request === "string")
-        askBuiltin(request);
-    return Reflect.apply(load, this, [request, parent, isMain, options]);
+    if (typeof request !== "string")
+        return Reflect.apply(load, this, [request, parent, isMain, options]);
+    askBuiltin(request);
+    return required(request, parent, Reflect.apply(load, this, [request, parent, isMain, options]));
+}
+/** What `parent` gets for a module it requires: ts-node and ts-jest have a TypeScript that reads files as written (typeChecks.cjs). */
+function required(request, parent, exports) {
+    return request.includes("typescript") && typeof exports?.createLanguageService === "function" &&
+        /[\\/](?:ts-node|ts-jest)[\\/]dist[\\/]/.test(parent?.filename)
+        ? part("./typeChecks.cjs").forTypeChecks(exports)
+        : exports;
 }
 /** The `Module._load` for register.mjs to wrap: the program's, if it has one. */
 function programLoad() {
@@ -740,6 +748,7 @@ module.exports = {
     recordExecution,
     registerHooks,
     relativePath,
+    required,
     sizesOf,
     safeArgument,
     setRuntime,
