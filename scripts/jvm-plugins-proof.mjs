@@ -91,11 +91,10 @@ const PROJECTS = {
   },
 };
 
-/** Runs a command, shows what it prints, and gives that and its seconds. */
+/** Runs a command, shows what it prints, and gives that. */
 function run(command, args, { cwd, env, exit = 0 }) {
   return new Promise((done, fail) => {
     console.log(`\n$ ${[command, ...args].join(" ")}`);
-    const started = Date.now();
     // Windows starts a batch file only through its shell.
     const shell = windows && command !== supercov;
     const words = shell ? args.map((arg) => (arg.includes(" ") ? `"${arg}"` : arg)) : args;
@@ -111,7 +110,7 @@ function run(command, args, { cwd, env, exit = 0 }) {
     child.on("error", fail);
     child.on("close", (code) => {
       if (code !== exit) fail(new Error(`${basename(command)} ${args.join(" ")} exited with ${code}, not ${exit}`));
-      else done({ output: output.replaceAll("\r\n", "\n"), seconds: Math.round((Date.now() - started) / 1000) });
+      else done(output.replaceAll("\r\n", "\n"));
     });
   });
 }
@@ -219,27 +218,25 @@ async function prove(name, project, downloads) {
     task = [tool, "supercov:test", "supercov:changes", "supercov:mutants", ...options];
   }
   task.push(...Object.entries(settings).map(([name, value]) => `${gradle ? "-P" : "-D"}supercov.${name}=${value}`));
-  const through = await run(task[0], task.slice(1), { cwd: plugin, env });
+  const printed = ascii(await run(task[0], task.slice(1), { cwd: plugin, env }));
   const ran = measured(plugin, project.base);
   const ranVerdicts = verdicts(plugin, project.base);
 
   const typed = [tool, ...tests.split(" "), ...options];
-  const by = await run(supercov, ["--", ...typed], { cwd: command, env });
+  await run(supercov, ["--", ...typed], { cwd: command, env });
   const expected = measured(command, project.base);
   const reports = [ask(command, "runs", "latest"), ask(command, "runs", "latest", "gaps", "--diff", project.base)];
   const mutants = await run(supercov, ["mutants", "--diff", project.base, "--", ...typed], { cwd: command, env });
   const expectedVerdicts = verdicts(command, project.base);
-  reports.push(mutants.output.slice(mutants.output.indexOf("Strong mutation for")));
+  reports.push(mutants.slice(mutants.indexOf("Strong mutation for")));
 
   assert.deepEqual(ran, expected);
   assert.deepEqual(ranVerdicts, expectedVerdicts);
   assert(expected.tests > 0 && Object.keys(expectedVerdicts).length > 0, "nothing was compared");
-  const printed = ascii(through.output);
   for (const line of reports.flatMap(lines)) assert(printed.includes(`${line}\n`), `the plugin did not print: ${line}`);
   const { coverage } = expected;
   return [name, project.about, expected.tests, share(coverage.lines), share(coverage.branches), `${coverage.coveredConditions}/${coverage.conditions}`,
-    expected.changes.reduce((sum, gap) => sum + gap.counts.uncoveredLines, 0), count(Object.values(expectedVerdicts)),
-    `${through.seconds} s`, `${by.seconds + mutants.seconds} s`];
+    expected.changes.reduce((sum, gap) => sum + gap.counts.uncoveredLines, 0), count(Object.values(expectedVerdicts))];
 }
 
 const names = process.argv.slice(2).length > 0 ? process.argv.slice(2) : Object.keys(PROJECTS);
@@ -255,7 +252,7 @@ const server = createServer((request, response) => {
   else response.end();
 });
 await new Promise((listening) => server.listen(0, "127.0.0.1", listening));
-const rows = [["Project", "Build", "Tests", "Lines", "Branches", "MC/DC", "Changed lines not run", "Mutants of the change", "Through the plugin", "By the command"]];
+const rows = [["Project", "Build", "Tests", "Lines", "Branches", "MC/DC", "Changed lines not run", "Mutants of the change"]];
 const failures = new Map();
 for (const name of names) {
   try {
