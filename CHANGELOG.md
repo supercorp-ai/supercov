@@ -1,5 +1,46 @@
 # Changelog
 
+## 5.2.14
+
+**Changed**
+
+- **JavaScript and TypeScript: measuring a suite takes less time, most of all one that starts many processes.** Each process loads only what it needs of Supercov and keeps what V8 compiled of it for the next one, what a test reaches is recorded as numbers instead of names, and source maps are read only when something asks for one. commander's own suite takes 5.8 s under `node --test`, down from 9.4, and 3.6 s under Jest, down from 4.3. Express's takes 2.4 s under Mocha, down from 2.9, and ufo's 1.5 s under Vitest, down from 1.9.
+- **Java and Kotlin: a Gradle project is compiled only where it changed.** Supercov ran Gradle with `--rerun-tasks`, which compiles everything again on every run. Now only the tests run again. After an edit, KotlinPoet's own suite takes 20 s, down from 30.
+- **Rust: building the tests takes up to 10% less time.** They are built with the debug information a backtrace reads (`debug = 1`), not with all of it, unless your project says how much it wants. The first run after the update builds everything once.
+- Every language: less time before and after the tests. A run's result is checked and stored side by side, and a first run no longer waits up to a second for `docker` to say where its daemon is.
+
+**Fixed**
+
+- **Running Supercov from a git hook leaves the commit alone.** A `git commit -a` whose pre-commit hook ran the tests under Supercov was made without its changes, and git then hid every edit of the measured files. `git ls-files -v | grep '^S'` lists files hidden that way, and `git update-index --no-skip-worktree <file>` shows each again.
+- **JavaScript: CommonJS test files run under `node --test` on every Node release.** On Node 22.15 to 22.22.2, 23.5 to 24.11.0 and 25.0 each failed as it loaded. On 22.0 to 22.2 a run reported 0% coverage, and on 18.19 to 20.12 each file failed.
+- **JavaScript: a failed `assert(value)` says what it asserted.** Under `node --test`, Mocha, AVA and tap it read `false == true` or a line of Supercov's own code, where Node names the call.
+- **JavaScript: programs end when they are told to.** Supercov no longer adds listeners for `SIGTERM`, `SIGINT` and `SIGHUP` to the processes it measures. A program that uses `signal-exit` (execa, ora, write-file-atomic) did not end when a test stopped it.
+- JavaScript: tests run through `tsx` or another tool with source maps of its own are each reported at their own line, and an error's stack names functions as Node does.
+- JavaScript: a measured file that uses `assert` or `expect` itself keeps its own line numbers.
+- `node:test`: a test is recorded with the result Node reports, also when a subtest, a plan or a hook fails it, when it runs out of time, and when it is expected to fail.
+- `node:test`: tests and hooks registered with `this.test()` and `this.after()` are measured, a test without a body is reported at its own line, and a test that still has a stand-in for `fs.writeFileSync` in place as it ends is no longer missing from the report.
+- `node:test`: before Node 22.19 and 24.6 an `assert.match` that holds no longer fails its test.
+- Vitest, Jest and Playwright given a `--`, as `pnpm run test -- <file>` hands one on, have their tests attributed. Every line was counted for no test.
+- `vitest --configLoader runner` runs under Supercov, where it ended with `module is not defined`.
+- Playwright: a test that calls the project's code itself, after an `await`, is credited with it when an earlier test of the same worker called it too. A request that names no test, such as a webhook, is credited to the test running when it comes.
+- JavaScript: a measured script a test starts by its name (`./src/cli.js`) runs. It failed with `EACCES`.
+- JavaScript: a run no longer stops where the lockfile is a link, or where something named `test`, `tests` or `__tests__` at the root is a link or a file.
+- JavaScript: a measured server leaves a request's headers unread where the framework does, as Fastify does, and a program's own module hooks are called once for each CommonJS file it imports.
+- JavaScript: scripts inside a Python virtual environment are not measured as the project's own.
+- TypeScript: a file that declares `namespace a.b { … }` no longer ends the run with an internal error.
+- **Go: `go test -race` works.** Supercov's own writes were reported as data races of the project, as soon as two goroutines ran the same line at once.
+- **Go: tests that run more than once (`-count=3`, `-cpu 1,4`) are measured.** Each is one test, with what any of its runs reached, and failed where one of them failed.
+- Go: external test packages (`package cart_test`) with a `TestMain`, test files behind a build tag, and directories that hold only those are measured as `go test` builds them. A test that builds its own file somewhere else, as zap's does, passes.
+- Gradle: tests in `buildSrc` and in included builds are measured, and so are projects whose scripts are named after them (`core/core.gradle`) or that have none, and tests a script or a `make` target starts. Their build state no longer ends up in your checkout.
+- Maven: a build that checks its sources or classes (Animal Sniffer, Forbidden APIs, Modernizer, ktlint, detekt, EditorConfig, a formatter) no longer fails in the measured copy. Your own build still runs the checks.
+- Java and Kotlin: on a busy machine, a mutant that loops is no longer said to have run past its time limit because its test got no processor.
+- Rust: a macro of your own that has the name of a standard one, such as url's `assert!`, is called as you wrote it. The crate failed to build.
+- Python: a measured function can be sent to another process by value, as cloudpickle, joblib, Ray, Dask and PySpark do. It failed with "cannot pickle '_contextvars.ContextVar' object".
+- Python: a test that puts a stand-in for `os.getpid`, `time.time`, `builtins.open` or another function Supercov calls passes as it does without Supercov.
+- Windows: `supercov mutants` keeps each word of the test command whole. One with a space, a quote or an `&` in it, as `C:\Program Files\nodejs\node.exe`, was read as several, and no test could run.
+- `supercov runs <run> test <id>` shows that one test where other tests' names hold its id.
+- A line Supercov prints while the tests run no longer has the command's own output in its middle.
+
 ## 5.2.13
 
 **Changed**

@@ -1,1 +1,0 @@
-- JavaScript: a run no longer stops where the project's lockfile is a link, or where something named `test`, `tests` or `__tests__` at its root is a link or a file. It ended with "fingerprint input is not a regular file".
