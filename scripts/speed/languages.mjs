@@ -201,7 +201,8 @@ const projects = {
     // projects: those of other runtimes, which need a build.
     native: 'npx vitest --run --project main --coverage.reporter=text',
     repo: 'https://github.com/honojs/hono', ref: 'v4.12.10',
-    setup: 'npx --yes bun@1.2.20 install --frozen-lockfile',
+    // One test of its logger waits a second and reads 999 ms now and then.
+    setup: 'rm src/middleware/logger/index.test.ts && npx --yes bun@1.2.20 install --frozen-lockfile',
     test: 'npx vitest --run --project main --coverage.enabled=false',
   },
   'js-vue': {
