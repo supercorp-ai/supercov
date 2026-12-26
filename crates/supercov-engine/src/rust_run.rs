@@ -17,8 +17,8 @@ use crate::{
     },
     run_store::{InstrumentedBuildCache, RawEvidenceMetadata, RunMetadata, RunTimings},
     rust_build_cache::{
-        RustBuildKeys, claim_target, owns_target, read_rust_build_cache, rust_build_keys,
-        rust_target_directory, write_rust_build_cache,
+        RustBuildKeys, claim_target, open_target, owns_target, read_rust_build_cache,
+        rust_build_keys, rust_target_directory, write_rust_build_cache,
     },
     rust_project::{PreparedRustProject, prepare_with_compiler},
     rust_test_runner::run_project_tests,
@@ -458,6 +458,7 @@ fn run_direct_rust_timed(
                 preparation: Default::default(),
             }
         } else {
+            open_target(&root, &target_directory).map_err(|error| error.to_string())?;
             let copy_started = Instant::now();
             let (workspace, replaced) =
                 replace_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
@@ -515,8 +516,6 @@ fn run_direct_rust_timed(
         )
         .map_err(|error| error.to_string())?;
         project.target_directory = target_directory;
-        // fault-site: rust-run.target
-        fs::create_dir_all(&project.target_directory).map_err(|error| error.to_string())?;
         let workspace_preparation_ms = elapsed_ms(workspace_started);
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         if phase_timing {

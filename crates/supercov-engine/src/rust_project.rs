@@ -1292,6 +1292,7 @@ pub(crate) fn prepare_with_compiler(
                 probes.put(transformed.start, &transformed.output.probes);
                 placed.insert(relative.clone(), (key, transformed.start));
                 merge_manifest(&mut manifest, transformed.output.manifest);
+                // fault-site: rust-project.write-source
                 fs::write(workspace.join(relative), &transformed.output.code).map_err(|error| {
                     RustProjectError::Io {
                         path: workspace.join(relative),

@@ -46,12 +46,11 @@ threads-required = "num-test-threads"
 filter = "binary(cli) & test(=the_mutation_gate_fails_on_an_error_before_the_budget_runs_out)"
 threads-required = "num-test-threads"
 
-# On Windows a CLI test that waits on something that never comes held its
-# slot for the job's whole budget, and the tests behind it never ran: stop it
-# after ten minutes, so it fails by name and the rest still run. The longest
-# that finishes, the Rust step sweep, takes about five alone and more beside
-# the rest.
+# A CLI test that waits on something that never comes held its slot for the
+# job's whole budget, and the tests behind it never ran: stop it after ten
+# minutes, so it fails by name and the rest still run. The longest that
+# finishes takes about five on Windows, the Rust step sweep, and a little over
+# three on Linux and macOS.
 [[profile.default.overrides]]
-platform = 'cfg(windows)'
 filter = "binary(cli)"
 slow-timeout = { period = "120s", terminate-after = 5 }

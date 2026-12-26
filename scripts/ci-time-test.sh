@@ -6,6 +6,11 @@
 # itself. Committed, not written by each job: the build job and every slice
 # name it by the same path, so the slices reuse the build job's instrumented
 # build (Supercov keys a build on the command before its `--`).
+#
+# One that has not ended after half an hour never will, and is stopped: it
+# fails by name, where it held its slice until the job's two hours were over
+# (a browser that never answered, 2026-12-25). The longest that ends is a gate
+# of about twelve minutes. macOS has no `timeout`.
 name=""; previous=""
 for argument in "$@"; do
   [ "$argument" = --list ] && exec "$@"
@@ -22,6 +27,7 @@ done
 TIMEFORMAT='%R %U %S'
 report=$(mktemp)
 started=$(date +%s.%N)
+command -v timeout > /dev/null && set -- timeout -k 60 1800 "$@"
 { time "$@" 2>&3; } 3>&2 2>"$report"
 status=$?
 ended=$(date +%s.%N)
