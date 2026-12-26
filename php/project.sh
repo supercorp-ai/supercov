@@ -9,6 +9,7 @@ case $name in
   math | math-part | math13) repo=brick/math ref=07741d2 ;;
   termwind) repo=nunomaduro/termwind ref=9b85ae4 ;;
   period) repo=spatie/period ref=395ae5c ;;
+  pennant) repo=laravel/pennant ref=a50a93e ;;
 esac
 mkdir -p "$HOME/work"
 git clone -q "https://github.com/$repo" "$HOME/work/$name"
@@ -18,6 +19,7 @@ export COMPOSER_ROOT_VERSION
 case $name in
   php-parser) COMPOSER_ROOT_VERSION=dev-master ;;
   termwind) COMPOSER_ROOT_VERSION=2.x-dev ;;
+  pennant) COMPOSER_ROOT_VERSION=1.x-dev ;;
   *) COMPOSER_ROOT_VERSION=dev-main ;;
 esac
 case $name in
@@ -35,6 +37,7 @@ composer show | grep -E "phpunit/phpunit|php-code-coverage|turbocov" || true
 # PHP-Parser's suite fails when shuffled, and verdicts must be repeatable.
 case $name in
   psr7 | php-parser) sed 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml.dist > phpunit.xml ;;
+  pennant) sed 's/^<phpunit$/<phpunit executionOrder="default"/' phpunit.xml.dist > phpunit.xml ;;
   period) cp phpunit.xml.dist phpunit.xml ;;
   math | math-part | math13) sed -i 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml ;;
   termwind) # Its settings are in an old form, which PHPUnit stops accepting once something new is added.

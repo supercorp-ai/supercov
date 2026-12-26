@@ -18,8 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: psr7, rounds: 7, skip: "xdebug-lines,xdebug-paths", tools: "" }
-          - { project: php-parser, rounds: 7, skip: "xdebug-lines,xdebug-paths", tools: "" }
+          - { project: pennant, rounds: 5, skip: "", tools: "" }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -56,15 +55,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: psr7, first: 0, tools: ours ours-covers default covering }
-          - { project: psr7, first: 1, tools: ours ours-covers default covering }
-          - { project: psr7, first: 2, tools: ours ours-covers default covering }
-          - { project: php-parser, first: 0, tools: ours ours-covers default covering }
-          - { project: php-parser, first: 1, tools: ours ours-covers default covering }
-          - { project: php-parser, first: 2, tools: ours ours-covers default covering }
-          - { project: diff, first: 0, tools: ours ours-covers default phar-default phar-covering }
-          - { project: diff, first: 1, tools: ours ours-covers default phar-default phar-covering }
-          - { project: math-part, first: 0, tools: ours default covering }
+          - { project: pennant, first: 0, tools: ours default covering }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -131,7 +122,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [math, diff]
+        project: [pennant]
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -258,7 +249,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: period, shard: 0, shards: 1 }
+          - { project: pennant, shard: 0, shards: 1 }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2

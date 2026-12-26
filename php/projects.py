@@ -20,6 +20,8 @@ PROJECTS = {
                   "filter": "^src/(BigRational|BigInteger|RoundingMode|Exception/)", "excludes": ["BigDecimal.php", "BigNumber.php", "Internal"]},
     "termwind": {"source": "src", "env": {}, "phpunit": 13, "driver": True, "runner": "vendor/bin/pest"},
     "period": {"source": "src", "env": {}, "phpunit": 13, "driver": True, "runner": "vendor/bin/pest"},
+    # A Laravel package: a whole application is started for each test, with a database in memory.
+    "pennant": {"source": "src", "env": {}, "phpunit": 13, "driver": False},
     "math13": {"source": "src", "env": {"CALCULATOR": "Native"}, "phpunit": 13, "driver": True},
 }
 
