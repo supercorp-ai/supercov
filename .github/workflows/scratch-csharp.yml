@@ -47,6 +47,8 @@ jobs:
       - name: Run the prototype
         env:
           WORK: ${{ runner.temp }}/work
+          SHARD: ${{ matrix.job.shard || '0/1' }}
+          MUTANT_LIMIT: ${{ matrix.job.limit || '2400' }}
         run: python3 -u csharp/${{ matrix.job.script || 'proto.py' }} ${{ matrix.job.project }} out ${{ matrix.job.steps }}
       - id: name
         if: ${{ !cancelled() }}

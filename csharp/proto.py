@@ -34,6 +34,7 @@ class Prototype:
         self.logs.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
         self.times = []
+        self.isolate = ""
 
     def run(self, label, command, cwd=None, env=None, limit=1800, check=True):
         started = time.monotonic()
@@ -195,7 +196,7 @@ class Prototype:
         for file in (self.tools / "worker").glob("supercov-worker.*"):
             if not (self.tests.parent / file.name).exists():
                 shutil.copy(file, self.tests.parent)
-        env = {**os.environ, "SUPERCOV_PROBES": str(self.map["map"]["next"]), "DOTNET_TieredPGO": "0", "DOTNET_gcServer": "0", "DOTNET_GCHeapHardLimit": hex(1 << 31)}
+        env = {**os.environ, "SUPERCOV_PROBES": str(self.map["map"]["next"]), "DOTNET_TieredPGO": "0", "DOTNET_gcServer": "0", "DOTNET_GCHeapHardLimit": hex(1 << 31), "SUPERCOV_ISOLATE": self.isolate}
         return Worker(["dotnet", "exec", "--depsfile", str(deps), "--runtimeconfig", str(config), str(self.tests.parent / "supercov-worker.dll"), str(self.tests), self.assembly], self.tests.parent, env, self.logs)
 
     def mutate(self, workers=None, label="mutate", grow=True):
@@ -204,6 +205,9 @@ class Prototype:
         self.map = json.loads((self.out / "mutate" / "map.json").read_text())
         mutants = {m[0]: m for m in self.map["map"]["mutants"]}
         built = [k for k, m in mutants.items() if m[10] == "built"]
+        # One part of several, each on a machine of its own.
+        part, parts = map(int, os.environ.get("SHARD", "0/1").split("/"))
+        built = [k for k in built if k % parts == part]
 
         started = time.monotonic()
         cases_file = self.out / f"cases-{label}.json"
@@ -245,7 +249,7 @@ class Prototype:
         for k in outside:
             reach[k] = everything
 
-        results, lock = {}, threading.Lock()
+        results, lock, started_as = {}, threading.Lock(), Counter()
         jobs = queue.Queue()
         # In random order, so that a run stopped by the limit is still a fair sample.
         limit_all = float(os.environ.get("MUTANT_LIMIT", "2400"))
@@ -279,7 +283,9 @@ class Prototype:
                 for attempt in range(6):
                     if process is None:
                         process, used = self.worker(), False
-                        process.ask({"do": "cases", "file": str(cases_file), "seconds": seconds}, 60)
+                        ready = process.ask({"do": "cases", "file": str(cases_file), "seconds": seconds}, 60)
+                        with lock:
+                            started_as[f"twice {ready.get('twice')}, {ready.get('own')} libraries of its own"] += 1
                     answer = process.ask(ask, limit)
                     if "mutant" not in answer:
                         process.stop()
@@ -327,10 +333,10 @@ class Prototype:
         self.note(f"all-{label}", round(time.monotonic() - whole, 2))
         counts = Counter(r["status"] for r in results.values())
         print(dict(counts), "confirmed:", dict(Counter(r.get("confirmed") for r in results.values() if r.get("killer"))), flush=True)
-        for k, r in results.items():
-            if r.get("error") or r["status"] == "Crash":
-                print("  ", k, mutants[k][6:8], r["status"], (r.get("error") or r.get("stderr") or "")[:600], flush=True)
+        for k, r in [(k, r) for k, r in results.items() if r.get("error") or r["status"] == "Crash"][:12]:
+            print("  ", k, mutants[k][6:8], r["status"], (r.get("error") or r.get("stderr") or "")[:600], flush=True)
         tried = [r for r in results.values() if "took" in r]
+        print("  processes started:", dict(started_as), flush=True)
         print("  confirmed by:", dict(Counter((r.get("where"), r.get("confirmed")) for r in tried if r.get("killer"))), flush=True)
         print("  first in a warm copy, then in a fresh one:", dict(Counter((r.get("warm"), r["status"]) for r in tried if r.get("where") == "fresh")), flush=True)
         print("  processes lost:", dict(Counter(("hang" if x["hang"] else "crash", x["stage"], "used" if x["used"] else "new", r["status"]) for r in tried for x in r.get("lost", []))), flush=True)
@@ -429,3 +435,7 @@ if __name__ == "__main__":
         print("\n".join(map_["map"]["log"][:150]), flush=True)
         print(Counter(m[10].split(" ")[0] for m in map_["map"]["mutants"]), flush=True)
         p.mutate()
+        if "isolate" in sys.argv[3:]:
+            # What it costs to give every copy of the tests its own set of all libraries.
+            p.isolate = "all"
+            p.mutate(label="isolated")

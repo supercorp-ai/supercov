@@ -27,7 +27,8 @@ static class Program
         Console.SetIn(TextReader.Null);
         tests = Path.GetFullPath(argv[0]);
         home = Directory.GetCurrentDirectory();
-        Isolate(argv.Skip(1).Append(Path.GetFileNameWithoutExtension(tests)).Append("Supercov.Runtime"));
+        string[] names = [.. argv.Skip(1), Path.GetFileNameWithoutExtension(tests), "Supercov.Runtime"];
+        Isolate(names, Environment.GetEnvironmentVariable("SUPERCOV_ISOLATE") == "all");
         string[][] cases = [];
         while (input.ReadLine() is { } line)
         {
@@ -40,7 +41,9 @@ static class Program
                     cases = JsonSerializer.Deserialize<string[][]>(File.ReadAllText(r.GetProperty("file").GetString()!))!;
                     foreach (var (c, seconds) in cases.Zip(r.GetProperty("seconds").EnumerateArray().Select(x => x.GetDouble())))
                         foreach (var name in new[] { Key(c[1], c[2], c[3]), Key(c[1], c[2]) }) Usual[name] = Math.Max(Usual.GetValueOrDefault(name), seconds);
-                    Answer(new { ready = cases.Length });
+                    var twice = Twice();
+                    if (!twice) Isolate(names, true);
+                    Answer(new { ready = cases.Length, twice, own = Own.Count });
                     break;
                 case "run": Try(r, cases); break;
             }
@@ -106,8 +109,17 @@ static class Program
         public override void WriteLine(string? message) { }
     }
 
-    /// <summary>Everything that refers to the code under test must be loaded next to it.</summary>
-    static void Isolate(IEnumerable<string> names)
+    /// <summary>Can the tests be set up a second time in this process? A library that keeps state for the whole process may refuse.</summary>
+    static bool Twice()
+    {
+        Allow(60, "setting up the tests");
+        try { for (var i = 0; i < 2; i++) (warm = new Copy()).Start(); return true; }
+        catch (TypeInitializationException) { warm = null; return false; }
+        finally { Volatile.Write(ref until, long.MaxValue); }
+    }
+
+    /// <summary>Everything that refers to the code under test must be loaded next to it. With everything, each copy also gets its own set of the other libraries.</summary>
+    static void Isolate(IEnumerable<string> names, bool everything)
     {
         var directory = Path.GetDirectoryName(tests)!;
         var references = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
@@ -126,6 +138,14 @@ static class Program
                 if (!name.StartsWith("xunit", StringComparison.OrdinalIgnoreCase) && m.TypeReferences.Select(m.GetTypeReference).Any(t => m.GetString(t.Name) == "ModuleBuilder" && m.GetString(t.Namespace) == "System.Reflection.Emit")) own.Add(name);
             }
             catch (BadImageFormatException) { }
+        }
+        if (everything)
+        {
+            // What the test framework itself uses stays shared with it.
+            var shared = references.Keys.Where(n => n.StartsWith("xunit", StringComparison.OrdinalIgnoreCase)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            for (var queue = new Queue<string>(shared); queue.TryDequeue(out var name);)
+                foreach (var use in references[name]) if (references.ContainsKey(use) && shared.Add(use)) queue.Enqueue(use);
+            own.UnionWith(references.Keys.Where(n => !shared.Contains(n)));
         }
         for (var more = true; more;)
         {
@@ -162,6 +182,7 @@ static class Program
             run = entry.GetMethod("Run")!.CreateDelegate<Action<Assembly, string[], bool, Func<string[], bool>>>();
         }
 
+        public void Start() { using (context.EnterContextualReflection()) System.Runtime.CompilerServices.RuntimeHelpers.RunModuleConstructor(assembly.ManifestModule.ModuleHandle); }
         public int Active { set => active.SetValue(null, value); }
         public long Limit { set => limit.SetValue(null, value); }
         public bool Stopped { get => (bool)stop.GetValue(null)!; set => stop.SetValue(null, value); }
