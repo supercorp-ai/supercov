@@ -435,3 +435,452 @@ fn assemble(
     read_ends(&mut evidence, &project.probes);
     PhpRecorded { evidence, outcomes }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::php_project::{discover_php_files, prepare_php_project};
+    use crate::test_directory::TestDirectory;
+
+    /// What a process wrote, as the runtime writes it.
+    #[derive(Default)]
+    struct Written(Vec<u8>);
+
+    impl Written {
+        fn began(credit: &str, place: &str) -> Self {
+            Self::default().frame(b'P', format!("{credit}\n{place}").as_bytes())
+        }
+
+        fn frame(mut self, kind: u8, content: &[u8]) -> Self {
+            self.0.push(kind);
+            self.0.extend((content.len() as u32).to_le_bytes());
+            self.0.extend(content);
+            self
+        }
+
+        fn unit(self, number: u32, kind: u8, name: &[u8], file: &str) -> Self {
+            let mut content = number.to_le_bytes().to_vec();
+            content.extend((name.len() as u32).to_le_bytes());
+            content.extend(name);
+            content.push(kind);
+            content.extend(file.as_bytes());
+            self.frame(b'T', &content)
+        }
+
+        fn test(self, number: u32, name: &str, file: &str) -> Self {
+            self.unit(number, b't', name.as_bytes(), file)
+        }
+
+        fn of(self, kind: u8, owner: u32, content: &[u8]) -> Self {
+            self.frame(kind, &[&owner.to_le_bytes(), content].concat())
+        }
+
+        fn reached(self, owner: u32, numbers: &[u32]) -> Self {
+            let numbers = numbers.iter().flat_map(|number| number.to_le_bytes());
+            self.of(b'H', owner, &numbers.collect::<Vec<_>>())
+        }
+
+        fn sums(self, owner: u32, numbers: &[u64]) -> Self {
+            let numbers = numbers.iter().flat_map(|number| number.to_le_bytes());
+            self.of(b'W', owner, &numbers.collect::<Vec<_>>())
+        }
+
+        fn ended(self, owner: u32, milliseconds: u32, status: &str) -> Self {
+            let mut content = milliseconds.to_le_bytes().to_vec();
+            content.extend(status.as_bytes());
+            self.of(b'E', owner, &content)
+        }
+    }
+
+    const NOBODY: u32 = u32::MAX;
+
+    /// A project of two packages. Its numbers: 1 and 2 are the statements of
+    /// `src/a.php`, whose decision has 54 added-up ones after them, and 4 is
+    /// the statement of the other package.
+    struct Run {
+        directory: TestDirectory,
+        project: PreparedPhpProject,
+        places: Vec<(String, String)>,
+    }
+
+    impl Run {
+        fn new() -> Self {
+            let root = TestDirectory::adopt(tempfile::tempdir().unwrap().keep());
+            for (file, text) in [
+                ("src/a.php", "<?php f(); g(($a || $b) && $c);"),
+                ("src/b/composer.json", "{}"),
+                ("src/b/c.php", "<?php h();"),
+            ] {
+                let path = root.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            let files = discover_php_files(&root, "phpunit", false).unwrap();
+            let project = prepare_php_project(&root, files, None).unwrap();
+            let directory = root.join("evidence");
+            fs::create_dir(&directory).unwrap();
+            Self {
+                directory: root,
+                project,
+                places: vec![("/copy".to_owned(), "/home".to_owned())],
+            }
+        }
+
+        fn read(&self, processes: &[(&str, Written)], exit_code: i32) -> PhpRecorded {
+            let directory = self.directory.join("evidence");
+            for (name, written) in processes {
+                fs::write(directory.join(format!("{name}.bin")), &written.0).unwrap();
+            }
+            read_php_evidence(&directory, &self.project, &self.places, exit_code).unwrap()
+        }
+
+        /// What the probe is, by the line and column of what it is of.
+        fn probe(&self, probe: u32) -> String {
+            use crate::go_instrumenter::GoProbeTarget as Target;
+            let manifest = &self.project.manifest;
+            match &self.project.probes[&u64::from(probe)].target {
+                Target::Statement { id } => {
+                    let point = manifest.points.iter().find(|it| it.id == *id);
+                    point.unwrap().source.clone()
+                }
+                Target::Alternative { alternative, .. } => {
+                    alternative.rsplit(':').next().unwrap().to_owned()
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// Each record in a line: its package, name, file, status and time,
+        /// its groups, and what it reached.
+        fn lines(&self, recorded: &PhpRecorded) -> Vec<String> {
+            let both = recorded.evidence.tests.iter().zip(&recorded.outcomes);
+            both.map(|(test, outcome)| {
+                assert_eq!(test.name, outcome.name);
+                assert_eq!(test.package, outcome.package);
+                assert_eq!(test.status, outcome.status);
+                assert_eq!(test.runner, outcome.runner);
+                assert!(outcome.attributed && !test.unattributed);
+                let file = outcome.file.as_deref().unwrap_or("-");
+                let took = test.duration_ms.map_or("-".to_owned(), |ms| ms.to_string());
+                let setup = if outcome.setup { " setup" } else { "" };
+                let reached = test.probes.keys().map(|probe| self.probe(*probe));
+                let reached = reached.collect::<Vec<_>>().join(" ");
+                let vectors = test.vectors.iter().map(|vector| {
+                    let evaluated = vector.key & 0b111;
+                    let values = vector.key >> 24 & 0b111;
+                    format!(" {}={evaluated:b}/{values:b}", vector.decision)
+                });
+                format!(
+                    "{} {} {file} {} {took}{setup} {:?} [{reached}]{}",
+                    test.package,
+                    test.name,
+                    test.status,
+                    test.tags,
+                    vectors.collect::<String>(),
+                )
+            })
+            .collect()
+        }
+    }
+
+    /// A test has what ran while it did, a class what ran for all of its
+    /// tests, and what ran outside both is the run's.
+    #[test]
+    fn each_test_has_what_ran_while_it_did() {
+        let run = Run::new();
+        // `$a` false, `$b` true and `$c` true, then `$a` true and `$c` false.
+        let written = Written::began("", "/copy")
+            .reached(NOBODY, &[1])
+            .unit(0, b'c', b"ATest", "/copy/tests/ATest.php")
+            .reached(0, &[2])
+            .test(1, "ATest::testA", "/copy/tests/ATest.php")
+            .of(b'G', 1, b"slow\ndb")
+            .reached(1, &[1, 2])
+            .sums(1, &[2 + 3 + 9 + 27])
+            .sums(1, &[1 + 18])
+            .ended(1, 12, "passed")
+            .test(2, "ATest::testB", "/copy/tests/ATest.php")
+            .ended(2, 0, "skipped")
+            .unit(3, b'c', b"BTest", "/copy/src/b/tests/BTest.php")
+            .test(4, "BTest::testC", "/copy/src/b/tests/BTest.php")
+            .reached(4, &[4])
+            .ended(4, 7, "failed");
+        let recorded = run.read(&[("1-a", written)], 1);
+        assert_eq!(
+            run.lines(&recorded),
+            [
+                ". ATest#<class setup> tests/ATest.php passed - setup [] [g(($a || $b) && $c);]",
+                ". ATest::testA tests/ATest.php passed 12 [\"slow\", \"db\"] [f(); g(($a || $b) && $c); true false] 0=101/1 0=111/110",
+                ". ATest::testB tests/ATest.php skipped 0 [] []",
+                "src/b BTest::testC src/b/tests/BTest.php failed 7 [] [h();]",
+                ". #<outside every test> - passed - setup [] [f();]",
+            ]
+        );
+        assert_eq!(recorded.evidence.widths, [3]);
+        let runners = recorded.outcomes.iter().map(|it| it.runner.as_str());
+        assert!(runners.into_iter().all(|runner| runner == "phpunit"));
+    }
+
+    /// Of a process that died there is what it had written, and the test it
+    /// was in the middle of failed.
+    #[test]
+    fn a_process_that_dies_leaves_what_it_had_written() {
+        let run = Run::new();
+        let whole = Written::began("", "/copy")
+            .test(0, "ATest::testA", "/copy/tests/ATest.php")
+            .reached(0, &[1]);
+        let long = whole.0.len();
+        let last = Written(whole.0).reached(0, &[2]);
+        for cut in long + 1..last.0.len() {
+            let recorded = run.read(&[("1-a", Written(last.0[..cut].to_vec()))], 139);
+            assert_eq!(
+                run.lines(&recorded),
+                [". ATest::testA tests/ATest.php failed - [] [f();]"],
+                "{cut}"
+            );
+        }
+    }
+
+    /// What a process did for a test of another's is that test's, and what
+    /// one did for nobody's is the run's.
+    #[test]
+    fn a_process_does_the_work_of_the_test_that_started_it() {
+        let run = Run::new();
+        let parent = Written::began("", "/copy")
+            .test(0, "ATest::testA", "/copy/tests/ATest.php")
+            .ended(0, 1, "passed");
+        let recorded = run.read(
+            &[
+                ("1-a", parent),
+                (
+                    "2-b",
+                    Written::began("1-a:0", "/copy").reached(NOBODY, &[1]),
+                ),
+                // A fork that goes on to the end of its parent's test: the
+                // parent says how that ended.
+                (
+                    "3-c",
+                    Written::began("1-a:0", "/copy")
+                        .reached(0, &[2])
+                        .of(b'G', 0, b"none")
+                        .ended(0, 9, "failed"),
+                ),
+                (
+                    "4-d",
+                    Written::began("1-a:7", "/copy").reached(NOBODY, &[4]),
+                ),
+                (
+                    "5-e",
+                    Written::began("9-z:0", "/copy").reached(NOBODY, &[4]),
+                ),
+                ("6-f", Written::began("1-a", "/copy").reached(NOBODY, &[4])),
+                (
+                    "7-g",
+                    Written::began("1-a:x", "/copy").reached(NOBODY, &[4]),
+                ),
+                ("8-h", Written::default()),
+            ],
+            0,
+        );
+        assert_eq!(
+            run.lines(&recorded),
+            [
+                ". ATest::testA tests/ATest.php passed 1 [] [f(); g(($a || $b) && $c);]",
+                ". #<outside every test> - passed - setup [] [h();]",
+            ]
+        );
+    }
+
+    /// One that ran more than once is one test, which failed if it did once.
+    #[test]
+    fn a_test_that_ran_again_is_the_same_test() {
+        let run = Run::new();
+        let file = "/copy/tests/ATest.php";
+        let one = Written::began("", "/copy")
+            .unit(0, b'c', b"ATest", file)
+            .reached(0, &[1])
+            .test(1, "ATest::testA", file)
+            .reached(1, &[1])
+            .ended(1, 5, "failed")
+            .test(2, "ATest::testA", file)
+            .reached(2, &[2])
+            .sums(2, &[8])
+            .ended(2, 6, "passed")
+            .test(3, "ATest::testB", file)
+            .ended(3, 1, "passed");
+        let two = Written::began("", "/copy")
+            .unit(0, b'c', b"ATest", file)
+            .reached(0, &[2])
+            .test(1, "ATest::testB", file);
+        let recorded = run.read(&[("1-a", one), ("2-b", two)], 1);
+        assert_eq!(
+            run.lines(&recorded),
+            [
+                ". ATest#<class setup> tests/ATest.php passed - setup [] [f(); g(($a || $b) && $c);]",
+                ". ATest::testA tests/ATest.php failed 11 [] [f(); g(($a || $b) && $c); false] 0=11/0",
+                ". ATest::testB tests/ATest.php failed 1 [] []",
+            ]
+        );
+    }
+
+    /// A test's name is the project's and in one line, whatever its data set
+    /// is called. A `.phpt` file has no name but its own.
+    #[test]
+    fn a_name_is_one_a_report_can_hold() {
+        let run = Run::new();
+        let written = Written::began("", "/copy")
+            .unit(
+                0,
+                b't',
+                b"ATest::testA with data set \"/copy/a\nb\xff\"",
+                "/copy/A.php",
+            )
+            .ended(0, 0, "passed")
+            .unit(1, b't', b"", "/copy/tests/b.phpt")
+            .ended(1, 0, "passed")
+            .test(2, "eval::d", "/elsewhere/C.php")
+            .ended(2, 0, "passed");
+        let recorded = run.read(&[("1-a", written)], 0);
+        assert_eq!(
+            run.lines(&recorded),
+            [
+                ". ATest::testA with data set \"/home/a\\nb\u{fffd}\" A.php passed 0 [] []",
+                ". tests/b.phpt tests/b.phpt passed 0 [] []",
+                ". eval::d - passed 0 [] []",
+            ]
+        );
+    }
+
+    /// Windows calls the copy by a drive and with backslashes, and both sides
+    /// of a path by the same.
+    #[test]
+    fn a_path_with_backslashes_is_the_project_s() {
+        let run = Run::new();
+        let written = Written::began("", "C:\\copy")
+            .test(0, "ATest::testA", "C:\\copy\\src\\b\\ATest.php")
+            .ended(0, 0, "passed");
+        assert_eq!(
+            run.lines(&run.read(&[("1-a", written)], 0)),
+            ["src/b ATest::testA src/b/ATest.php passed 0 [] []"]
+        );
+    }
+
+    /// Pest runs PHPUnit's classes too, so where one test is Pest's the
+    /// runner is Pest.
+    #[test]
+    fn a_run_with_a_test_of_pest_s_is_pest_s() {
+        let run = Run::new();
+        let written = Written::began("", "/copy")
+            .test(0, "ATest::testA", "/copy/tests/ATest.php")
+            .ended(0, 0, "passed")
+            .unit(1, b'p', b"it works", "/copy/tests/Works.php")
+            .ended(1, 0, "passed");
+        let recorded = run.read(&[("1-a", written)], 0);
+        let runners = recorded.outcomes.iter().map(|it| it.runner.as_str());
+        assert_eq!(runners.collect::<Vec<_>>(), ["pest", "pest"]);
+    }
+
+    /// Where no test was told of, all there is ran outside of them: what did
+    /// in a command that failed is no proof that anything works.
+    #[test]
+    fn what_ran_in_a_command_that_failed_proves_nothing() {
+        let run = Run::new();
+        let written = || Written::began("", "/copy").reached(NOBODY, &[1]);
+        let status = |processes: &[(&str, Written)], exit_code| {
+            let recorded = run.read(processes, exit_code);
+            recorded.evidence.tests.last().unwrap().status.clone()
+        };
+        assert_eq!(status(&[("1-a", written())], 0), "passed");
+        assert_eq!(status(&[("1-a", written())], 2), "failed");
+        let test = written().test(0, "ATest::testA", "/copy/a.php");
+        assert_eq!(status(&[("1-a", test)], 2), "passed");
+        // Nothing at all is no record.
+        let nothing = run.read(&[("1-a", Written::began("", "/copy"))], 0);
+        assert!(nothing.evidence.tests.is_empty());
+    }
+
+    /// What no process of this run could have written says nothing.
+    #[test]
+    fn frames_that_say_nothing_are_passed_over() {
+        let run = Run::new();
+        let name = |length: u32| [&0u32.to_le_bytes()[..], &length.to_le_bytes()].concat();
+        let written = Written::began("", "/copy")
+            .frame(b'H', b"ab")
+            .frame(b'T', b"abcd")
+            .frame(b'T', &name(9))
+            .frame(b'T', &name(0))
+            .reached(NOBODY, &[0, 900])
+            .sums(NOBODY, &[9000])
+            .test(5, "ATest::testA", "/copy/a.php")
+            .of(b'E', 5, b"ab")
+            .of(b'H', 5, b"abc");
+        assert_eq!(
+            run.lines(&run.read(&[("1-a", written)], 0)),
+            [". ATest::testA a.php failed - [] []"]
+        );
+    }
+
+    #[test]
+    fn evidence_that_cannot_be_read_says_where_it_is() {
+        let run = Run::new();
+        run.read(&[("1-a", Written::began("", "/copy"))], 0);
+        let directory = run.directory.join("evidence");
+        for fault in [
+            "fs.read_dir#php-evidence.read-dir",
+            "fs.read_dir entry#php-evidence.read-dir",
+            "fs.read#php-evidence.read",
+        ] {
+            let failed = crate::fault::during(fault, || {
+                read_php_evidence(&directory, &run.project, &run.places, 0).map(|_| ())
+            });
+            let error = failed.unwrap_err();
+            let named = format!("{}: ", directory.display());
+            assert!(error.starts_with(&named), "{fault}: {error}");
+        }
+    }
+
+    /// A test is of the kind a group of its names, or else its directory.
+    #[test]
+    fn a_test_s_group_or_directory_says_its_kind() {
+        let run = Run::new();
+        let kinds = [
+            ("tests/Unit/A.php", "", "unit"),
+            ("tests/Feature/A.php", "", "integration"),
+            ("tests/Functional/A.php", "", "integration"),
+            ("tests/Browser/A.php", "", "e2e"),
+            ("tests/Acceptance/A.php", "", "e2e"),
+            ("tests/Unit/B.php", "integration", "integration"),
+        ];
+        let mut written = Written::began("", "/copy");
+        for (number, (file, group, _)) in (0..).zip(kinds) {
+            written = written.test(number, file, &format!("/copy/{file}"));
+            if !group.is_empty() {
+                written = written.of(b'G', number, group.as_bytes());
+            }
+            written = written.ended(number, 0, "passed");
+        }
+        let recorded = run.read(&[("1-a", written)], 0);
+        let mut run =
+            crate::owned_evidence::build_frontend_run(crate::owned_evidence::OwnedRunInputs {
+                declaration: php_declaration(),
+                manifest: &run.project.manifest,
+                probes: &run.project.probes,
+                evidence: &recorded.evidence,
+                outcomes: &recorded.outcomes,
+                run_id: "run",
+                generated_at: "2026-01-01T00:00:00.000Z",
+                test_exit_code: 0,
+                coverage_model: php_coverage_model(),
+            });
+        name_kinds(&mut run.request.raw_results);
+        crate::frontend_protocol::validate_frontend_report_request(&run.declaration, &run.request)
+            .unwrap();
+        let named = run.request.raw_results.iter();
+        let named = named.map(|result| (result.test.as_str(), result.provenance.kind.as_str()));
+        let expected = kinds.map(|(file, _, kind)| (file, kind));
+        for pair in named {
+            assert!(expected.contains(&pair), "{pair:?}");
+        }
+        assert_eq!(run.request.raw_results.len(), kinds.len());
+    }
+}
