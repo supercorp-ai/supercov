@@ -41,6 +41,8 @@ class BaseTest {
         assertEquals("origin/main", base(Collections.emptyMap()));
         repository.git("update-ref", "refs/remotes/origin/develop", "HEAD");
         repository.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop");
+        // Git warns of this one, and answers all the same.
+        repository.git("config", "core.fsyncObjectFiles", "true");
         assertEquals("origin/develop", base(Collections.emptyMap()));
         // GitHub leaves the variable empty where there is no pull request.
         Map<String, String> push = new HashMap<>();

@@ -37,4 +37,6 @@ public final class Build implements Serializable {
     /** The proxy the build tool is set up with, where the JVM does not know it. */
     public String proxyHost;
     public int proxyPort;
+    /** The hosts reached without that proxy, as Maven's settings write them: {@code localhost|*.example.com}. */
+    public String directHosts;
 }

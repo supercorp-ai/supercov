@@ -51,7 +51,9 @@ final class Base {
     static String git(File directory, String... arguments) throws IOException, InterruptedException {
         List<String> command = new ArrayList<>(Arrays.asList("git"));
         command.addAll(Arrays.asList(arguments));
-        Process git = new ProcessBuilder(command).directory(directory).redirectErrorStream(true).start();
+        // A warning of git's is no answer.
+        File nowhere = new File(Platform.isWindows() ? "NUL" : "/dev/null");
+        Process git = new ProcessBuilder(command).directory(directory).redirectError(nowhere).start();
         git.getOutputStream().close();
         try (BufferedReader output = new BufferedReader(new InputStreamReader(git.getInputStream(), StandardCharsets.UTF_8))) {
             String line = output.readLine();

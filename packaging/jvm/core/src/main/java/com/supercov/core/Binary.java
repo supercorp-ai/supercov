@@ -129,7 +129,7 @@ class Binary {
     private String fetch(String source, String digest, Path to) {
         try {
             URL url = new URL(source);
-            URLConnection connection = build.proxyHost == null
+            URLConnection connection = build.proxyHost == null || isDirect(url.getHost())
                 ? url.openConnection()
                 : url.openConnection(new Proxy(Proxy.Type.HTTP, new InetSocketAddress(build.proxyHost, build.proxyPort)));
             connection.setConnectTimeout(30_000);
@@ -148,6 +148,11 @@ class Binary {
         } catch (IOException error) {
             return error.toString();
         }
+    }
+
+    private boolean isDirect(String host) {
+        return build.directHosts != null && Arrays.stream(build.directHosts.split("\\|"))
+            .anyMatch(pattern -> host.matches("(?i)" + pattern.trim().replace(".", "\\.").replace("*", ".*")));
     }
 
     private static String sha256(Path file) throws IOException {

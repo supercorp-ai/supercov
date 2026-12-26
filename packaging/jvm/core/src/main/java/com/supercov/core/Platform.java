@@ -51,7 +51,10 @@ final class Platform {
         }
     }
 
-    /** musl installs its loader under a name of its own, which no glibc system has. */
+    /**
+     * musl installs its loader under a name of its own. A glibc system may have
+     * it too, and runs the musl release as well: that one needs no library.
+     */
     private static boolean isMusl() {
         String[] libraries = new File("/lib").list();
         if (libraries != null) {

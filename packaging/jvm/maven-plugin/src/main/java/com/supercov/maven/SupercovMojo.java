@@ -103,6 +103,7 @@ abstract class SupercovMojo extends AbstractMojo {
         if (proxy != null) {
             build.proxyHost = proxy.getHost();
             build.proxyPort = proxy.getPort();
+            build.directHosts = proxy.getNonProxyHosts();
         }
         String home = System.getProperty("maven.home");
         build.tests = new ArrayList<>();

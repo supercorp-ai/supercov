@@ -127,6 +127,27 @@ class BinaryTest {
     }
 
     @Test
+    void theProxyIsUsedButForTheHostsReachedWithoutIt() throws Exception {
+        byte[] archive = archive("package/bin/" + NAME, "released");
+        answer("/mirror/supercov-cli-" + PLATFORM + "-1.2.3.tgz", archive);
+        expect(archive);
+        // The server is the proxy, and the only one that knows this mirror.
+        build.downloadUrl = "http://mirror.invalid/mirror";
+        build.proxyHost = "127.0.0.1";
+        build.proxyPort = server.getAddress().getPort();
+        build.directHosts = "localhost|*.example.com";
+        path();
+        // The server is the mirror, and there is no such proxy.
+        build.cache = directory.resolve("another").toFile();
+        build.downloadUrl = url("/mirror");
+        build.proxyHost = "proxy.invalid";
+        assertThrows(SupercovException.class, this::path);
+        build.directHosts = "localhost|127.0.*";
+        path();
+        assertEquals(2, asked.size());
+    }
+
+    @Test
     void anArchiveWithoutTheBinaryIsSaidToBeOne() throws Exception {
         byte[] archive = archive("package/package.json", "{}");
         answer("/mirror/supercov-cli-" + PLATFORM + "-1.2.3.tgz", archive);
