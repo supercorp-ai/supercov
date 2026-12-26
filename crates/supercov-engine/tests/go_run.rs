@@ -11,7 +11,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use supercov_engine::go_run::{DirectGoRunRequest, run_direct_go};
+use supercov_engine::coverage_report::{
+    ArchiveReportRequest, CoverageReport, ExitCodeInput, analyze_coverage_archive,
+};
+use supercov_engine::go_run::{DirectGoRunRequest, DirectGoRunResult, run_direct_go};
 
 mod common;
 
@@ -67,6 +70,19 @@ fn write(root: &Path, relative: &str, contents: &str) {
     let path = root.join(relative);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, contents).unwrap();
+}
+
+/// A published run's coverage, worked out from its evidence.
+fn report_of(result: &DirectGoRunResult) -> CoverageReport {
+    analyze_coverage_archive(&ArchiveReportRequest {
+        archive_path: result.run_directory.join("evidence.raw.gz"),
+        run_id: result.run_id.clone(),
+        generated_at: "2026-01-01T00:00:00.000Z".into(),
+        integrity: None,
+        test_exit_code: ExitCodeInput::Present(Some(0)),
+        test_filter: None,
+    })
+    .expect("report")
 }
 
 /// Two packages, each with a decision of its own. If decisions were numbered
@@ -467,7 +483,7 @@ fn a_package_whose_tests_are_all_parallel_still_publishes_what_it_measured() {
     write(
         root.as_path(),
         "lib.go",
-        "package allpar\n\nfunc Classify(n int) string {\n\tif n > 0 {\n\t\treturn \"positive\"\n\t}\n\treturn \"non-positive\"\n}\n\nfunc Unreached() string {\n\treturn \"never\"\n}\n",
+        "package allpar\n\nfunc Classify(n int) string {\n\tif n > 0 && n < 10 {\n\t\treturn \"positive\"\n\t}\n\treturn \"non-positive\"\n}\n\nfunc Unreached() string {\n\treturn \"never\"\n}\n",
     );
     write(
         root.as_path(),
@@ -516,6 +532,10 @@ fn a_package_whose_tests_are_all_parallel_still_publishes_what_it_measured() {
         .unwrap_or_else(|| panic!("the run carries what no test could claim: {records:?}"));
     assert!(background.contains("go:statement:"), "{background}");
     assert!(background.contains("\"status\":\"passed\""), "{background}");
+    // One test took `n > 0 && n < 10` each way. What its conditions were is
+    // not known of tests that run together; which way it went is.
+    let branches = report_of(&result).view.summary.branches;
+    assert_eq!((branches.covered, branches.total), (2, 2));
     std::fs::remove_dir_all(root).ok();
 }
 
@@ -2167,17 +2187,7 @@ fn a_case_entered_by_fallthrough_is_not_credited_as_selected() {
             String::from_utf8_lossy(&diagnostics)
         )
     });
-    let report = supercov_engine::coverage_report::analyze_coverage_archive(
-        &supercov_engine::coverage_report::ArchiveReportRequest {
-            archive_path: result.run_directory.join("evidence.raw.gz"),
-            run_id: "run-go-fallthrough".into(),
-            generated_at: "2026-01-01T00:00:00.000Z".into(),
-            integrity: None,
-            test_exit_code: supercov_engine::coverage_report::ExitCodeInput::Present(Some(0)),
-            test_filter: None,
-        },
-    )
-    .expect("report");
+    let report = report_of(&result);
     let taken = |line: usize, label: &str| {
         report
             .view
@@ -2243,17 +2253,7 @@ fn a_decision_used_as_a_value_keeps_its_type_and_records_its_vectors() {
             String::from_utf8_lossy(&diagnostics)
         )
     });
-    let report = supercov_engine::coverage_report::analyze_coverage_archive(
-        &supercov_engine::coverage_report::ArchiveReportRequest {
-            archive_path: result.run_directory.join("evidence.raw.gz"),
-            run_id: "run-go-values".into(),
-            generated_at: "2026-01-01T00:00:00.000Z".into(),
-            integrity: None,
-            test_exit_code: supercov_engine::coverage_report::ExitCodeInput::Present(Some(0)),
-            test_filter: None,
-        },
-    )
-    .expect("report");
+    let report = report_of(&result);
     // Each vector as its conditions and outcome: `-` was not evaluated.
     let vectors = |line: usize| {
         let decision = report

@@ -26,6 +26,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use supercov_engine::coverage_report::{
+    ArchiveReportRequest, CoverageReport, ExitCodeInput, analyze_coverage_archive,
+};
 use supercov_engine::jvm_project::JvmBuild;
 use supercov_engine::jvm_run::{DirectJvmRunRequest, DirectJvmRunResult, run_direct_jvm};
 
@@ -65,6 +68,19 @@ fn write(root: &Path, relative: &str, contents: &str) {
     let path = root.join(relative);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, contents).unwrap();
+}
+
+/// A published run's coverage, worked out from its evidence.
+fn report_of(result: &DirectJvmRunResult) -> CoverageReport {
+    analyze_coverage_archive(&ArchiveReportRequest {
+        archive_path: result.run_directory.join("evidence.raw.gz"),
+        run_id: result.run_id.clone(),
+        generated_at: "2026-01-01T00:00:00.000Z".into(),
+        integrity: None,
+        test_exit_code: ExitCodeInput::Present(Some(0)),
+        test_filter: None,
+    })
+    .expect("report")
 }
 
 const POM: &str = r#"<project xmlns="http://maven.apache.org/POM/4.0.0">
@@ -864,17 +880,7 @@ fn a_kotlin_project_is_measured_like_any_other_jvm_one() {
 
     // `if (a > 10 && loud)` went both ways, and `if (loud)` only when it
     // was: four outcomes, each counted once.
-    let report = supercov_engine::coverage_report::analyze_coverage_archive(
-        &supercov_engine::coverage_report::ArchiveReportRequest {
-            archive_path: result.run_directory.join("evidence.raw.gz"),
-            run_id: "run-jvm-kotlin".into(),
-            generated_at: "2026-01-01T00:00:00.000Z".into(),
-            integrity: None,
-            test_exit_code: supercov_engine::coverage_report::ExitCodeInput::Present(Some(0)),
-            test_filter: None,
-        },
-    )
-    .expect("report");
+    let report = report_of(&result);
     let branches = &report.view.summary.branches;
     assert_eq!(
         (branches.covered, branches.total),
@@ -1542,6 +1548,10 @@ fn a_suite_that_runs_at_once_is_credited_per_test_only_when_asked() {
             .any(|record| record.contains("\"attribution\":\"run-wide\"")),
         "what overlapped belongs to the run: {overlapped:?}"
     );
+    // `a > 10 && loud` went both ways, and that is the run's too, though the
+    // values of its parts are not known of tests that run together.
+    let branches = report_of(&as_written).view.summary.branches;
+    assert_eq!((branches.covered, branches.total), (2, 2));
 
     // Asked for: the workspace copy runs in order, and each test carries its
     // own coverage.
