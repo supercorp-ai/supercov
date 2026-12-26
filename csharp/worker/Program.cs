@@ -54,6 +54,7 @@ static class Program
     {
         var directory = Path.GetDirectoryName(tests)!;
         var references = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var own = names.ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var file in Directory.GetFiles(directory, "*.dll"))
         {
             try
@@ -62,11 +63,13 @@ static class Program
                 if (!pe.HasMetadata) continue;
                 var m = pe.GetMetadataReader();
                 if (!m.IsAssembly) continue;
-                references[Path.GetFileNameWithoutExtension(file)] = m.AssemblyReferences.Select(h => m.GetString(m.GetAssemblyReference(h).Name)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var name = Path.GetFileNameWithoutExtension(file);
+                references[name] = m.AssemblyReferences.Select(h => m.GetString(m.GetAssemblyReference(h).Name)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                // A library that writes types at run time (mocks) ties them to the first copy it sees.
+                if (!name.StartsWith("xunit", StringComparison.OrdinalIgnoreCase) && m.TypeReferences.Select(m.GetTypeReference).Any(t => m.GetString(t.Name) == "ModuleBuilder" && m.GetString(t.Namespace) == "System.Reflection.Emit")) own.Add(name);
             }
             catch (BadImageFormatException) { }
         }
-        var own = names.ToHashSet(StringComparer.OrdinalIgnoreCase);
         for (var more = true; more;)
         {
             more = false;
