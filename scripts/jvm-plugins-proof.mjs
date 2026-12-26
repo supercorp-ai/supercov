@@ -49,7 +49,7 @@ const PROJECTS = {
     tests: "test",
   },
   kotlinpoet: {
-    about: "Gradle, Kotlin, five modules",
+    about: "Gradle, Kotlin, two of its five modules",
     repository: "https://github.com/square/kotlinpoet.git",
     commit: "cfacd265062785a143e8540eca275999ff78ad43",
     base: "95e0e5828e33b8dee3dae8337326d20a389fba7b",
@@ -58,8 +58,8 @@ const PROJECTS = {
     after: "\nplugins {\n",
     line: `  ${gradleLine}\n`,
     tool: "./gradlew",
-    // Those of two modules: another does not compile in a run that lists its
-    // mutants, by the plugin or by the command.
+    // Another module does not compile in a run that lists its mutants, by the
+    // plugin or by the command.
     tests: ":kotlinpoet:test :interop:javapoet:test",
   },
   "commons-csv": {
