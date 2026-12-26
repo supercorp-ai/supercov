@@ -443,7 +443,7 @@ module.exports = async function beforeProgram() {
         }
     };
     // Some packages get code of Supercov's added as they compile (frameworks.cjs).
-    const ADDED_TO = /[\\/](?:next[\\/]dist[\\/](?:build[\\/]output[\\/]log|server[\\/]config|lib[\\/]verify-typescript-setup)|send[\\/]index|jest-runtime[\\/]build[\\/]index|typescript[\\/]lib[\\/]_?tsc)\.js$/;
+    const ADDED_TO = /[\\/](?:next[\\/]dist[\\/](?:build[\\/]output[\\/]log|server[\\/]config|lib[\\/]verify-typescript-setup)|send[\\/]index|jest-runtime[\\/]build[\\/]index|(?:typescript|@typescript[\\/]old)[\\/]lib[\\/]_?tsc)\.js$/;
     const compile = Module.prototype._compile;
     Module.prototype._compile = function _compile(content, filename, ...rest) {
         resolveBack();
@@ -518,7 +518,7 @@ module.exports = async function beforeProgram() {
     }
     // ---- The program's runner -------------------------------------------------
     if (installed || env.SUPERCOV_STRONG === "1" || env.SUPERCOV_STRONG_JOB || env.TAP_CHILD_ID ||
-        ["/vitest", "/vitest.js", "/vitest.mjs"].some((name) => entrypoint.endsWith(name)))
+        ["/vitest", "/vitest.js", "/vitest.mjs", "/tsc", "/tsgo"].some((name) => entrypoint.endsWith(name)))
         await part("./runnerEntry.cjs").adaptRunnerEntry(entrypoint);
     // A test file `node --test` runs, or a program one of its tests starts.
     if (env.NODE_TEST_CONTEXT && env.SUPERCOV_EVIDENCE_DIR && entrypoint) {
