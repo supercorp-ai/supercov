@@ -1,0 +1,44 @@
+name: scratch rust debug 2
+on:
+  push:
+    branches: [scratch/rustdbg]
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: { actions: read, contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: url, repo: servo/rust-url, ref: v2.5.4, edit: url/src/parser.rs, rounds: 9, test: "cargo test --package url --tests", native: "cargo llvm-cov --package url" }
+          - { project: indexmap, repo: indexmap-rs/indexmap, ref: 2.7.0, edit: src/util.rs, rounds: 7, test: "cargo test --tests", native: "cargo llvm-cov" }
+          - { project: bytes, repo: tokio-rs/bytes, ref: v1.7.2, edit: src/bytes.rs, rounds: 7, test: "cargo test --tests", native: "cargo llvm-cov" }
+          - { project: semver, repo: dtolnay/semver, ref: 1.0.23, edit: src/lib.rs, rounds: 9, test: "cargo test --tests", native: "cargo llvm-cov" }
+          - { project: serde-json, repo: serde-rs/json, ref: v1.0.128, edit: src/value/mod.rs, rounds: 6, test: "cargo test --tests", native: "cargo llvm-cov" }
+    name: ${{ matrix.project }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v6
+        with: { repository: "${{ matrix.repo }}", ref: "${{ matrix.ref }}", path: work/project, persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with: { components: llvm-tools-preview }
+      - uses: taiki-e/install-action@v2
+        with: { tool: cargo-llvm-cov }
+      - uses: actions/download-artifact@v4
+        with: { name: supercov, path: bin, run-id: 51944233916, github-token: "${{ github.token }}" }
+      - run: |
+          chmod +x bin/*; lscpu | grep 'Model name'; nproc; env | grep CARGO
+          mkdir -p $RUNNER_TEMP/w; mv work/project $RUNNER_TEMP/w/project
+          python3 st/rustvar.py $RUNNER_TEMP/w/project "${{ matrix.edit }}" ${{ matrix.rounds }} end,shift,warm "${{ matrix.test }}" "${{ matrix.native }}" $PWD/bin/supercov
+  backtrace:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: |
+          cp -R st/traces $RUNNER_TEMP/traces; cd $RUNNER_TEMP/traces
+          for d in true 1 line-tables-only; do CARGO_PROFILE_DEV_DEBUG=$d cargo test -q --test trace -- --nocapture 2>&1 | sed 's/finished in .*//' > ../$d.txt; done
+          for d in 1 line-tables-only; do echo "== $d"; diff ../true.txt ../$d.txt && echo same; done; cat ../true.txt | head -40
