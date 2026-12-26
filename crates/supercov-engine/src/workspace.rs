@@ -4772,6 +4772,140 @@ mod tests {
         );
     }
 
+    /// What a PHP command wrote flows back, but for what is of the copy: a
+    /// package of its sources, and what names it where the project's name
+    /// cannot stand instead.
+    #[test]
+    fn what_a_php_command_writes_flows_back_and_what_is_of_the_copy_stays() {
+        let (root, workspace) = writeback_fixture("php");
+        let baseline = workspace_output_baseline(&workspace).unwrap();
+        let copy = workspace.display().to_string();
+        let json = |path: &str| path.replace('\\', "\\\\").replace('/', "\\/");
+        let written = [
+            (
+                "app.phar",
+                "<?php \\PHPUnit_Supercov::$h[1]=1;".to_owned(),
+                false,
+            ),
+            (
+                "cache/container.php",
+                format!("<?php return '{copy}/src';"),
+                false,
+            ),
+            ("cache/state.php", "<?php return 1;".to_owned(), true),
+            (
+                "cache/data.ser",
+                format!("a:1:{{i:0;s:{}:\"{copy}\";}}", copy.len()),
+                false,
+            ),
+            ("cache/plain.ser", "a:1:{i:0;s:1:\"a\";}".to_owned(), true),
+            (
+                "junit.xml",
+                format!("<file name=\"{copy}/tests/A.php\"/>"),
+                true,
+            ),
+            ("log.txt", format!("args: {copy} s:x s:3 s:4;"), true),
+            ("result.json", format!("[\"{}\"]", json(&copy)), true),
+            ("lib/autoload.php", "<?php".to_owned(), true),
+            // Composer's packages are installed for the copy.
+            ("vendor/autoload.php", "<?php".to_owned(), false),
+            (
+                "vendor/composer/autoload_real.php",
+                "<?php".to_owned(),
+                false,
+            ),
+            ("vendor/a/A.php", "<?php".to_owned(), false),
+        ];
+        for (file, text, _) in &written {
+            let path = workspace.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let sync = sync_outputs_of(
+            CommandOutputs::Php,
+            &root,
+            &workspace,
+            &baseline,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        for (file, _, flows) in &written {
+            assert_eq!(root.join(file).is_file(), *flows, "{file}");
+        }
+        assert_eq!(
+            sync.skipped_instrumented,
+            ["app.phar", "cache/container.php", "cache/data.ser"].map(PathBuf::from)
+        );
+        let text = |file: &str| fs::read_to_string(root.join(file)).unwrap();
+        let project = root.display().to_string();
+        assert_eq!(
+            text("junit.xml"),
+            format!("<file name=\"{project}/tests/A.php\"/>")
+        );
+        assert_eq!(text("log.txt"), format!("args: {project} s:x s:3 s:4;"));
+        assert_eq!(text("result.json"), format!("[\"{}\"]", json(&project)));
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// A language's copy has its installed packages by links, a real
+    /// directory of them even where the project has a link to one, and those
+    /// directories of another language's output that it asks for. Where a
+    /// tree cannot be linked it is copied.
+    #[test]
+    fn a_copy_has_what_its_language_asks_for() {
+        for fault in [
+            "",
+            "directory-clone,fs.create_dir#workspace.link.create-dir",
+        ] {
+            let root = project();
+            let store = root.with_extension("store");
+            for (directory, file) in [
+                (&store, "b/B.php"),
+                (&root, "vendor/a/A.php"),
+                (&root, "nested/vendor/c/C.php"),
+                (&root, "build/tool.php"),
+                (&root, "dist/made.js"),
+            ] {
+                let path = directory.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "written").unwrap();
+            }
+            create_link(&store, &root.join("packages"), true).unwrap();
+            let linked = ["nested/vendor", "packages", "vendor"].map(str::to_owned);
+            let asked = Asked {
+                linked: &linked,
+                kept: &["build"],
+            };
+            let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+            let copy = crate::fault::during(fault, || {
+                prepare_workspace_as_asked(&root, &lock, asked).unwrap()
+            });
+            assert!(!copy.join("dist").exists());
+            assert!(copy.join("build/tool.php").is_file());
+            for (file, own) in [
+                ("vendor/a/A.php", root.join("vendor/a/A.php")),
+                ("nested/vendor/c/C.php", root.join("nested/vendor/c/C.php")),
+                ("packages/b/B.php", store.join("b/B.php")),
+            ] {
+                assert_eq!(fs::read_to_string(copy.join(file)).unwrap(), "written");
+                // The copy's may be put aside for another, and the project's
+                // stays.
+                fs::rename(copy.join(file), copy.join("aside")).unwrap();
+                fs::write(copy.join(file), "replaced").unwrap();
+                assert_eq!(
+                    fs::read_to_string(own).unwrap(),
+                    "written",
+                    "{fault} {file}"
+                );
+            }
+            let packages = fs::symlink_metadata(copy.join("packages")).unwrap();
+            assert!(packages.is_dir());
+            lock.release().unwrap();
+            fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(store).unwrap();
+        }
+    }
+
     #[test]
     fn dependency_trees_never_flow_back() {
         // Nested node_modules may be materialised clones, and any node_modules
@@ -6559,6 +6693,15 @@ mod tests {
         // Windows names the same paths in JSON's and in forward slashes too,
         // and elsewhere PHP's JSON has `\/` and a name no `/` before it.
         assert_eq!(pairs.len(), 3, "{pairs:?}");
+        let slashed = |path: &Path| path.to_string_lossy().replace('/', "\\/");
+        if !cfg!(windows) {
+            assert!(pairs.contains(&(slashed(&missing), slashed(&root.join("other")))));
+            let bare = |path: &str| path.strip_prefix('/').unwrap().to_owned();
+            assert!(
+                pairs.contains(&(bare(&native.0), bare(&native.1))),
+                "{pairs:?}"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -7240,6 +7383,7 @@ mod tests {
                 "fs.read#workspace.naming-the-project.read",
             ),
             (CommandOutputs::Go, "fs.read#workspace.links-the-go-runtime"),
+            (CommandOutputs::Php, "fs.read#workspace.of-the-php-copy"),
             (
                 CommandOutputs::JavaScript,
                 "fs.read#workspace.built-from-instrumented-source",
