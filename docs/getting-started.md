@@ -184,6 +184,9 @@ Homebrew installs the same binary for everything else, a JVM project included:
 brew install supercorp-ai/tap/supercov
 ```
 
+A Gradle or Maven build can take it as a plugin, one line in the build file:
+[Gradle and Maven plugins](supported-suites.md#gradle-and-maven-plugins).
+
 ## Files and cleanup
 
 Completed runs live under `.supercov/runs/`. Supercov also keeps an isolated

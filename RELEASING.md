@@ -84,8 +84,9 @@ the release just made, so it comes last, and nothing waits for it.
 | Secrets | `GRADLE_PUBLISH_KEY`, `GRADLE_PUBLISH_SECRET` | `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, `MAVEN_GPG_KEY` (the armored private key), `MAVEN_GPG_PASSPHRASE` |
 | Rules | [Publishing a plugin](https://plugins.gradle.org/docs/publish-plugin) | [Seven releases a month for free](https://central.sonatype.org/publish/maven-central-publishing-limits/), and a [paid plan for what is commercial](https://central.sonatype.org/news/20260908_publisher_tiers_commercial_use/) |
 
-With the first version up, take the note that they are not published out of
-`docs/supported-suites.md`.
+Once the first version of both is up, take what says that they are not published
+yet out of `README.md` and `docs/supported-suites.md`, and announce them with a
+fragment in `changelog.d/added`.
 
 `node scripts/publish-jvm-plugins.mjs maven --dry-run` (and `gradle`) makes and
 signs the same files and uploads nothing.

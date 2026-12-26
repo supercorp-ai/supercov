@@ -460,6 +460,7 @@ const WORKFLOWS = {
       os: EVERY_OS,
       gates: ['side_by_side_jvm'],
       testFiles: ['crates/supercov-engine/tests/jvm_frontend.rs', 'crates/supercov-engine/tests/jvm_run.rs'],
+      paths: ['packaging/jvm/**', 'scripts/jvm-release.mjs'],
     },
   },
   next: { application: { gates: ['next_playwright'], paths: ['tests/fixtures/next-playwright/**', 'scripts/jev-stand-in.mjs'] } },
