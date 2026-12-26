@@ -1,46 +1,40 @@
-name: scratch php prototype
+name: scratch php mutants
 
 # Temporary: the PHP go or no-go trial. The branch is deleted afterwards.
 on:
   push:
-    branches: [scratch/php-proto]
+    branches: [scratch/php-mutants]
 
 permissions:
   contents: read
 
 concurrency:
-  group: scratch-php-proto
+  group: scratch-php-mutants
   cancel-in-progress: true
 
 jobs:
-  trial:
-    name: trial ${{ matrix.project }}
+  tools:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        project: [diff, psr7, php-parser, math]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.5"
           coverage: none
-          tools: composer, pie
-          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
+          tools: composer
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      - run: php/tools.sh
+      - run: |
+          mkdir -p tools/infection out && cd tools/infection
+          composer init -q --name=scratch/infection
+          composer config allow-plugins.infection/extension-installer true
+          composer require -q infection/infection:0.35.16
+          cd .. && tar -czf ../out/infection.tgz infection
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      - run: php/project.sh ${{ matrix.project }}
-      - run: php/trial.sh ${{ matrix.project }}
-      - run: tar -C "$HOME/work" -czf out/project.tgz --exclude .git ${{ matrix.project }} && if [ ${{ matrix.project }} = diff ]; then tar -C "$HOME/tools" -czf out/infection.tgz infection; fi
-        if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
         with:
-          name: trial-${{ matrix.project }}
+          name: tools
           path: out
           retention-days: 7

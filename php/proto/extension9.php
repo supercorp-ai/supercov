@@ -54,6 +54,24 @@ final class SupercovEntry implements Test
         return $result;
     }
 
+    /** Runs tests the way the suite holding them does, with its settings. */
+    public static function pass(TestSuite $suite, array $tests, TestResult $result): void
+    {
+        $setting = static fn (string $name): mixed => (new ReflectionProperty(TestSuite::class, $name))->getValue($suite);
+        foreach ($tests as $test) {
+            if ($result->shouldStop()) {
+                break;
+            }
+            if ($test instanceof TestCase || $test instanceof TestSuite) {
+                $test->setBeStrictAboutChangesToGlobalState($setting('beStrictAboutChangesToGlobalState'));
+                $test->setBackupGlobals($setting('backupGlobals'));
+                $test->setBackupStaticAttributes($setting('backupStaticAttributes'));
+                $test->setRunTestInSeparateProcess($setting('runTestInSeparateProcess'));
+            }
+            $test->run($result);
+        }
+    }
+
     public static function into(TestSuite $suite, Closure $run): void
     {
         $tests = new ReflectionProperty(TestSuite::class, 'tests');
@@ -122,14 +140,9 @@ final class SupercovExtension implements BeforeFirstTestHook, AfterLastTestHook
     {
         $suite = supercov_suite();
         SupercovTests::number($suite);
-        SupercovEntry::into($suite, static function (TestResult $result, array $tests): void {
+        SupercovEntry::into($suite, static function (TestResult $result, array $tests) use ($suite): void {
             $result->addListener(new SupercovListener());
-            foreach ($tests as $test) {
-                if ($result->shouldStop()) {
-                    break;
-                }
-                $test->run($result);
-            }
+            SupercovEntry::pass($suite, $tests, $result);
         });
     }
 
