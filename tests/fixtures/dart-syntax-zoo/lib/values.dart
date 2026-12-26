@@ -100,3 +100,18 @@ int arithmetic(int? a, double? b) {
   shifted ~/= a?.abs() ?? 3;
   return product > 30 || -shifted < -20 ? -sum : ~shifted;
 }
+
+/// A variable that may be null is known not to be, once it is given something
+/// that is not.
+int settled(List<int>? kept, List<int>? other) {
+  List<int>? one;
+  one = kept ??= [1];
+  one.add(2);
+  final two = other ?? (kept ??= [3]);
+  List<int>? three = (other ??= [4])..add(5);
+  three.add(6);
+  num four = 0.5;
+  if (four is int) return 0;
+  four = kept.firstOrNull ?? 7;
+  return one.length + two.length + three.length + (four.isEven ? 100 : 200);
+}

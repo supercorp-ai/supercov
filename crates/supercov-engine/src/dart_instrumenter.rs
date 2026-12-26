@@ -1967,7 +1967,7 @@ impl<'s, 't> Collector<'s, 't> {
                     text(")||true?("),
                 ];
                 self.wrap(range(node), before, vec![text("):_$s.n)")]);
-            } else if self.is_operand(node) {
+            } else if self.keeps_type(node) {
                 let before = vec![text("(_$s.u["), Piece::Number(used), text("]=")];
                 self.wrap(range(left), before, vec![text(")")]);
             } else {
@@ -1984,15 +1984,20 @@ impl<'s, 't> Collector<'s, 't> {
         tasks.extend(operands);
     }
 
-    /// Whether an operator says what type of value `expression` is to have, as
-    /// it does in `a + (b ?? c)`: `num`, and there it matters that it is an
-    /// `int`.
-    fn is_operand(&self, expression: Node) -> bool {
+    /// Whether it matters that `expression` keeps the type it has where another
+    /// is asked for. An operator asks for one, in `a + (b ?? c)` for a `num`,
+    /// and gives an `int` where it gets one. A variable that may be null asks
+    /// for that, and is known not to be once it is given something that is not.
+    /// And what is left of `??` asks for a type of what is right of it.
+    fn keeps_type(&self, expression: Node) -> bool {
         let mut at = expression;
         while let Some(outer) = at.parent() {
             match outer.kind() {
+                "if_null_expression" if children(outer)[0] != at => return true,
                 "await_expression"
+                | "cascade"
                 | "if_null_expression"
+                | "initialized_identifier"
                 | "null_assertion_expression"
                 | "parenthesized_expression"
                 | "switch_expression_case" => {}
@@ -2007,8 +2012,13 @@ impl<'s, 't> Collector<'s, 't> {
                 | "relational_expression"
                 | "shift_expression" => return children(outer)[0] != at,
                 "assignment_expression" => {
-                    return child(outer, "=").is_none() && child(outer, "??=").is_none();
+                    let left = field(outer, "left").expect("an assignment has a left side");
+                    // Inside an `assignable_expression`.
+                    let left = children(left).first().copied().unwrap_or(left);
+                    let member = left.next_named_sibling().is_some();
+                    return child(outer, "=").is_none() || !member && self.is_local(left);
                 }
+                "initialized_variable_declaration" => return child(outer, "type").is_some(),
                 // Dart has a rule for these two: an `int` where they are given
                 // nothing else.
                 "arguments" => {
@@ -2034,7 +2044,7 @@ impl<'s, 't> Collector<'s, 't> {
     /// `a ??= b`: `b` says it was needed, before the whole is asked.
     fn assigned_unless_set(&mut self, node: Node<'t>) {
         let (skipped, assigned) = (self.number(), self.number());
-        let (held, before, after) = if self.is_operand(node) {
+        let (held, before, after) = if self.keeps_type(node) {
             let held = Held {
                 name: self.holder(),
                 field: true,
@@ -3276,7 +3286,7 @@ mod tests {
             ),
             (
                 "f() { return (a ??= b ??= c); }",
-                "f() { <1>var m0=0;var m1=0;return (S.z(m0=0,a ??= (S.b(m0=1)&&<3?>?(S.z(m1=0,b ??= (S.b(m1=1)&&<5?>?(c):S.n),m1,4)):S.n),m0,2)); }",
+                "f() { <1>var m0=0;final m1=S.K();return (S.z(m0=0,a ??= (S.b(m0=1)&&<3?>?((S.U(m1,4)[0]=b ??= (S.b(m1.m=1)&&<5?>?(c):S.n))):S.n),m0,2)); }",
             ),
             (
                 "var a = b ??= c;",
@@ -3308,11 +3318,15 @@ mod tests {
             ),
             (
                 "f() { a += b ?? c; a = b ?? c; a ??= b ?? c; a -= (b ?? c) + 1; }",
-                "f() { <1>a += (S.u[2]=b) ?? (<3?>?(c):S.n); <4>a = S.l(b,5) ?? (<6?>?(c):S.n); <7>var m0=0;S.z(m0=0,a ??= (S.b(m0=1)&&<9?>?(S.l(b,10) ?? (<11?>?(c):S.n)):S.n),m0,8); <12>a -= (S.l(b,13) ?? (<14?>?(c):S.n)) + 1; }",
+                "f() { <1>a += (S.u[2]=b) ?? (<3?>?(c):S.n); <4>a = S.l(b,5) ?? (<6?>?(c):S.n); <7>var m0=0;S.z(m0=0,a ??= (S.b(m0=1)&&<9?>?((S.u[10]=b) ?? (<11?>?(c):S.n)):S.n),m0,8); <12>a -= (S.l(b,13) ?? (<14?>?(c):S.n)) + 1; }",
             ),
             (
                 "f() => [a.clamp(b ?? c, d ?? e), a.remainder(b ?? c), clamp(b ?? c), a.b(c ?? d), a?.clamp(1, b ?? c)];",
                 "f() => (<1?>?([a.clamp((S.u[2]=b) ?? (<3?>?(c):S.n), (S.u[4]=d) ?? (<5?>?(e):S.n)), a.remainder((S.u[6]=b) ?? (<7?>?(c):S.n)), clamp(S.l(b,8) ?? (<9?>?(c):S.n)), a.b(S.l(c,10) ?? (<11?>?(d):S.n)), S.o(a,12,13)?.clamp(1, (S.u[14]=b) ?? (<15?>?(c):S.n))]):S.n);",
+            ),
+            (
+                "f(a) { int? b = c ??= d; final e = g ?? (c ??= d); final h = c ??= d; a = c ??= d; i = c ??= d; List? j = (c ??= d)..k(); num l = c ?? d; }",
+                "f(a) { <1>final m0=S.K();int? b = (S.U(m0,2)[0]=c ??= (S.b(m0.m=1)&&<3?>?(d):S.n)); <4>final m1=S.K();final e = S.l(g,5) ?? (<6?>?(((S.U(m1,7)[0]=c ??= (S.b(m1.m=1)&&<8?>?(d):S.n)))):S.n); <9>var m2=0;final h = S.z(m2=0,c ??= (S.b(m2=1)&&<11?>?(d):S.n),m2,10); <12>final m3=S.K();a = (S.U(m3,13)[0]=c ??= (S.b(m3.m=1)&&<14?>?(d):S.n)); <15>var m4=0;i = S.z(m4=0,c ??= (S.b(m4=1)&&<17?>?(d):S.n),m4,16); <18>final m5=S.K();List? j = ((S.U(m5,19)[0]=c ??= (S.b(m5.m=1)&&<20?>?(d):S.n)))..k(); <21>num l = (S.u[22]=c) ?? (<23?>?(d):S.n); }",
             ),
             (
                 "final a = 1 + (b ??= c);",
