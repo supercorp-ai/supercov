@@ -103,15 +103,13 @@ int arithmetic(int? a, double? b) {
 
 /// A variable that may be null is known not to be, once it is given something
 /// that is not.
-int keptAnyway(List<int>? kept, List<int>? other) {
+int keptAnyway(List<int>? kept, List<int>? other, List<int>? spare) {
   List<int>? one;
   one = kept ??= [1];
   one.add(2);
-  final two = other ?? (kept ??= [3]);
-  List<int>? three = (other ??= [4])..add(5);
-  three.add(6);
-  num four = 0.5;
-  if (four is int) return 0;
-  four = kept.firstOrNull ?? 7;
-  return one.length + two.length + three.length + (four.isEven ? 100 : 200);
+  final two = other ?? (spare ??= [3]);
+  two.add(4);
+  List<int>? three = (other ??= [5])..add(6);
+  three.add(7);
+  return one.length + two.length * 10 + three.length * 100;
 }
