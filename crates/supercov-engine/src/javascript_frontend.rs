@@ -29,7 +29,8 @@ use serde::Serialize;
 use crate::{
     evidence_archive::EvidenceArchiveEntry,
     js_instrumenter::{
-        CandidateError, CandidateLimitation, CandidateOutput, instrument_with_import_policy,
+        CandidateError, CandidateLimitation, CandidateOutput, INLINE_MAP,
+        instrument_with_import_policy,
     },
     js_kept::{Asked, Kept, Made, Making, Part},
     project_discovery::CoverageProject,
@@ -53,6 +54,10 @@ const RUNTIME_DIRECTORY: &str = ".supercov/node_modules";
 /// walk into.
 const AUTHORED_DIRECTORY: &str = ".supercov/node_modules/.authored";
 const AUTHORED_LIST: &str = ".supercov/node_modules/authored-sources.json";
+/// Of each file of that list how many bytes of its copy are code, and how many
+/// it has with its map: a process that needs no map reads only the code
+/// (moduleHooks.cjs).
+const AUTHORED_SIZES: &str = ".supercov/node_modules/authored-sizes.json";
 const CHANGED_DIRECTORY: &str = ".supercov/node_modules/.changed";
 /// Where each copy's layout is kept (`inline_instrumentation_map`), apart
 /// from the copy: the copy's own map is read by every tool that loads it, the
@@ -574,10 +579,7 @@ fn inline_instrumentation_map(
     let payload = serde_json::to_string(&map).expect("a JSON value serializes");
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
-    Some((
-        format!("{code}\n//# sourceMappingURL=data:application/json;base64,{encoded}\n"),
-        layout,
-    ))
+    Some((format!("{code}{INLINE_MAP}{encoded}\n"), layout))
 }
 
 /// The files a Node process may load of Supercov, as one script whose code
@@ -2469,10 +2471,13 @@ impl MadeFrontend<'_> {
             .collect::<BTreeMap<_, _>>();
         let names = rewritten.keys().cloned().collect::<Vec<_>>();
         let list = serde_json::to_vec(&names).expect("plain data serializes");
+        let sizes = rewritten.values().flat_map(|made| made.sizes());
+        let sizes = serde_json::to_vec(&sizes.collect::<Vec<_>>()).expect("plain data serializes");
         let typescript = typescript_list(placed.iter().map(|placed| placed.file));
         let (_, strong) = crate::js_instrumenter::probe_options();
         let mut own: Vec<(String, Cow<[u8]>)> = vec![
             (AUTHORED_LIST.into(), list.into()),
+            (AUTHORED_SIZES.into(), sizes.into()),
             (
                 PLAYWRIGHT_CONFIG.into(),
                 playwright_config(workspace, self.project)
@@ -2840,6 +2845,14 @@ mod tests {
                 "test/example.test.mjs",
             ]
         );
+        // A process reads the code of each without the map after it.
+        let sizes = fs::read(workspace.join(AUTHORED_SIZES)).unwrap();
+        let sizes: Vec<usize> = serde_json::from_slice(&sizes).unwrap();
+        let written = rewritten_files(&workspace).into_iter().flat_map(|file| {
+            let copy = fs::read_to_string(workspace.join(file)).unwrap();
+            [copy.find(INLINE_MAP).unwrap(), copy.len()]
+        });
+        assert_eq!(sizes, written.collect::<Vec<_>>());
         assert_eq!(
             fs::read(workspace.join("test/latin.test.mjs")).unwrap(),
             latin

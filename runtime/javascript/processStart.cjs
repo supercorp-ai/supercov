@@ -16,8 +16,8 @@ const { fileURLToPath, pathToFileURL } = require("node:url");
 
 // Node's functions as they are before the program runs. A test may put its
 // own in their place, and what Supercov reads and writes goes past those.
-const { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, } = fs;
-const files = { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync };
+const { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = fs;
+const files = { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync };
 const { random } = Math;
 const { dlopen, hrtime, getBuiltinModule: nodeBuiltin, reallyExit } = process;
 const { _load: load, registerHooks } = Module;
@@ -110,18 +110,41 @@ function installRuntime() {
     process.__SUPERCOV_DIRECT_RUNTIME__ ??= globalThis.__SUPERCOV_DIRECT_RUNTIME__;
 }
 
+/** A list the engine left beside the runtime, empty where it left none. */
+function listed(name) {
+    try {
+        return JSON.parse(readFileSync(`${__dirname}${sep}${name}`, "utf8"));
+    }
+    catch {
+        return [];
+    }
+}
+let rewritten;
 let measured;
 /** The files of the copy that Supercov rewrote, by path from its root. */
 function measuredFiles() {
-    if (measured === undefined) {
-        try {
-            measured = new Set(JSON.parse(readFileSync(`${__dirname}${sep}authored-sources.json`, "utf8")));
-        }
-        catch {
-            measured = new Set();
-        }
+    rewritten ??= listed("authored-sources.json");
+    return measured ??= new Set(rewritten);
+}
+let sizes;
+/**
+ * How many bytes of such a file are its code, which its map follows, and how
+ * many it has with that. Undefined for another file.
+ */
+function sizesOf(file) {
+    rewritten ??= listed("authored-sources.json");
+    // Two for each file, in the order of the names, which are sorted.
+    sizes ??= listed("authored-sizes.json");
+    let low = 0;
+    let high = rewritten.length;
+    while (low < high) {
+        const middle = (low + high) >> 1;
+        if (rewritten[middle] < file)
+            low = middle + 1;
+        else
+            high = middle;
     }
-    return measured;
+    return rewritten[low] === file && low * 2 < sizes.length ? { code: sizes[low * 2], whole: sizes[low * 2 + 1] } : undefined;
 }
 
 // ---- The copies' source maps ----------------------------------------------
@@ -634,6 +657,7 @@ module.exports = {
     recordExecution,
     registerHooks,
     relativePath,
+    sizesOf,
     safeArgument,
     setRuntime,
     sharesFiles,

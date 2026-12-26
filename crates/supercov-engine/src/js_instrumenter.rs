@@ -2321,6 +2321,9 @@ impl Prologue {
     }
 }
 
+/// What is between the code of a copy and the map at its end.
+pub(crate) const INLINE_MAP: &str = "\n//# sourceMappingURL=data:application/json;base64,";
+
 /// How the statement [`runtime_loader`] writes starts.
 pub(crate) const RUNTIME_LOADER_START: &str = "if (!globalThis.__SUPERCOV_DIRECT_RUNTIME__) try {";
 
@@ -2585,7 +2588,7 @@ pub fn instrument_node_assertion_phases_with_runtime_imports(
         code.push_str(&format!("\n{statement}\n"));
     }
     let map = map.to_json_string();
-    code.push_str("\n//# sourceMappingURL=data:application/json;base64,");
+    code.push_str(INLINE_MAP);
     BASE64_STANDARD.encode_string(map, &mut code);
     code.push('\n');
     Ok(NodeAssertionInstrumentation {

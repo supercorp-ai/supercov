@@ -8,9 +8,9 @@ const fs = require("node:fs");
 const { dirname, resolve: resolvePath, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const util = require("node:util");
-const { askBuiltin, builtin, files, heldFile, isMeasured, maps, onBuiltin, part } = require("./processStart.cjs");
+const { askBuiltin, builtin, files, heldFile, isMeasured, maps, onBuiltin, part, sizesOf } = require("./processStart.cjs");
 const { registerHooks } = Module;
-const { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } = files;
+const { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync } = files;
 // Whether this thread can have a `load` hook. Before 22.22.3, 24.11.1 and
 // 25.1, Node runs a CommonJS file that is imported while there is one with a
 // `require` of its own making, which has no `require.cache` and goes past
@@ -652,6 +652,57 @@ function decoded(bytes) {
     const text = bytes.toString("utf8");
     return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
 }
+// The copy's directory, with the separator after it.
+const COPY = __dirname.slice(0, -".supercov/node_modules".length);
+let room;
+/**
+ * What `splitMap` gives of the file at `path`, where Supercov wrote that and
+ * nothing changed it since: its code alone is read. The map is most of the
+ * file, and is there to be read when something asks for it.
+ */
+function readCode(path) {
+    const sizes = path.startsWith(COPY) ? sizesOf(path.slice(COPY.length).split(sep).join("/")) : undefined;
+    if (sizes === undefined)
+        return undefined;
+    const { code, whole } = sizes;
+    const length = code + MAP_COMMENT.length;
+    let descriptor;
+    try {
+        descriptor = openSync(path, "r");
+        // One room for all of them, and as much of it in use as the longest is.
+        if (room === undefined || room.length < length)
+            room = Buffer.allocUnsafeSlow(Math.max(length, 1 << 18));
+        if (fstatSync(descriptor).size !== whole || readSync(descriptor, room, 0, length, 0) !== length || room.latin1Slice(code, length) !== MAP_COMMENT)
+            return undefined;
+    }
+    catch {
+        // Node says what is wrong with it.
+        return undefined;
+    }
+    finally {
+        if (descriptor !== undefined)
+            closeSync(descriptor);
+    }
+    return {
+        code: decoded(room.subarray(0, code)),
+        get map() {
+            return mapAt(path, code, whole);
+        },
+    };
+}
+/** The map after the first `code` bytes of a file, or one that maps nothing where the file has another text by now. */
+function mapAt(path, code, whole) {
+    try {
+        const bytes = readFileSync(path);
+        if (bytes.length === whole && bytes.latin1Slice(code, code + MAP_COMMENT.length) === MAP_COMMENT)
+            return bytes.subarray(code);
+    }
+    catch {
+        // It is gone.
+    }
+    const map = { version: 3, sources: [path], names: [], mappings: "" };
+    return `${MAP_COMMENT}${Buffer.from(JSON.stringify(map)).toString("base64")}\n`;
+}
 /** Whether a file's map is for Supercov to hold, or to give to Node. */
 const holdsMapOf = (name) => maps.stack !== undefined && !maps.others && !IN_PACKAGE.test(name);
 /** The text of the last file that was required, and of each that is imported, until it is compiled. */
@@ -714,6 +765,14 @@ function loadSync(url, context, nextLoad) {
     try {
         if (!isRequired && context.format == null && readsAsNode() && url.startsWith("file:") && !IN_PACKAGE.test(url))
             return loadUntyped(url, context, nextLoad);
+        // An attribute no ES module can have is Node's to refuse.
+        if (!isRequired && context.format === "module" && !NODE_COVERAGE_FILTERS && readsAsNode() && url.startsWith("file:") && holdsMapOf(url) && Object.keys(context.importAttributes ?? {}).length === 0) {
+            const file = readCode(fileURLToPath(url));
+            if (file !== undefined) {
+                noteLoaded(url);
+                return { format: "module", shortCircuit: true, source: withoutMap(url, undefined, file) };
+            }
+        }
         result = nextLoad(url, context);
     }
     finally {

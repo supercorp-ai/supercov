@@ -81,13 +81,18 @@ function project(t, files, named = resolve) {
   const author = resolve(directory, "author");
   const preload = resolve(root, ".supercov/node_modules");
   cpSync(resolve(import.meta.dirname, "../../runtime/javascript"), preload, { recursive: true });
+  const sizes = {};
   for (const [file, pieces] of Object.entries({ "package.json": '{ "type": "module" }\n', ...files })) {
     const { authored, text } = Array.isArray(pieces) ? copyOf(named(author, file), ...pieces) : { authored: pieces, text: pieces };
+    if (Array.isArray(pieces)) sizes[file] = [text.lastIndexOf("\n//# "), text.length];
     for (const [directory, written] of [[root, text], [author, authored]]) {
       mkdirSync(dirname(resolve(directory, file)), { recursive: true });
       writeFileSync(resolve(directory, file), written);
     }
   }
+  const rewritten = Object.keys(sizes).sort();
+  writeFileSync(resolve(preload, "authored-sources.json"), JSON.stringify(rewritten));
+  writeFileSync(resolve(preload, "authored-sizes.json"), JSON.stringify(rewritten.flatMap((file) => sizes[file])));
   // What a program of the project prints: a path of the author's from `/`,
   // and one of the copy from `/copy/`, written alike on every system.
   const paths = [author, directory].map((path) => new RegExp(`${path.split(sep).map((part) => part.replace(/[.+]/g, "\\$&")).join("[\\\\/]+")}([^\\s:'")]*)`, "g"));
@@ -153,6 +158,47 @@ console.log("maps", process.sourceMapsEnabled);
   assert.ok(lines.some((line) => /^at eval \(eval at <anonymous> \(file:\/copy\/main\.js:\d+:\d+\), <anonymous>:1:1\)$/.test(line)), lines.join("\n"));
   assert.match(result.out, /^maps false$/m);
   assert.deepEqual(stateOf(result), { ours: true, holding: true, needed: false, others: false, files: { "lib.js": false, "shelf.cjs": false } });
+});
+
+test("a file's map is read where it is when something asks for it", { skip }, t => {
+  const files = {
+    "src/lib.js": LIB,
+    "src/other.js": [HEAD, "export const other = 1;\n", PROBE],
+    "main.js": `import { readFileSync, rmSync, writeFileSync } from "node:fs";
+await import("./change.js");
+const lib = await import("./src/lib.js");
+const { change } = await import("./change.js");
+change?.({ readFileSync, rmSync, writeFileSync });
+try { lib.outer("a"); } catch (error) { console.log(error.stack.split("\\n").slice(0, 2).join("\\n")); }
+console.log(Object.keys(lib).join(), (await import("./src/other.js")).other);
+`,
+  };
+  const read = `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+const file = new URL("./src/lib.js", import.meta.url);
+const text = readFileSync(file, "utf8");
+const at = text.lastIndexOf(",") + 1;
+`;
+  const changed = 'const map = Buffer.from(text.slice(at), "base64").toString().replace(/lib\\.js/, "bil.js");\n';
+  const cases = [
+    ["", /^Error: failed a\n {4}at fail \(file:\/src\/lib\.js:2:16\)\nfail,outer 1$/],
+    // Another map of the same length, once the file is loaded.
+    [`${read}${changed}export const change = () => writeFileSync(file, text.slice(0, at) + Buffer.from(map).toString("base64") + "\\n");`, /at fail \(file:\/src\/bil\.js:2:16\)\n/],
+    // No map, once it is: the copy's own place.
+    [`${read}export const change = ({ rmSync }) => rmSync(file);`, /at fail \(file:\/copy\/src\/lib\.js:3:\d+\)\nfail,outer 1$/],
+    [`${read}export const change = () => writeFileSync(file, "x".repeat(text.length));`, /at fail \(file:\/copy\/src\/lib\.js:3:\d+\)\n/],
+    // What a file has by the time it is loaded is what runs.
+    [`${read}appendFileSync(file, "export const more = 1;\\n");`, /at fail \((?:file:)?\/src\/lib\.js:2:16\)\nfail,more,outer 1$/],
+    [`${read}writeFileSync(file, "export const outer = () => { throw new Error('new'); };".padEnd(text.length));`, /^Error: new\n {4}at .*outer \(file:\/copy\/src\/lib\.js:1:\d+\)\nouter 1$/],
+    [`${read}writeFileSync(file, text.replace("failed", "FAILED"));`, /^Error: FAILED a\n {4}at fail \(file:\/src\/lib\.js:2:16\)\n/],
+  ];
+  for (const [body, printed] of cases) {
+    const { status, out, error } = project(t, { ...files, "change.js": body }).run(["main.js"]);
+    assert.equal(status, 0, error);
+    assert.match(out.trim(), printed, body);
+  }
+  // Node refuses an attribute an ES module cannot have, whichever file it is.
+  const { run } = project(t, { ...files, "main.js": 'import("./src/lib.js", { with: { type: "json" } }).catch((error) => console.log(error.code));\n' });
+  assert.equal(run(["main.js"]).out, "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE\n");
 });
 
 test("a map is given to whoever asks Node for one", { skip }, t => {
