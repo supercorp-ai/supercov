@@ -1,0 +1,40 @@
+name: scratch go min
+on:
+  push:
+    branches: [scratch/gomin]
+jobs:
+  min:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: { actions: read, contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: cobra, repo: spf13/cobra, ref: v1.8.1, edit: command.go, rounds: 10 }
+          - { project: zap, repo: uber-go/zap, ref: v1.27.0, edit: field.go, rounds: 7 }
+          - { project: viper, repo: spf13/viper, ref: v1.19.0, edit: util.go, rounds: 9 }
+          - { project: prometheus-client, repo: prometheus/client_golang, ref: v1.20.5, edit: prometheus/desc.go, rounds: 7 }
+    name: ${{ matrix.project }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v6
+        with: { repository: "${{ matrix.repo }}", ref: "${{ matrix.ref }}", path: work/project, persist-credentials: false }
+      - uses: actions/setup-go@v6
+        with: { go-version: "1.27", cache: false }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "bin-*", merge-multiple: true, path: bin, run-id: 51937601264, github-token: "${{ github.token }}" }
+      - run: |
+          chmod +x bin/*; lscpu | grep 'Model name'; nproc; (cd work/project && go mod download)
+          cc -O2 -static st/min.c -o bin/min; cc -O2 st/spawn.c -o bin/spawn; printf 'int main(){return 0;}\n' > c.c; cc -O2 c.c -o bin/c
+          tool=$(go env GOTOOLDIR)/compile
+          for r in 1 2 3; do
+            for p in "bin/min exec bin/min" "bin/c" "bin/before --version" "bin/ahead __go-ahead" "$tool -V=full" "bin/min exec $tool -V=full" "bin/min wait $tool -V=full"; do echo "$p: $(bin/spawn 400 $p)"; done
+          done
+          MIMALLOC_ALLOW_THP=0 bin/spawn 400 bin/ahead __go-ahead
+          MIMALLOC_ALLOW_LARGE_OS_PAGES=0 MIMALLOC_ARENA_EAGER_COMMIT=0 bin/spawn 400 bin/ahead __go-ahead
+      - run: |
+          python3 st/variants.py work/project "${{ matrix.edit }}" ${{ matrix.rounds }} shift,end before=$PWD/bin/before \
+            "cexec=$PWD/bin/before;+-toolexec=$PWD/bin/min exec" "cwait=$PWD/bin/before;+-toolexec=$PWD/bin/min wait" \
+            "wrap=$PWD/bin/ahead;SUPERCOV_GO_AHEAD_MODE=wrap" "goexec=;+-toolexec=$PWD/bin/min exec"
