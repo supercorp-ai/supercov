@@ -9439,15 +9439,32 @@ fn server_logs(project: &Project, run: &str) -> Vec<(String, serde_json::Value)>
         .collect()
 }
 
-/// How many times each type of probe is in a log's numbers.
+/// The numbers of a log's text, in base 32: a digit up to `B` is a number's
+/// last.
+fn logged_numbers(log: &serde_json::Value) -> Vec<usize> {
+    let text = log["ids"].as_str().unwrap().as_bytes();
+    let numbers = text.split_inclusive(|byte| *byte <= b'B').map(|digits| {
+        digits.iter().rev().fold(0, |number, byte| {
+            let first = if *byte <= b'B' { b'#' } else { b']' };
+            32 * number + usize::from(byte - first)
+        })
+    });
+    numbers.collect()
+}
+
+/// How many times each type of probe is in a log.
 fn logged_types(log: &serde_json::Value) -> std::collections::BTreeMap<String, usize> {
     let mut types = std::collections::BTreeMap::new();
-    for id in log["ids"].as_array().unwrap() {
-        let id = id.as_u64().unwrap() as usize;
-        let own = &log["probes"][id / 4]["type"];
-        let named = ["hit", "logical", "decision"].get(id % 4).copied();
+    let mut numbers = logged_numbers(log).into_iter();
+    while let Some(number) = numbers.next() {
+        let own = &log["probes"][number / 4]["type"];
+        let named = ["hit", "logical", "decision"].get(number % 4).copied();
         let kind = named.unwrap_or_else(|| own.as_str().unwrap());
         *types.entry(kind.to_owned()).or_default() += 1;
+        // Which vector of the decision it is.
+        if kind == "decision" && number % 4 == 2 {
+            numbers.next();
+        }
     }
     types
 }
@@ -9584,7 +9601,7 @@ test('adds', () => {
     let [(_, log)] = &logs[..] else {
         panic!("one test's log, not {}", logs.len());
     };
-    let events = log["ids"].as_array().unwrap().len();
+    let events = logged_types(log).values().sum::<usize>();
     assert!(events > 262_144, "{events}");
     // Publication uses the already parsed records. Make the CLI read the
     // archive itself, including both repeated probes and the single final
@@ -28107,7 +28124,7 @@ import path from "node:path";
 test("writes a worker record", () => {
   const directory = path.join(process.env.SUPERCOV_SERVER_EVIDENCE_ROOT, process.env.SUPERCOV_RUN_ID);
   fs.mkdirSync(directory, { recursive: true });
-  const log = { modules: [], probes: [], contexts: [], marks: [], ids: [] };
+  const log = { modules: "", probes: [], contexts: [], marks: [], ids: "" };
   const record = { test: "empty worker", testId: "vitest:empty", status: "passed", runtime: [{ log }] };
   fs.writeFileSync(path.join(directory, "empty.mcdc.jsonl"), JSON.stringify(record) + "\n");
 });

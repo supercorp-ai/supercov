@@ -59,16 +59,18 @@ test("an attempt's journal is its scope and a log for each turn", () => {
        await turn();`,
     );
     const scope = { version: 1, runId: "run-records", workerId: "worker", testId: "test-a1", testKey: "key", retry: 0, attemptId: "a1" };
-    const modules = [["00000000000000aa", 0, 8, 0, 1]];
+    const modules = "00000000000000aa 0 8 0 1";
     const [first, second] = [[{ phaseId: "a1:phase:1" }], [{ phaseId: "a1:phase:2" }]];
     // Each phase's first hits once, its decision vector once, the scope said
     // once at the top of the file. The vector's true and false are 2 and 1 in
-    // base three under a leading 1, and its outcome is the last bit.
+    // base three under a leading 1, and its outcome is the last bit. A point
+    // is written as how far it is from the last, in base 32 from `#` on: 0 of
+    // four times it, 1 of eight, and the vector's decision and its key.
     assert.deepEqual(readFileSync(attemptFile(root, "a1"), "utf8").trimEnd().split("\n").map((line) => JSON.parse(line)), [
       { type: "values", scope },
-      { log: { modules, probes: [], contexts: first, marks: [[0, 0, 1700000000000], [1, 0, 1], [2, 0, 1]], ids: [0, 4, 4 * 0b11101 + 2] } },
-      { log: { modules, probes: [], contexts: first, marks: [[0, 0, 1700000000003]], ids: [8] } },
-      { log: { modules, probes: [{ type: "hit", id: "plain-id" }], contexts: second, marks: [[0, 0, 1700000000004], [1, 0, 1]], ids: [0, 3] } },
+      { log: { modules, probes: [], contexts: first, marks: [[0, 0, 1700000000000], [1, 0, 1], [2, 0, 1]], ids: "#+%@" } },
+      { log: { modules, probes: [], contexts: first, marks: [[0, 0, 1700000000003]], ids: "3" } },
+      { log: { modules, probes: [{ type: "hit", id: "plain-id" }], contexts: second, marks: [[0, 0, 1700000000004], [1, 0, 1]], ids: "#&" } },
     ]);
     // What they say is what each record was a line for.
     assert.deepEqual(journalEvents(attemptFile(root, "a1")), [

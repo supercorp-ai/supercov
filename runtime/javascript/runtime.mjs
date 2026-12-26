@@ -3,6 +3,7 @@
 // inside those tests; it must not fail where the application does not.
 var capturedBuffer = typeof Buffer === "undefined" ? void 0 : Buffer;
 var stringify = JSON.stringify;
+var latin1Slice = capturedBuffer && capturedBuffer.prototype.latin1Slice;
 
 // dist/transport.js
 var COVERAGE_SCOPE_HEADER = "x-supercov-scope";
@@ -296,7 +297,9 @@ function createState() {
     backgrounds: /* @__PURE__ */ new Map(),
     pendingLogs: /* @__PURE__ */ new Set(),
     logSerial: 0,
-    open: { epoch: Number.NaN, given: void 0, active: void 0, log: void 0, context: void 0, seen: void 0, lane: Number.NaN, serial: 0, ids: void 0 },
+    // What the last log to end was written in, for the next.
+    spareBytes: void 0,
+    open: { epoch: Number.NaN, given: void 0, active: void 0, log: void 0, context: void 0, seen: void 0, lane: Number.NaN, serial: 0 },
     // The probes a log describes rather than numbers (describedProbe): points
     // by id, comparisons by site and outcome, and the vectors of a decision by
     // its id (moduleVectors for those of a module's).
@@ -1117,9 +1120,9 @@ function attemptKey(scope) {
 //
 // A log is one attempt's (node:test, AVA, tap, a server), a run's work of no
 // attempt, or what a process did since it was last asked, which its runner's
-// adapter says whose it was (Mocha, Vitest, Jest). `ids` has a number for
-// each probe a context reached, once, in the order they were. Its lowest two
-// bits say what it is (coverage_report.rs reads them):
+// adapter says whose it was (Mocha, Vitest, Jest). It has a number for each
+// probe a context reached, once, in the order they were. The lowest two bits
+// say what it is:
 //
 //   4 * point                                  the point's hit
 //   4 * (4 * point + outcome) + 1              what a selection there gave
@@ -1127,12 +1130,23 @@ function attemptKey(scope) {
 //   4 * index + 3                              one of the log's own `probes`
 //
 // `point` and `decision` count through the process's modules (moduleOf), and
-// `modules` lists those a log names: `[key, first point, points, first
-// decision, decisions]`. What no module numbers is described, in `probes`. When
-// and where the ids were reached is in `marks`, one for each change of either:
-// `[position, context, milliseconds]`, from which of the `ids` on, an index
-// into `contexts` (a phase, and the request of work no attempt names), and the
-// time since the mark before.
+// `modules` lists those a log names, by commas: `key point points decision
+// decisions`, the first of each it has and how many. What no module numbers is
+// described, in `probes`.
+//
+// `ids` is those numbers as text, written as they come. What runs next is most
+// often what is next in the source, so a point is written as how far it is
+// from the last one, and a decision from the last decision: 0, -1, 1, -2 as 0,
+// 1, 2, 3 (`apart`). A vector's `key` follows its decision's number. Each is in
+// base 32, its lowest digit first: `]` to `|` where another follows, `#` to `B`
+// for the last, none of which JSON escapes (coverage_report.rs reads them). A
+// list of the numbers took three times the bytes, and as long to write as the
+// tests had taken to reach what it says.
+//
+// When and where they were reached is in `marks`, one for each change of
+// either: `[position, context, milliseconds]`, from where in the text on, an
+// index into `contexts` (a phase, and the request of work no attempt names),
+// and the time since the mark before.
 const NARROW_DECISION = 6;
 // How many vectors a narrow decision has, by its conditions, and one more than
 // the largest key of any: a vector's under a leading 1 (recordVector). Written
@@ -1161,7 +1175,13 @@ function newLog(runId, scope, location, journal) {
     probes: void 0,
     contexts: void 0,
     marks: void 0,
-    ids: void 0,
+    // The text, how much of it there is, and up to where there is room for
+    // what one probe adds. The last point and the last decision in it.
+    bytes: void 0,
+    at: 0,
+    room: 0,
+    point: 0,
+    decision: 0,
     time: 0,
     context: void 0,
     // When the last assertion phase of the test, or of the snapshot's, started.
@@ -1174,19 +1194,79 @@ function startTables(log) {
   log.probes = [];
   log.contexts = [];
   log.marks = [];
-  log.ids = [];
+  // The next log writes over it. A large one's is let go.
+  if (log.bytes !== void 0 && log.bytes.length <= 1048576)
+    state.spareBytes = log.bytes;
+  log.bytes = void 0;
+  log.at = 0;
+  log.room = 0;
+  log.point = 0;
+  log.decision = 0;
   log.time = 0;
   log.context = void 0;
   return log;
 }
 // A module recorded in two logs by turns is listed at each turn.
 function tablesOf(log) {
-  return { modules: Array.from(new Set(log.modules)), probes: log.probes, contexts: log.contexts, marks: log.marks, ids: log.ids };
+  return { modules: Array.from(new Set(log.modules)).join(","), probes: log.probes, contexts: log.contexts, marks: log.marks, ids: textOf(log) };
+}
+function textOf({ bytes, at: end }) {
+  if (end === 0)
+    return "";
+  if (latin1Slice !== void 0)
+    return latin1Slice.call(bytes, 0, end);
+  let text = "";
+  for (let at = 0; at < end; at += 8192)
+    text += String.fromCharCode.apply(null, bytes.subarray(at, Math.min(at + 8192, end)));
+  return text;
+}
+// A log starts without: most of a server's attempts reach nothing here.
+function makeRoom(log) {
+  const held = log.bytes;
+  if (held === void 0) {
+    log.bytes = state.spareBytes === void 0 ? new Uint8Array(4096) : state.spareBytes;
+    state.spareBytes = void 0;
+  } else {
+    log.bytes = new Uint8Array(2 * held.length);
+    log.bytes.set(held);
+  }
+  log.room = log.bytes.length - 16;
+}
+function apart(distance) {
+  return distance < 0 ? -2 * distance - 1 : 2 * distance;
+}
+function writeNumber(log, number) {
+  const bytes = log.bytes;
+  while (number > 31) {
+    bytes[log.at++] = 93 + number % 32;
+    number = Math.floor(number / 32);
+  }
+  bytes[log.at++] = 35 + number;
+}
+// Adds a probe's number. The lane writes the same (recordHit, recordVector).
+function addNumber(log, number) {
+  if (log.at >= log.room)
+    makeRoom(log);
+  const kind = number % 4;
+  const rest = (number - kind) / 4;
+  if (kind === 3) {
+    writeNumber(log, number);
+  } else if (kind === 2) {
+    const key = rest % DECISION_KEYS, decision = (rest - key) / DECISION_KEYS;
+    writeNumber(log, 4 * apart(decision - log.decision) + 2);
+    writeNumber(log, key);
+    log.decision = decision;
+  } else {
+    const outcome = kind * (rest % 4), point = kind === 0 ? rest : (rest - outcome) / 4;
+    const from = apart(point - log.point);
+    writeNumber(log, kind === 0 ? 4 * from : 4 * (4 * from + outcome) + 1);
+    log.point = point;
+  }
 }
 // A probe is recorded once in a context: a record in another context leaves
 // that one's epoch on it, and then it is recorded in the first again. What a
 // context has recorded is asked only where it can matter: a journal's contexts
-// always know (`seen`), as their ids have left, and one of an attempt's from
+// always know (`seen`), as their text has left, and one of an attempt's from
 // the first time it is returned to. Its records up to there are one stretch,
 // in which no other context's came between.
 // An attempt's work in no phase never asks where the report can find its phase
@@ -1195,10 +1275,30 @@ function tablesOf(log) {
 // that checks its work in a loop would say all of it again after every check.
 function recordedIn(log, context) {
   const seen = /* @__PURE__ */ new Set();
-  const end = log.context === context ? log.ids.length : context.end;
-  for (let position = context.start; position < end; position += 1) {
-    const id = log.ids[position];
-    builtinSetAdd.call(seen, id % 4 === 3 ? log.probes[(id - 3) / 4] : id);
+  const bytes = log.bytes;
+  const end = log.context === context ? log.at : context.end;
+  let { start: at, point, decision } = context;
+  const next = () => {
+    let number = 0, digit = 1;
+    for (; bytes[at] > 92; at += 1, digit *= 32)
+      number += (bytes[at] - 93) * digit;
+    return number + (bytes[at++] - 35) * digit;
+  };
+  const distance = (number) => number % 2 === 0 ? number / 2 : -(number + 1) / 2;
+  while (at < end) {
+    const number = next();
+    const kind = number % 4;
+    const rest = (number - kind) / 4;
+    if (kind === 3) {
+      builtinSetAdd.call(seen, log.probes[rest]);
+    } else if (kind === 2) {
+      decision += distance(rest);
+      builtinSetAdd.call(seen, 4 * (DECISION_KEYS * decision + next()) + 2);
+    } else {
+      const outcome = kind * (rest % 4);
+      point += distance(kind === 0 ? rest : (rest - outcome) / 4);
+      builtinSetAdd.call(seen, kind === 0 ? 4 * point : 4 * (4 * point + outcome) + 1);
+    }
   }
   return seen;
 }
@@ -1208,7 +1308,7 @@ function recordedIn(log, context) {
 //
 // Hundreds of records follow one another in one context of a test. The first
 // of them leaves the others a lane: while the epoch is `lane`, a probe of a
-// module the log lists goes straight into its `ids` (recordHit, recordVector),
+// module the log lists goes straight into its text (recordHit, recordVector),
 // under the mark that is there. Its time is then the first one's, which serves:
 // what a time is read for is the last phase that had started (coverage_report.rs,
 // phase_at), and a phase that starts ends the lane (openAssertionPhase). Only
@@ -1255,7 +1355,9 @@ function openLog(open, epoch) {
     if (request !== void 0)
       described.request = request;
     const once = phaseId !== void 0 || scope === void 0 || log === state.snapshot || String(scope.workerId).startsWith("node:test-");
-    context = { described, log: 0, index: 0, start: 0, end: 0, once, seen: void 0 };
+    // Where its first stretch in the log starts, after which point and which
+    // decision, and where that ends.
+    context = { described, log: 0, index: 0, start: 0, point: 0, decision: 0, end: 0, once, seen: void 0 };
     if (context.once && log.journal)
       context.seen = /* @__PURE__ */ new Set();
     builtinMapSet.call(contexts, phaseId, context);
@@ -1316,13 +1418,12 @@ function record(epoch, module, number, known) {
       log.probes[known.index] = known.probe;
     }
   }
-  log.ids[log.ids.length] = known === void 0 ? number : 4 * known.index + 3;
+  addNumber(log, known === void 0 ? number : 4 * known.index + 3);
   if (seen !== void 0) {
     builtinSetAdd.call(seen, name);
   } else if (!log.journal && now > log.phaseAt) {
     open.lane = epoch;
     open.serial = log.serial;
-    open.ids = log.ids;
   }
 }
 // What comes after is of `context`, at `now`.
@@ -1332,14 +1433,14 @@ function markLog(log, context, now) {
     // very next probe re-raises it synchronously.
     if (state.serverTransportFailure)
       throw state.serverTransportFailure;
-    if (log.ids.length >= 2048)
+    if (log.at >= 4096)
       flushJournals();
-    if (log.ids.length === 0)
+    if (log.at === 0)
       awaitFlush(log);
   }
   // A clock a test replaced can say anything.
   const time = Number.isSafeInteger(Math.trunc(now)) ? Math.trunc(now) : log.time;
-  const position = log.ids.length;
+  const position = log.at;
   if (context !== log.context) {
     if (log.context !== void 0)
       log.context.end = position;
@@ -1347,6 +1448,8 @@ function markLog(log, context, now) {
       context.log = log.serial;
       context.index = log.contexts.length;
       context.start = position;
+      context.point = log.point;
+      context.decision = log.decision;
       log.contexts[context.index] = context.described;
     }
   } else if (time === log.time) {
@@ -1426,14 +1529,17 @@ function flushBufferedServerEvidence(scope, inline = false) {
     return void 0;
   state.buffers.delete(key);
   closeLog();
-  if (log.ids.length === 0)
+  if (log.at === 0)
     return void 0;
   const { path } = log.location;
   // Where another writer has started the attempt's journal, that one's order
   // is kept. A later writer starts it with its own scope, and the report joins
   // it after the result's.
-  if (inline && !state.journals.has(path) && !(attemptsKnownElsewhere() && getFs().existsSync(path)))
-    return { log: tablesOf(log) };
+  if (inline && !state.journals.has(path) && !(attemptsKnownElsewhere() && getFs().existsSync(path))) {
+    const tables = tablesOf(log);
+    startTables(log);
+    return { log: tables };
+  }
   flushJournals();
   writeLog(log);
   return void 0;
@@ -1441,6 +1547,8 @@ function flushBufferedServerEvidence(scope, inline = false) {
 // From here on this process keeps what it does as one test's, until it is
 // reset: the next one's.
 function enableRuntimeSnapshotEvidence() {
+  if (state.snapshot !== void 0)
+    startTables(state.snapshot);
   state.snapshot = newLog(void 0, void 0, void 0, false);
   closeLog();
   // What was recorded elsewhere until now is not in it.
@@ -1499,7 +1607,7 @@ function backgroundWriterToken(clone) {
 // without one is of the scope of the line before it in the same file.
 function writeLog(log) {
   const fs = getFs();
-  const text = log.notes + (log.ids.length === 0 ? "" : stringify({ log: tablesOf(log) }) + "\n");
+  const text = log.notes + (log.at === 0 ? "" : stringify({ log: tablesOf(log) }) + "\n");
   log.notes = "";
   startTables(log);
   try {
@@ -3041,7 +3149,7 @@ function moduleOf(definition) {
     widths,
     point: state.nextPoint,
     decision: state.nextDecision,
-    row: [key, state.nextPoint, points, state.nextDecision, widths.length],
+    row: `${key} ${state.nextPoint} ${points} ${state.nextDecision} ${widths.length}`,
     // The last log that lists it (record).
     log: 0,
     pointFirsts: firstPlaces(points, definition.pointAliases),
@@ -3066,7 +3174,7 @@ function moduleOf(definition) {
     // the clock is not fast, which no recorded epoch equals.
     hit(index) {
       if (hitEpochs[index] !== clock.e)
-        recordHitApart(module, index);
+        recordHit(module, index);
     },
     // What a decision's outcome calls: this module's end, by decision alone,
     // with its vector and the outcome, which a false one leaves out
@@ -3076,7 +3184,7 @@ function moduleOf(definition) {
     end(decision, encoded, outcome) {
       const start = vectorStarts[decision];
       if (encoded !== 0 && !(start >= 0 && vectorEpochs[start + encoded * 2 + (outcome ? 1 : 0)] === clock.e))
-        recordVectorApart(module, decision, encoded, outcome);
+        recordVector(module, decision, encoded, outcome);
     }
   };
   state.nextPoint += points;
@@ -3136,22 +3244,32 @@ function coverageHitV2(file, index) {
   if (file.hitEpochs[index] !== file.clock.e)
     recordHit(file.module, index);
 }
-// The record a module's hit makes, called through a Proxy, which V8's
-// optimizing compiler never inlines. Hot itself, the hit was compiled with the
-// record inlined into it, and V8 then weighed inlining the hit at that
+// The record a module's hit makes. It is one function, with all it does
+// written out, so that V8's optimizing compiler never inlines it: that takes
+// none of more than 460 bytes of bytecode. A hot hit was once compiled with
+// the record inlined into it, and V8 then weighed inlining the hit at that
 // compiled size (42 bytes of bytecode, 803 inlined): over its limit, so no
 // hot caller inlined it. In Excalidraw's woff2 glue that left 600 million
-// hits as calls, 2 s of one worker's time.
-var recordHitApart = typeof Proxy === "function" ? new Proxy(recordHit, {}) : recordHit;
+// hits as calls, 2 s of one worker's time. The same goes for recordVector.
 function recordHit(module, index) {
-  const open = state.open;
-  // The lane of the test that is running (openLog).
+  const open = state.open, log = open.log;
+  // The lane of the test that is running (openLog), as addNumber writes it. A
+  // process has fewer than 2^27 points: each takes eight bytes of epochs.
   if (open.lane === state.probeV2Clock.e && open.serial === module.log && module.pointFirsts[index] === 0) {
-    const ids = open.ids, point = module.point + index, selection = index - module.selection;
+    if (log.at >= log.room)
+      makeRoom(log);
+    const bytes = log.bytes, point = module.point + index, selection = index - module.selection, distance = point - log.point;
+    let at = log.at, number = distance < 0 ? -8 * distance - 4 : 8 * distance;
     module.hitEpochs[index] = open.lane;
-    ids[ids.length] = 4 * point;
+    log.point = point;
+    while (number > 31) {
+      bytes[at++] = 93 + (number & 31);
+      number >>>= 5;
+    }
+    bytes[at++] = 35 + number;
     if (selection >= 0 && selection < module.selections)
-      ids[ids.length] = 4 * (4 * point + (selection & 3)) + 1;
+      bytes[at++] = 36 + 4 * (selection & 3);
+    log.at = at;
     return;
   }
   const epoch = contextEpoch();
@@ -3194,18 +3312,31 @@ function mcdcEndV2(file, decision, encoded, value) {
   file.end(decision, encoded, value);
   return value;
 }
-// Keep the recorder out of the hot probe's inlining budget, as for hits.
-var recordVectorApart = typeof Proxy === "function" ? new Proxy(recordVector, {}) : recordVector;
 function recordVector(module, decision, encoded, value) {
-  const open = state.open;
+  const open = state.open, log = open.log;
   const width = module.widths[decision];
   const outcome = Boolean(value);
   const vector = encoded * 2 + (outcome ? 1 : 0);
   const narrow = width <= NARROW_DECISION;
   if (narrow && open.lane === state.probeV2Clock.e && open.serial === module.log && encoded >>> 0 === encoded && vector < NARROW_VECTORS[width]) {
-    const ids = open.ids, first = module.decisionFirsts[decision];
+    if (log.at >= log.room)
+      makeRoom(log);
+    const bytes = log.bytes, first = module.decisionFirsts[decision];
+    const named = module.decision + (first === 0 ? decision : first - 1), distance = named - log.decision;
+    let at = log.at, number = (distance < 0 ? -8 * distance - 4 : 8 * distance) + 2, key = NARROW_VECTORS[width] + vector;
     module.vectorEpochs[module.vectorStarts[decision] + vector] = open.lane;
-    ids[ids.length] = 4 * (DECISION_KEYS * (module.decision + (first === 0 ? decision : first - 1)) + NARROW_VECTORS[width] + vector) + 2;
+    log.decision = named;
+    while (number > 31) {
+      bytes[at++] = 93 + (number & 31);
+      number >>>= 5;
+    }
+    bytes[at++] = 35 + number;
+    while (key > 31) {
+      bytes[at++] = 93 + (key & 31);
+      key >>>= 5;
+    }
+    bytes[at++] = 35 + key;
+    log.at = at;
     return;
   }
   if (width === void 0 || !Number.isSafeInteger(encoded) || encoded < 0)
