@@ -23801,11 +23801,7 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         // A listing's first entry unreadable: the copy's tree, the
         // project's dependencies, their tools, a scope, the outputs.
         ("fs.read_dir entry", "workspace.walk.read-dir", ""),
-        (
-            "fs.read_dir entry",
-            "workspace.link-dependencies.read-dir",
-            "",
-        ),
+        ("fs.read_dir entry", "workspace.link-modules.read-dir", ""),
         ("fs.read_dir entry", "workspace.link-tools.read-dir", ""),
         ("fs.read_dir entry", "workspace.link-package.read-dir", ""),
         (
@@ -23816,7 +23812,7 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         ("fs.read_dir", "workspace.walk.read-dir", ""),
         (
             "fs.read_dir",
-            "workspace.link-dependencies.read-dir",
+            "workspace.link-modules.read-dir",
             "/node_modules: injected",
         ),
         (

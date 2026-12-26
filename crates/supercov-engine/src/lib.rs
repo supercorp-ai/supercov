@@ -31,6 +31,9 @@ pub mod coverage_index;
 pub mod coverage_query;
 pub mod coverage_report;
 pub mod decision_shape;
+// Windows links each dependency to where it is installed.
+#[cfg_attr(windows, allow(dead_code))]
+mod dependents;
 #[cfg(unix)]
 pub mod docker_proxy;
 pub mod evidence_archive;

@@ -35,8 +35,8 @@ use crate::{
     project_discovery::discover_coverage_project,
     run_store::{RawEvidenceMetadata, RunIntegrity, RunMetadata, RunTimings},
     workspace::{
-        cached_workspace_path, prepare_timed_workspace, prune_cached_workspace_sources,
-        sync_command_outputs, workspace_output_baseline,
+        cached_workspace_path, output_baseline_of, prepare_timed_workspace,
+        prune_cached_workspace_sources, sync_command_outputs,
     },
 };
 
@@ -1074,8 +1074,10 @@ fn run_javascript(
     // afterwards: from here on, nothing else is written to the copy but in
     // Supercov's own directory.
     let mut baseline = Some({
-        let workspace = workspace.clone();
-        crate::threads::spawn(move || crate::fault::aside(|| workspace_output_baseline(&workspace)))
+        let (workspace, beside) = (workspace.clone(), copy.beside);
+        crate::threads::spawn(move || {
+            crate::fault::aside(|| output_baseline_of(&workspace, beside))
+        })
     });
 
     let evidence_relative = format!(".supercov/evidence/{run_id}");

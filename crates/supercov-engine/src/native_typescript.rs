@@ -14,6 +14,7 @@
 //! code alone and with nothing checked.
 
 use crate::ant_build::normalized;
+use crate::dependents::{Dependents, Packages, is_store};
 use crate::fault_fs as fs;
 use crate::fault_process::{Launch, Reap};
 use crate::javascript_frontend::{authored_path, rewritten_files};
@@ -24,11 +25,12 @@ use crate::source_view::{
 use crate::threads::both;
 use crate::typescript_imports::json;
 use crate::workspace::{
-    canonicalize_simplified, give_time, keep_time, pathdiff, resolves_to_nothing, unfold_links_to,
+    canonicalize_simplified, give_time, keep_time, pathdiff, records_of_builds, records_outside,
+    resolves_to_nothing, unfold_links_to,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -353,6 +355,26 @@ fn is_code(file: &Path) -> bool {
         .any(|code| name.ends_with(code))
 }
 
+/// Makes `to` all that the package at `from` is, so that it finds what it uses
+/// from there.
+fn whole(from: &Path, to: &Path) -> io::Result<()> {
+    mirror(from, to, |entry, to| {
+        let from = entry.path();
+        // fault-site: native-typescript.whole.file-type
+        let kind = fs::file_type(entry)?;
+        if kind.is_symlink() {
+            // fault-site: native-typescript.whole.link
+            point(to, &fs::read_link(&from)?)?;
+        } else if kind.is_dir() {
+            whole(&from, to)?;
+        } else {
+            // fault-site: native-typescript.whole.file
+            link_file(&from, to)?;
+        }
+        Ok(true)
+    })
+}
+
 fn move_to(from: &Path, to: &Path) -> io::Result<()> {
     // fault-site: native-typescript.move-to.create-dir-all
     fs::create_dir_all(to.parent().expect("a file is in a directory"))?;
@@ -408,6 +430,9 @@ struct Layout<'a> {
     workspace: PathBuf,
     /// The files that are as Supercov wrote them, by their path in the project.
     rewritten: BTreeSet<PathBuf>,
+    /// The packages that the copy has whole, and the view too: any other is
+    /// left where it is.
+    dependents: Dependents,
     /// Where the compiler has notes, by the path in the copy's directory.
     notes: BTreeSet<&'a Path>,
     recorded: BTreeSet<PathBuf>,
@@ -448,9 +473,18 @@ impl Layout<'_> {
             let target = self.compile.place.in_view(target.as_os_str());
             // fault-site: native-typescript.layout.link
             point(to, Path::new(&target))?;
-        } else if kind.is_dir() && packages && !name.starts_with('@') {
-            // fault-site: native-typescript.layout.package
-            point(to, &from)?;
+        } else if kind.is_dir()
+            && packages
+            && !(name.starts_with('@') || name == "node_modules" || is_store(OsStr::new(&*name)))
+        {
+            // The first name is that of the tree the copy is laid out in.
+            let local = path.components().skip(1).collect::<PathBuf>();
+            if self.dependents.hold(&local) {
+                whole(&from, to)?;
+            } else {
+                // fault-site: native-typescript.layout.package
+                point(to, &from)?;
+            }
         } else if kind.is_dir() {
             self.directory(&path, packages || name == "node_modules")?;
         } else if self.notes.contains(&*path) || name.contains("tsbuildinfo") {
@@ -647,10 +681,10 @@ impl Compile<'_> {
     /// Where the copy has what tells that a build in it wrote `notes`. By this
     /// they stay there when the command's files are brought to the project.
     fn record(&self, notes: &Path) -> PathBuf {
-        let records = self.place.workspace().join(".supercov/typescript");
+        let workspace = self.place.workspace();
         match notes.strip_prefix(&self.place.project) {
-            Ok(local) => records.join(local),
-            Err(_) => records.join("outside").join(notes),
+            Ok(local) => records_of_builds(&workspace).join(local),
+            Err(_) => records_outside(&workspace, &self.place.copy.join(notes)),
         }
     }
 
@@ -701,6 +735,11 @@ impl Compile<'_> {
                 .into_iter()
                 .map(PathBuf::from)
                 .collect(),
+            dependents: if cfg!(unix) {
+                Dependents::of(&Packages::of(&self.source))
+            } else {
+                Dependents::default()
+            },
             notes: self.notes(),
             recorded: BTreeSet::new(),
             workspace,

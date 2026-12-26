@@ -1,0 +1,507 @@
+//! The packages that use the project from beside it.
+//!
+//! A test calls `third` from the registry, whose peer is `own`, and `own` is
+//! a package of the project's: pnpm links it beside `third` in its store, npm
+//! and Yarn leave both in the root `node_modules`. The copy of a run has a
+//! link to each installed package, whose files are then those of the
+//! checkout, and there `third` finds the checkout's `own`: a second one beside
+//! the copy's. `tsc` sees two classes where there is one, Vitest and a bundler
+//! load both, and where the command builds `own` first, `third` finds no build
+//! at all. For a run of one package of a repository each of the others is a
+//! link too, and `test-utils`, which its tests share, finds a second one.
+//!
+//! So the copy has each package that uses the project whole, whether it does
+//! by itself or through another: what such a package looks for is found from
+//! where it is.
+
+use crate::ant_build::normalized;
+use crate::fault_fs as fs;
+use crate::lifecycle::atomic_cache_write;
+use crate::threads::parallel_map;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+const MODULES: &str = "node_modules";
+
+/// Where a package manager keeps each package apart, with links beside it to
+/// those it uses: pnpm, Bun, and Yarn and npm.
+const STORES: [&str; 3] = [".pnpm", ".bun", ".store"];
+
+/// What was found of an installation, until the next one.
+const KEPT: &str = ".supercov/cache/own-dependents.json";
+
+/// Which of what a manifest names a package may import.
+const INSTALLED: [&str; 3] = ["dependencies", "peerDependencies", "optionalDependencies"];
+
+/// One of the repository's own is imported where it is developed, too.
+const DEVELOPED: [&str; 4] = [
+    "dependencies",
+    "peerDependencies",
+    "optionalDependencies",
+    "devDependencies",
+];
+
+/// The project, and the tree its copy is laid out in. Every package is known
+/// by its path in the tree: one in a store by the path of what holds it with
+/// its links.
+#[derive(Clone, Debug)]
+pub(crate) struct Packages {
+    /// The repository the project is a package of, or the project itself: a
+    /// path without links.
+    pub(crate) tree: PathBuf,
+    pub(crate) project: PathBuf,
+}
+
+/// The packages that use the project.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Dependents {
+    packages: BTreeSet<PathBuf>,
+    /// Each `node_modules` around the project that has a name for it or for
+    /// one of them.
+    around: BTreeSet<PathBuf>,
+}
+
+/// What is in one `node_modules`.
+#[derive(Default)]
+struct Names {
+    /// Where each package is, by the name it is imported by.
+    all: BTreeMap<PathBuf, PathBuf>,
+    /// Those that are in it themselves.
+    here: Vec<PathBuf>,
+}
+
+/// A directory from the project up to the tree, and what all below it finds
+/// there.
+struct Level<'a> {
+    directory: &'a Path,
+    names: Names,
+}
+
+/// What each package uses.
+type Users = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
+
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    installation: String,
+    users: Users,
+}
+
+impl Dependents {
+    pub(crate) fn of(packages: &Packages) -> Self {
+        let project = &packages.project;
+        let levels = project.ancestors();
+        let levels = levels.map(|directory| Level {
+            directory,
+            names: packages.names(directory),
+        });
+        let levels = levels.collect::<Vec<_>>();
+        let mut users = packages.installed(&levels);
+        packages.add_beside(&levels, &mut users);
+        let found = through(BTreeSet::from([project.clone()]), &users);
+        let in_copy = |package: &PathBuf| package == project || found.contains(package);
+        let around = levels.iter().skip(1).filter_map(|level| {
+            let modules = level.directory.join(MODULES);
+            let names_one = level.names.all.values().any(in_copy);
+            let has_one = || found.iter().any(|package| package.starts_with(&modules));
+            (names_one || has_one()).then_some(modules)
+        });
+        Self {
+            around: around.collect(),
+            packages: found,
+        }
+    }
+
+    /// Whether the package at `path` is one of them.
+    pub(crate) fn hold(&self, path: &Path) -> bool {
+        self.packages.contains(path)
+    }
+
+    /// Whether one of them is somewhere in the directory `path`.
+    pub(crate) fn any_in(&self, path: &Path) -> bool {
+        let mut packages = self.packages.iter();
+        packages.any(|package| package != path && package.starts_with(path))
+    }
+
+    /// Whether the directory `path` is a `node_modules` around the project
+    /// that leads to it or to one of them.
+    pub(crate) fn are_named_in(&self, path: &Path) -> bool {
+        self.around.contains(path)
+    }
+}
+
+/// Whether `name`, in a `node_modules`, is a store.
+pub(crate) fn is_store(name: &OsStr) -> bool {
+    STORES.iter().any(|store| name == *store)
+}
+
+/// Whether `package` is one that is developed here.
+fn is_own(package: &Path) -> bool {
+    !package.iter().any(|part| part == MODULES)
+}
+
+/// What a link in the tree leads to.
+#[derive(Debug, PartialEq)]
+enum Leads {
+    /// A directory that is developed here.
+    Own(PathBuf),
+    /// A package in a store.
+    Stored(PathBuf),
+    Elsewhere,
+}
+
+impl Packages {
+    /// The project at `root`, a path without links, and what is around it.
+    pub(crate) fn of(root: &Path) -> Self {
+        let around = crate::workspace::enclosing_tree(root);
+        let (tree, project) = around.unwrap_or_else(|| (root.into(), PathBuf::new()));
+        Self { tree, project }
+    }
+
+    /// The project.
+    pub(crate) fn root(&self) -> PathBuf {
+        self.tree.join(&self.project)
+    }
+
+    /// What `link` leads to: it says `to`.
+    fn leads(&self, link: &Path, to: &Path) -> Leads {
+        let directory = link.parent().expect("a link is in a directory");
+        let to = normalized(&self.tree.join(directory).join(to));
+        let Ok(local) = to.strip_prefix(&self.tree) else {
+            return Leads::Elsewhere;
+        };
+        let parts = || local.components().map(Component::as_os_str);
+        if parts().any(|part| part == ".supercov") {
+            return Leads::Elsewhere;
+        }
+        let Some(modules) = parts().position(|part| part == MODULES) else {
+            return Leads::Own(local.into());
+        };
+        let stored = parts().nth(modules + 1).is_some_and(is_store);
+        if stored && parts().nth(modules + 2).is_some() {
+            Leads::Stored(parts().take(modules + 3).collect())
+        } else {
+            Leads::Elsewhere
+        }
+    }
+
+    /// The package `link` leads to, which says `to`. One that is neither
+    /// developed here nor in a store is known by the link.
+    pub(crate) fn package(&self, link: &Path, to: &Path) -> PathBuf {
+        match self.leads(link, to) {
+            Leads::Own(local) if local.starts_with(&self.project) => self.project.clone(),
+            // `packages/a/dist` is what is published of `packages/a`, and
+            // looks for what it uses from there.
+            Leads::Own(local) => {
+                let up = local.ancestors();
+                let mut up = up.take_while(|up| !self.project.starts_with(up));
+                let whole = up.find(|up| self.tree.join(up).join(MODULES).is_dir());
+                whole.unwrap_or(&local).to_owned()
+            }
+            Leads::Stored(package) => package,
+            Leads::Elsewhere => link.into(),
+        }
+    }
+
+    /// The links at `there`, which is `modules`, a directory of packages, or
+    /// a copy of it, that lead to a package of the project's own: the name of
+    /// each, and where in the project that is.
+    pub(crate) fn own_links(&self, there: &Path, modules: &Path) -> Vec<(PathBuf, PathBuf)> {
+        let links = listed(there).links.into_iter();
+        let own = links.filter_map(|(name, to)| {
+            let Leads::Own(local) = self.leads(&modules.join(&name), &to) else {
+                return None;
+            };
+            Some((name, local.strip_prefix(&self.project).ok()?.to_owned()))
+        });
+        own.collect()
+    }
+
+    /// What `package` finds in its own `node_modules`.
+    fn names(&self, package: &Path) -> Names {
+        let modules = package.join(MODULES);
+        let listed = listed(&self.tree.join(&modules));
+        let here = listed.packages.iter();
+        let here = here.map(|name| (name.clone(), modules.join(name)));
+        let links = listed.links.into_iter();
+        let links = links.map(|(name, to)| {
+            let package = self.package(&modules.join(&name), &to);
+            (name, package)
+        });
+        Names {
+            all: here.chain(links).collect(),
+            here: listed.packages,
+        }
+    }
+
+    /// The installed packages that use one that is developed here, by itself
+    /// or through another.
+    fn installed(&self, levels: &[Level<'_>]) -> Users {
+        let mut named = levels.iter().flat_map(|level| level.names.all.values());
+        let named = named.any(|package| is_own(package));
+        let stores = levels.iter().flat_map(|level| {
+            let modules = level.directory.join(MODULES);
+            STORES.map(|store| modules.join(store))
+        });
+        let stores = stores.filter(|store| may_use_own(&self.tree.join(store)));
+        let stores = stores.collect::<Vec<_>>();
+        if !named && stores.is_empty() {
+            return Users::new();
+        }
+        let root = self.root();
+        let installation = levels
+            .iter()
+            .map(|level| self.installation(level.directory));
+        let installation = installation.collect::<Vec<_>>().join(" ");
+        // fault-site: dependents.kept
+        let kept = fs::read(root.join(KEPT)).ok();
+        let kept = kept.and_then(|kept| serde_json::from_slice::<Kept>(&kept).ok());
+        if let Some(kept) = kept.filter(|kept| kept.installation == installation) {
+            return kept.users;
+        }
+        let mut users = Users::new();
+        for store in stores {
+            users.extend(self.stored(&store));
+        }
+        if named {
+            for level in levels {
+                users.extend(self.side_by_side(level.directory, &level.names, levels));
+            }
+            // Each package of the project's own has some to itself, too.
+            let own = self.own_links(&root.join(MODULES), &self.project.join(MODULES));
+            for (_, local) in own {
+                let package = self.project.join(local);
+                if package != self.project {
+                    let names = self.names(&package);
+                    users.extend(self.side_by_side(&package, &names, levels));
+                }
+            }
+        }
+        let own = users.values().flatten().filter(|package| is_own(package));
+        let own = own.cloned().collect::<BTreeSet<_>>();
+        let found = through(own, &users);
+        users.retain(|package, _| found.contains(package));
+        for uses in users.values_mut() {
+            uses.retain(|package| is_own(package) || found.contains(package));
+        }
+        let kept = Kept {
+            installation,
+            users,
+        };
+        // fault-site: dependents.keep
+        let keep = |text: Vec<u8>| atomic_cache_write(&root, &root.join(KEPT), &text);
+        let _ = serde_json::to_vec(&kept).map(keep);
+        kept.users
+    }
+
+    /// The packages of a store.
+    fn stored(&self, store: &Path) -> Users {
+        // fault-site: dependents.store
+        let entries = fs::read_dir(self.tree.join(store)).into_iter().flatten();
+        let entries = entries.filter_map(|entry| Some(store.join(entry.ok()?.file_name())));
+        let entries = entries.collect::<Vec<_>>();
+        let uses = parallel_map(&entries, |entry| {
+            self.names(entry).all.into_values().collect()
+        });
+        entries.iter().cloned().zip(uses).collect()
+    }
+
+    /// The packages that are in the `node_modules` of `holder` themselves, as
+    /// npm and Yarn install them. It has `names`.
+    fn side_by_side(&self, holder: &Path, names: &Names, levels: &[Level<'_>]) -> Users {
+        let uses = parallel_map(&names.here, |name| {
+            let package = &names.all[name];
+            let mut needed = BTreeSet::new();
+            needs(&self.tree.join(package), &mut Vec::new(), &mut needed);
+            let find = |name: &PathBuf| names.all.get(name).or_else(|| above(levels, holder, name));
+            let uses = needed.iter().filter_map(find).cloned();
+            (package.clone(), uses.collect())
+        });
+        uses.into_iter().collect()
+    }
+
+    /// What `package`, one that is developed here, uses. It has `names` in its
+    /// own `node_modules`.
+    fn uses(&self, package: &Path, names: &Names, levels: &[Level<'_>]) -> BTreeSet<PathBuf> {
+        let declared = declared(&self.tree.join(package), &DEVELOPED).into_iter();
+        let others = declared.filter(|name| !names.all.contains_key(name));
+        let others = others.filter_map(|name| above(levels, package, &name));
+        names.all.values().chain(others).cloned().collect()
+    }
+
+    /// Adds the packages of the repository that the project uses, by itself or
+    /// through another. The rest of those that use the project are no part of
+    /// its tests.
+    fn add_beside(&self, levels: &[Level<'_>], users: &mut Users) {
+        let (project, around) = levels.split_first().expect("the project is one");
+        if around.is_empty() {
+            return;
+        }
+        let mut next = self.uses(&self.project, &project.names, levels);
+        // Every package finds what the ones it is in use.
+        for level in around {
+            let shared = declared(&self.tree.join(level.directory), &DEVELOPED);
+            let shared = shared.iter().filter_map(|name| level.names.all.get(name));
+            next.extend(shared.cloned());
+        }
+        next.extend(users.values().flatten().cloned());
+        while let Some(package) = next.pop_first() {
+            // What the project is in is never whole.
+            let beside = is_own(&package) && !self.project.starts_with(&package);
+            if !beside || users.contains_key(&package) {
+                continue;
+            }
+            let names = self.names(&package);
+            let within = self.side_by_side(&package, &names, levels);
+            next.extend(within.values().flatten().cloned());
+            users.extend(within);
+            let uses = self.uses(&package, &names, levels);
+            next.extend(uses.iter().cloned());
+            users.insert(package, uses);
+        }
+    }
+
+    /// What changes in the `node_modules` of `directory` with each
+    /// installation, whatever makes it.
+    fn installation(&self, directory: &Path) -> String {
+        let modules = self.tree.join(directory).join(MODULES);
+        let notes = [
+            "",
+            ".pnpm",
+            ".bun",
+            ".store",
+            ".modules.yaml",
+            ".pnpm/lock.yaml",
+            ".package-lock.json",
+            ".yarn-integrity",
+            ".yarn-state.yml",
+            "../bun.lock",
+            "../bun.lockb",
+        ];
+        let notes = notes.map(|note| {
+            // fault-site: dependents.installation
+            let Ok(metadata) = fs::metadata(modules.join(note)) else {
+                return "-".to_owned();
+            };
+            let modified = metadata.modified().ok();
+            let modified = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+            let modified = modified.unwrap_or_default().as_nanos();
+            format!("{modified}/{}", metadata.len())
+        });
+        format!("{} {}", env!("CARGO_PKG_VERSION"), notes.join(" "))
+    }
+}
+
+/// The package that one at `from` finds by `name` in a directory it is in.
+fn above<'a>(levels: &'a [Level<'_>], from: &Path, name: &Path) -> Option<&'a PathBuf> {
+    let above = levels
+        .iter()
+        .filter(|level| from.starts_with(level.directory));
+    let mut above = above.filter(|level| from != level.directory);
+    above.find_map(|level| level.names.all.get(name))
+}
+
+/// What is in a directory of packages, each by its name.
+#[derive(Default)]
+struct Listed {
+    packages: Vec<PathBuf>,
+    /// Each link, and what it says.
+    links: Vec<(PathBuf, PathBuf)>,
+}
+
+fn listed(modules: &Path) -> Listed {
+    let mut found = Listed::default();
+    let mut directories = vec![PathBuf::new()];
+    while let Some(directory) = directories.pop() {
+        // fault-site: dependents.listed
+        let entries = fs::read_dir(modules.join(&directory)).into_iter().flatten();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let path = directory.join(&name);
+            if begins(&name, b'.') {
+                continue;
+            }
+            let Ok(kind) = fs::file_type(&entry) else {
+                continue;
+            };
+            if kind.is_symlink() {
+                let to = fs::read_link(entry.path()).ok();
+                found.links.extend(to.map(|to| (path, to)));
+            } else if kind.is_dir() && begins(&name, b'@') {
+                directories.push(path);
+            } else if kind.is_dir() {
+                found.packages.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn begins(name: &OsStr, with: u8) -> bool {
+    name.as_encoded_bytes().first() == Some(&with)
+}
+
+/// Whether a package in the store at `path` may use one that is developed
+/// here.
+fn may_use_own(path: &Path) -> bool {
+    // pnpm's own note of what it installed: what uses such a package says
+    // `link:`, as every package that is developed here does before those.
+    // fault-site: dependents.lock
+    let Ok(lock) = fs::read(path.join("lock.yaml")) else {
+        return path.is_dir();
+    };
+    let find = |text: &[u8], what: &str| memchr::memmem::find(text, what.as_bytes());
+    let packages = find(&lock, "\npackages:").map(|at| &lock[at..]);
+    packages.is_some_and(|packages| find(packages, " link:").is_some())
+}
+
+/// The names in the manifest of the package at `path` of each of `kinds`.
+fn declared(path: &Path, kinds: &[&str]) -> BTreeSet<PathBuf> {
+    // fault-site: dependents.manifest
+    let manifest = fs::read(path.join("package.json")).ok();
+    let manifest = manifest.and_then(|text| serde_json::from_slice::<Value>(&text).ok());
+    let manifest = manifest.unwrap_or_default();
+    let names = kinds
+        .iter()
+        .filter_map(|kind| manifest.get(kind)?.as_object());
+    names
+        .flat_map(|names| names.keys().map(PathBuf::from))
+        .collect()
+}
+
+/// Adds what the installed package at `path` and those installed in it need
+/// from beside it. `nearer` is what each that it is in has inside.
+fn needs(path: &Path, nearer: &mut Vec<BTreeSet<PathBuf>>, needed: &mut BTreeSet<PathBuf>) {
+    let modules = path.join(MODULES);
+    let within = listed(&modules);
+    let links = within.links.into_iter().map(|(name, _)| name);
+    nearer.push(within.packages.iter().cloned().chain(links).collect());
+    let names = declared(path, &INSTALLED).into_iter();
+    needed.extend(names.filter(|name| !nearer.iter().any(|within| within.contains(name))));
+    for package in within.packages {
+        needs(&modules.join(package), nearer, needed);
+    }
+    nearer.pop();
+}
+
+/// The packages that use one of `used`, or one that does.
+fn through(mut used: BTreeSet<PathBuf>, users: &Users) -> BTreeSet<PathBuf> {
+    let mut by_used = BTreeMap::<&Path, Vec<&PathBuf>>::new();
+    for (user, uses) in users {
+        for used in uses {
+            by_used.entry(used).or_default().push(user);
+        }
+    }
+    let mut found = BTreeSet::new();
+    while let Some(next) = used.pop_first() {
+        for user in by_used.get(&*next).into_iter().flatten() {
+            if found.insert((*user).clone()) {
+                used.insert((*user).clone());
+            }
+        }
+    }
+    found
+}

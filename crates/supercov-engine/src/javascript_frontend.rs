@@ -2668,6 +2668,7 @@ mod tests {
             workspace: workspace.to_owned(),
             newest: UNIX_EPOCH,
             left_out,
+            beside: Vec::new(),
         };
         frontend.make(kept)?.place(&copy, runtime_beside(workspace))
     }
@@ -2911,6 +2912,7 @@ mod tests {
                 workspace: workspace.clone(),
                 newest: UNIX_EPOCH,
                 left_out: left_out.collect(),
+                beside: Vec::new(),
             };
             let made = frontend.make(None).unwrap();
             made.place(&copy, runtime_beside(&workspace))
