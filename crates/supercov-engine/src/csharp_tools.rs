@@ -82,12 +82,12 @@ const SOURCES: [(&str, &str); 19] = sources![
 /// What two versions of that part differ by.
 pub(crate) fn version() -> String {
     let mut digest = Sha256::new();
-    for (path, text) in SOURCES {
+    SOURCES.iter().for_each(|(path, text)| {
         digest.update(path);
         digest.update([0]);
         digest.update(text);
         digest.update([0]);
-    }
+    });
     short(digest)
 }
 
@@ -141,14 +141,14 @@ pub(crate) fn joined_one_way(path: &Path) -> PathBuf {
 pub(crate) fn home(root: &Path) -> Result<PathBuf, String> {
     let home = joined_one_way(&root.join(".supercov/cache/csharp").join(version()));
     made_whole(&home, |making| {
-        for (path, text) in SOURCES {
+        SOURCES.iter().try_for_each(|(path, text)| {
             let file = making.join(path);
             // Each path is a name in a directory.
-            let directory = file.parent().unwrap_or(making);
-            fs::create_dir_all(directory).map_err(|error| failed(directory, error))?;
-            fs::write(&file, text).map_err(|error| failed(&file, error))?;
-        }
-        Ok(())
+            fs::create_dir_all(file.parent().unwrap_or(making))
+                // fault-site: csharp-tools.home
+                .and_then(|()| fs::write(&file, text))
+                .map_err(|error| failed(&file, error))
+        })
     })?;
     Ok(home)
 }
@@ -174,7 +174,8 @@ impl Roslyn {
         }
         // <installation>/sdk/<version>/Roslyn/bincore
         let above = directory.ancestors().nth(4).map(Path::to_owned);
-        let beside = canonical(Path::new(host)).and_then(|host| Some(host.parent()?.to_owned()));
+        let beside = canonical(Path::new(host));
+        let beside = beside.and_then(|host| host.parent().map(Path::to_owned));
         let installation = [above, beside]
             .into_iter()
             .flatten()
@@ -208,14 +209,14 @@ impl Roslyn {
                 };
                 let (chosen, all) =
                     crate::threads::both(|| say("--version"), || say("--list-sdks"));
-                let chosen = chosen?;
+                let (chosen, all) = chosen.zip(all)?;
                 // `10.0.116 [/usr/share/dotnet/sdk]`
-                all?.lines().find_map(|line| {
-                    let (version, place) = line.split_once(" [")?;
-                    let place = place.trim_end().strip_suffix(']')?;
-                    let sdk = Path::new(place).join(version);
-                    (version == chosen.trim())
-                        .then(|| Self::named(&sdk.join("Roslyn").to_string_lossy(), ""))?
+                let chosen = chosen.trim();
+                let line = format!("{chosen} [");
+                let place = all.lines().find_map(|sdk| sdk.strip_prefix(&line));
+                place.and_then(|place| {
+                    let sdks = Path::new(place.trim_end().trim_end_matches(']'));
+                    Self::named(&sdks.join(chosen).join("Roslyn").to_string_lossy(), "")
                 })
             })
     }
@@ -338,25 +339,23 @@ fn program(home: &Path, roslyn: &Roslyn) -> Result<PathBuf, String> {
             "Microsoft.CodeAnalysis.CSharp.dll",
         ];
         let roslyns = ours.iter().map(|name| roslyn.directory.join(name));
-        for library in libraries(&runtime)?.into_iter().chain(roslyns) {
-            asked.push(format!("/r:\"{}\"", library.display()));
-        }
-        for (path, _) in SOURCES {
-            if path.starts_with("compiler/") {
-                asked.push(format!("\"{}\"", home.join(path).display()));
-            }
-        }
+        let references = libraries(&runtime)?.into_iter().chain(roslyns);
+        asked.extend(references.map(|library| format!("/r:\"{}\"", library.display())));
+        let ours = SOURCES.iter().map(|(path, _)| path);
+        let ours = ours.filter(|path| path.starts_with("compiler/"));
+        asked.extend(ours.map(|path| format!("\"{}\"", home.join(path).display())));
         let list = making.join("compiler.rsp");
-        fs::write(&list, asked.join("\n")).map_err(|error| failed(&list, error))?;
-        let output = Command::new(roslyn.dotnet())
-            .arg("exec")
-            .arg(&compiler)
-            .arg("/noconfig")
-            .arg(format!("@{}", list.display()))
-            .current_dir(making)
-            .stdin(Stdio::null())
-            // fault-site: csharp-tools.program.compile
-            .launch_output()
+        let output = fs::write(&list, asked.join("\n"))
+            .and_then(|()| {
+                Command::new(roslyn.dotnet())
+                    .arg("exec")
+                    .arg(&compiler)
+                    .arg("/noconfig")
+                    .arg(format!("@{}", list.display()))
+                    .current_dir(making)
+                    .stdin(Stdio::null())
+                    .launch_output()
+            })
             .map_err(|error| failed(&roslyn.dotnet(), error))?;
         if !output.status.success() {
             return Err(format!(
@@ -624,8 +623,8 @@ impl Shared {
 
     /// Answers one build, which begins with the run's own name for itself: a
     /// port of this machine is open to anyone on it.
-    fn serve(&self, mut connection: TcpStream) -> io::Result<()> {
-        let mut input = BufReader::new(connection.try_clone()?);
+    fn serve(&self, mut connection: &TcpStream) -> io::Result<()> {
+        let mut input = BufReader::new(connection);
         let count = number(&mut input)?;
         let mut asked = Vec::new();
         for _ in 0..count {
@@ -655,9 +654,13 @@ impl Service {
     /// waits until there is something to answer it.
     pub(crate) fn start(root: &Path, copy: &Path, run: &Path) -> Result<Self, String> {
         let mut token = [0; 16];
-        getrandom::fill(&mut token).map_err(|error| error.to_string())?;
-        let listener = crate::rust_worker::local_listener()?;
-        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let (listener, address) = getrandom::fill(&mut token)
+            .map_err(|error| error.to_string())
+            .and_then(|()| crate::rust_worker::local_listener())
+            .and_then(|listener| {
+                let address = listener.local_addr().map_err(|error| error.to_string());
+                address.map(|address| (listener, address))
+            })?;
         let shared = Arc::new(Shared {
             root: root.to_owned(),
             home: home(root)?,
@@ -714,17 +717,17 @@ impl Drop for Service {
 }
 
 fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
-    for connection in listener.incoming() {
+    loop {
+        let came = listener.accept();
         if shared.over.load(Ordering::SeqCst) {
             return;
         }
         // A build that ended meanwhile wants no answer.
-        let Ok(connection) = connection else {
-            continue;
-        };
-        let shared = Arc::clone(shared);
-        crate::threads::background(move || {
-            let _ = shared.serve(connection);
+        let _ = came.map(|(connection, _)| {
+            let shared = Arc::clone(shared);
+            crate::threads::background(move || {
+                let _ = shared.serve(&connection);
+            });
         });
     }
 }
@@ -739,16 +742,21 @@ fn variable(name: &str) -> String {
 fn ask(request: Vec<String>) -> Option<Answer> {
     let server = variable(SERVER_VARIABLE);
     let (port, token) = server.split_once(':')?;
-    let mut connection = TcpStream::connect(("127.0.0.1", port.parse().ok()?)).ok()?;
+    let port = port.parse::<u16>().ok()?;
     let mut asked = vec![
         token.to_owned(),
         variable(ROSLYN_VARIABLE),
         variable("DOTNET_HOST_PATH"),
     ];
     asked.extend(request);
-    connection.write_all(&list(&asked)).ok()?;
     let mut answer = Vec::new();
-    connection.read_to_end(&mut answer).ok()?;
+    TcpStream::connect(("127.0.0.1", port))
+        .and_then(|mut connection| {
+            connection
+                .write_all(&list(&asked))
+                .and_then(|()| connection.read_to_end(&mut answer))
+        })
+        .ok()?;
     let (code, said) = answer.split_first_chunk::<4>()?;
     let said = String::from_utf8_lossy(said).into_owned();
     Some((i32::from_le_bytes(*code), said))
@@ -758,22 +766,22 @@ fn ask(request: Vec<String>) -> Option<Answer> {
 /// that compiler's.
 pub fn compile(arguments: &[OsString]) -> i32 {
     let map = variable(MAP_VARIABLE);
-    let request = || {
-        let directory = std::env::current_dir().ok()?;
-        let mut request = vec![
-            directory.to_str()?.to_owned(),
+    let directory = std::env::current_dir().unwrap_or_default();
+    // What is no Unicode cannot be asked for.
+    let words = std::iter::once(directory.as_os_str()).chain(arguments.iter().map(AsRef::as_ref));
+    let words = words.map(|word| word.to_str().map(str::to_owned));
+    let request = words.collect::<Option<Vec<_>>>().map(|mut request| {
+        let project = [
             variable(PROJECT_VARIABLE),
             variable(FRAMEWORK_VARIABLE),
             variable(TESTS_VARIABLE),
             variable(ALONE_VARIABLE),
             map.clone(),
         ];
-        for argument in arguments {
-            request.push(argument.to_str()?.to_owned());
-        }
-        Some(request)
-    };
-    if let Some((code, said)) = request()
+        request.splice(1..1, project);
+        request
+    });
+    if let Some((code, said)) = request
         .and_then(ask)
         .filter(|(code, _)| *code != NOT_MEASURED)
     {
@@ -973,14 +981,155 @@ mod tests {
         // It says that it is longer than what comes.
         let error = text(&mut &[255, 255, 255, 255, b'a'][..]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        // Reading fails in the middle of it.
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        let error = text(&mut [4, 0, 0, 0, b'a'].chain(Broken)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        // An answer is a number, a code and a text.
+        let answer = [7, 0, 0, 0, 255, 255, 255, 255, 1, 0, 0, 0, b'a'];
+        let read = read_answer(&mut &answer[..]).unwrap();
+        assert_eq!(read, (7, (-1, "a".to_owned())));
+        for length in 0..answer.len() {
+            assert!(read_answer(&mut &answer[..length]).is_err(), "{length}");
+        }
+    }
+
+    /// Supercov's part is in its place whole, or a run says why it is not.
+    #[test]
+    fn supercovs_part_that_cannot_be_written_is_an_error() {
+        let root = directory();
+        let error = crate::fault::during("fs.write#csharp-tools.home", || home(&root));
+        assert!(error.unwrap_err().contains("supercov.targets"));
+        assert!(home(&root).unwrap().join("compiler/Server.cs").is_file());
+        let run = root.join("run");
+        let start = || Service::start(&root, &root.join("copy"), &run);
+        assert!(crate::fault::during("local-listener", start).is_err());
+    }
+
+    /// An SDK in `at` whose `dotnet` does `compile` where it is to run the
+    /// compiler, and `answer` where it is to run Supercov's part.
+    #[cfg(unix)]
+    fn sdk(at: &Path, compile: &str, answer: &str) -> Roslyn {
+        use std::os::unix::fs::PermissionsExt;
+
+        let roslyn = installed(at, &["10.0.1"]);
+        file(
+            &roslyn.join("bincore/csc.runtimeconfig.json"),
+            r#"{"runtimeOptions": {"framework": {"version": "10.0.0"}}}"#,
+        );
+        let script =
+            format!("#!/bin/sh\ncase \"$2\" in\n*csc.dll) {compile} ;;\n*) {answer} ;;\nesac\n");
+        file(&at.join("draft"), &script);
+        // Written by another process: one that this process has open is held
+        // by a child another test starts meanwhile, and cannot be run.
+        let copied = Command::new("cp")
+            .args([at.join("draft"), at.join("dotnet")])
+            .status();
+        assert!(copied.unwrap().success());
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(at.join("dotnet"), mode).unwrap();
+        Roslyn::named(&roslyn.to_string_lossy(), "").unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supercovs_part_is_compiled_once_or_says_why_not() {
+        let root = directory();
+        let home = home(&root).unwrap();
+        let why = |roslyn: &Roslyn| program(&home, roslyn).unwrap_err();
+        let at = root.join("refuses");
+        let refuses = sdk(&at, "echo 'error CS1: no'; exit 1", "exit");
+        let said = why(&refuses);
+        assert!(
+            said.ends_with("Supercov's part does not compile with it: error CS1: no"),
+            "{said}"
+        );
+        // Nothing starts, no .NET is there, one is no directory, and the
+        // compiler does not say what it runs on or is gone.
+        std::fs::remove_file(at.join("dotnet")).unwrap();
+        assert!(why(&refuses).contains("refuses/dotnet: "));
+        let elsewhere = Roslyn {
+            installation: root.join("elsewhere"),
+            ..refuses.clone()
+        };
+        assert!(why(&elsewhere).contains("elsewhere/shared"));
+        let runtime = at.join(RUNTIMES).join("10.0.1");
+        std::fs::remove_dir(&runtime).unwrap();
+        file(&runtime, "");
+        assert!(why(&refuses).contains("10.0.1: "));
+        std::fs::remove_file(refuses.directory.join("csc.runtimeconfig.json")).unwrap();
+        assert!(why(&refuses).contains("csc.runtimeconfig.json: "));
+        std::fs::remove_file(refuses.directory.join("csc.dll")).unwrap();
+        assert!(why(&refuses).contains("csc.dll: "));
+        // What was compiled is there the next time, whatever compiled it.
+        let at = root.join("compiles");
+        let compiles = sdk(&at, "exit 0", "exit");
+        let compiled = program(&home, &compiles).unwrap();
+        std::fs::remove_file(at.join("dotnet")).unwrap();
+        assert_eq!(program(&home, &compiles), Ok(compiled));
+    }
+
+    /// The answers of a compiler that is there, and what becomes of a project
+    /// where it ends over it or never starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_compiler_that_ends_is_started_again() {
+        const ANSWERS: &str = r"printf '\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000\003\000\000\000\002\000\000\000ok'; cat > /dev/null";
+        let root = directory();
+        let run = root.join("run");
+        let service = Service::start(&root, &root.join("copy"), &run).unwrap();
+        let shared = &service.shared;
+        let answers = sdk(&root.join("answers"), "exit 0", ANSWERS);
+        let targets = |of: &str| root.join(of).join("sdk/10.0.100/Roslyn");
+        let targets = |of: &str| targets(of).to_string_lossy().into_owned();
+        let asked = ["directory".to_owned(), "Shop.csproj".to_owned()];
+        // The run has no place to write what the compiler says.
+        let (code, why) = shared.library(&targets("answers"), "");
+        assert!(code == 1 && why.contains("run/compiler-"), "{why}");
+        let answer = shared.compile(&targets("answers"), "", &asked);
+        assert_eq!(answer.0, NOT_MEASURED);
+        assert!(service.trouble()["Shop.csproj"].contains("run/compiler-"));
+        std::fs::create_dir(&run).unwrap();
+        assert_eq!(shared.library(&targets("answers"), ""), (0, String::new()));
+        let compiler = shared.common(&answers).unwrap();
+        assert!(Arc::ptr_eq(&compiler, &shared.common(&answers).unwrap()));
+        let answer = shared.compile(&targets("answers"), "", &asked);
+        assert_eq!(answer, (3, "ok".to_owned()));
+        // One that ends says why where every one does.
+        let ends = sdk(&root.join("ends"), "exit 0", "echo no memory >&2; exit 3");
+        let ended = shared.common(&ends).unwrap();
+        assert_eq!(ended.library(), None);
+        assert_eq!(ended.compile(&asked), None);
+        assert!(!Arc::ptr_eq(&ended, &shared.common(&ends).unwrap()));
+        let library = shared.library(&targets("ends"), "");
+        assert_eq!(library, (1, "no memory".to_owned()));
+        let answer = shared.compile(&targets("ends"), "", &asked);
+        assert_eq!(answer, (NOT_MEASURED, String::new()));
+        let why = "it is not measured, and was compiled as it is: no memory";
+        assert_eq!(service.trouble()["Shop.csproj"], why);
+        // One that starts as the run ends goes with it.
+        shared.over.store(true, Ordering::SeqCst);
+        let late = shared.start(&answers).unwrap();
+        assert_eq!(late.answer(|_| None::<()>), None);
+        std::fs::remove_file(root.join("answers/dotnet")).unwrap();
+        assert!(shared.start(&answers).is_err());
     }
 
     /// A run's service with no .NET to answer with, and what one caller is
     /// told by it.
     fn told(service: &Service, asked: &[&str]) -> Option<Answer> {
-        let mut connection = TcpStream::connect(service.address).unwrap();
         let asked = Vec::from_iter(asked.iter().map(|text| (*text).to_owned()));
-        connection.write_all(&list(&asked)).unwrap();
+        told_for(service, &list(&asked))
+    }
+
+    fn told_for(service: &Service, asked: &[u8]) -> Option<Answer> {
+        let mut connection = TcpStream::connect(service.address).unwrap();
+        connection.write_all(asked).unwrap();
         connection.shutdown(std::net::Shutdown::Write).unwrap();
         let mut answer = Vec::new();
         connection.read_to_end(&mut answer).unwrap();
@@ -1003,6 +1152,10 @@ mod tests {
             &[token, "roslyn"],
         ] {
             assert_eq!(told(&service, asked), None, "{asked:?}");
+        }
+        // A caller that is cut short.
+        for asked in [&[][..], &[1, 0, 0, 0], &[1, 0, 0, 0, 9, 0, 0, 0, b'a']] {
+            assert_eq!(told_for(&service, asked), None, "{asked:?}");
         }
         let why = "there is no C# compiler in roslyn, and no .NET SDK";
         let library = told(&service, &[token, "roslyn", "host"]);

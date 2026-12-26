@@ -278,11 +278,11 @@ impl Text {
     fn joined(&self, (start, end): Span, conditions: &[Span]) -> String {
         let mut text = String::new();
         let mut at = start;
-        for condition in conditions {
+        conditions.iter().for_each(|condition| {
             text.push_str(&without_comments(self.between((at, condition.0))));
             text.push_str(self.between(*condition));
             at = condition.1;
-        }
+        });
         text.push_str(&without_comments(self.between((at, end))));
         text.trim().to_owned()
     }
@@ -532,17 +532,17 @@ impl Measured {
         let mut points = Vec::new();
         for (at, (name, probes)) in &found.functions {
             points.push((at, PointKind::Function, *name));
-            for probe in probes {
+            probes.iter().for_each(|probe| {
                 let id = at.id(file, "function");
                 self.prove(*probe, at, GoProbeTarget::Function { id });
-            }
+            });
         }
         for (at, probes) in &found.statements {
             points.push((at, PointKind::Statement, None));
-            for probe in probes {
+            probes.iter().for_each(|probe| {
                 let id = at.id(file, "statement");
                 self.prove(*probe, at, GoProbeTarget::Statement { id });
-            }
+            });
         }
         points.sort_by_key(|(at, ..)| *at);
         for (at, kind, name) in points {
@@ -563,11 +563,10 @@ impl Measured {
             let arms = arms.map(|(_, key, label)| (key.as_str(), label.as_str()));
             let id = at.id(file, &at.kind);
             let meta = branch(file, at, text, &id, &arms.collect::<Vec<_>>());
-            for built in builds {
-                for (index, (probe, ..)) in built.arms.iter().enumerate() {
-                    self.prove(*probe, at, arm(&meta, index));
-                }
-            }
+            let arms = builds
+                .iter()
+                .flat_map(|built| built.arms.iter().enumerate());
+            arms.for_each(|(index, (probe, ..))| self.prove(*probe, at, arm(&meta, index)));
             branches.push((at, meta));
         }
         for (at, builds) in &found.decisions {
@@ -585,7 +584,8 @@ impl Measured {
             let decision = self.manifest.decisions.len() as u32;
             // No build has a probe for an outcome that several ends have.
             let outcomes = several.then(|| [self.unused(), self.unused()]);
-            for end in builds.iter().flat_map(|built| &built.ends) {
+            let ends = builds.iter().flat_map(|built| &built.ends);
+            ends.for_each(|end| {
                 let (outcome, values) = (end[1] == 1, &end[2..]);
                 let side = usize::from(!outcome);
                 let target = match outcomes {
@@ -597,7 +597,7 @@ impl Measured {
                     None => arm(&meta, side),
                 };
                 self.prove(end[0] as u32, at, target);
-            }
+            });
             if let Some([yes, no]) = outcomes {
                 self.prove(yes, at, arm(&meta, 0));
                 self.prove(no, at, arm(&meta, 1));
@@ -1152,6 +1152,23 @@ mod tests {
         let measured = measure(&copy, &builds, &[], files);
         assert_eq!(measured.sources, ["Bowling.cs"]);
         assert_eq!(measured.manifest.points.len(), 1);
+    }
+
+    /// What a project has from somewhere else is not the copy's, and one may
+    /// have no file of its own.
+    #[test]
+    fn a_file_from_outside_the_copy_is_not_measured() {
+        let copy = copy(&[("A.cs", b"class A { }\n")]);
+        let functions = json!({"functions": [[0, 0, 5, null]]});
+        let longer = copy.with_extension("elsewhere/of/another/A.cs");
+        let code = [Path::new("/A.cs"), &longer].map(|path| file(path, functions.clone()));
+        let builds = [
+            build(&copy, "A.csproj", "net8.0", json!({"files": code})),
+            build(&copy, "B.csproj", "net8.0", json!({})),
+        ];
+        let measured = measure(&copy, &builds, &[], sources(&["A.cs"]));
+        assert_eq!(measured.sources, [""; 0]);
+        assert_eq!(measured.manifest.points.len(), 0);
     }
 
     /// The project's own list of what to measure goes before what was found.

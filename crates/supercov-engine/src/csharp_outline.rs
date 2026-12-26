@@ -145,7 +145,12 @@ fn string(bytes: &[u8], at: usize) -> Option<usize> {
                 let braces = run(bytes, at, b'{');
                 at += braces;
                 // Two are one of the text, where one begins a value.
-                if raw && braces >= holes || !raw && braces % 2 == 1 {
+                let opens = if raw {
+                    braces >= holes
+                } else {
+                    braces % 2 == 1
+                };
+                if opens {
                     at = hole(bytes, at) + holes;
                 }
             }
@@ -724,16 +729,21 @@ pub(crate) fn outline(source: &str) -> Outline {
     let mut declarations = Declarations {
         file: &file,
         found: Vec::new(),
-        bodies: vec![Body {
-            tokens: 0..file.tokens.len(),
-            of_type: false,
-        }],
+        bodies: Vec::new(),
     };
-    while let Some(Body { tokens, of_type }) = declarations.bodies.pop() {
-        let mut at = tokens.start;
-        while at < tokens.end {
-            at = declarations.next(at, tokens.end, of_type);
+    let mut body = Body {
+        tokens: 0..file.tokens.len(),
+        of_type: false,
+    };
+    loop {
+        let mut at = body.tokens.start;
+        while at < body.tokens.end {
+            at = declarations.next(at, body.tokens.end, body.of_type);
         }
+        let Some(next) = declarations.bodies.pop() else {
+            break;
+        };
+        body = next;
     }
     let declarations = declarations.found;
     Outline {
@@ -926,6 +936,8 @@ class C // of
         // The compiler reads its other lines.
         let checked = after.replace("#if NET", "#nullable enable\n#if NET");
         assert_eq!(changed(after, &checked), ["C"]);
+        let checked = after.replace("#if NET", "#pragma checksum \"a\"\n#if NET");
+        assert_eq!(changed(after, &checked), ["C"]);
     }
 
     /// Nothing in a string declares or closes anything, and its spaces are
@@ -942,7 +954,7 @@ class C // of
             r#"$"{{{a}}}""#,
             "$@\"{{ {a} \"\" }}  \n\"",
             r#"@$"{'\u0022'}{""}{d:h'h'}""#,
-            "\"\"\"\n } \"\" {  \n\"\"\"",
+            "\"\"\"\n } \"\" \\ {  \n\"\"\"",
             "$$\"\"\"{ {{a + \"}}\"}} {{{b}}}  \n\"\"\"",
             r#"$"{/* " } */ a}""#,
             r#"'{' + "" + '\\' + '"' + 'é'"#,
@@ -1026,6 +1038,8 @@ class C // of
     #[test]
     fn what_is_not_understood_is_of_what_it_stands_in() {
         for source in [
+            "",
+            "'\\ is no character, so far from it '",
             "class C { void A() { } ",
             "class C { void A() ) }",
             "class C { void A(] { } }",
@@ -1070,7 +1084,14 @@ class F {
     operator;
     int operator +;
     void One() { }
+    List<(int, long)> Größe(, int) { }
+    + [int a] { get { return 1; } }
+    extension field;
+    int Cut { get => 1 }
 }
+extension(1);
+union total;
+static class G { extension(List<int>) { public static void Say() { } } }
 ";
         assert_eq!(
             declared(source),
@@ -1082,8 +1103,21 @@ class F {
                 "class E 17",
                 "class F 18",
                 "method F.One() 21",
+                "method F.Größe(, int) 22",
+                "class G 29",
+                "extension G.extension(List<int>) 29",
+                "method G.extension(List<int>).Say() 29",
             ]
         );
+        // What comes before a list of types may be nothing at all.
+        for source in [
+            "class C { int > { } }",
+            "< ; class C { int > { } }",
+            "class C { # }",
+            "[assembly] class C { }",
+        ] {
+            assert_eq!(declared(source), ["class C 1"], "{source}");
+        }
     }
 
     /// `tests affected` compares these across runs: every stored C# run

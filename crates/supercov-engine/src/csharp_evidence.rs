@@ -374,11 +374,11 @@ pub(crate) struct CSharpRecorded {
 /// Says what kind each test is of: the one a category of its names, or else
 /// its project's or its directory's name.
 pub(crate) fn name_kinds(results: &mut [RawTestResult]) {
-    for result in results {
+    results.iter_mut().for_each(|result| {
         let tags = &result.provenance.tags;
         let kind = crate::test_kind::with_tags(result.test_file.as_deref(), tags);
         result.provenance.kind = kind.into();
-    }
+    });
 }
 
 impl Recorded {
@@ -632,6 +632,18 @@ mod tests {
             told(&files, 1)[2],
             "setup Tests/Group#<fixture setup> passed [1]"
         );
+        // It does some before its tests and some after them, and need have no
+        // name.
+        let unnamed = frame(b'G', &["Tests", ""], 0, 0, &[3]);
+        let files = [vec![group(&[1]), test("A", 1, &[0]), group(&[2]), unnamed]];
+        assert_eq!(
+            told(&files, 0),
+            [
+                "setup Tests/Group#<fixture setup> passed [1, 2]",
+                "test Tests/A passed 2 ms [0]",
+                "setup Tests/#<fixture setup> passed [3]",
+            ]
+        );
         // Its tests are another process's, or were never told of.
         assert_eq!(
             told(&[vec![group(&[1])]], 0),
@@ -734,5 +746,15 @@ mod tests {
         for frames in [long, no_outcome, no_time, no_end] {
             assert_eq!(told(&[frames.to_vec()], 0), [""; 0]);
         }
+        for whole in [cut, frame(b'G', &["Tests", "Group"], 1, 0, &[0])] {
+            // Without its last byte it reached nothing, and is whole.
+            for length in 0..whole.len() - 6 {
+                let mut frame = vec![whole[0]];
+                frame.extend((length as u32).to_le_bytes());
+                frame.extend(&whole[5..5 + length]);
+                assert_eq!(told(&[vec![frame]], 0), [""; 0], "{length}");
+            }
+        }
+        assert_eq!(told(&[vec![]], 0), [""; 0]);
     }
 }

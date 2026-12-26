@@ -577,10 +577,18 @@ mod tests {
             ("both/Checks.csproj", XUNIT),
             ("both/More.csproj", XUNIT),
             ("both/Both.cs", ""),
+            ("last/Checks.csproj", XUNIT),
+            ("last/Last.csproj", LIBRARY),
+            ("last/Last.cs", ""),
         ]);
         assert_eq!(
             files.sources,
-            ["both/Both.cs", "checks/Common/Clock.cs", "src/Price.cs"]
+            [
+                "both/Both.cs",
+                "checks/Common/Clock.cs",
+                "last/Last.cs",
+                "src/Price.cs"
+            ]
         );
         assert_eq!(reasons(&files), ["checks/Prices/Price.cs: test file"]);
     }
@@ -609,6 +617,7 @@ mod tests {
         );
         // No project, and so none of tests.
         assert!(!found(&[("Bowling.cs", "")]).alone);
+        assert_eq!(found(&[]), CSharpFiles::default());
     }
 
     /// What a build wrote, what NuGet unpacked and what is hidden is nobody's

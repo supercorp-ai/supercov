@@ -107,7 +107,8 @@ fn copied(root: &Path, lock: &ProjectLock, files: &CSharpFiles) -> Result<(), St
     // .NET projects keep what they build with, and some their sources, in
     // directories that are a build's output elsewhere.
     let own = files.sources.iter().chain(&files.tests);
-    let kept = own.filter_map(|file| Some(file.split_once('/')?.0));
+    let kept = own.filter_map(|file| file.split_once('/'));
+    let kept = kept.map(|(directory, _)| directory);
     let kept = kept.chain(["build", "dist"]).collect::<BTreeSet<_>>();
     let asked = Asked {
         kept: &kept.into_iter().collect::<Vec<_>>(),
@@ -121,16 +122,14 @@ fn copied(root: &Path, lock: &ProjectLock, files: &CSharpFiles) -> Result<(), St
     // keeps the time it had. What was built comes after, times and all.
     keep_times(&replaced, &workspace);
     let outputs = crate::csharp_project::outputs_of(&replaced);
-    for output in outputs.iter().map(String::as_str).chain([STATE]) {
-        let (from, to) = (replaced.join(output), workspace.join(output));
-        // One whose project has gone has no place here.
-        let parent = to.parent().filter(|parent| parent.is_dir());
-        if output == STATE || parent.is_some() {
-            // What cannot be moved is built again.
-            let _ = to.parent().map(fs::create_dir_all);
-            let _ = fs::rename(&from, &to);
-        }
-    }
+    let _ = workspace.join(STATE).parent().map(fs::create_dir_all);
+    let outputs = outputs.iter().map(String::as_str).chain([STATE]);
+    outputs.for_each(|output| {
+        // What cannot be moved is built again, and what is of a project that
+        // has gone has no directory here to be moved to.
+        let _ = fs::rename(replaced.join(output), workspace.join(output));
+    });
+    // fault-site: csharp-run.copied
     remove_scratch_tree_deferred(root, &replaced)
         .map(drop)
         .map_err(|error| error.to_string())
@@ -150,12 +149,10 @@ fn number(state: &Path) -> Result<(), String> {
     let generation = known.strip_prefix(&version).map(str::trim);
     let generation = generation.and_then(|generation| generation.parse::<u32>().ok());
     let given = fs::read_to_string(state.join("given")).unwrap_or_default();
-    let mut projects = std::collections::BTreeMap::new();
-    for line in given.lines() {
-        if let Some((size, project)) = line.split_once(' ') {
-            projects.insert(project, size.parse::<u64>().unwrap_or_default());
-        }
-    }
+    let projects = given.lines().filter_map(|line| line.split_once(' '));
+    let projects = projects.map(|(size, project)| (project, size.parse().unwrap_or_default()));
+    // The last a project was given are those it has.
+    let projects = projects.collect::<std::collections::BTreeMap<&str, u64>>();
     let live = projects
         .iter()
         .filter(|(project, _)| Path::new(project).is_file());
@@ -175,6 +172,7 @@ fn number(state: &Path) -> Result<(), String> {
     fs::create_dir_all(state).map_err(said(state))?;
     for (name, content) in [("given", ""), ("probes", "0"), ("stamp", &of(generation))] {
         let file = state.join(name);
+        // fault-site: csharp-run.number.write
         fs::write(&file, content).map_err(said(&file))?;
     }
     Ok(())
@@ -520,4 +518,89 @@ fn nothing_recorded(
         );
     }
     "no C# test recorded evidence, though the command passed: it ran none of the source files Supercov measures; no run was published".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::{RunState, RunStateStatus, write_run_state};
+    use crate::test_directory::TestDirectory;
+
+    fn directory() -> TestDirectory {
+        TestDirectory::adopt(tempfile::tempdir().unwrap().keep())
+    }
+
+    fn request(root: &Path, command: &[&str]) -> DirectCSharpRunRequest {
+        DirectCSharpRunRequest {
+            root: root.to_owned(),
+            command: command.iter().map(|word| (*word).to_owned()).collect(),
+            run_id: "2026-01-02T00-00-00-000Z".into(),
+            started_at: "2026-01-02T00:00:00Z".into(),
+            program: "supercov".into(),
+        }
+    }
+
+    #[test]
+    fn a_csharp_run_refuses_an_empty_command() {
+        let root = directory().join("never-created");
+        let error = run_direct_csharp(&request(&root, &[]), &mut Vec::new()).unwrap_err();
+        assert_eq!(error, "test command must not be empty");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_csharp_run_recovers_one_that_was_abandoned() {
+        let root = directory();
+        fs::write(root.join("Shop.cs"), "class Shop;\n").unwrap();
+        // A run whose process died before it cleaned up.
+        let abandoned = "2026-01-01T00-00-00-000Z";
+        fs::create_dir_all(root.join(".supercov/work").join(abandoned)).unwrap();
+        let state = RunState {
+            id: abandoned.into(),
+            pid: u32::MAX,
+            root: root.display().to_string(),
+            workspace: root.display().to_string(),
+            started_at: "start".into(),
+            updated_at: "update".into(),
+            status: RunStateStatus::Testing,
+            signal: None,
+            error: None,
+        };
+        write_run_state(&root, &state).unwrap();
+        let mut said = Vec::new();
+        let command = ["git", "no-such-command"];
+        let error = run_direct_csharp(&request(&root, &command), &mut said).unwrap_err();
+        assert!(
+            error.contains("exited 1 before any test reported an outcome"),
+            "{error}"
+        );
+        let said = String::from_utf8(said).unwrap();
+        assert!(
+            said.contains(&format!("recovered abandoned run(s): {abandoned}")),
+            "{said}"
+        );
+    }
+
+    /// Projects keep their numbers until most of those given are nobody's.
+    #[test]
+    fn every_project_is_numbered_again_once_most_numbers_are_nobody_s() {
+        let state = directory();
+        let read = |name: &str| fs::read_to_string(state.join(name)).unwrap();
+        let generation = || read("stamp").rsplit_once(' ').unwrap().1.to_owned();
+        number(&state).unwrap();
+        assert_eq!((read("probes"), generation()), ("0".into(), "1".into()));
+        // It grew from 5 to 10, and another project has gone.
+        let project = state.join("Shop.csproj");
+        fs::write(&project, "").unwrap();
+        let project = project.display();
+        let given = format!("5 {project}\n900 /gone.csproj\n10 {project}\n");
+        fs::write(state.join("given"), &given).unwrap();
+        fs::write(state.join("probes"), "100020").unwrap();
+        number(&state).unwrap();
+        assert_eq!((read("given"), generation()), (given, "1".into()));
+        fs::write(state.join("probes"), "100021").unwrap();
+        number(&state).unwrap();
+        assert_eq!((read("given"), generation()), (String::new(), "2".into()));
+        assert_eq!(read("probes"), "0");
+    }
 }

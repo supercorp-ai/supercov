@@ -193,22 +193,35 @@ fn a_csharp_run_whose_own_step_fails_says_so() {
     let Some(framework) = framework() else {
         return;
     };
-    let project = project("csharp-own-step", &framework, &[]);
+    let project = project(
+        "csharp-own-step",
+        &framework,
+        &[(
+            "tests/Checks/Program.cs",
+            "System.IO.File.WriteAllText(\"report.txt\", $\"{System.DateTime.Now.Ticks}\");\nreturn Shop.Price.Double(2) == 4 ? 0 : 1;\n",
+        )],
+    );
     for fault in [
         "fs.canonicalize@1",
         "fs.create_dir_all@1",
         "fs.create_dir_all#lifecycle.recover-abandoned-runs",
         "fs.read_dir#csharp-project.walk.read-dir",
+        "fs.read_dir#csharp-project.walk.read-dir@2",
+        "fs.file_type#csharp-project.walk.file-type",
         "fs.read#source-capture.capture.read",
         "fs.open#integrity.digest-paths",
         "fs.read_dir#workspace.recover-cached-workspace",
         "fs.create_dir_all#csharp-run.create-dir-all",
+        "local-listener",
         "fs.create_dir_all#csharp-tools.made-whole",
         "fs.create_dir_all#workspace.walk.create-dir-all",
         "fs.create_dir_all#csharp-run.number.create-dir-all",
+        "fs.write#csharp-run.number.write",
+        "fs.rename#csharp-run.copied",
         // What is in the copy before the command runs, and after it.
         "fs.read_dir#workspace.walk-output-files.read-dir",
         "spawn",
+        "fs.copy#workspace.bring-back.copy",
         "fs.read_dir#csharp-map.read-builds.read-dir",
         "fs.read_to_string#csharp-map.read-builds.note",
         "fs.read#csharp-map.read-builds.map",
@@ -322,6 +335,12 @@ fn a_dotnet_project_without_csharp_of_its_own_says_so() {
             "are F#'s or Visual Basic's",
         ),
         (
+            "src/Shop/Shop.vbproj",
+            "<Project />\n",
+            "are F#'s or Visual Basic's",
+        ),
+        ("src/readme.txt", "", "no C# source files were found"),
+        (
             "samples/Shop/Shop.csproj",
             "<Project />\n",
             "no C# source files were found",
@@ -370,12 +389,25 @@ fn a_dotnet_command_that_runs_no_source_publishes_nothing() {
     let project = project(
         "csharp-nothing",
         &framework,
-        &[("tests/Checks/Program.cs", "return 0;\n")],
+        &[
+            ("tests/Checks/Program.cs", "return 0;\n"),
+            ("tests/Alone/Program.cs", "return 0;\n"),
+            (
+                "tests/Alone/Alone.csproj",
+                &format!(
+                    "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>{framework}</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>\n</Project>\n"
+                ),
+            ),
+        ],
     );
     for (command, named) in [
         (
             &CHECKS[..],
             "it ran none of the source files Supercov measures; no run was published",
+        ),
+        (
+            &["--", "dotnet", "run", "--project", "tests/Alone"],
+            "the command built 1 project(s), and none has source files that Supercov measures",
         ),
         (
             &["--", "dotnet", "--version"],
@@ -420,6 +452,100 @@ fn a_csharp_run_whose_inputs_cannot_be_read_again_is_stale() {
     }
     project.edit("src/Shop/Price.cs", "n * 2", "n + n");
     assert!(read(&[]).contains("stale run"));
+}
+
+/// A file that the environment has every project import is imported still,
+/// unless it is another run's own or none, and what that run set is not ours.
+#[test]
+fn a_project_s_own_imports_stay() {
+    let Some(framework) = framework() else {
+        return;
+    };
+    let project = project(
+        "csharp-imports",
+        &framework,
+        &[
+            (
+                "tests/Checks/Program.cs",
+                "#if OWN\nreturn Shop.Price.Double(2) - 4;\n#else\nreturn 3;\n#endif\n",
+            ),
+            (
+                "own.targets",
+                "<Project>\n  <PropertyGroup><DefineConstants>$(DefineConstants);OWN</DefineConstants></PropertyGroup>\n</Project>\n",
+            ),
+        ],
+    );
+    let own = project.root.join("own.targets").display().to_string();
+    for (imported, code) in [(own.as_str(), 0), ("", 3), ("/gone/supercov.targets", 3)] {
+        let environment = [
+            ("CustomAfterMicrosoftCommonTargets", imported),
+            ("SUPERCOV_CSHARP_RUN", "/gone"),
+        ];
+        let ran = project.supercov_with(&CHECKS, &environment);
+        let said = format!("{}{}", ran.stdout(), ran.stderr());
+        assert_eq!(ran.code(), code, "{imported}: {said}");
+    }
+}
+
+/// A build that outlives its run is told so, and its projects are compiled by
+/// the SDK's own compiler.
+#[test]
+fn a_build_whose_run_is_over_is_told_so() {
+    use std::io::Read as _;
+
+    let project = Project::empty("csharp-over");
+    // One that listens where the run did, and has nothing to say.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = format!("{}:token", listener.local_addr().unwrap().port());
+    let accepted = supercov_engine::threads::spawn(move || {
+        let (mut caller, _) = listener.accept().unwrap();
+        // How many texts, and each with its length: the token and two empty.
+        caller.read_exact(&mut [0; 4 + 9 + 4 + 4]).unwrap();
+    });
+    for server in ["", "here:token", "1:token", &other] {
+        let environment = [
+            ("SUPERCOV_CSHARP_SERVER", server),
+            ("SUPERCOV_CSHARP_ROSLYN", ""),
+            ("DOTNET_HOST_PATH", ""),
+        ];
+        let ran = project.supercov_with(&["__csharp-library"], &environment);
+        let said = ran.stdout();
+        assert_eq!(ran.code(), 1, "{server}: {said}");
+        assert!(
+            said.contains("supercov : error SC0001: C# cannot be measured here: the run of Supercov that this build is a part of is over"),
+            "{server}: {said}"
+        );
+    }
+    accepted.join().unwrap();
+    project.write("map.json", "{}");
+    let map = project.root.join("map.json").display().to_string();
+    let roslyn = project.root.join("roslyn").display().to_string();
+    let compile = |host: &str| {
+        let environment = [
+            ("SUPERCOV_CSHARP_PROJECT", "Shop.csproj"),
+            ("SUPERCOV_CSHARP_SERVER", ""),
+            ("SUPERCOV_CSHARP_ROSLYN", &roslyn),
+            ("SUPERCOV_CSHARP_MAP", &map),
+            ("DOTNET_HOST_PATH", host),
+        ];
+        project.supercov_with(&["/noconfig"], &environment)
+    };
+    // Visual Studio's compiler is a program, which is not here.
+    let ran = compile("");
+    let said = ran.stdout();
+    assert_eq!(ran.code(), 1, "{said}");
+    contains_all(
+        &said,
+        &["error SC0002: the C# compiler could not be started"],
+    );
+    assert!(!project.root.join("map.json").exists());
+    #[cfg(unix)]
+    {
+        project.write("roslyn/bincore/csc.dll", "");
+        let said = compile("echo").succeeds();
+        assert!(said.starts_with("exec "), "{said}");
+        assert!(said.contains("csc.dll /noconfig"), "{said}");
+    }
 }
 
 /// Ctrl-C ends the run as the signal does, and leaves none behind.

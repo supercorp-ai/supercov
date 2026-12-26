@@ -152,7 +152,8 @@ fn configuration_of(modules: &str) -> Vec<String> {
 /// project's directory, and below it are what it was built as and for.
 fn build_of(root: &Path, file: &str) -> Option<Vec<String>> {
     let file = file.replace('\\', "/");
-    let parts = file.split('/').collect::<Vec<_>>();
+    let mut parts = file.split('/').collect::<Vec<_>>();
+    parts.pop();
     let bin = parts
         .iter()
         .rposition(|part| part.eq_ignore_ascii_case("bin"))?;
@@ -161,8 +162,7 @@ fn build_of(root: &Path, file: &str) -> Option<Vec<String>> {
     let project = [directory.as_str(), &project].into_iter();
     let project = project.filter(|part| !part.is_empty()).collect::<Vec<_>>();
     let mut build = vec![project.join("/")];
-    let (_, below) = parts[bin + 1..].split_last()?;
-    for (option, value) in ["-c", "-f", "-r"].iter().zip(below) {
+    for (option, value) in ["-c", "-f", "-r"].iter().zip(&parts[bin + 1..]) {
         build.extend([(*option).to_owned(), (*value).to_owned()]);
     }
     Some(build)
@@ -305,6 +305,16 @@ mod tests {
                 "dotnet test --no-restore -c Release -p:Version=2 tests",
                 "dotnet restore tests -p:Version=2",
             ),
+            // The first that is there is what is tested, and a build that
+            // two commands need is made once.
+            (
+                "dotnet test Shop.sln tests --no-build && dotnet test --no-build Shop.sln",
+                "dotnet build Shop.sln",
+            ),
+            (
+                "dotnet test --no-build --use-current-runtime",
+                "dotnet build --use-current-runtime",
+            ),
         ] {
             assert_eq!(builds(&root, command), [build], "{command}");
         }
@@ -330,6 +340,11 @@ mod tests {
                 "dotnet build -c Release",
             ),
             (
+                "dotnet test --test-modules **/bin/debug/*.Tests.dll",
+                "dotnet build -c debug",
+            ),
+            ("dotnet test --no-build --output normal", "dotnet build"),
+            (
                 "dotnet test --test-modules=artifacts/bin/**/*.Tests.dll --root-directory tests",
                 "dotnet build",
             ),
@@ -353,6 +368,10 @@ mod tests {
             (
                 "dotnet tests/Shop.Tests/bin/Debug/net8.0/linux-x64/Shop.Tests.dll --filter A",
                 "dotnet build tests/Shop.Tests/Shop.Tests.csproj -c Debug -f net8.0 -r linux-x64",
+            ),
+            (
+                "dotnet vstest tests/Shop.Tests/bin/Shop.Tests.exe",
+                "dotnet build tests/Shop.Tests/Shop.Tests.csproj",
             ),
         ] {
             assert_eq!(builds(&root, command), [build], "{command}");
