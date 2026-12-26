@@ -14,9 +14,13 @@ import org.gradle.api.tasks.Internal;
 import org.gradle.api.tasks.TaskAction;
 import org.gradle.api.tasks.options.Option;
 import org.gradle.process.ExecOperations;
+import org.gradle.work.DisableCachingByDefault;
 
 /** A task that runs Supercov. It has no declared output, so Gradle always runs it. */
+@DisableCachingByDefault(because = SupercovTask.NOT_KEPT)
 public abstract class SupercovTask extends DefaultTask {
+    static final String NOT_KEPT = "Supercov itself keeps what it measured";
+
     @Internal
     public abstract Property<Build> getBuild();
 
@@ -47,6 +51,7 @@ public abstract class SupercovTask extends DefaultTask {
         }).getExitValue();
     }
 
+    @DisableCachingByDefault(because = NOT_KEPT)
     public abstract static class Test extends SupercovTask {
         @Override
         void act(Supercov supercov) throws IOException, InterruptedException {
@@ -54,6 +59,7 @@ public abstract class SupercovTask extends DefaultTask {
         }
     }
 
+    @DisableCachingByDefault(because = NOT_KEPT)
     public abstract static class Changes extends SupercovTask {
         @Override
         void act(Supercov supercov) throws IOException, InterruptedException {
@@ -61,6 +67,7 @@ public abstract class SupercovTask extends DefaultTask {
         }
     }
 
+    @DisableCachingByDefault(because = NOT_KEPT)
     public abstract static class Mutants extends SupercovTask {
         @Override
         void act(Supercov supercov) throws IOException, InterruptedException {
@@ -68,6 +75,7 @@ public abstract class SupercovTask extends DefaultTask {
         }
     }
 
+    @DisableCachingByDefault(because = NOT_KEPT)
     public abstract static class Command extends SupercovTask {
         private String arguments = "--help";
 
