@@ -232,7 +232,9 @@ try {
   for (const metric of ['lines', 'branches', 'mcdcConditions']) {
     assert.equal(entry.covered[metric], entry.totals[metric], `Flow.java: ${metric}\n${report}`);
   }
-  assert.ok(entry.totals.mcdcConditions > 0, report);
+  // Counted by hand: each way a condition or a loop can go, once, the two of
+  // a compound condition too; and each part of a compound one.
+  assert.deepEqual([entry.totals.branches, entry.totals.mcdcConditions], [22, 7], report);
   // A narrowing `instanceof` cannot carry operand probes: the two say so.
   assert.equal(entry.measurementLimitations, 2, report);
   // Every construct is read for what a test would have to catch, too.
