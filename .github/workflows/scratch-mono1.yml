@@ -1,0 +1,36 @@
+name: scratch reasons of real repositories
+on:
+  push:
+    branches: [scratch/mono1]
+concurrency: { group: scratch-mono1, cancel-in-progress: true }
+permissions: { actions: read, contents: read }
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - { repo: zod, only: '^\.$' }
+          - { repo: xstate, only: 'packages/core' }
+          - { repo: kit, only: '.' }
+          - { repo: tseslint, only: 'utils' }
+          - { repo: router, only: 'router-core' }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-new, path: out, run-id: 52021588441, github-token: "${{ github.token }}" }
+      - env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", COREPACK_ENABLE_STRICT: "0", NX_DAEMON: "false", HUSKY: "0", ONLY: "${{ matrix.only }}", ROUNDS: "1" }
+        run: |
+          set +e
+          chmod +x out/new
+          npm install -g --silent corepack@latest; corepack enable
+          python3 -I st/mono.py ${{ matrix.repo }} new=$GITHUB_WORKSPACE/out/new 2>&1 | cut -c1-900
+          ls -la $RUNNER_TEMP/runs
+      - uses: actions/upload-artifact@v4
+        with: { name: "runs-${{ matrix.repo }}", path: "${{ runner.temp }}/runs", retention-days: 14, include-hidden-files: true }
