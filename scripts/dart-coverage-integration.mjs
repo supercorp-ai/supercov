@@ -75,8 +75,8 @@ const LEFT = {
 };
 // Under the tests that start a program and an isolate, which reach less.
 const PROCESSES = {
-  killed: 9,
-  left: { 'lib/greeting.dart': ['1:38 BooleanLiteral survived'], 'lib/shapes.dart': ['21:9 EqualityOperator survived', '21:13 NumberLiteral survived'] },
+  killed: 11,
+  left: { 'lib/greeting.dart': ['1:43 BooleanLiteral survived'], 'lib/shapes.dart': ['21:9 EqualityOperator survived', '21:13 NumberLiteral survived'] },
   killers: { 'lib/greeting.dart:3 ReturnValue': 'a program of the project', 'lib/shapes.dart:22 ReturnValue': 'an isolate' },
 };
 const FLUTTER_LEFT = { 'lib/counter.dart': ['36:22 NumberLiteral survived', '36:27 BooleanLiteral survived'] };
@@ -146,7 +146,7 @@ const listed = (project) => run('git', ['status', '--porcelain', '--ignored'], p
 function assertMutants(project, command, { killed, left, killers }) {
   const result = supercov(project, ['mutants', '--json', '--', ...command]);
   assert.equal(result.status, 0, `mutants: ${result.stdout}\n${result.stderr}`);
-  const ran = query(project, ['mutants', '--limit', '0']).mutants.filter((mutant) => mutant.strong);
+  const ran = query(project, ['mutants', '--limit', '0']).mutants.filter(({ strong }) => strong && strong.status !== 'no-coverage');
   const others = {};
   const caught = {};
   for (const { id, strong } of ran) {
