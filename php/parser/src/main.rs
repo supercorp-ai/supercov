@@ -60,7 +60,7 @@ fn walk(node: &Node<'_, '_>, found: &mut Vec<(&'static str, u32, u32)>) {
             let kind = match statement {
                 Statement::Expression(_) => "expression;",
                 Statement::Return(_) => "return;",
-                Statement::Echo(_) => "echo;",
+                Statement::Echo(_) | Statement::EchoTag(_) => "echo;",
                 Statement::Break(_) | Statement::Continue(_) => "break;",
                 Statement::If(_) => "if;",
                 Statement::Foreach(_) | Statement::For(_) | Statement::While(_) | Statement::DoWhile(_) => "loop;",
