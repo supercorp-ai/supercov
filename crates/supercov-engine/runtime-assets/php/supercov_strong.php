@@ -85,8 +85,71 @@ final class PHPUnit_Supercov
         self::$cold = (string) getenv(self::JOB);
         self::$driver = (string) getenv(self::DRIVER);
         if (self::$driver !== '' && !function_exists('__phpunit_run_isolated_test')) {
+            $alone = self::alone(self::$arguments);
+            if ($alone !== null) {
+                self::become($alone);
+            }
             self::lookOut();
         }
+    }
+
+    /**
+     * The command line that runs in one process the tests that this one,
+     * ParaTest's or Pest's with `--parallel`, would share out over several.
+     *
+     * @return string[]|null
+     */
+    private static function alone(array $arguments): ?array
+    {
+        $script = (string) array_shift($arguments);
+        $program = basename($script);
+        $valued = ['--processes', '--max-processes', '--max-batch-size', '--passthru-php', '--passthru', '--runner', '--tmp-dir', '--shard-test-distribution', '--shard-test-distribution-seed', '-m'];
+        $others = ['--functional', '--no-test-tokens', '--verbose', '-v', '-f'];
+        if (strncmp($program, 'paratest', 8) === 0) {
+            $beside = dirname($script) . '/phpunit';
+            $script = is_file($beside) ? $beside : dirname((string) realpath($script), 4) . '/phpunit/phpunit/phpunit';
+            $valued[] = '-p';
+            $valued[] = '--shard';
+        } elseif ($program === 'pest' && array_intersect(['--parallel', '-p'], $arguments) !== []) {
+            array_push($others, '--parallel', '-p');
+        } else {
+            return null;
+        }
+        $kept = [$script];
+        while ($arguments !== []) {
+            $argument = array_shift($arguments);
+            $name = explode('=', $argument)[0];
+            if (in_array($argument, $valued, true)) {
+                array_shift($arguments);
+            } elseif (!in_array($name, $valued, true) && !in_array($argument, $others, true) && !preg_match('/^-[pm]\\d+$/', $argument)) {
+                $kept[] = $argument;
+            }
+        }
+        return $kept;
+    }
+
+    /** Has that command line run in the place of this one. */
+    private static function become(array $arguments): void
+    {
+        $command = self::command($arguments);
+        if (self::forks()) {
+            pcntl_exec($command[0], array_slice($command, 1));
+        }
+        exit(proc_close(self::open($command, STDIN)));
+    }
+
+    /**
+     * Starts a command that writes where this process does.
+     *
+     * @param resource|string[] $input
+     * @return resource|false
+     */
+    private static function open(array $command, $input)
+    {
+        if (PHP_VERSION_ID < 70400) {
+            $command = 'exec ' . implode(' ', array_map('escapeshellarg', $command));
+        }
+        return proc_open($command, [$input, STDOUT, STDERR], $pipes, self::$directory, getenv());
     }
 
     /** What a loop calls that has no turns left. */
@@ -334,7 +397,7 @@ final class PHPUnit_Supercov
     {
         chdir(self::$directory);
         self::write($job);
-        $command = self::command();
+        $command = self::command(self::$arguments);
         pcntl_exec(array_shift($command), $command);
         self::vanish();
     }
@@ -344,11 +407,7 @@ final class PHPUnit_Supercov
     {
         self::write($job);
         $null = ['file', DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null', 'r'];
-        $command = self::command();
-        if (PHP_VERSION_ID < 70400) {
-            $command = 'exec ' . implode(' ', array_map('escapeshellarg', $command));
-        }
-        $process = proc_open($command, [$null, STDOUT, STDERR], $pipes, self::$directory, getenv());
+        $process = self::open(self::command(self::$arguments), $null);
         self::write(null);
         if ($process === false) {
             return 'it did not start';
@@ -391,7 +450,7 @@ final class PHPUnit_Supercov
     }
 
     /** @return string[] */
-    private static function command(): array
+    private static function command(array $arguments): array
     {
         $command = [PHP_BINARY];
         // What `php -d` was given is not among the arguments.
@@ -401,7 +460,7 @@ final class PHPUnit_Supercov
                 array_push($command, '-d', "{$name}={$value}");
             }
         }
-        return array_merge($command, self::$arguments);
+        return array_merge($command, $arguments);
     }
 
     /** What a job's own log says of it. */

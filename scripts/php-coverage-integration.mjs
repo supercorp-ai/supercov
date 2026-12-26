@@ -9,7 +9,8 @@
 // and each line has to name the tests that ran it. Then, with one of the
 // runners: processes that a test starts, isolates or forks, tests that fail,
 // are skipped or end their process, a child that is killed, what the command
-// writes, and which tests a change affects.
+// writes, and which tests a change affects. Each runner tests the fixture's
+// mutants too, each of which has one known verdict (VERDICTS below).
 import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -79,6 +80,38 @@ const GAPS = {
   'src/functions.php': ['10 branch false'],
 };
 
+// What becomes of the fixture's 66 mutants under those tests, whichever
+// runner runs them: those named here, and all others are killed.
+const VERDICTS = {
+  'no-coverage': [
+    'src/Shapes.php:29:13-29:31:ReturnRemoval:removed',
+    'src/Shapes.php:47:17-47:31:ReturnRemoval:removed',
+    'src/Shapes.php:64:13-64:26:MinusEqual:+=',
+    'src/Shapes.php:64:13-64:26:Assignment:=',
+    'src/Shapes.php:64:23-64:26:DecrementInteger:99',
+    'src/Shapes.php:64:23-64:26:IncrementInteger:101',
+  ],
+  timeout: [
+    'src/Shapes.php:63:16-63:28:GreaterThanNegotiation:<=',
+    'src/Shapes.php:67:13-67:21:Increment:--',
+    'src/Shapes.php:68:18-68:28:LessThanNegotiation:>=',
+  ],
+  survived: [
+    'src/Shapes.php:33:20-33:26:GreaterThan:>=',
+    'src/Shapes.php:44:13-44:28:SharedCaseRemoval:removed',
+    'src/Shapes.php:63:16-63:28:While_:false',
+    'src/Shapes.php:63:16-63:28:GreaterThan:>=',
+    'src/Shapes.php:68:18-68:28:DoWhile:false',
+    'src/Shapes.php:68:18-68:28:LessThan:<=',
+    'src/Shapes.php:75:9-75:48:AssignCoalesce:=',
+    'src/Shapes.php:77:41-77:42:DecrementInteger:-1',
+    'src/Shapes.php:77:41-77:42:IncrementInteger:1',
+    'src/Shapes.php:86:11-88:10:CatchBlockRemoval:removed',
+    'src/Shapes.php:88:11-90:10:Finally_:removed',
+    "src/Shapes.php:88:11-90:10:UnwrapFinally:$done = $done ?? 'thrown';",
+  ],
+};
+
 function run(program, args, cwd, env = environment) {
   const result = spawnSync(program, args, { cwd, encoding: 'utf8', env });
   assert.equal(result.error, undefined, `${program} did not start: ${result.error}`);
@@ -145,6 +178,18 @@ function assertFixture(project, { runner = 'phpunit' }) {
   assert.match(supercov(project, ['runs', 'latest', 'runners']).stdout, new RegExp(`^${runner}\\s+10 test\\(s\\)`, 'u'));
 }
 
+/** The mutants of the last run, tested with the command that made it. */
+function assertMutants(project, name) {
+  const pass = supercov(project, ['runs', 'latest', 'mutants', 'test']);
+  assert.equal(pass.status, 0, `${name}\n${pass.stdout}\n${pass.stderr}`);
+  const { mutants } = query(project, ['mutants', '--limit', '0']);
+  const verdicts = { 'no-coverage': [], timeout: [], survived: [], killed: [] };
+  for (const { id, status, strong } of mutants) (verdicts[strong?.status ?? status] ??= []).push(id);
+  const { killed, ...others } = verdicts;
+  assert.deepEqual(others, VERDICTS, `${name}\n${pass.stderr}`);
+  assert.equal(killed.length, 45, name);
+}
+
 try {
   assert.ok(RUNNERS.some(({ runner }) => !runner), `no PHPUnit for PHP ${version}`);
   const projects = RUNNERS.map((runner) => {
@@ -156,6 +201,8 @@ try {
     assert.match(told.stderr, /\[supercov\] PHP coverage: 10 test\(s\) across 2 source file\(s\)/u, `${name}\n${told.stderr}`);
     assertFixture(project, runner);
     console.log(`[php-coverage] ${name}: each of its 10 tests is told apart, with exact totals`);
+    assertMutants(project, name);
+    console.log(`[php-coverage] ${name}: each of its 66 mutants has the verdict it should`);
     return project;
   });
 
