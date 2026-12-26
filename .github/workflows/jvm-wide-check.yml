@@ -1,0 +1,88 @@
+name: JVM wide check
+# Temporary: compiles many public projects as Supercov instruments them.
+on:
+  push:
+    branches: [claude/jvm-wide-check]
+permissions:
+  contents: read
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      names: ${{ steps.plan.outputs.names }}
+      tools: ${{ steps.plan.outputs.tools }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: plan
+        run: |
+          echo "names=$(node -e 'const want=require("fs").readFileSync("wide/only","utf8").split(/\s+/).filter(Boolean);console.log(JSON.stringify(require("./wide/projects.json").map(p=>p.name).filter(n=>!want.length||want.includes(n))))')" >> "$GITHUB_OUTPUT"
+          echo "tools=$(cat wide/tools)" >> "$GITHUB_OUTPUT"
+  build:
+    needs: plan
+    if: ${{ contains(needs.plan.outputs.tools, 'branch') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mutation-jvm-supercov
+      - run: cargo build --release --bin supercov
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supercov-bin
+          path: target/release/supercov
+  project:
+    name: ${{ matrix.name }}
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.build.result != 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        name: ${{ fromJSON(needs.plan.outputs.names) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: |
+            11
+            17
+            21
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: jvm-wide-${{ matrix.name }}-${{ hashFiles('wide/projects.json') }}
+          restore-keys: jvm-wide-${{ matrix.name }}-
+      - if: ${{ contains(needs.plan.outputs.tools, 'branch') }}
+        uses: actions/download-artifact@v4
+        with:
+          name: supercov-bin
+          path: bin
+      - name: Compile as instrumented
+        env:
+          WANTED: ${{ needs.plan.outputs.tools }}
+        run: |
+          TOOLS=""
+          case " $WANTED " in *" released "*) npm install -g supercov@5.2.14 > /dev/null && TOOLS="$TOOLS released=$(command -v supercov)";; esac
+          case " $WANTED " in *" branch "*) chmod +x bin/supercov && TOOLS="$TOOLS branch=$PWD/bin/supercov";; esac
+          export TOOLS
+          wide/check.sh "${{ matrix.name }}"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: wide-${{ matrix.name }}
+          path: out
