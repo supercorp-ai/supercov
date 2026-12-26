@@ -7,7 +7,7 @@ import { notNow } from "../../scripts/publish-jvm-plugins.mjs";
 
 const repository = resolve(import.meta.dirname, "../..");
 const read = (path) => readFileSync(resolve(repository, path), "utf8");
-const { version } = JSON.parse(read("package.json"));
+const { version, license } = JSON.parse(read("package.json"));
 const platforms = JSON.parse(read("npm/native-targets.json")).targets.map((target) => target.package.replace("@supercov/cli-", ""));
 
 const release = (over = {}) => ({
@@ -27,6 +27,11 @@ test("archives of another version, or fewer than the platforms, make no plugin",
 
 test("the Maven plugin has the version of the release", () => {
   assert.equal(/^ {2}<version>(.*)<\/version>$/mu.exec(read("packaging/jvm/maven-plugin/pom.xml"))[1], version);
+});
+
+test("both plugins name the repository's licence", () => {
+  assert.match(read("packaging/jvm/maven-plugin/pom.xml"), new RegExp(`<license>\\s*<name>${license}</name>`, "u"));
+  assert.match(read("packaging/jvm/gradle-plugin/build.gradle.kts"), new RegExp(`license \\{\\s*name = "${license}"`, "u"));
 });
 
 const metadata = (published, versions) =>

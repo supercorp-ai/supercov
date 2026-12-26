@@ -35,8 +35,16 @@ tasks.processResources {
     doFirst { require(file("../build/release.properties").isFile) { "Run `node scripts/jvm-release.mjs` first: it writes the digests of the release this plugin downloads." } }
 }
 
-// As every package of Supercov's does.
+// The licence is in every package of Supercov's, and named in its description.
 tasks.jar { metaInf { from("../../../LICENSE") } }
+publishing.publications.withType<MavenPublication>().configureEach {
+    pom.licenses {
+        license {
+            name = "MIT"
+            url = "https://opensource.org/license/mit"
+        }
+    }
+}
 
 tasks.javadoc { (options as StandardJavadocDocletOptions).addBooleanOption("Xdoclint:all,-missing", true) }
 
