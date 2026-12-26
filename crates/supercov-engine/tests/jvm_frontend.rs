@@ -634,6 +634,14 @@ public final class SupercovConfig {{
         supercov_engine::coverage_report::analyze_coverage_results(&run.request).expect("report");
     let summary = &report.filters.passed.summary;
     assert_eq!(summary.conditions, 2, "one decision of two conditions");
+    // `if (a > 10 && loud)` went both ways, and `if (a == 0)` only when `a`
+    // was: four outcomes, each counted once.
+    assert_eq!(
+        (summary.branches.covered, summary.branches.total),
+        (3, 4),
+        "{:?}",
+        report.view.branches
+    );
     assert!(summary.lines.covered > 0);
     // `size` returns "small" only for a value neither test passes, so a report
     // claiming everything covered would be the wrong answer.
