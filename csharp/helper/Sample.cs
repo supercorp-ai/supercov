@@ -46,9 +46,13 @@ static class Sample
         File.WriteAllText(Path.Combine(directory, "Warm.cs"), Text);
         var framework = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
         var references = Directory.GetFiles(framework, "System*.dll").Append(Path.Combine(framework, "netstandard.dll")).Where(Managed).Select(f => $"/reference:{f}");
-        File.WriteAllLines(Path.Combine(directory, "Warm.rsp"), ["/nologo", "/target:library", "/langversion:latest", "/nullable:enable", "/debug:portable", $"/out:{directory}/Warm.dll", .. references, "Warm.cs"]);
+        // The generators that come with .NET run in nearly every project.
+        var packs = Path.GetFullPath(Path.Combine(framework, "..", "..", "..", "packs", "Microsoft.NETCore.App.Ref"));
+        var pack = Directory.Exists(packs) ? Directory.GetDirectories(packs).LastOrDefault(d => Path.GetFileName(d).StartsWith(Environment.Version.Major + ".")) : null;
+        var generators = pack == null ? [] : Directory.GetFiles(Path.Combine(pack, "analyzers", "dotnet", "cs"), "*.dll").Select(f => $"/analyzer:{f}");
+        File.WriteAllLines(Path.Combine(directory, "Warm.rsp"), ["/nologo", "/target:library", "/langversion:latest", "/nullable:enable", "/debug:portable", $"/out:{directory}/Warm.dll", .. references, .. generators, "Warm.cs"]);
         File.WriteAllLines(Path.Combine(directory, "Warm.target"), [$"{directory}/Warm.dll", directory, "Warm", ""]);
-        for (var i = 0; i < 2; i++) compile(["coverage", Path.Combine(directory, "Warm"), runtime, Path.Combine(directory, "out")]);
+        for (var i = 0; i < 2; i++) compile(["coverage", Path.Combine(directory, "Warm"), runtime, Path.Combine(directory, "out"), "instead"]);
     }
 
     static bool Managed(string file)

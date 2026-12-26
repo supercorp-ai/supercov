@@ -11,8 +11,8 @@ using Microsoft.CodeAnalysis.Text;
 namespace Supercov.Helper;
 
 /// <summary>
-/// helper coverage|mutate &lt;captured compile without extension&gt; &lt;Supercov.Runtime.dll&gt; &lt;output directory&gt; [first number]
-/// Compiles a project again with exactly the options its own build used, from rewritten sources.
+/// helper coverage|mutate|plain &lt;captured compile without extension&gt; &lt;Supercov.Runtime.dll&gt; &lt;output directory&gt; [first number|instead]
+/// Compiles a project with exactly the options its own build uses, from rewritten sources: again, or instead of the build's own compile.
 /// </summary>
 static class Program
 {
@@ -79,7 +79,8 @@ static class Program
     static int Once(string[] argv)
     {
         var (mode, captured, runtime, output) = (argv[0], argv[1], argv[2], argv[3]);
-        var first = argv.Length > 4 ? int.Parse(argv[4]) : 1;
+        var instead = argv.Length > 4 && argv[4] == "instead";
+        var first = argv.Length > 4 && !instead ? int.Parse(argv[4]) : 1;
         Directory.CreateDirectory(output);
         var facts = File.ReadAllLines(captured + ".target");
         var (target, directory) = (facts[0], facts[1]);
@@ -88,7 +89,7 @@ static class Program
         parse = parsed.ParseOptions;
 
         var sources = parsed.SourceFiles.Select(f => f.Path).ToList();
-        if (Directory.Exists(captured + ".generated")) sources.AddRange(Directory.GetFiles(captured + ".generated", "*.cs", SearchOption.AllDirectories));
+        if (!instead && Directory.Exists(captured + ".generated")) sources.AddRange(Directory.GetFiles(captured + ".generated", "*.cs", SearchOption.AllDirectories));
         var trees = new SyntaxTree[sources.Count];
         Parallel.For(0, sources.Count, i =>
         {
@@ -98,27 +99,39 @@ static class Program
         Trees.AddRange(trees);
         Files.AddRange(sources);
         var references = parsed.MetadataReferences.Select(r => (MetadataReference)MetadataReference.CreateFromFile(Path.Combine(directory, r.Reference), r.Properties)).ToList();
-        references.Add(MetadataReference.CreateFromFile(runtime));
+        if (mode != "plain") references.Add(MetadataReference.CreateFromFile(runtime));
         var suppressed = parsed.CompilationOptions.SpecificDiagnosticOptions.Where(o => o.Value == ReportDiagnostic.Suppress).ToDictionary(o => o.Key, o => o.Value);
         var options = parsed.CompilationOptions
             .WithGeneralDiagnosticOption(ReportDiagnostic.Default).WithSpecificDiagnosticOptions(suppressed).WithWarningLevel(0)
-            .WithStrongNameProvider(new DesktopStrongNameProvider(parsed.KeyFileSearchPaths));
+            .WithStrongNameProvider(new DesktopStrongNameProvider(parsed.KeyFileSearchPaths))
+            .WithSourceReferenceResolver(new SourceFileResolver([], directory, parsed.PathMap));
         var name = parsed.CompilationName ?? Path.GetFileNameWithoutExtension(parsed.OutputFileName!);
         original = CSharpCompilation.Create(name, trees, references, options);
         Phase("read and parse");
+        if (instead)
+        {
+            original = Generators.Run(parsed, directory, original);
+            Trees.AddRange(original.SyntaxTrees.Skip(sources.Count));
+            Files.AddRange(Trees.Skip(sources.Count).Select(t => t.FilePath));
+            Phase("generators");
+        }
 
         // Files the build wrote itself (assembly attributes, generated code) are compiled as they are.
-        var own = Enumerable.Range(0, Files.Count).Where(i => !IsGenerated(Files[i], Trees[i])).ToList();
+        var own = Enumerable.Range(0, sources.Count).Where(i => !IsGenerated(Files[i], Trees[i])).ToList();
         var emit = parsed.EmitOptions.WithDebugInformationFormat(parsed.EmitOptions.DebugInformationFormat == DebugInformationFormat.Embedded ? DebugInformationFormat.Embedded : DebugInformationFormat.PortablePdb);
-        var file = Path.Combine(output, Path.GetFileName(target));
+        var file = instead ? Path.Combine(parsed.OutputDirectory, parsed.OutputFileName!) : Path.Combine(output, Path.GetFileName(target));
         write = final =>
         {
-            using var pe = File.Create(file);
-            using var pdb = File.Create(Path.ChangeExtension(file, ".pdb"));
+            Stream? Create(string? path) { if (path == null) return null; Directory.CreateDirectory(Path.GetDirectoryName(path)!); return File.Create(path); }
+            using var pe = Create(file)!;
+            using var pdb = emit.DebugInformationFormat == DebugInformationFormat.Embedded ? null : Create(instead && parsed.PdbPath != null ? parsed.PdbPath : Path.ChangeExtension(file, ".pdb"));
             using var win32 = final.CreateDefaultWin32Resources(true, parsed.NoWin32Manifest, null, null);
-            return final.Emit(pe, emit.DebugInformationFormat == DebugInformationFormat.Embedded ? null : pdb, null, win32, parsed.ManifestResources, emit);
+            // What the build expects from its compiler: also the assembly other projects are compiled against, and the documentation.
+            using var reference = instead ? Create(parsed.OutputRefFilePath) : null;
+            using var docs = instead ? Create(parsed.DocumentationPath) : null;
+            return final.Emit(pe, pdb, docs, win32, parsed.ManifestResources, emit, metadataPEStream: reference);
         };
-        var (result, map) = mode == "coverage" ? Cover(own, first) : Switch(own, first);
+        var (result, map) = mode switch { "coverage" => Cover(own, first), "plain" => (write(original), new object()), _ => Switch(own, first) };
         var left = result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Take(20).Select(d => d.ToString()).ToArray();
         foreach (var d in left) Console.Error.WriteLine(d);
         Phases.Add(("total", Math.Round(Clock.Elapsed.TotalSeconds - started, 3)));

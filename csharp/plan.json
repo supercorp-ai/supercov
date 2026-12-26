@@ -1,32 +1,14 @@
 {
- "baselines": [],
- "prototypes": [
-  {
-   "project": "guardclauses",
-   "script": "final.py",
-   "steps": "coverage",
-   "tag": "final-coverage"
-  },
-  {
-   "project": "fluentvalidation",
-   "script": "final.py",
-   "steps": "coverage",
-   "tag": "final-coverage"
-  },
-  {
-   "project": "fluentvalidation",
-   "script": "truth.py",
-   "tag": "truth"
-  },
-  {
-   "project": "serilog",
-   "script": "truth.py",
-   "tag": "truth"
-  },
-  {
-   "project": "mediatr",
-   "script": "truth.py",
-   "tag": "truth"
-  }
- ]
+  "baselines": [],
+  "prototypes": [
+    {"project": "guardclauses", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
+    {"project": "fluentvalidation", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
+    {"project": "mediatr", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
+    {"project": "serilog", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
+    {"project": "polly", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
+    {"project": "guardclauses", "steps": "coverage mutate"},
+    {"project": "polly", "steps": "coverage mutate"},
+    {"project": "serilog", "steps": "coverage mutate"},
+    {"project": "mediatr", "steps": "coverage mutate"}
+  ]
 }

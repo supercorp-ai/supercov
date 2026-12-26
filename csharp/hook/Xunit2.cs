@@ -69,7 +69,12 @@ namespace SupercovHook
 
         public bool QueueMessage(IMessageSinkMessage message)
         {
-            if (message is ITestStarting) Supercov.S.Begin(true);
+            var starting = message as ITestStarting;
+            if (starting != null)
+            {
+                Supercov.S.Begin(true);
+                if (each != null) each(new[] { starting.TestClass.Class.Name, starting.TestMethod == null ? "" : starting.TestMethod.Method.Name, starting.Test.DisplayName, "start", "" });
+            }
             var more = inner.QueueMessage(message);
             var finished = message as ITestFinished;
             if (finished != null)
@@ -82,7 +87,7 @@ namespace SupercovHook
                 if (each != null && !each(new[] { finished.TestClass.Class.Name, method == null ? "" : method.Method.Name, finished.Test.DisplayName, ok ? "1" : "0", why ?? "" })) stopped = true;
             }
             var failure = message as ITestFailed;
-            if (failure != null) lock (failed) failed[failure.Test] = string.Join(" ", failure.ExceptionTypes ?? new string[0]) + ": " + string.Join(" ", failure.Messages ?? new string[0]);
+            if (failure != null) lock (failed) failed[failure.Test] = string.Join(" ", failure.ExceptionTypes ?? new string[0]) + ": " + string.Join(" ", failure.Messages ?? new string[0]) + " " + (failure.StackTraces == null || failure.StackTraces.Length == 0 || failure.StackTraces[0] == null ? "" : string.Join(" ", failure.StackTraces[0].Split('\n').Take(3).Select(l => l.Trim())));
             // A failure outside the tests (a fixture, a class that cannot be cleaned up) fails the run as well.
             if (each != null && (message is ITestAssemblyCleanupFailure || message is ITestCollectionCleanupFailure || message is ITestClassCleanupFailure || message is ITestCaseCleanupFailure || message is ITestMethodCleanupFailure || message is ITestCleanupFailure || message is IErrorMessage))
                 if (!each(new[] { "", "", "cleanup", "0", message.GetType().Name })) stopped = true;

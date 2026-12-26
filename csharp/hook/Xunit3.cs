@@ -74,8 +74,10 @@ namespace SupercovHook
             var starting = message as ITestStarting;
             if (starting != null)
             {
-                lock (names) names[starting.TestUniqueID] = starting.TestDisplayName;
+                string[] whose;
+                lock (names) { names[starting.TestUniqueID] = starting.TestDisplayName; cases.TryGetValue(starting.TestCaseUniqueID, out whose); }
                 Supercov.S.Begin(false);
+                if (each != null) each(new[] { whose == null ? "" : whose[0], whose == null ? "" : whose[1], starting.TestDisplayName, "start", "" });
             }
             var one = message as ITestCaseStarting;
             if (one != null) lock (names) cases[one.TestCaseUniqueID] = new[] { one.TestClassName ?? "", one.TestMethodName ?? "" };
@@ -96,7 +98,7 @@ namespace SupercovHook
                 if (each != null && !each(new[] { owner[0], owner[1], name ?? "", why == null ? "1" : "0", why ?? "" })) stopped = true;
             }
             var failure = message as ITestFailed;
-            if (failure != null) lock (names) failed[failure.TestUniqueID] = string.Join(" ", failure.ExceptionTypes ?? new string[0]) + ": " + string.Join(" ", failure.Messages ?? new string[0]);
+            if (failure != null) lock (names) failed[failure.TestUniqueID] = string.Join(" ", failure.ExceptionTypes ?? new string[0]) + ": " + string.Join(" ", failure.Messages ?? new string[0]) + " " + (failure.StackTraces == null || failure.StackTraces.Length == 0 || failure.StackTraces[0] == null ? "" : string.Join(" ", failure.StackTraces[0].Split('\n').Take(3).Select(l => l.Trim())));
             if (each != null && (message is ITestAssemblyCleanupFailure || message is ITestCollectionCleanupFailure || message is ITestClassCleanupFailure || message is ITestCaseCleanupFailure || message is ITestMethodCleanupFailure || message is ITestCleanupFailure || message is IErrorMessage))
                 if (!each(new[] { "", "", "cleanup", "0", message.GetType().Name })) stopped = true;
             return more && !stopped;

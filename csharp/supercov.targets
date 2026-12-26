@@ -5,6 +5,12 @@
     <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
     <CompilerGeneratedFilesOutputPath>$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework).generated</CompilerGeneratedFilesOutputPath>
   </PropertyGroup>
+  <!-- The rewriter compiles the library in the compiler's place, and with SupercovAll every other project of the build too. -->
+  <PropertyGroup Condition="'$(SupercovMode)' != ''">
+    <SupercovRole Condition="'$(MSBuildProjectFullPath)' == '$(SupercovSource)'">$(SupercovMode)</SupercovRole>
+    <SupercovRole Condition="'$(SupercovRole)' == '' and '$(SupercovAll)' == 'true' and '$(MSBuildProjectExtension)' == '.csproj'">plain</SupercovRole>
+    <SkipCompilerExecution Condition="'$(SupercovRole)' != ''">true</SkipCompilerExecution>
+  </PropertyGroup>
   <!-- The generated files are written inside the project's reach only through the property above. -->
   <PropertyGroup Condition="'$(MSBuildProjectFullPath)' == '$(SupercovTests)'">
     <SupercovIsTest>true</SupercovIsTest>
@@ -34,11 +40,7 @@
     <WriteLinesToFile File="$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework).rsp" Lines="@(CscCommandLineArgs)" Overwrite="true" Condition="'@(CscCommandLineArgs)' != ''" />
     <WriteLinesToFile File="$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework).target" Lines="$(TargetPath);$(MSBuildProjectDirectory);$(AssemblyName);$(RoslynTargetsPath)" Overwrite="true" />
   </Target>
-  <!-- One command for everything: the rewritten library takes the place of the one just compiled, and the build copies it on. -->
-  <Target Name="SupercovRewrite" AfterTargets="SupercovCapture" Condition="'$(SupercovMode)' != '' and '$(MSBuildProjectFullPath)' == '$(SupercovSource)' and '@(CscCommandLineArgs)' != ''">
-    <Exec Condition="'$(SupercovServer)' != ''" Command="bash &quot;$(SupercovTools)/ask.sh&quot; &quot;$(SupercovServer)&quot; $(SupercovMode) &quot;$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework)&quot; &quot;$(SupercovTools)/Supercov.Runtime.dll&quot; &quot;$(SupercovOut)/$(SupercovMode).$(TargetFramework)&quot;" />
-    <Exec Condition="'$(SupercovServer)' == ''" Command="dotnet exec &quot;$(SupercovTools)/helper/supercov-csharp.dll&quot; $(SupercovMode) &quot;$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework)&quot; &quot;$(SupercovTools)/Supercov.Runtime.dll&quot; &quot;$(SupercovOut)/$(SupercovMode).$(TargetFramework)&quot;" />
-    <Copy SourceFiles="$(SupercovOut)/$(SupercovMode).$(TargetFramework)/$(AssemblyName).dll" DestinationFiles="@(IntermediateAssembly->'%(FullPath)')" />
-    <Copy SourceFiles="$(SupercovOut)/$(SupercovMode).$(TargetFramework)/$(AssemblyName).pdb" DestinationFiles="@(_DebugSymbolsIntermediatePath->'%(FullPath)')" Condition="'@(_DebugSymbolsIntermediatePath)' != ''" />
+  <Target Name="SupercovRewrite" AfterTargets="SupercovCapture" Condition="'$(SupercovRole)' != '' and '@(CscCommandLineArgs)' != ''">
+    <Exec Command="bash &quot;$(SupercovTools)/ask.sh&quot; &quot;$(SupercovServer)&quot; $(SupercovRole) &quot;$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework)&quot; &quot;$(SupercovTools)/Supercov.Runtime.dll&quot; &quot;$(SupercovOut)/$(SupercovRole).$(MSBuildProjectName).$(TargetFramework)&quot; instead" />
   </Target>
 </Project>

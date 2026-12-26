@@ -175,7 +175,7 @@ class Prototype:
         env = {**os.environ, "SUPERCOV_PROBES": str(self.map["map"]["next"]), "DOTNET_TieredPGO": "0", "DOTNET_gcServer": "0", "DOTNET_GCHeapHardLimit": hex(1 << 31)}
         return Worker(["dotnet", "exec", "--depsfile", str(deps), "--runtimeconfig", str(config), str(self.tests.parent / "supercov-worker.dll"), str(self.tests), self.assembly], self.tests.parent, env, self.logs)
 
-    def mutate(self, workers=None, label="mutate", confirm=True):
+    def mutate(self, workers=None, label="mutate"):
         workers = workers or os.cpu_count()
         whole = time.monotonic()
         self.map = json.loads((self.out / "mutate" / "map.json").read_text())
@@ -248,18 +248,26 @@ class Prototype:
                     near = [i for _, i in sorted((abs(at - line), i) for at, i in killers[file])][:12]
                 first = [i for i in dict.fromkeys(near) if i in reach[k]][:3]
                 chosen = first + sorted(reach[k] - set(first), key=lambda i: seconds[i])
-                ask = {"do": "run", "mutant": k, "cases": chosen, "turns": 100 * max(turns[i] for i in chosen) + 1_000_000, "confirm": confirm, "known": known,
+                ask = {"do": "run", "mutant": k, "cases": chosen, "turns": 100 * max(turns[i] for i in chosen) + 1_000_000, "known": known,
                        "fresh": bool(mutants[k][9]) or k in outside or os.environ.get("SUPERCOV_WARM") == "0"}
-                limit = 6 * sum(seconds[i] for i in chosen) + 15
-                for attempt in range(4):
+                # The worker limits each test; this is for what hangs outside them.
+                limit = 12 * sum(seconds[i] for i in chosen) + 60
+                began, lost = time.monotonic(), []
+                for attempt in range(6):
                     if process is None:
-                        process = self.worker()
-                        process.ask({"do": "cases", "file": str(cases_file)}, 60)
+                        process, used = self.worker(), False
+                        process.ask({"do": "cases", "file": str(cases_file), "seconds": seconds}, 60)
                     answer = process.ask(ask, limit)
                     if "mutant" not in answer:
                         process.stop()
                         process = None
+                        lost.append({"hang": bool(answer.get("timeout")), "stage": answer.get("stage"), "test": answer.get("test"), "used": used})
+                        # Something an earlier mutant left behind can hang or end a process too: a new one decides.
+                        if used:
+                            ask["fresh"] = True
+                            continue
                         break
+                    used = True
                     if answer["memory"] > 1.5e9:
                         process.stop()
                         process = None
@@ -267,7 +275,7 @@ class Prototype:
                         break
                     ask["known"] = ask["known"] + [answer["killer"]]
                 answer["status"] = ("Timeout" if answer.get("timeout") or answer.get("spent") else "Crash" if "mutant" not in answer else "Killed" if answer["killer"] or answer["error"] else "Survived")
-                answer["candidates"] = len(chosen)
+                answer.update(candidates=len(chosen), took=round(time.monotonic() - began, 3), **({"lost": lost} if lost else {}))
                 with lock:
                     results[k] = answer
                     if answer.get("killer") and answer["status"] == "Killed":
@@ -288,13 +296,12 @@ class Prototype:
         for k, r in results.items():
             if r.get("error") or r["status"] == "Crash":
                 print("  ", k, mutants[k][6:8], r["status"], (r.get("error") or r.get("stderr") or "")[:600], flush=True)
-        ran = [r for r in results.values() if "seconds" in r]
-        if ran:
-            for where in ("warm", "fresh"):
-                for status in ("Killed", "Survived", "Timeout"):
-                    group = [r for r in ran if r["where"] == where and r["status"] == status]
-                    if group:
-                        print(f"  {status} in a {where} copy: {len(group)}, {sum(r['total'] for r in group) / len(group):.3f} s each, {sum(r['ran'] for r in group) / len(group):.0f} tests of {sum(r['candidates'] for r in group) / len(group):.0f}", flush=True)
+        tried = [r for r in results.values() if "took" in r]
+        print("  confirmed by:", dict(Counter((r.get("where"), r.get("confirmed")) for r in tried if r.get("killer"))), flush=True)
+        print("  first in a warm copy, then in a fresh one:", dict(Counter((r.get("warm"), r["status"]) for r in tried if r.get("where") == "fresh")), flush=True)
+        print("  processes lost:", dict(Counter(("hang" if x["hang"] else "crash", x["stage"], "used" if x["used"] else "new", r["status"]) for r in tried for x in r.get("lost", []))), flush=True)
+        for (where, status), group in sorted(defaultdict(list, {key: [r for r in tried if (r.get("where"), r["status"]) == key] for key in {(r.get("where"), r["status"]) for r in tried}}).items(), key=str):
+            print(f"  {status}, decided in {where}: {len(group)}, {sum(r['took'] for r in group):.0f} s of worker time, {sum(r['took'] for r in group) / len(group):.3f} s each, {sum(r['candidates'] for r in group) / len(group):.0f} tests", flush=True)
         (self.out / f"verdicts-{label}.json").write_text(json.dumps({"map": self.map, "results": results, "counts": counts, "cases": len(cases), "names": [c[1:] for c in cases], "seconds": seconds}))
         return results
 

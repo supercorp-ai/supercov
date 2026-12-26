@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The prototype against the other tools on one machine.
 
-  final.py <project> <out> coverage              plain, coverlet, dotnet-coverage and ours in turns; again after an edit
+  final.py <project> <out> coverage [rounds]     plain, coverlet, dotnet-coverage and ours in turns, in three situations
   final.py <project> <out> mutation [options]    ours and Stryker.NET from the same built state
 """
 import json
@@ -35,14 +35,16 @@ def clone(label):
 
 def test(extra="", settings=""):
     if project.get("direct"):
-        return f"{project['direct']} {settings.removeprefix('-- ')}".strip()
+        # `dotnet test` does not run this one: its test program is started directly.
+        build = "" if extra == "--no-build" else f"dotnet build {project['test']} -f {project['framework']} {extra} && "
+        return f"{build}{project['direct']}"
     target = f"--project {project['test']}" if mtp else project["test"]
     return f"dotnet test {target} -f {project['framework']} {extra} {settings}".strip()
 
 
 def coverage():
     """Three situations: nothing to build, one library file edited, and a CI job: everything built from nothing, no build server running."""
-    rounds = int(os.environ.get("ROUNDS", "5"))
+    rounds = int(sys.argv[4]) if len(sys.argv) > 4 else 5
     p.prepare()
     at = {label: clone(label) for label in ("plain", "coverlet", "microsoft")}
     if not mtp and "coverlet.collector" not in (at["coverlet"] / project["test"]).read_text():
@@ -54,8 +56,7 @@ def coverage():
     # Once in two steps, to learn which build of a library for several frameworks the tests load.
     p.build()
     files = p.helper("coverage")["files"]
-    framework = Path(p.source).name.removeprefix(Path(project["source"]).stem + ".")
-    built_in = p.capture / f"coverage.{framework}"
+    built_in = p.capture / f"coverage.{Path(p.source).name}"
     settings = '-- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=json,cobertura'
     # The same build with the rewrite inside.
     inside = (f"-p:CustomAfterMicrosoftCommonTargets={p.tools}/supercov.targets -p:SupercovOut={p.capture} -p:SupercovTools={p.tools} -p:SupercovTests={p.at / project['test']} "
@@ -73,7 +74,7 @@ def coverage():
             running[-1].wait()
 
     serve()
-    edited = [f for f in sorted(files) if f.startswith(str(p.at)) and "/obj/" not in f][0]
+    edited = [f for f in sorted(files) if f.startswith(f"{p.at}/") and "/obj/" not in f][0]
     (p.at / Path(edited).relative_to(p.at)).open("a").write("\n// ready\n")
     p.run("build-ours", f"dotnet build {project['test']} -f {project['framework']} {inside}")
 
@@ -96,9 +97,13 @@ def coverage():
         elif tool == "coverlet" and not mtp:
             p.run(label, test(extra, f'--collect "XPlat Code Coverage" --results-directory {out}/coverlet/{mark} {settings}'), at["coverlet"], check=False)
         elif tool == "microsoft":
-            p.run(label, f'{tools}/dotnet-coverage collect -f cobertura -o {out}/microsoft/{mark}.xml "{test(extra)}"', at["microsoft"], check=False)
+            command = test(extra)
+            p.run(label, f"""{tools}/dotnet-coverage collect -f cobertura -o {out}/microsoft/{mark}.xml "{f"bash -c '{command}'" if "&&" in command else command}" """, at["microsoft"], check=False)
         elif tool == "ours":
             ours(label, test(f"{extra} {inside}" if build else extra), cold)
+        elif tool == "ours+tests":
+            # The rewriter compiles the tests as well, so the SDK's compiler server never starts.
+            ours(label, test(f"{extra} {inside} -p:SupercovAll=true"), cold)
         elif tool == "ours+rewrite":
             # The worst case: nothing to build, and no rewritten library kept from before.
             started = time.monotonic()
@@ -111,17 +116,16 @@ def coverage():
         mark = f"r{index}" if index else "cold"
         for tool in order if index % 2 else order[::-1]:
             one(tool, mark, False)
-    if project.get("direct"):
-        return
-    place = {**at, "ours": p.at}
+    place = {**at, "ours": p.at, "ours+tests": p.at}
     file = Path(edited).relative_to(p.at)
-    for index in range(5):
+    for index in range(rounds):
         for tool in order[:4] if index % 2 else order[:4][::-1]:
             with (place[tool] / file).open("a") as stream:
                 stream.write(f"\n// edit {index}\n")
             one(tool, f"edit{index}", True)
-    for index in range(4):
-        for tool in order[:4] if index % 2 else order[:4][::-1]:
+    order[4] = "ours+tests"
+    for index in range(rounds - 1):
+        for tool in order if index % 2 else order[::-1]:
             if tool == "coverlet" and mtp:
                 continue
             p.run(f"clean-{tool}-{index}", "git clean -xdfq", place[tool])
