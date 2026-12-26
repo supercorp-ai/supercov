@@ -137,3 +137,122 @@ fn scripts_named(text: &str) -> Vec<(Option<&str>, &str)> {
     }
     named
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_directory::TestDirectory;
+
+    fn runs(command: &str) -> bool {
+        let words = command.split(' ').map(str::to_owned);
+        runs_tests(&words.collect::<Vec<_>>())
+    }
+
+    /// The runners by their names, as programs and as archives, and the
+    /// commands of frameworks that run one.
+    #[test]
+    fn a_command_that_runs_php_tests_is_told_by_its_words() {
+        for command in [
+            "phpunit --testdox",
+            "php phpunit.phar",
+            "phpunit-11.5.phar",
+            "simple-phpunit",
+            "pest",
+            "paratest",
+            "codecept run",
+            "phpspec run",
+            "php artisan test",
+            "sail test",
+            "bin tester tests",
+        ] {
+            assert!(runs(command), "{command}");
+        }
+        for command in [
+            "php artisan serve",
+            "sail up",
+            "npm test",
+            "tester",
+            "phpstan",
+            "php",
+        ] {
+            assert!(!runs(command), "{command}");
+        }
+    }
+
+    fn project(files: &[(&str, &str)]) -> TestDirectory {
+        let root = tempfile::tempdir().unwrap().keep();
+        for (file, text) in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        TestDirectory::adopt(root)
+    }
+
+    #[test]
+    fn a_project_with_a_runner_or_its_configuration_has_tests() {
+        for (file, text) in [
+            ("phpunit.xml.dist", "<phpunit/>"),
+            (
+                "composer.json",
+                r#"{"require-dev": {"pestphp/pest": "^4"}}"#,
+            ),
+            (
+                "composer.json",
+                r#"{"require": {"phpunit/phpunit": "^12"}}"#,
+            ),
+        ] {
+            assert!(has_tests(&project(&[(file, text)])), "{text}");
+        }
+        for text in ["", "{}", r#"{"require": {"monolog/monolog": "^3"}}"#] {
+            assert!(!has_tests(&project(&[("composer.json", text)])), "{text}");
+        }
+    }
+
+    /// What `composer test` runs is written out after it, however deep, and
+    /// each script once.
+    #[test]
+    fn composer_s_scripts_are_written_out() {
+        let root = project(&[
+            (
+                "composer.json",
+                r#"{"scripts": {
+                    "test": ["@unit", "@php vendor/bin/pest", "@composer lint"],
+                    "unit": "vendor/bin/phpunit -c build",
+                    "lint": "phpcs && @test",
+                    "again": "@again"
+                }}"#,
+            ),
+            (
+                "api/composer.json",
+                r#"{"scripts": {"test": "@own", "own": "codecept run"}}"#,
+            ),
+        ]);
+        let written = |command: &str| {
+            let written = with_composer_scripts(&root, command.to_owned());
+            written.strip_prefix(command).unwrap().to_owned()
+        };
+        let test =
+            " @unit @php vendor/bin/pest @composer lint vendor/bin/phpunit -c build phpcs && @test";
+        assert_eq!(written("composer test"), test);
+        assert_eq!(
+            written("composer run-script --timeout=0 'test' -- --testdox"),
+            test
+        );
+        assert_eq!(written("/usr/bin/composer.phar run test"), test);
+        let api = " @own codecept run";
+        assert_eq!(written("composer -d api test"), api);
+        assert_eq!(written("composer --working-dir=api test"), api);
+        assert_eq!(written("composer --working-dir api run test"), api);
+        assert_eq!(written("composer again"), " @again");
+        for command in [
+            "composer",
+            "composer install",
+            "composer -d",
+            "make test",
+            "",
+        ] {
+            assert_eq!(written(command), "", "{command}");
+        }
+    }
+}

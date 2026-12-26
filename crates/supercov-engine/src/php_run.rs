@@ -342,3 +342,44 @@ fn nothing_recorded(command: &str, exit_code: i32) -> String {
         "the test command exited {exit_code} before any test reported an outcome; its own output above says why, and no run was published"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_keeps_the_directories_the_project_s_files_are_in() {
+        let of = |files: &[&str]| files.iter().map(|file| (*file).to_owned()).collect();
+        let files = PhpFiles {
+            sources: of(&["a.php", "coverage/b.php", "src/c.php"]),
+            tests: of(&["tests/d.php"]),
+            vendors: of(&["vendor"]),
+            installed: of(&["web/core"]),
+            ..PhpFiles::default()
+        };
+        let (linked, kept) = copied(&files);
+        assert_eq!(linked, ["vendor", "web/core"]);
+        assert_eq!(kept, ["build", "coverage", "dist", "src", "tests"]);
+    }
+
+    #[test]
+    fn a_run_that_recorded_nothing_says_why_it_may_have() {
+        for (command, exit_code, says) in [
+            (
+                "./vendor/bin/sail test",
+                0,
+                "`sail` runs PHP in a container",
+            ),
+            (
+                "docker compose exec app phpunit",
+                1,
+                "`docker` runs PHP in a container",
+            ),
+            ("phpunit", 0, "though the command passed"),
+            ("phpunit", 2, "the test command exited 2 before any test"),
+        ] {
+            let said = nothing_recorded(command, exit_code);
+            assert!(said.contains(says), "{command}: {said}");
+        }
+    }
+}
