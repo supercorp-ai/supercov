@@ -6,7 +6,7 @@
 set -euxo pipefail
 name=$1; shift
 here=$(cd "$(dirname "$0")" && pwd)
-out=$PWD/out/infection
+out=${OUT:-$PWD/out/infection}
 work=$HOME/work/$name
 mkdir -p "$out" "$HOME/ini/pcov"
 ask() { python3 -c "import sys; sys.path.insert(0, '$here'); import projects; print(projects.PROJECTS['$name'].get('$1', ''))"; }

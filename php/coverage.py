@@ -61,7 +61,8 @@ tools = [*commands, *(mode for mode in ("ours-statements", "ours-full") if mode 
 rows = []
 for number in range(rounds):
     for tool in tools[number % len(tools):] + tools[: number % len(tools)]:
-        if tool == "xdebug-paths" or tool.startswith("xdebug") and number >= int(os.environ.get("XDEBUG_ROUNDS", rounds)):
+        # Path coverage takes minutes on the smallest project, so it runs once, at the end.
+        if tool == "xdebug-paths" and number < rounds - 1 or tool.startswith("xdebug") and number >= int(os.environ.get("XDEBUG_ROUNDS", rounds)) > 0 and tool != "xdebug-paths":
             continue
         extra = {}
         if tool.startswith("ours-"):

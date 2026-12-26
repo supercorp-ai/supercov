@@ -15,6 +15,10 @@ final class SupercovTree
     /** @var list<list<object>> the suites around each test, outermost first, and the test */
     private array $paths = [];
     private ReflectionProperty $tests;
+    /** @var array<int, list<string>> the test methods a test depends on */
+    private array $needs = [];
+    /** @var array<string, list<int>> the tests of each method and, as `Class::class`, of each class */
+    private array $methods = [];
 
     /** @param Closure(object): string $id */
     public function __construct(TestSuite $suite, private Closure $id)
@@ -37,6 +41,13 @@ final class SupercovTree
                 $this->names[] = $name;
                 $this->groups[] = $group;
                 $this->paths[] = [...$path, $test];
+                $number = count($this->names) - 1;
+                $method = preg_replace('/(#| with data set ).*/s', '', $name);
+                $this->methods[$method][] = $number;
+                $this->methods[strstr($method, '::', true) . '::class'][] = $number;
+                foreach (method_exists($test, 'requires') ? $test->requires() : [] as $dependency) {
+                    $this->needs[$number][] = $dependency->getTarget();
+                }
             }
         }
     }
@@ -47,8 +58,11 @@ final class SupercovTree
      */
     public function prune(array $selected): array
     {
-        $suites = $children = [];
+        $suites = $children = $all = [];
         foreach ($selected as $number) {
+            $this->add($number, $all);
+        }
+        foreach (array_keys($all) as $number) {
             $path = $this->paths[$number];
             for ($depth = 0; $depth + 1 < count($path); ++$depth) {
                 $suites[spl_object_id($path[$depth])] = $path[$depth];
@@ -59,5 +73,20 @@ final class SupercovTree
             $this->tests->setValue($suite, array_values($children[$id]));
         }
         return array_values($children[spl_object_id($this->paths[$selected[0]][0])]);
+    }
+
+    /** PHPUnit skips a test whose dependencies did not run before it. */
+    private function add(int $number, array &$all, array $path = []): void
+    {
+        if (isset($all[$number]) || isset($path[$number])) {
+            return;
+        }
+        $path[$number] = true;
+        foreach ($this->needs[$number] ?? [] as $method) {
+            foreach ($this->methods[$method] ?? [] as $needed) {
+                $this->add($needed, $all, $path);
+            }
+        }
+        $all[$number] = true;
     }
 }

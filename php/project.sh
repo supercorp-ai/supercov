@@ -6,7 +6,7 @@ case $name in
   diff) repo=sebastianbergmann/diff ref=14223ec ;;
   psr7) repo=guzzle/psr7 ref=82a3b59 ;;
   php-parser) repo=nikic/PHP-Parser ref=de4244d ;;
-  math | math13) repo=brick/math ref=07741d2 ;;
+  math | math-part | math13) repo=brick/math ref=07741d2 ;;
 esac
 mkdir -p "$HOME/work"
 git clone -q "https://github.com/$repo" "$HOME/work/$name"
@@ -31,7 +31,7 @@ composer show | grep -E "phpunit/phpunit|php-code-coverage|turbocov" || true
 # PHP-Parser's suite fails when shuffled, and verdicts must be repeatable.
 case $name in
   psr7 | php-parser) sed 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml.dist > phpunit.xml ;;
-  math | math13) sed -i 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml ;;
+  math | math-part | math13) sed -i 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml ;;
 esac
 grep -n -A3 "<phpunit" phpunit.xml
 # The same configuration with turbocov's driver named in it.

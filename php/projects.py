@@ -15,6 +15,9 @@ PROJECTS = {
     "php-parser": {"source": "lib/PhpParser", "env": {}, "phpunit": 9, "driver": False,
                    "filter": "^(?!lib/PhpParser/Parser/Php[78]\\.php)", "excludes": ["Parser/Php7.php", "Parser/Php8.php"]},
     "math": {"source": "src", "env": {"CALCULATOR": "Native"}, "phpunit": 11, "driver": False},
+    # The files whose mutants need seconds of tests, not minutes.
+    "math-part": {"source": "src", "env": {"CALCULATOR": "Native"}, "phpunit": 11, "driver": False,
+                  "filter": "^src/(BigRational|BigInteger|RoundingMode|Exception/)", "excludes": ["BigDecimal.php", "BigNumber.php", "Internal"]},
     "math13": {"source": "src", "env": {"CALCULATOR": "Native"}, "phpunit": 13, "driver": True},
 }
 

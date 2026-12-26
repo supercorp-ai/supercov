@@ -263,6 +263,9 @@ final class SupercovMutants
                 }
                 $tests = $orders[$mutant['reach']] ??= self::order($plan['reach'][$mutant['reach']], $state['times']);
                 $seconds = $limits[$mutant['reach']] ??= self::SECONDS + (int) ceil(3e-9 * array_sum(array_intersect_key($state['times'], array_flip($tests))));
+                if (isset($mutant['cold'])) {
+                    $seconds += (int) ceil(3e-3 * $clock['suite']);
+                }
                 $pid = pcntl_fork();
                 if ($pid === 0) {
                     self::child($mutant, $plan['files'][$mutant['file']], $tests, $execute, $limit, $seconds);

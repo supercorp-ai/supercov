@@ -4,7 +4,7 @@
 set -euxo pipefail
 name=$1
 here=$(cd "$(dirname "$0")" && pwd)
-out=$PWD/out
+out=${OUT:-$PWD/out}
 work=$HOME/work/$name
 ask() { python3 -c "import sys; sys.path.insert(0, '$here'); import projects; print(projects.PROJECTS['$name'].get('$1', ''))"; }
 source=$(ask source) major=$(ask phpunit) filter=$(ask filter)
@@ -13,7 +13,7 @@ case $name in math*) export CALCULATOR=Native ;; esac
 timed() { /usr/bin/time -a -f "$1 %e s wall, %U user, %M KB" -o "$out/times.txt" "${@:2}"; }
 
 copy=$HOME/copy/$name
-fresh() { rm -rf "$copy" && mkdir -p "$HOME/copy" && cp -al "$work" "$copy"; }
+fresh() { rm -rf "$copy" && mkdir -p "$HOME/copy" && timed copy cp -al "$work" "$copy"; }
 mkdir -p "$out/ours" "$out/judge" "$HOME/ini/ours" "$HOME/ini/mutants"
 echo "auto_prepend_file=$here/proto/runtime.php" > "$HOME/ini/ours/90.ini"
 echo "auto_prepend_file=$here/proto/mutant_runtime.php" > "$HOME/ini/mutants/90.ini"

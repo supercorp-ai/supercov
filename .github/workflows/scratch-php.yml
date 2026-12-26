@@ -1,26 +1,101 @@
-name: scratch php mutants
+name: scratch php final
 
 # Temporary: the PHP go or no-go trial. The branch is deleted afterwards.
 on:
   push:
-    branches: [scratch/php-mutants]
+    branches: [scratch/php-final]
 
 permissions:
   contents: read
 
-concurrency:
-  group: scratch-php-mutants-${{ contains(github.event.head_commit.message, '[infection]') && github.sha || 'fast' }}
-  cancel-in-progress: true
-
 jobs:
-  mutants:
-    name: mutants ${{ matrix.project }}
+  coverage:
+    name: coverage ${{ matrix.project }}
+    if: contains(github.event.head_commit.message, '[coverage]')
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
-        project: [diff, psr7, php-parser, math]
+        include:
+          - { project: psr7, rounds: 5, skip: "", tools: "" }
+          - { project: php-parser, rounds: 5, skip: "", tools: "" }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+          tools: composer, pie
+          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/tools.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/project.sh ${{ matrix.project }}
+      - run: python3 php/${{ github.job }}.py ${{ matrix.project }} ${{ matrix.rounds }} out ${{ matrix.tools }}
+        env:
+          SKIP: ${{ matrix.skip }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ github.job }}-${{ matrix.project }}
+          path: |
+            out
+            !out/ours-*/ours/*.bin
+            !out/ours-*/*.bin
+          retention-days: 7
+
+  mutation:
+    name: mutation ${{ matrix.project }}
+    if: contains(github.event.head_commit.message, '[mutation]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: psr7, rounds: 3, skip: "", tools: ours default covering }
+          - { project: php-parser, rounds: 3, skip: "", tools: ours default covering }
+          - { project: diff, rounds: 2, skip: "", tools: ours default covering }
+          - { project: math-part, rounds: 1, skip: "", tools: ours covering default }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+          tools: composer, pie
+          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/tools.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/project.sh ${{ matrix.project }}
+      - run: python3 php/${{ github.job }}.py ${{ matrix.project }} ${{ matrix.rounds }} out ${{ matrix.tools }}
+        env:
+          SKIP: ${{ matrix.skip }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ github.job }}-${{ matrix.project }}
+          path: |
+            out
+            !out/ours-*/ours/*.bin
+            !out/ours-*/*.bin
+          retention-days: 7
+
+  vectors:
+    name: vectors ${{ matrix.project }}
+    if: contains(github.event.head_commit.message, '[vectors]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [psr7, php-parser, math, diff]
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -35,77 +110,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - run: php/project.sh ${{ matrix.project }}
-      - run: php/mutants.sh ${{ matrix.project }}
+      - run: php/vectors.sh ${{ matrix.project }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: mutants-${{ matrix.project }}
-          path: out
-          retention-days: 7
-
-  infection:
-    name: infection ${{ matrix.project }}
-    if: contains(github.event.head_commit.message, '[infection]')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        project: [diff, psr7, php-parser]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: shivammathur/setup-php@v2
-        with:
-          php-version: "8.5"
-          coverage: none
-          tools: composer, pie
-          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - run: php/tools-light.sh
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - run: php/project.sh ${{ matrix.project }}
-      - run: php/infection.sh ${{ matrix.project }} default covering
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: infection-${{ matrix.project }}
-          path: out
-          retention-days: 7
-
-  exact:
-    name: exact ${{ matrix.project }} ${{ matrix.part }}
-    if: contains(github.event.head_commit.message, '[exact]')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        project: [diff, psr7, php-parser, math]
-        part: [0]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: shivammathur/setup-php@v2
-        with:
-          php-version: "8.5"
-          coverage: none
-          tools: composer, pie
-          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - run: php/tools-light.sh
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - run: php/project.sh ${{ matrix.project }}
-      - run: |
-          source=$(python3 -c "import sys; sys.path.insert(0, 'php'); import projects; print(projects.PROJECTS['${{ matrix.project }}']['source'])")
-          export INFECTION=$HOME/tools/infection
-          for part in $(seq 0 15); do echo "$part"; done | xargs -P 4 -I{} sh -c "php php/proto/exact.php $HOME/work/${{ matrix.project }} $source {} 16 '^(?!.*Parser/Php[78]\.php)' > out/exact-{}.log 2>&1 || echo failed >> out/exact-{}.log"
-          cat out/exact-*.log | cut -c1-600
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: exact-${{ matrix.project }}
+          name: vectors-${{ matrix.project }}
           path: out
           retention-days: 7

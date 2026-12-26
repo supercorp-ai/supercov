@@ -1,0 +1,89 @@
+"""mutation.py <project> <rounds> <out> <tool>...: the prototype and Infection on
+one machine, in rotated rounds, then their verdicts side by side.
+
+Tools: ours, default (Infection as it comes), covering (Infection with
+--only-covering-test-cases). Each total starts from nothing and holds one
+coverage run: PCOV's for Infection, the prototype's own for the prototype.
+"""
+
+import collections
+import json
+import os
+import pathlib
+import re
+import statistics
+import subprocess
+import sys
+
+name, rounds, out, tools = sys.argv[1], int(sys.argv[2]), pathlib.Path(sys.argv[3]).resolve(), sys.argv[4:]
+here = pathlib.Path(__file__).resolve().parent
+out.mkdir(parents=True, exist_ok=True)
+rows = []
+
+
+def times(path):
+    steps = []
+    for line in path.read_text().splitlines():
+        found = re.match(r"(\S+) ([\d.]+) s wall", line)
+        if found:
+            steps.append((found[1], float(found[2])))
+    return steps
+
+
+for number in range(rounds):
+    for tool in tools[number % len(tools):] + tools[: number % len(tools)]:
+        where = out / f"{tool}-{number}"
+        where.mkdir()
+        script = [here / "mutants.sh", name] if tool == "ours" else [here / "infection.sh", name, tool]
+        with open(where / "script.log", "wb") as log:
+            subprocess.run(script, env={**os.environ, "OUT": str(where)}, stdout=log, stderr=log)
+        steps = times(where / "times.txt")
+        rows.append({"round": number, "tool": tool, "seconds": round(sum(s for _, s in steps), 2), "steps": steps})
+        print(json.dumps(rows[-1]), flush=True)
+        (out / "mutation.json").write_text(json.dumps(rows, indent=1))
+
+print(f"\n{name}")
+for tool in tools:
+    totals = [row["seconds"] for row in rows if row["tool"] == tool]
+    steps = collections.defaultdict(list)
+    for row in rows:
+        if row["tool"] == tool:
+            each = collections.defaultdict(float)
+            for step, seconds in row["steps"]:
+                each[step] += seconds
+            for step, seconds in each.items():
+                steps[step].append(seconds)
+    print(f"  {tool:9} median {statistics.median(totals):8.1f} s ({min(totals):.1f} to {max(totals):.1f}, {len(totals)} runs): "
+          + ", ".join(f"{step} {statistics.median(values):.1f}" for step, values in steps.items()))
+
+
+def ours(number):
+    where = out / f"ours-{number}"
+    ids = {m["n"]: m["id"] for m in json.loads((where / "mutants.json").read_text())}
+    return {ids[row["n"]]: row["v"] for row in json.loads((where / "judge/results.json").read_text())["results"]}
+
+
+def infection(tool, number):
+    return {key: row[0] for key, row in json.loads((out / f"{tool}-{number}" / f"{tool}.json").read_text())["verdicts"].items()}
+
+
+detected = {"killed", "error", "errored", "timeout", "timeouted", "syntaxErrors"}
+for tool in tools:
+    read = ours if tool == "ours" else lambda number, tool=tool: infection(tool, number)
+    try:
+        first = read(0)
+        print(f"  {tool} verdicts, round 1: {dict(collections.Counter(first.values()))}")
+        for number in range(1, rounds):
+            other = read(number)
+            moved = [k for k in first if (first[k] in detected) != (other.get(k, "") in detected)]
+            print(f"  {tool} round {number + 1} against round 1: {len(moved)} mutants detected in one and not in the other")
+    except (OSError, ValueError) as error:
+        print(f"  {tool}: {error}")
+if "ours" in tools:
+    for tool in tools:
+        if tool == "ours":
+            continue
+        print(f"\nours against Infection ({tool})", flush=True)
+        files = [out / "ours-0/mutants.json", out / "ours-0/judge", out / f"{tool}-0" / f"{tool}.json"]
+        subprocess.run([sys.executable, here / "compare_mutants.py", *files, "0"])
+        subprocess.run([sys.executable, here / "byhand.py", name, *files, out / f"byhand-{tool}.json"])
