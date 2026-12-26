@@ -260,7 +260,8 @@ final class PHPUnit_Supercov
         if ($connection === false) {
             exit(1);
         }
-        stream_set_timeout($connection, 1 << 30);
+        // As long as can be: PHP counts it in milliseconds, in 32 bits.
+        stream_set_timeout($connection, 2000000);
         self::$connection = $connection;
         self::say([
             'token' => $token,

@@ -12,7 +12,7 @@
 // writes, and which tests a change affects. Each runner tests the fixture's
 // mutants too, each of which has one known verdict (VERDICTS below).
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, globSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -181,6 +181,10 @@ function assertFixture(project, { runner = 'phpunit' }) {
 /** The mutants of the last run, tested with the command that made it. */
 function assertMutants(project, name) {
   const pass = supercov(project, ['runs', 'latest', 'mutants', 'test']);
+  // What the command wrote where the pass went wrong is all there is to go by.
+  for (const file of globSync('.supercov/strong/*/*.log', { cwd: project })) {
+    pass.stderr += `\n${file}:\n${readFileSync(resolve(project, file), 'utf8').slice(-3000)}`;
+  }
   assert.equal(pass.status, 0, `${name}\n${pass.stdout}\n${pass.stderr}`);
   const { mutants } = query(project, ['mutants', '--limit', '0']);
   const verdicts = { 'no-coverage': [], timeout: [], survived: [], killed: [] };
