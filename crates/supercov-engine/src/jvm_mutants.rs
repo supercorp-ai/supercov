@@ -8881,6 +8881,23 @@ fun long(f: File, n: Int): Long = f.length() + n
         }
     }
 
+    /// `<` and `>` around a call's type are no comparisons.
+    #[test]
+    fn a_kotlin_call_with_a_type_argument_is_not_compared() {
+        let source = "package a\n\nfun f(n: Int): Any {\n    use(arrayOfNulls<Any>(n))\n    run<App>(*args)\n    x.y<A>(n)\n    return if (n < 2) listOf<String>(\"a\") else n\n}\n";
+        let compared = enumerated("a/G.kt", source)
+            .into_iter()
+            .filter(|mutant| {
+                matches!(
+                    mutant.mutator,
+                    Mutator::ConditionalsBoundary | Mutator::NegateConditionals
+                )
+            })
+            .map(|mutant| mutant.start)
+            .collect::<Vec<_>>();
+        assert_eq!(compared, [(7, 16), (7, 16)]);
+    }
+
     /// Kotlin loggers PIT's filter knows: a property of an imported logger
     /// type, and properties a factory makes with no import of it; a
     /// destructured factory call is a logging line, not a logger.

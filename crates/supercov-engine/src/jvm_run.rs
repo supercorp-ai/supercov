@@ -767,13 +767,11 @@ const LAUNCHER_ARTIFACT: &str = "junit-platform-launcher";
 /// version every JUnit artifact, and naming a version there would override the
 /// answer it gave.
 fn launcher_version(build_file: &str) -> Option<String> {
-    // The one case where naming no version is right: a project using the BOM
-    // has already said how every JUnit artifact is versioned, and naming one
-    // would override the answer it gave. Every other path must produce a
-    // version -- a versionless dependency in a pom with no BOM to manage it is
-    // one Maven cannot resolve, and the build stops before any test runs.
-    if build_file.contains("junit-bom") {
-        return None;
+    // The BOM's own version is named, for the projects of the build that do
+    // not use it: a version no BOM manages is one Gradle cannot resolve. Only
+    // a BOM whose version could not be read is left to say it.
+    if let Some((_, version)) = build_file.split_once("junit-bom") {
+        return version.strip_prefix(':').and_then(platform_of_jupiter);
     }
     Some(jupiter_version(build_file).unwrap_or_else(|| DEFAULT_LAUNCHER_VERSION.to_owned()))
 }
@@ -1385,12 +1383,6 @@ fn catalog_versions(catalog: &str) -> String {
         .collect::<BTreeMap<_, _>>();
     let mut out = String::new();
     for line in catalog.lines().filter(|l| l.contains("org.junit")) {
-        if line.contains("junit-bom") {
-            out.push_str("junit-bom\n");
-        }
-        if !line.contains("org.junit.jupiter") {
-            continue;
-        }
         let quoted = |key: &str| {
             line.split(key)
                 .nth(1)
@@ -1400,8 +1392,18 @@ fn catalog_versions(catalog: &str) -> String {
         let version = quoted("version.ref")
             .and_then(|key| versions.get(&key).cloned())
             .or_else(|| quoted("version ="))
-            .or_else(|| quoted("version="));
-        if let Some(version) = version {
+            .or_else(|| quoted("version="))
+            // `"org.junit:junit-bom:5.13.4"`
+            .or_else(|| {
+                let coordinate = line.split('"').nth(1)?;
+                coordinate.splitn(3, ':').nth(2).map(str::to_owned)
+            });
+        if line.contains("junit-bom") {
+            out.push_str(&format!(
+                "org.junit:junit-bom:{}\n",
+                version.unwrap_or_default()
+            ));
+        } else if let Some(version) = version.filter(|_| line.contains("org.junit.jupiter")) {
             out.push_str(&format!("org.junit.jupiter:junit-jupiter:{version}\n"));
         }
     }
@@ -4865,7 +4867,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            bom.contains("'org.junit.platform:junit-platform-launcher'"),
+            bom.contains("'org.junit.platform:junit-platform-launcher:1.11.3'"),
             "{bom}"
         );
 
@@ -5161,9 +5163,17 @@ mod tests {
         let catalog = "[versions]\njunit = \"5.10.0\"\n\n[libraries]\nbom = { module = \"org.junit:junit-bom\", version.ref = \"junit\" }\njupiter = { module = \"org.junit.jupiter:junit-jupiter\", version.ref = \"junit\" }\napi = { module = \"org.junit.jupiter:junit-jupiter-api\", version = \"5.9.0\" }\nparams = { module = \"org.junit.jupiter:junit-jupiter-params\", version=\"5.8.0\" }\nengine = { module = \"org.junit.jupiter:junit-jupiter-engine\" }\nlauncher = { module = \"org.junit.platform:junit-platform-launcher\" }\nother = { module = \"com.example:x\" }\n";
         assert_eq!(
             catalog_versions(catalog),
-            "junit-bom\norg.junit.jupiter:junit-jupiter:5.10.0\norg.junit.jupiter:junit-jupiter:5.9.0\norg.junit.jupiter:junit-jupiter:5.8.0\n"
+            "org.junit:junit-bom:5.10.0\norg.junit.jupiter:junit-jupiter:5.10.0\norg.junit.jupiter:junit-jupiter:5.9.0\norg.junit.jupiter:junit-jupiter:5.8.0\n"
         );
         assert_eq!(catalog_versions("[libraries]\n"), "");
+        for (entry, launcher) in [
+            ("\"org.junit:junit-bom:5.13.4\"", Some("1.13.4")),
+            ("{ module = \"org.junit:junit-bom\" }", None),
+            ("\"org.junit.jupiter:junit-jupiter:5.12.1\"", Some("1.12.1")),
+        ] {
+            let versions = catalog_versions(&format!("junit = {entry}\n"));
+            assert_eq!(launcher_version(&versions).as_deref(), launcher, "{entry}");
+        }
     }
 
     #[test]
