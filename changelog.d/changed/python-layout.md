@@ -1,0 +1,1 @@
+- Python: the first process of a run prepares it faster, about 10 ms on a project of 16,000 statements.

@@ -33,6 +33,7 @@ import __future__
 # `collections.abc` is this module re-exported, and importing it imports the
 # `collections` package: a start-up cost to every measured interpreter.
 from _collections_abc import Callable, Mapping, Sequence
+import _thread
 import builtins
 import contextvars
 import importlib.machinery
@@ -42,6 +43,20 @@ import os
 import sys
 import zlib
 from types import CodeType
+
+
+def _own(module):
+    """`module` as it is now, in a module of Supercov's."""
+    own = type(module)(module.__name__)
+    own.__dict__.update(module.__dict__)
+    return own
+
+
+# As in supercov_runtime: a module imported while a test has its stand-ins in
+# place is compiled with the functions the interpreter started with.
+__builtins__ = dict(vars(builtins))
+os, marshal, zlib = map(_own, (os, marshal, zlib))
+os.path = _own(os.path)
 
 # In a container Supercov's `docker` launcher mounts the run's directory into,
 # whatever this writes beside the plan is the container's root's, which the
@@ -466,6 +481,14 @@ class _PlanItems(Sequence):
         return self.loaded[chunk][item]
 
 
+def _temporary(path: str):
+    """A new file beside `path`, to be written whole and then named so, and
+    its own name. `tempfile` loads `random` and `shutil` for one, and calls
+    what a test may have a stand-in for."""
+    name = f"{path}.{os.getpid()}-{_thread.get_ident()}.tmp"
+    return open(name, "wb"), name
+
+
 def load_plan(path: str, version: int) -> tuple[str, PlanIndex]:
     """Prepare an immutable run plan once; children load only files they use.
 
@@ -499,7 +522,6 @@ def load_plan(path: str, version: int) -> tuple[str, PlanIndex]:
     except (OSError, EOFError, ValueError, TypeError, KeyError):
         pass
     import json
-    import tempfile
     with open(path, encoding="utf-8") as stream:
         plan = json.load(stream)
     if plan.get("version") != version:
@@ -509,8 +531,8 @@ def load_plan(path: str, version: int) -> tuple[str, PlanIndex]:
         return plan["root"], index
     temporary = None
     try:
-        descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(cache), suffix=".partial")
-        with os.fdopen(descriptor, "wb") as stream:
+        stream, temporary = _temporary(cache)
+        with stream:
             stream.write(b"\0" * 8)
             files, items = {}, {}
             for relative, probes in index.files.items():
@@ -713,15 +735,13 @@ class Probing:
     def _store(self, path: str, payload) -> None:
         if _IN_CONTAINER:
             return
-        import tempfile
-
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
-            with os.fdopen(descriptor, "wb") as stream:
+            stream, temporary = _temporary(path)
+            with stream:
                 marshal.dump(payload, stream)
             os.replace(temporary, path)
-        except OSError:
+        except Exception:  # noqa: BLE001 - it is compiled again next time
             pass
 
 
@@ -763,6 +783,9 @@ class ProbeLoader:
     def exec_module(self, module) -> None:
         filename = module.__spec__.origin
         code = self._probing.compile(self._source(filename), filename, self._probes)
+        # `exec` gives a module the built-in functions of the code that calls
+        # it, and this module has its own.
+        module.__dict__.setdefault("__builtins__", vars(builtins))
         exec(code, module.__dict__)
 
 
@@ -831,6 +854,7 @@ for _feature in __future__.all_feature_names:
     _FUTURE_FLAGS |= getattr(__future__, _feature).compiler_flag
 
 _original_compile = builtins.compile
+_getframe = sys._getframe
 _probing: Probing | None = None
 _plain_compilation = contextvars.ContextVar("supercov_plain_compilation", default=False)
 _original_py_compile = None
@@ -906,7 +930,7 @@ def _compile_probed(source, filename, mode, flags=0, dont_inherit=False, optimiz
     # explicitly carry that caller's futures across the extra Python frame.
     flags = operator.index(flags)
     if not operator.index(dont_inherit):
-        flags |= sys._getframe(1).f_code.co_flags & _FUTURE_FLAGS
+        flags |= _getframe(1).f_code.co_flags & _FUTURE_FLAGS
     if (
         _probing is not None
         and not _plain()

@@ -100,12 +100,12 @@ with tempfile.TemporaryDirectory() as temporary:
     _, recovered = probes.load_plan(str(path), 1)
     assert recovered.layout() == changed.layout()
     for cache in root.glob('plan.json.*'): cache.unlink()
-    original_mkstemp = tempfile.mkstemp
-    def unwritable(*args, **kwargs): raise PermissionError('read-only cache')
-    tempfile.mkstemp = unwritable
+    original_temporary = probes._temporary
+    def unwritable(path): raise PermissionError('read-only cache')
+    probes._temporary = unwritable
     _, uncached = probes.load_plan(str(path), 1)
     assert uncached.layout() == changed.layout()
-    tempfile.mkstemp = original_mkstemp
+    probes._temporary = original_temporary
     code = 'import sys;sys.path.insert(0,sys.argv[1]);import supercov_probes as p;print(p.load_plan(sys.argv[2],1)[1].digest)'
     children = [subprocess.Popen([sys.executable, '-c', code, sys.argv[1], str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(4)]
     for process in children:
