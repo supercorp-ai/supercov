@@ -38,6 +38,7 @@ measure() {
   errors=$(python3 "$root/wide/errors.py" "$log" "$PWD" "$out/$label.errors")
   local built=failed; clean "$log" | grep -q 'BUILD SUCCESS' && built=succeeded
   say "$label build $built, exit $exit, $errors compile errors in $((SECONDS - started)) s"
+  clean "$log" | grep -E "does not compile with Supercov's probes|could not parse" | cut -c1-300 | while read -r line; do say "$label LEFT-OUT $line"; done
   if [ $built = failed ]; then head -60 "$out/$label.errors"; [ "$errors" = 0 ] && clean "$log" | tail -60; fi
 }
 
@@ -45,7 +46,8 @@ measure coverage "${compile[@]}"
 if [[ " $MODES " == *" tests "* ]]; then
   includes=$(python3 "$root/wide/packages.py" .)
   touch "$RUNNER_TEMP/plain"; started=$SECONDS
-  JAVA_TOOL_OPTIONS="-javaagent:$BIN/jacocoagent.jar=destfile=$RUNNER_TEMP/jacoco.exec,append=true,classdumpdir=$RUNNER_TEMP/classes,includes=$includes" \
+  # Apache RAT counts what the run before left in .supercov.
+  MAVEN_OPTS="-Drat.skip" JAVA_TOOL_OPTIONS="-javaagent:$BIN/jacocoagent.jar=destfile=$RUNNER_TEMP/jacoco.exec,append=true,classdumpdir=$RUNNER_TEMP/classes,includes=$includes" \
     timeout 1800 "${test[@]}" > "$out/plain-test.log" 2>&1
   say "plain-test exit $?, $(python3 "$root/wide/tests.py" . "$RUNNER_TEMP/plain") in $((SECONDS - started)) s"
   sleep 1; touch "$RUNNER_TEMP/measured"
