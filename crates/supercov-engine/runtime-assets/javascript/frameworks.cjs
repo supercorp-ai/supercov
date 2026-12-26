@@ -216,8 +216,30 @@ let typeChecks = /\/node_modules\/next\/dist\/compiled\/jest-worker\/processChil
     // A worker thread, where Node marks this function (v8CoverageHook.cjs).
     (process.chdir.disabled === true && /\/node_modules\/(?:\.bin\/next$|next\/dist\/)/.test(entrypoint));
 
+// `tsc` runs itself on its last line. It makes each of its programs with one
+// function and reads each of its configurations with another, for a build, a
+// check and each project of `--build` alike: typeChecks.cjs gives it others.
+const TYPESCRIPT = ["createProgram", "createSourceFile", "bindSourceFile", "getParsedCommandLineOfConfigFile", "getTsBuildInfoEmitOutputFilePath", "sys"];
+const typescript = (content) => {
+    const at = content.lastIndexOf("executeCommandLine(");
+    // From 5.7 on `tsc.js` only loads `_tsc.js`.
+    if (at < 0)
+        return content;
+    // Before 5.0 all of it is on an object.
+    const old = content.startsWith("ts.", at - 3);
+    const given = `process.__SUPERCOV_TYPESCRIPT__(${old ? "ts" : `{ ${TYPESCRIPT.join(", ")}, canIncludeBindAndCheckDiagnostics: typeof canIncludeBindAndCheckDiagnostics === "function" ? canIncludeBindAndCheckDiagnostics : undefined }`})`;
+    const change = old
+        ? `Object.assign(ts, ${given}); `
+        : `if (${TYPESCRIPT.map((name) => `typeof ${name} !== "undefined"`).join(" && ")}) ({ createProgram, getParsedCommandLineOfConfigFile } = ${given}); `;
+    Object.defineProperty(process, "__SUPERCOV_TYPESCRIPT__", { configurable: true, enumerable: false, value: require("./typeChecks.cjs").forCommand });
+    const run = old ? at - 3 : at;
+    return content.slice(0, run) + change + content.slice(run);
+};
+
 /** The text to compile for one of these packages' files. */
 function appended(content, filename) {
+    if (/[\\/]_?tsc\.js$/.test(filename))
+        return typescript(content);
     if (/[\\/]next[\\/]dist[\\/]lib[\\/]verify-typescript-setup\.js$/.test(filename)) {
         if (typeChecks) {
             typeChecks = false;

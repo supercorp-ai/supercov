@@ -1165,6 +1165,8 @@ fn run_javascript(
             workspace.display().to_string(),
         ),
         ("SUPERCOV_RUN_ID".into(), run_id.clone()),
+        // Before any file was read for the copy.
+        ("SUPERCOV_STARTED_AT".into(), nonce.to_string()),
         (
             "SUPERCOV_SERVER_EVIDENCE_ROOT".into(),
             server_evidence_root.display().to_string(),

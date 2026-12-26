@@ -16,7 +16,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { fileURLToPath } = require("node:url");
 const { basename, isAbsolute, resolve, sep } = path;
-const { files, measuredFiles } = require("./processStart.cjs");
+const { files, isRewritten, measuredFiles } = require("./processStart.cjs");
 
 const failureOutput = { readers: [], installed: false };
 function supercovFailureOutput(runner) {
@@ -230,7 +230,7 @@ function supercovFailureOutput(runner) {
                 ? composed(contents)
                 : contents;
         }
-        if (calledByPrinter(supercovReadFileSync)) {
+        if (calledByPrinter(supercovReadFileSync) && isRewritten(local)) {
             const changed = kept(".changed", local);
             return Reflect.apply(readSync, this, [exists(changed) ? changed : kept(".authored", local), ...rest]);
         }

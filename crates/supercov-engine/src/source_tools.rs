@@ -739,7 +739,7 @@ mod tests {
             ("view", "fs.symlink_metadata@1"),
             ("view", "fs.metadata@1"),
             ("view", "fs.symlink_metadata@3"),
-            ("view", "fs.read@2"),
+            ("view", "fs.read@3"),
             ("view", "fs.symlink_metadata@9"),
             ("view", "fs.write@1"),
             ("view", "fs.create_dir_all@1"),
@@ -957,6 +957,32 @@ mod tests {
         fs::create_dir_all(&dependencies).unwrap();
         let view = source_view_path(&workspace).unwrap();
         (workspace, view, dependencies)
+    }
+
+    /// The view had what the author of a file had written, after the command
+    /// had made that file again (`node gen.mjs && biome check`).
+    #[test]
+    fn a_file_the_command_made_again_is_in_the_view_as_it_is_now() {
+        let (workspace, view, dependencies) = workspace();
+        let source = workspace.join("src/a.js");
+        let length = fs::metadata(&source).unwrap().len();
+        fs::write(
+            workspace.join(".supercov/node_modules/authored-sizes.json"),
+            format!("[{length},{length}]"),
+        )
+        .unwrap();
+        let in_view = || {
+            refresh(&workspace, &view, &dependencies).unwrap();
+            fs::read_to_string(view.join("src/a.js")).unwrap()
+        };
+        assert_eq!(in_view(), "const a = 1;\n");
+        fs::write(&source, "const a = 2;\n").unwrap();
+        assert_eq!(in_view(), "const a = 2;\n");
+        // A tool's change to it is a change to that file.
+        fs::write(view.join("src/a.js"), "const a = 2\n").unwrap();
+        assert_eq!(fs::read_to_string(&source).unwrap(), "const a = 2\n");
+        assert_eq!(in_view(), "const a = 2\n");
+        fs::remove_dir_all(workspace.ancestors().nth(3).unwrap()).unwrap();
     }
 
     #[test]
