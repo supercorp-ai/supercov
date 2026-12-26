@@ -24,6 +24,9 @@ jobs:
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -32,14 +35,15 @@ jobs:
           shared-key: mutation-jvm-supercov
       - run: cargo build --release --bin supercov && cargo build --release -p supercov-engine --example zz_wide
       - run: |
-          mkdir bin && cp target/release/supercov target/release/examples/zz_wide bin/
+          mkdir wide-bin
+          cp target/release/supercov target/release/examples/zz_wide wide-bin/
           at=https://repo1.maven.org/maven2/org/jacoco
-          curl -sSfL "$at/org.jacoco.agent/0.8.16/org.jacoco.agent-0.8.16-runtime.jar" -o bin/jacocoagent.jar
-          curl -sSfL "$at/org.jacoco.cli/0.8.16/org.jacoco.cli-0.8.16-nodeps.jar" -o bin/jacococli.jar
+          curl -sSfL "$at/org.jacoco.agent/0.8.16/org.jacoco.agent-0.8.16-runtime.jar" -o wide-bin/jacocoagent.jar
+          curl -sSfL "$at/org.jacoco.cli/0.8.16/org.jacoco.cli-0.8.16-nodeps.jar" -o wide-bin/jacococli.jar
       - uses: actions/upload-artifact@v4
         with:
           name: supercov-bin
-          path: bin
+          path: wide-bin
   project:
     name: ${{ matrix.name }}
     needs: [plan, build]
@@ -74,12 +78,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: supercov-bin
-          path: bin
+          path: wide-bin
       - name: Build, test and measure
         env:
           MODES: ${{ needs.plan.outputs.modes }}
-          BIN: bin
-        run: chmod +x bin/supercov bin/zz_wide && wide/check.sh "${{ matrix.name }}"
+          BIN: wide-bin
+        run: chmod +x wide-bin/supercov wide-bin/zz_wide && wide/check.sh "${{ matrix.name }}"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
