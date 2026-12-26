@@ -1,0 +1,15 @@
+[package]
+name = "ranges"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+mago-allocator = "=1.71.0"
+mago-database = "=1.71.0"
+mago-span = "=1.71.0"
+mago-syntax = "=1.71.0"
+
+[profile.release]
+debug = 1
+
+[workspace]
