@@ -145,7 +145,7 @@ Python's remaining cost on jinja is mostly the post-test analysis every language
 | Tried | Result | Kept? |
 |---|---|---|
 | Keep build output between runs, so Maven or Gradle compiles only what changed (#368) | commons-cli 1.48× → 1.14× | Kept |
-| Gradle: the copy's test tasks are never up to date, in place of `--rerun-tasks`, which ran every task of the build again, all compilation included | kotlinpoet, 5 paired rounds: 30.3 → 19.2 s on an unchanged project (plain 18.0, JaCoCo 21.5), 30.4 → 19.7 s after an edit (18.3, 22.0) | Kept |
+| Gradle: the copy's test tasks are never up to date, in place of `--rerun-tasks`, which ran every task of the build again, all compilation included | kotlinpoet, 5 paired rounds: 30.3 → 19.2 s on an unchanged project (plain 18.0, JaCoCo 21.5), 30.3 → 20.0 s after an edit (18.7, 22.2) | Kept |
 
 ### After the tests (all languages)
 
