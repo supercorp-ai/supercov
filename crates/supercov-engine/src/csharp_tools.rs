@@ -640,6 +640,15 @@ impl Shared {
         };
         connection.write_all(&[&code.to_le_bytes()[..], said.as_bytes()].concat())
     }
+
+    /// [`Self::serve`], and the end of the answer, which a build reads up to.
+    /// On Windows a program that starts meanwhile, such as the compiler this
+    /// build asks for, holds the connection too: closed here alone it would
+    /// stay open for as long as that runs.
+    fn serve_whole(&self, connection: &TcpStream) {
+        let _ = self.serve(connection);
+        let _ = connection.shutdown(std::net::Shutdown::Write);
+    }
 }
 
 /// Answers the builds of one run, for as long as it lasts.
@@ -724,7 +733,7 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
         let _ = came.map(|(connection, _)| {
             let shared = Arc::clone(shared);
             crate::threads::background(move || {
-                let _ = shared.serve(&connection);
+                shared.serve_whole(&connection);
             });
         });
     }
@@ -1124,6 +1133,25 @@ mod tests {
         assert_eq!(late.answer(|_| None::<()>), None);
         std::fs::remove_file(root.join("answers/dotnet")).unwrap();
         assert!(shared.start(&answers).is_err());
+    }
+
+    /// What another program holds of a connection does not keep a build
+    /// waiting for more of its answer.
+    #[test]
+    fn an_answer_ends_whoever_holds_the_connection() {
+        let root = directory();
+        let service = Service::start(&root, &root.join("copy"), &root.join("run")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut build = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (connection, _) = listener.accept().unwrap();
+        let held = connection.try_clone().unwrap();
+        build.write_all(&list(&["another run".to_owned()])).unwrap();
+        service.shared.serve_whole(&connection);
+        drop(connection);
+        let limit = std::time::Duration::from_secs(20);
+        build.set_read_timeout(Some(limit)).unwrap();
+        assert_eq!(build.read_to_end(&mut Vec::new()).unwrap(), 0);
+        drop(held);
     }
 
     /// A run's service with no .NET to answer with, and what one caller is
