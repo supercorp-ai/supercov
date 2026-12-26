@@ -5,18 +5,18 @@ import com.supercov.core.Supercov;
 import com.supercov.core.SupercovException;
 import com.supercov.core.Words;
 import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.io.PrintStream;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.TreeSet;
 import org.apache.maven.execution.MavenExecutionRequest;
 import org.apache.maven.execution.MavenSession;
@@ -80,7 +80,7 @@ abstract class SupercovMojo extends AbstractMojo {
         }
     }
 
-    private Build describe() throws IOException {
+    private Build describe() {
         MavenExecutionRequest request = session.getRequest();
         Build build = new Build();
         build.directory = new File(session.getExecutionRootDirectory());
@@ -108,23 +108,22 @@ abstract class SupercovMojo extends AbstractMojo {
             build.commands = home == null ? null : new File(home, "bin");
         }
         build.tests.addAll(Words.of(testGoals));
-        build.tests.addAll(given(build.directory.toPath(), home));
+        build.tests.addAll(given(build.directory, home));
         return build;
     }
 
     /** What this build was given on its command line that changes what the tests do. */
-    private List<String> given(Path directory, String home) throws IOException {
+    private List<String> given(File directory, String home) {
         MavenExecutionRequest request = session.getRequest();
         List<String> given = new ArrayList<>();
-        Set<String> kept = kept(directory);
+        List<String> typed = typed();
         for (String name : new TreeSet<>(session.getUserProperties().stringPropertyNames())) {
-            String property = "-D" + name + "=" + session.getUserProperties().getProperty(name);
-            if (!name.startsWith("supercov.") && !kept.contains(property)) {
-                given.add(property);
+            // Maven 4 has properties of its own among them.
+            if (!name.startsWith("supercov.") && !name.startsWith("session.") && (typed.isEmpty() || isTyped(name, typed))) {
+                given.add("-D" + name + "=" + session.getUserProperties().getProperty(name));
             }
         }
         List<String> profiles = new ArrayList<>(request.getActiveProfiles());
-        profiles.removeAll(session.getSettings().getActiveProfiles());
         request.getInactiveProfiles().forEach(profile -> profiles.add("!" + profile));
         with(given, "-P", profiles);
         List<String> modules = new ArrayList<>(request.getSelectedProjects());
@@ -134,7 +133,7 @@ abstract class SupercovMojo extends AbstractMojo {
         flag(given, "-am", make.equals(MavenExecutionRequest.REACTOR_MAKE_UPSTREAM) || make.equals(MavenExecutionRequest.REACTOR_MAKE_BOTH));
         flag(given, "-amd", make.equals(MavenExecutionRequest.REACTOR_MAKE_DOWNSTREAM) || make.equals(MavenExecutionRequest.REACTOR_MAKE_BOTH));
         File user = new File(System.getProperty("user.home"), ".m2");
-        file(given, "-f", request.getPom(), new File(directory.toFile(), "pom.xml"));
+        file(given, "-f", request.getPom(), new File(directory, "pom.xml"));
         file(given, "-s", request.getUserSettingsFile(), new File(user, "settings.xml"));
         file(given, "-gs", request.getGlobalSettingsFile(), new File(home, "conf/settings.xml"));
         file(given, "-t", request.getUserToolchainsFile(), new File(user, "toolchains.xml"));
@@ -146,20 +145,28 @@ abstract class SupercovMojo extends AbstractMojo {
         flag(given, "-o", request.isOffline());
         flag(given, "-B", !request.isInteractiveMode());
         flag(given, "-q", request.getLoggingLevel() == MavenExecutionRequest.LOGGING_LEVEL_ERROR);
-        flag(given, "-ntp", request.getTransferListener().getClass().getSimpleName().startsWith("Quiet"));
+        flag(given, "-ntp", typed.contains("-ntp") || typed.contains("--no-transfer-progress"));
         flag(given, "-fae", MavenExecutionRequest.REACTOR_FAIL_AT_END.equals(request.getReactorFailureBehavior()));
         flag(given, "-fn", MavenExecutionRequest.REACTOR_FAIL_NEVER.equals(request.getReactorFailureBehavior()));
         return given;
     }
 
-    /** What the build started here is given again without a word from this one. */
-    private static Set<String> kept(Path directory) throws IOException {
-        Set<String> kept = new HashSet<>(Words.of(Objects.toString(System.getenv("MAVEN_ARGS"), "")));
-        Path config = directory.resolve(".mvn/maven.config");
-        if (Files.exists(config)) {
-            kept.addAll(Words.of(new String(Files.readAllBytes(config), StandardCharsets.UTF_8)));
-        }
-        return kept;
+    /**
+     * The words of Maven's command line, as the JVM keeps them, but for those
+     * of MAVEN_ARGS: the build started here has these again, as it has what
+     * the project's and Maven's own files say. None where Maven is not a
+     * process of its own, as under its daemon.
+     */
+    private static List<String> typed() {
+        String line = System.getProperty("sun.java.command", "");
+        List<String> typed = new ArrayList<>(line.contains("classworlds") ? Arrays.asList(line.split(" ")) : Collections.<String>emptyList());
+        typed.removeAll(Words.of(Objects.toString(System.getenv("MAVEN_ARGS"), "")));
+        return typed;
+    }
+
+    /** Whether a word gives the property: {@code -Dname=value}, {@code -Dname}, or {@code name=value} after {@code -D}. */
+    private static boolean isTyped(String name, List<String> typed) {
+        return typed.stream().map(word -> word.replaceFirst("^(-D|--define=)", "")).anyMatch(word -> word.equals(name) || word.startsWith(name + "="));
     }
 
     private static void with(List<String> given, String option, List<String> values) {
@@ -190,13 +197,22 @@ abstract class SupercovMojo extends AbstractMojo {
         Thread stop = new Thread(process::destroy);
         Runtime.getRuntime().addShutdownHook(stop);
         process.getOutputStream().close();
-        Thread errors = new Thread(() -> copy(process.getErrorStream(), shown ? System.err : null));
+        Thread errors = new Thread(() -> copy(process.getErrorStream(), shown ? output(FileDescriptor.err, System.err) : null));
         errors.start();
-        copy(process.getInputStream(), shown ? System.out : null);
+        copy(process.getInputStream(), shown ? output(FileDescriptor.out, System.out) : null);
         errors.join();
         int exit = process.waitFor();
         Runtime.getRuntime().removeShutdownHook(stop);
         return exit;
+    }
+
+    /**
+     * Where this build prints. Maven 4 takes what a plugin gives
+     * {@code System.out} for its own log and marks every line; under Maven's
+     * daemon that is the only way to the terminal.
+     */
+    private static OutputStream output(FileDescriptor terminal, PrintStream maven) {
+        return System.getProperty("mvnd.home") == null ? new FileOutputStream(terminal) : maven;
     }
 
     private static void copy(InputStream from, OutputStream to) {

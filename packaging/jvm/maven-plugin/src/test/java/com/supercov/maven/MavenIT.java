@@ -40,6 +40,9 @@ class MavenIT {
         assertContains(output, "command: mvn test " + REPOSITORY + " -B -ntp\n", "Lines      83.33% (5/6)", "Total       2",
             "Nothing changed since", "core/src/main/java/shop/Cart.java  1 line not executed",
             "mutants, on lines changed since main");
+        // Maven 4 marks what a plugin prints; Supercov's reports are as they are.
+        assertContains(output, "\nCoverage\n");
+        assertTrue(output.indexOf(":test (default-cli)") < output.indexOf("[supercov] detected a Maven project"), output);
     }
 
     @Test
@@ -51,15 +54,17 @@ class MavenIT {
         assertContains(run(0, goal + "help"), "supercov:changes", "supercov:mutants", "supercov:test");
     }
 
-    @Test
-    void whatTheTestsAreGivenIsWhatThisBuildWasGiven() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"3.6.3", LATEST, "4.0.0-rc-7"})
+    void whatTheTestsAreGivenIsWhatThisBuildWasGiven(String version) throws Exception {
+        maven = version;
         project("<plugin>" + PLUGIN + "</plugin>");
         write(".mvn/maven.config", "-Dkept=1\n-Dchanged=1\n");
         write("settings.xml", "<settings/>");
         assertContains(
-            run(0, "supercov:test", "-Dsupercov.testGoals=verify -DskipITs", "-Dchanged=2", "-Pfast,!slow", "-pl", "core", "-am", "-T", "2", "-fae",
-                "-s", "settings.xml"),
-            "command: mvn verify -DskipITs -Dchanged=2 " + REPOSITORY + " -P fast,!slow -pl core -am -s "
+            run(0, "supercov:test", "-Dsupercov.testGoals=verify -DskipITs", "-Dchanged=2", "-D", "words=a b", "-Pfast,!slow", "-pl", "core", "-am",
+                "-T", "2", "-fae", "-s", "settings.xml"),
+            "command: mvn verify -DskipITs -Dchanged=2 " + REPOSITORY + " -Dwords=a b -P fast,!slow -pl core -am -s "
                 + directory.toRealPath().resolve("settings.xml") + " -T 2 -B -ntp -fae\n",
             "Total       1");
     }
@@ -97,8 +102,8 @@ class MavenIT {
             + "<supercov.base>main</supercov.base><supercov.downloadUrl>" + Paths.get("../build/release").toUri() + "</supercov.downloadUrl></properties>\n"
             + "<dependencies><dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.14.5</version><scope>test</scope></dependency></dependencies>\n"
             + "<build><pluginManagement><plugins>\n"
-            // Plugins that Maven 3.6.3 can run, and that the build of this one has.
-            + managed("clean", "3.5.0") + managed("resources", "3.5.0") + managed("compiler", "3.16.0") + managed("surefire", "3.7.0") + managed("jar", "3.5.1")
+            // The last that run in Maven 3.6.3.
+            + managed("clean", "3.4.0") + managed("resources", "3.3.1") + managed("compiler", "3.14.0") + managed("surefire", "3.5.4") + managed("jar", "3.4.2")
             + "</plugins></pluginManagement><plugins>" + plugin + "</plugins></build>\n"
             + "<profiles><profile><id>fast</id></profile><profile><id>slow</id></profile></profiles>\n</project>\n");
         module("core", "");
