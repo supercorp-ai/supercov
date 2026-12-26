@@ -58,7 +58,8 @@ const PROJECTS = {
     after: "\nplugins {\n",
     line: `  ${gradleLine}\n`,
     tool: "./gradlew",
-    // Those of two modules: another does not compile once it is measured.
+    // Those of two modules: another does not compile in a run that lists its
+    // mutants, by the plugin or by the command.
     tests: ":kotlinpoet:test :interop:javapoet:test",
   },
   "commons-csv": {
