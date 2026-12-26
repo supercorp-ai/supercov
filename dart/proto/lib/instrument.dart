@@ -57,7 +57,11 @@ Instrumented instrument({
   if (!isPart(unit)) edits.open(importOffset(unit), "import '$runtime' as _\$s;");
   final visitor = _Coverage(map, edits, unit.lineInfo, patterns: language >= Version(3, 0, 0));
   unit.accept(visitor);
-  _lines(unit, map);
+  _lines(unit, map, visitor.quiet);
+  for (final (offset, point) in visitor._starts) {
+    final points = map.lines[visitor._line(offset)] ??= [];
+    if (!points.contains(point)) points.add(point);
+  }
   var text = edits.render();
   if (map.points > 0) {
     text += '\nint ${[for (var p = 0; p < map.points; p++) '_\$${index}_$p=0'].join(',')}'
@@ -67,8 +71,10 @@ Instrumented instrument({
 }
 
 /// Finds the innermost range of every token and notes its point on the line.
-void _lines(CompilationUnit unit, SourceMap map) {
+void _lines(CompilationUnit unit, SourceMap map, List<(int, int)> skipped) {
   final regions = [...map.regions]..sort((a, b) => a.start != b.start ? a.start - b.start : b.end - a.end);
+  final parameters = [...skipped]..sort((a, b) => a.$1 - b.$1);
+  var parameter = 0;
   const quiet = {
     TokenType.CLOSE_CURLY_BRACKET, TokenType.OPEN_CURLY_BRACKET, TokenType.CLOSE_PAREN, //
     TokenType.CLOSE_SQUARE_BRACKET, TokenType.SEMICOLON, TokenType.COMMA, TokenType.OPEN_PAREN,
@@ -80,6 +86,10 @@ void _lines(CompilationUnit unit, SourceMap map) {
       open.add(regions[next++]);
     }
     open.removeWhere((region) => region.end <= token!.offset);
+    while (parameter < parameters.length && parameters[parameter].$2 <= token.offset) {
+      parameter++;
+    }
+    if (parameter < parameters.length && parameters[parameter].$1 <= token.offset) continue;
     if (open.isEmpty || quiet.contains(token.type)) continue;
     var best = open.first;
     for (final region in open) {
@@ -94,22 +104,29 @@ void _lines(CompilationUnit unit, SourceMap map) {
 /// Where the variable that keeps one evaluation of a decision is declared, so
 /// that recursion, exceptions and `await` cannot mix two evaluations up.
 abstract class _Slot {
-  void declare(String name);
+  /// Returns the text that reads and writes the variable.
+  String declare(String name);
 }
 
 class _StatementSlot implements _Slot {
   final text = StringBuffer();
   @override
-  void declare(String name) => text.write('int $name=0;');
+  String declare(String name) {
+    text.write('int $name=0;');
+    return name;
+  }
 }
 
+/// A variable of a pattern cannot be assigned in its own case, so it holds an
+/// object with one field.
 class _ExpressionSlot implements _Slot {
   final open = StringBuffer();
   final close = StringBuffer();
   @override
-  void declare(String name) {
-    open.write('(switch(0){int $name=>(');
+  String declare(String name) {
+    open.write('(switch(_\$s.K()){final $name=>(');
     close.write(')})');
+    return '$name.m';
   }
 }
 
@@ -118,7 +135,10 @@ class _SharedSlot implements _Slot {
   _SharedSlot(this.names);
   final List<String> names;
   @override
-  void declare(String name) => names.add(name);
+  String declare(String name) {
+    names.add(name);
+    return name;
+  }
 }
 
 class _Coverage extends RecursiveAstVisitor<void> {
@@ -129,6 +149,15 @@ class _Coverage extends RecursiveAstVisitor<void> {
   final LineInfo lineInfo;
   final bool patterns;
   final shared = <String>[];
+
+  /// Where functions start. The line counts even if it holds only `() {`.
+  final _starts = <(int, int)>[];
+
+  /// Parameter lists: declarations, not code that runs.
+  final quiet = <(int, int)>[];
+  void _quiet(FormalParameterList? list) {
+    if (list != null) quiet.add((list.offset, list.end));
+  }
 
   _Slot? _slot;
   bool _assert = false;
@@ -212,7 +241,11 @@ class _Coverage extends RecursiveAstVisitor<void> {
     switch (statement) {
       case LabeledStatement():
         final inner = statement.statement;
-        inner is Block ? _block(inner) : _inside(inner);
+        if (inner is Block) {
+          _block(inner);
+        } else {
+          _inside(inner);
+        }
       case IfStatement():
         _if(statement);
       case ForStatement():
@@ -329,9 +362,8 @@ class _Coverage extends RecursiveAstVisitor<void> {
     String? mask;
     final id = map.decisions.length;
     if (masked) {
-      mask = '_\$m${map.index}_$id';
+      mask = (_slot ?? _SharedSlot(shared)).declare('_\$m${map.index}_$id');
       map.masks++;
-      (_slot ?? _SharedSlot(shared)).declare(mask);
       edits.open(condition.offset, '((');
     }
     final rows = <List<int>>[];
@@ -533,22 +565,26 @@ class _Coverage extends RecursiveAstVisitor<void> {
     return point;
   }
 
-  void _function(String name, int start, FunctionBody body) {
+  void _function(String name, int start, FunctionBody body, FormalParameterList? parameters) {
+    _quiet(parameters);
     final point = _body(body);
     if (point == null) return;
+    _starts.add((start, point));
     map.functions.add(Function_(name, _line(start), point));
     _region(start, body.offset, point);
   }
 
   @override
   void visitFunctionDeclaration(FunctionDeclaration node) =>
-      _function(node.name.lexeme, node.name.offset, node.functionExpression.body);
+      _function(node.name.lexeme, node.name.offset, node.functionExpression.body, node.functionExpression.parameters);
 
   @override
-  void visitFunctionExpression(FunctionExpression node) => _function('<closure>', node.offset, node.body);
+  void visitFunctionExpression(FunctionExpression node) =>
+      _function('<closure>', node.offset, node.body, node.parameters);
 
   @override
-  void visitMethodDeclaration(MethodDeclaration node) => _function(node.name.lexeme, node.name.offset, node.body);
+  void visitMethodDeclaration(MethodDeclaration node) =>
+      _function(node.name.lexeme, node.name.offset, node.body, node.parameters);
 
   void _initializers(List<ConstructorInitializer> initializers) {
     for (final initializer in initializers) {
@@ -573,25 +609,45 @@ class _Coverage extends RecursiveAstVisitor<void> {
   void visitConstructorDeclaration(ConstructorDeclaration node) {
     if (node.constKeyword != null) return _unmeasured('const constructor');
     if (node.externalKeyword != null || node.redirectedConstructor != null) return;
+    for (final initializer in node.initializers) {
+      if (initializer is RedirectingConstructorInvocation) return _redirecting(node, initializer);
+    }
     _initializers(node.initializers);
     final body = node.body;
     final start = node.name?.offset ?? node.parameters.offset;
-    if (body is! EmptyFunctionBody) return _function(node.name?.lexeme ?? 'new', node.offset, body);
+    if (body is! EmptyFunctionBody) return _function(node.name?.lexeme ?? 'new', node.offset, body, node.parameters);
     if (node.factoryKeyword != null) return;
-    if (node.initializers.any((initializer) => initializer is RedirectingConstructorInvocation)) {
-      return _unmeasured('redirecting constructor');
-    }
     final point = _point();
     edits.replace(body.semicolon.offset, body.semicolon.end, '{${_hit(point)}}');
     map.functions.add(Function_(node.name?.lexeme ?? 'new', _line(start), point));
     _region(node.offset, node.end, point);
+    _starts.add((node.offset, point));
+    _quiet(node.parameters);
+  }
+
+  /// Such a constructor has no body. Its first argument is evaluated whenever
+  /// it is called, so the probe goes there.
+  void _redirecting(ConstructorDeclaration node, RedirectingConstructorInvocation call) {
+    final arguments = call.argumentList.arguments;
+    if (arguments.isEmpty) return _unmeasured('redirecting constructor without arguments');
+    final saved = _slot;
+    _slot = _SharedSlot(shared);
+    final point = _wrapped(arguments.first.argumentExpression);
+    for (final argument in arguments.skip(1)) {
+      argument.argumentExpression.accept(this);
+    }
+    _slot = saved;
+    map.functions.add(Function_(node.name?.lexeme ?? 'new', _line(node.name?.offset ?? node.parameters.offset), point));
+    _region(node.offset, node.end, point);
+    _starts.add((node.offset, point));
+    _quiet(node.parameters);
   }
 
   @override
   void visitPrimaryConstructorBody(PrimaryConstructorBody node) {
     if (node.declaration?.constKeyword != null) return _unmeasured('const constructor');
     _initializers(node.initializers);
-    if (node.body is! EmptyFunctionBody) _function('new', node.offset, node.body);
+    if (node.body is! EmptyFunctionBody) _function('new', node.offset, node.body, null);
   }
 
   void _class(AstNode node, {required bool constant}) {

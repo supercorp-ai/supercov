@@ -51,7 +51,11 @@ class Workspace {
       if (path == package) language = Version.parse('${entry['languageVersion']}.0');
     }
     base ??= p.join(Directory.systemTemp.path, 'supercov-dart');
-    final copy = p.join(base, '${p.basename(root)}-${root.hashCode.toUnsigned(32).toRadixString(16)}', p.basename(root));
+    var hash = 5381;
+    for (final unit in root.codeUnits) {
+      hash = (hash * 33 ^ unit) & 0xffffffff;
+    }
+    final copy = p.join(base, '${p.basename(root)}-${hash.toRadixString(16)}', p.basename(root));
     return Workspace._(package, root, copy, config.path, language);
   }
 

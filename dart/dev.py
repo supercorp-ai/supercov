@@ -1,6 +1,6 @@
 """Builds the prototype and tries it. usage: dev.py <name> <out> <step>...
 
-Steps: fixture   cov:<project>
+Steps: fixture   cov:<project>   mut:<project>[:<files,>[:<options,>]]
 """
 
 import json
@@ -62,6 +62,17 @@ def try_package(name, package, out, command, vm_command, env=None):
     return copy
 
 
+def mutate(name, package, out, command, options=()):
+    """Runs the prototype's mutation testing from nothing and again from its kept copy."""
+    (out / 'logs').mkdir(parents=True, exist_ok=True)
+    log = out / 'logs' / f'{name}-mutate.log'
+    with open(log, 'w') as file:
+        code = subprocess.run([str(a) for a in [TOOL, 'mutate', '--out', out / f'{name}-mutate', *options, '--', *command]],
+                              cwd=package, stdout=file, stderr=subprocess.STDOUT).returncode
+    print(f'== {name} mutate: exit {code}', flush=True)
+    show(log, 70 if code else 5)
+
+
 def main():
     _, out, *steps = sys.argv[1:]
     out = Path(out).resolve()
@@ -73,15 +84,21 @@ def main():
             package = WORK / 'fixture'
             shutil.copytree(HERE / 'fixture', package, dirs_exist_ok=True)
             subprocess.run(['dart', 'pub', 'get'], cwd=package, check=True, stdout=subprocess.DEVNULL)
-            try_package('fixture', package, out, ['dart', 'test'], ['dart', 'test', '--coverage-path=coverage/lcov.info'])
-        elif kind == 'cov':
+            try_package('fixture', package, out, ['dart', 'test'], ['dart', 'test', '--coverage-path=coverage/lcov.info', '--branch-coverage'])
+            mutate('fixture', package, out, ['dart', 'test'])
+        elif kind in ('cov', 'mut'):
             name = options[0]
             common.WORK = WORK / name
             bench = Bench(name, out / name)
             bench.source = WORK / name / 'source'
             bench.prepare()
             package = bench.source / bench.project['package']
-            try_package(name, package, out, bench.test_command('plain'), bench.test_command('coverage'))
+            if kind == 'mut':
+                extra = ['--files', options[1]] if options[1:] and options[1] else []
+                extra += options[2].split(',') if options[2:] else []
+                mutate(name, package, out, bench.test_command('plain'), extra)
+                continue
+            try_package(name, package, out, bench.test_command('plain'), bench.test_command('branch'))
         else:
             raise SystemExit(f'unknown step {step}')
     copies = Path('/tmp/supercov-dart')
@@ -90,6 +107,8 @@ def main():
             print(file)
         for copy in copies.glob('fixture-*/fixture/lib'):
             shutil.copytree(copy, out / 'fixture-rewritten', dirs_exist_ok=True)
+        for copy in copies.glob('*/*.supercov/mutants/lib'):
+            shutil.copytree(copy, out / 'mutant-build' / copy.parts[-3], dirs_exist_ok=True)
 
 
 main()

@@ -84,11 +84,13 @@ def dart_mutant(bench, seconds, files):
     bench.discard(root)
 
 
-def mutation_test_config(bench, package):
+def mutation_test_config(bench, names):
     """The XML file a Flutter package needs, since the default command is `dart test`."""
     command = 'flutter test --no-pub' if bench.project['flutter'] else ' '.join(bench.test_command())
     config = bench.out / 'mutation_test.xml'
-    config.write_text('<?xml version="1.0" encoding="UTF-8"?>\n<mutations version="1.1">\n  <commands>\n'
+    files = ''.join(f'    <file>{name}</file>\n' for name in names)
+    config.write_text('<?xml version="1.0" encoding="UTF-8"?>\n<mutations version="1.1">\n'
+                      f'  <files>\n{files}  </files>\n  <commands>\n'
                       f'    <command name="tests" expected-return="0" timeout="120">{command}</command>\n'
                       '  </commands>\n</mutations>\n')
     return config
@@ -98,10 +100,10 @@ def mutation_test(bench, dry, seconds=600, files=''):
     activate(bench, 'mutation_test')
     root, package = bench.checkout('mutation_test')
     names = [name for name in files.split(',') if name] or lib_files(package)
-    config = mutation_test_config(bench, package)
+    config = mutation_test_config(bench, names)
     # Rules given with --rules replace the builtin ones, so the config goes in as an input file.
     command = ['dart', 'pub', 'global', 'run', 'mutation_test', *(['--dry'] if dry else []),
-               '-o', bench.out / 'mutation_test', '-f', 'all', config, *names]
+               '-o', bench.out / 'mutation_test', '-f', 'all', config]
     bench.run('mutation_test/' + ('dry' if dry else 'clean'), command, package, timeout=int(seconds), tail=30)
     bench.discard(root)
 

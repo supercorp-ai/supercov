@@ -110,5 +110,5 @@ int unpack() {
 
 int fibonacci(int n) => n < 2 ? n : fibonacci(n - 1) + fibonacci(n - 2);
 void nothing() => fibonacci(1);
-Never fail(String why) => throw StateError(why);
+Never explode(String why) => throw StateError(why);
 int? depth(int n) => n > 0 && (depth(n - 1) ?? 0) >= 0 || n < -3 ? n : null;

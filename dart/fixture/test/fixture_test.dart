@@ -45,7 +45,7 @@ void main() {
       expect(fibonacci(10), 55);
       expect(depth(3), 3);
       nothing();
-      expect(() => fail('x'), throwsStateError);
+      expect(() => explode('x'), throwsStateError);
     });
   });
 

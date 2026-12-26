@@ -20,6 +20,14 @@ Never get n => throw StateError('supercov: not reached');
 @pragma('vm:prefer-inline')
 bool b(int _) => true;
 
+/// One evaluation of a decision inside an expression.
+class K {
+  int m = 0;
+}
+
+/// Set by the program that runs mutants: nothing is recorded there.
+bool off = false;
+
 class _Scope {
   _Scope(this.name, this.kind);
   final String name;
@@ -84,7 +92,7 @@ void _open(_Scope scope) {
 }
 
 bool attached(String file) {
-  if (_file != null) return true;
+  if (off || _file != null) return true;
   _file = file;
   return false;
 }

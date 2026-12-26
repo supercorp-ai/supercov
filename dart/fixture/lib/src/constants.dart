@@ -57,7 +57,7 @@ String describe(Object? value) {
       return 'shape';
     case int n when n > 10 && n < 20 || n == 42:
       return 'teen';
-    case < 5:
+    case int() && < 5:
       return 'small';
     case const Point(1, 2):
       return 'one-two';
