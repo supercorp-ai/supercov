@@ -2,6 +2,7 @@
 import collections
 import glob
 import json
+import re
 import struct
 import sys
 
@@ -32,6 +33,44 @@ def theirs():
             for file, lines in files.items():
                 tests[test if test >= 0 else NONE][file].update(lines.values() if isinstance(lines, dict) else lines)
     return tests
+
+
+def lines_beside_cases(manifest):
+    """Lines that hold a `case` and a statement: its comparison runs without it."""
+    found = collections.defaultdict(set)
+    for file, points in manifest.items():
+        for branch in points["branches"]:
+            for label in branch["outcomes"] if branch["kind"] == "switch" else ():
+                if match := re.match(r"case (\d+)#", label):
+                    found[file[len(prefix) + 1:]].add(int(match[1]))
+    return found
+
+
+def closing_jumps():
+    """Lines where a run of opcodes is only the jump that ends a block or a loop."""
+    ops, function = collections.defaultdict(dict), None
+    try:
+        dump = open(f"{where}/opcodes.txt", errors="replace")
+    except FileNotFoundError:
+        return collections.defaultdict(set)
+    for text in dump:
+        if text.startswith("FILE "):
+            file, function = text[5:].strip(), None
+        elif re.match(r"\S.*:$", text) and not re.match(r"(LIVE RANGES|EXCEPTION TABLE|DYNAMIC FUNCTION)", text):
+            function = text.strip()[:-1]
+        elif (match := re.match(r"(\d{4}) (.*)$", text)) and function:
+            ops[file, function.lower()][int(match[1])] = match[2]
+    lines = collections.defaultdict(set)
+    for path in glob.glob(f"{where}/xdebug-branches/*.jsonl"):
+        for record in open(path):
+            for file, data in json.loads(record)["1"].items():
+                for function, branches in data["functions"].items():
+                    code = ops.get((file, re.sub(r"\{trait-method:.*", "", function).replace("->", "::").lower()))
+                    for branch in branches["branches"].values() if code else ():
+                        if branch["line_start"] == branch["line_end"] and branch["hit"] and all(
+                                re.match(r"EXT_STMT|JMP \d|JMPNZ bool\(true\)|NOP", code.get(n, "")) for n in range(branch["op_start"], branch["op_end"] + 1)):
+                            lines[file].add(branch["line_start"])
+    return lines
 
 
 if __name__ == "__main__":
@@ -73,6 +112,7 @@ if __name__ == "__main__":
                 other[(file, line)] += 1
     print(f"line hits per test, both: {same}; only ours: {sum(only_ours.values())} at {len(only_ours)} lines; "
           f"only Xdebug: {sum(only_xdebug.values())} at {len(only_xdebug)} lines")
+    beside_case, closing = lines_beside_cases(manifest), closing_jumps()
     for label, counter in (("ours", only_ours), ("Xdebug", only_xdebug)):
         reasons = collections.Counter()
         for (file, line), count in counter.items():
@@ -88,6 +128,12 @@ if __name__ == "__main__":
                 for test, hits in mine.items() if any(k in hits for s in statements for k in s["keys"]))
             if label == "ours" and end > line and moved:
                 reasons["statement over several lines, which Xdebug reports on a later line of it"] += 1
+                continue
+            if label == "Xdebug" and line in beside_case[file]:
+                reasons["`case` on the same line, whose comparison ran and its statement did not"] += 1
+                continue
+            if label == "Xdebug" and line in closing[file]:
+                reasons["jump that closes a block, which carries the line of the last statement inside"] += 1
                 continue
             reasons["UNEXPLAINED"] += 1
             print(f"  unexplained, only {label}: {file}:{line} {kinds} in {count} tests, first {example[(file, line)]}")

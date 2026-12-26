@@ -98,7 +98,13 @@ for name, listed in sorted(jumps.items()):
                 copies.update(range(number + 1, int(rest.split()[-1])))
         actual = [(number, op) for number, (op, _) in sorted(ops.items()) if op in JUMP and number not in copies]
         expected = function["sites"]
-        if [re.sub("_RW?$", "", op) if op.startswith("FE") else op for _, op in actual] != [s["op"] for s in expected]:
+        plain = lambda jumps: [re.sub("_RW?$", "", op) if op.startswith("FE") else op for _, op in jumps]
+        endless = set()
+        if plain(actual) != [s["op"] for s in expected]:
+            # `for (;;)` jumps back on a constant, with no condition in the source.
+            endless = {number for number, op in actual if op == "JMPNZ" and ops[number][1].strip().startswith("bool(true)")}
+            actual = [e for e in actual if e[0] not in endless]
+        if plain(actual) != [s["op"] for s in expected]:
             totals["functions whose jumps do not line up"] += 1
             print("  jumps differ:", name, function["name"], function["line"], len(actual), len(expected), [op for _, op in actual][:12], [s["op"] for s in expected][:12])
             continue
@@ -127,6 +133,10 @@ for name, listed in sorted(jumps.items()):
                 if len(kept) == len(two_way):
                     break
             else:
+                # Code after a `return` that `finally` follows is compiled but never listed.
+                numbers = {number for number, edges in table.items() if len(edges) > 1}
+                kept = [e for e in ending if e[0] in numbers]
+            if len(kept) != len(two_way):
                 totals["functions with other branches than the dump"] += 1
                 print("  branches differ:", name, function["name"], function["line"], len(two_way), len(shown), collections.Counter(op for _, op in shown))
                 continue
@@ -160,7 +170,9 @@ for name, listed in sorted(jumps.items()):
                 if a != b:
                     print("  differs:", name, site["line"], site["kind"], op, number, "way", way, "ours", a, "Xdebug", b, ops[number][1])
         for number, op in kept:
-            if op in OTHER:
+            if number in endless:
+                extra["the constant of an endless loop"] += len(by_number[number])
+            elif op in OTHER:
                 extra[op] += len(by_number[number])
             elif number in copies:
                 extra["in the unused copy of a call"] += len(by_number[number])
