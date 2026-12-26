@@ -7733,4 +7733,309 @@ mod tests {
         lock.release().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
+
+    /// A repository installed by pnpm whose package `own` is tested with two
+    /// that use it: `helper`, beside it, and `third`, from npm. `fifth` and
+    /// `other` are the ones that do not.
+    #[cfg(unix)]
+    fn repository() -> crate::test_directory::TestDirectory {
+        let tree = std::env::temp_dir().join(format!("supercov-repository-{}", unique()));
+        fs::create_dir(&tree).unwrap();
+        let tree = crate::test_directory::TestDirectory::adopt(fs::canonicalize(tree).unwrap());
+        for file in [
+            ".git/HEAD",
+            "tsconfig.base.json",
+            "node_modules/.pnpm/third@1/node_modules/third/index.js",
+            "node_modules/.pnpm/third@1/node_modules/third/bin.js",
+            "node_modules/.pnpm/fifth@1/node_modules/fifth/index.js",
+            "node_modules/.pnpm/node.txt",
+            "packages/own/src/index.js",
+            "packages/own/dist/index.js",
+            "packages/helper/index.js",
+            "packages/helper/dist/index.js",
+            "packages/helper/coverage/large.json",
+            "packages/helper/.git/HEAD",
+            "packages/other/index.js",
+        ] {
+            fs::create_dir_all(tree.join(file).parent().unwrap()).unwrap();
+            fs::write(tree.join(file), "as it was").unwrap();
+        }
+        for (package, manifest) in [
+            ("own", r#"{"main": "src/index.js"}"#),
+            ("helper", "{}"),
+            ("other", "{}"),
+        ] {
+            let manifest_path = tree.join("packages").join(package).join("package.json");
+            fs::write(manifest_path, manifest).unwrap();
+        }
+        let store = "../../../node_modules/.pnpm";
+        for (link, to) in [
+            ("node_modules/own", "../packages/own".into()),
+            (
+                "node_modules/third",
+                ".pnpm/third@1/node_modules/third".into(),
+            ),
+            (
+                "node_modules/fifth",
+                ".pnpm/fifth@1/node_modules/fifth".into(),
+            ),
+            (
+                "node_modules/.pnpm/third@1/node_modules/own",
+                "../../../../packages/own".into(),
+            ),
+            (
+                "node_modules/.pnpm/node_modules/own",
+                "../../../packages/own".into(),
+            ),
+            (
+                "node_modules/.pnpm/node_modules/fifth",
+                "../fifth@1/node_modules/fifth".into(),
+            ),
+            ("node_modules/.bin/third", "../third/bin.js".into()),
+            ("node_modules/.bin/fifth", "../fifth/index.js".into()),
+            (
+                "packages/own/node_modules/third",
+                format!("{store}/third@1/node_modules/third"),
+            ),
+            (
+                "packages/own/node_modules/fifth",
+                format!("{store}/fifth@1/node_modules/fifth"),
+            ),
+            ("packages/own/node_modules/helper", "../../helper".into()),
+            (
+                "packages/own/node_modules/.bin/third",
+                "../third/bin.js".into(),
+            ),
+            (
+                "packages/own/node_modules/.bin/fifth",
+                "../fifth/index.js".into(),
+            ),
+            ("packages/helper/node_modules/own", "../../own".into()),
+            ("packages/helper/beside", "../other".into()),
+            ("packages/helper/outside", "../../../outside".into()),
+        ] {
+            let link = tree.join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink::<String, _>(to, link).unwrap();
+        }
+        tree
+    }
+
+    #[cfg(unix)]
+    fn text_of(link: &Path) -> String {
+        let text = std::fs::read_link(link);
+        text.map_or_else(|_| "no link".into(), |text| text.display().to_string())
+    }
+
+    /// A package that a project's tests load, and that uses the project, finds
+    /// the project's copy: it has a copy too, where it would be in the
+    /// repository.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_that_uses_the_project_is_copied_with_it() {
+        let tree = repository();
+        let root = tree.join("packages/own");
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        for again in [false, true] {
+            let copy = timed(&root, &lock, &NOTHING).unwrap();
+            let workspace = &copy.workspace;
+            let around = workspace.join("../..");
+            assert_eq!(
+                copy.beside,
+                [Whole {
+                    package: tree.join("packages/helper"),
+                    copy: workspace.parent().unwrap().join("helper"),
+                }],
+                "{again}"
+            );
+            // Each that uses it leads to the copy, each other to the checkout.
+            let own = fs::canonicalize(workspace).unwrap();
+            for link in [
+                "node_modules/own",
+                "node_modules/.pnpm/third@1/node_modules/own",
+                "packages/helper/node_modules/own",
+            ] {
+                assert_eq!(fs::canonicalize(around.join(link)).unwrap(), own, "{link}");
+            }
+            for (from, link) in [
+                (workspace.as_path(), "node_modules/fifth"),
+                (workspace.as_path(), "node_modules/.bin/fifth"),
+                (around.as_path(), "node_modules/fifth"),
+                (around.as_path(), "node_modules/.bin/fifth"),
+                (around.as_path(), "node_modules/.pnpm/fifth@1"),
+                (around.as_path(), "node_modules/.pnpm/node.txt"),
+                (around.as_path(), "packages/other"),
+                (around.as_path(), "packages/helper/coverage"),
+                (around.as_path(), "packages/helper/outside"),
+                (around.as_path(), "tsconfig.base.json"),
+            ] {
+                let there = if from == workspace { &root } else { &*tree };
+                assert_eq!(
+                    text_of(&from.join(link)),
+                    there.join(link).to_str().unwrap()
+                );
+            }
+            for (link, text) in [
+                (
+                    "third",
+                    "../../../node_modules/.pnpm/third@1/node_modules/third",
+                ),
+                ("helper", "../../helper"),
+                // A tool of one of them starts what is in the copy.
+                (".bin/third", "../third/bin.js"),
+            ] {
+                assert_eq!(text_of(&workspace.join("node_modules").join(link)), text);
+            }
+            assert_eq!(
+                text_of(&around.join("node_modules/.bin/third")),
+                "../third/bin.js"
+            );
+            let helper = around.join("packages/helper");
+            assert_eq!(text_of(&helper.join("beside")), "../other");
+            assert!(helper.join("dist/index.js").is_file());
+            assert!(!helper.join(".git").exists());
+            // What a test writes in either stays in the copy.
+            fs::write(helper.join("index.js"), "changed").unwrap();
+            let original = fs::read_to_string(tree.join("packages/helper/index.js"));
+            assert_eq!(original.unwrap(), "as it was");
+        }
+        lock.release().unwrap();
+    }
+
+    /// What is around a copy is a help: a step of it that fails leaves a link
+    /// to the checkout, as each package has that does not use the project.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_that_cannot_be_copied_is_the_checkouts() {
+        let tree = repository();
+        let root = tree.join("packages/own");
+        let command = ["npx", "vitest"].map(String::from);
+        let beside = Beside::of(&root, &command);
+        let elsewhere = repository();
+        let copy = |fault: &str| {
+            // As a run's copy lies: `.supercov/workspaces/<copy>/<tree>/<project>`.
+            let made = elsewhere.join(".supercov/workspaces/workspace");
+            let _ = fs::remove_dir_all(&made);
+            let workspace = made.join("tree/packages/own");
+            fs::create_dir_all(&workspace).unwrap();
+            let whole = crate::fault::during(fault, || {
+                link_repository_around(&root, &workspace, &beside, &mut OrdinaryCopyOperations)
+            });
+            (made.join("tree"), whole.len())
+        };
+        let (around, whole) = copy("");
+        assert_eq!(whole, 1);
+        assert_eq!(text_of(&around.join("node_modules")), "no link");
+        for (fault, left) in [
+            ("fs.write#workspace.record-unfolded", "packages/helper"),
+            ("fs.write#workspace.record-unfolded@2", "node_modules"),
+            ("fs.create_dir#workspace.around.create-dir", "node_modules"),
+            (
+                "fs.read_dir#workspace.link-modules.read-dir",
+                "node_modules",
+            ),
+            (
+                "fs.create_dir#workspace.link-store.create-dir",
+                "node_modules",
+            ),
+            ("fs.read_dir#workspace.link-store.read-dir", "node_modules"),
+            (
+                "fs.symlink#workspace.link-store.create-link",
+                "node_modules",
+            ),
+            (
+                "fs.read_link#workspace.link-package.read-link",
+                "node_modules",
+            ),
+            (
+                "fs.symlink#workspace.link-package.create-link",
+                "node_modules",
+            ),
+            (
+                "fs.symlink#workspace.link-package.create-link-in-copy",
+                "node_modules",
+            ),
+            (
+                "fs.create_dir_all#workspace.walk.create-dir-all",
+                "packages/helper",
+            ),
+            ("fs.symlink#workspace.walk.link-output", "packages/helper"),
+            ("fs.symlink#workspace.walk.link-out", "packages/helper"),
+        ] {
+            let (around, whole) = copy(fault);
+            assert_eq!(
+                text_of(&around.join(left)),
+                tree.join(left).to_str().unwrap(),
+                "{fault}"
+            );
+            assert_eq!(whole, usize::from(left == "node_modules"), "{fault}");
+        }
+        // Another checkout has no copy, whatever it uses.
+        fs::remove_dir_all(tree.join("packages/helper/.git")).unwrap();
+        let text = "gitdir: /repository/.git/worktrees/helper\n";
+        fs::write(tree.join("packages/helper/.git"), text).unwrap();
+        let (around, whole) = copy("");
+        assert_eq!(whole, 0);
+        assert_eq!(
+            text_of(&around.join("packages/helper")),
+            tree.join("packages/helper").to_str().unwrap()
+        );
+    }
+
+    /// The `node_modules` of a run at the repository's root, with the npm
+    /// package that uses one of its packages: `own` is linked last, to its
+    /// copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_leads_to_the_copy_of_each_of_the_repositorys_packages() {
+        let tree = repository();
+        fs::create_dir_all(tree.join("node_modules/@s")).unwrap();
+        fs::create_dir_all(tree.join("node_modules/@s/fourth")).unwrap();
+        let third = tree.join("node_modules/.pnpm/third@1/node_modules/third");
+        std::os::unix::fs::symlink(third, tree.join("node_modules/@s/third")).unwrap();
+        let beside = Beside::of(&tree, &[]);
+        let elsewhere = repository();
+        let made = elsewhere.join("made");
+        let link = |fault: &str| {
+            let _ = fs::remove_dir_all(&made);
+            crate::fault::during(fault, || link_dependencies(&tree, &beside, &made))
+        };
+        let mut own = link("").unwrap().unwrap();
+        own.sort_by(|left, right| left.link.cmp(&right.link));
+        let own = own
+            .iter()
+            .map(|own| {
+                assert_eq!(own.entry, tree.join("node_modules").join(&own.link));
+                (own.link.to_str().unwrap(), own.local.to_str().unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            own,
+            [
+                (".pnpm/node_modules/own", "packages/own"),
+                (".pnpm/third@1/node_modules/own", "packages/own"),
+                ("own", "packages/own"),
+            ]
+        );
+        assert_eq!(
+            text_of(&made.join("@s/third")),
+            "../.pnpm/third@1/node_modules/third"
+        );
+        assert_eq!(text_of(&made.join(".bin/third")), "../third/bin.js");
+        assert!(!made.join(".pnpm/third@1/node_modules/own").exists());
+        // The files of what it has whole are the checkout's own, by link or
+        // clone, and one that can be neither is linked as it is.
+        let kept = link("directory-clone,fs.create_dir#workspace.link.create-dir").unwrap();
+        assert_eq!(kept.map(|own| own.len()), Some(2));
+        for fault in [
+            "fs.create_dir_all#workspace.link-package.create-dir-all",
+            "fs.read_dir#workspace.link-package.read-dir",
+            "fs.remove_file#workspace.link-store.remove-link",
+        ] {
+            assert!(
+                matches!(link(fault), Err(WorkspaceError::Io { .. })),
+                "{fault}"
+            );
+        }
+    }
 }
