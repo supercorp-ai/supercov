@@ -4,7 +4,8 @@
 // be out: the plugin's own tests run first, on what is about to be published,
 // and it downloads Supercov from the release in them.
 //
-// Usage: node scripts/publish-jvm-plugins.mjs <gradle|maven> [--weekly] [--dry-run]
+// Usage: node scripts/publish-jvm-plugins.mjs <gradle|maven> <--every|--weekly|--dry-run>
+//   --every    this release, whichever it is
 //   --weekly   only where the newest version there is a week old. Maven
 //              Central takes seven releases a month from an organization for
 //              free, and Supercov makes more.
@@ -60,17 +61,17 @@ export function notNow(metadata, version, weekly, now) {
   return weekly && now < next ? `its newest version there is less than a week old; the first release from ${new Date(next).toISOString().slice(0, 16)}Z on is published` : null;
 }
 
-async function main(which, options) {
+async function main(which, how) {
   const registry = REGISTRIES[which];
-  assert(registry, "usage: publish-jvm-plugins.mjs <gradle|maven> [--weekly] [--dry-run]");
-  const dryRun = options.includes("--dry-run");
+  assert(registry && ["--every", "--weekly", "--dry-run"].includes(how), "usage: publish-jvm-plugins.mjs <gradle|maven> <--every|--weekly|--dry-run>");
+  const dryRun = how === "--dry-run";
   const { version } = JSON.parse(readFileSync(resolve(repository, "package.json"), "utf8"));
   if (!dryRun) {
     const missing = registry.secrets.filter((name) => !process.env[name]);
     assert.deepEqual(missing, [], "secrets that are not set");
     const response = await fetch(registry.metadata, { headers: { "user-agent": "supercov-release (https://github.com/supercorp-ai/supercov)", "cache-control": "no-cache" } });
     assert(response.ok || response.status === 404, `${registry.name} answered ${response.status}`);
-    const reason = notNow(response.ok ? await response.text() : null, version, options.includes("--weekly"), Date.now());
+    const reason = notNow(response.ok ? await response.text() : null, version, how === "--weekly", Date.now());
     if (reason) {
       console.log(`[jvm-plugins] ${which} ${version} is not published on ${registry.name}: ${reason}.`);
       return;
@@ -87,4 +88,4 @@ async function main(which, options) {
   console.log(`[jvm-plugins] ${which} ${version} ${dryRun ? "would be" : "is"} published on ${registry.name}.`);
 }
 
-if (process.argv[1] === import.meta.filename) await main(process.argv[2], process.argv.slice(3));
+if (process.argv[1] === import.meta.filename) await main(process.argv[2], process.argv[3]);

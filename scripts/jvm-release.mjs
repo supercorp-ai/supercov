@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { nativePackageFor } from "../bin/native.js";
@@ -58,7 +58,7 @@ if (process.argv[1] === import.meta.filename) {
   const [from, binary] = process.argv.slice(2);
   assert(from, "usage: jvm-release.mjs <native-release directory> | --binary <supercov>");
   const release = from === "--binary"
-    ? packed(resolve(binary), resolve(out, "release"))
+    ? packed(resolve(process.platform === "win32" && !existsSync(binary) ? `${binary}.exe` : binary), resolve(out, "release"))
     : releaseProperties(JSON.parse(readFileSync(resolve(from, "release-set.json"), "utf8")));
   mkdirSync(out, { recursive: true });
   writeFileSync(resolve(out, "release.properties"), release);
