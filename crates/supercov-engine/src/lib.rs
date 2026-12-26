@@ -88,6 +88,7 @@ pub mod php_evidence;
 pub mod php_instrumenter;
 mod php_outline;
 pub mod php_project;
+mod php_reading;
 pub mod php_run;
 pub mod php_workspace;
 pub mod probe_v2;
