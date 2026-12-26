@@ -8,6 +8,7 @@ case $name in
   php-parser) repo=nikic/PHP-Parser ref=de4244d ;;
   math | math-part | math13) repo=brick/math ref=07741d2 ;;
   termwind) repo=nunomaduro/termwind ref=9b85ae4 ;;
+  period) repo=spatie/period ref=395ae5c ;;
 esac
 mkdir -p "$HOME/work"
 git clone -q "https://github.com/$repo" "$HOME/work/$name"
@@ -34,6 +35,7 @@ composer show | grep -E "phpunit/phpunit|php-code-coverage|turbocov" || true
 # PHP-Parser's suite fails when shuffled, and verdicts must be repeatable.
 case $name in
   psr7 | php-parser) sed 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml.dist > phpunit.xml ;;
+  period) cp phpunit.xml.dist phpunit.xml ;;
   math | math-part | math13) sed -i 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml ;;
   termwind) # Its settings are in an old form, which PHPUnit stops accepting once something new is added.
     python3 -c "

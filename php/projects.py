@@ -19,6 +19,7 @@ PROJECTS = {
     "math-part": {"source": "src", "env": {"CALCULATOR": "Native"}, "phpunit": 11, "driver": False,
                   "filter": "^src/(BigRational|BigInteger|RoundingMode|Exception/)", "excludes": ["BigDecimal.php", "BigNumber.php", "Internal"]},
     "termwind": {"source": "src", "env": {}, "phpunit": 13, "driver": True, "runner": "vendor/bin/pest"},
+    "period": {"source": "src", "env": {}, "phpunit": 13, "driver": True, "runner": "vendor/bin/pest"},
     "math13": {"source": "src", "env": {"CALCULATOR": "Native"}, "phpunit": 13, "driver": True},
 }
 

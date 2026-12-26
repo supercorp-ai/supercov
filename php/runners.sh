@@ -28,7 +28,7 @@ one() { # label command...
   for log in "plain-$label" "$label"; do tail -n 6 "$out/$log.log"; done
   ls "$out/$label" | head -12
 }
-if [ "$name" = termwind ]; then
+if [ "$name" != math13 ]; then
   one alone php vendor/bin/pest
   one parallel php vendor/bin/pest --parallel --processes=4
 else
@@ -38,12 +38,7 @@ fi
 python3 "$here/report.py" "$out/manifest.json" "$out/alone"
 python3 "$here/report.py" "$out/manifest.json" "$out/parallel"
 python3 "$here/same_tests.py" "$out/manifest.json" "$out/alone" "$out/parallel" | cut -c1-1500 | tee "$out/same.txt"
-if [ "$name" = termwind ]; then
+if [ "$name" != math13 ]; then
   OUT="$out/mutants" "$here/mutants.sh" "$name"
-  # Pest's own mutation testing, on everything its tests cover.
-  printf 'extension=pcov.so\npcov.enabled=1\npcov.directory=%s\n' "$work/src" > "$HOME/ini/pcov.ini"
-  mkdir -p "$HOME/ini/pcov" && mv "$HOME/ini/pcov.ini" "$HOME/ini/pcov/90.ini"
-  ( cd "$work" && PHP_INI_SCAN_DIR=":$HOME/ini/pcov" timed pest-mutate timeout 900 php vendor/bin/pest --mutate --everything --covered-only --parallel --processes=4 ) > "$out/pest-mutate.log" 2>&1 || echo "exit $?" >> "$out/pest-mutate.log"
-  tail -15 "$out/pest-mutate.log"
 fi
 cat "$out/times.txt"

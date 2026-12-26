@@ -186,7 +186,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [math13]
+        project: [period]
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -211,6 +211,37 @@ jobs:
           path: out
           retention-days: 7
 
+  pest:
+    name: pest ${{ matrix.project }}
+    if: contains(github.event.head_commit.message, '[pest]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [period, termwind]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+          tools: composer, pie
+          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/tools-light.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/project.sh ${{ matrix.project }}
+      - run: php/pest.sh ${{ matrix.project }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: pest-${{ matrix.project }}
+          path: out
+          retention-days: 7
+
   truth:
     name: truth ${{ matrix.project }} ${{ matrix.shard }}
     if: contains(github.event.head_commit.message, '[truth]')
@@ -220,9 +251,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: php-parser, shard: 0, shards: 3 }
-          - { project: php-parser, shard: 1, shards: 3 }
-          - { project: php-parser, shard: 2, shards: 3 }
+          - { project: period, shard: 0, shards: 1 }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -238,8 +267,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
       - run: php/project.sh ${{ matrix.project }}
       - run: mkdir -p out && python3 php/truth.py ${{ matrix.project }} ${{ matrix.shard }} ${{ matrix.shards }} out/truth-${{ matrix.shard }}.json
-      - if: matrix.project == 'termwind'
-        run: php/pest_filter.sh
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
