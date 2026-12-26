@@ -1140,11 +1140,14 @@ module.exports = grammar({
     // keeps the few that rank highest (`@JvmName("get") public fun T.f()`).
     _modifier_identifier: $ => prec.dynamic(-1, alias(
       choice(
+        'external',
+        'final',
         'inline',
         'internal',
         'open',
         'override',
         'private',
+        'protected',
         'public',
       ),
       $.identifier,
