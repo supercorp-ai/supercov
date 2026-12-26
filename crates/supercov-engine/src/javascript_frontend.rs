@@ -277,12 +277,28 @@ pub(crate) fn changed_directory(workspace: &Path) -> PathBuf {
     workspace.join(CHANGED_DIRECTORY)
 }
 
-/// The project files this run rewrote, as the authored list records them.
-pub(crate) fn rewritten_files(workspace: &Path) -> Vec<String> {
-    fs::read(workspace.join(AUTHORED_LIST))
+/// A list this run left beside its runtime, empty where it left none.
+fn list_beside_the_runtime<T: serde::de::DeserializeOwned>(workspace: &Path, name: &str) -> Vec<T> {
+    fs::read(workspace.join(name))
         .ok()
         .and_then(|contents| serde_json::from_slice(&contents).ok())
         .unwrap_or_default()
+}
+
+/// The project files that are in the copy as this run rewrote them. One that
+/// the command has made again since (`node gen.mjs && biome check`) is what
+/// the command made of it, and what its author had written is out of date.
+pub(crate) fn rewritten_files(workspace: &Path) -> Vec<String> {
+    let files = list_beside_the_runtime::<String>(workspace, AUTHORED_LIST);
+    // Two for each: how long its code is, and how long it is with its map.
+    let sizes = list_beside_the_runtime::<u64>(workspace, AUTHORED_SIZES);
+    let as_written = |(at, file): &(usize, String)| {
+        sizes.get(at * 2 + 1).is_none_or(|size| {
+            fs::metadata(workspace.join(file)).is_ok_and(|now| now.len() == *size)
+        })
+    };
+    let files = files.into_iter().enumerate().filter(as_written);
+    files.map(|(_, file)| file).collect()
 }
 
 fn prepend_bun_adapter(preload: Option<&mut toml_edit::Item>, adapter: &str) -> bool {

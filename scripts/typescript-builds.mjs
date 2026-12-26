@@ -73,6 +73,9 @@ try {
   write('tsconfig.kept.json', '{ "extends": "./tsconfig.json", "compilerOptions": { "composite": true } }');
   // Its notes beside what it says of: cleaned up with that, or not.
   write('tsconfig.inside.json', '{ "extends": "./tsconfig.json", "compilerOptions": { "composite": true, "tsBuildInfoFile": "dist/notes.tsbuildinfo" } }');
+  // What makes a source before it is built.
+  write('right.txt', RIGHT);
+  write('make.js', 'require("node:fs").copyFileSync("right.txt", "src/fee.ts");\n');
   write('clean.js', 'for (const path of process.argv.slice(2)) require("node:fs").rmSync(path, { recursive: true, force: true });\n');
   write('tsconfig.types.json', '{ "extends": "./tsconfig.json", "compilerOptions": { "noEmit": true, "declaration": false, "incremental": true } }');
   // What a parameter is, and that it may be left out, its JSDoc says.
@@ -178,6 +181,14 @@ try {
       write('src/fee.ts', RIGHT);
       clean();
       assert.equal(same(`${version}: ${name}, mended`, [command]).plain.status, 0);
+    }
+    // A source that the command makes first is built as it is then.
+    for (const supercov of [false, true]) {
+      clean();
+      write('src/fee.ts', WRONG);
+      const made = run([['make.js'], [tsc, '-p', '.'], TESTS], supercov);
+      assert.deepEqual([made.status, made.errors, made.tests], [0, [], '3'], made.all);
+      write('src/fee.ts', RIGHT);
     }
     // A check's notes are kept for the next run's, apart from the project's.
     clean();

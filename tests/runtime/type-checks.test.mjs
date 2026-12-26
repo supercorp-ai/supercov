@@ -111,6 +111,7 @@ function answers(t, program, { env, first = [] } = {}) {
   write(".supercov/node_modules/.authored/src/empty.ts", "");
   write("src/plain.ts", "plain");
   write(".supercov/node_modules/authored-sources.json", JSON.stringify(["src/a.ts", "src/empty.ts", "src/wrong.ts"]));
+  write(".supercov/node_modules/authored-sizes.json", JSON.stringify(["copy of a", "copy of empty", "copy of wrong"].flatMap(({ length }) => [length, length])));
   write("program.cjs", `
 const ts = require('typescript');
 const { readFileSync, existsSync } = require('node:fs');
@@ -249,6 +250,16 @@ test("ts-node without a service reads and prints them the same", t => {
   assert.equal(answers(t, "return given.createIncrementalCompilerHost(undefined).readFile(file('a.ts'));".replace("undefined", "{ traceResolution: true }")), "a as written");
 });
 
+test("a file made again since a program read it is what it says now", t => {
+  assert.deepEqual(answers(t, `
+    const system = given.createIncrementalCompilerHost({}, ts.sys);
+    const printed = () => given.createLanguageService(host()).getEmitOutput(file('a.ts')).outputFiles[1].text;
+    const before = [printed(), system.readFile(file('a.ts'))];
+    require('node:fs').writeFileSync(file('a.ts'), 'made again');
+    return [before, [printed(), system.readFile(file('a.ts'))]];
+  `), [["COPY OF A", "a as written"], ["MADE AGAIN", "made again"]]);
+});
+
 test("what package.json files say is kept from one program to the next, except where lookups are traced", t => {
   assert.deepEqual(answers(t, `
     const packages = (more) => given.createLanguageService(host(more)).packages;
@@ -371,6 +382,7 @@ function commands(t, { text = LATEST, file = "tsc.js", env = {}, kept = true, at
   write(".supercov/node_modules/.authored/src/a.ts", "a");
   write("src/plain.ts", "plain");
   write(".supercov/node_modules/authored-sources.json", JSON.stringify(["src/a.ts"]));
+  write(".supercov/node_modules/authored-sizes.json", JSON.stringify([9, "copy of a".length]));
   const runtime = (name) => resolve(copy, ".supercov/node_modules", name);
   const tsc = (options, form = "array") => {
     const result = spawnSync(process.execPath, [
@@ -414,6 +426,17 @@ test("tsc checks files as written, and writes the code of the copies", t => {
       assert.deepEqual(tsc({ ...options, declaration: true }).said, [...code, declared.replace("of a", "of copy of a"), ...plain]);
     assert.equal(tsc({ outFile: "all.js", noEmit: true }).emitted, "a");
   }
+});
+
+test("tsc compiles a source the command made just before as it is", t => {
+  const { copy, tsc } = commands(t, { parts: true });
+  writeFileSync(resolve(copy, "src/a.ts"), "made again");
+  assert.deepEqual(tsc({ declaration: true }).said.slice(0, 3), [
+    "/src/a.ts.js MADE AGAIN mark onError sources more",
+    "/src/a.ts.js.map map of made again mark onError sources more",
+    "/src/a.ts.d.ts types of made again mark onError sources more",
+  ]);
+  assert.equal(tsc({ noEmit: true }).emitted, "made again");
 });
 
 test("a tsc that is none of these runs as it is", t => {

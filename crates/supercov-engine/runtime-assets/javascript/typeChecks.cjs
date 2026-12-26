@@ -95,15 +95,20 @@ const keepsTypes = (ts) => {
     };
 };
 
-/** What the author wrote of a file the copy changed, undefined for any other. */
+/**
+ * What the author wrote of a file the copy changed, undefined for any other. It
+ * is asked with the length of the text that is there: a test can make a file
+ * again that a program of its process has read.
+ */
 const written = (readFile) => {
     const texts = new Map();
-    return (name) => {
-        if (!texts.has(name)) {
+    return (name, length) => {
+        let known = texts.get(name);
+        if (known === undefined || (length !== undefined && length !== known.length)) {
             const file = authoredFile(name);
-            texts.set(name, file === name ? undefined : readFile(file));
+            texts.set(name, known = { length, text: file === name ? undefined : readFile(file) });
         }
-        return texts.get(name);
+        return known.text;
     };
 };
 
@@ -115,7 +120,7 @@ const adapt = (ts) => {
         host.getScriptSnapshot = (name) => {
             // Asked first: a host has a file's version from here.
             const copy = getScriptSnapshot.call(host, name);
-            const text = copy && authored(name);
+            const text = copy && authored(name, copy.getLength());
             return text === undefined ? copy : ts.ScriptSnapshot.fromString(text);
         };
         const service = ts.createLanguageService(host, ...rest);
@@ -146,7 +151,7 @@ const adapt = (ts) => {
     const createIncrementalCompilerHost = (options, system = ts.sys) => {
         const readFile = (name, ...rest) => {
             const copy = system.readFile(name, ...rest);
-            return copy === undefined ? copy : authored(name) ?? copy;
+            return copy === undefined ? copy : authored(name, copy.length) ?? copy;
         };
         const host = ts.createIncrementalCompilerHost(options, { ...system, readFile });
         keepsPackages(ts, host, options);

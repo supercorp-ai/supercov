@@ -159,6 +159,17 @@ function sizesOf(file) {
     }
     return rewritten[low] === file && low * 2 < sizes.length ? { code: sizes[low * 2], whole: sizes[low * 2 + 1] } : undefined;
 }
+/**
+ * Whether the copy has such a file as Supercov wrote it. A command can make a
+ * source again before it tests it (`node gen.mjs && tsc`): from then on the file
+ * is what the command made of it, and what its author had written is out of date.
+ */
+function isRewritten(file) {
+    if (!measuredFiles().has(file))
+        return false;
+    const sizes = sizesOf(file);
+    return sizes === undefined || statSync(resolve(__dirname, "../..", file), { throwIfNoEntry: false })?.size === sizes.whole;
+}
 
 // ---- The copies' source maps ----------------------------------------------
 
@@ -730,6 +741,7 @@ module.exports = {
     instanceToken,
     isMeasured,
     isNpm,
+    isRewritten,
     leaveAtOnce,
     localFile,
     makeDirectory,
