@@ -1,0 +1,27 @@
+name: scratch ruby profile
+on:
+  push:
+    branches: [scratch/rubyprof]
+jobs:
+  profile:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: i18n, repo: ruby-i18n/i18n, ref: v1.14.6, test: "bundle exec rake test TESTOPTS=--seed=1" }
+          - { project: money, repo: RubyMoney/money, ref: v6.19.0, test: "bundle exec rspec --seed 1" }
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: { actions: read, contents: read }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v6
+        with: { repository: "${{ matrix.repo }}", ref: "${{ matrix.ref }}", path: work/project, persist-credentials: false }
+      - uses: ruby/setup-ruby@v1
+        with: { ruby-version: "3.3" }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-before, path: bin, run-id: "51937601264", github-token: "${{ github.token }}" }
+      - run: chmod +x bin/*; lscpu | grep 'Model name'; gem install --quiet stackprof; cd work/project && bundle config set --local path vendor/bundle && bundle install --quiet
+      - run: python3 st/ruby.py work/project bin/before out -- ${{ matrix.test }}
