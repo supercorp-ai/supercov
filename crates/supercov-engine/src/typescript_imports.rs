@@ -5,7 +5,7 @@ use crate::fault_fs as fs;
 use crate::source_discovery::{strip_jsonc_comments, strip_trailing_commas};
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -17,7 +17,9 @@ fn json(path: &Path) -> Option<Value> {
 
 fn options(root: &Path, path: &Path, seen: &mut BTreeSet<PathBuf>) -> Option<Map<String, Value>> {
     let path = fs::canonicalize(path).ok()?;
-    if !path.starts_with(root) {
+    // One outside the project is not in its copy, nor is one the copy leaves
+    // out: the command compiles the file without it.
+    if crate::workspace::is_left_out(path.strip_prefix(root).ok()?) {
         return None;
     }
     if !seen.insert(path.clone()) || seen.len() > 32 {
@@ -82,12 +84,14 @@ pub(crate) fn config_paths(root: &Path, files: &[String]) -> BTreeSet<PathBuf> {
     let given = root;
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
     let mut paths = BTreeSet::new();
+    // Each directory is looked into once, and what is above it with it.
+    let mut looked_into = BTreeSet::new();
     for file in files {
         let path = root.join(file);
         for parent in path
             .ancestors()
             .skip(1)
-            .take_while(|p| p.starts_with(&root))
+            .take_while(|p| p.starts_with(&root) && looked_into.insert(p.to_path_buf()))
         {
             let config = parent.join("tsconfig.json");
             if config.exists() {
@@ -105,7 +109,7 @@ pub(crate) fn config_paths(root: &Path, files: &[String]) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-/// Whether `file`'s imports that only types use are erased: by its nearest
+/// Whether a file's imports that only types use are erased: by its nearest
 /// tsconfig alone. tsc, esbuild (tsx, Vite, Vitest), swc, Babel's TypeScript
 /// preset and ts-node all erase them unless that config keeps them, so the
 /// command that runs the file does not decide: on 2026-11-06 a unit run and
@@ -114,21 +118,48 @@ pub(crate) fn config_paths(root: &Path, files: &[String]) -> BTreeSet<PathBuf> {
 /// stripping keeps an inline-type import; a project that runs on it sets
 /// `verbatimModuleSyntax`, and one that does not counts one import less.
 /// A config that cannot be read, or that reaches outside the project, keeps
-/// them.
-pub(crate) fn elides_type_imports(root: &Path, file: &str) -> bool {
-    let root_path = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
-    let root = root_path.as_path();
-    let target = root.join(file);
-    let Some(config) = target
-        .ancestors()
-        .skip(1)
-        .take_while(|dir| dir.starts_with(root))
-        .map(|dir| dir.join("tsconfig.json"))
-        .find(|config| config.exists())
-    else {
-        return false;
-    };
-    let Some(opts) = options(root, &config, &mut BTreeSet::new()) else {
+/// them. Each directory is looked into once, whatever number of files is
+/// asked about.
+pub(crate) struct TypeImports {
+    root: PathBuf,
+    erased: HashMap<PathBuf, bool>,
+}
+
+impl TypeImports {
+    /// Those of the project at `root`.
+    pub(crate) fn of(root: &Path) -> Self {
+        Self {
+            root: fs::canonicalize(root).unwrap_or(root.to_owned()),
+            erased: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn are_erased_in(&mut self, file: &str) -> bool {
+        Path::new(file)
+            .parent()
+            .is_some_and(|directory| self.are_erased_below(directory))
+    }
+
+    fn are_erased_below(&mut self, directory: &Path) -> bool {
+        if let Some(erased) = self.erased.get(directory) {
+            return *erased;
+        }
+        let config = self.root.join(directory).join("tsconfig.json");
+        let erased = if config.exists() {
+            erases_type_imports(&self.root, &config)
+        } else {
+            directory
+                .parent()
+                .is_some_and(|parent| self.are_erased_below(parent))
+        };
+        self.erased.insert(directory.to_owned(), erased);
+        erased
+    }
+}
+
+/// Whether the config at `config` has the compiler erase them.
+fn erases_type_imports(root: &Path, config: &Path) -> bool {
+    let Some(opts) = options(root, config, &mut BTreeSet::new()) else {
         return false;
     };
     [
@@ -146,6 +177,11 @@ pub(crate) fn elides_type_imports(root: &Path, file: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn elides_type_imports(root: &Path, file: &str) -> bool {
+        TypeImports::of(root).are_erased_in(file)
+    }
+
     #[test]
     fn config_chain_preservation_overrides_and_unknowns_fail_closed() {
         let root = std::env::temp_dir().join(format!("supercov-imports-{}", std::process::id()));
@@ -302,7 +338,26 @@ mod tests {
         );
         assert!(!elides("src/nested/deep.ts"));
         assert!(elides("src/main.ts"));
+        // Two that build on one base, which the fingerprint has once.
+        write(
+            "src/nested/tsconfig.json",
+            r#"{"extends":"../../base.json"}"#,
+        );
+        write("tsconfig.json", r#"{"extends":"./base.json"}"#);
+        assert!(elides("src/nested/deep.ts") && elides("src/main.ts"));
+        assert_eq!(
+            config_paths(&root, &["src/nested/deep.ts".to_owned()]),
+            BTreeSet::from(
+                ["base.json", "src/nested/tsconfig.json", "tsconfig.json"]
+                    .map(|name| root.join(name))
+            )
+        );
         fs::remove_file(root.join("src/nested/tsconfig.json")).unwrap();
+        // A base the copy leaves out is not there for the command.
+        fs::create_dir_all(root.join("dist")).unwrap();
+        write("dist/base.json", "{}");
+        write("tsconfig.json", r#"{"extends":"./dist/base.json"}"#);
+        assert!(!elides("src/main.ts"));
         // An empty extends list adds nothing; a missing base is no path.
         write("tsconfig.json", r#"{"extends":[]}"#);
         assert!(elides("src/main.ts"));

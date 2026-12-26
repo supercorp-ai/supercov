@@ -63,13 +63,15 @@ shell(pristine, project.setup, 'setup');
 const directory = join(output, 'project');
 
 // Every file of the run's workspace that Supercov instrumented, by its path
-// in the project, with the hash of its bytes.
+// in the project, with the hash of its bytes. What Supercov keeps there for
+// the next run, instrumented texts among it, is no file of the project.
 function copies(workspace) {
   const found = {};
   const walk = (path) => {
     for (const entry of readdirSync(path, { withFileTypes: true })) {
+      if (entry.name.startsWith('.supercov')) continue;
       const child = join(path, entry.name);
-      if (entry.isDirectory() && entry.name !== '.supercov' && entry.name !== 'node_modules') walk(child);
+      if (entry.isDirectory() && entry.name !== 'node_modules') walk(child);
       else if (entry.isFile()) {
         const bytes = readFileSync(child);
         if (bytes.includes('__supercov')) found[relative(workspace, child)] = createHash('sha256').update(bytes).digest('hex');

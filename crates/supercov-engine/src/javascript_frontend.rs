@@ -1,34 +1,52 @@
 //! JavaScript source frontend for Rust-owned executions.
 //!
-//! The frontend mutates only an already-isolated workspace. JavaScript files
-//! are transformed by the Rust instrumenter; the small Node/browser runtime
-//! remains a language shim and is copied into the workspace under `.supercov`.
+//! What a run puts into its copy of a JavaScript project: the project's
+//! sources, instrumented, its other files in the source scope with the
+//! assertions they make tracked, and the small Node and browser runtime,
+//! which goes under `.supercov`.
+//!
+//! What is made of a file depends on its text and on what is asked for of it,
+//! not on the copy. So a run makes it while the rest of the project is copied
+//! ([`JavascriptFrontend::make`]), takes what is the same from what the run
+//! before it kept ([`crate::js_kept`]), and writes each file once, with the
+//! permissions it has in the project ([`MadeFrontend::place`]).
 
 use crate::fault_fs::{self as fs, OpenOptions};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Instant, SystemTime},
 };
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::Serialize;
 
 use crate::{
+    evidence_archive::EvidenceArchiveEntry,
     js_instrumenter::{
-        CandidateBranch, CandidateDecision, CandidateError, CandidateLimitation, CandidatePoint,
-        instrument_with_import_policy,
+        CandidateError, CandidateLimitation, CandidateOutput, instrument_with_import_policy,
     },
+    js_kept::{Asked, Kept, Made, Making, Part},
     project_discovery::CoverageProject,
-    source_discovery::{SourceLimitation, SourceScope},
+    source_discovery::SourceLimitation,
+    source_manifest::Files,
+    threads::parallel_map_up_to,
+    typescript_imports::TypeImports,
+    workspace::{Ahead, TimedCopy},
 };
 
 const RUNTIME_INSTANCE_MARKER: &str = "__SUPERCOV_RUNTIME_INSTANCE__";
-const FRONTEND_CACHE_SCHEMA_VERSION: u32 = 3;
-const FRONTEND_CACHE_FILE: &str = ".supercov/frontend-cache.json";
-const FRONTEND_CACHE_DIRECTORY: &str = ".supercov/frontend-cache-artifacts";
+/// Where the runtime goes in the copy. Its files live under a node_modules
+/// segment: Node attributes stack frames from node_modules paths to
+/// dependency infrastructure, so deprecation warnings the user's own run
+/// would suppress (Node's isInsideNodeModules check) stay suppressed when
+/// Supercov's module hooks are on the call path.
+const RUNTIME_DIRECTORY: &str = ".supercov/node_modules";
 /// Each file Supercov rewrites, as its author wrote it, and the list of them.
 /// A linter, formatter or type check run by the test command reads these
 /// instead (register.mjs); both sit under node_modules, which none of them
@@ -40,13 +58,21 @@ const CHANGED_DIRECTORY: &str = ".supercov/node_modules/.changed";
 /// from the copy: the copy's own map is read by every tool that loads it, the
 /// layout only by what reads V8's coverage of it (v8Coverage.cjs).
 const LAYOUT_DIRECTORY: &str = ".supercov/node_modules/.layout";
+/// The project's TypeScript files, for the test runner that translates them
+/// once for all its processes (nodeTypes.cjs).
+const TYPESCRIPT_LIST: &str = ".supercov/node_modules/typescript-sources.json";
+const PLAYWRIGHT_CONFIG: &str = ".supercov/playwright.config.mjs";
+/// The one of the runtime's files that goes by the project
+/// (`playwright_adapter`).
+const PLAYWRIGHT_ADAPTER: &str = "playwright.mjs";
+const VITEST_CONFIG: &str = ".supercov/vitest.config.mjs";
 /// Every runtime file the frontend writes, embedded by its name.
 macro_rules! runtime_files {
     ($($name:literal),* $(,)?) => {
-        &[$(($name, include_bytes!(concat!("../runtime-assets/javascript/", $name)))),*]
+        &[$(($name, include_str!(concat!("../runtime-assets/javascript/", $name)))),*]
     };
 }
-const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
+const RUNTIME_FILES: &[(&str, &str)] = runtime_files![
     "atomic.cjs",
     "authoredView.cjs",
     "ava.mjs",
@@ -112,52 +138,36 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "vitestStrongReporter.mjs",
     "vitestStrongSpawner.mjs",
 ];
-static UNIQUE: AtomicU64 = AtomicU64::new(0);
 
 /// Where the setup phase spends its time.
 ///
 /// The timings line reports `setup` as one number, and one number cannot say
 /// which operation is slow: on a Windows runner it read 18.7 s for the same
 /// two-file fixture that takes 0.4-0.6 s on macOS -- per-file syncs, as it
-/// turned out. Every file operation the frontend performs adds to these
-/// counters, and `SUPERCOV_PHASE_TIMING=1`
-/// prints them beside the phase, so the next platform surprise is measured
-/// rather than guessed at. The stage counters (runtime, configs, sources,
-/// assertions, cache) partition the phase; the operation counters cut across
-/// those stages, and `instrument` is the parsing and rewriting inside
-/// `sources`, with the rest of that stage being the writes.
+/// turned out. `SUPERCOV_PHASE_TIMING=1` prints these counters beside the
+/// phase, so the next platform surprise is measured rather than guessed at.
 struct SetupAccounting {
+    /// The files something was made of: the run before this one kept the
+    /// rest.
     files: AtomicU64,
+    instrument_ns: AtomicU64,
+    place_ns: AtomicU64,
+    written: AtomicU64,
     bytes: AtomicU64,
-    create_ns: AtomicU64,
-    write_ns: AtomicU64,
-    rename_ns: AtomicU64,
     directories: AtomicU64,
     directory_retries: AtomicU64,
     directory_ns: AtomicU64,
-    runtime_ns: AtomicU64,
-    config_ns: AtomicU64,
-    sources_ns: AtomicU64,
-    instrument_ns: AtomicU64,
-    assertion_ns: AtomicU64,
-    cache_ns: AtomicU64,
 }
 
 static SETUP: SetupAccounting = SetupAccounting {
     files: AtomicU64::new(0),
+    instrument_ns: AtomicU64::new(0),
+    place_ns: AtomicU64::new(0),
+    written: AtomicU64::new(0),
     bytes: AtomicU64::new(0),
-    create_ns: AtomicU64::new(0),
-    write_ns: AtomicU64::new(0),
-    rename_ns: AtomicU64::new(0),
     directories: AtomicU64::new(0),
     directory_retries: AtomicU64::new(0),
     directory_ns: AtomicU64::new(0),
-    runtime_ns: AtomicU64::new(0),
-    config_ns: AtomicU64::new(0),
-    sources_ns: AtomicU64::new(0),
-    instrument_ns: AtomicU64::new(0),
-    assertion_ns: AtomicU64::new(0),
-    cache_ns: AtomicU64::new(0),
 };
 
 fn account(counter: &AtomicU64, started: Instant) {
@@ -174,10 +184,8 @@ fn counted(counter: &AtomicU64) -> u64 {
 
 /// The error a test injects in place of instrumenting a file: a broken
 /// invariant of Supercov's own, which stops the run.
-fn injected_instrumentation_error<T>() -> Result<T, crate::js_instrumenter::CandidateError> {
-    Err(crate::js_instrumenter::CandidateError::UnknownSourceType(
-        "injected".into(),
-    ))
+fn injected_instrumentation_error<T>() -> Result<T, CandidateError> {
+    Err(CandidateError::UnknownSourceType("injected".into()))
 }
 
 fn timed<T>(counter: &AtomicU64, operation: impl FnOnce() -> T) -> T {
@@ -187,27 +195,26 @@ fn timed<T>(counter: &AtomicU64, operation: impl FnOnce() -> T) -> T {
     value
 }
 
+/// Counts a file of the copy written, of `bytes`.
+fn count_written(bytes: usize) {
+    SETUP.written.fetch_add(1, Ordering::Relaxed);
+    SETUP.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
 /// One line saying where the setup phase went, when `SUPERCOV_PHASE_TIMING=1`
 /// asked for it.
-pub fn setup_timing_detail() -> Option<String> {
+pub(crate) fn setup_timing_detail() -> Option<String> {
     if std::env::var("SUPERCOV_PHASE_TIMING").as_deref() != Ok("1") {
         return None;
     }
     Some(format!(
-        "setup detail runtime={:.1}ms configs={:.1}ms sources={:.1}ms (instrument={:.1}ms) \
-assertions={:.1}ms cache={:.1}ms | files={} bytes={} create={:.1}ms write={:.1}ms \
-rename={:.1}ms | directories={} retries={} directory-wait={:.1}ms",
-        accounted_ms(&SETUP.runtime_ns),
-        accounted_ms(&SETUP.config_ns),
-        accounted_ms(&SETUP.sources_ns),
+        "setup detail instrument={:.1}ms place={:.1}ms | files={} written={} bytes={} | \
+directories={} retries={} directory-wait={:.1}ms",
         accounted_ms(&SETUP.instrument_ns),
-        accounted_ms(&SETUP.assertion_ns),
-        accounted_ms(&SETUP.cache_ns),
+        accounted_ms(&SETUP.place_ns),
         counted(&SETUP.files),
+        counted(&SETUP.written),
         counted(&SETUP.bytes),
-        accounted_ms(&SETUP.create_ns),
-        accounted_ms(&SETUP.write_ns),
-        accounted_ms(&SETUP.rename_ns),
         counted(&SETUP.directories),
         counted(&SETUP.directory_retries),
         accounted_ms(&SETUP.directory_ns),
@@ -215,7 +222,7 @@ rename={:.1}ms | directories={} retries={} directory-wait={:.1}ms",
 }
 
 #[derive(Debug)]
-pub enum JavascriptFrontendError {
+pub(crate) enum JavascriptFrontendError {
     Io {
         path: PathBuf,
         source: io::Error,
@@ -224,7 +231,6 @@ pub enum JavascriptFrontendError {
         file: String,
         source: CandidateError,
     },
-    Serialize(serde_json::Error),
     UnsafeSourcePath(String),
 }
 
@@ -235,7 +241,6 @@ impl std::fmt::Display for JavascriptFrontendError {
             Self::Instrument { file, source } => {
                 write!(formatter, "failed to instrument {file}: {source}")
             }
-            Self::Serialize(error) => write!(formatter, "failed to serialize manifest: {error}"),
             Self::UnsafeSourcePath(file) => write!(formatter, "unsafe source path: {file}"),
         }
     }
@@ -250,308 +255,28 @@ fn io_error(path: &Path, source: io::Error) -> JavascriptFrontendError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct JavascriptManifest {
-    pub decisions: Vec<CandidateDecision>,
-    pub points: Vec<CandidatePoint>,
-    pub branches: Vec<CandidateBranch>,
-    pub limitations: Vec<CandidateLimitation>,
-    pub scope: SourceScope,
-    /// What each instrumented module's probes number, by the key the module
-    /// carries in place of its ids.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub probe_tables: BTreeMap<String, crate::coverage_report::ProbeTableIds>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedJavascriptFrontend {
-    pub manifest: JavascriptManifest,
-    pub manifest_path: PathBuf,
-    pub preload_path: PathBuf,
-    pub playwright_config_path: PathBuf,
-    pub vitest_config_path: PathBuf,
-    pub assertion_calls: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct JavascriptFrontendCache {
-    schema_version: u32,
-    key: String,
-    pub(crate) images: bool,
-    assertion_calls: usize,
-    artifacts: Vec<JavascriptFrontendCacheArtifact>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct JavascriptFrontendCacheArtifact {
-    path: String,
-    cache_file: String,
-    sha256: String,
-}
-
-fn safe_relative(path: &Path) -> bool {
-    path.components().next().is_some()
-        && path
-            .components()
-            .all(|component| matches!(component, std::path::Component::Normal(_)))
-}
-
-fn regular_file(workspace: &Path, relative: &str) -> bool {
-    safe_relative(Path::new(relative))
-        && fs::symlink_metadata(workspace.join(relative))
-            .is_ok_and(|metadata| metadata.file_type().is_file())
-}
-
-fn valid_cached_artifact(workspace: &Path, artifact: &JavascriptFrontendCacheArtifact) -> bool {
-    let expected_cache_file = format!("{FRONTEND_CACHE_DIRECTORY}/{}", artifact.sha256);
-    if !safe_relative(Path::new(&artifact.path))
-        || !safe_relative(Path::new(&artifact.cache_file))
-        || artifact.cache_file != expected_cache_file
-        || artifact.sha256.len() != 64
-        || !artifact
-            .sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return false;
-    }
-    let Ok(contents) = fs::read(workspace.join(&artifact.cache_file)) else {
-        return false;
-    };
-    format!("{:x}", Sha256::digest(&contents)) == artifact.sha256
-}
-
-pub fn read_javascript_frontend_cache(
-    workspace: &Path,
-    key: &str,
-) -> Option<JavascriptFrontendCache> {
-    let metadata: JavascriptFrontendCache =
-        serde_json::from_slice(&fs::read(workspace.join(FRONTEND_CACHE_FILE)).ok()?).ok()?;
-    // Each artifact is read and hashed on a core of its own: one after
-    // another, a large project's were most of a cached run's start.
-    if metadata.schema_version != FRONTEND_CACHE_SCHEMA_VERSION
-        || metadata.key != key
-        || metadata.artifacts.is_empty()
-        || crate::threads::parallel_map(&metadata.artifacts, |artifact| {
-            valid_cached_artifact(workspace, artifact)
-        })
-        .contains(&false)
-    {
-        return None;
-    }
-    Some(metadata)
-}
-
-pub fn javascript_frontend_reuse_paths(cache: &JavascriptFrontendCache) -> Vec<PathBuf> {
-    let _ = cache;
-    vec![
-        PathBuf::from(FRONTEND_CACHE_FILE),
-        PathBuf::from(FRONTEND_CACHE_DIRECTORY),
-    ]
-}
-
-/// Restores a file, with the time its cached copy has where that is `at`.
-fn restore_cached_file(
-    path: &Path,
-    contents: &[u8],
-    at: Option<SystemTime>,
-) -> Result<(), JavascriptFrontendError> {
-    // A path read back from the cache is checked, not trusted.
-    let parent = path
-        .parent()
-        .ok_or_else(|| JavascriptFrontendError::UnsafeSourcePath(path.display().to_string()))?;
-    create_directory_all(parent)?;
-    let temporary = parent.join(format!(".supercov-restore-{}", unique()));
-    let result = (|| {
-        fs::write(&temporary, contents).map_err(|source| io_error(&temporary, source))?;
-        if let Some(at) = at {
-            // One that takes no time keeps that of the run.
-            let _ = fs::open_with(OpenOptions::new().write(true), &temporary)
-                .and_then(|file| file.set_modified(at));
-        }
-        match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
-                fs::remove_file(path).map_err(|source| io_error(path, source))?;
-            }
-            Ok(_) => {
-                return Err(JavascriptFrontendError::UnsafeSourcePath(
-                    path.display().to_string(),
-                ));
-            }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(io_error(path, source)),
-        }
-        fs::rename(&temporary, path).map_err(|source| io_error(path, source))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
-pub fn load_cached_javascript_frontend(
-    workspace: &Path,
-    cache: &JavascriptFrontendCache,
-    newest_copied: SystemTime,
-) -> Result<PreparedJavascriptFrontend, JavascriptFrontendError> {
-    // Restored side by side, as they were written: one after another, the
-    // copy of a large project restored from the cache took longer than
-    // instrumenting it. The first artifact that fails is the error.
-    crate::threads::parallel_map(&cache.artifacts, |artifact| {
-        let cache_path = workspace.join(&artifact.cache_file);
-        // fault-site: javascript-frontend.load-cached-javascript-frontend.read-1
-        let contents = fs::read(&cache_path).map_err(|source| io_error(&cache_path, source))?;
-        if format!("{:x}", Sha256::digest(&contents)) != artifact.sha256 {
-            return Err(JavascriptFrontendError::UnsafeSourcePath(format!(
-                "corrupt frontend cache artifact {}",
-                artifact.cache_file
-            )));
-        }
-        let destination = workspace.join(&artifact.path);
-        // A file nothing was changed in is there already, as copied from the
-        // project with the time it has there.
-        if fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.file_type().is_file())
-            && fs::read(&destination).is_ok_and(|copied| copied == contents)
-        {
-            return Ok(());
-        }
-        // The time it was first written, so a tool that knows a file by its
-        // time (ts-jest) finds what it kept for it. Only where that is newer
-        // than all that was copied: a build that compares times has to find
-        // an instrumented source newer than the output it already has.
-        let at = fs::metadata(&cache_path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .filter(|at| *at > newest_copied);
-        restore_cached_file(&destination, &contents, at)
-    })
-    .into_iter()
-    .collect::<Result<(), _>>()?;
-    let generated = workspace.join(".supercov");
-    let manifest_path = generated.join("manifest.json");
-    let manifest = serde_json::from_slice(
-        // fault-site: javascript-frontend.load-cached-javascript-frontend.read-2
-        &fs::read(&manifest_path).map_err(|source| io_error(&manifest_path, source))?,
-    )
-    .map_err(JavascriptFrontendError::Serialize)?;
-    Ok(PreparedJavascriptFrontend {
-        manifest,
-        manifest_path,
-        preload_path: generated.join("node_modules/register.mjs"),
-        playwright_config_path: generated.join("playwright.config.mjs"),
-        vitest_config_path: generated.join("vitest.config.mjs"),
-        assertion_calls: cache.assertion_calls,
-    })
-}
-
-fn frontend_artifact_paths(
-    workspace: &Path,
-    project: &CoverageProject,
-    authored: &BTreeSet<String>,
-) -> Vec<String> {
-    let mut artifacts = vec![
-        ".supercov/node_modules/package.json".to_owned(),
-        ".supercov/node_modules/runtime.d.mts".to_owned(),
-        format!(".supercov/node_modules/{OWN_SCRIPT}"),
-        ".supercov/playwright.config.mjs".to_owned(),
-        ".supercov/vitest.config.mjs".to_owned(),
-        ".supercov/vitestCommands.mjs".to_owned(),
-        ".supercov/manifest.json".to_owned(),
-        ".supercov/frontend-evidence/statement-exclusions.json".to_owned(),
-        ".supercov/frontend-evidence/mutants.json".to_owned(),
-        ".supercov/instrumentation-complete".to_owned(),
-    ];
-    artifacts.extend(
-        RUNTIME_FILES
-            .iter()
-            .map(|(name, _)| format!(".supercov/node_modules/{name}")),
-    );
-    // The browser runtime the modules Next.js bundles import, written where
-    // there are any: a run restored from the cache without it failed on
-    // every such module ("Cannot find module .../browser-runtime.mjs").
-    artifacts.push(format!(".supercov/node_modules/{SHARED_BROWSER_RUNTIME}"));
-    // Scope entries outside the instrumented set may still be rewritten (assertion attribution,
-    // capability imports), so they are cached like instrumented sources. Both populations feed
-    // the cache key through the source digest -- nothing cached here escapes the fingerprint.
-    artifacts.extend(project.source_files.iter().cloned());
-    artifacts.extend(
-        project
-            .source_files
-            .iter()
-            .map(|file| format!("{LAYOUT_DIRECTORY}/{file}.json")),
-    );
-    artifacts.extend(
-        project
-            .source_scope
-            .entries
-            .iter()
-            .map(|entry| entry.file.clone()),
-    );
-    for root in &project.source_roots {
-        let host = if workspace.join(root).is_file() {
-            Path::new(root).parent().unwrap_or_else(|| Path::new(""))
-        } else {
-            Path::new(root)
-        };
-        // A root is text, and so is every path made from it.
-        for name in ["package.json", "runtime.mjs", "runtime.d.mts"] {
-            let path = host.join(".supercov/node_modules").join(name);
-            artifacts.push(path.to_string_lossy().replace('\\', "/"));
-        }
-    }
-    artifacts.extend(authored.iter().cloned());
-    let rewritten = authored
-        .iter()
-        .map(|file| format!("{AUTHORED_DIRECTORY}/{file}"))
-        .collect::<Vec<_>>();
-    artifacts.extend(rewritten);
-    artifacts.push(AUTHORED_LIST.to_owned());
-    artifacts.sort();
-    artifacts.dedup();
-    artifacts.retain(|path| regular_file(workspace, path));
-    artifacts
-}
-
 /// Where the authored text of the rewritten project file `file` is kept.
-pub fn authored_path(workspace: &Path, file: &Path) -> PathBuf {
+pub(crate) fn authored_path(workspace: &Path, file: &Path) -> PathBuf {
     workspace.join(AUTHORED_DIRECTORY).join(file)
 }
 
 /// Where the text a tool of the command gave the rewritten project file
 /// `file` is kept, beside the instrumented copy and never over it.
-pub fn changed_path(workspace: &Path, file: &Path) -> PathBuf {
+pub(crate) fn changed_path(workspace: &Path, file: &Path) -> PathBuf {
     workspace.join(CHANGED_DIRECTORY).join(file)
 }
 
 /// The directory of every such text.
-pub fn changed_directory(workspace: &Path) -> PathBuf {
+pub(crate) fn changed_directory(workspace: &Path) -> PathBuf {
     workspace.join(CHANGED_DIRECTORY)
 }
 
 /// The project files this run rewrote, as the authored list records them.
-pub fn rewritten_files(workspace: &Path) -> Vec<String> {
+pub(crate) fn rewritten_files(workspace: &Path) -> Vec<String> {
     fs::read(workspace.join(AUTHORED_LIST))
         .ok()
         .and_then(|contents| serde_json::from_slice(&contents).ok())
         .unwrap_or_default()
-}
-
-/// The copy of `file` as it was authored, beside the instrumented one.
-fn write_authored(
-    workspace: &Path,
-    file: &str,
-    source: &str,
-) -> Result<(), JavascriptFrontendError> {
-    // fault-site: javascript-frontend.write-authored
-    let path = checked_source_path(&workspace.join(AUTHORED_DIRECTORY), file)?;
-    create_directory_all(
-        path.parent()
-            .expect("a path under the authored directory has a parent"),
-    )?;
-    atomic_write(&path, source.as_bytes())
 }
 
 fn prepend_bun_adapter(preload: Option<&mut toml_edit::Item>, adapter: &str) -> bool {
@@ -575,110 +300,29 @@ fn prepend_bun_adapter(preload: Option<&mut toml_edit::Item>, adapter: &str) -> 
     false
 }
 
-/// Bun loads configured preloads before BUN_OPTIONS. Its first import of
-/// bun:test captures the native exports, so the adapter must precede it.
-/// Change only the isolated copy, keeping the authored config for tools.
-fn configure_bun_preloads(
-    workspace: &Path,
-    authored: &mut BTreeSet<String>,
-) -> Result<(), JavascriptFrontendError> {
-    let files = crate::integrity::walked_configuration_files(workspace)
-        .map_err(|error| io_error(workspace, io::Error::other(error)))?;
-    let adapter = workspace.join(".supercov/node_modules/bunTest.mjs");
-    let adapter = adapter.to_string_lossy();
-    for path in files
-        .into_iter()
-        .filter(|path| path.file_name().is_some_and(|name| name == "bunfig.toml"))
-    {
-        // fault-site: javascript-frontend.configure-bun-preloads
-        let source = fs::read_to_string(&path).map_err(|error| io_error(&path, error))?;
-        // Leave malformed configs to the runner: a Node-only command may
-        // share a project with Bun without ever reading its config.
-        let Ok(mut document) = source.parse::<toml_edit::DocumentMut>() else {
-            continue;
-        };
-        let changed = prepend_bun_adapter(document.get_mut("preload"), &adapter);
-        let changed = prepend_bun_adapter(
-            document
-                .get_mut("test")
-                .and_then(|test| test.get_mut("preload")),
-            &adapter,
-        ) || changed;
-        if !changed {
-            continue;
-        }
-        let relative = path
-            .strip_prefix(workspace)
-            .expect("configuration walked inside workspace");
-        let file = relative.to_string_lossy().replace('\\', "/");
-        // Each config is walked once, before any source is kept.
-        write_authored(workspace, &file, &source)?;
-        authored.insert(file);
-        atomic_write(&path, document.to_string().as_bytes())?;
-    }
-    Ok(())
-}
-
-fn write_javascript_frontend_cache(
-    workspace: &Path,
-    project: &CoverageProject,
-    key: &str,
-    images: bool,
-    assertion_calls: usize,
-    authored: &BTreeSet<String>,
-) -> Result<(), JavascriptFrontendError> {
-    let cache_directory = workspace.join(FRONTEND_CACHE_DIRECTORY);
-    create_directory_all(&cache_directory)?;
-    // Never empty: the frontend's own files are always among them. Each read,
-    // digested and stored on its own, across the cores.
-    let paths = frontend_artifact_paths(workspace, project, authored);
-    let artifacts = crate::threads::parallel_map(&paths, |path| {
-        let contents = fs::read(workspace.join(path))
-            .map_err(|source| io_error(&workspace.join(path), source))?;
-        let sha256 = format!("{:x}", Sha256::digest(&contents));
-        let cache_file = format!("{FRONTEND_CACHE_DIRECTORY}/{sha256}");
-        let destination = workspace.join(&cache_file);
-        if !destination.is_file() {
-            atomic_write(&destination, &contents)?;
-            // The next run restores the file with this one's time.
-            let _ = crate::workspace::keep_time(&workspace.join(path), &destination);
-        }
-        Ok(JavascriptFrontendCacheArtifact {
-            path: path.clone(),
-            cache_file,
-            sha256,
-        })
-    })
-    .into_iter()
-    .collect::<Result<Vec<_>, JavascriptFrontendError>>()?;
-    let cache = JavascriptFrontendCache {
-        schema_version: FRONTEND_CACHE_SCHEMA_VERSION,
-        key: key.to_owned(),
-        images,
-        assertion_calls,
-        artifacts,
-    };
-    let mut encoded = serde_json::to_vec_pretty(&cache).expect("plain data serializes");
-    encoded.push(b'\n');
-    atomic_write(&workspace.join(FRONTEND_CACHE_FILE), &encoded)
-}
-
-fn unique() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!(
-        "{}-{nanos}-{}",
-        std::process::id(),
-        UNIQUE.fetch_add(1, Ordering::Relaxed)
-    )
+/// The `bunfig.toml` that is `source` with the adapter loaded before the
+/// preloads it names; none for one that names none. Bun loads configured
+/// preloads before BUN_OPTIONS, and its first import of bun:test captures the
+/// native exports, so the adapter must precede it. A malformed config is left
+/// to the runner: a Node-only command may share a project with Bun without
+/// ever reading its config.
+fn with_bun_adapter(source: &str, adapter: &str) -> Option<String> {
+    let mut document = source.parse::<toml_edit::DocumentMut>().ok()?;
+    let changed = prepend_bun_adapter(document.get_mut("preload"), adapter);
+    let changed = prepend_bun_adapter(
+        document
+            .get_mut("test")
+            .and_then(|test| test.get_mut("preload")),
+        adapter,
+    ) || changed;
+    changed.then(|| document.to_string())
 }
 
 #[cfg(not(windows))]
 fn create_directory_all(path: &Path) -> Result<(), JavascriptFrontendError> {
     SETUP.directories.fetch_add(1, Ordering::Relaxed);
     timed(&SETUP.directory_ns, || {
+        // fault-site: javascript-frontend.create-directory-all
         fs::create_dir_all(path).map_err(|source| io_error(path, source))
     })
 }
@@ -756,64 +400,9 @@ fn describe_ancestors(path: &Path) -> String {
     parts.join("; ")
 }
 
-fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), JavascriptFrontendError> {
-    let parent = path
-        .parent()
-        .expect("a file of the workspace has a directory");
-    let temporary = parent.join(format!(".supercov-write-{}", unique()));
-    let result = (|| {
-        let open = || fs::open_with(OpenOptions::new().write(true).create_new(true), &temporary);
-        let opened = timed(&SETUP.create_ns, open);
-        let mut output = match opened {
-            Ok(output) => output,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                create_directory_all(parent)?;
-                timed(&SETUP.create_ns, open).map_err(|source| io_error(&temporary, source))?
-            }
-            Err(source) => return Err(io_error(&temporary, source)),
-        };
-        timed(&SETUP.write_ns, || fs::write_all(&mut output, contents))
-            .map_err(|source| io_error(&temporary, source))?;
-        // This file is not forced to disk, deliberately. Everything the
-        // frontend writes lives in the regenerable workspace cache and is
-        // listed in `frontend_artifact_paths`: a later run either rewrites it
-        // from the embedded assets and the project's sources, or restores it
-        // from the frontend cache, which verifies each artifact's sha256 when
-        // it reads the cache and again when it restores it, while mirrored
-        // sources are pruned and re-copied every run. A file left half-written
-        // by a crash therefore cannot be read back as if it were whole: it
-        // fails its digest and is regenerated. `rename` still publishes each
-        // file atomically, so no reader in this run can observe a partial one.
-        // What is given up is only surviving a power loss for files the next
-        // run rebuilds anyway.
-        //
-        // What it buys is the phase. Preparing a two-file fixture writes 61
-        // files, and the syncs were most of the wait: 240-260 ms of a 290-310
-        // ms phase on a Windows runner, and 190 ms of file sync plus 180 ms of
-        // directory sync in a 400 ms phase on macOS. Both become 14-55 ms. A
-        // Windows probe once measured this same phase at 18.7 s, which is a
-        // per-sync latency of about 300 ms; a scanner busy enough to do that
-        // no longer has anything here to block on.
-        //
-        // Durability that does matter -- evidence, run state, cache metadata
-        // -- goes through `lifecycle::atomic_write`, which still syncs.
-        timed(&SETUP.rename_ns, || fs::rename(&temporary, path))
-            .map_err(|source| io_error(path, source))?;
-        SETUP.files.fetch_add(1, Ordering::Relaxed);
-        SETUP
-            .bytes
-            .fetch_add(contents.len() as u64, Ordering::Relaxed);
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
 /// `file` as a path inside the project, or refused. Discovery names only
 /// such paths; a test fault (`javascript-source-path`) stands in for one
-/// that is not, so each place that refuses one runs under test.
+/// that is not, so the place that refuses one runs under test.
 #[track_caller]
 fn project_relative(file: &str) -> Result<&Path, JavascriptFrontendError> {
     let relative = Path::new(file);
@@ -828,9 +417,12 @@ fn project_relative(file: &str) -> Result<&Path, JavascriptFrontendError> {
     Ok(relative)
 }
 
-#[track_caller]
-fn checked_source_path(workspace: &Path, file: &str) -> Result<PathBuf, JavascriptFrontendError> {
-    project_relative(file).map(|relative| workspace.join(relative))
+/// Whether a file is TypeScript, by its name.
+fn is_typescript(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|value| value.to_str()),
+        Some("ts" | "tsx" | "mts" | "cts")
+    )
 }
 
 /// The specifier a source at `relative`, a path `project_relative` checked,
@@ -1011,84 +603,40 @@ fn own_script(collector_id: &str) -> String {
         .filter(|(name, _)| {
             (name.ends_with(".cjs") || *name == "runtime.mjs") && !NOT_IN_OWN_SCRIPT.contains(name)
         })
-        .map(|(name, bytes)| {
-            let text = String::from_utf8(strip_source_map_reference(bytes.to_vec()))
-                .expect("an embedded runtime file is UTF-8");
+        .map(|(name, text)| {
             // The runtime is an ES module for browsers; here it is made what
             // `part` (processStart.cjs) makes of it, but for its collector,
             // which differs between runs of one text.
             let body = match text.rsplit_once("\nexport {") {
-                Some((body, exports)) => format!(
+                Some((body, exports)) => Cow::Owned(format!(
                     "\"use strict\";{}\nmodule.exports = {{{exports}",
                     body.replacen(
                         &format!("\"{RUNTIME_INSTANCE_MARKER}\""),
                         "module.instance",
                         1,
                     )
-                ),
-                None => text,
+                )),
+                None => Cow::Borrowed(*text),
             };
             format!(
                 "\"./{name}\": function (exports, require, module, __filename, __dirname) {{ {body}\n}},\n"
             )
         })
         .collect::<String>();
-    let script = format!("({{\n{parts}}})\n");
+    // One build of Supercov has one such text: its own digest stands for it.
     format!(
-        "/*{:x} {collector_id}*/ {script}",
-        Sha256::digest(script.as_bytes())
+        "/*{} {collector_id}*/ ({{\n{parts}}})\n",
+        env!("SUPERCOV_ENGINE_SOURCE_SHA256")
     )
 }
 
-/// Target-language shims are embedded in the Rust engine. Keeping a trailing
-/// source-map directive would make Node and browser tooling look for source
-/// maps that intentionally are not part of the runtime distribution.
-fn strip_source_map_reference(mut bytes: Vec<u8>) -> Vec<u8> {
-    const MARKER: &[u8] = b"\n//# sourceMappingURL=";
-    if let Some(index) = bytes
-        .windows(MARKER.len())
-        .rposition(|window| window == MARKER)
-    {
-        let suffix = &bytes[index + MARKER.len()..];
-        let suffix = suffix.strip_suffix(b"\n").unwrap_or(suffix);
-        let suffix = suffix.strip_suffix(b"\r").unwrap_or(suffix);
-        if !suffix.contains(&b'\n') && !suffix.contains(&b'\r') {
-            bytes.truncate(index + 1);
-        }
-    }
-    bytes
-}
-
-fn copy_runtime(generated: &Path, collector_id: &str) -> Result<(), JavascriptFrontendError> {
-    create_directory_all(generated)?;
-    atomic_write(
-        &generated.join("package.json"),
-        b"{\"private\":true,\"type\":\"module\"}\n",
-    )?;
-    RUNTIME_FILES.iter().try_for_each(|(name, bytes)| {
-        let destination = generated.join(name);
-        let bytes = strip_source_map_reference(bytes.to_vec());
-        if *name == "runtime.mjs" {
-            let text = String::from_utf8(bytes).expect("the embedded runtime is UTF-8");
-            atomic_write(
-                &destination,
-                isolate_runtime(&text, collector_id)
-                    .expect("the embedded runtime carries its instance marker")
-                    .as_bytes(),
-            )
-        } else {
-            atomic_write(&destination, &bytes)
-        }
-    })?;
-    atomic_write(
-        &generated.join(OWN_SCRIPT),
-        own_script(collector_id).as_bytes(),
-    )?;
-    atomic_write(
-        &generated.join("runtime.d.mts"),
-        runtime_declarations().as_bytes(),
-    )?;
-    Ok(())
+/// The runtime of the run whose collector `collector_id` names.
+fn runtime_of(collector_id: &str) -> String {
+    RUNTIME_FILES
+        .iter()
+        .find(|(name, _)| *name == "runtime.mjs")
+        .and_then(|(_, text)| isolate_runtime(text, collector_id))
+        .expect("the embedded runtime carries its instance marker")
 }
 
 /// The runtime's helpers as TypeScript sees them from an instrumented file.
@@ -1161,67 +709,78 @@ fn limitation_from_source(value: &SourceLimitation) -> CandidateLimitation {
     }
 }
 
-/// Install the runtime in a file that reads it from a global, before the file
-/// reads it.
-///
-/// A file with no `import` or `export` cannot import the runtime, so it reads
-/// `globalThis.__supercovRuntime`, which the page or the preload sets. Nothing
-/// sets it in a worker: Actual's database worker, a classic script in its
-/// built bundle, stopped on `Cannot read properties of undefined (reading
-/// 'mcdcBegin')` and the application never started. Such a file carries a
-/// guarded copy of the runtime, which does nothing where a runtime is already
-/// installed. In a browser suite the same goes for directly served files,
-/// which read `__SUPERCOV_DIRECT_RUNTIME__` and may be loaded by a worker.
-/// The copy is inserted as whole lines before the helper declarations, and the
-/// source map gains as many empty lines, so every mapped position still holds.
-/// A source read by a process the preload never reached -- one started in a
-/// container or VM the workspace is mounted into, by an SDK that passed on
-/// none of Supercov's settings -- found no runtime and threw at its first
-/// probe. Each source of a direct run first loads bootstrap.cjs from the
-/// workspace it was loaded from, which installs the runtime there with the
-/// run's settings and does nothing where the preload already has. The line
-/// goes in before the helper declarations, and the source map gains an empty
-/// line, so every mapped position still holds.
-fn bootstrap_loader(
-    output: &mut crate::js_instrumenter::CandidateOutput,
-    relative: &Path,
-    browser_capable: bool,
-) {
-    let Some(binding) = output.runtime.as_ref() else {
+/// Puts `lines`, which install the runtime, in a file that reads it from a
+/// global, before the file reads it: above the declarations of its helpers.
+/// The source map gains as many empty lines, so every mapped position still
+/// holds.
+fn install_before_helpers(output: &mut CandidateOutput, lines: &str) {
+    let Some(found) = output
+        .runtime
+        .as_ref()
+        .and_then(|binding| helper_declaration(&output.code, &binding.mcdc_begin))
+    else {
         return;
     };
-    // A TypeScript file's helpers carry their types; its loader is one line.
-    let Some(found) = helper_declaration(
-        &output.code,
-        &binding.mcdc_begin,
-        "globalThis.__SUPERCOV_DIRECT_RUNTIME__",
-        true,
-    ) else {
-        return;
-    };
-    let guard = if browser_capable {
-        "if (globalThis.process?.versions?.node) "
-    } else {
-        ""
-    };
-    let loader = format!(
-        "{}{}\n",
-        guard,
-        crate::js_instrumenter::runtime_loader(&runtime_specifier(relative, "bootstrap.cjs"))
-    );
     let offset = output.code[..found]
         .rfind('\n')
         .map_or(0, |newline| newline + 1);
     let line = output.code[..offset].matches('\n').count();
     edit_mappings(&mut output.map, |mappings| {
-        let mut lines: Vec<&str> = mappings.split(';').collect();
-        if line <= lines.len() {
-            lines.insert(line, "");
+        let mut mapped: Vec<&str> = mappings.split(';').collect();
+        if line <= mapped.len() {
+            let added = lines.matches('\n').count();
+            mapped.splice(line..line, std::iter::repeat_n("", added));
         }
-        Some(lines.join(";"))
+        Some(mapped.join(";"))
     });
-    move_authored(&mut output.map, &output.code, offset, 0, &loader);
-    output.code.insert_str(offset, &loader);
+    move_authored(&mut output.map, &output.code, offset, 0, lines);
+    output.code.insert_str(offset, lines);
+}
+
+/// The line that has a file install the runtime by itself.
+///
+/// A source read by a process the preload never reached -- one started in a
+/// container or VM the workspace is mounted into, by an SDK that passed on
+/// none of Supercov's settings -- found no runtime and threw at its first
+/// probe. Each source of a direct run first loads bootstrap.cjs from the
+/// workspace it was loaded from, which installs the runtime there with the
+/// run's settings and does nothing where the preload already has.
+fn bootstrap_loader(relative: &Path, browser_capable: bool) -> String {
+    let guard = if browser_capable {
+        "if (globalThis.process?.versions?.node) "
+    } else {
+        ""
+    };
+    format!(
+        "{guard}{}\n",
+        crate::js_instrumenter::runtime_loader(&runtime_specifier(relative, "bootstrap.cjs"))
+    )
+}
+
+/// What installs the runtime in a file a browser may load: a guarded copy of
+/// it, which does nothing where a runtime is already installed, or an import
+/// of the `shared` one.
+///
+/// A page's preload does not reach a worker: Actual's database worker, a
+/// classic script in its built bundle, stopped on `Cannot read properties of
+/// undefined (reading 'mcdcBegin')` and the application never started.
+fn bootstrap_runtime(runtime_source: &str, shared: Option<&str>) -> String {
+    match shared {
+        Some(specifier) => format!("import {specifier:?};\n"),
+        None => format!("(() => {{ {} }})();\n", installed_runtime(runtime_source)),
+    }
+}
+
+/// The statements that install `runtime_source` where no runtime is.
+fn installed_runtime(runtime_source: &str) -> String {
+    // Supercov's own runtime ends by listing what it exports.
+    let export_start = runtime_source
+        .rfind("\nexport {")
+        .expect("the runtime lists its exports");
+    format!(
+        "if (!globalThis.__SUPERCOV_DIRECT_RUNTIME__) {{\n{}\n}} if (globalThis.__supercovRuntime == null) globalThis.__supercovRuntime = globalThis.__SUPERCOV_DIRECT_RUNTIME__;",
+        &runtime_source[..export_start]
+    )
 }
 
 /// Rewrite the `mappings` of an instrumented file's map with what `edit`
@@ -1334,7 +893,7 @@ fn remove_layout(object: &mut serde_json::Map<String, serde_json::Value>) {
 /// such line moved by the difference: the helpers share their line with the
 /// author's first code, which kept its columns only while the text before it
 /// kept its length.
-fn replace_keeping_map(output: &mut crate::js_instrumenter::CandidateOutput, from: &str, to: &str) {
+fn replace_keeping_map(output: &mut CandidateOutput, from: &str, to: &str) {
     let delta = to.encode_utf16().count() as i64 - from.encode_utf16().count() as i64;
     // Per line of the copy, each replacement's column, in UTF-16 units.
     let mut moves: Vec<(u32, u32)> = Vec::new();
@@ -1418,7 +977,7 @@ fn replace_keeping_map(output: &mut crate::js_instrumenter::CandidateOutput, fro
 /// "Asset `tailwind.css` was not declared to be precompiled". The directive
 /// lines the source opens with go back to the top, and the map moves with
 /// them so every other line stays where it was mapped.
-fn keep_directives_first(source: &str, output: &mut crate::js_instrumenter::CandidateOutput) {
+fn keep_directives_first(source: &str, output: &mut CandidateOutput) {
     let mut directives = Vec::new();
     for line in source.lines() {
         let trimmed = line.trim();
@@ -1512,62 +1071,22 @@ fn compact_runtime(runtime_source: &str) -> String {
 
 /// Where the declaration of a file's first helper starts: `<name> =
 /// <global>.mcdcBegin`, or, in TypeScript, `<name>: typeof import("…")
-/// .mcdcBegin = <global>.mcdcBegin`. With `typed` false, only the first.
-fn helper_declaration(code: &str, name: &str, global: &str, typed: bool) -> Option<usize> {
+/// .mcdcBegin = <global>.mcdcBegin`.
+fn helper_declaration(code: &str, name: &str) -> Option<usize> {
     // Spaced as the code generator prints it or as the copy of the author's
     // text inserts it, on one line: `h = g.mcdcBegin` or `h=g.mcdcBegin`.
-    let value = format!("={global}.mcdcBegin");
-    let unspaced = |text: &str| {
-        text.chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-    };
-    let mut from = 0;
-    while let Some(found) = code[from..].find(name) {
-        let at = from + found;
+    const VALUE: &str = "=globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin";
+    code.match_indices(name).map(|(at, _)| at).find(|at| {
         let rest = &code[at + name.len()..];
-        let declared = unspaced(rest.split([',', ';', '\n']).next().unwrap_or_default());
-        if declared == value || (typed && declared.starts_with(':') && declared.ends_with(&value)) {
-            return Some(at);
-        }
-        from = at + name.len();
-    }
-    None
-}
-
-/// Whether the project builds images: a Dockerfile or a compose file at its
-/// root or one directory down. Its code may run where no preload reaches.
-pub fn builds_images(root: &Path) -> bool {
-    let named = |directory: &Path| {
-        fs::read_dir(directory)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|entry| {
-                let name = entry.file_name().to_string_lossy().to_lowercase();
-                name == "dockerfile"
-                    || name.ends_with(".dockerfile")
-                    || name.starts_with("dockerfile.")
-                    || matches!(
-                        name.as_str(),
-                        "compose.yaml"
-                            | "compose.yml"
-                            | "docker-compose.yaml"
-                            | "docker-compose.yml"
-                    )
-            })
-    };
-    named(root)
-        || fs::read_dir(root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|entry| {
-                fs::file_type(&entry).is_ok_and(|kind| kind.is_dir())
-                    && !entry.file_name().to_string_lossy().starts_with('.')
-                    && entry.file_name() != "node_modules"
-                    && named(&entry.path())
-            })
+        let declared = rest
+            .split([',', ';', '\n'])
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>();
+        declared == VALUE || (declared.starts_with(':') && declared.ends_with(VALUE))
+    })
 }
 
 const SHARED_BROWSER_RUNTIME: &str = "browser-runtime.mjs";
@@ -1577,12 +1096,9 @@ const SHARED_BROWSER_RUNTIME: &str = "browser-runtime.mjs";
 /// run's settings, and this module, evaluated before a source's own body,
 /// would come first, so there it does nothing.
 fn shared_browser_runtime_source(runtime_source: &str) -> String {
-    let export_start = runtime_source
-        .rfind("\nexport {")
-        .expect("the runtime lists its exports");
     format!(
-        "if (!globalThis.process?.versions?.node) (() => {{ if (!globalThis.__SUPERCOV_DIRECT_RUNTIME__) {{\n{}\n}} if (globalThis.__supercovRuntime == null) globalThis.__supercovRuntime = globalThis.__SUPERCOV_DIRECT_RUNTIME__; }})();\n",
-        &runtime_source[..export_start]
+        "if (!globalThis.process?.versions?.node) (() => {{ {} }})();\n",
+        installed_runtime(runtime_source)
     )
 }
 
@@ -1591,7 +1107,7 @@ fn shared_browser_runtime_source(runtime_source: &str) -> String {
 /// module may import the shared browser runtime: a server that sends files
 /// as they are cannot reach `.supercov/node_modules`, and a page whose
 /// module failed to import ran none of its code.
-fn next_bundled_sources(workspace: &Path, files: &[String]) -> BTreeSet<String> {
+fn next_bundled_sources(root: &Path, files: &[String]) -> BTreeSet<String> {
     let mut manifests: BTreeMap<PathBuf, Option<bool>> = BTreeMap::new();
     let mut bundled = BTreeSet::new();
     for file in files {
@@ -1602,7 +1118,7 @@ fn next_bundled_sources(workspace: &Path, files: &[String]) -> BTreeSet<String> 
             manifests
                 .entry(current.to_path_buf())
                 .or_insert_with(|| {
-                    std::fs::read_to_string(workspace.join(current).join("package.json"))
+                    std::fs::read_to_string(root.join(current).join("package.json"))
                         .ok()
                         .map(|text| {
                             serde_json::from_str(&text).is_ok_and(|manifest| {
@@ -1650,66 +1166,6 @@ fn is_es_module(path: &Path, code: &str) -> bool {
     }
 }
 
-fn bootstrap_runtime(
-    output: &mut crate::js_instrumenter::CandidateOutput,
-    runtime_source: &str,
-    browser_suite: bool,
-    images: bool,
-    shared: Option<&str>,
-) {
-    let Some(binding) = output.runtime.as_ref() else {
-        return;
-    };
-    // Browser sources can run without the preload, as can a server or build
-    // inside an image. TypeScript helpers carry type annotations, so these
-    // paths must recognize both typed and untyped declarations.
-    let Some(found) = helper_declaration(
-        &output.code,
-        &binding.mcdc_begin,
-        "globalThis.__supercovRuntime",
-        images || browser_suite,
-    )
-    .or_else(|| {
-        browser_suite
-            .then(|| {
-                helper_declaration(
-                    &output.code,
-                    &binding.mcdc_begin,
-                    "globalThis.__SUPERCOV_DIRECT_RUNTIME__",
-                    true,
-                )
-            })
-            .flatten()
-    }) else {
-        return;
-    };
-    // Supercov's own runtime ends by listing what it exports.
-    let export_start = runtime_source
-        .rfind("\nexport {")
-        .expect("the runtime lists its exports");
-    let offset = output.code[..found]
-        .rfind('\n')
-        .map_or(0, |newline| newline + 1);
-    let prelude = match shared {
-        Some(specifier) => format!("import {specifier:?};\n"),
-        None => format!(
-            "(() => {{ if (!globalThis.__SUPERCOV_DIRECT_RUNTIME__) {{\n{}\n}} if (globalThis.__supercovRuntime == null) globalThis.__supercovRuntime = globalThis.__SUPERCOV_DIRECT_RUNTIME__; }})();\n",
-            &runtime_source[..export_start]
-        ),
-    };
-    let line = output.code[..offset].matches('\n').count();
-    let added = prelude.matches('\n').count();
-    edit_mappings(&mut output.map, |mappings| {
-        let mut lines: Vec<&str> = mappings.split(';').collect();
-        if line <= lines.len() {
-            lines.splice(line..line, std::iter::repeat_n("", added));
-        }
-        Some(lines.join(";"))
-    });
-    move_authored(&mut output.map, &output.code, offset, 0, &prelude);
-    output.code.insert_str(offset, &prelude);
-}
-
 /// A configuration's path in the project. The run's integrity refused one
 /// outside it, a path the run cannot copy.
 fn within_project<'a>(project: &CoverageProject, path: &'a Path) -> &'a Path {
@@ -1726,16 +1182,13 @@ fn relocated_project_file(
     Some(workspace.join(within_project(project, source)))
 }
 
-fn write_vitest_config(
-    workspace: &Path,
-    project: &CoverageProject,
-    generated: &Path,
-) -> Result<PathBuf, JavascriptFrontendError> {
-    let path = generated.join("vitest.config.mjs");
+/// The configuration Vitest runs with in the copy: the project's own, and
+/// Supercov's setup and reporter.
+fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
     let original = relocated_project_file(workspace, project, project.vitest_config.as_ref())
         .map(|path| path.display().to_string());
     let original = serde_json::to_string(&original).expect("plain data serializes");
-    let source = format!(
+    format!(
         "import {{ createRequire }} from 'node:module';\n\
          import {{ pathToFileURL }} from 'node:url';\n\
          // Resolve from the actual runner and original configuration, whose\n\
@@ -1850,9 +1303,7 @@ fn write_vitest_config(
                ];\n\
            return config;\n\
          }}\n"
-    );
-    atomic_write(&path, source.as_bytes())?;
-    Ok(path)
+    )
 }
 
 /// The collector imports `@playwright/test` from Supercov's directory at the
@@ -1893,14 +1344,10 @@ fn link_playwright_package(workspace: &Path, project: &CoverageProject, runtime_
     }
 }
 
-fn configure_playwright_runtime(
-    generated: &Path,
-    project: &CoverageProject,
-) -> Result<(), JavascriptFrontendError> {
-    let adapter_path = generated.join("playwright.mjs");
-    let mut adapter =
-        fs::read_to_string(&adapter_path).map_err(|source| io_error(&adapter_path, source))?;
-    adapter = adapter
+/// The Playwright adapter that is `text` for the module and the test API the
+/// project's tests import.
+fn playwright_adapter(text: &str, project: &CoverageProject) -> String {
+    let mut adapter = text
         .replace("__SUPERCOV_PLAYWRIGHT_MODULE__", &project.playwright_module)
         .replace(
             "__SUPERCOV_PLAYWRIGHT_TEST_EXPORT__",
@@ -1953,22 +1400,12 @@ fn configure_playwright_runtime(
                 format!("export const {name} = __supercovAdapterExport(adapter[{encoded}]);")
             }),
     );
-    adapter = adapter.replace("/*__SUPERCOV_ADAPTER_EXPORTS__*/", &exports.join("\n"));
-    atomic_write(&adapter_path, adapter.as_bytes())?;
-
-    let hooks_path = generated.join("moduleHooks.cjs");
-    let hooks = fs::read_to_string(&hooks_path)
-        .map_err(|source| io_error(&hooks_path, source))?
-        .replace("__SUPERCOV_PLAYWRIGHT_MODULE__", &project.playwright_module);
-    atomic_write(&hooks_path, hooks.as_bytes())
+    adapter.replace("/*__SUPERCOV_ADAPTER_EXPORTS__*/", &exports.join("\n"))
 }
 
-fn write_playwright_config(
-    workspace: &Path,
-    project: &CoverageProject,
-    generated: &Path,
-) -> Result<PathBuf, JavascriptFrontendError> {
-    let path = generated.join("playwright.config.mjs");
+/// The configuration Playwright runs with in the copy: the project's own,
+/// its paths in the copy, and Supercov's reporter.
+fn playwright_config(workspace: &Path, project: &CoverageProject) -> String {
     let original = relocated_project_file(workspace, project, project.playwright_config.as_ref());
     let original_import = if let Some(original) = &original {
         // Relocated into the workspace by `relocated_project_file`.
@@ -2018,7 +1455,7 @@ fn write_playwright_config(
     // not as the config. Spreading the namespace lost `testDir`, `use` and
     // `webServer`, and Playwright found no tests. Only an explicitly marked
     // namespace is unwrapped; a config that merely has a `default` key is not.
-    let source = format!(
+    format!(
         "import './node_modules/register.mjs';\n\
          import {{ dirname, isAbsolute, relative, resolve }} from 'node:path';\n\
          import {{ fileURLToPath, pathToFileURL }} from 'node:url';\n\
@@ -2097,13 +1534,12 @@ fn write_playwright_config(
                 .replace('\\', "/")
         )
         .expect("plain data serializes")
-    );
-    atomic_write(&path, source.as_bytes())?;
-    Ok(path)
+    )
 }
 
-fn write_vitest_commands(generated: &Path) -> Result<(), JavascriptFrontendError> {
-    let adapter = "import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';\n\
+/// The commands a browser hands its evidence to Node with, in Vitest's
+/// Browser Mode.
+const VITEST_COMMANDS: &str = "import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';\n\
 import { relative, resolve, sep } from 'node:path';\n\
 import { atomicWriteFileSync } from './node_modules/atomic.cjs';\n\
 import { inferTestProvenance } from './node_modules/provenance.cjs';\n\
@@ -2164,475 +1600,931 @@ export function supercovBrowserCommands(root) {\n\
     },\n\
   };\n\
 }\n";
-    atomic_write(&generated.join("vitestCommands.mjs"), adapter.as_bytes())
-}
-/// Tracks the assertions of one file in the source scope that runs as its
-/// author wrote it: the calls it made, once it was rewritten, or nothing for
-/// a file left as written.
-fn track_assertions(
-    workspace: &Path,
-    project: &CoverageProject,
-    kept: &BTreeSet<String>,
-    entry: &crate::source_discovery::SourceScopeEntry,
-) -> Result<Option<usize>, JavascriptFrontendError> {
-    // fault-site: javascript-frontend.track-assertions.project-relative
-    let relative = project_relative(&entry.file)?;
-    let path = workspace.join(relative);
-    // fault-site: javascript-frontend.track-assertions.read-to-string
-    let Ok(source) = fs::read_to_string(&path) else {
-        return Ok(None);
-    };
-    let capability_wrapper = (!project.source_files.contains(&entry.file))
-        .then(|| runtime_specifier(relative, "capability.mjs"));
-    let assertion_runtime = runtime_specifier(relative, "bootstrap.cjs");
-    let instrumented = crate::fault::or("instrument-test", injected_instrumentation_error, || {
-        crate::js_instrumenter::instrument_node_assertion_phases_with_runtime_imports(
-            &source,
-            &entry.file,
-            std::slice::from_ref(&project.playwright_module),
-            capability_wrapper.as_deref(),
-            Some(&assertion_runtime),
-            true,
-        )
-    });
-    let output = match instrumented {
-        Ok(output) => output,
-        // A test file the parser rejects is left as written; its runner
-        // reports it, and it has no assertions to track.
-        Err(crate::js_instrumenter::CandidateError::Parse(_)) => return Ok(None),
-        Err(source) => {
-            return Err(JavascriptFrontendError::Instrument {
-                file: entry.file.clone(),
-                source,
-            });
-        }
-    };
-    if output.assertions == 0 && output.capability_imports == 0 {
-        return Ok(None);
-    }
-    if !kept.contains(&entry.file) {
-        write_authored(workspace, &entry.file, &source)?;
-    }
-    atomic_write(&path, output.code.as_bytes())?;
-    Ok(Some(output.assertions))
+
+/// A file the run places in the copy itself: a source, or another file of
+/// the source scope.
+struct ProjectFile<'a> {
+    file: &'a str,
+    relative: &'a Path,
+    text: Cow<'a, str>,
+    asked: Asked,
 }
 
-/// What instrumenting one source gave: the file it wrote, or why it runs as
-/// written.
-enum InstrumentedSource {
-    /// With the assertions it tracks; none where it runs as written.
-    Measured(Box<crate::js_instrumenter::CandidateOutput>, Option<usize>),
-    Unmeasured(CandidateLimitation),
-}
-
-/// The options every source of a run is instrumented with.
-struct SourceInstrumentation<'a> {
-    workspace: &'a Path,
+/// The files of a project a run places in its copy itself, and what it makes
+/// their copies with.
+pub(crate) struct JavascriptFrontend<'a> {
     project: &'a CoverageProject,
-    standalone_runtime: &'a str,
+    collector_id: &'a str,
+    /// debug's karma bundles its sources with browserify and runs them in
+    /// Chrome, where nothing had installed the runtime: every file failed on
+    /// its first line ("reading 'mcdcBegin'"). An opaque child can start a
+    /// browser even when the measured command is a unit-test runner.
     browser_suite: bool,
-    images: bool,
-    next_bundled: &'a BTreeSet<String>,
+    /// The sources, then the rest, each by their names.
+    files: Vec<ProjectFile<'a>>,
+    /// Each `bunfig.toml` that names preloads, and its text.
+    bun_configurations: Vec<(&'a str, &'a str)>,
+    /// All that decides what is made of a file, but for its text and what is
+    /// asked for of it.
+    key: String,
+    /// The runtime as a file a browser loads carries it.
+    standalone_runtime: OnceLock<String>,
 }
 
-/// Instruments `file` in the workspace and keeps its authored copy. Each
-/// source is its own: nothing here reads or writes another's files.
-fn instrument_source(
-    options: &SourceInstrumentation,
-    file: &String,
-) -> Result<InstrumentedSource, JavascriptFrontendError> {
-    let SourceInstrumentation {
-        workspace,
-        project,
-        standalone_runtime,
-        browser_suite,
-        images,
-        next_bundled,
-    } = *options;
-    // fault-site: javascript-frontend.instrument-source
-    let relative = project_relative(file)?;
-    let path = workspace.join(relative);
-    let source = fs::read_to_string(&path).map_err(|source| io_error(&path, source))?;
-    let capability_wrapper = runtime_specifier(relative, "capability.mjs");
-    let elide = crate::typescript_imports::elides_type_imports(workspace, file);
-    let instrumented = timed(&SETUP.instrument_ns, || {
-        crate::fault::or("instrument-source", injected_instrumentation_error, || {
-            let mut output =
-                instrument_with_import_policy(&source, file, &capability_wrapper, elide)?;
-            // A strong pass's file with no switch runs as written: the
-            // instrumenter gives it back as it read it, with no runtime.
-            if output.runtime.is_none() {
-                return Ok((output, None));
-            }
-            let assertions = crate::js_instrumenter::track_measured_assertions(
-                &mut output,
-                &source,
+impl<'a> JavascriptFrontend<'a> {
+    /// The files a run of `project` places itself, with the texts it
+    /// captured of them.
+    pub(crate) fn of(
+        project: &'a CoverageProject,
+        texts: &'a Files,
+        collector_id: &'a str,
+    ) -> Result<Self, JavascriptFrontendError> {
+        let browser_suite = project.playwright_config.is_some() || project.browser_runner;
+        // One copy of the browser fallback runtime that the ES modules Next.js
+        // bundles import: a copy inlined in every source made a large app's
+        // client JavaScript 12.8 MB instead of 4.8 MB.
+        let bundled = if browser_suite {
+            next_bundled_sources(&project.root, &project.source_files)
+        } else {
+            BTreeSet::new()
+        };
+        let mut imports = TypeImports::of(&project.root);
+        let sources = project
+            .source_files
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        let scope = project
+            .source_scope
+            .entries
+            .iter()
+            .map(|entry| entry.file.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut files = Vec::new();
+        for (file, measured) in sources
+            .iter()
+            .map(|file| (*file, true))
+            .chain(scope.difference(&sources).map(|file| (*file, false)))
+        {
+            // fault-site: javascript-frontend.of
+            let relative = project_relative(file)?;
+            let text = text_of(project, texts, relative, file, measured)?;
+            files.extend(text.map(|text| ProjectFile {
                 file,
-                std::slice::from_ref(&project.playwright_module),
-            )?;
-            Ok((output, Some(assertions)))
+                relative,
+                text,
+                asked: Asked {
+                    measured,
+                    elides: measured && is_typescript(relative) && imports.are_erased_in(file),
+                    bundled: bundled.contains(file),
+                    switched: measured && crate::js_instrumenter::is_switched(file),
+                },
+            }));
+        }
+        let bun_configurations = texts
+            .iter()
+            .map(|(file, text)| (file.as_str(), text.as_str()))
+            .filter(|(file, text)| {
+                let file = Path::new(file);
+                file.ends_with("bunfig.toml")
+                    && !crate::workspace::is_left_out(file)
+                    && with_bun_adapter(text, "").is_some()
+            })
+            .collect();
+        let key = serde_json::to_string(&(
+            env!("CARGO_PKG_VERSION"),
+            env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
+            project.root.display().to_string(),
+            collector_id,
+            crate::js_instrumenter::probe_options(),
+            crate::metric_selection::selected().names(),
+            &project.playwright_module,
+            browser_suite,
+        ))
+        .expect("plain data serializes");
+        Ok(Self {
+            project,
+            collector_id,
+            browser_suite,
+            files,
+            bun_configurations,
+            key,
+            standalone_runtime: OnceLock::new(),
         })
-    });
-    let (mut output, assertions) = match instrumented {
-        Ok(output) => output,
-        // A file the parser rejects runs as written: the suite may never
-        // load it, and one that does fails there as it would without
-        // Supercov. Nothing in it is measured, and the run says so.
-        Err(
-            error @ (crate::js_instrumenter::CandidateError::Parse(_)
-            | crate::js_instrumenter::CandidateError::Internal(_)),
-        ) => {
-            let (id, reason) = match error {
-                crate::js_instrumenter::CandidateError::Parse(messages) => (
-                    "javascript-file-not-parsed",
-                    format!(
-                        "Supercov could not parse this file ({}); it runs as written and nothing in it is measured",
-                        messages.join("; ")
-                    ),
-                ),
-                // A bug in Supercov, kept to this file.
-                other => (
-                    "javascript-file-not-instrumented",
-                    format!(
-                        "Supercov hit {other} instrumenting this file, a bug to report; it runs as written and nothing in it is measured"
-                    ),
-                ),
-            };
-            let limitation = CandidateLimitation {
-                id: format!("{id}#{file}"),
+    }
+
+    /// The files it places, which the copy of the project leaves to it.
+    pub(crate) fn placed(&self) -> BTreeSet<String> {
+        self.files
+            .iter()
+            .map(|file| file.file)
+            .chain(self.bun_configurations.iter().map(|(file, _)| *file))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Makes what the copy gets of each file, unless the run before this one
+    /// `kept` it.
+    pub(crate) fn make(
+        self,
+        kept: Option<Kept>,
+    ) -> Result<MadeFrontend<'a>, JavascriptFrontendError> {
+        let kept = kept.filter(|kept| kept.is_for(&self.key));
+        let found = parallel_map_up_to(&self.files, self.files.len().div_ceil(16), |file| {
+            kept.as_ref()?.made_of(file.file, &file.text, file.asked)
+        });
+        // Every file on its own, spread over the cores: a project's sources
+        // were instrumented one after another, most of a second of every run.
+        // Taken in their order, so the first error is the same each time.
+        let missing = self
+            .files
+            .iter()
+            .zip(&found)
+            .filter(|(_, found)| found.is_none())
+            .map(|(file, _)| file)
+            .collect::<Vec<_>>();
+        let made = parallel_map_up_to(&missing, missing.len().div_ceil(4), |file| {
+            self.make_file(file)
+        });
+        SETUP
+            .files
+            .fetch_add(missing.len() as u64, Ordering::Relaxed);
+        let anew = kept.is_none() || !missing.is_empty();
+        let mut made = made.into_iter();
+        let files = self
+            .files
+            .iter()
+            .zip(found)
+            .map(|(file, found)| {
+                found
+                    .map(Ok)
+                    .or_else(|| made.next())
+                    .expect("each file is found or made")
+                    .map(|made| (file.file.to_owned(), made))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let measured = files
+            .iter()
+            .map(|(_, made)| made)
+            .filter(|made| made.is_measured())
+            .collect::<Vec<_>>();
+        let limitations = limitations_of(self.project, &measured);
+        let exclusions = [b"[", &joined(&measured, Part::Exclusions)[..], b"]"].concat();
+        let (mutants, _) = crate::js_instrumenter::probe_options();
+        let mutants = crate::mutant_list::javascript_list(
+            mutants.then_some(crate::js_mutants::MUTANT_SET),
+            &joined(&measured, Part::Mutants),
+        );
+        Ok(MadeFrontend {
+            project: self.project,
+            manifest: manifest_of(self.project, &measured, &limitations),
+            mutants,
+            exclusions,
+            limitations: limitations.into_iter().map(|value| value.id).collect(),
+            runtime: self.runtime(),
+            bun_configurations: self.bun_configurations,
+            files,
+            key: self.key,
+            anew,
+        })
+    }
+
+    fn make_file(&self, file: &ProjectFile) -> Result<Made, JavascriptFrontendError> {
+        let mut making = Making::of(&file.text);
+        if file.asked.measured {
+            self.instrument(file, &mut making)?;
+        }
+        // The assertions of a file that runs as written are tracked.
+        if making.runs_as_written() {
+            self.track_assertions(file, &mut making)?;
+        }
+        Ok(making.made(file.asked))
+    }
+
+    /// Instruments a source.
+    fn instrument(
+        &self,
+        file: &ProjectFile,
+        making: &mut Making,
+    ) -> Result<(), JavascriptFrontendError> {
+        let ProjectFile {
+            file: name,
+            relative,
+            text,
+            asked,
+        } = file;
+        let instrumented = timed(&SETUP.instrument_ns, || {
+            crate::fault::or("instrument-source", injected_instrumentation_error, || {
+                let capability_wrapper = runtime_specifier(relative, "capability.mjs");
+                let mut output =
+                    instrument_with_import_policy(text, name, &capability_wrapper, asked.elides)?;
+                // A strong pass's file with no switch runs as written: the
+                // instrumenter gives it back as it read it, with no runtime.
+                let assertions = if output.runtime.is_some() {
+                    crate::js_instrumenter::track_measured_assertions(
+                        &mut output,
+                        text,
+                        name,
+                        std::slice::from_ref(&self.project.playwright_module),
+                    )?
+                } else {
+                    0
+                };
+                Ok((output, assertions))
+            })
+        });
+        // A file Supercov cannot instrument runs as written, and nothing in
+        // it is measured: the run says so.
+        let mut unmeasured = |id: &str, reason: String| {
+            making.limitations.push(CandidateLimitation {
+                id: format!("{id}#{name}"),
                 kind: "source-scope".into(),
-                file: file.clone(),
+                file: (*name).to_owned(),
                 line: 1,
                 column: 0,
                 source: String::new(),
-                reason,
-            };
-            return Ok(InstrumentedSource::Unmeasured(limitation));
-        }
-        Err(source) => {
-            return Err(JavascriptFrontendError::Instrument {
-                file: file.clone(),
-                source,
+                reason: format!(
+                    "Supercov {reason}; it runs as written and nothing in it is measured"
+                ),
             });
-        }
-    };
-    if assertions.is_none() {
-        write_authored(workspace, file, &source)?;
-        return Ok(InstrumentedSource::Measured(Box::new(output), None));
-    }
-    // A directly run TypeScript file names its helpers' types from the
-    // runtime's declarations, which sit beside the runtime in the
-    // workspace.
-    if output
-        .code
-        .contains(crate::js_instrumenter::RUNTIME_TYPES_MODULE)
-    {
-        let specifier = runtime_specifier(relative, "runtime.mjs");
-        replace_keeping_map(
-            &mut output,
-            crate::js_instrumenter::RUNTIME_TYPES_MODULE,
-            &specifier,
-        );
-    }
-    // Host processes need the settings-aware loader first; browser pages
-    // and workers fall back to the embedded runtime when no preload exists.
-    bootstrap_loader(&mut output, relative, browser_suite);
-    let shared = (next_bundled.contains(file) && is_es_module(&path, &output.code))
-        .then(|| runtime_specifier(relative, SHARED_BROWSER_RUNTIME));
-    bootstrap_runtime(
-        &mut output,
-        standalone_runtime,
-        browser_suite,
-        images,
-        shared.as_deref(),
-    );
-    keep_directives_first(&source, &mut output);
-    // The command can compile TypeScript itself (`npm test` may begin
-    // with `tsc`), and a probe's own code is not the project's to have
-    // type-checked: the banner exempts the file, while what it exports
-    // keeps the types it has in the source.
-    if matches!(
-        path.extension().and_then(|value| value.to_str()),
-        Some("ts" | "tsx" | "mts" | "cts")
-    ) {
-        let at = output.code.strip_prefix("#!").map_or(0, |rest| {
-            rest.find('\n').map_or(output.code.len(), |end| end + 3)
-        });
-        move_authored(
-            &mut output.map,
-            &output.code,
-            at,
-            0,
-            GENERATED_SOURCE_BANNER,
-        );
-        output.code = generated_source_banner(&output.code);
-    }
-    // Attach the instrumentation source map inline, pointed at the
-    // ORIGINAL project file with the original text embedded. Node runs
-    // with --enable-source-maps, and tsx/esbuild chain input maps, so
-    // stack traces show the user's real path and line numbers instead
-    // of instrumented workspace positions -- Supercov stays invisible
-    // in errors. Without this the map was generated and then dropped.
-    let (code, layout) = inline_instrumentation_map(
-        &output.code,
-        output.map.as_ref(),
-        &project.root.join(file),
-        &source,
-    )
-    .expect("the instrumenter gives every file a whole source map");
-    write_authored(workspace, file, &source)?;
-    atomic_write(
-        &workspace
-            .join(LAYOUT_DIRECTORY)
-            .join(format!("{}.json", relative.display())),
-        serde_json::Value::Object(layout).to_string().as_bytes(),
-    )?;
-    atomic_write(&path, code.as_bytes())?;
-    Ok(InstrumentedSource::Measured(Box::new(output), assertions))
-}
-
-/// Prepare the complete JavaScript frontend inside an isolated workspace.
-/// The source project is read only through the copied workspace inventory.
-pub fn prepare_javascript_frontend(
-    workspace: &Path,
-    project: &CoverageProject,
-    collector_id: &str,
-    cache_key: &str,
-) -> Result<PreparedJavascriptFrontend, JavascriptFrontendError> {
-    let generated = workspace.join(".supercov");
-    // Runtime code files live under a node_modules segment: Node attributes
-    // stack frames from node_modules paths to dependency infrastructure, so
-    // deprecation warnings the user's own run would suppress (Node's
-    // isInsideNodeModules check) stay suppressed when Supercov's module
-    // hooks are on the call path.
-    let runtime_directory = generated.join("node_modules");
-    timed(&SETUP.runtime_ns, || {
-        copy_runtime(&runtime_directory, collector_id)
-    })?;
-    let configuration_started = Instant::now();
-    configure_playwright_runtime(&runtime_directory, project)?;
-    link_playwright_package(workspace, project, &runtime_directory);
-    let playwright_config_path = write_playwright_config(workspace, project, &generated)?;
-    let vitest_config_path = write_vitest_config(workspace, project, &generated)?;
-    account(&SETUP.config_ns, configuration_started);
-
-    let mut exclusions = Vec::new();
-    let mut decisions = BTreeMap::new();
-    let mut points = BTreeMap::new();
-    let mut branches = BTreeMap::new();
-    let mut limitations = BTreeMap::new();
-    let mut probe_tables = BTreeMap::new();
-    for limitation in &project.source_limitations {
-        limitations.insert(limitation.id.clone(), limitation_from_source(limitation));
-    }
-
-    let runtime_path = runtime_directory.join("runtime.mjs");
-    let standalone_runtime = compact_runtime(
-        // fault-site: javascript-frontend.prepare-javascript-frontend
-        &fs::read_to_string(&runtime_path).map_err(|source| io_error(&runtime_path, source))?,
-    );
-    // debug's karma bundles its sources with browserify and runs them in
-    // Chrome, where nothing had installed the runtime: every file failed on
-    // its first line ("reading 'mcdcBegin'"). An opaque child can start a
-    // browser even when the measured command is a unit-test runner.
-    let browser_suite = project.playwright_config.is_some() || project.browser_runner;
-    let images = builds_images(workspace);
-    // One copy of the browser fallback runtime that the ES modules Next.js
-    // bundles import: a copy inlined in every source made a large app's
-    // client JavaScript 12.8 MB instead of 4.8 MB.
-    let next_bundled = if browser_suite {
-        next_bundled_sources(workspace, &project.source_files)
-    } else {
-        BTreeSet::new()
-    };
-    if !next_bundled.is_empty() {
-        let path = runtime_directory.join(SHARED_BROWSER_RUNTIME);
-        atomic_write(
-            &path,
-            shared_browser_runtime_source(&standalone_runtime).as_bytes(),
-        )?;
-    }
-    let mut authored = BTreeSet::new();
-    configure_bun_preloads(workspace, &mut authored)?;
-    let sources_started = Instant::now();
-    // Every source on its own, spread over the cores: a project's sources were
-    // instrumented one after another, most of a second of every run. Merged in
-    // their order, so the manifest and the first error are as they were.
-    let options = SourceInstrumentation {
-        workspace,
-        project,
-        standalone_runtime: &standalone_runtime,
-        browser_suite,
-        images,
-        next_bundled: &next_bundled,
-    };
-    let instrumented = crate::threads::parallel_map(&project.source_files, |file| {
-        instrument_source(&options, file)
-    });
-    // Each file's mutants with their links, kept beside the manifest.
-    let mut mutants = BTreeMap::new();
-    let mut assertion_calls = 0;
-    let mut rewritten = BTreeSet::new();
-    for (file, instrumented) in project.source_files.iter().zip(instrumented) {
-        let (output, assertions) = match instrumented? {
-            InstrumentedSource::Measured(output, assertions) => (*output, assertions),
-            InstrumentedSource::Unmeasured(limitation) => {
-                limitations.insert(limitation.id.clone(), limitation);
-                continue;
+        };
+        let (mut output, assertions) = match instrumented {
+            Ok(instrumented) => instrumented,
+            // The suite may never load a file the parser rejects, and one
+            // that does fails there as it would without Supercov.
+            Err(CandidateError::Parse(messages)) => {
+                let messages = messages.join("; ");
+                unmeasured(
+                    "javascript-file-not-parsed",
+                    format!("could not parse this file ({messages})"),
+                );
+                return Ok(());
+            }
+            // A bug in Supercov, kept to this file.
+            Err(error @ CandidateError::Internal(_)) => {
+                unmeasured(
+                    "javascript-file-not-instrumented",
+                    format!("hit {error} instrumenting this file, a bug to report"),
+                );
+                return Ok(());
+            }
+            Err(source) => {
+                return Err(JavascriptFrontendError::Instrument {
+                    file: (*name).to_owned(),
+                    source,
+                });
             }
         };
-        authored.insert(file.clone());
-        if let Some(assertions) = assertions {
-            assertion_calls += assertions;
-            rewritten.insert(file.as_str());
-        }
-        exclusions.extend(output.excluded_statements);
+        making.assertions = assertions;
+        making.limitations = std::mem::take(&mut output.coverage_limitations);
+        let decisions = std::mem::take(&mut output.decisions);
+        making.set(
+            Part::Decisions,
+            in_order(decisions, |value| (value.line, value.column, &value.id)),
+        );
+        let points = std::mem::take(&mut output.points);
+        making.set(
+            Part::Points,
+            in_order(points, |value| (value.line, value.column, &value.id)),
+        );
+        let branches = std::mem::take(&mut output.branches);
+        making.set(
+            Part::Branches,
+            in_order(branches, |value| (value.line, value.column, &value.id)),
+        );
+        making.set(Part::Exclusions, items(&output.excluded_statements));
         if !output.mutants.is_empty() {
-            mutants.insert(file.clone(), output.mutants);
-        }
-        for value in output.decisions {
-            decisions.insert(value.id.clone(), value);
-        }
-        for value in output.points {
-            points.insert(value.id.clone(), value);
-        }
-        for value in output.branches {
-            branches.insert(value.id.clone(), value);
-        }
-        for value in output.coverage_limitations {
-            limitations.insert(value.id.clone(), value);
+            let mutants = std::mem::take(&mut output.mutants);
+            let stored = crate::mutant_list::stored(name, mutants);
+            making.set(Part::Mutants, member(name, &stored));
         }
         // Only analysis leaves a source without one.
         let table = output
             .probe_table
+            .take()
             .expect("an instrumented source carries its probe table");
-        probe_tables.insert(
-            table.key,
-            crate::coverage_report::ProbeTableIds {
-                points: table.points,
-                decisions: table.decisions,
-                follows: table.follows,
-            },
+        making.set(
+            Part::Probes,
+            member(
+                &table.key,
+                &crate::coverage_report::ProbeTableIds {
+                    points: table.points,
+                    decisions: table.decisions,
+                    follows: table.follows,
+                },
+            ),
         );
+        if output.runtime.is_none() {
+            return Ok(());
+        }
+        // A directly run TypeScript file names its helpers' types from the
+        // runtime's declarations, which sit beside the runtime in the
+        // workspace.
+        if output
+            .code
+            .contains(crate::js_instrumenter::RUNTIME_TYPES_MODULE)
+        {
+            let specifier = runtime_specifier(relative, "runtime.mjs");
+            replace_keeping_map(
+                &mut output,
+                crate::js_instrumenter::RUNTIME_TYPES_MODULE,
+                &specifier,
+            );
+        }
+        // Host processes need the settings-aware loader first; browser pages
+        // and workers fall back to the embedded runtime when no preload exists.
+        install_before_helpers(&mut output, &bootstrap_loader(relative, self.browser_suite));
+        if self.browser_suite {
+            let shared = (asked.bundled && is_es_module(relative, &output.code))
+                .then(|| runtime_specifier(relative, SHARED_BROWSER_RUNTIME));
+            install_before_helpers(
+                &mut output,
+                &bootstrap_runtime(self.standalone_runtime(), shared.as_deref()),
+            );
+        }
+        keep_directives_first(text, &mut output);
+        // The command can compile TypeScript itself (`npm test` may begin
+        // with `tsc`), and a probe's own code is not the project's to have
+        // type-checked: the banner exempts the file, while what it exports
+        // keeps the types it has in the source.
+        if is_typescript(relative) {
+            let at = output.code.strip_prefix("#!").map_or(0, |rest| {
+                rest.find('\n').map_or(output.code.len(), |end| end + 3)
+            });
+            move_authored(
+                &mut output.map,
+                &output.code,
+                at,
+                0,
+                GENERATED_SOURCE_BANNER,
+            );
+            output.code = generated_source_banner(&output.code);
+        }
+        // Attach the instrumentation source map inline, pointed at the
+        // ORIGINAL project file with the original text embedded. Node runs
+        // with --enable-source-maps, and tsx/esbuild chain input maps, so
+        // stack traces show the user's real path and line numbers instead
+        // of instrumented workspace positions -- Supercov stays invisible
+        // in errors. Without this the map was generated and then dropped.
+        let (code, layout) = inline_instrumentation_map(
+            &output.code,
+            output.map.as_ref(),
+            &self.project.root.join(name),
+            text,
+        )
+        .expect("the instrumenter gives every file a whole source map");
+        making.set(Part::Code, code);
+        making.set(Part::Layout, serde_json::Value::Object(layout).to_string());
+        Ok(())
     }
-    account(&SETUP.sources_ns, sources_started);
-    write_vitest_commands(&generated)?;
 
-    let assertions_started = Instant::now();
-    // The test files too, each on its own; a file's authored copy is kept
-    // once, so one already kept as a source is not written again.
-    let kept = &authored;
-    let as_written = project
-        .source_scope
-        .entries
+    /// Tracks the assertions of a file that runs as its author wrote it.
+    fn track_assertions(
+        &self,
+        file: &ProjectFile,
+        making: &mut Making,
+    ) -> Result<(), JavascriptFrontendError> {
+        let ProjectFile {
+            file: name,
+            relative,
+            text,
+            asked,
+        } = file;
+        let capability_wrapper =
+            (!asked.measured).then(|| runtime_specifier(relative, "capability.mjs"));
+        let assertion_runtime = runtime_specifier(relative, "bootstrap.cjs");
+        let instrumented =
+            crate::fault::or("instrument-test", injected_instrumentation_error, || {
+                crate::js_instrumenter::instrument_node_assertion_phases_with_runtime_imports(
+                    text,
+                    name,
+                    std::slice::from_ref(&self.project.playwright_module),
+                    capability_wrapper.as_deref(),
+                    Some(&assertion_runtime),
+                    true,
+                )
+            });
+        match instrumented {
+            Ok(output) => {
+                if output.assertions > 0 || output.capability_imports > 0 {
+                    making.assertions = output.assertions;
+                    making.set(Part::Code, output.code);
+                }
+                Ok(())
+            }
+            // A test file the parser rejects is left as written; its runner
+            // reports it, and it has no assertions to track.
+            Err(CandidateError::Parse(_)) => Ok(()),
+            Err(source) => Err(JavascriptFrontendError::Instrument {
+                file: (*name).to_owned(),
+                source,
+            }),
+        }
+    }
+
+    fn standalone_runtime(&self) -> &str {
+        self.standalone_runtime
+            .get_or_init(|| compact_runtime(&runtime_of(self.collector_id)))
+    }
+
+    /// The files of the runtime that go by the project, by their names.
+    fn runtime(&self) -> Vec<(&'static str, String)> {
+        let adapter = RUNTIME_FILES
+            .iter()
+            .filter(|(name, _)| *name == PLAYWRIGHT_ADAPTER)
+            .map(|(name, text)| (*name, playwright_adapter(text, self.project)));
+        let shared = self
+            .files
+            .iter()
+            .any(|file| file.asked.bundled)
+            .then(|| shared_browser_runtime_source(self.standalone_runtime()));
+        adapter
+            .chain(shared.map(|text| (SHARED_BROWSER_RUNTIME, text)))
+            .collect()
+    }
+}
+
+/// The files of the runtime every run of a project has alike -- all but those
+/// [`JavascriptFrontend::runtime`] gives -- written from the run's start.
+pub(crate) struct RuntimeFiles(Ahead<Result<(), JavascriptFrontendError>>);
+
+impl RuntimeFiles {
+    /// Starts writing them for the run whose collector `collector_id` names.
+    pub(crate) fn start(at: PathBuf, collector_id: &str) -> Self {
+        let collector_id = collector_id.to_owned();
+        Self(Ahead::start(at, move |at| {
+            crate::fault::aside(|| Self::write(at, &collector_id))
+        }))
+    }
+
+    fn write(at: &Path, collector_id: &str) -> Result<(), JavascriptFrontendError> {
+        create_directory_all(at)?;
+        let mut files = RUNTIME_FILES
+            .iter()
+            .filter(|(name, _)| *name != PLAYWRIGHT_ADAPTER)
+            .map(|(name, text)| {
+                let text = match *name {
+                    "runtime.mjs" => Cow::Owned(runtime_of(collector_id)),
+                    _ => Cow::Borrowed(*text),
+                };
+                (*name, text)
+            })
+            .chain([
+                (
+                    "package.json",
+                    Cow::Borrowed("{\"private\":true,\"type\":\"module\"}\n"),
+                ),
+                (OWN_SCRIPT, Cow::Owned(own_script(collector_id))),
+                ("runtime.d.mts", Cow::Owned(runtime_declarations())),
+            ]);
+        files.try_for_each(|(name, text)| {
+            let path = at.join(name);
+            count_written(text.len());
+            // fault-site: javascript-frontend.runtime-files.write
+            fs::write(&path, text.as_bytes()).map_err(|source| io_error(&path, source))
+        })
+    }
+
+    /// Waits for them and puts them in `workspace`: where they are.
+    fn place(mut self, workspace: &Path) -> Result<PathBuf, JavascriptFrontendError> {
+        let (made, at) = self.0.made();
+        made?;
+        let to = workspace.join(RUNTIME_DIRECTORY);
+        create_directory_all(to.parent().expect("it is in Supercov's own directory"))?;
+        crate::workspace::patiently(|| {
+            // fault-site: javascript-frontend.runtime-files.place
+            fs::rename(at, &to)
+        })
+        .map_err(|source| io_error(&to, source))?;
+        Ok(to)
+    }
+}
+
+/// The text of a file of `project`, none for one the copy has no text of. One
+/// the run did not capture is what a build made, or is no UTF-8: a source
+/// among those ends the run, and any other file is its runner's to read.
+fn text_of<'a>(
+    project: &CoverageProject,
+    texts: &'a Files,
+    relative: &Path,
+    file: &str,
+    measured: bool,
+) -> Result<Option<Cow<'a, str>>, JavascriptFrontendError> {
+    if !measured && crate::workspace::is_left_out(relative) {
+        return Ok(None);
+    }
+    if let Some(text) = texts.get(file) {
+        return Ok(Some(Cow::Borrowed(text)));
+    }
+    let path = project.root.join(relative);
+    // fault-site: javascript-frontend.text-of
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(Cow::Owned(text))),
+        Err(source) if measured => Err(io_error(&path, source)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// `list` as the items of a JSON list, without its brackets.
+fn items(list: &[impl Serialize]) -> Vec<u8> {
+    let list = serde_json::to_vec(list).expect("plain data serializes");
+    list[1..list.len() - 1].to_vec()
+}
+
+/// What was `found` in a file as items of the manifest, by their places in
+/// it.
+fn in_order<T: Serialize>(found: Vec<T>, place: impl Fn(&T) -> (usize, usize, &String)) -> Vec<u8> {
+    let in_order = found
+        .into_iter()
+        .map(|value| {
+            let (line, column, id) = place(&value);
+            ((line, column, id.clone()), value)
+        })
+        .collect::<BTreeMap<_, _>>();
+    items(&in_order.into_values().collect::<Vec<_>>())
+}
+
+/// `value` as a member of a JSON object, by its `name`.
+fn member(name: &str, value: &impl Serialize) -> Vec<u8> {
+    let object = serde_json::to_vec(&BTreeMap::from([(name, value)]));
+    let object = object.expect("plain data serializes");
+    object[1..object.len() - 1].to_vec()
+}
+
+/// One part of what was made of each file, as items of one list.
+fn joined(files: &[&Made], part: Part) -> Vec<u8> {
+    let mut parts = files
         .iter()
-        .filter(|entry| !rewritten.contains(entry.file.as_str()))
+        .map(|made| made.part(part))
+        .filter(|part| !part.is_empty())
         .collect::<Vec<_>>();
-    let instrumented = crate::threads::parallel_map(&as_written, |entry| {
-        track_assertions(workspace, project, kept, entry)
+    // The tables go by their keys; every other list is by file already.
+    if part == Part::Probes {
+        parts.sort_unstable();
+    }
+    parts.join(&b","[..])
+}
+
+/// What Supercov cannot tell of the project and its sources, each once.
+fn limitations_of(project: &CoverageProject, files: &[&Made]) -> Vec<CandidateLimitation> {
+    let limitations = project
+        .source_limitations
+        .iter()
+        .map(limitation_from_source)
+        .chain(files.iter().flat_map(|made| made.limitations().to_vec()))
+        .map(|value| (value.id.clone(), value))
+        .collect::<BTreeMap<_, _>>();
+    let mut limitations = limitations.into_values().collect::<Vec<_>>();
+    limitations.sort_by(|a, b| {
+        let place = |value: &CandidateLimitation| (value.line, value.column);
+        (&a.file, place(a), &a.id).cmp(&(&b.file, place(b), &b.id))
     });
-    for (entry, instrumented) in as_written.into_iter().zip(instrumented) {
-        if let Some(assertions) = instrumented? {
-            authored.insert(entry.file.clone());
-            assertion_calls += assertions;
+    limitations
+}
+
+/// The run's manifest: all its sources were found to have, and its scope.
+/// Put together as text: what each file has in it was serialized once, when
+/// the file was made.
+fn manifest_of(
+    project: &CoverageProject,
+    files: &[&Made],
+    limitations: &[CandidateLimitation],
+) -> Vec<u8> {
+    let scope = serde_json::to_vec(&project.source_scope).expect("plain data serializes");
+    let probe_tables = joined(files, Part::Probes);
+    let mut manifest = [
+        &b"{\"decisions\":["[..],
+        &joined(files, Part::Decisions),
+        b"],\"points\":[",
+        &joined(files, Part::Points),
+        b"],\"branches\":[",
+        &joined(files, Part::Branches),
+        b"],\"limitations\":[",
+        &items(limitations),
+        b"],\"scope\":",
+        &scope,
+    ]
+    .concat();
+    if !probe_tables.is_empty() {
+        // What each instrumented module's probes number, by the key the
+        // module carries in place of its ids.
+        manifest.extend([&b",\"probeTables\":{"[..], &probe_tables, b"}"].concat());
+    }
+    manifest.push(b'}');
+    manifest
+}
+
+/// All that a run made of a project's files and of its own, to be placed in
+/// its copy.
+pub(crate) struct MadeFrontend<'a> {
+    project: &'a CoverageProject,
+    files: Vec<(String, Made)>,
+    bun_configurations: Vec<(&'a str, &'a str)>,
+    /// See [`JavascriptFrontend::runtime`].
+    runtime: Vec<(&'static str, String)>,
+    manifest: Vec<u8>,
+    mutants: Vec<u8>,
+    exclusions: Vec<u8>,
+    limitations: Vec<String>,
+    key: String,
+    /// Whether the run before this one kept less than this one has.
+    anew: bool,
+}
+
+/// What a run knows of its copy once its frontend is in place.
+#[derive(Debug)]
+pub(crate) struct PreparedJavascriptFrontend {
+    /// The manifest, the mutants and the statements TypeScript erases, as
+    /// the run's evidence has them.
+    pub(crate) evidence: Vec<EvidenceArchiveEntry>,
+    /// The ids of what Supercov cannot tell.
+    pub(crate) limitations: Vec<String>,
+    pub(crate) preload_path: PathBuf,
+    pub(crate) playwright_config_path: PathBuf,
+    pub(crate) vitest_config_path: PathBuf,
+    pub(crate) assertion_calls: usize,
+    /// What the next run can take from this one, where that is not kept yet.
+    pub(crate) to_keep: Option<ToKeep>,
+}
+
+/// What a run made of a project's files, for the next run.
+#[derive(Debug)]
+pub(crate) struct ToKeep {
+    key: String,
+    files: Vec<(String, Made)>,
+}
+
+impl ToKeep {
+    pub(crate) fn keep(&self, path: &Path) -> io::Result<()> {
+        crate::js_kept::keep(path, &self.key, &self.files)
+    }
+}
+
+/// Where what is made of a project's files is kept for the copy at
+/// `workspace`: beside it, and apart for a pass whose files are other ones.
+pub(crate) fn kept_path(workspace: &Path) -> PathBuf {
+    let kind = match crate::js_instrumenter::probe_options() {
+        (_, true) => "-strong",
+        (true, false) => "-mutants",
+        (false, false) => "",
+    };
+    crate::workspace::copy_directory_of(workspace)
+        .expect("a workspace lies in its copy")
+        .join(format!(".supercov-instrumented{kind}"))
+}
+
+/// A file of the project that goes in the copy.
+struct Placed<'a> {
+    file: &'a str,
+    made: &'a Made,
+    /// What the file is like in the project.
+    like: &'a fs::Metadata,
+}
+
+/// A file of the copy, to be written.
+struct Placing<'a> {
+    path: PathBuf,
+    contents: Cow<'a, [u8]>,
+    /// The file of the project it is, where it is one.
+    of: Option<&'a Placed<'a>>,
+    /// The time it gets: where there is none, that of the run.
+    at: Option<SystemTime>,
+}
+
+impl Placing<'_> {
+    /// Writes it. For a file of the project, the time it then has.
+    ///
+    /// Nothing of the copy is forced to disk, deliberately: the next run makes
+    /// its own. Preparing a two-file fixture writes some sixty files, and the
+    /// syncs were most of the wait: 240-260 ms of a 290-310 ms phase on a
+    /// Windows runner, 370 ms of a 400 ms phase on macOS. Nor is a file
+    /// written aside and moved into place: nothing reads the copy before it
+    /// is whole. Durability that does matter -- evidence, run state -- goes
+    /// through `lifecycle::atomic_write`, which still syncs.
+    fn write(&self) -> Result<Option<(String, SystemTime)>, JavascriptFrontendError> {
+        let failed = |source| io_error(&self.path, source);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(Placed { like, .. }) = self.of {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(like.permissions().mode());
         }
+        // fault-site: javascript-frontend.write.open
+        let mut file = fs::open_with(&options, &self.path).map_err(failed)?;
+        // fault-site: javascript-frontend.write.contents
+        fs::write_all(&mut file, &self.contents).map_err(failed)?;
+        count_written(self.contents.len());
+        // One that takes no other time keeps that of the run.
+        let _ = self.at.map(|at| file.set_modified(at));
+        let placed = self.of.map(|placed| (placed, file.metadata()));
+        let placed = placed.and_then(|(placed, written)| Some(placed).zip(written.ok()));
+        Ok(placed.and_then(|(placed, written)| {
+            // The process's umask may have taken some of them.
+            let permissions = placed.like.permissions();
+            let _ =
+                (written.permissions() != permissions).then(|| file.set_permissions(permissions));
+            let at = written.modified().ok();
+            at.map(|at| (placed.file.to_owned(), at))
+        }))
+    }
+}
+
+/// Writes `placings`, and makes the directories Supercov's own are in: the
+/// time each file of the project then has.
+fn write_all(
+    placings: &[Placing],
+) -> Result<BTreeMap<String, SystemTime>, JavascriptFrontendError> {
+    let directories = placings
+        .iter()
+        .filter(|placing| placing.of.is_none())
+        .filter_map(|placing| placing.path.parent())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    parallel_map_up_to(&directories, directories.len().div_ceil(16), |directory| {
+        create_directory_all(directory)
+    })
+    .into_iter()
+    .collect::<Result<(), _>>()?;
+    let written = parallel_map_up_to(placings, placings.len().div_ceil(16), Placing::write);
+    let written = written.into_iter().collect::<Result<Vec<_>, _>>()?;
+    Ok(written.into_iter().flatten().collect())
+}
+
+/// The list of the TypeScript files among `files` that Node's test runner
+/// translates once for all its processes (nodeTypes.cjs), where that is worth
+/// it: for a few it is not, and too many would all be read before any test.
+fn typescript_list<'a>(files: impl Iterator<Item = &'a str>) -> Option<Vec<u8>> {
+    let files = files
+        .filter(|file| {
+            [".ts", ".mts"]
+                .iter()
+                .filter_map(|extension| file.strip_suffix(extension))
+                .any(|name| !name.ends_with(".d"))
+        })
+        .collect::<BTreeSet<_>>();
+    (3..=256)
+        .contains(&files.len())
+        .then(|| serde_json::to_vec(&files).expect("plain data serializes"))
+}
+
+impl MadeFrontend<'_> {
+    /// Places all of it, and the rest of the `runtime`, in `copy`, which has
+    /// the rest of the project.
+    pub(crate) fn place(
+        self,
+        copy: &TimedCopy,
+        runtime: RuntimeFiles,
+    ) -> Result<PreparedJavascriptFrontend, JavascriptFrontendError> {
+        timed(&SETUP.place_ns, || self.place_in(copy, runtime))
     }
 
-    account(&SETUP.assertion_ns, assertions_started);
-
-    let mut manifest = JavascriptManifest {
-        decisions: decisions.into_values().collect(),
-        points: points.into_values().collect(),
-        branches: branches.into_values().collect(),
-        limitations: limitations.into_values().collect(),
-        scope: project.source_scope.clone(),
-        probe_tables,
-    };
-    manifest.decisions.sort_by_key(|value| {
-        (
-            value.file.clone(),
-            value.line,
-            value.column,
-            value.id.clone(),
-        )
-    });
-    manifest.points.sort_by_key(|value| {
-        (
-            value.file.clone(),
-            value.line,
-            value.column,
-            value.id.clone(),
-        )
-    });
-    manifest.branches.sort_by_key(|value| {
-        (
-            value.file.clone(),
-            value.line,
-            value.column,
-            value.id.clone(),
-        )
-    });
-    manifest.limitations.sort_by_key(|value| {
-        (
-            value.file.clone(),
-            value.line,
-            value.column,
-            value.id.clone(),
-        )
-    });
-
-    atomic_write(
-        &workspace.join(AUTHORED_LIST),
-        &serde_json::to_vec(&authored).expect("plain data serializes"),
-    )?;
-    // The run archives this directory whole, each file by its name.
-    let evidence = generated.join("frontend-evidence");
-    atomic_write(
-        &evidence.join("statement-exclusions.json"),
-        &serde_json::to_vec(&exclusions).expect("plain data serializes"),
-    )?;
-    let mutants = if crate::js_instrumenter::mutants_enabled() {
-        crate::mutant_list::MutantsFile::listed(
-            crate::mutant_list::JAVASCRIPT,
-            crate::js_mutants::MUTANT_SET,
-            mutants,
-        )
-    } else {
-        crate::mutant_list::MutantsFile {
-            files: mutants,
-            ..crate::mutant_list::MutantsFile::unlisted()
+    fn place_in(
+        mut self,
+        copy: &TimedCopy,
+        runtime: RuntimeFiles,
+    ) -> Result<PreparedJavascriptFrontend, JavascriptFrontendError> {
+        let workspace = &copy.workspace;
+        let runtime = runtime.place(workspace)?;
+        link_playwright_package(workspace, self.project, &runtime);
+        let adapter = runtime.join("bunTest.mjs");
+        let bun_configurations = self
+            .bun_configurations
+            .iter()
+            .map(|(file, text)| {
+                let config = with_bun_adapter(text, &adapter.to_string_lossy());
+                let mut making = Making::of(text);
+                making.set(Part::Code, config.expect("it names preloads"));
+                ((*file).to_owned(), making.made(Asked::default()))
+            })
+            .collect::<Vec<_>>();
+        let mut placed = Vec::new();
+        for (file, made) in self.files.iter().chain(&bun_configurations) {
+            match copy.left_out.get(file) {
+                Some(like) => placed.push(Placed { file, made, like }),
+                // Gone since it was found, or where no copy is made of it: a
+                // source cannot be measured then.
+                None if made.is_measured() => {
+                    let path = self.project.root.join(file);
+                    return Err(io_error(&path, io::ErrorKind::NotFound.into()));
+                }
+                None => {}
+            }
         }
-    };
-    atomic_write(
-        &evidence.join("mutants.json"),
-        &serde_json::to_vec(&mutants).expect("plain data serializes"),
-    )?;
-    let manifest_path = generated.join("manifest.json");
-    let mut encoded = serde_json::to_vec_pretty(&manifest).expect("plain data serializes");
-    encoded.push(b'\n');
-    atomic_write(&manifest_path, &encoded)?;
-    atomic_write(
-        &generated.join("instrumentation-complete"),
-        b"coverage-completeness-v2\n",
-    )?;
-    timed(&SETUP.cache_ns, || {
-        write_javascript_frontend_cache(
-            workspace,
-            project,
-            cache_key,
-            images,
+        // A copy gets the time it was first written, so a tool that knows a
+        // file by its time (ts-jest) finds what it kept for it. Only where
+        // that is newer than all that was copied: a build that compares times
+        // has to find an instrumented source newer than the output it already
+        // has.
+        let newest = placed
+            .iter()
+            .filter(|placed| !placed.made.is_rewritten())
+            .filter_map(|placed| placed.like.modified().ok())
+            .fold(copy.newest, SystemTime::max);
+        let mut placings = placed
+            .iter()
+            .map(|placed| {
+                let (part, at) = if placed.made.is_rewritten() {
+                    let written = placed.made.written();
+                    (Part::Code, written.filter(|at| *at > newest))
+                } else {
+                    (Part::Authored, placed.like.modified().ok())
+                };
+                Placing {
+                    path: workspace.join(placed.file),
+                    contents: placed.made.part(part).into(),
+                    of: Some(placed),
+                    at,
+                }
+            })
+            .collect::<Vec<_>>();
+        let rewritten = placed
+            .iter()
+            .filter(|placed| placed.made.is_rewritten())
+            .map(|placed| (placed.file.to_owned(), placed.made))
+            .collect::<BTreeMap<_, _>>();
+        let names = rewritten.keys().cloned().collect::<Vec<_>>();
+        let list = serde_json::to_vec(&names).expect("plain data serializes");
+        let typescript = typescript_list(placed.iter().map(|placed| placed.file));
+        let (_, strong) = crate::js_instrumenter::probe_options();
+        let mut own: Vec<(String, Cow<[u8]>)> = vec![
+            (AUTHORED_LIST.into(), list.into()),
+            (
+                PLAYWRIGHT_CONFIG.into(),
+                playwright_config(workspace, self.project)
+                    .into_bytes()
+                    .into(),
+            ),
+            (
+                VITEST_CONFIG.into(),
+                vitest_config(workspace, self.project).into_bytes().into(),
+            ),
+            (
+                ".supercov/vitestCommands.mjs".into(),
+                VITEST_COMMANDS.as_bytes().into(),
+            ),
+        ];
+        own.extend(typescript.map(|list| (TYPESCRIPT_LIST.into(), list.into())));
+        // A strong pass's runs read the mutants they take turns with.
+        own.extend(strong.then(|| {
+            let path = ".supercov/frontend-evidence/mutants.json";
+            (path.into(), self.mutants.as_slice().into())
+        }));
+        own.extend(self.runtime.iter().map(|(name, text)| {
+            let path = format!("{RUNTIME_DIRECTORY}/{name}");
+            (path, text.as_bytes().into())
+        }));
+        for (file, made) in &rewritten {
+            let authored = made.part(Part::Authored);
+            own.push((format!("{AUTHORED_DIRECTORY}/{file}"), authored.into()));
+            // Only an instrumented source has one.
+            let layout = made.part(Part::Layout);
+            own.extend((!layout.is_empty()).then(|| {
+                let path = format!("{LAYOUT_DIRECTORY}/{file}.json");
+                (path, layout.into())
+            }));
+        }
+        placings.extend(own.into_iter().map(|(path, contents)| Placing {
+            path: workspace.join(path),
+            contents,
+            of: None,
+            at: None,
+        }));
+        let assertion_calls = placed.iter().map(|placed| placed.made.assertions()).sum();
+        let (_, written) = crate::threads::both(
+            || crate::workspace::hide_rewritten_files(workspace, &names),
+            || write_all(&placings),
+        );
+        let written = written?;
+        let mut anew = self.anew;
+        for (file, made) in &mut self.files {
+            let at = written.get(file).copied();
+            anew |= made.written() != at;
+            made.set_written(at);
+        }
+        Ok(PreparedJavascriptFrontend {
+            evidence: [
+                ("manifest.json", self.manifest),
+                ("mutants.json", self.mutants),
+                ("statement-exclusions.json", self.exclusions),
+            ]
+            .map(|(path, contents)| EvidenceArchiveEntry {
+                path: path.into(),
+                contents,
+            })
+            .into(),
+            limitations: self.limitations,
+            preload_path: runtime.join("register.mjs"),
+            playwright_config_path: workspace.join(PLAYWRIGHT_CONFIG),
+            vitest_config_path: workspace.join(VITEST_CONFIG),
             assertion_calls,
-            &authored,
-        )
-    })?;
-    Ok(PreparedJavascriptFrontend {
-        manifest,
-        manifest_path,
-        preload_path: generated.join("node_modules/register.mjs"),
-        playwright_config_path,
-        vitest_config_path,
-        assertion_calls,
-    })
+            to_keep: anew.then_some(ToKeep {
+                key: self.key,
+                files: self.files,
+            }),
+        })
+    }
 }
 
 /// The first lines of the runtime's declarations: the lint exemption, then the
@@ -2653,6 +2545,126 @@ const RUNTIME_DECLARATIONS_HEAD: &str = concat!(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::{
+        coverage_report::ProbeTableIds,
+        js_instrumenter::{CandidateBranch, CandidateDecision, CandidatePoint},
+        project_discovery::discover_coverage_project,
+        source_discovery::{SourceScope, SourceScopeEntry, SourceScopeStatus},
+    };
+    use serde::Deserialize;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// The manifest as its readers have it: the frontend puts the same text
+    /// together itself.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct JavascriptManifest {
+        decisions: Vec<CandidateDecision>,
+        points: Vec<CandidatePoint>,
+        branches: Vec<CandidateBranch>,
+        limitations: Vec<CandidateLimitation>,
+        scope: SourceScope,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        probe_tables: BTreeMap<String, ProbeTableIds>,
+    }
+
+    impl PreparedJavascriptFrontend {
+        fn evidence(&self, name: &str) -> &[u8] {
+            let entry = self.evidence.iter().find(|entry| entry.path == name);
+            &entry.unwrap().contents
+        }
+
+        fn manifest(&self) -> JavascriptManifest {
+            serde_json::from_slice(self.evidence("manifest.json")).unwrap()
+        }
+    }
+
+    fn unique() -> String {
+        static UNIQUE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        format!(
+            "{}-{}-{}",
+            std::process::id(),
+            nanos.as_nanos(),
+            UNIQUE.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// What a run does with a project for its copy: `workspace` has the
+    /// files of the project, and those the frontend places itself are left
+    /// out of it.
+    fn prepare_from(
+        workspace: &Path,
+        project: &CoverageProject,
+        kept: Option<Kept>,
+    ) -> Result<PreparedJavascriptFrontend, JavascriptFrontendError> {
+        let _ = std::fs::remove_dir_all(workspace.join(".supercov"));
+        let files = crate::integrity::ProjectFiles::of(&project.root).unwrap();
+        let inputs =
+            crate::integrity::JavascriptInputs::read(&project.root, project, files).unwrap();
+        let frontend = JavascriptFrontend::of(project, &inputs.captured.files, "collector")?;
+        let mut left_out = BTreeMap::new();
+        for file in frontend.placed() {
+            let path = workspace.join(&file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let like = std::fs::symlink_metadata(project.root.join(&file)).ok();
+            left_out.extend(like.map(|like| (file, like)));
+        }
+        let copy = TimedCopy {
+            workspace: workspace.to_owned(),
+            newest: UNIX_EPOCH,
+            left_out,
+        };
+        frontend.make(kept)?.place(&copy, runtime_beside(workspace))
+    }
+
+    /// The runtime a run writes from its start.
+    fn runtime_beside(workspace: &Path) -> RuntimeFiles {
+        RuntimeFiles::start(workspace.with_extension("runtime"), "collector")
+    }
+
+    fn prepare_javascript_frontend(
+        workspace: &Path,
+        project: &CoverageProject,
+    ) -> Result<PreparedJavascriptFrontend, JavascriptFrontendError> {
+        prepare_from(workspace, project, None)
+    }
+
+    /// The project at `root`, as `node --test` measures it.
+    fn project_at(root: &Path) -> CoverageProject {
+        let command = ["node".into(), "--test".into()];
+        discover_coverage_project(root, &BTreeMap::new(), &command).unwrap()
+    }
+
+    /// Every file below `directory`, by its path there, and its contents.
+    fn files_below(directory: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut directories = vec![directory.to_owned()];
+        while let Some(current) = directories.pop() {
+            for entry in std::fs::read_dir(current).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path);
+                } else {
+                    let local = path.strip_prefix(directory).unwrap().to_owned();
+                    files.insert(local, std::fs::read(path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    fn modified(path: &Path) -> SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    fn set_modified(path: &Path, at: SystemTime) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(at).unwrap();
+    }
+
     fn frontend_fixture() -> (PathBuf, PathBuf, CoverageProject) {
         let source_root = temporary("faults-source");
         let workspace = temporary("faults-workspace");
@@ -2681,104 +2693,379 @@ mod tests {
         (source_root, workspace, project)
     }
 
-    fn prepare_and_reload(
-        workspace: &Path,
-        project: &CoverageProject,
-    ) -> Result<(), JavascriptFrontendError> {
-        prepare_javascript_frontend(workspace, project, "collector", "cache")?;
-        let cache = read_javascript_frontend_cache(workspace, "cache")
-            .ok_or(JavascriptFrontendError::UnsafeSourcePath("no cache".into()))?;
-        // Each file of a new copy, which none has been restored to.
-        for artifact in &cache.artifacts {
-            std::fs::write(workspace.join(&artifact.path), "as copied").unwrap();
-        }
-        load_cached_javascript_frontend(workspace, &cache, UNIX_EPOCH).map(drop)
-    }
-
-    /// Preparing the frontend, and loading it back from its cache, refuse
-    /// each step that fails: each directory made, each file read, written,
-    /// renamed into place or removed, the runtime's own files read back, and
-    /// a source or test path that is not the project's.
+    /// Making the frontend and placing it refuse each step that fails, and
+    /// say where: a source that is not the project's, a directory made, a
+    /// file made or written, and Supercov breaking its own invariant on a
+    /// source or a test file.
     #[test]
-    fn preparing_and_reloading_the_frontend_refuse_each_step_that_fails() {
-        // Each step failing at its own path, so a step added before it moves
-        // the count and fails here instead of failing another step unseen.
-        for (fault, path) in [
-            // The directories made: the generated directory, the authored
-            // copies, the copies' layout, the evidence, the cache.
-            ("fs.create_dir_all@1", ".supercov/node_modules:"),
-            ("fs.create_dir_all@2", ".authored/src:"),
-            ("fs.create_dir_all@3", ".layout/src:"),
-            ("fs.create_dir_all@5", ".supercov/frontend-evidence:"),
-            ("fs.create_dir_all@6", ".supercov/frontend-cache-artifacts:"),
-            // A file restored from the cache: written, the old one removed.
-            ("fs.write@1", "-restore-"),
-            ("fs.write@3", "-restore-"),
-            ("fs.remove_file@1", "frontend-evidence/mutants.json:"),
-            // Read for the cache: its marker, the manifest, an authored copy,
-            // the runtime, a source.
-            ("fs.read@1", "frontend-evidence/mutants.json:"),
-            ("fs.read@2", "frontend-evidence/statement-exclusions.json:"),
-            ("fs.read@3", "instrumentation-complete:"),
-            ("fs.read@5", ".authored/src/example.mjs:"),
-            ("fs.read@58", "node_modules/strongJestHost.mjs:"),
-            // Read back to adapt: Playwright's runtime, the module hooks, a source.
-            ("fs.read_to_string@1", "node_modules/playwright.mjs:"),
-            ("fs.read_to_string@2", "node_modules/moduleHooks.cjs:"),
-            ("fs.read_to_string@4", "/src/example.mjs:"),
-            // Written atomically: made, written, renamed into place.
-            ("fs.open_with@1", "-write-"),
-            ("fs.write_all@1", "-write-"),
-            ("fs.rename@1", "node_modules/package.json:"),
-            ("fs.rename@53", "node_modules/strongVitestHost.mjs:"),
-            ("fs.rename@55", "node_modules/tap.mjs:"),
+    fn making_and_placing_the_frontend_refuse_each_step_that_fails() {
+        for (fault, says) in [
+            (
+                "javascript-source-path#javascript-frontend.of",
+                "unsafe source path: src/example.mjs",
+            ),
+            ("instrument-source", "failed to instrument src/example.mjs:"),
+            (
+                "instrument-test",
+                "failed to instrument test/example.test.mjs:",
+            ),
+            ("fs.create_dir_all@1", "/.supercov:"),
+            (
+                "fs.rename#javascript-frontend.runtime-files.place",
+                "/.supercov/node_modules:",
+            ),
+            (
+                "fs.create_dir_all@4",
+                "/.supercov/node_modules/.authored/src:",
+            ),
+            // The files of the project come before Supercov's own.
+            (
+                "fs.open_with#javascript-frontend.write.open",
+                "/src/example.mjs:",
+            ),
+            (
+                "fs.write_all#javascript-frontend.write.contents",
+                "/src/example.mjs:",
+            ),
+            (
+                "fs.open_with#javascript-frontend.write.open@2",
+                "/test/example.test.mjs:",
+            ),
+            (
+                "fs.write_all#javascript-frontend.write.contents@3",
+                "/.supercov/node_modules/authored-sources.json:",
+            ),
         ] {
             let (source_root, workspace, project) = frontend_fixture();
-            let prepared = crate::fault::during(fault, || prepare_and_reload(&workspace, &project));
+            let prepared =
+                crate::fault::during(fault, || prepare_javascript_frontend(&workspace, &project));
             let error = prepared.expect_err(fault).to_string().replace('\\', "/");
-            assert!(error.contains(path), "{fault}: {error}");
-            let _ = fs::remove_dir_all(source_root);
-            let _ = fs::remove_dir_all(workspace);
-        }
-        for fault in [
-            // A path the project does not hold: an authored copy's, a
-            // source's, a test file's.
-            "javascript-source-path#javascript-frontend.write-authored",
-            "javascript-source-path#javascript-frontend.instrument-source",
-            "javascript-source-path#javascript-frontend.track-assertions.project-relative",
-        ] {
-            let (source_root, workspace, project) = frontend_fixture();
-            let prepared = crate::fault::during(fault, || prepare_and_reload(&workspace, &project));
-            assert!(prepared.is_err(), "{fault}");
-            let _ = fs::remove_dir_all(source_root);
-            let _ = fs::remove_dir_all(workspace);
-        }
-        // Supercov breaking its own invariant on a source or a test file stops
-        // the preparation, naming the file.
-        for site in ["instrument-source", "instrument-test"] {
-            let (source_root, workspace, project) = frontend_fixture();
-            let prepared = crate::fault::during(site, || {
-                prepare_javascript_frontend(&workspace, &project, "collector", "cache")
-            });
-            assert!(
-                matches!(prepared, Err(JavascriptFrontendError::Instrument { .. })),
-                "{site}: {prepared:?}"
-            );
+            assert!(error.contains(says), "{fault}: {error}");
             let _ = fs::remove_dir_all(source_root);
             let _ = fs::remove_dir_all(workspace);
         }
         let (source_root, workspace, project) = frontend_fixture();
-        prepare_and_reload(&workspace, &project).unwrap();
+        prepare_javascript_frontend(&workspace, &project).unwrap();
+        // The runtime's own files, which are written ahead of the rest.
+        for (fault, says) in [
+            ("fs.create_dir_all", "/ahead:"),
+            (
+                "fs.write#javascript-frontend.runtime-files.write",
+                "/ahead/",
+            ),
+        ] {
+            let ahead = workspace.join("ahead");
+            let written = crate::fault::during(fault, || RuntimeFiles::write(&ahead, "collector"));
+            let error = written.expect_err(fault).to_string().replace('\\', "/");
+            assert!(error.contains(says), "{fault}: {error}");
+        }
+        // One that is not there ends the run as it is placed.
+        fs::write(workspace.join("file"), "").unwrap();
+        let ahead = RuntimeFiles::start(workspace.join("file/ahead"), "collector");
+        let error = ahead.place(&workspace).unwrap_err().to_string();
+        assert!(error.replace('\\', "/").contains("/file/ahead"), "{error}");
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(workspace);
+    }
+
+    /// A file the run did not capture is read from the project: what a build
+    /// wrote is, unless it is gone by then, and a file that is not UTF-8 has
+    /// no text to read. A source without a text ends the run, and so does one
+    /// the project no longer has once it is copied; any other file is left to
+    /// its runner as it is. A file the copy leaves out is not in it.
+    #[test]
+    fn a_file_without_a_text_ends_the_run_only_where_it_is_measured() {
+        let (source_root, workspace, mut project) = frontend_fixture();
+        let entry = |file: &str, reason: &str| SourceScopeEntry {
+            file: file.into(),
+            status: SourceScopeStatus::Excluded,
+            reason: reason.into(),
+            package_root: None,
+        };
+        let built = "import assert from 'node:assert';\nassert(true);\n";
+        let latin = b"// caf\xe9\n";
+        for (file, contents) in [
+            ("public/app-1a2b3c4d.js", built.as_bytes()),
+            ("test/latin.test.mjs", latin),
+        ] {
+            for root in [&source_root, &workspace] {
+                std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+                std::fs::write(root.join(file), contents).unwrap();
+            }
+        }
+        std::fs::create_dir(source_root.join("target")).unwrap();
+        std::fs::write(source_root.join("target/old.test.mjs"), built).unwrap();
+        let entries = &mut project.source_scope.entries;
+        entries.push(entry(
+            "public/app-1a2b3c4d.js",
+            crate::source_discovery::BUILT_ASSET_REASON,
+        ));
+        entries.push(entry("test/latin.test.mjs", "test or fixture source"));
+        entries.push(entry("target/old.test.mjs", "test or fixture source"));
+        entries.push(entry(
+            "public/app-5e6f7a8b.js",
+            crate::source_discovery::BUILT_ASSET_REASON,
+        ));
+        let prepared = prepare_javascript_frontend(&workspace, &project).unwrap();
+        // The test's own assertion, and that of what was built.
+        assert_eq!(prepared.assertion_calls, 2);
+        assert_eq!(
+            rewritten_files(&workspace),
+            [
+                "public/app-1a2b3c4d.js",
+                "src/example.mjs",
+                "test/example.test.mjs",
+            ]
+        );
+        assert_eq!(
+            fs::read(workspace.join("test/latin.test.mjs")).unwrap(),
+            latin
+        );
+        assert!(!workspace.join("public/app-5e6f7a8b.js").exists());
+        assert!(!workspace.join("target").exists());
+        std::fs::write(source_root.join("src/example.mjs"), latin).unwrap();
+        let error = prepare_javascript_frontend(&workspace, &project).unwrap_err();
+        assert!(
+            error.to_string().contains("example.mjs: stream did not"),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
+
+        let (source_root, workspace, project) = frontend_fixture();
+        let texts = project
+            .source_scope
+            .entries
+            .iter()
+            .map(|entry| (entry.file.clone(), String::new()))
+            .collect();
+        let placed = |left_out: &[&str]| {
+            let _ = std::fs::remove_dir_all(workspace.join(".supercov"));
+            let frontend = JavascriptFrontend::of(&project, &texts, "collector").unwrap();
+            let left_out = left_out.iter().map(|file| {
+                std::fs::remove_file(workspace.join(file)).unwrap();
+                let like = std::fs::symlink_metadata(source_root.join(file)).unwrap();
+                ((*file).to_owned(), like)
+            });
+            let copy = TimedCopy {
+                workspace: workspace.clone(),
+                newest: UNIX_EPOCH,
+                left_out: left_out.collect(),
+            };
+            let made = frontend.make(None).unwrap();
+            made.place(&copy, runtime_beside(&workspace))
+        };
+        let error = placed(&[]).unwrap_err().to_string().replace('\\', "/");
+        assert!(
+            error.contains("/src/example.mjs: entity not found"),
+            "{error}"
+        );
+        placed(&["src/example.mjs"]).unwrap();
+        assert!(workspace.join("src/example.mjs").is_file());
+        let test = |root: &Path| std::fs::read(root.join("test/example.test.mjs")).unwrap();
+        assert_eq!(test(&workspace), test(&source_root));
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    /// The next run makes nothing of what is as it was, and places the same:
+    /// each file, the manifest and what else its evidence has. Where one file
+    /// is another, that alone is made again. A copy keeps the time it was
+    /// first written, unless something copied is as new.
+    #[test]
+    fn the_next_run_makes_only_what_is_not_as_it_was() {
+        let (source_root, workspace, _) = frontend_fixture();
+        for root in [&source_root, &workspace] {
+            fs::write(
+                root.join("src/other.ts"),
+                "export const one = (a?: 1) => a ?? 1;\n",
+            )
+            .unwrap();
+            fs::write(root.join("src/broken.mjs"), "export const = 1;\n").unwrap();
+            fs::write(root.join("bunfig.toml"), "preload = \"./first.ts\"\n").unwrap();
+        }
+        let project = project_at(&source_root);
+        let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        for file in files_below(&source_root).keys() {
+            set_modified(&source_root.join(file), old);
+        }
+        let kept = source_root.join("kept");
+        let run = |fault: &str| {
+            let kept_before = Kept::read(&kept);
+            let prepared =
+                crate::fault::during(fault, || prepare_from(&workspace, &project, kept_before))
+                    .unwrap();
+            let kept_anew = prepared
+                .to_keep
+                .as_ref()
+                .map(|to_keep| to_keep.keep(&kept).unwrap())
+                .is_some();
+            (files_below(&workspace), prepared, kept_anew)
+        };
+        let nothing_is_made = "instrument-source,instrument-test";
+        let (first, prepared, kept_anew) = run("");
+        assert!(kept_anew);
+        let rewritten = [
+            "bunfig.toml",
+            "src/example.mjs",
+            "src/other.ts",
+            "test/example.test.mjs",
+        ];
+        assert_eq!(rewritten_files(&workspace), rewritten);
+        let times = || rewritten.map(|file| modified(&workspace.join(file)));
+        let written = times();
+        assert_eq!(modified(&workspace.join("src/broken.mjs")), old);
+        let (second, again, kept_anew) = run(nothing_is_made);
+        assert_eq!(second, first);
+        assert!(!kept_anew);
+        assert_eq!(times()[1..], written[1..]);
+        for (one, other) in prepared.evidence.iter().zip(&again.evidence) {
+            assert_eq!(one, other);
+        }
+        assert_eq!(again.evidence.len(), 3);
+        assert_eq!(again.limitations, prepared.limitations);
+        assert_eq!(
+            again.limitations,
+            ["javascript-file-not-parsed#src/broken.mjs"]
+        );
+        assert_eq!(again.assertion_calls, prepared.assertion_calls);
+
+        // Another text of one source.
+        let edited = "export function value(a, b) { return a && b ? 1 : 0; }\n";
+        fs::write(source_root.join("src/example.mjs"), edited).unwrap();
+        let (third, prepared, kept_anew) = run("instrument-test");
+        assert!(kept_anew);
+        let changed = third
+            .iter()
+            .filter(|(file, contents)| first.get(*file) != Some(*contents))
+            .map(|(file, _)| file.to_string_lossy().replace('\\', "/"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            changed,
+            [
+                ".supercov/node_modules/.authored/src/example.mjs",
+                ".supercov/node_modules/.layout/src/example.mjs.json",
+                "src/example.mjs",
+            ]
+        );
+        assert_eq!(times()[2..], written[2..]);
+        assert!(prepared.manifest().decisions[0].source.contains("&&"));
+
+        // As new as a file that was copied, all but that one are written anew.
+        let new = SystemTime::now() + Duration::from_secs(3600);
+        set_modified(&source_root.join("src/broken.mjs"), new);
+        let (fourth, _, kept_anew) = run(nothing_is_made);
+        assert_eq!(fourth, third);
+        assert!(kept_anew);
+        assert_eq!(modified(&workspace.join("src/broken.mjs")), new);
+        assert!(times()[2..].iter().all(|at| *at != written[2] && *at < new));
+        // What another build kept, or for another run, is of no use.
+        let to_keep = ToKeep {
+            key: "another".into(),
+            files: Vec::new(),
+        };
+        to_keep.keep(&kept).unwrap();
+        let (fifth, _, kept_anew) = run("");
+        assert_eq!(fifth, third);
+        assert!(kept_anew);
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    /// A copy has the permissions its file has in the project, whatever the
+    /// process takes from new files: a script a test starts by its name has
+    /// to stay one that can be.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_has_the_permissions_of_its_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (source_root, workspace, _) = frontend_fixture();
+        let modes = [
+            ("src/example.mjs", 0o777),
+            ("src/plain.mjs", 0o640),
+            ("test/example.test.mjs", 0o444),
+            ("test/written.test.mjs", 0o775),
+        ];
+        for (file, mode) in modes {
+            let path = source_root.join(file);
+            if !path.exists() {
+                fs::write(&path, "export const a = () => 1;\n").unwrap();
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let project = project_at(&source_root);
+        prepare_javascript_frontend(&workspace, &project).unwrap();
+        for (file, mode) in modes {
+            let copied = fs::metadata(workspace.join(file)).unwrap().permissions();
+            assert_eq!(copied.mode() & 0o7777, mode, "{file}");
+        }
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    /// Node's test runner is given the list of the TypeScript files it can
+    /// translate once, where there are more than two and not too many.
+    #[test]
+    fn typescript_files_are_listed_for_the_test_runner() {
+        let list = |files: &[&str]| {
+            typescript_list(files.iter().copied())
+                .map(|list| serde_json::from_slice::<Vec<String>>(&list).unwrap())
+        };
+        assert_eq!(
+            list(&[
+                "c.mts", "a.ts", "x.d.ts", "b.ts", "y.d.mts", "z.tsx", "w.cts", "v.js"
+            ]),
+            Some(vec!["a.ts".into(), "b.ts".into(), "c.mts".into()])
+        );
+        assert_eq!(list(&["a.ts", "b.ts", "x.d.ts"]), None);
+        let many = |count: usize| {
+            let files = (0..count).map(|n| format!("{n}.ts")).collect::<Vec<_>>();
+            list(&files.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        assert_eq!(many(256).unwrap().len(), 256);
+        assert_eq!(many(257), None);
+
+        let (source_root, workspace, _) = frontend_fixture();
+        for file in ["src/a.ts", "src/b.mts", "test/c.test.ts"] {
+            fs::write(source_root.join(file), "export const a: number = 1;\n").unwrap();
+        }
+        prepare_javascript_frontend(&workspace, &project_at(&source_root)).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join(TYPESCRIPT_LIST)).unwrap(),
+            r#"["src/a.ts","src/b.mts","test/c.test.ts"]"#
+        );
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    /// What a run made is kept beside its copy, apart for a pass that writes
+    /// other code.
+    #[test]
+    fn each_kind_of_pass_keeps_its_own() {
+        use crate::js_instrumenter::{MUTANTS_FOR_TEST, STRONG_FOR_TEST};
+        let copy = Path::new("/p/.supercov/workspaces/workspace");
+        let kept = |mutants, strong| {
+            MUTANTS_FOR_TEST.with(|flag| flag.set(Some(mutants)));
+            STRONG_FOR_TEST.with(|flag| flag.set(Some(strong)));
+            let path = kept_path(&copy.join("tree/app"));
+            MUTANTS_FOR_TEST.with(|flag| flag.set(None));
+            STRONG_FOR_TEST.with(|flag| flag.set(None));
+            path
+        };
+        assert_eq!(kept(false, false), copy.join(".supercov-instrumented"));
+        assert_eq!(
+            kept(true, false),
+            copy.join(".supercov-instrumented-mutants")
+        );
+        assert_eq!(kept(true, true), copy.join(".supercov-instrumented-strong"));
     }
 
     /// The copy's `bunfig.toml` loads the Bun adapter before the preloads it
     /// names -- at the top and under `[test]`, one path or a list, in any
     /// directory -- and the project's follow in their order. The text as
-    /// written is kept as the authored copy, and the rewritten one comes
-    /// back from the cache. A config naming no preload, an empty list, a
-    /// preload that is no path, or text that is no TOML is left as it is.
+    /// written is kept as the authored copy. A config naming no preload, an
+    /// empty list, a preload that is no path, or text that is no TOML is left
+    /// as it is.
     #[test]
     fn a_bun_config_in_the_copy_loads_the_adapter_before_its_own_preloads() {
         let configs = [
@@ -2795,22 +3082,23 @@ mod tests {
         ];
         let fixture = || {
             let (source_root, workspace, project) = frontend_fixture();
-            for (file, text) in configs {
-                let path = workspace.join(file);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, text).unwrap();
+            for root in [&source_root, &workspace] {
+                for (file, text) in configs {
+                    let path = root.join(file);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, text).unwrap();
+                }
             }
+            // The copy has none where a build writes.
+            fs::create_dir_all(source_root.join("target")).unwrap();
+            fs::write(source_root.join("target/bunfig.toml"), configs[0].1).unwrap();
             (source_root, workspace, project)
         };
         let (source_root, workspace, project) = fixture();
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
-        fs::write(workspace.join("bunfig.toml"), configs[0].1).unwrap();
-        let cache = read_javascript_frontend_cache(&workspace, "cache").unwrap();
-        load_cached_javascript_frontend(&workspace, &cache, UNIX_EPOCH).unwrap();
-        let adapter = workspace
-            .join(".supercov/node_modules/bunTest.mjs")
-            .to_string_lossy()
-            .into_owned();
+        prepare_javascript_frontend(&workspace, &project).unwrap();
+        assert!(!workspace.join("target").exists());
+        let adapter = workspace.join(RUNTIME_DIRECTORY).join("bunTest.mjs");
+        let adapter = adapter.to_string_lossy().into_owned();
         let preloads = |file: &str, table: Option<&str>| {
             let text = fs::read_to_string(workspace.join(file)).unwrap();
             let document = text.parse::<toml_edit::DocumentMut>().unwrap();
@@ -2851,214 +3139,16 @@ mod tests {
         }
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(workspace);
-        // Each step of it failing stops the preparation: the configurations
-        // looked for, one read, its authored copy kept or the rewritten text
-        // published.
-        for fault in [
-            "fs.read_dir#integrity.walk-files",
-            "fs.read_to_string#javascript-frontend.configure-bun-preloads",
-            "javascript-source-path#javascript-frontend.write-authored",
-            // Package, script and types, two Playwright adapters, two
-            // configurations and the bunfig's authored copy precede its
-            // rewrite's.
-            &format!("fs.rename@{}", RUNTIME_FILES.len() + 9),
-        ] {
-            let (source_root, workspace, project) = fixture();
-            let prepared = crate::fault::during(fault, || prepare_and_reload(&workspace, &project));
-            assert!(prepared.is_err(), "{fault}");
-            if fault.starts_with("fs.rename") {
-                let config = fs::read_to_string(workspace.join("bunfig.toml")).unwrap();
-                assert_eq!(config, configs[0].1);
-                assert!(authored_path(&workspace, Path::new("bunfig.toml")).exists());
-            }
-            let _ = fs::remove_dir_all(source_root);
-            let _ = fs::remove_dir_all(workspace);
-        }
-    }
-
-    #[test]
-    fn a_source_that_cannot_be_published_keeps_its_authored_copy_and_stops_preparation() {
-        let (source_root, workspace, project) = frontend_fixture();
-        let path = workspace.join("src/example.mjs");
-        let original = fs::read(&path).unwrap();
-        // Package, script and types, two Playwright adapters, two
-        // configurations, the authored copy and the copy's layout precede the
-        // source's own atomic publication. The layout not written stops it
-        // too.
-        let layout = format!("fs.rename@{}", RUNTIME_FILES.len() + 9);
-        let prepared = crate::fault::during(&layout, || {
-            prepare_javascript_frontend(&workspace, &project, "collector", "cache")
-        });
-        assert!(
-            matches!(&prepared, Err(JavascriptFrontendError::Io { path: failed, .. })
-                if failed.ends_with(".supercov/node_modules/.layout/src/example.mjs.json")),
-            "{prepared:?}"
-        );
-        let fault = format!("fs.rename@{}", RUNTIME_FILES.len() + 10);
-        let prepared = crate::fault::during(&fault, || {
-            prepare_javascript_frontend(&workspace, &project, "collector", "cache")
-        });
-        assert!(
-            matches!(&prepared, Err(JavascriptFrontendError::Io { path: failed, .. }) if failed == &path),
-            "{prepared:?}"
-        );
-        assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(
-            fs::read(authored_path(&workspace, Path::new("src/example.mjs"))).unwrap(),
-            original
-        );
-        assert!(
-            !workspace
-                .join(".supercov/instrumentation-complete")
-                .exists()
-        );
-        assert_eq!(fs::read_dir(workspace.join("src")).unwrap().count(), 1);
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
-        assert!(
-            workspace
-                .join(".supercov/instrumentation-complete")
-                .exists()
-        );
-        assert_eq!(
-            fs::read(authored_path(&workspace, Path::new("src/example.mjs"))).unwrap(),
-            original
-        );
-        fs::remove_dir_all(source_root).unwrap();
-        fs::remove_dir_all(workspace).unwrap();
-    }
-
-    /// A source path the test fault says is not the project's is refused;
-    /// without it, a plain relative path is taken.
-    #[test]
-    fn a_source_path_is_taken_only_inside_the_project() {
-        use super::project_relative;
-        assert!(
-            crate::fault::during("javascript-source-path", || project_relative("src/a.js"))
-                .is_err()
-        );
-        assert!(project_relative("src/a.js").is_ok());
-        assert!(project_relative("../a.js").is_err());
-    }
-
-    /// A cached frontend is reused only when its schema, key and every
-    /// artifact check out: a safe path, a cache file named by its digest, a
-    /// well-formed digest, and contents that still have it. Restoring over a
-    /// directory is refused.
-    #[test]
-    fn a_frontend_cache_is_reused_only_when_every_artifact_checks_out() {
-        use super::*;
-        let workspace = std::env::temp_dir().join(format!(
-            "supercov-frontend-cache-{}-{}",
-            std::process::id(),
-            unique()
-        ));
-        fs::create_dir_all(workspace.join(FRONTEND_CACHE_DIRECTORY)).unwrap();
-        let workspace = crate::test_directory::TestDirectory::adopt(workspace);
-        let contents = b"export const a = 1;\n";
-        let sha = format!("{:x}", Sha256::digest(contents));
-        fs::write(
-            workspace.join(FRONTEND_CACHE_DIRECTORY).join(&sha),
-            contents,
-        )
-        .unwrap();
-        let artifact = |path: &str, cache_file: String, sha256: String| serde_json::json!({ "path": path, "cacheFile": cache_file, "sha256": sha256 });
-        let good = artifact(
-            "src/a.js",
-            format!("{FRONTEND_CACHE_DIRECTORY}/{sha}"),
-            sha.clone(),
-        );
-        let write = |schema: u32, key: &str, artifacts: Vec<serde_json::Value>| {
-            fs::write(
-                workspace.join(FRONTEND_CACHE_FILE),
-                serde_json::json!({
-                    "schemaVersion": schema,
-                    "key": key,
-                    "images": false,
-                    "assertionCalls": 0,
-                    "artifacts": artifacts,
-                })
-                .to_string(),
-            )
-            .unwrap();
-            read_javascript_frontend_cache(&workspace, "k").is_some()
-        };
-        assert!(write(
-            FRONTEND_CACHE_SCHEMA_VERSION,
-            "k",
-            vec![good.clone()]
-        ));
-        assert!(!write(
-            FRONTEND_CACHE_SCHEMA_VERSION + 1,
-            "k",
-            vec![good.clone()]
-        ));
-        assert!(!write(
-            FRONTEND_CACHE_SCHEMA_VERSION,
-            "other",
-            vec![good.clone()]
-        ));
-        assert!(!write(FRONTEND_CACHE_SCHEMA_VERSION, "k", vec![]));
-        let wrong = "0".repeat(64);
-        for bad in [
-            artifact(
-                "../a.js",
-                format!("{FRONTEND_CACHE_DIRECTORY}/{sha}"),
-                sha.clone(),
-            ),
-            artifact("src/a.js", format!("../{sha}"), sha.clone()),
-            artifact(
-                "src/a.js",
-                format!("{FRONTEND_CACHE_DIRECTORY}/other"),
-                sha.clone(),
-            ),
-            artifact(
-                "src/a.js",
-                format!("{FRONTEND_CACHE_DIRECTORY}/abc"),
-                "abc".into(),
-            ),
-            artifact(
-                "src/a.js",
-                format!("{FRONTEND_CACHE_DIRECTORY}/{}", sha.to_uppercase()),
-                sha.to_uppercase(),
-            ),
-            artifact(
-                "src/a.js",
-                format!("{FRONTEND_CACHE_DIRECTORY}/{wrong}"),
-                wrong.clone(),
-            ),
-        ] {
-            assert!(
-                !write(
-                    FRONTEND_CACHE_SCHEMA_VERSION,
-                    "k",
-                    vec![good.clone(), bad.clone()]
-                ),
-                "{bad}"
-            );
-        }
-        fs::write(
-            workspace.join(FRONTEND_CACHE_DIRECTORY).join(&wrong),
-            b"other",
-        )
-        .unwrap();
-        assert!(!write(
-            FRONTEND_CACHE_SCHEMA_VERSION,
-            "k",
-            vec![artifact(
-                "src/a.js",
-                format!("{FRONTEND_CACHE_DIRECTORY}/{wrong}"),
-                wrong
-            )]
-        ));
-        assert!(read_javascript_frontend_cache(&workspace.join("absent"), "k").is_none());
-        fs::create_dir_all(workspace.join("src/dir")).unwrap();
-        assert!(matches!(
-            restore_cached_file(&workspace.join("src/dir"), contents, None),
-            Err(JavascriptFrontendError::UnsafeSourcePath(_))
-        ));
-        restore_cached_file(&workspace.join("src/new.js"), contents, None).unwrap();
-        restore_cached_file(&workspace.join("src/new.js"), b"again", None).unwrap();
-        assert_eq!(fs::read(workspace.join("src/new.js")).unwrap(), b"again");
+        // One that cannot be written stops the run: the source and the test
+        // come before it.
+        let (source_root, workspace, project) = fixture();
+        let fault = "fs.open_with#javascript-frontend.write.open@3";
+        let prepared =
+            crate::fault::during(fault, || prepare_javascript_frontend(&workspace, &project));
+        let error = prepared.unwrap_err().to_string();
+        assert!(error.contains("bunfig.toml: "), "{error}");
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
     }
 
     /// The layout of a copy the frontend wrote, kept apart from its map and
@@ -3154,7 +3244,7 @@ for (const x of [1]) { break; }\n";
             &["node".into(), "--test".into()],
         )
         .unwrap();
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        prepare_javascript_frontend(&workspace, &project).unwrap();
         let ends_after = |source: &str, text: &str, nth: usize| {
             source.match_indices(text).nth(nth).unwrap().0 + text.len()
         };
@@ -3231,8 +3321,7 @@ for (const x of [1]) { break; }\n";
             (source_root, workspace, project)
         };
         let (source_root, workspace, project) = fixture();
-        let prepared =
-            prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        let prepared = prepare_javascript_frontend(&workspace, &project).unwrap();
         // The test's own assertion, and the source's.
         assert_eq!(prepared.assertion_calls, 2);
         let code = fs::read_to_string(workspace.join("src/check.mjs")).unwrap();
@@ -3254,17 +3343,15 @@ for (const x of [1]) { break; }\n";
 
         let (source_root, workspace, project) = fixture();
         let prepared = crate::fault::during("text-edits", || {
-            prepare_javascript_frontend(&workspace, &project, "collector", "cache")
+            prepare_javascript_frontend(&workspace, &project)
         })
         .unwrap();
         assert!(
             prepared
-                .manifest
                 .limitations
-                .iter()
-                .any(|limitation| limitation.id == "javascript-file-not-parsed#src/check.mjs"),
+                .contains(&"javascript-file-not-parsed#src/check.mjs".to_owned()),
             "{:?}",
-            prepared.manifest.limitations
+            prepared.manifest().limitations
         );
         assert_eq!(
             fs::read_to_string(workspace.join("src/check.mjs")).unwrap(),
@@ -3406,37 +3493,36 @@ for (const x of [1]) { break; }\n";
         assert!(!is_es_module(Path::new("a.cjs"), "export const a = 1;"));
     }
 
-    // A TypeScript file's helpers are declared with their types.
+    /// A helper's declaration is found by its value, typed as a TypeScript
+    /// file's is or not, spaced as printed or as inserted.
     #[test]
     fn a_helper_declaration_is_found_with_or_without_its_type() {
-        let global = "globalThis.__SUPERCOV_DIRECT_RUNTIME__";
-        let untyped =
-            "var x = 1;\nvar h_1 = globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin, c_1 = 2;";
-        assert_eq!(helper_declaration(untyped, "h_1", global, false), Some(15));
-        // As the copy of the author's text inserts it: on one line, unspaced.
-        let inserted =
-            "var h_1=globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin,c_1=2;const a = 1;";
-        assert_eq!(helper_declaration(inserted, "h_1", global, false), Some(4));
-        let typed_inserted = "var h_1:typeof import(\"./r.mjs\").mcdcBegin=globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin;";
-        assert_eq!(
-            helper_declaration(typed_inserted, "h_1", global, true),
-            Some(4)
-        );
-        let typed = "var h_1: typeof import(\"./r.mjs\").mcdcBegin = globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin, c_1 = 2;";
-        assert_eq!(helper_declaration(typed, "h_1", global, true), Some(4));
-        assert_eq!(helper_declaration(typed, "h_1", global, false), None);
-        // A use of the name elsewhere is not its declaration.
-        assert_eq!(
-            helper_declaration(
-                "h_1(); var h_1 = globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin;",
-                "h_1",
-                global,
-                true
+        const VALUE: &str = "globalThis.__SUPERCOV_DIRECT_RUNTIME__.mcdcBegin";
+        for (code, at) in [
+            (format!("var x = 1;\nvar h_1 = {VALUE}, c_1 = 2;"), Some(15)),
+            // As the copy of the author's text inserts it.
+            (format!("var h_1={VALUE},c_1=2;const a = 1;"), Some(4)),
+            (
+                format!("var h_1:typeof import(\"./r.mjs\").mcdcBegin={VALUE};"),
+                Some(4),
             ),
-            Some(11)
-        );
-        // A name the code never mentions is declared nowhere.
-        assert_eq!(helper_declaration("var x = 1;", "h_1", global, false), None);
+            (
+                format!("var h_1: typeof import(\"./r.mjs\").mcdcBegin = {VALUE}, c_1 = 2;"),
+                Some(4),
+            ),
+            // A use of the name elsewhere is not its declaration.
+            (format!("h_1(); var h_1 = {VALUE};"), Some(11)),
+            (format!("oh_1 = 1;\nconst h_1 = {VALUE};\n"), Some(16)),
+            // Another value, typed or not, or no such name.
+            (
+                "var h_1: typeof import(\"./r.mjs\").mcdcBegin = other.mcdcBegin;".into(),
+                None,
+            ),
+            ("var h_1 = other.mcdcBegin;".into(), None),
+            ("var x = 1;".into(), None),
+        ] {
+            assert_eq!(helper_declaration(&code, "h_1"), at, "{code}");
+        }
     }
 
     // Each directly served file carries a copy, so it carries no comments.
@@ -3497,70 +3583,6 @@ for (const x of [1]) { break; }\n";
         fs::remove_dir_all(&root).unwrap();
     }
 
-    use super::*;
-
-    /// A project builds images when a Dockerfile or compose file sits at its
-    /// root or one directory down, in any of the names Docker reads; one
-    /// deeper, in a hidden directory or in `node_modules` does not count.
-    #[test]
-    fn a_project_builds_images_when_a_docker_file_is_near_its_root() {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let case = |files: &[&str]| {
-            let root = std::env::temp_dir().join(format!(
-                "supercov-images-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            fs::create_dir(&root).unwrap();
-            for file in files {
-                let path = root.join(file);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, "FROM node\n").unwrap();
-            }
-            let images = builds_images(&root);
-            fs::remove_dir_all(&root).unwrap();
-            images
-        };
-        for files in [
-            &["Dockerfile"][..],
-            &["Dockerfile.dev"],
-            &["api/app.dockerfile"],
-            &["compose.yaml"],
-            &["deploy/docker-compose.yml"],
-        ] {
-            assert!(case(files), "{files:?}");
-        }
-        for files in [
-            &["src/index.js"][..],
-            &["a/b/Dockerfile"],
-            &[".devcontainer/Dockerfile"],
-            &["node_modules/Dockerfile"],
-        ] {
-            assert!(!case(files), "{files:?}");
-        }
-    }
-    use crate::project_discovery::discover_coverage_project;
-
-    /// A file written where its directory is missing gets the directory
-    /// first; a directory, or a file, that still cannot be made is the
-    /// write's failure, and leaves nothing behind.
-    #[test]
-    fn a_write_whose_directory_is_missing_makes_it_or_fails() {
-        let root = temporary("atomic-directory");
-        let path = root.join("made/later/file.txt");
-        crate::fault::during("fs.open_with:2@1", || atomic_write(&path, b"x")).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"x");
-        let other = root.join("missing/file.txt");
-        for faults in ["fs.open_with:2@1,fs.create_dir_all", "fs.open_with:2"] {
-            assert!(
-                crate::fault::during(faults, || atomic_write(&other, b"y")).is_err(),
-                "{faults}"
-            );
-            assert!(!other.exists(), "{faults}");
-        }
-        fs::remove_dir_all(&root).unwrap();
-    }
-
     fn temporary(name: &str) -> PathBuf {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/supercov-test-fixtures")
@@ -3576,9 +3598,7 @@ for (const x of [1]) { break; }\n";
 
     #[test]
     fn browser_mode_gets_a_browser_setup_and_the_command_that_carries_its_evidence() {
-        let generated = temporary("browser-mode-config");
-        write_vitest_commands(&generated).unwrap();
-        let adapter = fs::read_to_string(generated.join("vitestCommands.mjs")).unwrap();
+        let adapter = VITEST_COMMANDS;
         // Evidence leaves the browser over Vitest's own command channel. The
         // dev-server endpoint this replaced was reachable by anything loaded in
         // that realm and took the test file's identity on the browser's word.
@@ -3598,8 +3618,6 @@ for (const x of [1]) { break; }\n";
         // The node setup reaches node:fs through atomic.cjs; Vite externalises
         // that for the client, and the suite fails before collecting a test.
         let workspace = temporary("browser-mode-setup");
-        let generated = workspace.join(".supercov");
-        fs::create_dir_all(&generated).unwrap();
         fs::write(workspace.join("package.json"), "{\"type\":\"module\"}\n").unwrap();
         fs::create_dir_all(workspace.join("src")).unwrap();
         fs::write(
@@ -3613,8 +3631,7 @@ for (const x of [1]) { break; }\n";
             &["npx".into(), "vitest".into(), "run".into()],
         )
         .unwrap();
-        let path = write_vitest_config(&workspace, &project, &generated).unwrap();
-        let config = fs::read_to_string(path).unwrap();
+        let config = vitest_config(&workspace, &project);
         assert!(config.contains("config?.test?.browser?.enabled"));
         assert!(config.contains("'.supercov/node_modules/vitestBrowser.mjs'"));
         assert!(config.contains("`.supercov/node_modules/${supercovNodeSetup}`"));
@@ -3694,7 +3711,7 @@ for (const x of [1]) { break; }\n";
                 project.playwright_config.is_some(),
                 "the fixture's Playwright config was not discovered for {command:?}"
             );
-            prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+            prepare_javascript_frontend(&workspace, &project).unwrap();
             let transformed = fs::read_to_string(workspace.join("src/example.ts")).unwrap();
             assert!(
                 transformed.contains(crate::js_instrumenter::RUNTIME_LOADER_START),
@@ -3721,7 +3738,7 @@ for (const x of [1]) { break; }\n";
             source,
             &BTreeMap::new(),
         );
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        prepare_javascript_frontend(&workspace, &project).unwrap();
         let transformed = fs::read_to_string(workspace.join("src/example.mjs")).unwrap();
         assert!(
             transformed.contains(crate::js_instrumenter::RUNTIME_LOADER_START),
@@ -3742,7 +3759,7 @@ for (const x of [1]) { break; }\n";
             source,
             &BTreeMap::new(),
         );
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        prepare_javascript_frontend(&workspace, &project).unwrap();
         for file in &project.source_files {
             let transformed = fs::read_to_string(workspace.join(file)).unwrap();
             if !transformed.contains("globalThis.__SUPERCOV_DIRECT_RUNTIME__") {
@@ -3786,7 +3803,7 @@ for (const x of [1]) { break; }\n";
         )
         .unwrap();
         assert!(project.playwright_config.is_some());
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        prepare_javascript_frontend(&workspace, &project).unwrap();
         let transformed = fs::read_to_string(workspace.join("src/example.ts")).unwrap();
         assert!(
             transformed.contains(crate::js_instrumenter::RUNTIME_LOADER_START),
@@ -3811,7 +3828,7 @@ for (const x of [1]) { break; }\n";
             &environment,
         );
         assert!(project.playwright_config.is_some());
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        prepare_javascript_frontend(&workspace, &project).unwrap();
         let transformed = fs::read_to_string(workspace.join("src/example.ts")).unwrap();
         assert!(
             transformed.contains(crate::js_instrumenter::RUNTIME_LOADER_START),
@@ -3834,7 +3851,7 @@ for (const x of [1]) { break; }\n";
                 source,
                 &BTreeMap::new(),
             );
-            prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+            prepare_javascript_frontend(&workspace, &project).unwrap();
             let transformed = fs::read_to_string(workspace.join("src").join(name)).unwrap();
             assert!(
                 transformed.contains("(() => { if (!globalThis.__SUPERCOV_DIRECT_RUNTIME__) {"),
@@ -3850,27 +3867,6 @@ for (const x of [1]) { break; }\n";
         }
     }
 
-    /// A browser suite that builds images already asks for the typed helper
-    /// declaration, so its TypeScript sources get the embedded runtime; that
-    /// path must keep working.
-    #[test]
-    fn a_browser_command_with_images_gives_typescript_sources_a_runtime() {
-        let source = "export function value(a: boolean, b: boolean): number {\n  if (a || b) return 1;\n  return 0;\n}\n";
-        let (_, workspace, project) = frontend_beside_a_browser_config(
-            &["npx", "playwright", "test"],
-            "example.ts",
-            source,
-            &BTreeMap::new(),
-        );
-        fs::write(workspace.join("Dockerfile"), "FROM scratch\n").unwrap();
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
-        let transformed = fs::read_to_string(workspace.join("src/example.ts")).unwrap();
-        assert!(
-            transformed.contains("(() => { if (!globalThis.__SUPERCOV_DIRECT_RUNTIME__) {"),
-            "a TypeScript source in an image-building browser suite cannot install the runtime"
-        );
-    }
-
     /// The other half of the rule: a JavaScript source in a real browser
     /// suite carries the embedded runtime and guards its host loader from
     /// executing `Function` in a page.
@@ -3883,7 +3879,7 @@ for (const x of [1]) { break; }\n";
             source,
             &BTreeMap::new(),
         );
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        prepare_javascript_frontend(&workspace, &project).unwrap();
         let transformed = fs::read_to_string(workspace.join("src/example.mjs")).unwrap();
         assert!(
             transformed.contains("(() => { if (!globalThis.__SUPERCOV_DIRECT_RUNTIME__) {"),
@@ -3899,25 +3895,19 @@ for (const x of [1]) { break; }\n";
     /// guard for the tests above must not simply remove the condition.
     #[test]
     fn a_unit_test_project_keeps_the_loader_without_a_browser_config() {
-        let workspace = temporary("no-browser-config");
-        fs::create_dir_all(workspace.join("src")).unwrap();
-        fs::create_dir_all(workspace.join(".supercov")).unwrap();
+        let (source_root, workspace, _) = frontend_fixture();
         fs::write(
-            workspace.join("src/example.ts"),
+            source_root.join("src/typed.ts"),
             "export function value(a: boolean, b: boolean): number {\n  if (a || b) return 1;\n  return 0;\n}\n",
         )
         .unwrap();
-        fs::write(workspace.join("package.json"), "{\"type\":\"module\"}\n").unwrap();
-        let project = discover_coverage_project(
-            &workspace,
-            &BTreeMap::new(),
-            &["node".into(), "--test".into()],
-        )
-        .unwrap();
+        let project = project_at(&source_root);
         assert!(project.playwright_config.is_none());
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
-        let transformed = fs::read_to_string(workspace.join("src/example.ts")).unwrap();
+        prepare_javascript_frontend(&workspace, &project).unwrap();
+        let transformed = fs::read_to_string(workspace.join("src/typed.ts")).unwrap();
         assert!(transformed.contains(crate::js_instrumenter::RUNTIME_LOADER_START));
+        fs::remove_dir_all(source_root).unwrap();
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     #[test]
@@ -3932,230 +3922,176 @@ for (const x of [1]) { break; }\n";
     }
 
     #[test]
-    fn copied_runtime_does_not_reference_unshipped_source_maps() {
-        let generated = temporary("runtime-source-maps");
-        copy_runtime(&generated, "collector-test").unwrap();
-        for name in ["vitest.mjs", "provenance.cjs", "atomic.cjs"] {
-            let contents = fs::read_to_string(generated.join(name)).unwrap();
-            assert!(
-                !contents.contains("sourceMappingURL"),
-                "runtime shim retained a source-map directive: {name}"
-            );
+    fn no_runtime_file_names_a_map_that_is_not_shipped() {
+        for (name, text) in RUNTIME_FILES {
+            let last = text.lines().next_back().unwrap_or_default();
+            assert!(!last.starts_with("//# sourceMappingURL="), "{name}: {last}");
         }
-        fs::remove_dir_all(generated).unwrap();
     }
 
     #[test]
     fn prepares_sorted_complete_manifest_without_touching_source_project() {
-        let source_root = temporary("source");
-        let workspace = temporary("workspace");
-        fs::create_dir_all(source_root.join("src")).unwrap();
-        fs::write(
-            source_root.join("src/example.mjs"),
-            "export function value(a, b) { if (a || b) return 1; return 0; }\n",
-        )
-        .unwrap();
-        fs::write(source_root.join("package.json"), "{\"type\":\"module\"}\n").unwrap();
-        fs::create_dir_all(workspace.join("src")).unwrap();
-        fs::create_dir_all(workspace.join(".supercov")).unwrap();
-        fs::copy(
-            source_root.join("src/example.mjs"),
-            workspace.join("src/example.mjs"),
-        )
-        .unwrap();
-        let project = discover_coverage_project(
-            &source_root,
-            &BTreeMap::new(),
-            &["node".into(), "--test".into()],
-        )
-        .unwrap();
-        let original = fs::read_to_string(source_root.join("src/example.mjs")).unwrap();
-        let prepared =
-            prepare_javascript_frontend(&workspace, &project, "collector-test", "cache-test")
-                .unwrap();
-        assert_eq!(
-            fs::read_to_string(source_root.join("src/example.mjs")).unwrap(),
-            original
-        );
+        let (source_root, workspace, _) = frontend_fixture();
+        let more = [
+            (
+                "src/a.ts",
+                "import { value } from './example.mjs';\nimport type { B } from './b';\nexport const a = (b: B) => value(b, 1) ?? 2;\n",
+            ),
+            (
+                "src/b.ts",
+                "export type B = number;\nexport const b = (x: B) => { if (x && x > 1) { return 1; } return x < 0 && x > -9 ? 2 : 3; };\nexport const c = (x?: B) => (x ?? 1) + (x ? 1 : 2);\n",
+            ),
+            ("src/broken.mjs", "export const = 1;\n"),
+            ("src/worse.mjs", "export const = 2;\n"),
+        ];
+        for (file, text) in more {
+            fs::write(source_root.join(file), text).unwrap();
+        }
+        let mut project = project_at(&source_root);
+        project.source_limitations.push(SourceLimitation {
+            id: "a-limitation".into(),
+            kind: "source-scope".into(),
+            file: "src/c.mjs".into(),
+            line: 3,
+            column: 1,
+            source: String::new(),
+            reason: "it is a test's".into(),
+        });
+        let before = files_below(&source_root);
+        let prepared = prepare_javascript_frontend(&workspace, &project).unwrap();
+        assert_eq!(files_below(&source_root), before);
         let transformed = fs::read_to_string(workspace.join("src/example.mjs")).unwrap();
         assert!(transformed.contains("__SUPERCOV_DIRECT_RUNTIME__"));
-        assert_eq!(prepared.manifest.decisions.len(), 1);
-        assert!(!prepared.manifest.points.is_empty());
-        assert_eq!(prepared.manifest.scope, project.source_scope);
-        assert!(prepared.manifest_path.is_file());
-        assert!(prepared.preload_path.is_file());
-        assert!(prepared.playwright_config_path.is_file());
-        assert!(prepared.vitest_config_path.is_file());
-        assert_eq!(prepared.assertion_calls, 0);
-        let cache = read_javascript_frontend_cache(&workspace, "cache-test").unwrap();
-        assert_eq!(
-            javascript_frontend_reuse_paths(&cache),
-            [
-                PathBuf::from(".supercov/frontend-cache.json"),
-                PathBuf::from(".supercov/frontend-cache-artifacts"),
-            ]
-        );
-        assert!(
-            cache
-                .artifacts
-                .iter()
-                .all(|artifact| !artifact.cache_file.contains("src/")
-                    && !artifact.cache_file.contains("tests/"))
-        );
-        fs::write(workspace.join("src/example.mjs"), &original).unwrap();
-        fs::remove_file(&prepared.manifest_path).unwrap();
-        let restored = load_cached_javascript_frontend(&workspace, &cache, UNIX_EPOCH).unwrap();
-        assert_eq!(restored.manifest, prepared.manifest);
-        assert_eq!(
-            fs::read_to_string(workspace.join("src/example.mjs")).unwrap(),
-            transformed
-        );
-        // It has the time it was first written, unless a copied file is as
-        // new: a build then has to find it newer than its output.
-        let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
-        let first = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        for artifact in &cache.artifacts {
-            fs::File::options()
-                .write(true)
-                .open(workspace.join(&artifact.cache_file))
-                .unwrap()
-                .set_modified(first)
-                .unwrap();
+        for path in [
+            &prepared.preload_path,
+            &prepared.playwright_config_path,
+            &prepared.vitest_config_path,
+        ] {
+            assert!(path.is_file(), "{}", path.display());
         }
-        fs::write(workspace.join("src/example.mjs"), &original).unwrap();
-        load_cached_javascript_frontend(&workspace, &cache, UNIX_EPOCH).unwrap();
-        assert_eq!(modified(&workspace.join("src/example.mjs")), first);
-        // One already there, as a file nothing was changed in is, is left.
-        load_cached_javascript_frontend(&workspace, &cache, first).unwrap();
-        assert_eq!(modified(&workspace.join("src/example.mjs")), first);
-        fs::write(workspace.join("src/example.mjs"), &original).unwrap();
-        load_cached_javascript_frontend(&workspace, &cache, first).unwrap();
-        assert!(modified(&workspace.join("src/example.mjs")) > first);
-        // A cache of nothing restores nothing, and a manifest that is no
-        // JSON is no frontend to load.
-        let mut nothing = cache.clone();
-        nothing.artifacts.clear();
-        assert!(load_cached_javascript_frontend(&workspace, &nothing, UNIX_EPOCH).is_ok());
-        fs::write(&prepared.manifest_path, "{").unwrap();
-        assert!(matches!(
-            load_cached_javascript_frontend(&workspace, &nothing, UNIX_EPOCH),
-            Err(JavascriptFrontendError::Serialize(_))
-        ));
-        fs::write(workspace.join(&cache.artifacts[0].cache_file), "corrupt").unwrap();
-        assert!(read_javascript_frontend_cache(&workspace, "cache-test").is_none());
-        fs::write(workspace.join(FRONTEND_CACHE_FILE), "{").unwrap();
-        assert!(read_javascript_frontend_cache(&workspace, "cache-test").is_none());
+        assert_eq!(prepared.assertion_calls, 1);
+        // No pass but a strong one reads the mutants in the copy.
+        assert!(!workspace.join(".supercov/frontend-evidence").exists());
+
+        // Every item of the manifest by its place, as its readers have it.
+        let manifest = prepared.manifest();
+        assert_eq!(
+            serde_json::to_string(&manifest).unwrap(),
+            String::from_utf8_lossy(prepared.evidence("manifest.json"))
+        );
+        assert_eq!(manifest.scope, project.source_scope);
+        assert_eq!(manifest.probe_tables.len(), 3);
+        let is_sorted = |places: Vec<(&String, usize, usize, &String)>| {
+            assert!(places.len() > 1 && places.is_sorted(), "{places:?}");
+        };
+        is_sorted(
+            (manifest.decisions.iter())
+                .map(|value| (&value.file, value.line, value.column, &value.id))
+                .collect(),
+        );
+        is_sorted(
+            (manifest.points.iter())
+                .map(|value| (&value.file, value.line, value.column, &value.id))
+                .collect(),
+        );
+        is_sorted(
+            (manifest.branches.iter())
+                .map(|value| (&value.file, value.line, value.column, &value.id))
+                .collect(),
+        );
+        is_sorted(
+            (manifest.limitations.iter())
+                .map(|value| (&value.file, value.line, value.column, &value.id))
+                .collect(),
+        );
+        let limited = [
+            "javascript-file-not-parsed#src/broken.mjs",
+            "a-limitation",
+            "javascript-file-not-parsed#src/worse.mjs",
+        ];
+        assert!(
+            limited
+                .iter()
+                .all(|id| prepared.limitations.contains(&(*id).to_owned())),
+            "{:?}",
+            prepared.limitations
+        );
+        // The import only a type uses is no statement that runs.
+        let erased: Vec<CandidatePoint> =
+            serde_json::from_slice(prepared.evidence("statement-exclusions.json")).unwrap();
+        assert!(erased.iter().all(|point| point.file == "src/a.ts"));
         // A project whose scope lists nothing -- servers measured, no
         // JavaScript of its own -- prepares with nothing to arm.
         let bare = CoverageProject {
             source_files: Vec::new(),
-            source_scope: crate::source_discovery::SourceScope {
+            source_limitations: Vec::new(),
+            source_scope: SourceScope {
                 entries: Vec::new(),
                 ..project.source_scope.clone()
             },
             ..project.clone()
         };
-        let empty =
-            prepare_javascript_frontend(&workspace, &bare, "collector-bare", "cache-bare").unwrap();
-        assert!(empty.manifest.points.is_empty());
+        let empty = prepare_javascript_frontend(&workspace, &bare).unwrap();
+        assert_eq!(
+            empty.manifest(),
+            JavascriptManifest {
+                decisions: Vec::new(),
+                points: Vec::new(),
+                branches: Vec::new(),
+                limitations: Vec::new(),
+                scope: bare.source_scope.clone(),
+                probe_tables: BTreeMap::new(),
+            }
+        );
+        assert_eq!(empty.evidence("statement-exclusions.json"), b"[]");
+        assert_eq!(rewritten_files(&workspace), [""; 0]);
         fs::remove_dir_all(source_root).unwrap();
         fs::remove_dir_all(workspace).unwrap();
     }
 
-    /// A file name longer than any filesystem takes.
-    fn too_long() -> String {
-        "n".repeat(300)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_restored_file_replaces_a_link_and_never_writes_through_it() {
-        let root = temporary("restore-link");
-        fs::write(root.join("target.txt"), "the project's own\n").unwrap();
-        std::os::unix::fs::symlink(root.join("target.txt"), root.join("a.js")).unwrap();
-        restore_cached_file(&root.join("a.js"), b"cached\n", None).unwrap();
-        assert!(fs::symlink_metadata(root.join("a.js")).unwrap().is_file());
-        assert_eq!(fs::read_to_string(root.join("a.js")).unwrap(), "cached\n");
-        assert_eq!(
-            fs::read_to_string(root.join("target.txt")).unwrap(),
-            "the project's own\n"
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    /// A strong pass keeps the authored copy of a source it gives no switch,
-    /// which runs as written, but for the assertions it makes: those are
-    /// tracked as a test file's are. A copy that cannot be kept stops the
-    /// preparation.
+    /// A source a strong pass gives no switch runs as written, but for the
+    /// assertions it makes: those are tracked as a test file's are. Its runs
+    /// read the mutants they take turns with in the copy.
     #[test]
     fn a_strong_pass_keeps_a_source_it_gives_no_switch_as_written() {
         use crate::js_instrumenter::{STRONG_FILES_FOR_TEST, STRONG_FOR_TEST};
-        STRONG_FOR_TEST.with(|flag| flag.set(Some(true)));
-        STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = Some(Default::default()));
-        let authored =
-            |workspace: &Path| workspace.join(AUTHORED_DIRECTORY).join("src/example.mjs");
         let (source_root, workspace, _) = frontend_fixture();
         let asserts =
             "import assert from 'node:assert';\nexport const check = (value) => assert(value);\n";
-        for root in [&source_root, &workspace] {
-            fs::write(root.join("src/check.mjs"), asserts).unwrap();
-        }
-        let project = discover_coverage_project(
-            &source_root,
-            &BTreeMap::new(),
-            &["node".into(), "--test".into()],
-        )
-        .unwrap();
-        let kept = prepare_javascript_frontend(&workspace, &project, "collector", "cache");
-        let written = fs::read_to_string(source_root.join("src/example.mjs")).unwrap();
-        let ran = fs::read_to_string(workspace.join("src/example.mjs")).unwrap();
-        let copy = fs::read_to_string(authored(&workspace)).unwrap();
-        let tracked = fs::read_to_string(workspace.join("src/check.mjs")).unwrap();
-        let untracked =
-            fs::read_to_string(workspace.join(AUTHORED_DIRECTORY).join("src/check.mjs")).unwrap();
-        let _ = fs::remove_dir_all(source_root);
-        let _ = fs::remove_dir_all(workspace);
-
-        let (source_root, workspace, project) = frontend_fixture();
-        // A directory, not empty, where the copy goes.
-        fs::create_dir_all(authored(&workspace)).unwrap();
-        fs::write(authored(&workspace).join("in-the-way"), "").unwrap();
-        let blocked = prepare_javascript_frontend(&workspace, &project, "collector", "cache");
-        let _ = fs::remove_dir_all(source_root);
-        let _ = fs::remove_dir_all(workspace);
+        fs::write(source_root.join("src/check.mjs"), asserts).unwrap();
+        let project = project_at(&source_root);
+        STRONG_FOR_TEST.with(|flag| flag.set(Some(true)));
+        STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = Some(Default::default()));
+        let prepared = prepare_javascript_frontend(&workspace, &project);
         STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = None);
         STRONG_FOR_TEST.with(|flag| flag.set(None));
-
+        let prepared = prepared.unwrap();
         // The test's own assertion, and the source's.
-        assert_eq!(kept.unwrap().assertion_calls, 2);
-        assert_eq!(ran, written);
-        assert_eq!(copy, written);
+        assert_eq!(prepared.assertion_calls, 2);
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+        assert_eq!(
+            read(workspace.join("src/example.mjs")),
+            read(source_root.join("src/example.mjs"))
+        );
+        assert_eq!(
+            rewritten_files(&workspace),
+            ["src/check.mjs", "test/example.test.mjs"]
+        );
+        let tracked = read(workspace.join("src/check.mjs"));
         assert!(
             tracked.contains("(\"node:assert.ok\", \"src/check.mjs:2:33\""),
             "{tracked}"
         );
-        assert_eq!(untracked, asserts);
-        assert!(blocked.is_err());
-    }
-
-    #[test]
-    fn a_file_that_cannot_be_restored_or_written_leaves_no_temporary_behind() {
-        let root = temporary("unwritable");
-        assert!(restore_cached_file(&root.join(too_long()), b"cached\n", None).is_err());
-        // A cache naming the root names nowhere a file can go.
-        assert!(matches!(
-            restore_cached_file(Path::new("/"), b"cached\n", None),
-            Err(JavascriptFrontendError::UnsafeSourcePath(path)) if path == "/"
-        ));
-        assert!(atomic_write(&root.join(too_long()).join("a.js"), b"x").is_err());
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-        // A directory that is not there yet is made.
-        atomic_write(&root.join("new/a.js"), b"x").unwrap();
-        assert_eq!(fs::read_to_string(root.join("new/a.js")).unwrap(), "x");
-        // One under a file cannot be.
-        fs::write(root.join("file"), "a file").unwrap();
-        assert!(restore_cached_file(&root.join("file/dir/a.js"), b"cached\n", None).is_err());
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            read(authored_path(&workspace, Path::new("src/check.mjs"))),
+            asserts
+        );
+        assert_eq!(
+            read(workspace.join(".supercov/frontend-evidence/mutants.json")).as_bytes(),
+            prepared.evidence("mutants.json")
+        );
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
     }
 
     #[cfg(unix)]
@@ -4165,14 +4101,16 @@ for (const x of [1]) { break; }\n";
         std::os::unix::fs::symlink(&root, root.join("link")).unwrap();
         let described = describe_ancestors(&root.join("link/child"));
         assert!(described.contains("link=link"), "{described}");
-        let described = describe_ancestors(&root.join(too_long()));
+        // A name longer than any file system takes.
+        let described = describe_ancestors(&root.join("n".repeat(300)));
         assert!(described.contains(" -> "), "{described}");
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A path that leaves the project is refused, and one the test fault
+    /// says does.
     #[test]
-    fn a_source_path_that_leaves_the_workspace_is_refused() {
-        let workspace = Path::new("/w");
+    fn a_source_path_that_leaves_the_project_is_refused() {
         for file in [
             "/etc/passwd",
             "../outside.js",
@@ -4181,15 +4119,16 @@ for (const x of [1]) { break; }\n";
         ] {
             assert!(
                 matches!(
-                    checked_source_path(workspace, file),
-                    Err(JavascriptFrontendError::UnsafeSourcePath(_))
+                    project_relative(file),
+                    Err(JavascriptFrontendError::UnsafeSourcePath(refused)) if refused == file
                 ),
                 "{file}"
             );
         }
-        assert_eq!(
-            checked_source_path(workspace, "src/a.js").unwrap(),
-            workspace.join("src/a.js")
+        assert_eq!(project_relative("src/a.js").unwrap(), Path::new("src/a.js"));
+        assert!(
+            crate::fault::during("javascript-source-path", || project_relative("src/a.js"))
+                .is_err()
         );
         assert_eq!(
             runtime_specifier(Path::new("src/a.js"), "runtime.mjs"),
@@ -4198,13 +4137,12 @@ for (const x of [1]) { break; }\n";
     }
 
     #[test]
-    fn a_file_is_kept_as_its_author_wrote_it_the_first_time_only() {
-        // A source is also in the source scope, where its assertions are
-        // tracked in the text already instrumented: its authored copy is
-        // still the text as written.
+    fn a_file_is_kept_as_its_author_wrote_it() {
+        // A source is also in the source scope, where the assertions of a
+        // file that runs as written are tracked.
         let (source_root, workspace, project) = frontend_fixture();
         let written = fs::read_to_string(workspace.join("src/example.mjs")).unwrap();
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        prepare_javascript_frontend(&workspace, &project).unwrap();
         assert!(
             project
                 .source_scope
@@ -4222,30 +4160,6 @@ for (const x of [1]) { break; }\n";
         );
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn a_corrupt_cache_artifact_is_not_restored() {
-        let workspace = temporary("corrupt-cache");
-        fs::write(workspace.join("artifact"), "corrupt").unwrap();
-        let cache = JavascriptFrontendCache {
-            schema_version: FRONTEND_CACHE_SCHEMA_VERSION,
-            key: "key".into(),
-            images: false,
-            assertion_calls: 0,
-            artifacts: vec![JavascriptFrontendCacheArtifact {
-                path: "src/a.js".into(),
-                cache_file: "artifact".into(),
-                sha256: format!("{:x}", Sha256::digest(b"whole")),
-            }],
-        };
-        assert!(matches!(
-            load_cached_javascript_frontend(&workspace, &cache, UNIX_EPOCH),
-            Err(JavascriptFrontendError::UnsafeSourcePath(message))
-                if message == "corrupt frontend cache artifact artifact"
-        ));
-        assert!(!workspace.join("src/a.js").exists());
-        fs::remove_dir_all(workspace).unwrap();
     }
 
     #[test]
@@ -4272,16 +4186,6 @@ for (const x of [1]) { break; }\n";
     }
 
     #[test]
-    fn a_source_map_directive_that_runs_on_is_kept() {
-        let bytes = b"code();\n//# sourceMappingURL=a.map\rcode();\n".to_vec();
-        assert_eq!(strip_source_map_reference(bytes.clone()), bytes);
-        assert_eq!(
-            strip_source_map_reference(b"code();\n//# sourceMappingURL=a.map\r\n".to_vec()),
-            b"code();\n"
-        );
-    }
-
-    #[test]
     fn a_runtime_that_does_not_parse_is_carried_as_written() {
         // One the parser gives up on, and one it reads with an error.
         for body in ["const a = {;", "const a;"] {
@@ -4292,60 +4196,57 @@ for (const x of [1]) { break; }\n";
     }
 
     #[test]
-    fn a_typed_name_of_another_value_is_not_a_helper() {
-        let global = "globalThis.__SUPERCOV_DIRECT_RUNTIME__";
-        assert_eq!(
-            helper_declaration(
-                "var h_1: typeof import(\"./r.mjs\").mcdcBegin = other.mcdcBegin;",
-                "h_1",
-                global,
-                true
-            ),
-            None
-        );
-    }
-
-    #[test]
     fn a_map_shorter_than_the_code_is_left_as_it_is() {
         let source = "export function f(a: boolean, b: boolean) {\n  return a && b;\n}\n";
         let mut output =
             instrument_with_import_policy(source, "src/a.ts", "./capability.mjs", false).unwrap();
         assert!(output.runtime.is_some());
-        let mut runtime_only = output.clone();
         // No runtime to load, or no helper to load it before: nothing goes in.
         let mut unprobed = output.clone();
         unprobed.runtime = None;
-        bootstrap_loader(&mut unprobed, Path::new("src/a.ts"), false);
-        assert_eq!(unprobed.code, output.code);
-        bootstrap_runtime(&mut unprobed, "runtime", false, false, None);
+        install_before_helpers(&mut unprobed, "load();\n");
         assert_eq!(unprobed.code, output.code);
         let mut helperless = output.clone();
         let begin = helperless.runtime.as_ref().unwrap().mcdc_begin.clone();
         helperless.code = helperless.code.replace(&begin, "renamed");
         let before = helperless.code.clone();
-        bootstrap_loader(&mut helperless, Path::new("src/a.ts"), false);
+        install_before_helpers(&mut helperless, "load();\n");
         assert_eq!(helperless.code, before);
         // Past the last line the map has, the map has nothing to move.
         output.map.as_mut().unwrap()["mappings"] = serde_json::Value::from("");
         output.code = format!("\n\n\n{}", output.code);
-        bootstrap_loader(&mut output, Path::new("src/a.ts"), false);
+        install_before_helpers(&mut output, "load();\n");
         assert_eq!(output.map.as_ref().unwrap()["mappings"], "");
         assert!(
-            output
-                .code
-                .contains(crate::js_instrumenter::RUNTIME_LOADER_START)
+            output.code.starts_with("\n\n\nload();\n"),
+            "{}",
+            output.code
         );
-        runtime_only.map.as_mut().unwrap()["mappings"] = serde_json::Value::from("");
-        runtime_only.code = format!("\n\n\n{}", runtime_only.code);
-        bootstrap_runtime(
-            &mut runtime_only,
-            "const runtime = 1;\nexport { runtime };\n",
-            true,
-            true,
-            None,
+    }
+
+    /// What installs the runtime: a loader, only where Node runs the file, a
+    /// guarded copy, or an import of the one a page shares.
+    #[test]
+    fn what_installs_the_runtime_is_guarded_where_a_browser_runs_it() {
+        let file = Path::new("src/a.js");
+        let loader = bootstrap_loader(file, false);
+        assert!(
+            loader.starts_with(crate::js_instrumenter::RUNTIME_LOADER_START),
+            "{loader}"
         );
-        assert_eq!(runtime_only.map.as_ref().unwrap()["mappings"], "");
-        assert!(runtime_only.code.contains("const runtime = 1;"));
+        assert!(loader.contains("../.supercov/node_modules/bootstrap.cjs"));
+        assert_eq!(
+            bootstrap_loader(file, true),
+            format!("if (globalThis.process?.versions?.node) {loader}")
+        );
+        let runtime = "const runtime = 1;\nexport { runtime };\n";
+        let copy = bootstrap_runtime(runtime, None);
+        assert!(copy.contains("{\nconst runtime = 1;\n}"), "{copy}");
+        assert!(!copy.contains("export"), "{copy}");
+        assert_eq!(
+            bootstrap_runtime(runtime, Some("../x.mjs")),
+            "import \"../x.mjs\";\n"
+        );
     }
 
     #[test]
@@ -4379,31 +4280,22 @@ for (const x of [1]) { break; }\n";
 
     #[test]
     fn embedded_runtime_contains_every_declared_shim() {
-        for (name, bytes) in RUNTIME_FILES {
-            assert!(!bytes.is_empty(), "embedded runtime is empty: {name}");
+        for (name, text) in RUNTIME_FILES {
+            assert!(!text.is_empty(), "embedded runtime is empty: {name}");
         }
-        let runtime = RUNTIME_FILES
-            .iter()
-            .find(|(name, _)| *name == "runtime.mjs")
-            .unwrap()
-            .1;
-        assert!(
-            std::str::from_utf8(runtime)
-                .unwrap()
-                .contains(RUNTIME_INSTANCE_MARKER)
-        );
+        assert!(runtime_of("collector-1").contains("runtimeInstanceToken = \"collector-1\""));
     }
 
-    /// The script is one text for every run, whose digest its first line has
-    /// beside the run's collector, and holds each file a process may load of
-    /// Supercov that is no program or preload.
+    /// The script is one text for every run, whose first line says which
+    /// build's it is and names the run's collector. It holds each file a
+    /// process may load of Supercov that is no program or preload.
     #[test]
     fn the_files_processes_load_are_one_script() {
         let script = own_script("collector-1");
         let (head, body) = script.split_once("*/ ").unwrap();
         assert_eq!(
             head,
-            format!("/*{:x} collector-1", Sha256::digest(body.as_bytes()))
+            format!("/*{} collector-1", env!("SUPERCOV_ENGINE_SOURCE_SHA256"))
         );
         assert!(own_script("collector-2").ends_with(&format!(" collector-2*/ {body}")));
         assert!(!body.contains(&format!(
@@ -4433,22 +4325,6 @@ for (const x of [1]) { break; }\n";
             "/* eslint-disable */\nlet runtimeInstanceToken = 'c2';\n"
         );
         assert_eq!(isolate_runtime("let x = 1;\n", "c3"), None);
-    }
-
-    /// Only a last line that is a source-map directive is taken off.
-    #[test]
-    fn only_a_trailing_source_map_directive_is_stripped() {
-        let strip = |text: &str| {
-            String::from_utf8(strip_source_map_reference(text.as_bytes().to_vec())).unwrap()
-        };
-        assert_eq!(strip("a();\n//# sourceMappingURL=a.js.map\n"), "a();\n");
-        assert_eq!(strip("a();\n//# sourceMappingURL=a.js.map\r\n"), "a();\n");
-        assert_eq!(strip("a();\n//# sourceMappingURL=a.js.map"), "a();\n");
-        assert_eq!(
-            strip("a();\n//# sourceMappingURL=a.js.map\nb();\n"),
-            "a();\n//# sourceMappingURL=a.js.map\nb();\n"
-        );
-        assert_eq!(strip("a();\n"), "a();\n");
     }
 
     /// The inlined map is shifted past banner lines, its first column mapped
@@ -4555,103 +4431,6 @@ for (const x of [1]) { break; }\n";
         assert_eq!(plain.code, "RUNTIME;\n//= require a\n");
     }
 
-    /// A helper's declaration is found by its value, typed or not.
-    #[test]
-    fn a_helper_declaration_is_found_by_its_value() {
-        assert_eq!(
-            helper_declaration("const a = g.mcdcBegin, b = 1;", "a", "g", false),
-            Some(6)
-        );
-        assert_eq!(
-            helper_declaration("ab = 1;\nconst a = g.mcdcBegin;\n", "a", "g", false),
-            Some(14)
-        );
-        let typed = "const a: typeof import(\"x\").mcdcBegin = g.mcdcBegin;";
-        assert_eq!(helper_declaration(typed, "a", "g", true), Some(6));
-        assert_eq!(helper_declaration(typed, "a", "g", false), None);
-        assert_eq!(
-            helper_declaration("const a = h.mcdcBegin;", "a", "g", true),
-            None
-        );
-    }
-
-    /// A cached artifact is used only where its paths stay inside, its
-    /// cache file is named by its digest, and its bytes still match it.
-    #[test]
-    fn a_cached_artifact_is_used_only_when_every_check_holds() {
-        let root = std::env::temp_dir().join(format!(
-            "supercov-frontend-cache-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(root.join(FRONTEND_CACHE_DIRECTORY)).unwrap();
-        let root = crate::test_directory::TestDirectory::adopt(root);
-        let contents = b"export {};\n";
-        let sha = format!("{:x}", Sha256::digest(contents));
-        std::fs::write(root.join(FRONTEND_CACHE_DIRECTORY).join(&sha), contents).unwrap();
-        let artifact =
-            |path: &str, cache_file: String, sha256: String| JavascriptFrontendCacheArtifact {
-                path: path.into(),
-                cache_file,
-                sha256,
-            };
-        let cached = format!("{FRONTEND_CACHE_DIRECTORY}/{sha}");
-        assert!(valid_cached_artifact(
-            &root,
-            &artifact("src/a.js", cached.clone(), sha.clone())
-        ));
-        let other = "0".repeat(64);
-        for (case, bad) in [
-            (
-                "parent path",
-                artifact("../a.js", cached.clone(), sha.clone()),
-            ),
-            ("empty path", artifact("", cached.clone(), sha.clone())),
-            (
-                "misnamed cache file",
-                artifact(
-                    "src/a.js",
-                    format!("{FRONTEND_CACHE_DIRECTORY}/x"),
-                    sha.clone(),
-                ),
-            ),
-            (
-                "short digest",
-                artifact(
-                    "src/a.js",
-                    format!("{FRONTEND_CACHE_DIRECTORY}/{}", &sha[1..]),
-                    sha[1..].to_owned(),
-                ),
-            ),
-            (
-                "upper-case digest",
-                artifact(
-                    "src/a.js",
-                    format!("{FRONTEND_CACHE_DIRECTORY}/{}", sha.to_uppercase()),
-                    sha.to_uppercase(),
-                ),
-            ),
-            (
-                "no cache file",
-                artifact(
-                    "src/a.js",
-                    format!("{FRONTEND_CACHE_DIRECTORY}/{other}"),
-                    other.clone(),
-                ),
-            ),
-        ] {
-            assert!(!valid_cached_artifact(&root, &bad), "{case}");
-        }
-        std::fs::write(root.join(FRONTEND_CACHE_DIRECTORY).join(&sha), b"changed").unwrap();
-        assert!(
-            !valid_cached_artifact(&root, &artifact("src/a.js", cached, sha)),
-            "changed bytes"
-        );
-    }
-
     #[test]
     fn each_javascript_frontend_error_says_what_failed() {
         use super::JavascriptFrontendError as E;
@@ -4664,7 +4443,6 @@ for (const x of [1]) { break; }\n";
                 file: "src/a.js".into(),
                 source: crate::js_instrumenter::CandidateError::Internal("boom".into()),
             },
-            E::Serialize(serde_json::from_str::<u8>("x").unwrap_err()),
             E::UnsafeSourcePath("../a.js".into()),
         ]
         .map(|error| error.to_string());
@@ -4673,7 +4451,6 @@ for (const x of [1]) { break; }\n";
             [
                 "src/a.js: disk full",
                 "failed to instrument src/a.js: an internal error: boom",
-                "failed to serialize manifest: expected value at line 1 column 1",
                 "unsafe source path: ../a.js",
             ]
         );
@@ -4757,7 +4534,7 @@ for (const x of [1]) { break; }\n";
             "{:?}",
             project.source_files
         );
-        prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        prepare_javascript_frontend(&workspace, &project).unwrap();
         let shared = |file: &str| {
             fs::read_to_string(workspace.join(file))
                 .unwrap()
@@ -4785,32 +4562,15 @@ for (const x of [1]) { break; }\n";
             assert!(!shared(file), "{file}");
         }
         assert!(rewritten_files(&workspace).contains(&"app/checked.mjs".to_owned()));
-        // A run restored from the cache gets the shared runtime back with
-        // the modules that import it.
         let runtime = workspace
-            .join(".supercov/node_modules")
+            .join(RUNTIME_DIRECTORY)
             .join(SHARED_BROWSER_RUNTIME);
-        let written = fs::read(&runtime).unwrap();
-        fs::remove_file(&runtime).unwrap();
-        let cache = read_javascript_frontend_cache(&workspace, "cache").unwrap();
-        load_cached_javascript_frontend(&workspace, &cache, UNIX_EPOCH).unwrap();
-        assert_eq!(fs::read(&runtime).unwrap(), written);
+        assert!(
+            fs::read_to_string(runtime)
+                .unwrap()
+                .starts_with("if (!globalThis.process?.versions?.node) (() => {")
+        );
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(workspace);
-        // The shared runtime failing to be written stops the preparation,
-        // naming it, wherever among the files written it falls.
-        let failed = (1..120).find_map(|n| {
-            let (source_root, workspace, project) = next_app();
-            let prepared = crate::fault::during(&format!("fs.rename@{n}"), || {
-                prepare_javascript_frontend(&workspace, &project, "collector", "cache")
-            });
-            let _ = fs::remove_dir_all(source_root);
-            let _ = fs::remove_dir_all(workspace);
-            prepared
-                .err()
-                .map(|error| error.to_string())
-                .filter(|error| error.contains(SHARED_BROWSER_RUNTIME))
-        });
-        assert!(failed.is_some());
     }
 }

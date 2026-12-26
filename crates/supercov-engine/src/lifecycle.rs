@@ -286,19 +286,6 @@ fn write_in_place_of(
     Err(LifecycleError::LockUnavailable)
 }
 
-/// Remove a publication's staging, as [`remove_stored_tree_deferred`] does;
-/// the fault site `publication-clean-up` fails it.
-#[track_caller]
-fn clear_staging(root: &Path, staging: &Path) -> Result<Option<PathBuf>, LifecycleError> {
-    if crate::fault::injected("publication-clean-up") {
-        return Err(io_error(
-            staging,
-            io::Error::other("injected fault at publication-clean-up"),
-        ));
-    }
-    remove_stored_tree_deferred(root, staging)
-}
-
 #[track_caller]
 pub fn remove_stored_tree_deferred(
     project_root: &Path,
@@ -960,12 +947,14 @@ fn copy_unsynced(source: &Path, destination: &Path) -> Result<(File, u64), Lifec
         || reflink_copy::reflink(source, destination).is_ok(),
     );
     if cloned {
+        // fault-site: lifecycle.copy-unsynced.cloned
         return fs::open(destination)
             .and_then(|file| {
                 fs::symlink_metadata(destination).map(|metadata| (file, metadata.len()))
             })
             .map_err(|error| io_error(destination, error));
     }
+    // fault-site: lifecycle.copy-unsynced.open
     let mut input = fs::open(source).map_err(|error| io_error(source, error))?;
     let mut output = fs::open_with(OpenOptions::new().write(true).create_new(true), destination)
         .map_err(|error| io_error(destination, error))?;
@@ -1011,7 +1000,7 @@ pub fn publish_run(
     metadata: &RunMetadata,
     evidence_source: &Path,
 ) -> Result<PathBuf, LifecycleError> {
-    publish_run_with_fault(root, metadata, evidence_source, Archived::default(), None)
+    Archived::of(file_sha256(evidence_source)?).publish(root, metadata, evidence_source)
 }
 
 /// What a frontend that still holds the run it archived hands publication,
@@ -1019,25 +1008,20 @@ pub fn publish_run(
 /// it. Each must be what the archive gives; a frontend that cannot say so
 /// leaves it out.
 pub struct Archived {
+    /// Of the archive as it was written, which is what is published.
+    pub sha256: [u8; 32],
     pub inputs: Option<crate::source_manifest::InputManifest>,
     /// The statement exclusions archived beside `inputs`
     /// (`statement-exclusions.json`), which reading the archive back gives
     /// with its manifest -- none where the archive holds none -- or why
     /// reading them back fails.
     pub statement_exclusions: Result<Vec<serde_json::Value>, String>,
+    /// The sources of `inputs` as a JavaScript run keeps them
+    /// (`source_manifest::RUN_SOURCES_FILE`).
+    pub packed_sources: Option<Vec<u8>>,
     /// A merge's directory of what each of its runs answers with, moved into
     /// the run as `parts` (`run_store::PARTS_DIRECTORY`).
     pub parts: Option<PathBuf>,
-}
-
-impl Default for Archived {
-    fn default() -> Self {
-        Self {
-            inputs: None,
-            statement_exclusions: Ok(Vec::new()),
-            parts: None,
-        }
-    }
 }
 
 /// Write a run's archive, its source manifest appended, and keep what
@@ -1054,24 +1038,156 @@ pub(crate) fn archive_entries(
     let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
     let raw = crate::evidence_archive::write_canonical_archive(&entries, archive_path);
     crate::threads::background(move || drop(entries));
-    Ok((
-        raw.map_err(|error| error.to_string())?,
-        Archived {
-            inputs: Some(inputs),
-            statement_exclusions,
-            parts: None,
-        },
-    ))
+    let raw = raw.map_err(|error| error.to_string())?;
+    let archived = Archived {
+        inputs: Some(inputs),
+        statement_exclusions,
+        ..Archived::of(raw.sha256)
+    };
+    Ok((raw, archived))
 }
 
 impl Archived {
+    /// An archive of which nothing but its digest is known.
+    pub fn of(sha256: [u8; 32]) -> Self {
+        Self {
+            sha256,
+            inputs: None,
+            statement_exclusions: Ok(Vec::new()),
+            packed_sources: None,
+            parts: None,
+        }
+    }
+
     pub(crate) fn publish(
         self,
         root: &Path,
         metadata: &RunMetadata,
         evidence_source: &Path,
     ) -> Result<PathBuf, LifecycleError> {
-        publish_run_with_fault(root, metadata, evidence_source, self, None)
+        checked_id(&metadata.id)?;
+        let runs = root.join(".supercov/runs");
+        let destination = runs.join(&metadata.id);
+        reject_linked_ancestors(root, &destination, false)?;
+        if fs::symlink_metadata(&destination).is_ok() {
+            return Err(LifecycleError::PublicationExists(metadata.id.clone()));
+        }
+        let staging = root
+            .join(".supercov/work")
+            .join(&metadata.id)
+            .join("run-publication");
+        reject_linked_ancestors(root, &staging, true)?;
+        // What an earlier publication, cut short, left there.
+        // fault-site: lifecycle.publish-run-with-fault.clear-staging
+        remove_stored_tree_deferred(root, &staging)?;
+        // fault-site: lifecycle.publish-run-with-fault.create-dir-all
+        fs::create_dir_all(&staging).map_err(|source| io_error(&staging, source))?;
+        let published = self
+            .stage(root, metadata, evidence_source, &staging)
+            .and_then(|()| {
+                // fault-site: lifecycle.publish-run-with-fault.runs
+                fs::create_dir_all(&runs).map_err(|source| io_error(&runs, source))?;
+                // fault-site: lifecycle.publish-run-with-fault.rename
+                fs::rename(&staging, &destination).map_err(|source| io_error(&destination, source))
+            });
+        if published.is_err() {
+            // The error says why nothing was published, whether or not this
+            // can be cleared.
+            // fault-site: lifecycle.publish-run-with-fault.discard-staging
+            let _ = remove_stored_tree_deferred(root, &staging);
+        }
+        published?;
+        // fault-site: lifecycle.publish-run-with-fault.sync-runs
+        sync_directory(&runs)?;
+        Ok(destination)
+    }
+
+    /// Writes what is published of a run into `staging`, and waits until the
+    /// disk has it.
+    ///
+    /// Publication keeps the evidence and what the run was measured on, and
+    /// works nothing out from them: the first query that needs the query
+    /// index, the run's view or what each test ran analyses the evidence and
+    /// keeps what it built, as it does for a merge. Analysing every run here
+    /// was most of the time a measured command spent after its tests.
+    fn stage(
+        self,
+        root: &Path,
+        metadata: &RunMetadata,
+        evidence_source: &Path,
+        staging: &Path,
+    ) -> Result<(), LifecycleError> {
+        let evidence_copy = staging.join("evidence.raw.gz");
+        // Closed as this returns: Windows moves no directory that holds an
+        // open file.
+        let (copy_file, copied) = copy_unsynced(evidence_source, &evidence_copy)?;
+        let expected = metadata.raw_evidence.compressed_bytes;
+        if copied != expected {
+            return Err(LifecycleError::EvidenceLength {
+                expected,
+                actual: copied,
+            });
+        }
+        let (sha256, statement_exclusions) = (self.sha256, self.statement_exclusions);
+        let (inputs, packed_sources) = (self.inputs, self.packed_sources);
+        // What is published is the copy: it must be the evidence as it was
+        // written. It is read back while the disk takes it, and the rest is
+        // written meanwhile.
+        let ((synced, hashed), (recorded, kept)) = crate::threads::both(
+            || {
+                crate::threads::both(
+                    // fault-site: lifecycle.publish-run-with-fault.sync-copy
+                    || fs::sync_all(&copy_file),
+                    || {
+                        crate::fault::or(
+                            "published-copy-differs",
+                            || Ok([0; 32]),
+                            || file_sha256(&evidence_copy),
+                        )
+                    },
+                )
+            },
+            || {
+                crate::threads::both(
+                    || write_run_record(root, metadata, staging),
+                    || {
+                        inputs
+                            .map(|manifest| {
+                                crate::source_manifest::archived_manifest(
+                                    manifest,
+                                    hex_digest(&sha256),
+                                    statement_exclusions,
+                                )
+                            })
+                            .transpose()
+                            .and_then(|inputs| {
+                                crate::source_manifest::prepare_publication_with(
+                                    root,
+                                    staging,
+                                    metadata,
+                                    inputs,
+                                    packed_sources,
+                                )
+                            })
+                    },
+                )
+            },
+        );
+        synced.map_err(|source| io_error(&evidence_copy, source))?;
+        if hashed? != sha256 {
+            return Err(LifecycleError::EvidenceChanged);
+        }
+        recorded?;
+        kept.map_err(|reason| {
+            LifecycleError::InvalidState(format!("source manifest publication: {reason}"))
+        })?;
+        if let Some(parts) = self.parts {
+            let kept = staging.join(crate::run_store::PARTS_DIRECTORY);
+            // fault-site: lifecycle.publish-run-with-fault.parts
+            fs::rename(&parts, &kept).map_err(|source| io_error(&kept, source))?;
+        }
+        // fault-site: lifecycle.publish-run-with-fault.sync-staging
+        sync_directory(staging)
     }
 }
 
@@ -1085,18 +1201,13 @@ pub fn publish_archived_run(
     archived.publish(root, metadata, evidence_source)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunPublicationFault {
-    FinalRename,
-}
-
-pub(crate) fn publish_run_with_fault(
+/// Writes `run.json` into `directory`, synced as it is written: its name is
+/// when the directory is.
+fn write_run_record(
     root: &Path,
     metadata: &RunMetadata,
-    evidence_source: &Path,
-    archived: Archived,
-    fault: Option<RunPublicationFault>,
-) -> Result<PathBuf, LifecycleError> {
+    directory: &Path,
+) -> Result<(), LifecycleError> {
     // Every run says which release recorded it.
     let mut metadata = metadata.clone();
     metadata
@@ -1114,135 +1225,18 @@ pub(crate) fn publish_run_with_fault(
     if metadata.merged != Some(true) {
         metadata.supersedes = measured_before(root, &metadata)?;
     }
-    let metadata = &metadata;
-    let parts = archived.parts;
-    checked_id(&metadata.id)?;
-    let destination = root.join(".supercov/runs").join(&metadata.id);
-    reject_linked_ancestors(root, &destination, false)?;
-    if fs::symlink_metadata(&destination).is_ok() {
-        return Err(LifecycleError::PublicationExists(metadata.id.clone()));
-    }
-    let staging = root
-        .join(".supercov/work")
-        .join(&metadata.id)
-        .join("run-publication");
-    reject_linked_ancestors(root, &staging, true)?;
-    if fs::symlink_metadata(&staging).is_ok() {
-        clear_staging(root, &staging)?;
-    }
-    // fault-site: lifecycle.publish-run-with-fault.create-dir-all
-    fs::create_dir_all(&staging).map_err(|source| io_error(&staging, source))?;
-    let evidence_copy = staging.join("evidence.raw.gz");
-    let (copy_file, copied) = copy_unsynced(evidence_source, &evidence_copy)?;
-    if copied != metadata.raw_evidence.compressed_bytes {
-        // Closed first: Windows moves no directory that holds an open file.
-        drop(copy_file);
-        clear_staging(root, &staging)?;
-        return Err(LifecycleError::EvidenceLength {
-            expected: metadata.raw_evidence.compressed_bytes,
-            actual: copied,
-        });
-    }
-    // What is published is the copy: it must be the evidence it was taken
-    // of. Each is hashed on a core of its own, while the disk takes the copy.
-    let differs = crate::fault::injected("published-copy-differs");
-    // Both files open at once, so a test names the copy's failure: the first
-    // open to come is either's.
-    let readable = crate::fault::io("published-copy-read", io::ErrorKind::Other, || Ok(()))
-        .map_err(|source| io_error(&evidence_copy, source));
-    let (evidence, copy, synced) = std::thread::scope(|scope| {
-        let evidence = crate::threads::spawn_scoped(scope, || file_sha256(evidence_source).ok());
-        let copy = crate::threads::spawn_scoped(scope, || {
-            if differs {
-                Ok([0; 32])
-            } else {
-                readable.and_then(|()| file_sha256(&evidence_copy))
-            }
-        });
-        let synced = fs::sync_all(&copy_file);
-        (
-            evidence.join().unwrap_or_else(crate::threads::rethrow),
-            copy.join().unwrap_or_else(crate::threads::rethrow),
-            synced,
-        )
-    });
-    drop(copy_file);
-    synced.map_err(|source| io_error(&evidence_copy, source))?;
-    let evidence_sha256 = copy?;
-    if evidence != Some(evidence_sha256) {
-        clear_staging(root, &staging)?;
-        return Err(LifecycleError::EvidenceChanged);
-    }
-    let mut json = serde_json::to_vec_pretty(metadata).expect("plain data serializes");
+    let mut json = serde_json::to_vec_pretty(&metadata).expect("plain data serializes");
     json.push(b'\n');
-    // Synced as it is written; its name is when the directory is, below.
-    let metadata_path = staging.join("run.json");
+    let path = directory.join("run.json");
     // fault-site: lifecycle.publish-metadata
-    fs::open_with(
-        OpenOptions::new().write(true).create_new(true),
-        &metadata_path,
-    )
-    .and_then(|mut file| file.write_all(&json).and_then(|()| fs::sync_all(&file)))
-    .map_err(|source| io_error(&metadata_path, source))?;
-    let statement_exclusions = archived.statement_exclusions;
-    let archived_inputs = match archived
-        .inputs
-        .map(|manifest| {
-            crate::source_manifest::archived_manifest(
-                manifest,
-                hex_digest(&evidence_sha256),
-                statement_exclusions,
-            )
+    fs::open_with(OpenOptions::new().write(true).create_new(true), &path)
+        .and_then(|mut file| {
+            // fault-site: lifecycle.publish-metadata.write
+            fs::write_all(&mut file, &json)?;
+            // fault-site: lifecycle.publish-metadata.sync
+            fs::sync_all(&file)
         })
-        .transpose()
-    {
-        Ok(inputs) => inputs,
-        Err(reason) => {
-            let _ = remove_stored_tree_deferred(root, &staging);
-            return Err(LifecycleError::InvalidState(format!(
-                "source manifest publication: {reason}"
-            )));
-        }
-    };
-    // Publication keeps the evidence and what the run was measured on, and
-    // works nothing out from them: the first query that needs the query
-    // index, the run's view or what each test ran analyses the evidence and
-    // keeps what it built, as it does for a merge. Analysing every run here
-    // was most of the time a measured command spent after its tests.
-    let prepared =
-        crate::source_manifest::prepare_publication_with(root, &staging, metadata, archived_inputs);
-    if let Err(reason) = prepared {
-        let _ = remove_stored_tree_deferred(root, &staging);
-        return Err(LifecycleError::InvalidState(format!(
-            "source manifest publication: {reason}"
-        )));
-    }
-    if let Some(parts) = parts {
-        let kept = staging.join(crate::run_store::PARTS_DIRECTORY);
-        // fault-site: lifecycle.publish-run-with-fault.parts
-        if let Err(source) = fs::rename(&parts, &kept) {
-            let _ = remove_stored_tree_deferred(root, &staging);
-            return Err(io_error(&kept, source));
-        }
-    }
-    sync_directory(&staging)?;
-    let runs = destination.parent().expect("runs parent");
-    fs::create_dir_all(runs).map_err(|source| io_error(runs, source))?;
-    if fault == Some(RunPublicationFault::FinalRename) {
-        let error = io_error(
-            &destination,
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "injected final run publication rename failure",
-            ),
-        );
-        let _ = remove_stored_tree_deferred(root, &staging);
-        return Err(error);
-    }
-    // fault-site: lifecycle.publish-run-with-fault.rename
-    fs::rename(&staging, &destination).map_err(|source| io_error(&destination, source))?;
-    sync_directory(runs)?;
-    Ok(destination)
+        .map_err(|source| io_error(&path, source))
 }
 
 /// The runs of `metadata`'s measurement -- its command, source roots and
@@ -2519,36 +2513,6 @@ mod tests {
     }
 
     #[test]
-    fn final_rename_failure_exposes_no_run_and_removes_staging() {
-        let root = project();
-        let id = "2026-01-01T00-00-00-000Z";
-        let (evidence, bytes) = evidence(&root);
-        let error = publish_run_with_fault(
-            &root,
-            &metadata(id, bytes),
-            &evidence,
-            Archived::default(),
-            Some(RunPublicationFault::FinalRename),
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("injected final run publication rename failure")
-        );
-        assert!(!root.join(".supercov/runs").join(id).exists());
-        assert!(
-            !root
-                .join(".supercov/work")
-                .join(id)
-                .join("run-publication")
-                .exists()
-        );
-        sweep_trash(&root).unwrap();
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn malformed_assertion_inputs_expose_no_partial_run() {
         use crate::evidence_archive::{read_archive, write_archive};
         let root = project();
@@ -3443,39 +3407,62 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// A publication refuses each of its own steps that fails, in the
-    /// order it takes them: its staging directory, the copy and its sync,
-    /// `run.json` opened and synced, the staging directory synced, `runs`
-    /// made, the move into it, and `runs` synced.
-    #[cfg(unix)]
+    /// A publication refuses each of its own steps that fails -- its staging
+    /// directory made, the copy, its sync and its reading back, `run.json`
+    /// opened, written and synced, the store listed, the staging directory
+    /// synced, `runs` made, the move into it and its sync -- by what failed,
+    /// and exposes no run. It clears its staging, or leaves it to the next
+    /// publication where it cannot, which clears it or is refused.
     #[test]
     fn a_publication_refuses_each_step_that_fails() {
         let id = "2026-01-01T00-00-00-100Z";
-        for fault in [
-            "fs.create_dir_all",
-            "fs.open",
-            "published-copy-read",
-            "fs.sync_all",
-            "fs.open_with",
-            "fs.sync_all@2",
-            "fs.open@4",
-            "fs.create_dir_all@2",
-            "fs.rename",
-            "fs.open@5",
+        let place = "lifecycle.publish-run-with-fault";
+        for (fault, exposed) in [
+            (format!("fs.create_dir_all#{place}.create-dir-all"), false),
+            ("clone,fs.open#lifecycle.copy-unsynced.cloned".into(), false),
+            (format!("fs.sync_all#{place}.sync-copy"), false),
+            // The first is the archive's own digest, before it is published.
+            ("fs.open#lifecycle.hash-evidence".into(), false),
+            ("fs.open#lifecycle.hash-evidence@2".into(), false),
+            ("fs.open_with#lifecycle.publish-metadata".into(), false),
+            (
+                "fs.write_all#lifecycle.publish-metadata.write".into(),
+                false,
+            ),
+            ("fs.sync_all#lifecycle.publish-metadata.sync".into(), false),
+            ("run-store-unlisted".into(), false),
+            #[cfg(unix)]
+            (format!("fs.open#{place}.sync-staging"), false),
+            (format!("fs.create_dir_all#{place}.runs"), false),
+            (format!("fs.rename#{place}.rename"), false),
+            #[cfg(unix)]
+            (format!("fs.open#{place}.sync-runs"), true),
         ] {
             let root = project();
             let (evidence, metadata) = analysable_evidence(&root, id);
-            let published =
-                crate::fault::during(fault, || publish_run(&root, &metadata, &evidence));
-            assert!(published.is_err(), "{fault}");
-            assert!(
-                !root
-                    .join(".supercov/runs")
-                    .join(id)
-                    .join("run.json")
-                    .exists()
-                    || fault == "fs.open@5"
-            );
+            let staging = root.join(".supercov/work").join(id).join("run-publication");
+            let publish = |fault: &str| {
+                crate::fault::during(fault, || publish_run(&root, &metadata, &evidence))
+            };
+            let refused = publish(&fault).unwrap_err().to_string();
+            assert!(refused.contains("injected fault at"), "{fault}: {refused}");
+            let run = root.join(".supercov/runs").join(id);
+            assert_eq!(run.exists(), exposed, "{fault}");
+            assert!(!staging.exists(), "{fault}");
+            if !exposed && !fault.ends_with("create-dir-all") && !fault.ends_with("hash-evidence") {
+                // The same failure, and its staging not to be cleared.
+                let both = format!("{fault},fs.rename#{place}.discard-staging");
+                assert_eq!(publish(&both).unwrap_err().to_string(), refused, "{fault}");
+                assert!(staging.exists(), "{fault}");
+                let unclearable = publish(&format!("fs.rename#{place}.clear-staging"));
+                let unclearable = unclearable.unwrap_err().to_string();
+                assert!(unclearable.contains(TRASH), "{fault}: {unclearable}");
+                publish("elsewhere").unwrap();
+                assert!(
+                    run.join("run.json").is_file() && !staging.exists(),
+                    "{fault}"
+                );
+            }
             let _ = sweep_trash(&root);
             fs::remove_dir_all(root).unwrap();
         }
@@ -3914,8 +3901,7 @@ mod tests {
             &evidence,
             Archived {
                 inputs: Some(inputs),
-                statement_exclusions: Ok(Vec::new()),
-                parts: None,
+                ..Archived::of(file_sha256(&evidence).unwrap())
             },
         )
         .unwrap_err();
@@ -3947,7 +3933,7 @@ mod tests {
                     files: Default::default(),
                 }),
                 statement_exclusions: Err("not a list".into()),
-                ..Archived::default()
+                ..Archived::of(file_sha256(&evidence).unwrap())
             },
         )
         .unwrap_err();
@@ -3962,34 +3948,36 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// A publication's staging that cannot be cleared -- left by an earlier
-    /// publication, or holding evidence of the wrong length or that changed
-    /// -- is refused by what failed, and nothing is published.
+    /// Evidence of the wrong length, or that is no longer what was archived,
+    /// is refused as that, also where the staging it was copied to cannot be
+    /// cleared, and nothing is published.
     #[test]
-    fn a_publication_whose_staging_cannot_be_cleared_is_refused() {
+    fn a_publication_of_other_evidence_than_was_archived_is_refused() {
         let id = "2026-01-01T00-00-00-100Z";
-        for (case, faults) in [
-            ("staged", "publication-clean-up"),
-            ("short", "publication-clean-up"),
-            ("changed", "published-copy-differs,publication-clean-up"),
+        for uncleared in [
+            "elsewhere",
+            "fs.rename#lifecycle.publish-run-with-fault.discard-staging",
         ] {
             let root = project();
             let (evidence, mut metadata) = analysable_evidence(&root, id);
-            match case {
-                "staged" => {
-                    fs::create_dir_all(root.join(".supercov/work").join(id).join("run-publication"))
-                        .unwrap()
-                }
-                "short" => metadata.raw_evidence.compressed_bytes += 1,
-                _ => {}
-            }
-            let refused = crate::fault::during(faults, || publish_run(&root, &metadata, &evidence))
-                .unwrap_err();
+            let archived = Archived::of(file_sha256(&evidence).unwrap());
+            let publish = |metadata: &RunMetadata, archived: Archived| {
+                crate::fault::during(uncleared, || {
+                    archived.publish(&root, metadata, &evidence).unwrap_err()
+                })
+            };
+            let refused = publish(&metadata, Archived::of([7; 32]));
             assert!(
-                refused.to_string().contains("publication-clean-up"),
-                "{case}: {refused}"
+                matches!(refused, LifecycleError::EvidenceChanged),
+                "{refused}"
             );
-            assert!(!root.join(".supercov/runs").join(id).exists(), "{case}");
+            metadata.raw_evidence.compressed_bytes += 1;
+            let refused = publish(&metadata, archived);
+            assert!(
+                matches!(refused, LifecycleError::EvidenceLength { .. }),
+                "{refused}"
+            );
+            assert!(!root.join(".supercov/runs").join(id).exists());
             let _ = sweep_trash(&root);
             fs::remove_dir_all(root).unwrap();
         }

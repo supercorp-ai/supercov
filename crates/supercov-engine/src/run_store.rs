@@ -1065,6 +1065,7 @@ fn open_or_build_query_index(
         }
         return Ok(index);
     }
+    // fault-site: run-store.hash-evidence
     let identity = identity_with(run, file_sha256(&run.evidence_path)?, analysis);
     let index = match open_validated_query_index(path, &identity) {
         Ok(index) => index,

@@ -311,13 +311,9 @@ test('a test that reaches no server', async () => {
   assert.match(unpublished.stderr, /test fault at server-unpublished/u, unpublished.stderr);
   assert.match(unpublished.stderr, /no run was published/u, unpublished.stderr);
   // Each step after the servers published -- the second server's run
-  // finished, the evidence cleared, the run's state written, the first run
-  // finished -- that fails ends the run, saying where.
+  // finished, then the first -- that fails ends the run, saying where.
   for (const [fault, place] of [
     ['fs.symlink_metadata#javascript-run.run-javascript.finalize-published-run-1', 'javascript-run.run-javascript.finalize-published-run-1'],
-    ['fs.symlink_metadata#javascript-run.run-javascript.remove-stored-tree-deferred-1', 'javascript-run.run-javascript.remove-stored-tree-deferred-1'],
-    ['fs.symlink_metadata#javascript-run.run-javascript.remove-stored-tree-deferred-2', 'javascript-run.run-javascript.remove-stored-tree-deferred-2'],
-    ['fs.read#javascript-run.run-javascript.update-run-state-4', 'javascript-run.run-javascript.update-run-state-4'],
     ['fs.symlink_metadata#javascript-run.run-javascript.finalize-published-run-2', 'javascript-run.run-javascript.finalize-published-run-2'],
   ]) {
     const failed = run(binary, ['--', 'npx', 'playwright', 'test', '-c', 'both.config.js', '-g', 'both servers answer'], { SUPERCOV_TEST_FAULT: fault });

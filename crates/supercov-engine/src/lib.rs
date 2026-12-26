@@ -59,6 +59,7 @@ mod js_constant_uses;
 mod js_copy;
 mod js_edits;
 pub mod js_instrumenter;
+mod js_kept;
 mod js_mutant_links;
 mod js_mutants;
 mod js_regex_mutants;

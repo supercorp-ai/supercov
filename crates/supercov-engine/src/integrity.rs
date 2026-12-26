@@ -7,10 +7,11 @@
 use crate::fault_fs as fs;
 use crate::fault_process::Launch;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 use sha2::{Digest, Sha256};
@@ -18,6 +19,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     project_discovery::CoverageProject,
     run_store::{GitIntegrity, RunFingerprint, RunIntegrity},
+    source_manifest::{Files, Inputs},
+    workspace::canonicalize_simplified,
 };
 
 pub const RUN_INTEGRITY_SCHEMA_VERSION: u32 = 2;
@@ -126,29 +129,6 @@ impl ExplicitIntegrityInputs {
             .cloned()
             .collect()
     }
-}
-
-pub(crate) fn javascript_assertion_paths(
-    root: &Path,
-    project: &CoverageProject,
-) -> Result<Vec<PathBuf>, IntegrityError> {
-    let mut paths = test_files(root)?;
-    paths.extend(dependency_files(root)?);
-    paths.extend(configuration_files(root, project)?);
-    paths.extend(crate::typescript_imports::config_paths(
-        root,
-        &project.source_files,
-    ));
-    paths.extend(project.source_files.iter().map(|p| root.join(p)));
-    paths.extend(
-        project
-            .source_scope
-            .entries
-            .iter()
-            .filter(|e| !e.is_generated_output())
-            .map(|e| root.join(&e.file)),
-    );
-    Ok(paths)
 }
 
 #[derive(Debug)]
@@ -394,6 +374,37 @@ fn digest_manifests(
     digest_paths(root, paths, true)
 }
 
+/// The digest of a set of files, each by its name in the project and what it
+/// holds, in the order of the names.
+#[derive(Default)]
+struct FilesDigest(Sha256);
+
+impl FilesDigest {
+    fn begin(&mut self, name: &str) {
+        self.0.update(name.as_bytes());
+        self.0.update([0]);
+    }
+
+    fn holds(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn end(&mut self) {
+        self.0.update([0]);
+    }
+
+    fn finish(self) -> String {
+        format!("{:x}", self.0.finalize())
+    }
+}
+
+/// What a manifest says ([`behavioural_manifest`]). One that cannot be parsed
+/// is hashed by its bytes, which keeps an unfamiliar or malformed file
+/// conservative.
+fn meaning(path: &Path, bytes: &[u8]) -> Option<Vec<u8>> {
+    behavioural_manifest(manifest_kind(path)?, bytes)
+}
+
 fn digest_paths(
     root: &Path,
     paths: impl IntoIterator<Item = PathBuf>,
@@ -405,39 +416,37 @@ fn digest_paths(
         .map(|path| local_path(root, &path).map(|label| (label, path)))
         .collect::<Result<Vec<_>, _>>()?;
     labeled.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut hash = Sha256::new();
+    let mut digest = FilesDigest::default();
     let mut buffer = [0_u8; 128 * 1024];
     for (label, path) in labeled {
         let metadata = fs::symlink_metadata(&path).map_err(|source| io_error(&path, source))?;
         if !metadata.file_type().is_file() {
             return Err(IntegrityError::UnsafeFile(path));
         }
-        hash.update(label.as_bytes());
-        hash.update([0]);
-        // A manifest we can parse is hashed by meaning; anything else, and any
-        // manifest we fail to parse, is hashed whole. Falling back to the bytes
-        // keeps an unfamiliar or malformed file conservative.
-        let meaning = manifests
-            .then(|| manifest_kind(&path))
+        digest.begin(&label);
+        let manifest = manifests && manifest_kind(&path).is_some();
+        let said = manifest
+            .then(|| fs::read(&path).ok())
             .flatten()
-            .and_then(|kind| behavioural_manifest(kind, &fs::read(&path).ok()?));
-        if let Some(bytes) = meaning {
-            hash.update(&bytes);
+            .and_then(|bytes| meaning(&path, &bytes));
+        if let Some(said) = said {
+            digest.holds(&said);
         } else {
             // fault-site: integrity.digest-paths
             let mut file = fs::open(&path).map_err(|source| io_error(&path, source))?;
             loop {
+                // fault-site: integrity.digest-paths.read
                 let read = fs::read_from(&mut file, &mut buffer)
                     .map_err(|source| io_error(&path, source))?;
                 if read == 0 {
                     break;
                 }
-                hash.update(&buffer[..read]);
+                digest.holds(&buffer[..read]);
             }
         }
-        hash.update([0]);
+        digest.end();
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(digest.finish())
 }
 
 fn domain_hash(domain: &str, fields: &[(&str, &[u8])]) -> String {
@@ -493,52 +502,8 @@ fn owned_workspace_store(path: &Path) -> bool {
     crate::workspace::owned_workspace_path(path)
 }
 
-fn walk_files(
-    directory: &Path,
-    predicate: &impl Fn(&Path) -> bool,
-    output: &mut Vec<PathBuf>,
-) -> Result<(), IntegrityError> {
-    let metadata = match fs::symlink_metadata(directory) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => return Err(io_error(directory, source)),
-    };
-    if !metadata.file_type().is_dir() {
-        return Err(IntegrityError::UnsafeFile(directory.to_owned()));
-    }
-    // fault-site: integrity.walk-files
-    let mut entries = fs::read_dir(directory)
-        .map_err(|source| io_error(directory, source))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| io_error(directory, source))?;
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        let path = entry.path();
-        let file_type = fs::file_type(&entry).map_err(|source| io_error(&path, source))?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            let name = entry.file_name();
-            if !name
-                .to_str()
-                .is_some_and(|name| name.starts_with('.') || skipped_directory(name))
-                && !path.join(".git").exists()
-                && !owned_workspace_store(&path)
-            {
-                walk_files(&path, predicate, output)?;
-            }
-        } else if file_type.is_file() && predicate(&path) {
-            output.push(path);
-        }
-    }
-    Ok(())
-}
-
+/// Whether a source file is a test by its path in the project.
 fn test_file(root: &Path, path: &Path) -> bool {
-    if !source_file(path) {
-        return false;
-    }
     let local = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
     local
         .to_ascii_lowercase()
@@ -546,40 +511,113 @@ fn test_file(root: &Path, path: &Path) -> bool {
         .any(|part| matches!(part, "test" | "spec"))
 }
 
-fn test_files(root: &Path) -> Result<Vec<PathBuf>, IntegrityError> {
-    let mut files = Vec::new();
-    for directory in ["test", "tests", "__tests__"] {
-        walk_files(&root.join(directory), &source_file, &mut files)?;
-    }
-    walk_files(root, &|path| test_file(root, path), &mut files)?;
-    files.sort();
-    files.dedup();
-    Ok(files)
+/// The project's own directories of tests, where every source file is one.
+const TEST_DIRECTORIES: &[&str] = &["test", "tests", "__tests__"];
+
+/// Lockfiles at the project's root.
+const ROOT_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+];
+
+/// What a directory's files are to a walk of the project.
+#[derive(Clone, Copy)]
+struct Within {
+    /// Every source file is a test.
+    tests: bool,
+    /// Its manifests and configuration are the project's.
+    project: bool,
 }
 
-fn dependency_files(root: &Path) -> Result<Vec<PathBuf>, IntegrityError> {
-    let mut files = Vec::new();
-    walk_files(
-        root,
-        &|path| path.file_name().is_some_and(|name| name == "package.json"),
-        &mut files,
-    )?;
-    for name in [
-        "package-lock.json",
-        "npm-shrinkwrap.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "bun.lock",
-        "bun.lockb",
-    ] {
-        let path = root.join(name);
-        if path.is_file() {
-            files.push(path);
+/// The files of a JavaScript project, but for its sources, that decide what
+/// its tests do.
+#[derive(Debug, Default)]
+pub(crate) struct ProjectFiles {
+    tests: Vec<PathBuf>,
+    dependencies: Vec<PathBuf>,
+    configuration: Vec<PathBuf>,
+}
+
+impl ProjectFiles {
+    /// Those of the project at `root`, found in one walk. A link is not
+    /// followed.
+    pub(crate) fn of(root: &Path) -> Result<Self, IntegrityError> {
+        let mut found = Self::default();
+        match fs::symlink_metadata(root) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => return Err(IntegrityError::UnsafeFile(root.to_owned())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(found),
+            Err(source) => return Err(io_error(root, source)),
+        }
+        let within = Within {
+            tests: false,
+            project: true,
+        };
+        found.walk(root, root, within)?;
+        // One that is a link is what it leads to, as package managers read it.
+        let lockfiles = ROOT_LOCKFILES.iter().map(|name| root.join(name));
+        found
+            .dependencies
+            .extend(lockfiles.filter(|path| path.is_file()));
+        Ok(found)
+    }
+
+    fn walk(
+        &mut self,
+        root: &Path,
+        directory: &Path,
+        within: Within,
+    ) -> Result<(), IntegrityError> {
+        // fault-site: integrity.walk-files
+        let mut entries = fs::read_dir(directory)
+            .map_err(|source| io_error(directory, source))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|source| io_error(directory, source))?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            // fault-site: integrity.walk-files.file-type
+            let file_type = fs::file_type(&entry).map_err(|source| io_error(&path, source))?;
+            if file_type.is_file() {
+                self.take(root, path, within);
+            } else if file_type.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_str().unwrap_or_default();
+                if name.starts_with('.') || skipped_directory(name) {
+                    continue;
+                }
+                let own_tests = directory == root && TEST_DIRECTORIES.contains(&name);
+                // A repository of its own, or a copy Supercov made, is not
+                // the project: only where it is the project's directory of
+                // tests are its tests.
+                let project = !path.join(".git").exists() && !owned_workspace_store(&path);
+                if project || own_tests {
+                    let within = Within {
+                        tests: within.tests || own_tests,
+                        project: within.project && project,
+                    };
+                    self.walk(root, &path, within)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes the file at `path` as each kind it is.
+    fn take(&mut self, root: &Path, path: PathBuf, within: Within) {
+        let test = source_file(&path) && (within.tests || test_file(root, &path));
+        self.tests.extend(test.then(|| path.clone()));
+        if within.project {
+            let manifest = path.file_name().is_some_and(|name| name == "package.json");
+            self.dependencies.extend(manifest.then(|| path.clone()));
+            self.configuration
+                .extend(configuration_file(&path).then_some(path));
         }
     }
-    files.sort();
-    files.dedup();
-    Ok(files)
 }
 
 pub(crate) fn configuration_file(path: &Path) -> bool {
@@ -660,30 +698,7 @@ pub fn globally_tracked(path: &str) -> bool {
 /// The configuration files below `root` as the fingerprint walks for them,
 /// without the ones a project names elsewhere.
 pub(crate) fn walked_configuration_files(root: &Path) -> Result<Vec<PathBuf>, IntegrityError> {
-    let mut files = Vec::new();
-    walk_files(root, &configuration_file, &mut files)?;
-    Ok(files)
-}
-
-fn configuration_files(
-    root: &Path,
-    project: &CoverageProject,
-) -> Result<Vec<PathBuf>, IntegrityError> {
-    let mut files = Vec::new();
-    walk_files(root, &configuration_file, &mut files)?;
-    files.extend(
-        [
-            project.playwright_config.as_ref(),
-            project.vitest_config.as_ref(),
-            project.jest_config.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .cloned(),
-    );
-    files.sort();
-    files.dedup();
-    Ok(files)
+    ProjectFiles::of(root).map(|files| files.configuration)
 }
 
 /// What `git` says of the checkout at `root`, one command's whole output.
@@ -738,10 +753,27 @@ fn git_integrity(root: &Path) -> Option<GitIntegrity> {
 }
 
 /// [`git_integrity`] on a core of its own: git reads the whole checkout, and
-/// so does the fingerprint beside it.
-fn git_integrity_beside(root: &Path) -> crate::threads::Thread<Option<GitIntegrity>> {
-    let root = root.to_owned();
-    crate::threads::spawn(move || git_integrity(&root))
+/// so does the fingerprint beside it. Where the run ends without the answer,
+/// it has waited for it all the same: git would still be in the project's
+/// folder, with the index locked for the command after Supercov's.
+pub(crate) struct GitBeside(Option<crate::threads::Thread<Option<GitIntegrity>>>);
+
+impl GitBeside {
+    pub(crate) fn of(root: &Path) -> Self {
+        let root = root.to_owned();
+        Self(Some(crate::threads::spawn(move || git_integrity(&root))))
+    }
+
+    pub(crate) fn said(mut self) -> Option<GitIntegrity> {
+        let asked = self.0.take();
+        asked.and_then(|git| git.join().unwrap_or_else(crate::threads::rethrow))
+    }
+}
+
+impl Drop for GitBeside {
+    fn drop(&mut self) {
+        let _ = self.0.take().map(crate::threads::Thread::join);
+    }
 }
 
 /// Lockfiles an install rewrites: no line of one is code a change holds.
@@ -814,43 +846,76 @@ fn not_a_change(root: &Path, line: &str) -> bool {
             }))
 }
 
-pub fn create_run_integrity(
-    root: &Path,
-    project: &CoverageProject,
-    frontend: &FrontendIntegrityInputs,
-) -> Result<RunIntegrity, IntegrityError> {
-    if !valid_sha256(&frontend.engine_instrumenter_sha256) {
-        return Err(IntegrityError::InvalidEngineDigest("instrumenter engine"));
-    }
-    if !valid_sha256(&frontend.engine_execution_sha256) {
-        return Err(IntegrityError::InvalidEngineDigest("execution engine"));
-    }
-    let git = git_integrity_beside(root);
-    let tests = test_files(root)?;
-    let dependencies = dependency_files(root)?;
-    let configuration = configuration_files(root, project)?;
-    // Scope entries outside the instrumented set still execute in the run,
-    // and ones that carry assertions or capability imports are rewritten and
-    // cached. Everything the frontend may cache must feed the fingerprint,
-    // or an edit to such a file would be overwritten by a stale cached copy.
-    // Entries that another domain already digests stay out of the source
-    // domain so each stale reason keeps naming exactly one kind of change.
-    //
-    // Generated outputs stay out too. A theme extension's hashed bundles are
-    // rebuilt by the wrapped command and synced back into the project, with a
-    // new name every build, so digesting them marked every run stale with
-    // "instrumented source changed" the moment it finished -- while nothing
-    // instrumented had changed at all.
-    let covered_elsewhere = tests
-        .iter()
-        .chain(dependencies.iter())
-        .chain(configuration.iter())
-        .collect::<std::collections::BTreeSet<_>>();
-    let source_paths = project
-        .source_files
-        .iter()
-        .map(|path| root.join(path))
-        .chain(
+/// Kinds of files a JavaScript run is fingerprinted by. A file can be of
+/// several: a configuration among the tests is both.
+const SOURCE: u8 = 1;
+const TEST: u8 = 2;
+const DEPENDENCY: u8 = 4;
+const CONFIGURATION: u8 = 8;
+
+/// A file a run is fingerprinted by.
+struct InputFile {
+    path: PathBuf,
+    kinds: u8,
+}
+
+/// What a JavaScript run is fingerprinted by: its files, each read once, so
+/// that what is measured, what is recorded of it and what the fingerprint is
+/// of are the same bytes.
+pub(crate) struct JavascriptInputs {
+    /// The text of each file of the project that has one.
+    pub(crate) captured: Arc<Inputs>,
+    /// What the others hold: a file that is not UTF-8, and a lockfile that is
+    /// a link out of the project.
+    others: BTreeMap<String, Vec<u8>>,
+    /// The kinds of each, by its name.
+    kinds: BTreeMap<String, u8>,
+    source_files: usize,
+}
+
+impl JavascriptInputs {
+    /// Reads the sources of `project`, at `root`, and its other `files`.
+    pub(crate) fn read(
+        root: &Path,
+        project: &CoverageProject,
+        files: ProjectFiles,
+    ) -> Result<Self, IntegrityError> {
+        let ProjectFiles {
+            tests,
+            dependencies,
+            mut configuration,
+        } = files;
+        configuration.extend(
+            [
+                project.playwright_config.as_ref(),
+                project.vitest_config.as_ref(),
+                project.jest_config.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .cloned(),
+        );
+        // Scope entries outside the instrumented set still execute in the run,
+        // and ones that carry assertions or capability imports are rewritten
+        // and cached. Everything the frontend may cache must feed the
+        // fingerprint, or an edit to such a file would be overwritten by a
+        // stale cached copy. Entries that another domain already digests stay
+        // out of the source domain so each stale reason keeps naming exactly
+        // one kind of change.
+        //
+        // Generated outputs stay out too. A theme extension's hashed bundles
+        // are rebuilt by the wrapped command and synced back into the project,
+        // with a new name every build, so digesting them marked every run
+        // stale with "instrumented source changed" the moment it finished --
+        // while nothing instrumented had changed at all.
+        let covered_elsewhere = tests
+            .iter()
+            .chain(&dependencies)
+            .chain(&configuration)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let sources = project.source_files.iter().map(|file| root.join(file));
+        let sources = sources.chain(
             project
                 .source_scope
                 .entries
@@ -858,90 +923,200 @@ pub fn create_run_integrity(
                 .filter(|entry| !entry.is_generated_output())
                 .map(|entry| root.join(&entry.file))
                 .filter(|path| !covered_elsewhere.contains(path)),
-        )
-        .collect::<Vec<_>>();
-    let source = digest_files(root, source_paths)?;
-    let tests_digest = digest_files(root, tests.iter().cloned())?;
-    let dependency_digest = digest_manifests(root, dependencies)?;
-    let configuration_digest = digest_files(
-        root,
-        configuration
+        );
+        let bases = crate::typescript_imports::config_paths(root, &project.source_files);
+        let kinds = [
+            (SOURCE, sources.collect::<Vec<_>>()),
+            (TEST, tests),
+            (DEPENDENCY, dependencies),
+            (CONFIGURATION, configuration),
+            (CONFIGURATION, bases.into_iter().collect()),
+        ];
+        let mut files = BTreeMap::<String, InputFile>::new();
+        for (kind, path) in kinds
             .into_iter()
-            .chain(crate::typescript_imports::config_paths(
-                root,
-                &project.source_files,
-            )),
-    )?;
-    let frontend_instrumenter =
-        digest_files(&frontend.root, frontend.instrumenter_files.iter().cloned())?;
-    let frontend_execution =
-        digest_files(&frontend.root, frontend.execution_files.iter().cloned())?;
-    let instrumenter = domain_hash(
-        "supercov-run-instrumenter-v1",
-        &[
-            ("language", frontend.language.as_bytes()),
-            ("version", frontend.version.as_bytes()),
-            ("engine", frontend.engine_instrumenter_sha256.as_bytes()),
-            ("shim", frontend_instrumenter.as_bytes()),
-            // The runtime shim decides what evidence looks like, so it is part
-            // of who instrumented the run rather than of the run's setup.
-            (
-                "executionEngine",
-                frontend.engine_execution_sha256.as_bytes(),
-            ),
-            ("executionShim", frontend_execution.as_bytes()),
-        ],
-    );
-    // `execution` describes the run's setup, not who instrumented it. Supercov's
-    // own source used to be folded in here as well, so upgrading Supercov made
-    // every stored run stale for a checkout that had not changed. Its identity
-    // still lives in `instrumenter`, which the build caches and run merging
-    // consult directly.
-    let execution = domain_hash(
-        "supercov-run-execution-v1",
-        &[
-            ("language", frontend.language.as_bytes()),
-            ("version", frontend.version.as_bytes()),
-            ("source", source.as_bytes()),
-            ("dependencies", dependency_digest.as_bytes()),
-            ("configuration", configuration_digest.as_bytes()),
-            // Supercov once inferred settings for a build it ran. The field
-            // stays in the hash, empty, so a run stored before still compares
-            // equal to the same checkout now.
-            ("buildEnvironment", &[]),
-        ],
-    );
-    let combined = domain_hash(
-        "supercov-run-combined-v1",
-        &[
-            ("language", frontend.language.as_bytes()),
-            ("version", frontend.version.as_bytes()),
-            ("source", source.as_bytes()),
-            ("tests", tests_digest.as_bytes()),
-            ("dependencies", dependency_digest.as_bytes()),
-            ("configuration", configuration_digest.as_bytes()),
-            ("instrumenter", instrumenter.as_bytes()),
-        ],
-    );
-    Ok(RunIntegrity {
-        schema_version: RUN_INTEGRITY_SCHEMA_VERSION,
-        instrumenter_version: frontend.version.clone(),
-        git: git.join().unwrap_or_else(crate::threads::rethrow),
-        fingerprint: RunFingerprint {
-            algorithm: "sha256".into(),
-            source,
-            tests: tests_digest,
-            dependencies: dependency_digest,
-            configuration: configuration_digest,
-            instrumenter,
-            execution,
-            combined,
+            .flat_map(|(kind, paths)| paths.into_iter().map(move |path| (kind, path)))
+        {
+            let file = files
+                .entry(local_path(root, &path)?)
+                .or_insert(InputFile { path, kinds: 0 });
+            file.kinds |= kind;
+        }
+        // Where it cannot be resolved, neither can the files below it.
+        let real = canonicalize_simplified(root).unwrap_or(root.to_owned());
+        let listed = files.iter().collect::<Vec<_>>();
+        let read =
+            crate::threads::parallel_map_up_to(&listed, listed.len().div_ceil(16), |(_, file)| {
+                text_or_bytes(&real, file)
+            });
+        let read = read.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let mut captured = Files::new();
+        let mut others = BTreeMap::new();
+        let mut kinds = BTreeMap::new();
+        for ((name, file), read) in files.into_iter().zip(read) {
+            kinds.insert(name.clone(), file.kinds);
+            match read {
+                Ok(text) => drop(captured.insert(name, text)),
+                Err(bytes) => drop(others.insert(name, bytes)),
+            }
+        }
+        Ok(Self {
+            captured: Arc::new(Inputs {
+                language: "javascript".into(),
+                files: captured,
+            }),
+            others,
+            kinds,
             source_files: project.source_files.len(),
-            test_files: tests.len(),
-        },
-        stale: None,
-        stale_reasons: None,
-    })
+        })
+    }
+
+    fn of_kind(&self, kind: u8) -> impl Iterator<Item = &String> {
+        self.kinds
+            .iter()
+            .filter(move |(_, kinds)| **kinds & kind != 0)
+            .map(|(name, _)| name)
+    }
+
+    /// The digest of the files of one kind, made as [`digest_paths`] makes it.
+    fn digest(&self, kind: u8) -> String {
+        let mut digest = FilesDigest::default();
+        for name in self.of_kind(kind) {
+            let text = self.captured.files.get(name).map(String::as_bytes);
+            let bytes = text.unwrap_or_else(|| &self.others[name]);
+            let said = (kind == DEPENDENCY)
+                .then(|| meaning(Path::new(name), bytes))
+                .flatten();
+            digest.begin(name);
+            digest.holds(said.as_deref().unwrap_or(bytes));
+            digest.end();
+        }
+        digest.finish()
+    }
+
+    /// The run's fingerprint, without the state of its checkout.
+    pub(crate) fn integrity(
+        &self,
+        frontend: &FrontendIntegrityInputs,
+    ) -> Result<RunIntegrity, IntegrityError> {
+        if !valid_sha256(&frontend.engine_instrumenter_sha256) {
+            return Err(IntegrityError::InvalidEngineDigest("instrumenter engine"));
+        }
+        if !valid_sha256(&frontend.engine_execution_sha256) {
+            return Err(IntegrityError::InvalidEngineDigest("execution engine"));
+        }
+        let [source, tests, dependencies, configuration] =
+            [SOURCE, TEST, DEPENDENCY, CONFIGURATION].map(|kind| self.digest(kind));
+        let frontend_instrumenter =
+            digest_files(&frontend.root, frontend.instrumenter_files.iter().cloned())?;
+        let frontend_execution =
+            digest_files(&frontend.root, frontend.execution_files.iter().cloned())?;
+        let instrumenter = domain_hash(
+            "supercov-run-instrumenter-v1",
+            &[
+                ("language", frontend.language.as_bytes()),
+                ("version", frontend.version.as_bytes()),
+                ("engine", frontend.engine_instrumenter_sha256.as_bytes()),
+                ("shim", frontend_instrumenter.as_bytes()),
+                // The runtime shim decides what evidence looks like, so it is part
+                // of who instrumented the run rather than of the run's setup.
+                (
+                    "executionEngine",
+                    frontend.engine_execution_sha256.as_bytes(),
+                ),
+                ("executionShim", frontend_execution.as_bytes()),
+            ],
+        );
+        // `execution` describes the run's setup, not who instrumented it. Supercov's
+        // own source used to be folded in here as well, so upgrading Supercov made
+        // every stored run stale for a checkout that had not changed. Its identity
+        // still lives in `instrumenter`, which the build caches and run merging
+        // consult directly.
+        let execution = domain_hash(
+            "supercov-run-execution-v1",
+            &[
+                ("language", frontend.language.as_bytes()),
+                ("version", frontend.version.as_bytes()),
+                ("source", source.as_bytes()),
+                ("dependencies", dependencies.as_bytes()),
+                ("configuration", configuration.as_bytes()),
+                // Supercov once inferred settings for a build it ran. The field
+                // stays in the hash, empty, so a run stored before still compares
+                // equal to the same checkout now.
+                ("buildEnvironment", &[]),
+            ],
+        );
+        let combined = domain_hash(
+            "supercov-run-combined-v1",
+            &[
+                ("language", frontend.language.as_bytes()),
+                ("version", frontend.version.as_bytes()),
+                ("source", source.as_bytes()),
+                ("tests", tests.as_bytes()),
+                ("dependencies", dependencies.as_bytes()),
+                ("configuration", configuration.as_bytes()),
+                ("instrumenter", instrumenter.as_bytes()),
+            ],
+        );
+        Ok(RunIntegrity {
+            schema_version: RUN_INTEGRITY_SCHEMA_VERSION,
+            instrumenter_version: frontend.version.clone(),
+            git: None,
+            fingerprint: RunFingerprint {
+                algorithm: "sha256".into(),
+                source,
+                tests,
+                dependencies,
+                configuration,
+                instrumenter,
+                execution,
+                combined,
+                source_files: self.source_files,
+                test_files: self.of_kind(TEST).count(),
+            },
+            stale: None,
+            stale_reasons: None,
+        })
+    }
+}
+
+/// The text of `file`, or its bytes where it is no text of the project at
+/// `real`: not UTF-8, or a lockfile that is a link out of it.
+fn text_or_bytes(real: &Path, file: &InputFile) -> Result<Result<String, Vec<u8>>, IntegrityError> {
+    let InputFile { path, kinds } = file;
+    // What a walk found lies behind no link; a configuration the command
+    // names, or a lockfile, can.
+    let outside = kinds & (DEPENDENCY | CONFIGURATION) != 0
+        // fault-site: integrity.real-path
+        && !canonicalize_simplified(path)
+            .map_err(|source| io_error(path, source))?
+            .starts_with(real);
+    if outside && kinds & CONFIGURATION != 0 {
+        return Err(IntegrityError::OutsideRoot {
+            root: real.to_owned(),
+            path: path.clone(),
+        });
+    }
+    // fault-site: integrity.read
+    let bytes = fs::read(path).map_err(|source| io_error(path, source))?;
+    if outside {
+        return Ok(Err(bytes));
+    }
+    // A file that is not UTF-8 has no text to fingerprint by declaration or
+    // to show: it is not among those the run records.
+    Ok(String::from_utf8(bytes).map_err(std::string::FromUtf8Error::into_bytes))
+}
+
+pub fn create_run_integrity(
+    root: &Path,
+    project: &CoverageProject,
+    frontend: &FrontendIntegrityInputs,
+) -> Result<RunIntegrity, IntegrityError> {
+    let git = GitBeside::of(root);
+    let inputs = JavascriptInputs::read(root, project, ProjectFiles::of(root)?)?;
+    let mut integrity = inputs.integrity(frontend)?;
+    integrity.git = git.said();
+    Ok(integrity)
 }
 
 /// Language-neutral integrity construction for frontends whose discovery does
@@ -957,7 +1132,7 @@ pub fn create_explicit_run_integrity(
     if !valid_sha256(&frontend.engine_execution_sha256) {
         return Err(IntegrityError::InvalidEngineDigest("execution engine"));
     }
-    let git = git_integrity_beside(root);
+    let git = GitBeside::of(root);
     let source = digest_files(root, inputs.source_files.iter().map(|path| root.join(path)))?;
     let tests = digest_files(root, inputs.test_files.iter().map(|path| root.join(path)))?;
     let dependencies = digest_manifests(
@@ -1023,7 +1198,7 @@ pub fn create_explicit_run_integrity(
     Ok(RunIntegrity {
         schema_version: RUN_INTEGRITY_SCHEMA_VERSION,
         instrumenter_version: format!("supercov-{}-{}", frontend.language, frontend.version),
-        git: git.join().unwrap_or_else(crate::threads::rethrow),
+        git: git.said(),
         fingerprint: RunFingerprint {
             // The frozen store contract names the digest primitive here. The
             // domain-separation version belongs to the producer implementation,
@@ -1557,19 +1732,16 @@ mod tests {
     fn each_input_domain_that_cannot_be_read_names_its_file() {
         let (root, shim) = fixture();
         let project = discover_coverage_project(&root, &BTreeMap::new(), &[]).unwrap();
-        for (n, file) in [
-            "src/index.ts",
-            "tests/index.test.ts",
-            "package-lock.json",
-            "vite.config.ts",
-            "instrumenter.js",
-            "runtime.mjs",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let fault = format!("fs.open@{}", n + 1);
-            let refused = crate::fault::during(&fault, || {
+        for (fault, file) in [
+            ("fs.read#integrity.read", "package-lock.json"),
+            ("fs.read#integrity.read@2", "package.json"),
+            ("fs.read#integrity.read@3", "src/index.ts"),
+            ("fs.read#integrity.read@4", "tests/index.test.ts"),
+            ("fs.read#integrity.read@5", "vite.config.ts"),
+            ("fs.open", "instrumenter.js"),
+            ("fs.open@2", "runtime.mjs"),
+        ] {
+            let refused = crate::fault::during(fault, || {
                 create_run_integrity(&root, &project, &frontend(&shim))
             });
             assert!(
@@ -1721,19 +1893,233 @@ mod tests {
         fs::remove_dir_all(shim).unwrap();
     }
 
-    /// A directory the test-file walk cannot list, or an entry of it, fails
-    /// the walk.
+    /// A directory the walk cannot list, or an entry of it, fails the walk.
     #[test]
     fn a_walk_that_cannot_list_a_directory_fails() {
         let (root, shim) = fixture();
-        for fault in ["fs.read_dir", "fs.read_dir entry"] {
-            assert!(
-                crate::fault::during(fault, || test_files(&root)).is_err(),
-                "{fault}"
-            );
+        for fault in [
+            "fs.read_dir#integrity.walk-files",
+            "fs.read_dir entry#integrity.walk-files",
+            "fs.file_type#integrity.walk-files.file-type",
+        ] {
+            let walked = crate::fault::during(fault, || ProjectFiles::of(&root));
+            assert!(matches!(walked, Err(IntegrityError::Io { .. })), "{fault}");
         }
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(shim).unwrap();
+    }
+
+    /// The inputs of a run of the project at `root`.
+    fn inputs(root: &Path) -> Result<JavascriptInputs, IntegrityError> {
+        let project = discover_coverage_project(root, &BTreeMap::new(), &[]).unwrap();
+        JavascriptInputs::read(root, &project, ProjectFiles::of(root)?)
+    }
+
+    /// The fingerprint of a JavaScript run is the one a list of the same
+    /// files has, as it was when each kind was digested by itself: a run
+    /// stored before compares equal to the same checkout.
+    #[test]
+    fn a_run_is_fingerprinted_as_a_list_of_its_files_is() {
+        let (root, shim) = fixture();
+        write(
+            &root,
+            "packages/ui/package.json",
+            r#"{"name":"ui","version":"1.0.0"}"#,
+        );
+        // Both a test and configuration.
+        write(
+            &root,
+            "packages/ui/test/vite.config.ts",
+            "export default {}",
+        );
+        write(&root, "tests/helpers/notes.txt", "no source");
+        write(&root, "tsconfig.json", r#"{"extends":"./base.json"}"#);
+        write(&root, "base.json", "{}");
+        let project = discover_coverage_project(&root, &BTreeMap::new(), &[]).unwrap();
+        let run = create_run_integrity(&root, &project, &frontend(&shim)).unwrap();
+        let listed = create_explicit_run_integrity(
+            &root,
+            &ExplicitIntegrityInputs {
+                source_files: vec!["src/index.ts".into()],
+                test_files: vec![
+                    "tests/index.test.ts".into(),
+                    "packages/ui/test/vite.config.ts".into(),
+                ],
+                dependency_files: vec![
+                    "package.json".into(),
+                    "package-lock.json".into(),
+                    "packages/ui/package.json".into(),
+                ],
+                configuration_files: vec![
+                    "vite.config.ts".into(),
+                    "packages/ui/test/vite.config.ts".into(),
+                    "tsconfig.json".into(),
+                    "base.json".into(),
+                ],
+                execution_configuration: Vec::new(),
+            },
+            &frontend(&shim),
+        )
+        .unwrap();
+        assert_eq!(run.fingerprint.source, listed.fingerprint.source);
+        assert_eq!(run.fingerprint.tests, listed.fingerprint.tests);
+        assert_eq!(
+            run.fingerprint.dependencies,
+            listed.fingerprint.dependencies
+        );
+        assert_eq!(
+            run.fingerprint.configuration,
+            listed.fingerprint.configuration
+        );
+        assert_eq!(
+            run.fingerprint.instrumenter,
+            listed.fingerprint.instrumenter
+        );
+        assert_eq!(run.fingerprint.source_files, 1);
+        assert_eq!(run.fingerprint.test_files, 2);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(shim).unwrap();
+    }
+
+    /// A lockfile that is a link is fingerprinted by what it leads to, which
+    /// is recorded only where it lies in the project. One that leads nowhere
+    /// is none.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_lockfile_is_the_file_it_leads_to() {
+        use std::os::unix::fs::symlink;
+        let (root, shim) = fixture();
+        let outside = directory("lock-outside");
+        write(&outside, "yarn.lock", "outside one");
+        write(&root, "locks/bun.lock", "inside one");
+        let plain = integrity(&root, &shim, &BTreeMap::new());
+        symlink(outside.join("yarn.lock"), root.join("yarn.lock")).unwrap();
+        symlink("locks/bun.lock", root.join("bun.lock")).unwrap();
+        symlink("nowhere", root.join("pnpm-lock.yaml")).unwrap();
+        let linked = integrity(&root, &shim, &BTreeMap::new());
+        assert_ne!(
+            plain.fingerprint.dependencies,
+            linked.fingerprint.dependencies
+        );
+        let captured = inputs(&root).unwrap().captured;
+        assert_eq!(captured.files["bun.lock"], "inside one");
+        assert!(!captured.files.contains_key("yarn.lock"));
+        assert!(!captured.files.contains_key("pnpm-lock.yaml"));
+        write(&outside, "yarn.lock", "outside two");
+        let changed = integrity(&root, &shim, &BTreeMap::new());
+        assert_ne!(
+            changed.fingerprint.dependencies,
+            linked.fingerprint.dependencies
+        );
+        assert_eq!(changed.fingerprint.source, linked.fingerprint.source);
+        for path in [root, shim, outside] {
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    /// A directory of tests is one the project has: a link named so, or a
+    /// file, is none, and stops no run.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_a_file_named_as_a_directory_of_tests_is_none() {
+        let (root, shim) = fixture();
+        let plain = integrity(&root, &shim, &BTreeMap::new());
+        std::os::unix::fs::symlink("tests", root.join("test")).unwrap();
+        write(&root, "__tests__", "a file");
+        let named = integrity(&root, &shim, &BTreeMap::new());
+        assert_eq!(plain.fingerprint, named.fingerprint);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(shim).unwrap();
+    }
+
+    /// A project's directory of tests can be a repository of its own: every
+    /// source file there is a test, and its manifest and configuration are
+    /// not the project's.
+    #[test]
+    fn a_directory_of_tests_that_is_a_repository_holds_the_tests_alone() {
+        let (root, shim) = fixture();
+        write(&root, "tests/unit/helper.ts", "export const help = 1");
+        let plain = integrity(&root, &shim, &BTreeMap::new());
+        write(&root, "tests/.git", "gitdir: /unrelated/repository");
+        write(&root, "tests/package.json", "{}");
+        write(&root, "tests/tsconfig.json", "{}");
+        write(&root, "tests/unit/package.json", "{}");
+        write(&root, "tests/notes.txt", "no source");
+        let own = integrity(&root, &shim, &BTreeMap::new());
+        assert_eq!(plain.fingerprint, own.fingerprint);
+        assert_eq!(own.fingerprint.test_files, 2);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(shim).unwrap();
+    }
+
+    /// A project without a file is fingerprinted as that, and one that cannot
+    /// be looked through is not.
+    #[test]
+    fn a_project_without_files_has_a_fingerprint_of_none() {
+        let (root, shim) = (directory("nothing"), directory("shim"));
+        write(&shim, "instrumenter.js", "instrument");
+        write(&shim, "runtime.mjs", "runtime");
+        let project = crate::project_discovery::discover_coverage_project_of_any_size(
+            &root,
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        let made = || create_run_integrity(&root, &project, &frontend(&shim));
+        let fingerprint = made().unwrap().fingerprint;
+        assert_eq!((fingerprint.source_files, fingerprint.test_files), (0, 0));
+        let failed = crate::fault::during("fs.read_dir#integrity.walk-files", made);
+        assert!(
+            matches!(&failed, Err(IntegrityError::Io { path, .. }) if *path == root),
+            "{failed:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(shim).unwrap();
+    }
+
+    /// A file that is not UTF-8 is fingerprinted by its bytes and has no text
+    /// among what the run records.
+    #[test]
+    fn a_file_without_text_is_fingerprinted_and_not_recorded() {
+        let (root, shim) = fixture();
+        fs::write(root.join("tests/latin.test.ts"), b"// caf\xe9 1").unwrap();
+        let first = integrity(&root, &shim, &BTreeMap::new());
+        let captured = inputs(&root).unwrap().captured;
+        assert!(captured.files.contains_key("tests/index.test.ts"));
+        assert!(!captured.files.contains_key("tests/latin.test.ts"));
+        fs::write(root.join("tests/latin.test.ts"), b"// caf\xe9 2").unwrap();
+        let second = integrity(&root, &shim, &BTreeMap::new());
+        assert_ne!(first.fingerprint.tests, second.fingerprint.tests);
+        assert_eq!(first.fingerprint.test_files, 2);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(shim).unwrap();
+    }
+
+    /// A runner's configuration outside the project is refused by its name,
+    /// whether the command names it or a link of the project leads there.
+    #[cfg(unix)]
+    #[test]
+    fn a_configuration_outside_the_project_is_refused() {
+        let (root, shim) = fixture();
+        let outside = directory("config-outside");
+        write(&outside, "vitest.config.ts", "export default {}");
+        let named = outside.join("vitest.config.ts");
+        let linked = root.join("config/vitest.config.ts");
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&named, &linked).unwrap();
+        for config in [named, linked] {
+            let mut project = discover_coverage_project(&root, &BTreeMap::new(), &[]).unwrap();
+            project.vitest_config = Some(config.clone());
+            let read = JavascriptInputs::read(&root, &project, ProjectFiles::of(&root).unwrap());
+            assert!(
+                matches!(&read, Err(IntegrityError::OutsideRoot { path, .. }) if *path == config),
+                "{}",
+                config.display()
+            );
+        }
+        for path in [root, shim, outside] {
+            fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]
@@ -1762,12 +2148,10 @@ mod tests {
         }
         let after = integrity(&root, &shim, &BTreeMap::new());
         assert_eq!(before.fingerprint, after.fingerprint);
-        let project = discover_coverage_project(&root, &BTreeMap::new(), &[]).unwrap();
-        let paths = javascript_assertion_paths(&root, &project).unwrap();
-        let inputs = crate::source_capture::capture(&root, "javascript", paths).unwrap();
-        assert!(inputs.files.contains_key("packages/ui/tests/ui.test.ts"));
+        let captured = inputs(&root).unwrap().captured;
+        assert!(captured.files.contains_key("packages/ui/tests/ui.test.ts"));
         assert!(
-            !inputs
+            !captured
                 .files
                 .keys()
                 .any(|p| p.starts_with(".claude/") || p.starts_with("nested-fork/"))

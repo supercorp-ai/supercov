@@ -161,7 +161,12 @@ On small suites (jinja, cobra, rack) this fixed cost is what keeps Go, Python an
 | Merge writes its parts side by side on threads | part of the 7.8 → 5.2 s | Dropped: a part that cannot be kept must fail the merge, and test faults are per thread; parts are written one after another |
 | All-tests and passing-tests views built side by side when an index is rebuilt | not tried | Dropped: the rebuild holds one view at a time on purpose (+1 view of memory) |
 
-**Next:** hashing and copying evidence twice at publication, and the remaining view building.
+| Records of a JavaScript run checked as they are read, not built into values first; the archive packed in pieces on several threads and hashed as it is written; the run stored on several threads at once, and its copy cleared beside that (#913) | With the next row, 15 paired rounds: ufo 1.78 → 1.70 s unchanged and 1.75 → 1.64 s after an edit, Express 3.00 → 2.88 and 3.01 → 2.88 s, commander on `node --test` 5.78 → 5.62 and 5.78 → 5.59 s, on Jest 4.76 → 4.66 and 4.86 → 4.66 s; faster in 13 to 15 rounds of each. Every language's run is archived and stored this way | Kept |
+| Before the tests of a JavaScript run: one read of the project's files for its digests, its copy, its instrumented sources and its manifest, and the copy made, linked and filled on several threads (#913) | See above. Outside the command, time on Linux went 78 → 54 ms on Express, 43 → 23 ms on ufo (two machines each) | Kept |
+| Docker's address read from its own files, not asked of `docker` | A first run on a fresh checkout waited 35–890 ms for the command to start | Kept (#913) |
+| Taking over the copy of the run before, or its `node_modules`; a hard link to each of the project's files; one link for the whole of `node_modules` | A test can write into them, so the next run or the project itself would change | Not done |
+
+**Next:** the remaining view building.
 
 ## Mutation testing
 
@@ -248,6 +253,6 @@ GitHub-hosted runners, about 43 jobs at once for the account; no added runner sp
 
 - JS: a supported Playwright hook for unawaited phase activation, if one appears.
 - JS coverage: an exact per-item reduction of evidence.
-- After the tests: avoid hashing and copying evidence twice at publication; more view-building cuts.
+- After the tests: more view-building cuts.
 - Mutation: a shared, automatic plan for cost-based sharding.
 - Go: copying and re-instrumenting the workspace (about 0.3 s per run).

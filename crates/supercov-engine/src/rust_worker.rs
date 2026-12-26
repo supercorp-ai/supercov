@@ -454,13 +454,16 @@ pub(crate) fn local_listener() -> Result<TcpListener, String> {
 
 /// A port nothing listens on now, for a server Supercov starts on it.
 ///
-/// Drawn at random from 20000-32767, below every system's ephemeral range
+/// Drawn at random from 28000-32767, below every system's ephemeral range
 /// (Linux's starts at 32768, macOS's and Windows' at 49152), and bound once
 /// before it is given. A port the system picked (bound to port 0) was handed
 /// out again to whatever asked next before the server bound it -- wrangler's
 /// own servers, an outgoing connection, the proxy in front of Chrome's driver
 /// -- and the server could not listen. Nothing is handed a port from below
 /// that range unless it names one; one another server holds is drawn again.
+/// This repository's tests and gates give their projects' servers ports from
+/// 20000-27999: while both drew from the same 12,768 numbers, now and then a
+/// Worker's inspector had the port its own server was about to listen on.
 pub(crate) fn free_port() -> Result<u16, String> {
     use std::hash::{BuildHasher, Hasher};
     let mut refused = String::new();
@@ -468,7 +471,7 @@ pub(crate) fn free_port() -> Result<u16, String> {
         let draw = std::collections::hash_map::RandomState::new()
             .build_hasher()
             .finish();
-        let port = 20_000 + (draw % 12_768) as u16;
+        let port = 28_000 + (draw % 4_768) as u16;
         match crate::fault::io("free-port", std::io::ErrorKind::AddrInUse, || {
             TcpListener::bind(("127.0.0.1", port))
         }) {
@@ -476,7 +479,7 @@ pub(crate) fn free_port() -> Result<u16, String> {
             Err(error) => refused = error.to_string(),
         }
     }
-    Err(format!("no port in 20000-32767 could be bound: {refused}"))
+    Err(format!("no port in 28000-32767 could be bound: {refused}"))
 }
 
 /// The cfg values of wasm32-unknown-unknown, as the crate's own toolchain

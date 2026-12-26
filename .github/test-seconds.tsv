@@ -21,7 +21,7 @@ a_bun_test_with_browser_initialization_runs_and_measures	1.2	0.8
 a_bun_unit_suite_beside_a_playwright_config_runs_and_measures	0.7	0.5
 a_bun_unit_suite_is_not_reported_as_a_container_guest	0.6	0.4
 a_busy_gateway_is_waited_for_and_a_broken_one_is_named	26.8	1.2
-a_cached_frontend_that_cannot_be_read_ends_the_run	4.7	3.3
+sources_that_cannot_be_kept_or_read_again_are_made_again	4.7	3.3
 a_cargo_filter_that_matches_no_test_says_so_when_the_run_is_read	2.5	2.0
 a_case_entered_by_fallthrough_is_not_credited_as_selected	0.7	0.7
 a_change_in_no_assessed_statement_asks_nothing	1.4	0.9
@@ -236,7 +236,7 @@ a_run_that_cannot_be_read_is_named_before_anything_is_asked	0.9	0.7
 a_run_that_cannot_bring_back_what_its_tests_wrote_says_so	4.6	4.4
 a_run_that_cannot_forward_signals_or_wait_for_its_command_says_so	0.8	0.6
 a_run_that_cannot_release_its_copy_says_so	7.1	3.5
-a_run_that_cannot_reuse_the_last_copy_says_so	13.0	9.5
+a_run_that_cannot_replace_the_last_copy_says_so	13.0	9.5
 a_run_that_observed_no_test_at_all_is_refused	0.8	0.7
 a_run_under_given_source_roots_is_read_back_under_them	1.3	0.7
 a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so	3.4	2.3
@@ -3144,7 +3144,7 @@ workspace::tests::root_node_modules_symlink_is_followed	0.0	0.0
 workspace::tests::small_entries_above_a_repository_are_copied_and_large_ones_stay_linked	0.0	0.0
 workspace::tests::stable_cache_refreshes_atomically_and_reuses_only_explicit_artifacts	0.0	0.0
 workspace::tests::symlink_escaping_the_project_is_omitted_from_the_mirror	0.0	0.0
-workspace::tests::terminal_workspace_keeps_flat_frontend_cache_without_discoverable_test_sources	0.0	0.0
+workspace::tests::a_finished_copy_has_no_sources_and_no_scripts	0.0	0.0
 workspace::tests::text_naming_no_copy_is_not_renamed	0.0	0.0
 workspace::tests::the_copy_skips_workspaces_links_environments_and_relocates_absolute_links	0.0	0.0
 workspace::tests::the_repository_is_not_linked_around_a_copy_with_nowhere_to_go	0.0	0.0

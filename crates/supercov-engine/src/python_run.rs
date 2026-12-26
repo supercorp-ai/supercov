@@ -601,8 +601,7 @@ fn run_direct_python_in(
             &archive_path,
             Archived {
                 inputs: Some(inputs),
-                statement_exclusions: Ok(Vec::new()),
-                parts: None,
+                ..Archived::of(raw.sha256)
             },
         )
         .map_err(|error| error.to_string())?;
@@ -867,8 +866,7 @@ impl PythonServer {
                         &archive_path,
                         Archived {
                             inputs: Some(inputs),
-                            statement_exclusions: Ok(Vec::new()),
-                            parts: None,
+                            ..Archived::of(raw.sha256)
                         },
                     )
                     .map_err(|error| error.to_string())?;

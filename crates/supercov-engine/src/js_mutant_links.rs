@@ -53,15 +53,19 @@ pub(crate) fn list_mutants(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let listed = crate::threads::parallel_map(&files, |file| {
+    let mut imports = crate::typescript_imports::TypeImports::of(root);
+    let elided = files
+        .iter()
+        .map(|file| (file, imports.are_erased_in(file)))
+        .collect::<Vec<_>>();
+    let listed = crate::threads::parallel_map(&elided, |(file, elide)| {
         let source = std::fs::read_to_string(root.join(file)).ok()?;
-        let elide = crate::typescript_imports::elides_type_imports(root, file);
         let output = crate::js_instrumenter::listing_mutants(|| {
             crate::js_instrumenter::instrument_with_import_policy(
                 &source,
                 file,
                 "capability.mjs",
-                elide,
+                *elide,
             )
         })
         .ok()?;
@@ -70,7 +74,7 @@ pub(crate) fn list_mutants(
             .iter()
             .map(|point| point.id.clone())
             .collect::<std::collections::BTreeSet<_>>();
-        (Some(&points) == recorded.get(file)).then_some(output.mutants)
+        (Some(&points) == recorded.get(*file)).then_some(output.mutants)
     });
     let mut mutants = BTreeMap::new();
     let mut changed = Vec::new();

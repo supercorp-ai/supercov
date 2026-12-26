@@ -1,0 +1,1 @@
+- JavaScript: a measured script a test starts by its name (`./src/cli.js`) runs. Its copy lost the permission to, and the test failed with `EACCES`.

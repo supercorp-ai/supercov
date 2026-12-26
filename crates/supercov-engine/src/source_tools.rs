@@ -168,19 +168,19 @@ pub fn write_launcher(path: &Path, text: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// A directory's entries in name order: what a walk does is the same on
+/// every file system, whatever order it lists them in.
+#[track_caller]
+pub(crate) fn sorted_entries(directory: &Path) -> io::Result<Vec<fs::DirEntry>> {
+    let mut entries = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_cached_key(fs::DirEntry::file_name);
+    Ok(entries)
+}
+
 /// Put launchers in a `.bin` the workspace already has as a directory of its
 /// own, which is how a workspace package's dependencies are laid out: for
 /// each source tool the project's `.bin` at `tools` has, in place of the
 /// entry the copy at `to` has for it.
-/// A directory's entries in name order: what a walk does is the same on
-/// every file system, whatever order it lists them in.
-#[track_caller]
-fn sorted_entries(directory: &Path) -> io::Result<Vec<fs::DirEntry>> {
-    let mut entries = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
-    entries.sort_by_key(fs::DirEntry::file_name);
-    Ok(entries)
-}
-
 pub fn place_launchers(tools: &Path, to: &Path) -> io::Result<()> {
     let judges = source_tools();
     // fault-site: source-tools.place-launchers

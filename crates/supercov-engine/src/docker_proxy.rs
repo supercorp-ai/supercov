@@ -47,6 +47,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use sha2::Digest;
 
 /// Set in each measured container: its runtime runs in an image of the copy.
 pub const CONTAINER_VARIABLE: &str = "SUPERCOV_CONTAINER";
@@ -88,45 +89,69 @@ pub struct ProxySettings {
     pub state: PathBuf,
 }
 
+/// Where a daemon listens, and a client looks for it, unless told otherwise.
+const USUAL_SOCKET: &str = "/var/run/docker.sock";
+
 /// The daemon a client would reach without Supercov, as a socket path. None
 /// when it is not a local socket (a TCP or SSH daemon), which the relay does
 /// not stand in for.
 pub fn upstream_socket(environment: &BTreeMap<String, String>) -> Option<PathBuf> {
-    upstream_socket_through(environment, "docker")
+    let host = given(environment, "DOCKER_HOST").or_else(|| context_host(environment));
+    match host {
+        Some(host) => host.strip_prefix("unix://").map(PathBuf::from),
+        None => {
+            let usual = PathBuf::from(USUAL_SOCKET);
+            usual.exists().then_some(usual)
+        }
+    }
 }
 
-/// [`upstream_socket`], asking the context of the CLI at `docker`.
-fn upstream_socket_through(
-    environment: &BTreeMap<String, String>,
-    docker: &str,
-) -> Option<PathBuf> {
-    if let Some(host) = environment
-        .get("DOCKER_HOST")
-        .filter(|host| !host.is_empty())
-    {
-        return host.strip_prefix("unix://").map(PathBuf::from);
+/// A variable of `environment`, where it is not empty.
+fn given(environment: &BTreeMap<String, String>, name: &str) -> Option<String> {
+    let value = environment.get(name)?;
+    (!value.is_empty()).then(|| value.clone())
+}
+
+/// The host of the context Docker's own command uses: what `docker context
+/// inspect` says, read where the command keeps it. None without the command,
+/// or where there is no such context. Started for this, on a machine that
+/// had not run it before, it kept the tests waiting for up to a second.
+fn context_host(environment: &BTreeMap<String, String>) -> Option<String> {
+    let path = environment.get("PATH").map(std::ffi::OsString::from);
+    if !crate::process_supervision::is_program_with("docker", Path::new("."), path) {
+        return None;
     }
-    let mut command = Command::new(docker);
-    command
-        .args([
-            "context",
-            "inspect",
-            "--format",
-            "{{.Endpoints.docker.Host}}",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(context) = environment.get("DOCKER_CONTEXT") {
-        command.env("DOCKER_CONTEXT", context);
-    }
-    if let Ok(output) = command.launch_output()
-        && output.status.success()
-    {
-        let host = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        return host.strip_prefix("unix://").map(PathBuf::from);
-    }
-    let default = PathBuf::from("/var/run/docker.sock");
-    default.exists().then_some(default)
+    let directory = given(environment, "DOCKER_CONFIG").map_or_else(
+        || {
+            // No home known, the command looks where it is started.
+            let home = given(environment, "HOME").map(PathBuf::from);
+            home.or_else(std::env::home_dir)
+                .unwrap_or_default()
+                .join(".docker")
+        },
+        PathBuf::from,
+    );
+    let read = |path: PathBuf| -> Option<Value> {
+        // fault-site: docker-proxy.context-host.read
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    };
+    let context = given(environment, "DOCKER_CONTEXT").or_else(|| {
+        let config = read(directory.join("config.json"))?;
+        Some(config["currentContext"].as_str()?.to_owned())
+    });
+    let context = context.filter(|name| !name.is_empty() && name != "default");
+    let Some(name) = context else {
+        return Some(format!("unix://{USUAL_SOCKET}"));
+    };
+    let named = format!("{:x}", sha2::Sha256::digest(&name));
+    let meta = read(
+        directory
+            .join("contexts/meta")
+            .join(named)
+            .join("meta.json"),
+    )?;
+    let host = meta["Endpoints"]["docker"]["Host"].as_str();
+    Some(host.unwrap_or_default().to_owned())
 }
 
 /// The daemon's socket as a container sees it from the daemon's side: what
@@ -2823,12 +2848,6 @@ mod tests {
             Some(PathBuf::from("/run/user/docker.sock"))
         );
         assert_eq!(host("tcp://127.0.0.1:2375"), None);
-        // Without a CLI to ask, the usual socket, where there is one.
-        let usual = Path::new("/var/run/docker.sock");
-        assert_eq!(
-            upstream_socket_through(&BTreeMap::new(), "/nonexistent/docker"),
-            usual.exists().then(|| usual.to_owned())
-        );
         // A base short enough for a socket address; the system temporary
         // directory on macOS is nearly too long on its own.
         let base = PathBuf::from("/tmp").join(format!(
@@ -3187,14 +3206,67 @@ mod tests {
         assert!(Path::new("/").is_dir());
     }
 
+    /// The daemon Docker's own command would reach, read from where it keeps
+    /// its contexts: the one its settings or a variable name, or the usual
+    /// socket. Without the command, or without such a context, that socket
+    /// only where there is one.
     #[test]
-    fn a_docker_context_with_no_endpoint_falls_back_to_the_default_socket() {
-        let upstream = upstream_socket(&BTreeMap::from([(
-            "DOCKER_CONTEXT".to_owned(),
-            format!("supercov-no-such-context-{}", std::process::id()),
-        )]));
-        let default = PathBuf::from("/var/run/docker.sock");
-        assert_eq!(upstream, default.exists().then_some(default));
+    fn the_context_of_dockers_own_command_says_where_its_daemon_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = crate::test_directory::TestDirectory::adopt(std::env::temp_dir().join(format!(
+            "supercov-docker-context-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("docker"), "").unwrap();
+        let executable = std::fs::Permissions::from_mode(0o755);
+        fs::set_permissions(bin.join("docker"), executable).unwrap();
+        let config = home.join(".docker");
+        let context = |name: &str, meta: &str| {
+            let id = format!("{:x}", sha2::Sha256::digest(name));
+            let directory = config.join("contexts/meta").join(id);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("meta.json"), meta).unwrap();
+        };
+        let at = |host: &str| format!(r#"{{"Endpoints":{{"docker":{{"Host":"{host}"}}}}}}"#);
+        context("desktop", &at("unix:///run/desktop.sock"));
+        context("far", &at("tcp://10.0.0.1:2375"));
+        context("empty", "{}");
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        let of = |variables: &[(&str, String)]| {
+            let set = [("PATH", text(&bin)), ("HOME", text(&home))];
+            let all = set.iter().chain(variables);
+            let all = all.map(|(name, value)| ((*name).to_owned(), value.clone()));
+            upstream_socket(&all.collect())
+        };
+        let named = |name: &str| of(&[("DOCKER_CONTEXT", name.to_owned())]);
+        let usual = PathBuf::from(USUAL_SOCKET);
+        let where_there_is_one = usual.exists().then(|| usual.clone());
+        // Nothing set, and what its settings may say.
+        assert_eq!(of(&[]), Some(usual.clone()));
+        for (settings, socket) in [
+            ("{}", USUAL_SOCKET),
+            (r#"{"currentContext":""}"#, USUAL_SOCKET),
+            (r#"{"currentContext":"default"}"#, USUAL_SOCKET),
+            (r#"{"currentContext":"desktop"}"#, "/run/desktop.sock"),
+        ] {
+            fs::write(config.join("config.json"), settings).unwrap();
+            assert_eq!(of(&[]), Some(PathBuf::from(socket)), "{settings}");
+        }
+        // A variable goes before them.
+        assert_eq!(named("default"), Some(usual));
+        assert_eq!(named("far"), None);
+        assert_eq!(named("empty"), None);
+        assert_eq!(named("gone"), where_there_is_one);
+        let elsewhere = ("DOCKER_CONFIG", text(&home.join("other")));
+        assert_eq!(of(&[elsewhere]), Some(PathBuf::from(USUAL_SOCKET)));
+        let without = ("PATH", text(&home));
+        assert_eq!(of(&[without]), where_there_is_one);
     }
 
     /// A time written any other way is no time: never a panic, whatever is

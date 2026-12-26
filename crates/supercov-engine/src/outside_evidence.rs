@@ -30,7 +30,7 @@ use crate::{
         TestProvenance,
     },
     evidence_archive::{EvidenceArchiveEntry, read_archive, write_archive},
-    lifecycle::{ProjectLock, finalize_published_run, publish_run, remove_stored_tree_deferred},
+    lifecycle::{Archived, ProjectLock, finalize_published_run, remove_stored_tree_deferred},
     run_store::{RawEvidenceMetadata, RunMetadata, discover_runs, select_run},
     source_manifest::{FileFingerprint, InputManifest, local_path},
 };
@@ -768,7 +768,8 @@ pub fn import_line_evidence(request: &ImportRequest<'_>) -> Result<ImportOutcome
             measured_as: None,
             metrics: None,
         };
-        publish_run(request.root, &metadata, &archive_path)
+        Archived::of(raw.sha256)
+            .publish(request.root, &metadata, &archive_path)
             .map_err(|error| format!("Could not publish the imported run: {error}"))?;
         finalize_published_run(request.root, request.run_id)
             .map_err(|error| format!("Could not finalize the imported run: {error}"))?;

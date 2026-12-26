@@ -50,7 +50,16 @@ const JEST_CONFIGS: &[&str] = &[
     "jest.config.cts",
     "jest.config.cjs",
 ];
-const TEST_DIRECTORIES: &[&str] = &["test", "tests", "e2e", "spec", "specs"];
+/// The directories a suite is looked for in, and whether its files there can
+/// name the module its Playwright tests import.
+const SUITE_DIRECTORIES: &[(&str, bool)] = &[
+    ("test", true),
+    ("tests", true),
+    ("e2e", true),
+    ("spec", true),
+    ("specs", true),
+    ("__tests__", false),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -183,11 +192,7 @@ struct TestApiCandidate {
     exports: Vec<String>,
 }
 
-fn imported_test_apis(path: &Path, source: &str) -> Vec<TestApiCandidate> {
-    let allocator = Allocator::default();
-    let Some(program) = parse_program(&allocator, path, source) else {
-        return Vec::new();
-    };
+fn imported_test_apis(program: &Program<'_>) -> Vec<TestApiCandidate> {
     // Aggregate per module across the whole file: a facade's helpers are
     // often imported in their own statement (`import { createTestProduct }
     // from "@acme/fixtures"`), and those names must reach the generated shim
@@ -244,14 +249,22 @@ fn imported_test_apis(path: &Path, source: &str) -> Vec<TestApiCandidate> {
         .collect()
 }
 
-fn test_api_candidates(directory: &Path, output: &mut Vec<TestApiCandidate>) {
+/// A source file of the project's suite.
+struct SuiteFile {
+    path: PathBuf,
+    /// Whether it can name the module the Playwright tests import.
+    names_fixtures: bool,
+}
+
+/// Lists the source files of the suite under `directory`.
+fn suite_files(directory: &Path, names_fixtures: bool, files: &mut Vec<SuiteFile>) {
     let Ok(entries) = read_directory(directory) else {
         return;
     };
     for entry in entries {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name == "node_modules" || name == "results" || name.starts_with('.') {
+        if name == "node_modules" || name.starts_with('.') {
             continue;
         }
         let path = entry.path();
@@ -261,14 +274,74 @@ fn test_api_candidates(directory: &Path, output: &mut Vec<TestApiCandidate>) {
             continue;
         };
         if file_type.is_dir() {
-            test_api_candidates(&path, output);
-        } else if file_type.is_file()
-            && source_file(&path)
-            && let Ok(source) = fs::read_to_string(&path)
-        {
-            output.extend(imported_test_apis(&path, &source));
+            suite_files(&path, names_fixtures && name != "results", files);
+        } else if file_type.is_file() && source_file(&path) {
+            files.push(SuiteFile {
+                path,
+                names_fixtures,
+            });
         }
     }
+}
+
+/// What a suite's own files say of how it is run.
+struct Suite {
+    playwright: PlaywrightAdapter,
+    /// Whether tests consume compiled output directly or launch a package
+    /// script that does. Either form requires the instrumented build before
+    /// the runner.
+    needs_build_output: bool,
+}
+
+/// Reads the suite of the project at `root`, each file once and on several
+/// cores. Whether it needs a build's output is asked with the package's
+/// scripts that do.
+fn read_suite(root: &Path, build_output_scripts: Option<&BTreeSet<String>>) -> Suite {
+    let mut files = Vec::new();
+    for (directory, names_fixtures) in SUITE_DIRECTORIES {
+        suite_files(&root.join(directory), *names_fixtures, &mut files);
+    }
+    let said = crate::threads::parallel_map_up_to(&files, files.len().div_ceil(8), |file| {
+        read_suite_file(file, build_output_scripts)
+    });
+    Suite {
+        needs_build_output: said.iter().any(|(_, needs)| *needs),
+        playwright: playwright_adapter_of(said.into_iter().flat_map(|(apis, _)| apis).collect()),
+    }
+}
+
+/// The test APIs a file of the suite imports, and whether it needs a build's
+/// output. It is parsed only where its text can say one of the two.
+fn read_suite_file(
+    file: &SuiteFile,
+    build_output_scripts: Option<&BTreeSet<String>>,
+) -> (Vec<TestApiCandidate>, bool) {
+    let source = fs::read_to_string(&file.path).unwrap_or_default();
+    let imports = file.names_fixtures && source.contains("import");
+    let scripts = build_output_scripts.filter(|scripts| can_name_build_output(&source, scripts));
+    let allocator = Allocator::default();
+    let program = (imports || scripts.is_some())
+        .then(|| parse_program(&allocator, &file.path, &source))
+        .flatten();
+    let apis = program.as_ref().filter(|_| imports).map(imported_test_apis);
+    let needs = program.zip(scripts).is_some_and(|(program, scripts)| {
+        let mut scanner = BuildOutputScanner {
+            found: false,
+            build_output_scripts: scripts,
+        };
+        scanner.visit_program(&program);
+        scanner.found
+    });
+    (apis.unwrap_or_default(), needs)
+}
+
+/// Whether a test's text can name what a build makes, or a package script
+/// that runs it: most name neither. A name written with escapes is one that
+/// can.
+fn can_name_build_output(source: &str, scripts: &BTreeSet<String>) -> bool {
+    let holds = |words: &[&str]| words.iter().any(|word| source.contains(word));
+    holds(&["/dist", "/build", "/out", "\\u", "\\x"])
+        || (!scripts.is_empty() && holds(&["npm", "yarn", "bun"]))
 }
 
 #[derive(Debug, Clone)]
@@ -296,11 +369,9 @@ const OTHER_RUNNER_APIS: &[&str] = &[
     "uvu",
 ];
 
-fn discover_playwright_adapter(root: &Path) -> PlaywrightAdapter {
-    let mut candidates = Vec::new();
-    for directory in TEST_DIRECTORIES {
-        test_api_candidates(&root.join(directory), &mut candidates);
-    }
+/// The module the suite's Playwright tests take their test API from: of the
+/// `candidates` of all its files, the one that is imported most.
+fn playwright_adapter_of(mut candidates: Vec<TestApiCandidate>) -> PlaywrightAdapter {
     candidates.retain(|candidate| !OTHER_RUNNER_APIS.contains(&candidate.module.as_str()));
     let mut scores = HashMap::<String, usize>::new();
     for candidate in &candidates {
@@ -616,54 +687,6 @@ impl<'a> Visit<'a> for BuildOutputScanner<'_> {
     }
 }
 
-/// Whether tests consume compiled output directly or launch a package script
-/// that does. Either form requires the instrumented build before the runner.
-fn tests_require_build_output(root: &Path, manifest: &Value) -> bool {
-    fn visit(directory: &Path, build_output_scripts: &BTreeSet<String>) -> bool {
-        let Ok(entries) = read_directory(directory) else {
-            return false;
-        };
-        for entry in entries {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name == "node_modules" || name.starts_with('.') {
-                continue;
-            }
-            let path = entry.path();
-            // A link is not followed, and an entry whose type cannot be read is
-            // passed over as one.
-            let Some(file_type) = entry.file_type().ok().filter(|kind| !kind.is_symlink()) else {
-                continue;
-            };
-            if file_type.is_dir() && visit(&path, build_output_scripts) {
-                return true;
-            }
-            if file_type.is_file()
-                && source_file(&path)
-                && let Ok(source) = fs::read_to_string(&path)
-            {
-                let allocator = Allocator::default();
-                if let Some(program) = parse_program(&allocator, &path, &source) {
-                    let mut scanner = BuildOutputScanner {
-                        found: false,
-                        build_output_scripts,
-                    };
-                    scanner.visit_program(&program);
-                    if scanner.found {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    let build_output_scripts = build_output_scripts(manifest);
-    ["test", "tests", "spec", "specs", "e2e", "__tests__"]
-        .iter()
-        .any(|directory| visit(&root.join(directory), &build_output_scripts))
-}
-
 fn command_tokens(value: &str) -> Vec<String> {
     value
         .split_whitespace()
@@ -830,50 +853,9 @@ pub fn discover_coverage_project_of_any_size(
     command: &[String],
 ) -> Result<CoverageProject, ProjectDiscoveryError> {
     let manifest = package_json(root);
-    let configured_roots = crate::source_discovery::configured_source_roots(environment);
-    let DiscoveredSourceScope {
-        source_files,
-        source_roots,
-        scope,
-        limitations,
-    } = discover_source_scope(root, configured_roots.as_deref())?;
-    // The configuration the command names comes before any found by name: a
-    // root `playwright.config.ts` beside `--config e2e/playwright.config.ts`
-    // made the run load the root one, and run other tests than the command.
     let expanded = expanded_command(root, command);
-    let playwright_config = configured_path(root, environment, "SUPERCOV_PLAYWRIGHT_CONFIG")
-        .or_else(|| configured_by_command(root, &expanded, "playwright"))
-        .or_else(|| first_config(root, PLAYWRIGHT_CONFIGS))
-        .or_else(|| nested_playwright_configs(root).into_iter().next());
-    let vitest_config = configured_path(root, environment, "SUPERCOV_VITEST_CONFIG")
-        .or_else(|| configured_by_command(root, &expanded, "vitest"))
-        .or_else(|| first_config(root, VITEST_CONFIGS));
-    let jest_config = configured_path(root, environment, "SUPERCOV_JEST_CONFIG")
-        .or_else(|| configured_by_command(root, &expanded, "jest"))
-        .or_else(|| first_config(root, JEST_CONFIGS));
-    let discovered_playwright = discover_playwright_adapter(root);
-    let playwright_module = environment
-        .get("SUPERCOV_PLAYWRIGHT_MODULE")
-        .cloned()
-        .unwrap_or_else(|| discovered_playwright.module.clone());
-    let playwright_test_export = environment
-        .get("SUPERCOV_PLAYWRIGHT_TEST_EXPORT")
-        .cloned()
-        .unwrap_or_else(|| {
-            if playwright_module == discovered_playwright.module {
-                discovered_playwright.test_export.clone()
-            } else {
-                "test".into()
-            }
-        });
-    let expanded_test_command = expanded;
-    let tokens = command_tokens(&expanded_test_command);
-    let uses_jest =
-        jest_config.is_some() || has_tool(&tokens, "jest") || manifest.get("jest").is_some();
+    let tokens = command_tokens(&expanded);
     let script_tokens = reachable_script_tokens(&manifest, &tokens);
-    let browser_runner = ["playwright", "karma", "testem", "airtap", "zuul", "mochify"]
-        .iter()
-        .any(|tool| has_tool(&script_tokens, tool));
     let source_transforming_runner = has_tool(&tokens, "jest") || has_tool(&tokens, "vitest");
     let node_test = has_tool(&tokens, "node") && tokens.iter().any(|token| token == "--test");
     let typescript_test = tokens.iter().any(|token| {
@@ -884,12 +866,7 @@ pub fn discover_coverage_project_of_any_size(
     let owns_build = ["vite", "tsc", "webpack", "rollup", "next", "remix"]
         .iter()
         .any(|tool| has_tool(&tokens, tool));
-    // Reading the suite is the expensive half of this question, so it stays on
-    // the right of `&&`: a command that never executes source directly answers
-    // it without parsing a single test file.
-    let executes_source_directly = (source_transforming_runner
-        || (node_test && typescript_test && !owns_build))
-        && !tests_require_build_output(root, &manifest);
+    let runs_sources = source_transforming_runner || (node_test && typescript_test && !owns_build);
     // Supercov runs the command it is given and no build of its own. It used
     // to run the project's `build` script first whenever the tests might
     // need its output: twenty seconds nobody asked for before a suite that
@@ -907,7 +884,55 @@ pub fn discover_coverage_project_of_any_size(
             .iter()
             .all(|token| script_tokens.contains(token)))
         || script_tokens.iter().any(|token| names_a_build(token));
-    let unrun_build = if !build_script.is_empty() && !command_builds && !executes_source_directly {
+    let has_unrun_build = !build_script.is_empty() && !command_builds;
+    // Asked only where the answer decides: the suite is parsed for it.
+    let build_output_scripts =
+        (has_unrun_build && runs_sources).then(|| build_output_scripts(&manifest));
+    let configured_roots = crate::source_discovery::configured_source_roots(environment);
+    let (discovered, suite) = crate::threads::both(
+        || discover_source_scope(root, configured_roots.as_deref()),
+        || read_suite(root, build_output_scripts.as_ref()),
+    );
+    let DiscoveredSourceScope {
+        source_files,
+        source_roots,
+        scope,
+        limitations,
+    } = discovered?;
+    // The configuration the command names comes before any found by name: a
+    // root `playwright.config.ts` beside `--config e2e/playwright.config.ts`
+    // made the run load the root one, and run other tests than the command.
+    let playwright_config = configured_path(root, environment, "SUPERCOV_PLAYWRIGHT_CONFIG")
+        .or_else(|| configured_by_command(root, &expanded, "playwright"))
+        .or_else(|| first_config(root, PLAYWRIGHT_CONFIGS))
+        .or_else(|| nested_playwright_configs(root).into_iter().next());
+    let vitest_config = configured_path(root, environment, "SUPERCOV_VITEST_CONFIG")
+        .or_else(|| configured_by_command(root, &expanded, "vitest"))
+        .or_else(|| first_config(root, VITEST_CONFIGS));
+    let jest_config = configured_path(root, environment, "SUPERCOV_JEST_CONFIG")
+        .or_else(|| configured_by_command(root, &expanded, "jest"))
+        .or_else(|| first_config(root, JEST_CONFIGS));
+    let discovered_playwright = suite.playwright;
+    let playwright_module = environment
+        .get("SUPERCOV_PLAYWRIGHT_MODULE")
+        .cloned()
+        .unwrap_or_else(|| discovered_playwright.module.clone());
+    let playwright_test_export = environment
+        .get("SUPERCOV_PLAYWRIGHT_TEST_EXPORT")
+        .cloned()
+        .unwrap_or_else(|| {
+            if playwright_module == discovered_playwright.module {
+                discovered_playwright.test_export.clone()
+            } else {
+                "test".into()
+            }
+        });
+    let uses_jest =
+        jest_config.is_some() || has_tool(&tokens, "jest") || manifest.get("jest").is_some();
+    let browser_runner = ["playwright", "karma", "testem", "airtap", "zuul", "mochify"]
+        .iter()
+        .any(|tool| has_tool(&script_tokens, tool));
+    let unrun_build = if has_unrun_build && (!runs_sources || suite.needs_build_output) {
         vec![build_package_manager(command), "run".into(), "build".into()]
     } else {
         Vec::new()
@@ -956,9 +981,6 @@ mod tests {
         crate::test_directory::TestDirectory::adopt(root)
     }
 
-    /// A Playwright configuration is a source file named `playwright` then
-    /// plain characters then `.config.`, found under the test directories to
-    /// four levels, past hidden directories, `node_modules` and links.
     /// A file named as source the parser has no grammar for parses to
     /// nothing, and adds no test API.
     #[test]
@@ -967,9 +989,21 @@ mod tests {
         let allocator = Allocator::default();
         assert!(parse_program(&allocator, Path::new("t.mjsx"), "export const t = 1;\n").is_none());
         assert!(parse_program(&allocator, Path::new("t.mjs"), "export const t = 1;\n").is_some());
-        assert!(imported_test_apis(Path::new("t.mjsx"), "export const t = 1;\n").is_empty());
+        let imports = "import { test } from '@acme/kit';\nimport '../dist/index.js';\n";
+        for (file, module, needs) in [
+            ("t.mjsx", "@playwright/test", false),
+            ("t.mjs", "@acme/kit", true),
+        ] {
+            let root = project("grammar", &[(&format!("tests/{file}"), imports)]);
+            let suite = read_suite(&root, Some(&BTreeSet::new()));
+            assert_eq!(suite.playwright.module, module, "{file}");
+            assert_eq!(suite.needs_build_output, needs, "{file}");
+        }
     }
 
+    /// A Playwright configuration is a source file named `playwright` then
+    /// plain characters then `.config.`, found under the test directories to
+    /// four levels, past hidden directories, `node_modules` and links.
     #[test]
     fn nested_playwright_configurations_are_found_by_name_and_depth() {
         for (name, config) in [
@@ -1536,15 +1570,19 @@ mod tests {
     /// is not the project's own source.
     #[test]
     fn test_apis_are_scored_by_what_they_import_and_found_in_project_source() {
-        let candidates = imported_test_apis(
-            Path::new("a.spec.ts"),
+        let imported = |source: &str| {
+            let allocator = Allocator::default();
+            let program = parse_program(&allocator, Path::new("a.spec.ts"), source).unwrap();
+            imported_test_apis(&program)
+        };
+        let candidates = imported(
             "import { e2eTest, expect as check } from 'my-playwright-kit'\nimport { helper } from './helper'\n",
         );
         assert_eq!(candidates.len(), 1, "{candidates:?}");
         assert_eq!(candidates[0].module, "my-playwright-kit");
         assert_eq!(candidates[0].score, 8 + 10 + 5);
         assert_eq!(candidates[0].test_export, None);
-        assert!(imported_test_apis(Path::new("empty.spec.ts"), "").is_empty());
+        assert!(imported("").is_empty());
         let root = project(
             "apis",
             &[
@@ -1561,20 +1599,90 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("results"), root.join("linked")).unwrap();
         fs::create_dir(root.join("e2e/empty")).unwrap();
-        let mut found = Vec::new();
-        test_api_candidates(&root, &mut found);
-        assert_eq!(
-            found.iter().map(|c| c.module.as_str()).collect::<Vec<_>>(),
-            ["@acme/kit"]
-        );
-        test_api_candidates(&root.join("absent"), &mut found);
-        assert_eq!(found.len(), 1);
+        let mut files = Vec::new();
+        suite_files(&root, true, &mut files);
+        let found = files
+            .iter()
+            .flat_map(|file| read_suite_file(file, None).0)
+            .map(|candidate| candidate.module)
+            .collect::<Vec<_>>();
+        assert_eq!(found, ["@acme/kit"]);
+        let listed = files.len();
+        suite_files(&root.join("absent"), true, &mut files);
+        assert_eq!(files.len(), listed);
+    }
+
+    /// The suite's files are read at once and answer in the order they are
+    /// listed in: of two files that import the most used module by as many
+    /// names, the last one says what its `test` is called. The project's own
+    /// `__tests__` and a directory of results say nothing of the fixtures,
+    /// and what they start counts for the build all the same.
+    #[test]
+    fn a_suite_is_read_once_for_its_fixtures_and_for_the_build_it_needs() {
+        let mut files = (0..40)
+            .map(|n| {
+                (
+                    format!("tests/a{n:02}.spec.ts"),
+                    "import { firstTest as test } from '@acme/kit'",
+                )
+            })
+            .collect::<Vec<_>>();
+        files.push((
+            "tests/b.spec.ts".into(),
+            "import { lastTest as test } from '@acme/kit'",
+        ));
+        files.push((
+            "__tests__/deep/unit.ts".into(),
+            "import { test } from '@acme/unit'",
+        ));
+        for n in 0..60 {
+            files.push((
+                format!("__tests__/u{n:02}.ts"),
+                "import { test } from '@acme/unit'",
+            ));
+            files.push((
+                format!("tests/results/r{n:02}.ts"),
+                "import { test } from '@acme/old'",
+            ));
+        }
+        let listed = files
+            .iter()
+            .map(|(file, text)| (file.as_str(), *text))
+            .collect::<Vec<_>>();
+        let root = project("suite", &listed);
+        let suite = read_suite(&root, None);
+        assert_eq!(suite.playwright.module, "@acme/kit");
+        assert_eq!(suite.playwright.test_export, "lastTest");
+        assert_eq!(suite.playwright.exports, ["firstTest", "lastTest"]);
+        assert!(!suite.needs_build_output);
+        let scripts = BTreeSet::from(["start".to_owned()]);
+        for (file, text) in [
+            ("__tests__/u30.ts", "require('../dist/index.js')"),
+            ("__tests__/deep/unit.ts", "require('../../dist/index.js')"),
+            ("tests/results/r30.ts", "import('../../out/index.js')"),
+            ("tests/a10.spec.ts", "spawn('yarn', ['start'])"),
+            ("tests/a10.spec.ts", "import '../\\u0064ist/index.js'"),
+        ] {
+            assert!(
+                !read_suite(&root, Some(&scripts)).needs_build_output,
+                "{file}"
+            );
+            let before = fs::read_to_string(root.join(file)).unwrap();
+            fs::write(root.join(file), text).unwrap();
+            assert!(
+                read_suite(&root, Some(&scripts)).needs_build_output,
+                "{file}"
+            );
+            assert!(!read_suite(&root, None).needs_build_output, "{file}");
+            fs::write(root.join(file), before).unwrap();
+        }
     }
 
     /// The suite is read past everything that is not a test of its own --
     /// hidden folders, installed packages, links, files that are not text or
-    /// do not parse, and loads and launches by a name only known at run time
-    /// -- and a Jest started as `jest.cmd` still reads source directly.
+    /// do not parse, loads and launches by a name only known at run time, and
+    /// those of anything but a build's output or a script that runs it -- and
+    /// a Jest started as `jest.cmd` still reads source directly.
     #[test]
     fn a_suite_with_nothing_compiled_runs_source_directly_whatever_else_it_holds() {
         let root = project(
@@ -1582,7 +1690,7 @@ mod tests {
             &[
                 (
                     "package.json",
-                    r#"{"scripts":{"build":"tsc","test":"node_modules/.bin/jest.cmd"}}"#,
+                    r#"{"scripts":{"build":"tsc","start":"node dist/index.js","test":"node_modules/.bin/jest.cmd"}}"#,
                 ),
                 ("src/index.ts", "export const ready = true"),
                 ("test/.cache/old.test.js", "require('../dist/index.js')"),
@@ -1592,11 +1700,11 @@ mod tests {
                 ),
                 (
                     "test/dynamic.test.js",
-                    "const name = './x';\nrequire(name);\nimport(name);\nimport('./fixtures/y.js');\n",
+                    "const name = './x';\nrequire(name);\nimport(name);\nimport('./fixtures/y.js');\nimport('/dist/index.js');\n",
                 ),
                 (
                     "test/launch.test.js",
-                    "import { spawn } from 'node:child_process';\nconst program = 'npm';\nspawn(program, ['run', 'start']);\nspawn('node', ['dist/index.js']);\n",
+                    "import * as processes from 'node:child_process';\nconst { spawn } = processes;\nconst program = 'npm';\nspawn(program, ['run', 'start']);\nspawn('node', ['dist/index.js']);\nprocesses.spawn('npm', ['test']);\n(() => spawn)()('npm', ['start']);\n",
                 ),
                 ("test/broken.test.js", "const = ;\n"),
             ],

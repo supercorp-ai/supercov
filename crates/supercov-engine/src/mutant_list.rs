@@ -339,35 +339,49 @@ fn mutant_id(file: &str, mutant: &CandidateMutant) -> String {
     )
 }
 
+/// The mutants of the file at `path` as they are stored.
+pub(crate) fn stored(path: &str, mutants: Vec<CandidateMutant>) -> Vec<CandidateMutant> {
+    mutants
+        .into_iter()
+        .map(|mutant| {
+            let mut stored = crate::js_weak_mutation::abbreviated(&mutant).unwrap_or(mutant);
+            if stored.id == mutant_id(path, &stored) {
+                stored.id.clear();
+            }
+            for site in [&mut stored.compare, &mut stored.probe]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(local) = site
+                    .strip_prefix(path)
+                    .filter(|local| local.starts_with(':'))
+                {
+                    *site = local.to_owned();
+                }
+            }
+            stored
+        })
+        .collect()
+}
+
+/// `mutants.json` of a run that lists JavaScript's mutants alone: `files` is
+/// the members of its `files`, each file's mutants as they are [`stored`].
+pub(crate) fn javascript_list(mutant_set: Option<&str>, files: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "{{\"schemaVersion\":{MUTANTS_SCHEMA_VERSION},\"mutantSet\":{},\"files\":{{",
+        serde_json::json!(mutant_set)
+    );
+    [head.as_bytes(), files, b"}}"].concat()
+}
+
 impl From<MutantsFile> for StoredMutants {
     fn from(file: MutantsFile) -> Self {
         let files = file
             .files
             .into_iter()
             .map(|(path, mutants)| {
-                let stored = mutants
-                    .into_iter()
-                    .map(|mutant| {
-                        let mut stored =
-                            crate::js_weak_mutation::abbreviated(&mutant).unwrap_or(mutant);
-                        if stored.id == mutant_id(&path, &stored) {
-                            stored.id.clear();
-                        }
-                        for site in [&mut stored.compare, &mut stored.probe]
-                            .into_iter()
-                            .flatten()
-                        {
-                            if let Some(local) = site
-                                .strip_prefix(path.as_str())
-                                .filter(|local| local.starts_with(':'))
-                            {
-                                *site = local.to_owned();
-                            }
-                        }
-                        stored
-                    })
-                    .collect();
-                (path, stored)
+                let mutants = stored(&path, mutants);
+                (path, mutants)
             })
             .collect();
         Self {
@@ -707,6 +721,41 @@ mod tests {
             set,
             BTreeMap::from([(file.to_owned(), vec![mutant(file)])]),
         )
+    }
+
+    /// A JavaScript run puts its list together from what it kept of each
+    /// file: byte for byte what the whole list is stored as.
+    #[test]
+    fn a_javascript_run_s_list_is_the_one_stored_whole() {
+        let files = ["src/a.js", "src/b \"quoted\".ts"];
+        let listed = MutantsFile::listed(
+            JAVASCRIPT,
+            "stryker-js@10.1.1",
+            files
+                .iter()
+                .map(|file| ((*file).to_owned(), vec![mutant(file), mutant(file)]))
+                .collect(),
+        );
+        let kept = files
+            .iter()
+            .map(|file| {
+                let mutants = stored(file, vec![mutant(file), mutant(file)]);
+                format!(
+                    "{}:{}",
+                    serde_json::to_string(file).unwrap(),
+                    serde_json::to_string(&mutants).unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            javascript_list(listed.mutant_set.as_deref(), kept.as_bytes()),
+            serde_json::to_vec(&listed).unwrap()
+        );
+        assert_eq!(
+            javascript_list(None, b""),
+            serde_json::to_vec(&MutantsFile::unlisted()).unwrap()
+        );
     }
 
     /// A JavaScript list is stored as every list was before languages: no

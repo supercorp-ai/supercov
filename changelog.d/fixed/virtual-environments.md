@@ -1,0 +1,1 @@
+- JavaScript: the scripts in a Python virtual environment inside the project are not measured as the project's own.

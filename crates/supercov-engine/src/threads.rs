@@ -126,6 +126,9 @@ pub fn run_workers(workers: usize, work: impl Fn() + Sync) {
 /// What `beside` and `work` return, `beside` on a thread of its own: two
 /// programs started together take the longer one's time.
 pub fn both<A: Send, B>(beside: impl FnOnce() -> A + Send, work: impl FnOnce() -> B) -> (A, B) {
+    if crate::fault::in_turn() {
+        return (beside(), work());
+    }
     std::thread::scope(|scope| {
         let beside = spawn_scoped(scope, beside);
         let worked = work();
@@ -196,7 +199,7 @@ pub(crate) fn parallel_map_up_to<'a, T: Sync, R: Send>(
         .map_or(1, std::num::NonZeroUsize::get)
         .min(items.len())
         .min(limit);
-    if threads <= 1 || crate::fault::on_this_thread() {
+    if threads <= 1 || crate::fault::in_turn() {
         return items.iter().map(work).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -222,6 +225,57 @@ pub(crate) fn parallel_map_up_to<'a, T: Sync, R: Send>(
     });
     done.sort_unstable_by_key(|(index, _)| *index);
     done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// `work` of each of `items` on the machine's cores, each result handed to
+/// `take` in the items' order once those before it are; the first one `take`
+/// refuses ends it. A worker's panic is raised again here.
+pub(crate) fn parallel_in_order<'a, T: Sync, R: Send, E>(
+    items: &'a [T],
+    work: impl Fn(&'a T) -> R + Sync,
+    mut take: impl FnMut(R) -> Result<(), E>,
+) -> Result<(), E> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(items.len());
+    if threads <= 1 || crate::fault::in_turn() {
+        return items.iter().map(work).try_for_each(take);
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let (done, results) = std::sync::mpsc::channel();
+        let workers = (0..threads)
+            .map(|_| {
+                let (done, next, work) = (done.clone(), &next, &work);
+                spawn_scoped(scope, move || {
+                    std::iter::repeat_with(|| {
+                        next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    })
+                    .map_while(|index| Some((index, items.get(index)?)))
+                    .map(|(index, item)| done.send((index, work(item))))
+                    .take_while(Result::is_ok)
+                    .for_each(drop);
+                })
+            })
+            .collect::<Vec<_>>();
+        drop(done);
+        let mut early = std::collections::BTreeMap::new();
+        let mut due = 0;
+        let taken = results.into_iter().try_for_each(|(index, result)| {
+            early.insert(index, result);
+            while let Some(result) = early.remove(&due) {
+                take(result)?;
+                due += 1;
+            }
+            Ok(())
+        });
+        // Those still at work, where one was refused, stop at their next
+        // result: nobody takes it any more.
+        workers
+            .into_iter()
+            .for_each(|worker| worker.join().unwrap_or_else(rethrow));
+        taken
+    })
 }
 
 #[cfg(test)]
@@ -269,6 +323,71 @@ mod tests {
         assert!(format!("{held:?}").starts_with("Thread("));
         drop(held);
         drop(release);
+    }
+
+    /// With a fault set, what threads would share is done in turn, on this
+    /// one: the fault's Nth call is then the same one each time.
+    #[test]
+    fn a_fault_set_makes_threads_work_in_turn() {
+        let here = || std::thread::current().id();
+        let apart = super::both(here, here);
+        assert!(apart.0 != apart.1 && apart.1 == here());
+        let items = [(); 200];
+        let threads = |_: &()| here();
+        crate::fault::during("elsewhere", || {
+            assert_eq!(super::both(here, here), (here(), here()));
+            assert_eq!(super::parallel_map(&items, threads), [here(); 200]);
+        });
+    }
+
+    /// Results come in the items' order whichever is done first, from other
+    /// threads unless there is one item or a fault is set, and no more of
+    /// them once one is refused.
+    #[test]
+    fn results_are_taken_in_order_until_one_is_refused() {
+        let here = std::thread::current().id();
+        let items = (0..200).collect::<Vec<u64>>();
+        let in_order = |items: &[u64], refused: u64| {
+            let mut taken = Vec::new();
+            let ended = super::parallel_in_order(
+                items,
+                |item| {
+                    // The first of each few is the last one done.
+                    std::thread::sleep(std::time::Duration::from_micros(
+                        300 * u64::from(item % 4 == 0),
+                    ));
+                    (*item, std::thread::current().id())
+                },
+                |(item, thread)| {
+                    taken.push((item, thread == here));
+                    if item == refused { Err(item) } else { Ok(()) }
+                },
+            );
+            (ended, taken)
+        };
+        let (ended, taken) = in_order(&items, u64::MAX);
+        assert_eq!(ended, Ok(()));
+        assert_eq!(
+            taken,
+            items.iter().map(|item| (*item, false)).collect::<Vec<_>>()
+        );
+        let (ended, taken) = in_order(&items, 9);
+        assert_eq!((ended, taken.len()), (Err(9), 10));
+        assert_eq!(in_order(&items[..1], u64::MAX), (Ok(()), vec![(0, true)]));
+        crate::fault::during("elsewhere", || {
+            let (ended, taken) = in_order(&items, 9);
+            assert_eq!((ended, taken.len()), (Err(9), 10));
+            assert!(taken.iter().all(|(_, on_this_one)| *on_this_one));
+        });
+        // A result that never comes is no result left out.
+        let lost = std::panic::catch_unwind(|| {
+            super::parallel_in_order(
+                &items,
+                |item| assert_ne!(*item, 40, "lost"),
+                |()| Ok::<_, ()>(()),
+            )
+        });
+        assert!(lost.is_err());
     }
 
     #[test]

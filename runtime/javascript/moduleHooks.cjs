@@ -24,9 +24,7 @@ const LOAD_HOOK = typeof registerHooks === "function" &&
 // Supercov's own files, as an ES module names them.
 const OWN_FILES = pathToFileURL(__dirname + sep).href;
 const RUNTIME = `${OWN_FILES}runtime.mjs`;
-const GENERATED_TARGET = "__SUPERCOV_PLAYWRIGHT_MODULE__";
-const TARGET = process.env.SUPERCOV_PLAYWRIGHT_MODULE ??
-    (GENERATED_TARGET.startsWith("__") ? "@playwright/test" : GENERATED_TARGET);
+const TARGET = process.env.SUPERCOV_PLAYWRIGHT_MODULE ?? "@playwright/test";
 const REPLACEMENT = process.env.SUPERCOV_PLAYWRIGHT_WRAPPER ??
     "./.supercov/node_modules/playwright.mjs";
 const PROJECT_ROOT = process.env.SUPERCOV_PROJECT_ROOT;

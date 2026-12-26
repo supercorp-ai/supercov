@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Write as _,
     path::Path,
 };
 pub type Files = BTreeMap<String, String>;
@@ -181,6 +182,29 @@ impl Inputs {
     pub fn manifest_beside_tests(self, root: &Path) -> crate::threads::Thread<InputManifest> {
         let root = root.to_owned();
         crate::threads::spawn(move || self.manifest_kept(&root))
+    }
+
+    /// [`Inputs::manifest_beside_tests`] for a JavaScript run, which keeps
+    /// its sources too ([`Inputs::packed_sources`]).
+    pub(crate) fn kept_beside_tests(
+        self: &std::sync::Arc<Self>,
+        root: &Path,
+    ) -> crate::threads::Thread<(InputManifest, Vec<u8>)> {
+        let (inputs, root) = (std::sync::Arc::clone(self), root.to_owned());
+        crate::threads::spawn(move || (inputs.manifest_kept(&root), inputs.packed_sources()))
+    }
+
+    /// The sources as a JavaScript run keeps them (`RUN_SOURCES_FILE`). A
+    /// column is placed in its line's text, so the record of what each test
+    /// ran is made from them, and by the run's first query the project's own
+    /// may have changed.
+    pub(crate) fn packed_sources(&self) -> Vec<u8> {
+        let files = serde_json::to_vec(&self.files).expect("plain data serializes");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(&files)
+            .and_then(|()| encoder.finish())
+            .expect("writing to memory")
     }
 }
 impl InputManifest {
@@ -592,16 +616,17 @@ fn statement_exclusions_in(
         .transpose()?
         .unwrap_or_default())
 }
-/// Write the run's manifest cache, and a JavaScript run's sources, into the
-/// unpublished run directory; the lifecycle publishes them with the run in
-/// one rename. What each test ran is recorded by the first query that asks
-/// (`executions_of`). Merged runs and archives without a manifest have
+/// Write the run's manifest cache, and the sources a JavaScript run keeps,
+/// into the unpublished run directory; the lifecycle publishes them with the
+/// run in one rename. What each test ran is recorded by the first query that
+/// asks (`executions_of`). Merged runs and archives without a manifest have
 /// neither.
 pub(crate) fn prepare_publication_with(
     root: &Path,
     directory: &Path,
     metadata: &RunMetadata,
     archived: Option<RunManifest>,
+    packed_sources: Option<Vec<u8>>,
 ) -> Result<(), String> {
     if metadata.merged == Some(true) {
         return Ok(());
@@ -621,14 +646,14 @@ pub(crate) fn prepare_publication_with(
             None => return Ok(()),
         },
     };
-    // A JavaScript column is placed in its line's text, so the record of what
-    // each test ran is made from the sources as they are now, kept with the
-    // run: by its first query they may have changed. Sources that already
-    // differ from the run's leave the record out, as they always did.
-    if input.manifest.language == "javascript"
-        && let Ok(current) = crate::source_capture::current_sources(root, &input.manifest)
+    // Sources that changed while the tests ran may have been measured as
+    // either: they are not kept, and the run has no record of what each test
+    // ran.
+    if let Some(packed) = packed_sources
+        && crate::source_capture::current_sources(root, &input.manifest).is_ok()
     {
-        write_gzipped_json(&run, RUN_SOURCES_FILE, &current.files)?;
+        // fault-site: source-manifest.write-packed-sources
+        fs::write(run.directory.join(RUN_SOURCES_FILE), packed).map_err(|e| e.to_string())?;
     }
     // A cache, so not synced: a run that cannot write it, or whose machine
     // stopped before it reached the disk, is read from its archive instead.
@@ -641,14 +666,6 @@ pub(crate) fn prepare_publication_with(
     // fault-site: source-manifest.write-json
     let _ = fs::write(run.directory.join(MANIFEST_CACHE_FILE), cache);
     Ok(())
-}
-
-fn write_gzipped_json(run: &StoredRun, name: &str, value: &impl Serialize) -> Result<(), String> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    serde_json::to_writer(&mut encoder, value).expect("plain data serializes");
-    let compressed = encoder.finish().expect("writing to memory");
-    // fault-site: source-manifest.write-gzipped-json
-    fs::write(run.directory.join(name), compressed).map_err(|e| e.to_string())
 }
 
 fn read_gzipped_json<T: serde::de::DeserializeOwned>(run: &StoredRun, name: &str) -> Option<T> {
@@ -2262,7 +2279,7 @@ mod tests {
         directory: &Path,
         metadata: &RunMetadata,
     ) -> Result<(), String> {
-        prepare_publication_with(root, directory, metadata, None)
+        prepare_publication_with(root, directory, metadata, None, None)
     }
 
     fn recorded(run: &StoredRun) -> Executions {
@@ -3900,9 +3917,17 @@ mod tests {
             );
             let metadata: RunMetadata =
                 serde_json::from_slice(&fs::read(directory.join("run.json")).unwrap()).unwrap();
-            prepare_publication(&project.root, &directory, &metadata).unwrap();
+            let packed = Some(inputs.packed_sources());
+            prepare_publication_with(&project.root, &directory, &metadata, None, packed).unwrap();
             project.stored(id)
         };
+        // A source changed while the tests ran, so none is kept, and there is
+        // no record of what each test ran.
+        project.write("src/app.js", &format!("{APP}// Later.\n"));
+        let changed = publish("changed");
+        assert!(!changed.directory.join(RUN_SOURCES_FILE).exists());
+        assert_eq!(executions_of(&changed), None);
+        project.write("src/app.js", APP);
         let run = publish("added");
         let other = publish("other");
         // The test ran code in the app; another ran code elsewhere only.
