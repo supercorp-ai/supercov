@@ -1117,10 +1117,12 @@ impl<'s> Collector<'s> {
                 let number = self.number();
                 let hit = self.hit(function, number);
                 match &node.body {
-                    IfBody::Statement(_) => {
+                    IfBody::Statement(body) => {
                         // Its last body is there, braces and all, and so is
                         // the `;` that body's own statement may need.
-                        let whole = (range(node).0, self.end_of_if(node));
+                        let last = body.else_if_clauses.last();
+                        let last = last.map_or(body.statement, |clause| clause.statement);
+                        let whole = (range(node).0, self.end_of(last).0);
                         self.enclose(whole, Vec::new(), vec![text("else{"), hit, text(";}")]);
                     }
                     IfBody::ColonDelimited(body) => self.insert(
@@ -1141,17 +1143,6 @@ impl<'s> Collector<'s> {
             let kind = if place == 0 { "if" } else { "elseif" };
             self.condition(part.at, kind, part.condition, [held, failed], function);
         }
-    }
-
-    fn end_of_if(&self, node: &If) -> usize {
-        let IfBody::Statement(body) = &node.body else {
-            unreachable!("an `if` with an `endif` ends there");
-        };
-        let last = body
-            .else_if_clauses
-            .last()
-            .map_or(body.statement, |clause| clause.statement);
-        self.end_of(last).0
     }
 
     fn while_loop(&mut self, node: &While, function: usize) {
@@ -1618,7 +1609,6 @@ impl<'s> Collector<'s> {
         while let Some(node) = nodes.pop() {
             match node {
                 Node::Closure(closure) => self.closure(closure),
-                Node::ArrowFunction(arrow) => self.arrow_function(arrow),
                 other => other.visit_children(|child| nodes.push(child)),
             }
         }
@@ -2266,9 +2256,7 @@ impl<'s> Collector<'s> {
 /// How many loops a `break` or `continue` leaves.
 fn level(level: Option<&Expression>) -> usize {
     match level.map(unparenthesized) {
-        Some(Expression::Literal(Literal::Integer(integer))) => {
-            integer.value.unwrap_or(1).max(1) as usize
-        }
+        Some(Expression::Literal(Literal::Integer(integer))) => integer.value.unwrap_or(1) as usize,
         _ => 1,
     }
 }
@@ -2459,6 +2447,1257 @@ impl Header {
         };
         for part in [before, runtime, after] {
             written.extend_from_slice(part.as_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_measuring(source: &str, branches: bool) -> PhpFileObligations {
+        build_php_obligations_for("a.php", source.as_bytes(), branches).unwrap()
+    }
+
+    fn read(source: &str) -> PhpFileObligations {
+        read_measuring(source, true)
+    }
+
+    /// Checks what each source is copied as, in which `R;` loads the runtime
+    /// and `S` is its class.
+    fn copied(branches: bool, cases: &[(&str, &str)]) {
+        for (source, expected) in cases {
+            let copy = read_measuring(source, branches).render(source.as_bytes(), "R;", 0, 0);
+            let copy = String::from_utf8(copy).unwrap();
+            assert_eq!(copy.replace("\\PHPUnit_Supercov::", "S::"), *expected);
+        }
+    }
+
+    /// A statement writes its number as it begins, and a function's first one
+    /// says too that the function was entered. A body with more than one to write
+    /// takes a reference to the array.
+    #[test]
+    fn a_statement_writes_its_number_and_a_function_its_first_statements() {
+        copied(
+            true,
+            &[
+                ("<?php f();", "<?php R; S::$h[1]=1;f();"),
+                (
+                    "<?php function f() { }",
+                    "<?php R; function f() {S::$h[1]=1; }",
+                ),
+                (
+                    "<?php function f() { g(); }",
+                    "<?php R; function f() { S::$h[1]=1;g(); }",
+                ),
+                (
+                    "<?php function f() { g(); h(); }",
+                    "<?php R; function f() {$__s=&S::$h; $__s[1]=1;g(); $__s[2]=1;h(); }",
+                ),
+                (
+                    "<?php function f() { static $a = 1, $b; global $c; unset($a, $b[$c ?: 0]); echo $a, $b; }",
+                    "<?php R; function f() {$__s=&S::$h; $__s[1]=1;static $a = 1, $b; $__s[2]=1;global $c; $__s[3]=1;unset($a, $b[ S::t($c,4) ?: (($__s[5]=1)?(0):0)]); $__s[6]=1;echo $a, $b; }",
+                ),
+                (
+                    "<?php const A = 1, B = 2; echo A;",
+                    "<?php R; S::$h[1]=1;const A = 1, B = 2; S::$h[2]=1;echo A;",
+                ),
+                (
+                    "<?php goto a; a: f();",
+                    "<?php R; S::$h[1]=1;goto a; a: S::$h[2]=1;f();",
+                ),
+                (
+                    "<?php $f = function ($a) use ($b) { return $a; };",
+                    "<?php R; S::$h[1]=1;$f = function ($a) use ($b) { S::$h[2]=1;return $a; };",
+                ),
+                (
+                    "<?php $f = fn($a) => $a ?: 1;",
+                    "<?php R; S::$h[1]=1;$f = fn($a) => ((S::$h[2]=1)?( S::t($a,3) ?: ((S::$h[4]=1)?(1):0)):0);",
+                ),
+                (
+                    "<?php $f = static fn() => fn() => 1;",
+                    "<?php R; S::$h[1]=1;$f = static fn() => ((S::$h[2]=1)?(fn() => ((S::$h[3]=1)?(1):0)):0);",
+                ),
+                (
+                    "<?php $f = fn&(array &$a) => $a;",
+                    "<?php R; S::$h[1]=1;$f = fn&(array &$a) => $a;",
+                ),
+                ("<?php ; ?>", "<?php ; ?>"),
+            ],
+        );
+    }
+
+    /// Methods are functions, and so are the hooks of a property, wherever it is
+    /// declared.
+    #[test]
+    fn methods_and_property_hooks_are_functions() {
+        copied(
+            true,
+            &[
+                (
+                    "<?php abstract class A { const B = 1; use T; public $c = [1 => 2]; function d() { return 1; } abstract function e(); }",
+                    "<?php R; abstract class A { const B = 1; use T; public $c = [1 => 2]; function d() { S::$h[1]=1;return 1; } abstract function e(); }",
+                ),
+                (
+                    "<?php class A { public $b { get => 1; set($v) { f(); } } }",
+                    "<?php R; class A { public $b { get => ((S::$h[1]=1)?(1):0); set($v) { S::$h[2]=1;f(); } } }",
+                ),
+                (
+                    "<?php class A { public $b { &get => $this->c; } }",
+                    "<?php class A { public $b { &get => $this->c; } }",
+                ),
+                (
+                    "<?php class A { public $b { &get { return $this->c; } } }",
+                    "<?php R; class A { public $b { &get { S::$h[1]=1;return $this->c; } } }",
+                ),
+                (
+                    "<?php class A { function __construct(public $b = 1 { get => $this->b; }) { } }",
+                    "<?php R; class A { function __construct(public $b = 1 { get => ((S::$h[1]=1)?($this->b):0); }) {S::$h[2]=1; } }",
+                ),
+                (
+                    "<?php interface I { public $a { get; } function b(); }",
+                    "<?php interface I { public $a { get; } function b(); }",
+                ),
+                (
+                    "<?php trait T { function a() { b(); } } enum E: int { case A = 1; function b() { c(); } }",
+                    "<?php R; trait T { function a() { S::$h[1]=1;b(); } } enum E: int { case A = 1; function b() { S::$h[2]=1;c(); } }",
+                ),
+                (
+                    "<?php $x = new class($a ?: 1) { function b() { c(); } };",
+                    "<?php R; S::$h[1]=1;$x = new class( S::t($a,3) ?: ((S::$h[4]=1)?(1):0)) { function b() { S::$h[2]=1;c(); } };",
+                ),
+                (
+                    "<?php $x = new class { };",
+                    "<?php R; S::$h[1]=1;$x = new class { };",
+                ),
+            ],
+        );
+    }
+
+    /// PHP 8.5 takes a closure where it works out a value before any code runs,
+    /// and that is all there is to observe in one.
+    #[test]
+    fn closures_in_constants_and_attributes_are_functions() {
+        copied(
+            true,
+            &[
+                (
+                    "<?php const A = [static function () { return 1; }]; function f() { static $a = static function () { }; }",
+                    "<?php R; S::$h[1]=1;const A = [static function () { S::$h[2]=1;return 1; }]; function f() { S::$h[3]=1;static $a = static function () {S::$h[4]=1; }; }",
+                ),
+                (
+                    "<?php #[A(static function () { })] class B { #[C(static function () { })] const D = 1; #[E(static function () { })] public $f = 1; }",
+                    "<?php R; #[A(static function () {S::$h[1]=1; })] class B { #[C(static function () {S::$h[2]=1; })] const D = 1; #[E(static function () {S::$h[3]=1; })] public $f = 1; }",
+                ),
+                (
+                    "<?php #[A(static function () { })] interface B { } #[A(static function () { })] trait C { } #[A(static function () { })] enum D { }",
+                    "<?php R; #[A(static function () {S::$h[1]=1; })] interface B { } #[A(static function () {S::$h[2]=1; })] trait C { } #[A(static function () {S::$h[3]=1; })] enum D { }",
+                ),
+                (
+                    "<?php #[A(static function () { })] function b() { }",
+                    "<?php R; #[A(static function () {S::$h[1]=1; })] function b() {S::$h[2]=1; }",
+                ),
+                (
+                    "<?php $x = #[A(static function () { })] function () { }; $y = #[A(static function () { })] fn() => 3;",
+                    "<?php R; S::$h[1]=1;$x = #[A(static function () {S::$h[2]=1; })] function () {S::$h[3]=1; }; S::$h[4]=1;$y = #[A(static function () {S::$h[5]=1; })] fn() => ((S::$h[6]=1)?(3):0);",
+                ),
+                (
+                    "<?php $z = new #[A(static function () { })] class { };",
+                    "<?php R; S::$h[1]=1;$z = new #[A(static function () {S::$h[2]=1; })] class { };",
+                ),
+                (
+                    "<?php class A { #[B(static function () { })] public $c { #[D(static function () { })] get => 3; #[D(static function () { })] set(#[E(static function () { })] $v) { } } }",
+                    "<?php R; class A { #[B(static function () {S::$h[1]=1; })] public $c { #[D(static function () {S::$h[2]=1; })] get => ((S::$h[3]=1)?(3):0); #[D(static function () {S::$h[4]=1; })] set(#[E(static function () {S::$h[5]=1; })] $v) {S::$h[6]=1; } } }",
+                ),
+                (
+                    "<?php class A { #[B(static function () { })] function c(#[D(static function () { })] $e = static function () { return 1; }) { } }",
+                    "<?php R; class A { #[B(static function () {S::$h[1]=1; })] function c(#[D(static function () {S::$h[2]=1; })] $e = static function () { S::$h[3]=1;return 1; }) {S::$h[4]=1; } }",
+                ),
+            ],
+        );
+    }
+
+    /// What an `if` runs says that its condition held, and the `else`, or what
+    /// follows a body that leaves, that it did not. One is added where neither
+    /// says so.
+    #[test]
+    fn an_if_reads_its_outcomes_from_what_runs_next() {
+        copied(
+            true,
+            &[
+                (
+                    "<?php if ($a) { f(); }",
+                    "<?php R; S::$h[1]=1;if ($a) { S::$h[2]=1;f(); }else{S::$h[3]=1;}",
+                ),
+                (
+                    "<?php if ($a) f(); g();",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;f();}else{S::$h[3]=1;} S::$h[4]=1;g();",
+                ),
+                (
+                    "<?php if ($a) { } g();",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1; }else{S::$h[3]=1;} S::$h[4]=1;g();",
+                ),
+                (
+                    "<?php if ($a) { return 1; } g();",
+                    "<?php R; S::$h[1]=1;if ($a) { S::$h[2]=1;return 1; } S::$h[3]=1;g();",
+                ),
+                (
+                    "<?php if ($a) { exit; } g();",
+                    "<?php R; S::$h[1]=1;if ($a) { S::$h[2]=1;exit; } S::$h[3]=1;g();",
+                ),
+                (
+                    "<?php if ($a) { (throw $e); } elseif ($b) { die(); } g();",
+                    "<?php R; S::$h[1]=1;if ($a) { S::$h[2]=1;(throw $e); } elseif (((S::$h[3]=1)&&($b))) { S::$h[4]=1;die(); } S::$h[5]=1;g();",
+                ),
+                (
+                    "<?php if ($a) { return 1; } elseif ($b) { h(); } g();",
+                    "<?php R; S::$h[1]=1;if ($a) { S::$h[2]=1;return 1; } elseif (((S::$h[3]=1)&&($b))) { S::$h[4]=1;h(); }else{S::$h[5]=1;} S::$h[6]=1;g();",
+                ),
+                (
+                    "<?php while (1) { if ($a) { { { break; } } } g(); }",
+                    "<?php R; S::$h[1]=1;while (1) { S::$h[2]=1;if ($a) {S::$h[3]=1; { { S::$h[4]=1;break; } } } S::$h[5]=1;g(); }",
+                ),
+                (
+                    "<?php if ($a) { goto x; } x: g();",
+                    "<?php R; S::$h[1]=1;if ($a) { S::$h[2]=1;goto x; }else{S::$h[3]=1;} x: S::$h[4]=1;g();",
+                ),
+                (
+                    "<?php if ($a) { ; f(); } else { }",
+                    "<?php R; S::$h[1]=1;if ($a) { ; S::$h[2]=1;f(); } else {S::$h[3]=1; }",
+                ),
+                (
+                    "<?php if ($a) ; else ;",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;;} else {S::$h[3]=1;;}",
+                ),
+                (
+                    "<?php if ($a) f(); elseif ($b) g(); else h();",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;f();} elseif (((S::$h[3]=1)&&($b))) {S::$h[4]=1;g();} else {S::$h[5]=1;h();}",
+                ),
+                (
+                    "<?php if ($a) f(); else if ($b) g();",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;f();} else {S::$h[3]=1;if ($b) {S::$h[4]=1;g();}else{S::$h[5]=1;}}",
+                ),
+                (
+                    "<?php while (1) { if ($a) break; elseif ($c) continue; else global $d; }",
+                    "<?php R; S::$h[1]=1;while (1) { S::$h[2]=1;if ($a) {S::$h[3]=1;break;} elseif (((S::$h[4]=1)&&($c))) {S::$h[5]=1;continue;} else {S::$h[6]=1;global $d;} }",
+                ),
+                (
+                    "<?php if ($a): f(); elseif ($b): g(); else: h(); endif;",
+                    "<?php R; S::$h[1]=1;if ($a): S::$h[2]=1;f(); elseif (((S::$h[3]=1)&&($b))): S::$h[4]=1;g(); else: S::$h[5]=1;h(); endif;",
+                ),
+                (
+                    "<?php if ($a): f(); endif; g();",
+                    "<?php R; S::$h[1]=1;if ($a): S::$h[2]=1;f(); else:S::$h[3]=1;endif; S::$h[4]=1;g();",
+                ),
+                (
+                    "<?php if ($a): return 1; endif; g();",
+                    "<?php R; S::$h[1]=1;if ($a): S::$h[2]=1;return 1; endif; S::$h[3]=1;g();",
+                ),
+                (
+                    "<?php if (true) { f(); } elseif (false) { g(); }",
+                    "<?php R; S::$h[1]=1;if (true) { S::$h[2]=1;f(); } elseif (false) { S::$h[3]=1;g(); }",
+                ),
+                (
+                    "<?php if (1): f(); endif;",
+                    "<?php R; S::$h[1]=1;if (1): S::$h[2]=1;f(); endif;",
+                ),
+                (
+                    "<?php if (!$a) { f(); }",
+                    "<?php R; S::$h[1]=1;if (!$a) { S::$h[2]=1;f(); }else{S::$h[3]=1;}",
+                ),
+                (
+                    "<?php if (!($a || !$b)) { f(); }",
+                    "<?php R; S::$h[1]=1;if (!((($a)&&(S::$h[3]=1)) || !(($b)?(S::$h[4]=1):!(S::$h[5]=1)))) { S::$h[2]=1;f(); }",
+                ),
+                (
+                    "<?php if ($a && $b) { f(); } else { g(); }",
+                    "<?php R; S::$h[1]=1;if ((($a)||!(S::$h[4]=1)) && (($b)?(S::$h[5]=1):!(S::$h[6]=1))) { S::$h[2]=1;f(); } else { S::$h[3]=1;g(); }",
+                ),
+                (
+                    "<?php if ($a && $b) { f(); } elseif ($c) { g(); }",
+                    "<?php R; S::$h[1]=1;if ((($a)||!(S::$h[3]=1)) && (($b)?(S::$h[4]=1):!(S::$h[5]=1))) { S::$h[2]=1;f(); } elseif ($c) { S::$h[6]=1;g(); }else{S::$h[7]=1;}",
+                ),
+            ],
+        );
+    }
+
+    /// A loop's body says that its condition held. A `foreach` has no
+    /// condition: a local the body sets says whether it ran.
+    #[test]
+    fn a_loop_says_whether_it_ran() {
+        copied(
+            true,
+            &[
+                (
+                    "<?php while ($a) { f(); }",
+                    "<?php R; S::$h[1]=1;while ((($a)||!(S::$h[3]=1))) { S::$h[2]=1;f(); }",
+                ),
+                (
+                    "<?php while ($a) f();",
+                    "<?php R; S::$h[1]=1;while ((($a)||!(S::$h[3]=1))) {S::$h[2]=1;f();}",
+                ),
+                (
+                    "<?php while ($a): f(); endwhile;",
+                    "<?php R; S::$h[1]=1;while ((($a)||!(S::$h[3]=1))): S::$h[2]=1;f(); endwhile;",
+                ),
+                (
+                    "<?php while (true) { if ($a) break; if ($b) continue; }",
+                    "<?php R; S::$h[1]=1;while (true) { S::$h[2]=1;if ($a) {S::$h[3]=1;break;} S::$h[4]=1;if ($b) {S::$h[5]=1;continue;}else{S::$h[6]=1;} }",
+                ),
+                (
+                    "<?php while ($a);",
+                    "<?php R; S::$h[1]=1;while ((($a)||!(S::$h[3]=1))){S::$h[2]=1;;}",
+                ),
+                (
+                    "<?php while ($a) { while ($b) { } }",
+                    "<?php R; S::$h[1]=1;while ((($a)||!(S::$h[5]=1))) { S::$h[2]=1;while ((($b)||!(S::$h[4]=1))) {S::$h[3]=1; } }",
+                ),
+                (
+                    "<?php while (0) { } do { } while (false);",
+                    "<?php R; S::$h[1]=1;while (0) { } S::$h[2]=1;do { } while (false);",
+                ),
+                (
+                    "<?php do f(); while ($a);",
+                    "<?php R; S::$h[1]=1;do {S::$h[2]=1;f();} while ((($a)?(S::$h[3]=1):!(S::$h[4]=1)));",
+                ),
+                (
+                    "<?php do { f(); } while ($a || $b);",
+                    "<?php R; S::$h[1]=1;do { S::$h[2]=1;f(); } while ((($a)&&(S::$h[3]=1)) || (($b)?(S::$h[4]=1):!(S::$h[5]=1)));",
+                ),
+                (
+                    "<?php for ($i = 0, $j = 1; $j, $i < 3; $i++) { f(); }",
+                    "<?php R; S::$h[1]=1;for ($i = 0, $j = 1; $j, (($i < 3)||!(S::$h[3]=1)); $i++) { S::$h[2]=1;f(); }",
+                ),
+                (
+                    "<?php for (;;) { break; }",
+                    "<?php R; S::$h[1]=1;for (;;) { S::$h[2]=1;break; }",
+                ),
+                (
+                    "<?php for ($i = 0; $i < 3; $i++): f(); endfor;",
+                    "<?php R; S::$h[1]=1;for ($i = 0; (($i < 3)||!(S::$h[3]=1)); $i++): S::$h[2]=1;f(); endfor;",
+                ),
+                (
+                    "<?php foreach ($a as $v) { f(); }",
+                    "<?php R; S::$h[1]=1;$__s2=0;foreach ($a as $v) {$__s2=1; S::$h[3]=1;f(); }if(!$__s2)S::$h[2]=1;unset($__s2);",
+                ),
+                (
+                    "<?php foreach ($a as $k => $v): f(); endforeach;",
+                    "<?php R; S::$h[1]=1;$__s2=0;foreach ($a as $k => $v):$__s2=1; S::$h[3]=1;f(); endforeach;if(!$__s2)S::$h[2]=1;unset($__s2);",
+                ),
+                (
+                    "<?php function f($a) { foreach ($a as $v) g($v); }",
+                    "<?php R; function f($a) {$__s=&S::$h; $__s[1]=1;$__s2=0;foreach ($a as $v) {$__s2=1;$__s[3]=1;g($v);}if(!$__s2)$__s[2]=1; }",
+                ),
+            ],
+        );
+    }
+
+    /// A case that another runs into was not chosen by that: a local says so.
+    /// A `default` is added where there is none, after the last case.
+    #[test]
+    fn a_case_is_told_from_one_that_ran_into_it() {
+        copied(
+            true,
+            &[
+                (
+                    "<?php switch ($a) { case 1: f(); break; default: g(); }",
+                    "<?php R; S::$h[1]=1;switch ($a) { case 1: S::$h[2]=1;f(); S::$h[3]=1;break; default: S::$h[4]=1;g(); }",
+                ),
+                (
+                    "<?php switch ($a) { case 1: case 2: f(); case 3: g(); }",
+                    "<?php R; S::$h[1]=1;$__s2=0;switch ($a) { case 1:S::$h[2]=1; $__s2=1;case 2:if(!$__s2)S::$h[3]=1;$__s2=0; S::$h[4]=1;f(); $__s2=1;case 3:if(!$__s2)S::$h[5]=1;$__s2=0; S::$h[6]=1;g(); break;default:S::$h[7]=1;}",
+                ),
+                (
+                    "<?php switch ($a) { default: f(); case 1: return; }",
+                    "<?php R; S::$h[1]=1;$__s2=0;switch ($a) { default: S::$h[2]=1;f(); $__s2=1;case 1:if(!$__s2)S::$h[3]=1;$__s2=0; S::$h[4]=1;return; }",
+                ),
+                (
+                    "<?php switch ($a) { case 1: return; }",
+                    "<?php R; S::$h[1]=1;switch ($a) { case 1: S::$h[2]=1;return; default:S::$h[3]=1;}",
+                ),
+                (
+                    "<?php switch ($a) { }",
+                    "<?php R; S::$h[1]=1;switch ($a) { default:S::$h[2]=1;}",
+                ),
+                (
+                    "<?php switch ($a) { case $b ?: 1; f(); break; default; }",
+                    "<?php R; S::$h[1]=1;switch ($a) { case  S::t($b,2) ?: ((S::$h[3]=1)?(1):0); S::$h[4]=1;f(); S::$h[5]=1;break; default;S::$h[6]=1; }",
+                ),
+                (
+                    "<?php switch ($a): case 1: f(); endswitch;",
+                    "<?php R; S::$h[1]=1;switch ($a): case 1: S::$h[2]=1;f(); break;default:S::$h[3]=1;endswitch;",
+                ),
+                (
+                    "<?php switch ($a): case 1: f(); case 2: g(); endswitch ?>",
+                    "<?php R; S::$h[1]=1;$__s2=0;switch ($a): case 1: S::$h[2]=1;f(); $__s2=1;case 2:if(!$__s2)S::$h[3]=1;$__s2=0; S::$h[4]=1;g(); break;default:S::$h[5]=1;endswitch ?>",
+                ),
+            ],
+        );
+    }
+
+    /// A `try` completes at its block's end, and by a `return`, a `break`, a
+    /// `continue` or a `goto` out of it.
+    #[test]
+    fn a_try_completes_by_every_way_out_but_an_exception() {
+        copied(
+            true,
+            &[
+                (
+                    "<?php try { f(); } catch (A $e) { g(); } catch (B | C) { }",
+                    "<?php R; S::$h[1]=1;try { S::$h[3]=1;f(); S::$h[2]=1;} catch (A $e) { S::$h[4]=1;g(); } catch (B | C) {S::$h[5]=1; }",
+                ),
+                (
+                    "<?php try { f(); } finally { g(); }",
+                    "<?php R; S::$h[1]=1;try { S::$h[2]=1;f(); } finally { S::$h[3]=1;g(); }",
+                ),
+                (
+                    "<?php try { throw $e; } catch (A $e) { g(); }",
+                    "<?php R; S::$h[1]=1;try { S::$h[3]=1;throw $e; } catch (A $e) { S::$h[4]=1;g(); }",
+                ),
+                (
+                    "<?php function f() { try { return g(); } catch (A $e) { h(); } }",
+                    "<?php R; function f() {$__s=&S::$h; $__s[1]=1;try { $__s[3]=1;return  S::r(g(),2); } catch (A $e) { $__s[4]=1;h(); } }",
+                ),
+                (
+                    "<?php function f() { try { return; } catch (A $e) { h(); } }",
+                    "<?php R; function f() {$__s=&S::$h; $__s[1]=1;try { $__s[3]=1;$__s[2]=1;return; } catch (A $e) { $__s[4]=1;h(); } }",
+                ),
+                (
+                    "<?php function f() { try { try { return 1; } catch (A) { } } catch (B) { } }",
+                    "<?php R; function f() {$__s=&S::$h; $__s[1]=1;try { $__s[3]=1;try { $__s[5]=1;return  S::r( S::r(1,4),2); } catch (A) {$__s[6]=1; } $__s[2]=1;} catch (B) {$__s[7]=1; } }",
+                ),
+                (
+                    "<?php function f() { try { try { return; } catch (A) { } } catch (B) { } }",
+                    "<?php R; function f() {$__s=&S::$h; $__s[1]=1;try { $__s[3]=1;try { $__s[5]=1;$__s[2]=1;$__s[4]=1;return; } catch (A) {$__s[6]=1; } $__s[2]=1;} catch (B) {$__s[7]=1; } }",
+                ),
+                (
+                    "<?php function f() { try { $g = function () { return 1; }; return 2; } catch (A) { } }",
+                    "<?php R; function f() {$__s=&S::$h; $__s[1]=1;try { $__s[3]=1;$g = function () { S::$h[4]=1;return 1; }; $__s[5]=1;return  S::r(2,2); } catch (A) {$__s[6]=1; } }",
+                ),
+                (
+                    "<?php function &f() { try { return $a[0]; } catch (A $e) { h(); } }",
+                    "<?php R; function &f() {$__s=&S::$h; $__s[1]=1;try { $__s[2]=1;return $a[0]; } catch (A $e) { $__s[3]=1;h(); } }",
+                ),
+                (
+                    "<?php while (1) { try { while (1) { break; } while (1) { break 2; } continue; } catch (A $e) { } }",
+                    "<?php R; S::$h[1]=1;while (1) { S::$h[2]=1;try { S::$h[4]=1;while (1) { S::$h[5]=1;break; } S::$h[6]=1;while (1) { S::$h[7]=1;S::$h[3]=1;break 2; } S::$h[8]=1;S::$h[3]=1;continue; } catch (A $e) {S::$h[9]=1; } }",
+                ),
+                (
+                    "<?php while (1) { try { break (1); } catch (A $e) { } }",
+                    "<?php R; S::$h[1]=1;while (1) { S::$h[2]=1;try { S::$h[4]=1;S::$h[3]=1;break (1); } catch (A $e) {S::$h[5]=1; } }",
+                ),
+                (
+                    "<?php while (1) { try { $f = fn() => 1; if ($a) break; } catch (A) { } finally { g(); } }",
+                    "<?php R; S::$h[1]=1;while (1) { S::$h[2]=1;try { S::$h[4]=1;$f = fn() => ((S::$h[5]=1)?(1):0); S::$h[6]=1;if ($a) {S::$h[7]=1;S::$h[3]=1;break;}else{S::$h[8]=1;} S::$h[3]=1;} catch (A) {S::$h[9]=1; } finally { S::$h[10]=1;g(); } }",
+                ),
+                (
+                    "<?php try { goto in; in: goto out; function g() { goto x; x: } $f = function () { y: }; class K { } } catch (A $e) { } out:",
+                    "<?php R; S::$h[1]=1;try { S::$h[3]=1;goto in; in: S::$h[4]=1;S::$h[2]=1;goto out; function g() { S::$h[5]=1;goto x; x: } S::$h[6]=1;$f = function () {S::$h[7]=1; y: }; class K { } S::$h[2]=1;} catch (A $e) {S::$h[8]=1; } out:",
+                ),
+            ],
+        );
+    }
+
+    /// A condition writes a number where it ends the decision, and nothing where
+    /// the next one is asked. Where one is reached by several paths, each adds its
+    /// digit to a local, and what ends the decision writes the sum.
+    #[test]
+    fn each_condition_of_a_decision_says_how_it_ended() {
+        copied(
+            true,
+            &[
+                (
+                    "<?php $x = $a && $b;",
+                    "<?php R; S::$h[1]=1;$x = (($a)||!(S::$h[2]=1)) && (($b)?(S::$h[3]=1):!(S::$h[4]=1));",
+                ),
+                (
+                    "<?php $x = !($a || $b);",
+                    "<?php R; S::$h[1]=1;$x = !((($a)&&(S::$h[2]=1)) || (($b)?(S::$h[3]=1):!(S::$h[4]=1)));",
+                ),
+                (
+                    "<?php $x = !!($a && $b);",
+                    "<?php R; S::$h[1]=1;$x = !!((($a)||!(S::$h[2]=1)) && (($b)?(S::$h[3]=1):!(S::$h[4]=1)));",
+                ),
+                (
+                    "<?php $x = -($a && $b);",
+                    "<?php R; S::$h[1]=1;$x = -((($a)||!(S::$h[2]=1)) && (($b)?(S::$h[3]=1):!(S::$h[4]=1)));",
+                ),
+                (
+                    "<?php f(!$a && (!$b || $c));",
+                    "<?php R; S::$h[1]=1;f(!(($a)&&(S::$h[2]=1)) && (!(($b)||!(S::$h[3]=1)) || (($c)?(S::$h[4]=1):!(S::$h[5]=1))));",
+                ),
+                (
+                    "<?php $x = ($a || $b) && $c;",
+                    "<?php R; S::$h[1]=1;$x = ((($a)?($__s2=1):!($__s2=2)) || (($b)?($__s2+=3):!(S::$w[6+$__s2]=1))) && (($c)?(S::$w[36+$__s2]=1):!(S::$w[18+$__s2]=1));",
+                ),
+                (
+                    "<?php f($a and ($b or $c) and $d);",
+                    "<?php R; S::$h[1]=1;f((($a)?($__s2=1):!(S::$w[2]=1)) and ((($b)?($__s2+=3):!($__s2+=6)) or (($c)?($__s2+=9):!(S::$w[18+$__s2]=1))) and (($d)?(S::$w[108+$__s2]=1):!(S::$w[54+$__s2]=1)));",
+                ),
+                (
+                    "<?php $x = $a instanceof B && !$c instanceof D;",
+                    "<?php R; S::$h[1]=1;$x = (($a instanceof B)||!(S::$h[2]=1)) && !(($c instanceof D)?(S::$h[3]=1):!(S::$h[4]=1));",
+                ),
+                (
+                    "<?php $x = $a && $b ? 1 : 2;",
+                    "<?php R; S::$h[1]=1;$x = (($a)||!(S::$h[2]=1)) && (($b)?(S::$h[3]=1):!(S::$h[4]=1)) ? 1 : 2;",
+                ),
+                (
+                    "<?php $a and f();",
+                    "<?php R; S::$h[1]=1;(($a)?(S::$h[2]=1):!(S::$h[3]=1)) and f();",
+                ),
+                (
+                    "<?php $x = $a and exit;",
+                    "<?php R; S::$h[1]=1;(($x = $a)?(S::$h[2]=1):!(S::$h[3]=1)) and exit;",
+                ),
+                (
+                    "<?php $x = $a && f() or die('no');",
+                    "<?php R; S::$h[1]=1;(($x = (($a)||!(S::$h[4]=1)) && ((f())?(S::$h[5]=1):!(S::$h[6]=1)))?(S::$h[2]=1):!(S::$h[3]=1)) or die('no');",
+                ),
+                (
+                    "<?php $x = ($a && f()) || throw $e;",
+                    "<?php R; S::$h[1]=1;$x = ((($a)||!(S::$h[2]=1)) && ((f())?(S::$h[3]=1):!(S::$h[4]=1))) || throw $e;",
+                ),
+                ("<?php f($a xor $b);", "<?php R; S::$h[1]=1;f($a xor $b);"),
+            ],
+        );
+    }
+
+    /// A value that stands in for another says that it did, and the class's
+    /// methods that it was not needed.
+    #[test]
+    fn a_value_with_an_alternative_says_which_it_was() {
+        copied(
+            true,
+            &[
+                (
+                    "<?php $x = $a ?? $b;",
+                    "<?php R; S::$h[1]=1;$x =  S::c($a ?? null,2) ?? ((S::$h[3]=1)?($b):0);",
+                ),
+                (
+                    "<?php $x = $a['k'] ?? $b->c ?? 1;",
+                    "<?php R; S::$h[1]=1;$x =  S::c($a['k'] ?? null,2) ?? ((S::$h[3]=1)?( S::c($b->c ?? null,4) ?? ((S::$h[5]=1)?(1):0)):0);",
+                ),
+                (
+                    "<?php $a ??= f();",
+                    "<?php R; S::$h[1]=1;(($__s2=1)?S::k($a ??= (($__s2=0)===0&&(S::$h[3]=1)?(f()):0),$__s2,2):0);",
+                ),
+                (
+                    "<?php $a[$b ?: 1] ??= 2;",
+                    "<?php R; S::$h[1]=1;(($__s2=1)?S::k($a[ S::t($b,4) ?: ((S::$h[5]=1)?(1):0)] ??= (($__s2=0)===0&&(S::$h[3]=1)?(2):0),$__s2,2):0);",
+                ),
+                (
+                    "<?php $x = $a ? 1 : 2;",
+                    "<?php R; S::$h[1]=1;$x = (($a)?(S::$h[2]=1):!(S::$h[3]=1)) ? 1 : 2;",
+                ),
+                (
+                    "<?php $x = $a ?: 2;",
+                    "<?php R; S::$h[1]=1;$x =  S::t($a,2) ?: ((S::$h[3]=1)?(2):0);",
+                ),
+                (
+                    "<?php $x = match (true) { $a => 1, $b, $c => 2, default => 3 };",
+                    "<?php R; S::$h[1]=1;$x = match (true) { $a => ((S::$h[2]=1)?(1):0), $b, $c => ((S::$h[3]=1)?(2):0), default => ((S::$h[4]=1)?(3):0) };",
+                ),
+                (
+                    "<?php $x = match ($a) { 1 => throw $e, default => null };",
+                    "<?php R; S::$h[1]=1;$x = match ($a) { 1 => ((S::$h[2]=1)?(throw $e):0), default => ((S::$h[3]=1)?(null):0) };",
+                ),
+                (
+                    "<?php $x = match ($a) { };",
+                    "<?php R; S::$h[1]=1;$x = match ($a) { };",
+                ),
+                (
+                    "<?php $x = $a?->b;",
+                    "<?php R; S::$h[1]=1;$x =  S::n($a,3,2)?->b;",
+                ),
+                (
+                    "<?php $x = $a?->b()->c?->d($e ?: 1);",
+                    "<?php R; S::$h[1]=1;$x =  S::m( S::f($a,3,2,$__s2)?->b()->c,5,4,$__s2)?->d( S::t($e,6) ?: ((S::$h[7]=1)?(1):0));",
+                ),
+                (
+                    "<?php $x = $a?->b?->c()?->d;",
+                    "<?php R; S::$h[1]=1;$x =  S::m( S::m( S::f($a,3,2,$__s2)?->b,5,4,$__s2)?->c(),7,6,$__s2)?->d;",
+                ),
+                (
+                    "<?php $x = $a['b']?->c[$d ?: 1]['e'] ?? 1;",
+                    "<?php R; S::$h[1]=1;$x =  S::c( S::n($a['b'] ?? null,5,4)?->c[ S::t($d,6) ?: ((S::$h[7]=1)?(1):0)]['e'] ?? null,2) ?? ((S::$h[3]=1)?(1):0);",
+                ),
+                (
+                    "<?php $x = isset($a?->b, $c[0]);",
+                    "<?php R; S::$h[1]=1;$x = isset( S::n($a ?? null,3,2)?->b, $c[0]);",
+                ),
+                (
+                    "<?php $x = empty($a?->b);",
+                    "<?php R; S::$h[1]=1;$x = empty( S::n($a ?? null,3,2)?->b);",
+                ),
+            ],
+        );
+    }
+
+    /// A string, an array, a call's arguments or a member's name can hold a
+    /// branch. What `assert` is given is left as it is, and `get_defined_vars` finds
+    /// no variable of a probe's.
+    #[test]
+    fn what_an_expression_holds_is_read_wherever_it_is() {
+        copied(
+            true,
+            &[
+                (
+                    r#"<?php $x = "a {$a?->b} $a?->b c";"#,
+                    r#"<?php R; S::$h[1]=1;$x = "a {$a?->b} $a?->b c";"#,
+                ),
+                (
+                    r#"<?php $x = "a {$a[$b ?: 1]} $c";"#,
+                    r#"<?php R; S::$h[1]=1;$x = "a {$a[ S::t($b,2) ?: ((S::$h[3]=1)?(1):0)]} $c";"#,
+                ),
+                (
+                    r#"<?php echo "$a[0] {$b->c[$d ? 1 : 2]} ${e}";"#,
+                    r#"<?php R; S::$h[1]=1;echo "$a[0] {$b->c[(($d)?(S::$h[2]=1):!(S::$h[3]=1)) ? 1 : 2]} ${e}";"#,
+                ),
+                (
+                    "<?php $x = `ls {$a->b($c && $d)}`;",
+                    "<?php R; S::$h[1]=1;$x = `ls {$a->b((($c)||!(S::$h[2]=1)) && (($d)?(S::$h[3]=1):!(S::$h[4]=1)))}`;",
+                ),
+                (
+                    "<?php $x = <<<X\n {$a[$b ?: 1]}\n X;",
+                    "<?php R; S::$h[1]=1;$x = <<<X\n {$a[ S::t($b,2) ?: ((S::$h[3]=1)?(1):0)]}\n X;",
+                ),
+                (
+                    "<?php $x = [$a && $b, 'k' => $c ?: 1, ...$d];",
+                    "<?php R; S::$h[1]=1;$x = [(($a)||!(S::$h[2]=1)) && (($b)?(S::$h[3]=1):!(S::$h[4]=1)), 'k' =>  S::t($c,5) ?: ((S::$h[6]=1)?(1):0), ...$d];",
+                ),
+                (
+                    "<?php list($a, $b) = f();",
+                    "<?php R; S::$h[1]=1;list($a, $b) = f();",
+                ),
+                (
+                    "<?php $a[] = $b; $c::$d = E::F; $g::h(1); G::i()->j;",
+                    "<?php R; S::$h[1]=1;$a[] = $b; S::$h[2]=1;$c::$d = E::F; S::$h[3]=1;$g::h(1); S::$h[4]=1;G::i()->j;",
+                ),
+                (
+                    "<?php $x = A::{$b ?: 'C'}; $y = $a->{$b ?: 'c'};",
+                    "<?php R; S::$h[1]=1;$x = A::{ S::t($b,2) ?: ((S::$h[3]=1)?('C'):0)}; S::$h[4]=1;$y = $a->{ S::t($b,5) ?: ((S::$h[6]=1)?('c'):0)};",
+                ),
+                (
+                    "<?php $f($a && $b);",
+                    "<?php R; S::$h[1]=1;$f((($a)||!(S::$h[2]=1)) && (($b)?(S::$h[3]=1):!(S::$h[4]=1)));",
+                ),
+                (
+                    "<?php $x = ($a)($b ?: 1);",
+                    "<?php R; S::$h[1]=1;$x = ($a)( S::t($b,2) ?: ((S::$h[3]=1)?(1):0));",
+                ),
+                (
+                    "<?php $x = new A($b && $c); $y = clone $x; $z = new ($a ?: 'B');",
+                    "<?php R; S::$h[1]=1;$x = new A((($b)||!(S::$h[2]=1)) && (($c)?(S::$h[3]=1):!(S::$h[4]=1))); S::$h[5]=1;$y = clone $x; S::$h[6]=1;$z = new ( S::t($a,7) ?: ((S::$h[8]=1)?('B'):0));",
+                ),
+                (
+                    "<?php $x = $a |> f(...) |> (fn($b) => $b ?: 1);",
+                    "<?php R; S::$h[1]=1;$x = $a |> f(...) |> (fn($b) => ((S::$h[2]=1)?( S::t($b,3) ?: ((S::$h[4]=1)?(1):0)):0));",
+                ),
+                (
+                    "<?php function f() { yield $a ?: 1; }",
+                    "<?php R; function f() {$__s=&S::$h; $__s[1]=1;yield  S::t($a,2) ?: (($__s[3]=1)?(1):0); }",
+                ),
+                (
+                    r#"<?php $x = get_defined_vars(); \Get_Defined_Vars();"#,
+                    r#"<?php R; S::$h[1]=1;$x =  S::v(get_defined_vars()); S::$h[2]=1; S::v(\Get_Defined_Vars());"#,
+                ),
+                (
+                    r#"<?php assert($a && $b); \assert($a ?: 1);"#,
+                    r#"<?php R; S::$h[1]=1;assert($a && $b); S::$h[2]=1;\assert($a ?: 1);"#,
+                ),
+            ],
+        );
+    }
+
+    /// A `?>` ends a statement as a `;` does, and what is put behind one has to
+    /// come before it, and before a comment that it ends.
+    #[test]
+    fn a_closing_tag_ends_a_statement_for_what_follows_it() {
+        copied(
+            true,
+            &[
+                (
+                    "<?php f() ?>text<?php g();",
+                    "<?php R; S::$h[1]=1;f() ?>text<?php S::$h[2]=1;g();",
+                ),
+                (
+                    "<?php f() // why ?>text",
+                    "<?php R; S::$h[1]=1;f() // why ?>text",
+                ),
+                (
+                    "<?php if ($a) f() // why ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;f() ;}else{S::$h[3]=1;}// why ?>",
+                ),
+                (
+                    "<?php if ($a) f() # why\n?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;f() # why\n;}else{S::$h[3]=1;}?>",
+                ),
+                (
+                    "<?php // one\nif ($a) f() ?> // two",
+                    "<?php R; // one\nS::$h[1]=1;if ($a) {S::$h[2]=1;f() ;}else{S::$h[3]=1;}?> // two",
+                ),
+                (
+                    "<?php if ($a) ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;}else{S::$h[3]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) { } else ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1; } else {S::$h[3]=1;}?>",
+                ),
+                (
+                    "<?php if ($a): endif ?>",
+                    "<?php R; S::$h[1]=1;if ($a):S::$h[2]=1; else:S::$h[3]=1;endif ?>",
+                ),
+                (
+                    "<?php while ($a) ?>",
+                    "<?php R; S::$h[1]=1;while ((($a)||!(S::$h[3]=1))) {S::$h[2]=1;}?>",
+                ),
+                (
+                    "<?php foreach ($a as $v) ?>",
+                    "<?php R; S::$h[1]=1;$__s2=0;foreach ($a as $v) {$__s2=1;S::$h[3]=1;}if(!$__s2)S::$h[2]=1;unset($__s2);?>",
+                ),
+                (
+                    "<?php foreach ($a as $v): ?>x<?php endforeach ?>",
+                    "<?php R; S::$h[1]=1;$__s2=0;foreach ($a as $v):$__s2=1;S::$h[3]=1; ?>x<?php endforeach ;if(!$__s2)S::$h[2]=1;unset($__s2);?>",
+                ),
+                (
+                    "<?php foreach ($a as $v) f() ?>",
+                    "<?php R; S::$h[1]=1;$__s2=0;foreach ($a as $v) {$__s2=1;S::$h[3]=1;f() ;}if(!$__s2)S::$h[2]=1;unset($__s2);?>",
+                ),
+                (
+                    "<?php if ($a) while ($b) f() ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;while ((($b)||!(S::$h[4]=1))) {S::$h[3]=1;f() ;}}else{S::$h[5]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) while ($b): f(); endwhile ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;while ((($b)||!(S::$h[4]=1))): S::$h[3]=1;f(); endwhile ;}else{S::$h[5]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) for (;;) f() ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;for (;;) {S::$h[3]=1;f() ;}}else{S::$h[4]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) for (;;): f(); endfor ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;for (;;): S::$h[3]=1;f(); endfor ;}else{S::$h[4]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) foreach ($b as $c) f() ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;$__s3=0;foreach ($b as $c) {$__s3=1;S::$h[4]=1;f() ;}if(!$__s3)S::$h[3]=1;unset($__s3);}else{S::$h[5]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) foreach ($b as $c): f(); endforeach ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;$__s3=0;foreach ($b as $c):$__s3=1; S::$h[4]=1;f(); endforeach ;if(!$__s3)S::$h[3]=1;unset($__s3);}else{S::$h[5]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) declare(ticks=1) f() ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;declare(ticks=1) {S::$h[3]=1;f() ;}}else{S::$h[4]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) declare(ticks=1): f(); enddeclare ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;declare(ticks=1): S::$h[3]=1;f(); enddeclare ;}else{S::$h[4]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) switch ($b) { case 1: f(); }",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;switch ($b) { case 1: S::$h[3]=1;f(); break;default:S::$h[4]=1;}}else{S::$h[5]=1;}",
+                ),
+                (
+                    "<?php if ($a) switch ($b): case 1: f(); endswitch ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;switch ($b): case 1: S::$h[3]=1;f(); break;default:S::$h[4]=1;endswitch ;}else{S::$h[5]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) do f(); while ($b) ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;do {S::$h[3]=1;f();} while ((($b)?(S::$h[4]=1):!(S::$h[5]=1))) ;}else{S::$h[6]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) if ($b) f() ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;if ($b) {S::$h[3]=1;f() ;}else{S::$h[4]=1;}}else{S::$h[5]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) if ($b) f(); elseif ($c) g() ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;if ($b) {S::$h[3]=1;f();} elseif (((S::$h[4]=1)&&($c))) {S::$h[5]=1;g() ;}else{S::$h[6]=1;}}else{S::$h[7]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) if ($b) f(); else g() ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;if ($b) {S::$h[3]=1;f();} else {S::$h[4]=1;g() ;}}else{S::$h[5]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) if ($b): f(); endif ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;if ($b): S::$h[3]=1;f(); else:S::$h[4]=1;endif ;}else{S::$h[5]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) return 1 ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;return 1 ;}else{S::$h[3]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) return ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;return ;}else{S::$h[3]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) echo 1 ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;echo 1 ;}else{S::$h[3]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) unset($b) ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;unset($b) ;}else{S::$h[3]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) static $b ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;static $b ;}else{S::$h[3]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) global $b ?>",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;global $b ;}else{S::$h[3]=1;}?>",
+                ),
+                (
+                    "<?php if ($a) goto b ?><?php b:",
+                    "<?php R; S::$h[1]=1;if ($a) {S::$h[2]=1;goto b ;}else{S::$h[3]=1;}?><?php b:",
+                ),
+                (
+                    "<?php while (1) if ($a) break ?>",
+                    "<?php R; S::$h[1]=1;while (1) {S::$h[2]=1;if ($a) {S::$h[3]=1;break ;}else{S::$h[4]=1;}}?>",
+                ),
+                (
+                    "<?php while (1) if ($a) continue ?>",
+                    "<?php R; S::$h[1]=1;while (1) {S::$h[2]=1;if ($a) {S::$h[3]=1;continue ;}else{S::$h[4]=1;}}?>",
+                ),
+            ],
+        );
+    }
+
+    /// `declare` and `namespace` come before anything else, and a file that
+    /// begins with `<?=` or text has no place for a statement until one is made.
+    #[test]
+    fn the_runtime_is_loaded_after_what_php_wants_first() {
+        copied(
+            true,
+            &[
+                (
+                    "<?php declare(strict_types=1); f();",
+                    "<?php declare(strict_types=1);R; S::$h[1]=1;f();",
+                ),
+                (
+                    "<?php declare(strict_types=1) ?><?php f();",
+                    "<?php declare(strict_types=1) ;R;?><?php S::$h[1]=1;f();",
+                ),
+                (
+                    "<?php declare(strict_types=1) ?>",
+                    "<?php declare(strict_types=1) ?>",
+                ),
+                (
+                    "<?php declare(ticks=1);\n\n\nf();",
+                    "<?php declare(ticks=1);R;\n\n\nS::$h[1]=1;f();",
+                ),
+                (
+                    "<?php declare(ticks=1) { f(); }",
+                    "<?php R; declare(ticks=1) { S::$h[1]=1;f(); }",
+                ),
+                (
+                    "<?php declare(ticks=1) f();",
+                    "<?php R; declare(ticks=1) {S::$h[1]=1;f();}",
+                ),
+                (
+                    "<?php declare(ticks=1): f(); enddeclare;",
+                    "<?php R; declare(ticks=1): S::$h[1]=1;f(); enddeclare;",
+                ),
+                (
+                    "<?php declare(strict_types=1); namespace A; f();",
+                    "<?php declare(strict_types=1); namespace A;R; S::$h[1]=1;f();",
+                ),
+                (
+                    r#"<?php namespace A; use B\C; f();"#,
+                    r#"<?php namespace A;R; use B\C; S::$h[1]=1;f();"#,
+                ),
+                (
+                    "<?php namespace A ?><?php f();",
+                    "<?php namespace A ;R;?><?php S::$h[1]=1;f();",
+                ),
+                (
+                    "<?php namespace A { f(); } namespace { g(); }",
+                    "<?php namespace A {R; S::$h[1]=1;f(); } namespace { S::$h[2]=1;g(); }",
+                ),
+                (
+                    "<?php namespace A { } namespace B { f(); }",
+                    "<?php namespace A {R; } namespace B { S::$h[1]=1;f(); }",
+                ),
+                (
+                    r#"<?php use A\B; f();"#,
+                    r#"<?php R; use A\B; S::$h[1]=1;f();"#,
+                ),
+                ("<?= $a ?>", "<?php R;?><?= ((S::$h[1]=1)?($a):0) ?>"),
+                (
+                    "a <?= $a, $b ?> b",
+                    "a <?php R;?><?= ((S::$h[1]=1)?($a):0), $b ?> b",
+                ),
+                ("text <?php f();", "text <?php R; S::$h[1]=1;f();"),
+                (
+                    "<?php echo $a ?><?= $b ?>",
+                    "<?php R; S::$h[1]=1;echo $a ?><?= ((S::$h[2]=1)?($b):0) ?>",
+                ),
+                (
+                    "<?php ; ?><?php ; f();",
+                    "<?php R; ; ?><?php ; S::$h[1]=1;f();",
+                ),
+                (
+                    "#!/usr/bin/env php\n<?php f();",
+                    "#!/usr/bin/env php\n<?php R; S::$h[1]=1;f();",
+                ),
+                (
+                    "<?php __halt_compiler(); f();",
+                    "<?php __halt_compiler(); f();",
+                ),
+            ],
+        );
+    }
+
+    /// A run that measures lines only probes statements and functions.
+    #[test]
+    fn statements_and_functions_alone_leave_every_branch_as_it_is() {
+        copied(
+            false,
+            &[
+                (
+                    "<?php function f($a) { if ($a && $b) { return $a ?? 1; } elseif ($c) $x ??= $a ?: 2; else f(); }",
+                    "<?php R; function f($a) {$__s=&S::$h; $__s[1]=1;if ($a && $b) { $__s[2]=1;return $a ?? 1; } elseif ($c) {$__s[3]=1;$x ??= $a ?: 2;} else {$__s[4]=1;f();} }",
+                ),
+                (
+                    "<?php foreach ($a as $v) f() ?>",
+                    "<?php R; S::$h[1]=1;foreach ($a as $v) {S::$h[2]=1;f() ;}?>",
+                ),
+                (
+                    "<?php while ($a) f(); do f(); while ($a || $b); for (; $a;) f();",
+                    "<?php R; S::$h[1]=1;while ($a) {S::$h[2]=1;f();} S::$h[3]=1;do {S::$h[4]=1;f();} while ($a || $b); S::$h[5]=1;for (; $a;) {S::$h[6]=1;f();}",
+                ),
+                (
+                    "<?php switch ($a) { case 1: f(); case 2: }",
+                    "<?php R; S::$h[1]=1;switch ($a) { case 1: S::$h[2]=1;f(); case 2: }",
+                ),
+                (
+                    "<?php try { return $a?->b; } catch (A $e) { f(); }",
+                    "<?php R; S::$h[1]=1;try { S::$h[2]=1;return $a?->b; } catch (A $e) { S::$h[3]=1;f(); }",
+                ),
+                (
+                    "<?php $x = match ($a ? 1 : 2) { $a && $b => $c, default => $d and f() };",
+                    "<?php R; S::$h[1]=1;$x = match ($a ? 1 : 2) { $a && $b => $c, default => $d and f() };",
+                ),
+                (
+                    "<?php $a or f(); if ($a) ?>",
+                    "<?php R; S::$h[1]=1;$a or f(); S::$h[2]=1;if ($a) {}?>",
+                ),
+            ],
+        );
+    }
+
+    fn branches(source: &str) -> Vec<String> {
+        let branch = |it: &BranchMeta| {
+            let labels = it.alternatives.iter().map(|it| it.label.as_str());
+            let labels = labels.collect::<Vec<_>>().join(", ");
+            format!(
+                "{}:{} {} `{}`: {labels}",
+                it.line, it.column, it.kind, it.source
+            )
+        };
+        read(source).manifest.branches.iter().map(branch).collect()
+    }
+
+    /// Lines and columns count from one, columns in bytes, and each branch
+    /// has the first line of what it is.
+    #[test]
+    fn branches_are_named_by_what_they_are_and_where() {
+        let source = "<?php
+$x = 'é' . ($a ?: 1);
+if ($a) {
+    f();
+} elseif ($b && $c) {
+    g();
+}
+while ($a) {
+}
+do {
+} while ($a);
+for (; $a;) {
+}
+foreach ($a as $b) {
+}
+switch ($a) {
+    case 1:
+    default:
+}
+try {
+} catch (A
+    | B) {
+}
+$a = match ($b) { 1, 2 => $c?->d, default => $c ? 1 : 2 };
+$a ??= $b;
+$a and f();
+$x = !($a or $b);
+";
+        assert_eq!(
+            branches(source),
+            [
+                "2:14 logical-value `$a ?: 1`: left value used, right value used",
+                "3:1 if `if ($a) {`: true, false",
+                "5:3 elseif `elseif ($b && $c) {`: true, false",
+                "8:1 while `while ($a) {`: true, false",
+                "10:1 do-while `do {`: true, false",
+                "12:1 for `for (; $a;) {`: true, false",
+                "14:1 foreach `foreach ($a as $b) {`: zero iterations, entered",
+                "16:1 switch `switch ($a) {`: case 1:, default",
+                "20:1 try `try {`: completed without catch, catch (A",
+                "24:6 match `match ($b) { 1, 2 => $c?->d, default => $c ? 1 : 2 }`: 1, 2, default",
+                "24:27 optional-chain `$c?->d`: null, the rest skipped, not null",
+                "24:46 ternary `$c ? 1 : 2`: true, false",
+                "25:1 logical-assignment `$a ??= $b`: assignment skipped, right value assigned",
+                "26:1 guard `$a and f()`: true, false",
+                "27:6 value `!($a or $b)`: true, false",
+            ]
+        );
+        let manifest = read(source).manifest;
+        let [decision, or] = manifest.decisions.as_slice() else {
+            panic!("{:?}", manifest.decisions);
+        };
+        assert_eq!((decision.line, decision.column), (5, 11));
+        assert_eq!(decision.source, "$b && $c");
+        assert_eq!(decision.conditions, ["$b", "$c"]);
+        assert_eq!(decision.kind, "elseif");
+        assert_eq!((or.line, or.column), (27, 6));
+        assert_eq!(or.conditions, ["$a", "$b"]);
+        assert!(manifest.limitations.is_empty());
+    }
+
+    /// A function has its name where it has one, and points come in the
+    /// order they are written, whatever order they were read in.
+    #[test]
+    fn points_are_named_by_what_they_are_and_where() {
+        let source = b"<?php
+class A {
+    public $b { get => 1; }
+    function c() { return function () { }; }
+}
+function \xe9(\xffint $x) { }
+";
+        let read = build_php_obligations("a.php", source).unwrap();
+        let points = read.manifest.points.iter().map(|it| {
+            let label = it.label.as_deref().unwrap_or("-");
+            format!(
+                "{:?} {}:{} {label} `{}`",
+                it.kind, it.line, it.column, it.source
+            )
+        });
+        assert_eq!(
+            points.collect::<Vec<_>>(),
+            [
+                "Function 3:17 $b::get `get => 1;`",
+                "Statement 3:24 - `1`",
+                "Function 4:5 c `function c() { return function () { }; }`",
+                "Statement 4:20 - `return function () { };`",
+                "Function 4:27 - `function () { }`",
+                "Function 6:1 \u{fffd} `function \u{fffd}(\u{fffd}int $x) { }`",
+            ]
+        );
+    }
+
+    fn limitations(source: &str) -> Vec<String> {
+        let limitations = read(source).manifest.limitations;
+        let named = limitations.iter().map(|it| {
+            let text = |key: &str| it[key].as_str().unwrap().to_owned();
+            assert_eq!(text("file"), "a.php");
+            assert!(!text("reason").is_empty() && !text("id").is_empty());
+            format!(
+                "{}:{} {} `{}`",
+                it["line"],
+                it["column"],
+                text("kind"),
+                text("source")
+            )
+        });
+        named.collect()
+    }
+
+    #[test]
+    fn what_no_probe_can_observe_is_a_limitation() {
+        assert_eq!(
+            limitations("<?php\n$x = \"{$a?->b?->c}\";"),
+            [
+                "2:8 null-safe-in-string `$a?->b?->c`",
+                "2:8 null-safe-in-string `$a?->b`",
+            ]
+        );
+        assert_eq!(
+            limitations("<?php $f = fn&() => $a;"),
+            ["1:12 by-reference-arrow-function `fn&() => $a`"]
+        );
+        assert_eq!(
+            limitations("<?php function &f() { try { return $a; } catch (A) { } }"),
+            ["1:23 try-in-reference-function `try { return $a; } catch (A) { }`"]
+        );
+        // One without a `catch` has nothing to tell apart.
+        let finally = "<?php function &f() { try { return $a; } finally { } }";
+        assert_eq!(limitations(finally), Vec::<String>::new());
+    }
+
+    /// What a decision comes to is one of two things however many conditions
+    /// it has, and is observed as one.
+    #[test]
+    fn a_decision_too_wide_for_the_evidence_is_observed_as_a_whole() {
+        let wide = |conditions: usize| {
+            let conditions = vec!["$a"; conditions].join(" && ");
+            format!("<?php if ({conditions}) f(); else g();")
+        };
+        let fits = read(&wide(WIDEST));
+        assert_eq!(fits.manifest.decisions[0].conditions.len(), WIDEST);
+        assert!(fits.manifest.limitations.is_empty());
+        let source = wide(WIDEST + 1);
+        let too_wide = read(&source);
+        assert!(too_wide.manifest.decisions.is_empty());
+        assert_eq!(limitations(&source).len(), 1);
+        assert_eq!(branches(&source).len(), 1);
+        let copy = too_wide.render(source.as_bytes(), "R;", 0, 0);
+        let copy = String::from_utf8(copy).unwrap();
+        let end = ")?(\\PHPUnit_Supercov::$h[4]=1):!(\\PHPUnit_Supercov::$h[5]=1))) {";
+        assert!(
+            copy.contains("if ((($a && ") && copy.contains(end),
+            "{copy}"
+        );
+    }
+
+    /// Which probes a number proves, by what they are.
+    fn proven(read: &PhpFileObligations, number: u64) -> Vec<String> {
+        let probes = &read.numbers[&number];
+        let target = |id: &u64| match &read.probes[id].target {
+            GoProbeTarget::Function { .. } => "function".to_owned(),
+            GoProbeTarget::Statement { .. } => "statement".to_owned(),
+            GoProbeTarget::Alternative { alternative, .. } => {
+                alternative.rsplit(['.', ':']).next().unwrap().to_owned()
+            }
+            GoProbeTarget::End {
+                decision,
+                vector,
+                alternative,
+            } => {
+                let GoProbeTarget::Alternative { alternative, .. } =
+                    &read.probes[&u64::from(*alternative)].target
+                else {
+                    panic!("an outcome is an alternative");
+                };
+                let evaluated = vector & 0xff_ffff;
+                let values = vector >> VALUE_SHIFT & 0xff_ffff;
+                let outcome = alternative.rsplit(':').next().unwrap();
+                assert_eq!(outcome == "true", vector >> OUTCOME_SHIFT == 1);
+                format!("decision {decision} {evaluated:b} {values:b} {outcome}")
+            }
+            other => panic!("{other:?}"),
+        };
+        probes.iter().map(target).collect()
+    }
+
+    #[test]
+    fn a_number_proves_all_that_is_known_where_it_is_written() {
+        let read = read("<?php function f($a) { if ($a && !$b) { return 1; } g(); }");
+        assert_eq!(read.taken, 6);
+        assert_eq!(read.taken_by_ranges, 0);
+        // The function's first statement is the `if`.
+        assert_eq!(proven(&read, 1), ["function", "statement"]);
+        assert_eq!(proven(&read, 2), ["statement"]);
+        assert_eq!(proven(&read, 3), ["decision 0 1 0 false"]);
+        assert_eq!(proven(&read, 4), ["decision 0 11 11 false"]);
+        assert_eq!(proven(&read, 5), ["decision 0 11 1 true"]);
+        assert_eq!(proven(&read, 6), ["statement"]);
+
+        // What runs next proves the lone condition's outcomes, too.
+        let lone = super::tests::read("<?php if ($a) { return; } g();");
+        assert_eq!(proven(&lone, 2), ["statement", "true"]);
+        assert_eq!(proven(&lone, 3), ["false", "statement"]);
+    }
+
+    /// A number of a range is the sum of what each condition was: nothing,
+    /// true or false, as a digit in base three.
+    #[test]
+    fn a_number_of_a_range_is_a_vector() {
+        let read = read("<?php f(($a || $b) && $c, ($d || $e) && $g);");
+        assert_eq!(read.taken_by_ranges, 108);
+        let [first, second] = read.ranges.as_slice() else {
+            panic!("{:?}", read.ranges);
+        };
+        assert_eq!((first.start, first.end(), first.decision), (0, 54, 0));
+        assert_eq!((second.start, second.end(), second.decision), (54, 108, 1));
+        let shown = |number: u64| {
+            let vector = second.vector(number);
+            let probe = &read.probes[&second.arm(number)];
+            let GoProbeTarget::Alternative { alternative, .. } = &probe.target else {
+                panic!("{probe:?}");
+            };
+            assert!(alternative.ends_with(if vector >> OUTCOME_SHIFT == 1 {
+                ":true"
+            } else {
+                ":false"
+            }));
+            let evaluated = vector & 0xff_ffff;
+            let values = vector >> VALUE_SHIFT & 0xff_ffff;
+            format!("{evaluated:03b} {values:03b} {}", vector >> OUTCOME_SHIFT)
+        };
+        // `$d` false and `$e` false.
+        assert_eq!(shown(54 + 2 + 6), "011 000 0");
+        // `$d` true, `$g` false, and `$e` not asked.
+        assert_eq!(shown(54 + 1 + 18), "101 001 0");
+        // `$d` false, `$e` true, `$g` true.
+        assert_eq!(shown(54 + 27 + 2 + 3 + 9), "111 110 1");
+    }
+
+    /// Where the project's other files leave off is known when all are read.
+    #[test]
+    fn numbers_go_on_from_the_files_before() {
+        let source = "<?php function f() { f(($a || $b) && $c); $a ??= 1; } $a?->b;";
+        let copy = read(source).render(source.as_bytes(), "R;", 1000, 5000);
+        assert_eq!(
+            String::from_utf8(copy).unwrap(),
+            "<?php R; function f() {$__s=&\\PHPUnit_Supercov::$h; $__s[1001]=1;f(((($a)?($__s1002=1):!($__s1002=2)) || (($b)?($__s1002+=3):!(\\PHPUnit_Supercov::$w[5006+$__s1002]=1))) && (($c)?(\\PHPUnit_Supercov::$w[5036+$__s1002]=1):!(\\PHPUnit_Supercov::$w[5018+$__s1002]=1))); $__s[1003]=1;(($__s1004=1)?\\PHPUnit_Supercov::k($a ??= (($__s1004=0)===0&&($__s[1005]=1)?(1):0),$__s1004,1004):0); } \\PHPUnit_Supercov::$h[1006]=1; \\PHPUnit_Supercov::n($a,1008,1007)?->b;"
+        );
+    }
+
+    fn refusal(source: &str) -> String {
+        let refused = build_php_obligations("a.php", source.as_bytes());
+        refused.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_refused_with_the_place() {
+        assert_eq!(
+            refusal("<?php\nf(;"),
+            "Unexpected token `Semicolon` at line 2, column 3: f(;"
+        );
+        let long = format!("<?php f({}", "$a, ".repeat(40));
+        let said = refusal(&long);
+        let shown = said.split_once(": ").unwrap().1;
+        assert_eq!(shown, format!("{}...", &long[..117]));
+    }
+
+    /// `<?` opens PHP or is text by a setting of PHP's, so nobody can say
+    /// what a file with one holds. `<?xml` is text whatever that is.
+    #[test]
+    fn a_file_with_a_short_tag_is_refused() {
+        for text in [
+            "<? f(); ?>",
+            "<?\nf();",
+            "<?$a ?>",
+            "<?} ?>",
+            "<?/* a */ ?>",
+            "<?# a",
+            "<?@f() ?>",
+            "<?if ($a): ?>",
+            "<?ECHO 1 ?>",
+        ] {
+            let source = format!("<?php f(); ?>\na\n{text}\n<? g();");
+            let said = refusal(&source);
+            assert!(
+                said.starts_with("line 3 opens PHP with `<?`"),
+                "{text}: {said}"
+            );
+        }
+        for text in ["<?xml version=\"1.0\"?>", "a <?", "<?i", "a < ? b"] {
+            let source = format!("{text}<?php f(); ?>{text}");
+            let points = read(&source).manifest.points.len();
+            assert_eq!(points, 1, "{text}");
         }
     }
 }
