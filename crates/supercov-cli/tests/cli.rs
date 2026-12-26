@@ -22072,7 +22072,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read_to_string@4",
             "fs.read_to_string@5",
             "fs.read_to_string@6",
-            "fs.write@3",
+            "fs.write#rust-project.write-source => rust-project.write-source",
             "fs.write#rust-project.write-runtime => rust-project.write-runtime",
             "fs.create_dir_all#rust-test-runner.evidence-root => rust-test-runner.evidence-root",
             "fs.create_dir_all#rust-build-cache.write => rust-build-cache.write",
