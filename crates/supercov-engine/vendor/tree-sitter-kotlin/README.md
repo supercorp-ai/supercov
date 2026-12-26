@@ -55,4 +55,7 @@ Supercov's own, each found in the corpus:
 - a line that starts with `+` or `-` as a statement of its own, not the rest of
   the line before it;
 - the body of a loop on the line after it, which read as a statement of its own;
-- `as String?` before a block comment, which took the `?` in.
+- `as String?` before a block comment, which took the `?` in;
+- `listOf<String>("a")` as a call, not two comparisons;
+- `else if condition ->` in a `when`, `a.(b)()`, and a comma after the last type
+  argument or parameter.
