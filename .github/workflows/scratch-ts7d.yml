@@ -1,0 +1,30 @@
+name: scratch TypeScript 7, files that stand alone
+on:
+  push:
+    branches: [scratch/ts7d]
+concurrency: { group: scratch-ts7d, cancel-in-progress: true }
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", COREPACK_ENABLE_STRICT: "0" }
+        run: |
+          set +e
+          npm install -g --silent corepack@latest; corepack enable
+          mkdir $RUNNER_TEMP/tsc; (cd $RUNNER_TEMP/tsc; npm init -y >/dev/null; npm install --silent typescript@7.1.2)
+          T=$RUNNER_TEMP/tsc/node_modules/typescript/bin/tsc; mkdir $RUNNER_TEMP/r; cd $RUNNER_TEMP/r
+          for r in unjs/h3 TanStack/query reduxjs/redux-toolkit colinhacks/zod trpc/trpc pmndrs/zustand pmndrs/jotai vitejs/vite vitest-dev/vitest vercel/swr elysiajs/elysia remix-run/react-router vuejs/core immerjs/immer sindresorhus/ky apollographql/apollo-client drizzle-team/drizzle-orm typeorm/typeorm mswjs/msw honojs/hono; do
+            n=$(basename $r); timeout 60 git clone -q --depth 1 https://github.com/$r $n || continue
+            (cd $n
+              if [ -f pnpm-lock.yaml ]; then timeout 240 pnpm install --frozen-lockfile --ignore-scripts --silent >/dev/null 2>&1
+              elif [ -f yarn.lock ]; then timeout 240 yarn install --silent >/dev/null 2>&1
+              elif [ -f package-lock.json ]; then timeout 240 npm ci --ignore-scripts --silent --legacy-peer-deps >/dev/null 2>&1
+              else timeout 240 npm install --ignore-scripts --silent --legacy-peer-deps >/dev/null 2>&1; fi; echo "$r installed: $?, $(ls node_modules 2>/dev/null | wc -l) packages")
+            timeout 420 python3 $GITHUB_WORKSPACE/st/alone.py $n $T 2>&1 | cut -c1-420 || echo "$r stopped"
+            rm -rf $n
+          done
