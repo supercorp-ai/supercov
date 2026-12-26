@@ -1,0 +1,36 @@
+name: scratch-ov3
+on:
+  push:
+    branches: [scratch/ov3]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ov:
+    name: ${{ matrix.project }} ${{ matrix.machine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: commander-node, machine: 1 }
+          - { project: commander-node, machine: 2 }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 51845165409 --repo ${{ github.repository }} -n supercov -D dl && mkdir -p bin && cp "$(find dl -type f -name supercov | head -1)" bin/supercov && chmod +x bin/supercov && bin/supercov --version
+      - run: sudo apt-get update -qq && (sudo apt-get install -y -qq linux-tools-$(uname -r) strace || sudo apt-get install -y -qq linux-tools-azure strace) > /dev/null 2>&1; sudo sysctl -q -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0; perf --version
+      - run: bash st/ov.sh ${{ matrix.project }} 40
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ov-${{ matrix.project }}-${{ matrix.machine }}
+          path: |
+            /tmp/ov/out
+            /tmp/ov/*.txt
+          retention-days: 3
