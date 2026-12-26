@@ -6265,9 +6265,15 @@ fn printed_commands_name_the_way_supercov_was_started() {
     let run = project.measure(&[]);
     let root = project.root.to_string_lossy().into_owned();
     // The PyPI, Ruby and Rust packages run the binary itself; npm sets the
-    // package root; the Go launcher says so.
+    // package root; the Go launcher says so, and the Gradle and Maven plugins
+    // give the command.
     for (env, command) in [
         (vec![], "supercov"),
+        (vec![("SUPERCOV_LAUNCHER", "")], "supercov"),
+        (
+            vec![("SUPERCOV_LAUNCHER", "'/a cache/supercov'")],
+            "'/a cache/supercov'",
+        ),
         (
             vec![("SUPERCOV_PACKAGE_ROOT", root.as_str())],
             "npx supercov",

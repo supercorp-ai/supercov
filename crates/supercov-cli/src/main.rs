@@ -561,10 +561,16 @@ pub(crate) fn refuse(command: &str, json: bool, message: String, help: &str) -> 
 
 /// The command the reader used to start Supercov. The npm package sets
 /// `SUPERCOV_PACKAGE_ROOT`, the Go launcher sets `SUPERCOV_LAUNCHER=go`, and
-/// the PyPI, Ruby and Rust packages run the binary itself as `supercov`.
+/// the PyPI, Ruby and Rust packages run the binary itself as `supercov`. The
+/// Gradle and Maven plugins keep the binary where no `PATH` has it, and set
+/// `SUPERCOV_LAUNCHER` to the command that runs it from there.
 pub(crate) fn launcher_command() -> &'static str {
-    match std::env::var("SUPERCOV_LAUNCHER").as_deref() {
-        Ok("go") => "go run github.com/supercorp-ai/supercov/cmd/supercov@latest",
+    static GIVEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    match std::env::var("SUPERCOV_LAUNCHER") {
+        Ok(launcher) if launcher == "go" => {
+            "go run github.com/supercorp-ai/supercov/cmd/supercov@latest"
+        }
+        Ok(launcher) if !launcher.is_empty() => GIVEN.get_or_init(|| launcher),
         _ if std::env::var_os("SUPERCOV_PACKAGE_ROOT").is_some() => "npx supercov",
         _ => "supercov",
     }
