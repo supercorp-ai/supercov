@@ -35,6 +35,9 @@ tasks.processResources {
     doFirst { require(file("../build/release.properties").isFile) { "Run `node scripts/jvm-release.mjs` first: it writes the digests of the release this plugin downloads." } }
 }
 
+// As every package of Supercov's does.
+tasks.jar { metaInf { from("../../../LICENSE") } }
+
 tasks.javadoc { (options as StandardJavadocDocletOptions).addBooleanOption("Xdoclint:all,-missing", true) }
 
 // Where the tests' builds find the plugin: the builds that Supercov starts in
