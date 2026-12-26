@@ -57,6 +57,10 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     .map(|word| word.trim_start_matches("./").to_owned())
 }
 
+fn makes(word: &str) -> bool {
+    matches!(word, "gmake" | "make")
+}
+
 impl Says {
     /// Of `command`, with the scripts of the project's it runs written out.
     pub(crate) fn of(root: &Path, command: &str) -> Self {
@@ -70,7 +74,7 @@ impl Says {
                         .is_ok_and(|metadata| metadata.is_file() && metadata.len() < SCRIPT)
             })
             .collect::<Vec<_>>();
-        if said.iter().any(|word| matches!(word.as_str(), "make" | "gmake")) {
+        if said.iter().any(|word| makes(word)) {
             scripts.extend(MAKEFILES.map(|name| root.join(name)));
         }
         for script in scripts {
@@ -110,6 +114,10 @@ impl Says {
         let tests = |target: &str| matches!(target, "check" | "RUN_TESTS" | "test");
         let mut targets = self.after("--target").chain(self.after("-t"));
         self.words.iter().any(|word| word == "--build") && !targets.any(tests)
+    }
+
+    fn makes(&self) -> bool {
+        self.words.iter().any(|word| makes(word))
     }
 
     fn names(&self, directory: &str) -> bool {
@@ -164,6 +172,11 @@ pub(crate) fn builds(root: &Path, files: &CppFiles, says: &Says) -> Vec<Build> {
     let asked = asked.collect::<BTreeSet<_>>();
     if !asked.is_empty() && root.join("CMakeLists.txt").is_file() {
         return asked.into_iter().map(|directory| of(directory, false)).collect();
+    }
+    // A makefile somebody wrote builds what it tests.
+    let makes = MAKEFILES.iter().any(|name| root.join(name).is_file());
+    if says.makes() && makes && files.builds.iter().all(|build| !build.is_empty()) {
+        return Vec::new();
     }
     match files.builds.as_slice() {
         [only] => vec![of(only, true)],
@@ -363,6 +376,15 @@ pub(crate) fn configured_in(workspace: &Path) -> Vec<String> {
     found
 }
 
+/// Says where a program writes what it ran. A build is not told: a program it
+/// starts, to list its tests or to write a source, is no test.
+pub(crate) fn recording(state: &State) -> (OsString, OsString) {
+    (
+        OsString::from("SUPERCOV_CPP_EVIDENCE"),
+        state.evidence().into_os_string(),
+    )
+}
+
 /// What the build and the tests run with: `state`'s tools before any other.
 pub(crate) fn environment(
     state: &State,
@@ -389,7 +411,6 @@ pub(crate) fn environment(
     let paths = std::env::join_paths(paths).unwrap_or(path);
     environment.extend([
         (OsString::from("PATH"), paths),
-        (OsString::from("SUPERCOV_CPP_EVIDENCE"), state.evidence().into_os_string()),
         (
             OsString::from("CMAKE_C_COMPILER_LAUNCHER"),
             launcher.clone().into_os_string(),

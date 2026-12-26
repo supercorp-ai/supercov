@@ -122,7 +122,6 @@ pub(crate) struct Process {
 struct Record<'a> {
     kind: u32,
     framework: u32,
-    began: u64,
     ended: u64,
     name: &'a [u8],
     numbers: &'a [u8],
@@ -144,7 +143,6 @@ fn records(bytes: &[u8]) -> impl Iterator<Item = Record<'_>> {
         Some(Record {
             kind: word(0),
             framework: word(3),
-            began: wide(4),
             ended: wide(6),
             name,
             numbers,
@@ -549,6 +547,17 @@ pub(crate) fn credit(
             continue;
         }
         let command = naming.command(&process);
+        // The command built something too, and the build ran it.
+        if !listed.is_empty() {
+            let entry = Entry {
+                setup: true,
+                status: "passed".into(),
+                reached: process.rest,
+                ..Entry::default()
+            };
+            add(".", format!("{command}{OUTSIDE}"), entry);
+            continue;
+        }
         // Where the C library does not say how a program ended, it is the last
         // that makes a build stop.
         let ended_well = match process.exit {

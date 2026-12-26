@@ -689,7 +689,6 @@ pub(crate) struct PreparedCppProject {
     /// first number.
     pub(crate) planned: Vec<(String, u32, CppFile)>,
     pub(crate) digests: BTreeMap<String, String>,
-    pub(crate) layout: Layout,
     /// Every file of the copy that is not as the project has it.
     pub(crate) rewritten: Vec<String>,
 }
@@ -795,7 +794,6 @@ pub(crate) fn prepare_cpp_project(
         planned: planned.collect(),
         files,
         digests,
-        layout,
         rewritten,
     })
 }

@@ -64,8 +64,9 @@ pub(crate) struct Compiled {
     pub(crate) source: String,
     /// Each measured file's digest and the marks in it that were compiled.
     pub(crate) files: BTreeMap<String, (String, Vec<u32>)>,
-    /// Whether it only compiled as the author wrote it.
-    pub(crate) plain: bool,
+    /// The project's files in it where it only compiled as the author wrote
+    /// them.
+    pub(crate) plain: Vec<String>,
 }
 
 /// The name a program was started by.
@@ -449,7 +450,7 @@ impl Compile {
         };
         if first.status.success() {
             show(&first.stderr);
-            self.note(false);
+            self.note(Vec::new());
             return 0;
         }
         self.repair(&first).unwrap_or_else(|error| {
@@ -495,7 +496,7 @@ impl Compile {
         for _ in 0..ROUNDS {
             let output = self.compile(precise).map_err(said)?;
             if output.status.success() {
-                self.note(false);
+                self.note(Vec::new());
                 return Ok(0);
             }
             last = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -527,13 +528,46 @@ impl Compile {
         )
         .and_then(|mut file| writeln!(file, "{}: {refusal}", self.asked.source().display()));
         let plain = self.plain().map_err(said)?;
-        self.note(true);
+        self.note(self.files_of_the_plain());
         Ok(plain.status.code().unwrap_or(1))
+    }
+
+    /// The project's files that [`Self::plain`] compiles.
+    fn files_of_the_plain(&self) -> Vec<String> {
+        const ALONE: [&str; 4] = ["-c", "-MD", "-MMD", "-MP"];
+        const WITH_A_FILE: [&str; 4] = ["-MF", "-MQ", "-MT", "-o"];
+        let mut arguments = Vec::new();
+        let mut given = self.plain_arguments().into_iter();
+        while let Some(argument) = given.next() {
+            let text = argument.to_string_lossy();
+            if WITH_A_FILE.iter().any(|option| *option == text) {
+                given.next();
+            } else if !ALONE.iter().any(|option| *option == text) {
+                arguments.push(argument);
+            }
+        }
+        arguments.push("-MM".into());
+        let mut command = self.command(arguments.into_iter());
+        let rule = command.stdout(Stdio::piped()).launch_output();
+        let rule = rule.map(|output| output.stdout).unwrap_or_default();
+        let rule = String::from_utf8_lossy(&rule).replace("\\\n", " ");
+        let read = words(&rule).into_iter();
+        let read = read.filter_map(|word| {
+            let path = absolute(Path::new(&word));
+            let local = path.strip_prefix(&self.place.root).ok()?;
+            Some(local.to_string_lossy().replace('\\', "/"))
+        });
+        read.collect()
     }
 
     /// Compiles what the author wrote: the project's own files, but for what
     /// a build made in the copy.
     fn plain(&self) -> std::io::Result<Output> {
+        let arguments = self.plain_arguments();
+        self.command(arguments.into_iter()).launch_output()
+    }
+
+    fn plain_arguments(&self) -> Vec<OsString> {
         let of_a_build = |local: &Path| {
             let builds = self.place.builds.iter();
             builds.filter(|build| !build.is_empty()).any(|build| local.starts_with(build))
@@ -572,12 +606,12 @@ impl Compile {
             arguments.extend(together.into_iter().flatten());
             arguments.push(argument.clone());
         }
-        self.command(arguments.into_iter()).launch_output()
+        arguments
     }
 
     /// Writes down what is in the objects that were written. What cannot be
     /// read has no marks, and what is in it counts as never compiled.
-    fn note(&self, plain: bool) {
+    fn note(&self, plain: Vec<String>) {
         let source = absolute(self.asked.source());
         let source = source.strip_prefix(&self.place.workspace).unwrap_or(&source);
         let layout = self.state.json::<Layout>("layout.json");
@@ -593,7 +627,7 @@ impl Compile {
                 source: source.to_string_lossy().replace('\\', "/"),
                 object,
                 files: BTreeMap::new(),
-                plain,
+                plain: plain.clone(),
             };
             for mark in marks(&bytes) {
                 let place = firsts.partition_point(|(first, ..)| *first <= mark);
@@ -647,9 +681,17 @@ impl Compile {
             places.push((error, local, row, column));
         }
         let mut found = BTreeMap::<String, BTreeSet<u32>>::new();
-        // What errors point at, then what the notes beside them do, and at
-        // last all of a file that has any.
-        for (errors, whole) in [(true, false), (false, false), (true, true)] {
+        // What errors point into, then what the notes beside them do, and only
+        // then what is near, and at last all of a file that has any.
+        for (errors, near) in [
+            (true, None),
+            (false, None),
+            (true, Some(0)),
+            (false, Some(0)),
+            (true, Some(2)),
+            (true, Some(8)),
+            (true, Some(usize::MAX)),
+        ] {
             for (_, file, row, column) in places.iter().filter(|place| place.0 == errors) {
                 let known = files
                     .entry(file.clone())
@@ -657,7 +699,7 @@ impl Compile {
                 let Some(known) = known else {
                     continue;
                 };
-                let sites = known.around(*row, *column, whole);
+                let sites = known.around(*row, *column, near);
                 if !sites.is_empty() {
                     found.entry(file.clone()).or_default().extend(sites);
                 }
@@ -704,30 +746,25 @@ impl Known {
         self.begins = begins;
     }
 
-    /// What is around a place, or else near it; all there is if `whole`.
-    fn around(&self, row: usize, column: usize, whole: bool) -> BTreeSet<u32> {
+    /// The smallest probe around a place, or every one within `near` lines.
+    fn around(&self, row: usize, column: usize, near: Option<usize>) -> BTreeSet<u32> {
         let body = &self.text[self.begins..];
         let mut starts = vec![0];
         starts.extend(memchr::memchr_iter(b'\n', body).map(|at| at + 1));
         let line = |row: usize| starts.get(row).copied().unwrap_or(body.len());
         let row = row.saturating_sub(1);
-        let at = (line(row) + column.saturating_sub(1)).min(body.len());
-        let around = self.marks.iter();
-        let around = around.filter(|mark| mark.start <= at && at < mark.end);
-        if let Some(mark) = around.min_by_key(|mark| mark.end - mark.start) {
-            return BTreeSet::from([mark.site]);
-        }
-        for lines in [0, 2, 8] {
-            let (from, to) = (line(row.saturating_sub(lines)), line(row + lines + 1));
-            let near = self.marks.iter();
-            let near = near.filter(|mark| mark.start < to && mark.end > from);
-            let near = near.map(|mark| mark.site).collect::<BTreeSet<_>>();
-            if !near.is_empty() {
-                return near;
-            }
-        }
-        let all = self.marks.iter().filter(|_| whole);
-        all.map(|mark| mark.site).collect()
+        let Some(near) = near else {
+            let at = (line(row) + column.saturating_sub(1)).min(body.len());
+            let around = self.marks.iter();
+            let around = around.filter(|mark| mark.start <= at && at < mark.end);
+            let smallest = around.min_by_key(|mark| mark.end - mark.start);
+            return smallest.into_iter().map(|mark| mark.site).collect();
+        };
+        let from = line(row.saturating_sub(near));
+        let to = line(row.saturating_add(near).saturating_add(1));
+        let near = self.marks.iter();
+        let near = near.filter(|mark| mark.start < to && mark.end > from);
+        near.map(|mark| mark.site).collect()
     }
 }
 

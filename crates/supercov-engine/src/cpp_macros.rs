@@ -121,11 +121,9 @@ pub(crate) struct Macros {
     classes: BTreeMap<Vec<u8>, (Class, bool)>,
     /// `#define KB *(1 << 10)`, for `128 KB`: of the operand before it.
     trailing: BTreeSet<Vec<u8>>,
-    /// `#define BOTH a + b`: what is next to it can reach into it, so nothing
-    /// written may have it at its edge.
-    loose: BTreeSet<Vec<u8>>,
-    /// The loose ones whose operator binds no tighter than `&&`: a condition
-    /// can end in the middle of one.
+    /// Those that stand for an operand and an operator no tighter than `&&`,
+    /// with no parentheses around them: a condition can end in the middle of
+    /// one.
     weak: BTreeSet<Vec<u8>>,
     /// Those with a `case` or a `default` in them.
     labeling: BTreeSet<Vec<u8>>,
@@ -143,12 +141,8 @@ pub(crate) struct Macros {
 pub(crate) struct Masked {
     /// As long as the file, each token where it is in the file.
     pub(crate) text: Vec<u8>,
-    /// Ranges nothing written may begin or end in.
-    pub(crate) frozen: Vec<(usize, usize)>,
-    /// Those of them a condition may begin or end in.
+    /// Ranges no condition may begin or end in.
     pub(crate) whole: Vec<(usize, usize)>,
-    /// Where an `#if` is inside a statement.
-    pub(crate) fragile: Vec<usize>,
     /// What an `#if` leaves unread where its branches are no whole
     /// statements: every branch but the first.
     pub(crate) unread: Vec<(usize, usize)>,
@@ -312,15 +306,6 @@ const NOT_TYPES: &[&[u8]] = &[
 /// Macros made of others settle within as many rounds as they are deep.
 const DEEPEST: usize = 16;
 
-/// Whether `text` leaves a statement, or holds a label one is left for.
-pub(crate) fn jumps(text: &[u8]) -> bool {
-    let lexed = Lexed::of_a_macro(text);
-    (0..lexed.tokens.len()).any(|index| {
-        let text = lexed.text(index);
-        text == b":" || JUMPS.contains(&text)
-    })
-}
-
 /// Whether a name looks like a macro's: capitals, and an `_` among them.
 fn reads_as_a_macro(name: &[u8]) -> bool {
     let capital = |byte: &u8| byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_';
@@ -355,7 +340,6 @@ impl Macros {
             self.classes = classes;
         }
         self.trailing = self.names(|definition| self.trails(definition));
-        self.loose = self.names(|definition| self.is_loose(definition));
         self.weak = self.names(|definition| self.is_weak(definition));
         self.calling = self.spread(|definition| {
             definition
@@ -680,26 +664,22 @@ impl Macros {
     /// What `source` is parsed as.
     pub(crate) fn mask(&self, source: &[u8]) -> Masked {
         let mut out = source.to_vec();
-        let mut frozen = Vec::new();
         let mut whole = Vec::new();
-        let (fragile, unread) = self.conditionals(source, &mut out);
+        let unread = self.conditionals(source, &mut out);
         let kept = out.clone();
         let lexed = Lexed::of(&kept);
         let mut index = 0;
         while index < lexed.tokens.len() {
-            index = self.put_over(&lexed, index, &mut out, &mut frozen, &mut whole);
+            index = self.put_over(&lexed, index, &mut out, &mut whole);
         }
         for pass in [types, comparisons, sizes] {
             let kept = out.clone();
             pass(&Lexed::of(&kept), &mut out);
         }
-        frozen.sort_unstable();
         whole.sort_unstable();
         Masked {
             text: out,
-            frozen,
             whole,
-            fragile,
             unread,
         }
     }
@@ -711,7 +691,6 @@ impl Macros {
         lexed: &Lexed,
         index: usize,
         out: &mut [u8],
-        frozen: &mut Vec<(usize, usize)>,
         whole: &mut Vec<(usize, usize)>,
     ) -> usize {
         let name = lexed.text(index);
@@ -733,7 +712,6 @@ impl Macros {
             let (open, close) = (lexed.tokens[index + 1], lexed.tokens[close]);
             fill(&mut out[start..open.end], b' ');
             fill(&mut out[close.start..close.end], b' ');
-            frozen.push((start, close.end));
             whole.push((start, close.end));
             return index + 2;
         }
@@ -765,11 +743,8 @@ impl Macros {
                         b'_'
                     };
                     fill(&mut out[from..end], filler);
-                } else if self.loose.contains(name) {
-                    frozen.push((start, past));
-                    if self.weak.contains(name) {
-                        whole.push((start, past));
-                    }
+                } else if self.weak.contains(name) {
+                    whole.push((start, past));
                 }
             }
             Class::Blank => {
@@ -789,7 +764,6 @@ impl Macros {
                 fill(&mut out[start..open], b' ');
                 fill(&mut out[closing..past], b' ');
                 // Nothing written may take in one of the brackets only.
-                frozen.extend([(start, open), (closing, past)]);
                 whole.extend([(start, open), (closing, past)]);
             }
             Class::Loop => {
@@ -801,7 +775,6 @@ impl Macros {
                     if open < lexed.tokens[last].start {
                         out[open] = b'1';
                     }
-                    frozen.push((start, past));
                     whole.push((start, past));
                 }
                 return last + 1;
@@ -817,20 +790,15 @@ impl Macros {
 
     /// Blanks the preprocessor's lines. The branches of an `#if` all stay
     /// where each is whole statements or declarations; where they split one,
-    /// only the first does. Says where an `#if` is inside a statement, and
-    /// what was left out.
-    fn conditionals(&self, source: &[u8], out: &mut [u8]) -> (Vec<usize>, Vec<(usize, usize)>) {
+    /// only the first does. Says what was left out.
+    fn conditionals(&self, source: &[u8], out: &mut [u8]) -> Vec<(usize, usize)> {
         let lexed = Lexed::of(source);
-        let mut fragile = Vec::new();
         let mut unread = Vec::new();
         // A group's inner ones come before it, so what is left out of it may
         // take in what was left out of them.
         for group in groups(&lexed) {
             let first = group[0];
             let splits = !self.is_between_statements(&lexed, first);
-            if splits {
-                fragile.push(lexed.tokens[first].start);
-            }
             let whole = group
                 .windows(2)
                 .all(|pair| is_whole(&lexed, pair[0], pair[1]));
@@ -845,9 +813,8 @@ impl Macros {
         for line in lines.filter(|token| token.kind == TokenKind::Directive) {
             fill(&mut out[line.start..line.end], b' ');
         }
-        fragile.sort_unstable();
         unread.sort_unstable();
-        (fragile, unread)
+        unread
     }
 
     /// Whether what is before token `index` ends a statement, so that one may
@@ -1471,12 +1438,12 @@ mod tests {
         ] {
             assert_eq!(text(definitions, source), masked, "{source}");
         }
-        let frozen = |definitions, source| masked(definitions, source).frozen;
-        assert_eq!(frozen("#define SUM a + b", "x = SUM;"), [(4, 7)]);
-        assert_eq!(frozen("#define SUM(a) -a + 1", "x = SUM(2);"), [(4, 10)]);
-        assert_eq!(frozen("#define SUM (a + b)[c + d]", "x = SUM;"), []);
-        assert_eq!(frozen("#define SUM -a.b", "x = SUM;"), []);
-        assert_eq!(frozen("#define SUM a + b;", "x = SUM;"), []);
+        let frozen = |definitions, source| masked(definitions, source).whole;
+        assert_eq!(frozen("#define ANY a || b", "x = ANY;"), [(4, 7)]);
+        assert_eq!(frozen("#define ANY(a) -a || 1", "x = ANY(2);"), [(4, 10)]);
+        assert_eq!(frozen("#define SUM a + b", "x = SUM;"), []);
+        assert_eq!(frozen("#define ANY (a || b)[c || d]", "x = ANY;"), []);
+        assert_eq!(frozen("#define ANY a || b;", "x = ANY;"), []);
         assert_eq!(
             frozen("#define P(t) const t", "P(int) f();"),
             [(0, 2), (5, 6)]
@@ -1489,25 +1456,22 @@ mod tests {
 
     #[test]
     fn the_preprocessors_lines_are_blank_and_its_branches_stay_where_whole() {
-        for (source, masked, fragile, unread) in [
-            ("#include <a>\nint b;", "            \nint b;", 0, 0),
+        for (source, masked, unread) in [
+            ("#include <a>\nint b;", "            \nint b;", 0),
             (
                 "#if A\nint a;\n#else\nint b;\n#endif\n",
                 "     \nint a;\n     \nint b;\n      \n",
-                0,
                 0,
             ),
             // The second would open the function's body again.
             (
                 "#ifdef A\nint f() {\n#else\nint g() {\n#endif\n}",
                 "        \nint f() {\n     \n         \n      \n}",
-                0,
                 1,
             ),
             (
                 "#ifdef A\n}\n#elif B\n}\n#endif\n",
                 "        \n}\n       \n \n      \n",
-                0,
                 1,
             ),
             // What an `if` holds.
@@ -1515,64 +1479,54 @@ mod tests {
                 "if (a)\n#if A\nb();\n#else\nc();\n#endif",
                 "if (a)\n     \nb();\n     \n    \n      ",
                 1,
-                1,
             ),
             (
                 "if (a)\n#if A\nb();\n#endif",
                 "if (a)\n     \nb();\n      ",
-                1,
                 0,
             ),
             (
                 "f(a,\n#if A\nb,\n#endif\nc);",
                 "f(a,\n     \nb,\n      \nc);",
                 0,
-                0,
             ),
             (
                 "a = b[c,\n#if A\nd\n#endif\n];",
                 "a = b[c,\n     \nd\n      \n];",
                 0,
-                0,
             ),
             (
                 "f(a)[b] +\n#if A\nc\n#endif\n;",
                 "f(a)[b] +\n     \nc\n      \n;",
-                1,
                 0,
             ),
-            ("a +\n#if A\nb\n#endif\n;", "a +\n     \nb\n      \n;", 1, 0),
+            ("a +\n#if A\nb\n#endif\n;", "a +\n     \nb\n      \n;", 0),
             // A macro that is nothing ends nothing.
             (
                 "a; API\n#if A\nb;\n#endif",
                 "a;    \n     \nb;\n      ",
-                0,
                 0,
             ),
             (
                 "a; OPT(1)\n#if A\nb;\n#endif",
                 "a;       \n     \nb;\n      ",
                 0,
-                0,
             ),
-            (") \n#if A\nb;\n#endif", ") \n     \nb;\n      ", 1, 0),
+            (") \n#if A\nb;\n#endif", ") \n     \nb;\n      ", 0),
             (
                 "a\n#endif\n#else\n#elifdef A",
                 "a\n      \n     \n          ",
-                0,
                 0,
             ),
             (
                 "#pragma once\n#if A\n#if B\n#endif\n#endif",
                 "            \n     \n     \n      \n      ",
                 0,
-                0,
             ),
         ] {
             let read = super::tests::masked("#define API inline\n#define OPT(x)", source);
             let text = String::from_utf8(read.text).unwrap();
             assert_eq!(text, masked, "{source}");
-            assert_eq!(read.fragile.len(), fragile, "{source}");
             assert_eq!(read.unread.len(), unread, "{source}");
         }
     }
@@ -1733,7 +1687,6 @@ mod tests {
         ] {
             assert_eq!(macros.ends_a_statement(text.as_bytes()), ends, "{text}");
         }
-        assert!(jumps(b"return a;") && jumps(b"a: b") && !jumps(b"a(b)"));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use crate::cpp_build::{Says, builds, configured_in, environment, is_built};
+use crate::cpp_build::{Says, builds, configured_in, environment, is_built, recording};
 use crate::cpp_compiler::{Place, make_tools};
 use crate::cpp_evidence::{
     Naming, cpp_coverage_model, cpp_declaration, credit, everything, listed, name_kinds,
@@ -299,12 +299,14 @@ pub fn run_direct_cpp(
             }
         }
         let test = request.command[1..].iter().map(OsString::from).collect();
+        let mut test = command(request.command[0].clone().into(), test, None);
+        test.environment.get_or_insert_default().push(recording(&state));
         let plan = ExecutionPlan {
             preparation,
             test: ExecutionPhase {
                 name: "test".into(),
                 kind: PhaseKind::Test,
-                command: command(request.command[0].clone().into(), test, None),
+                command: test,
             },
         };
         let options = SupervisionOptions::from_environment().map_err(said)?;

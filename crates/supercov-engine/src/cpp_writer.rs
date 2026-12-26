@@ -364,7 +364,9 @@ impl Writer<'_> {
                     (true, true) => ("", ""),
                     (true, false) => ("~", ""),
                 };
-                [before, &number, after].map(|text| self.put(text));
+                for text in [before, &number, after] {
+                    self.put(text);
+                }
                 return;
             }
         };

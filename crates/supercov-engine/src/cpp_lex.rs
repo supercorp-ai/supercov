@@ -293,13 +293,6 @@ impl Lines {
         let line = self.0.partition_point(|start| *start <= at);
         (line, at - self.0[line - 1] + 1)
     }
-
-    /// The byte at a line and column, which a compiler may name past the
-    /// text's end.
-    pub(crate) fn at(&self, line: usize, column: usize) -> Option<usize> {
-        let start = self.0.get(line.checked_sub(1)?)?;
-        Some(start + column.saturating_sub(1))
-    }
 }
 
 #[cfg(test)]
@@ -442,10 +435,6 @@ mod tests {
         let lines = Lines::of(b"ab\n\ncd");
         for (at, position) in [(0, (1, 1)), (2, (1, 3)), (3, (2, 1)), (5, (3, 2))] {
             assert_eq!(lines.position(at), position);
-            assert_eq!(lines.at(position.0, position.1), Some(at));
         }
-        assert_eq!(lines.at(4, 1), None);
-        assert_eq!(lines.at(0, 1), None);
-        assert_eq!(lines.at(2, 0), Some(3));
     }
 }
