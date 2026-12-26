@@ -660,6 +660,8 @@ struct Properties {
     ty: Option<Ty>,
     /// Whether any is a `var`.
     var: bool,
+    /// Whether any is a number other than an `Int`.
+    no_int: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -874,15 +876,17 @@ impl ProjectIndex {
         let ty = named_children(declaration)
             .find(|child| child.kind().ends_with("type"))
             .map(|ty| kotlin_type(text(ty, source)));
+        let no_int = matches!(ty, Some(Ty::Prim(prim)) if prim != Prim::Int);
         self.properties
             .entry(name)
             .and_modify(|seen| {
                 seen.var |= var;
+                seen.no_int |= no_int;
                 if seen.ty != ty {
                     seen.ty = None;
                 }
             })
-            .or_insert(Properties { ty, var });
+            .or_insert(Properties { ty, var, no_int });
     }
 
     /// The type of `x.name`, where every property of the name in the project
@@ -891,6 +895,12 @@ impl ProjectIndex {
     fn property_type(&self, name: &str) -> Option<Ty> {
         let ty = self.properties.get(name)?.ty.clone()?;
         matches!(ty, Ty::Str | Ty::Object(_)).then_some(ty)
+    }
+
+    /// Whether the project has a property of this name that is a number other
+    /// than an `Int` (a buffer's `size: Long`).
+    fn property_of_no_int(&self, name: &str) -> bool {
+        self.properties.get(name).is_some_and(|seen| seen.no_int)
     }
 
     /// Whether `+=` on a property of this name calls a function
@@ -6031,7 +6041,13 @@ impl Enumerator<'_> {
                     .map_or("", |name| text(name, self.source));
                 let safe = children(node).any(|child| child.kind() == "?.");
                 let ty = match name {
-                    "size" | "length" | "lastIndex" | "ordinal" => Ty::Prim(Prim::Int),
+                    "size" | "length" | "lastIndex" | "ordinal" => {
+                        if self.index.property_of_no_int(name) {
+                            Ty::Unknown
+                        } else {
+                            Ty::Prim(Prim::Int)
+                        }
+                    }
                     _ => {
                         let receiver = named_children(node).next();
                         if receiver.is_some_and(|receiver| text(receiver, self.source) == "this") {
@@ -8847,12 +8863,24 @@ fun negShort(s: Short): Int = -s
 fun negIf(c: Boolean, a: Int, b: Int): Int = -if (c) a else b
 fun length(): Int = 1
 fun long(f: File, n: Int): Long = f.length() + n
+class Buffer(val size: Long, val length: Int)
+fun sized(b: Buffer, n: Int): Long = b.size + n
+fun long(b: Buffer, n: Int): Int = b.length + n
 "#;
         let listed = enumerated("a/P.kt", source);
         let long = listed
             .iter()
             .find(|mutant| mutant.start.0 == 14 && mutant.mutator == Mutator::Math);
         assert!(long.expect("a sum").probe.is_none(), "{long:?}");
+        let probed = [16, 17].map(|line| {
+            listed
+                .iter()
+                .find(|mutant| mutant.start.0 == line && mutant.mutator == Mutator::Math)
+                .expect("a sum")
+                .probe
+                .is_some()
+        });
+        assert_eq!(probed, [false, true]);
         for line in 3..=12 {
             let mutator = if line >= 11 {
                 Mutator::InvertNegs
