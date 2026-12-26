@@ -11,7 +11,9 @@ INFECTION = HOME / "tools/infection/vendor/bin/infection"
 PROJECTS = {
     "diff": {"source": "src", "env": {}, "phpunit": 13, "driver": True},
     "psr7": {"source": "src", "env": {}, "phpunit": 9, "driver": False},
-    "php-parser": {"source": "lib/PhpParser", "env": {}, "phpunit": 9, "driver": False},
+    # Its two parsers are generated tables with 8,000 mutants each.
+    "php-parser": {"source": "lib/PhpParser", "env": {}, "phpunit": 9, "driver": False,
+                   "filter": "^(?!lib/PhpParser/Parser/Php[78]\\.php)", "excludes": ["Parser/Php7.php", "Parser/Php8.php"]},
     "math": {"source": "src", "env": {"CALCULATOR": "Native"}, "phpunit": 11, "driver": False},
     "math13": {"source": "src", "env": {"CALCULATOR": "Native"}, "phpunit": 13, "driver": True},
 }
@@ -74,7 +76,7 @@ def coverage_commands(name):
 def infection_config(name):
     path = directory(name) / "infection.json"
     path.write_text(json.dumps({
-        "source": {"directories": [PROJECTS[name]["source"]]},
+        "source": {"directories": [PROJECTS[name]["source"]], "excludes": PROJECTS[name].get("excludes", [])},
         "mutators": {"@default": True},
     }))
     return path

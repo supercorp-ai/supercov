@@ -96,6 +96,8 @@ final class Compiler
     private NodeTraverserFactory $traversers;
     /** @var list<array> */
     public array $mutants = [];
+    /** @var array<int, Infection\Mutation\Mutation> the mutants by number, for exact.php */
+    public array $made = [];
 
     public function __construct()
     {
@@ -132,7 +134,7 @@ final class Compiler
                 foreach ($this->generator->generate($node) as $mutation) {
                     $this->found[] = [$node, $mutation];
                 }
-                if ($node instanceof Stmt\ClassLike && $node->namespacedName !== null) {
+                if ($node instanceof Stmt\ClassLike && isset($node->namespacedName)) {
                     $this->classes[] = $node->namespacedName->toString();
                 }
                 return null;
@@ -150,12 +152,12 @@ final class Compiler
             ];
             $placed = $this->place($node, $mutation->getMutatedNode()->unwrap());
             if ($placed === null) {
-                $own[] = [$mutant, $node, $mutation->getMutatedNode()->unwrap()];
+                $own[] = [$mutant, $node, $mutation];
                 continue;
             }
             [$site, $code] = $placed;
             $list = $sites->offsetExists($site) ? $sites[$site] : [];
-            $list[] = [$mutant, $code];
+            $list[] = [$mutant, $code, $mutation];
             $sites[$site] = $list;
         }
         // Outer sites first, so their switches are put around the inner ones.
@@ -170,7 +172,8 @@ final class Compiler
             $list = $sites[$site];
             $first = $this->next;
             $codes = [];
-            foreach ($list as [$mutant, $code]) {
+            foreach ($list as [$mutant, $code, $mutation]) {
+                $this->made[$this->next] = $mutation;
                 $this->mutants[] = ['n' => $this->next] + $mutant + ['kind' => 'switch'];
                 $codes[$this->next++] = $this->printer->code($code);
             }
@@ -192,9 +195,10 @@ final class Compiler
         }
         $this->loops($tree, $help, $edits);
         $files = [];
-        foreach ($own as [$mutant, $node, $mutated]) {
+        foreach ($own as [$mutant, $node, $mutation]) {
+            $this->made[$this->next] = $mutation;
             $this->mutants[] = ['n' => $this->next] + $mutant + ['kind' => 'file'];
-            $files[$this->next++] = $this->rewritten($source, $node, $mutated, $help);
+            $files[$this->next++] = $this->rewritten($source, $node, $mutation->getMutatedNode()->unwrap(), $help);
         }
         return [$edits->apply($source), $files];
     }
@@ -249,8 +253,22 @@ final class Compiler
             }
             $mutated = self::with($parent, $node, $mutated);
             $node = $parent;
+            if (self::spoils($node, $mutated)) {
+                return null;
+            }
         }
-        return [$node, $mutated];
+        return self::spoils($node, $mutated) ? null : [$node, $mutated];
+    }
+
+    /** Whether PHP warns about this or refuses it when the file is loaded, whichever mutant is on. */
+    private static function spoils(Node $node, int|Node|array $mutated): bool
+    {
+        if (!$mutated instanceof Stmt\Break_ && !$mutated instanceof Stmt\Continue_) {
+            return false;
+        }
+        $loops = self::loopsOf($node);
+        $levels = $mutated->num instanceof Node\Scalar\Int_ ? $mutated->num->value : 1;
+        return $levels < 1 || $levels > count($loops) || $mutated instanceof Stmt\Continue_ && $loops[$levels - 1] instanceof Stmt\Switch_;
     }
 
     /** The one child in which two nodes differ, if there is just one. */
@@ -319,9 +337,7 @@ final class Compiler
         if ($node instanceof Stmt) {
             return !$node instanceof Stmt\ElseIf_ && !$node instanceof Stmt\Else_ && !$node instanceof Stmt\Case_
                 && !$node instanceof Stmt\Catch_ && !$node instanceof Stmt\Finally_ && !$node instanceof Stmt\ClassMethod
-                && !$node instanceof Stmt\ClassLike && !$node instanceof Stmt\Static_ && $parent !== null && !$parent instanceof Stmt\ClassLike
-                // Compiled anywhere in a file, this warns when the file is loaded.
-                && !($mutated instanceof Stmt\Continue_ && self::loopOf($node) instanceof Stmt\Switch_);
+                && !$node instanceof Stmt\ClassLike && !$node instanceof Stmt\Static_ && $parent !== null && !$parent instanceof Stmt\ClassLike;
         }
         if (!$node instanceof Expr || !$mutated instanceof Expr) {
             return false;
@@ -345,7 +361,7 @@ final class Compiler
             $parent instanceof Stmt\Foreach_ => $parent->expr === $node && !$parent->byRef,
             $parent instanceof Stmt\Return_ => !(self::functionOf($parent)?->returnsByRef() ?? false),
             $parent instanceof Node\ArrayItem => !$parent->byRef,
-            $parent instanceof Expr\List_ => false,
+            $parent instanceof Expr\List_, $parent instanceof Stmt\Break_, $parent instanceof Stmt\Continue_ => false,
             // A chain that is only looked at, or written through, stays one.
             ($parent instanceof Expr\ArrayDimFetch || $parent instanceof Expr\PropertyFetch || $parent instanceof Expr\NullsafePropertyFetch)
                 && $parent->var === $node => !($node instanceof Expr\Variable || $node instanceof Expr\ArrayDimFetch
@@ -354,15 +370,20 @@ final class Compiler
         };
     }
 
-    /** What a `continue` here would continue. */
-    private static function loopOf(Node $node): ?Node
+    /**
+     * The loops and switches a `break` here can leave, innermost first.
+     *
+     * @return list<Node>
+     */
+    private static function loopsOf(Node $node): array
     {
+        $loops = [];
         for ($up = $node->getAttribute('parent'); $up !== null && !$up instanceof Node\FunctionLike; $up = $up->getAttribute('parent')) {
             if ($up instanceof Stmt\For_ || $up instanceof Stmt\Foreach_ || $up instanceof Stmt\While_ || $up instanceof Stmt\Do_ || $up instanceof Stmt\Switch_) {
-                return $up;
+                $loops[] = $up;
             }
         }
-        return null;
+        return $loops;
     }
 
     /**
@@ -423,6 +444,9 @@ final class Compiler
     }
 }
 
+if (realpath($_SERVER['argv'][0]) !== __FILE__) {
+    return;
+}
 [, $project, $directory, $copy, $out] = $argv;
 $filter = $argv[5] ?? '';
 chdir($project);
