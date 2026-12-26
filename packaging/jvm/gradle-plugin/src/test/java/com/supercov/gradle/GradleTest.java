@@ -120,7 +120,7 @@ class GradleTest {
         project("");
         String script = write("../supercov.init.gradle", "initscript {\n    repositories { " + REPOSITORY + " }\n"
             + "    dependencies { classpath 'com.supercov:supercov-gradle-plugin:" + System.getProperty("supercov.test.version") + "' }\n}\n"
-            + "apply plugin: com.supercov.gradle.SupercovPlugin\n").toRealPath().toString();
+            + "apply plugin: com.supercov.gradle.SupercovPlugin\n").normalize().toString();
         assertContains(succeeds("supercovTest", "--init-script", script, "--configuration-cache"),
             "command: gradle test --init-script " + script + "\n", "Total       2");
         write("build.gradle", PLUGIN);
@@ -132,7 +132,8 @@ class GradleTest {
     }
 
     private void project(String plugin) throws Exception {
-        directory = Files.createDirectory(directory.resolve("shop"));
+        // By its long name, which Windows's temporary directory may not have.
+        directory = Files.createDirectory(directory.toRealPath().resolve("shop"));
         repository = new Repository(directory);
         write("settings.gradle", "pluginManagement { repositories { " + REPOSITORY + "; gradlePluginPortal() } }\n" + plugin
             + "rootProject.name = 'shop'\ninclude 'core', 'web'\n");

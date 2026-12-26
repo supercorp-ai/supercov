@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +47,15 @@ public final class Supercov {
 
     public static boolean isWindows() {
         return Platform.isWindows();
+    }
+
+    /** Refuses a setting that does not exist: one with a typo would leave a limit unchecked without a word. */
+    public static void check(Collection<String> given, List<String> settings) {
+        for (String name : given) {
+            if (name.startsWith("supercov.") && !settings.contains(name)) {
+                throw new SupercovException("Supercov has no setting " + name + ". It has " + String.join(", ", settings) + ".");
+            }
+        }
     }
 
     /** Runs the tests, measured, and says what they covered. */

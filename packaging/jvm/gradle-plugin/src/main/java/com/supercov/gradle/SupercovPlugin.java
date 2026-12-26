@@ -151,14 +151,9 @@ public class SupercovPlugin implements Plugin<PluginAware> {
     /** The settings, which are properties: given with {@code -P}, or kept in {@code gradle.properties}. */
     private static Map<String, String> settings(Project root) {
         ProviderFactory providers = root.getProviders();
-        // One with a typo would leave a limit unchecked without a word.
         // Gradle lists them since 8.0.
         if (GradleVersion.current().compareTo(GradleVersion.version("8.0")) >= 0) {
-            for (String name : providers.gradlePropertiesPrefixedBy("supercov.").get().keySet()) {
-                if (!SETTINGS.contains(name)) {
-                    throw new GradleException("Supercov has no setting " + name + ". It has " + String.join(", ", SETTINGS) + ".");
-                }
-            }
+            Supercov.check(providers.gradlePropertiesPrefixedBy("supercov.").get().keySet(), SETTINGS);
         }
         Map<String, String> settings = new HashMap<>();
         for (String name : SETTINGS) {

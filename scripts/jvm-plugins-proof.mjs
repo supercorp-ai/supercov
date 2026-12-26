@@ -17,7 +17,7 @@
 // in packaging/jvm/maven-plugin.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, delimiter, resolve } from "node:path";
@@ -184,7 +184,8 @@ const share = ({ covered, total }) => `${covered}/${total}`;
 
 async function prove(name, project, downloads) {
   console.log(`\n=== ${name}: ${project.about}, at ${project.commit}`);
-  const work = mkdtempSync(resolve(tmpdir(), "supercov-jvm-plugins-"));
+  // Windows's runners name it by its short name, `RUNNER~1`.
+  const work = mkdtempSync(resolve(realpathSync.native(tmpdir()), "supercov-jvm-plugins-"));
   const env = environment(project.java);
   const [plugin, command] = await clone(project, work);
   addLine(project, plugin);

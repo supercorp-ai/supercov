@@ -67,7 +67,7 @@ class MavenIT {
             run(0, "supercov:test", "-Dsupercov.testGoals=verify -DskipITs", "-Dchanged=2", "-D", "words=a b", "-Pfast,!slow", "-pl", "core", "-am",
                 "-T", "2", "-fae", "-s", "settings.xml"),
             "command: mvn verify -DskipITs -Dchanged=2 " + REPOSITORY + " -Dwords=a b -P fast,!slow -pl core -am -s "
-                + directory.toRealPath().resolve("settings.xml") + " -T 2 -B -ntp -fae\n",
+                + directory.resolve("settings.xml") + " -T 2 -B -ntp -fae\n",
             "Total       1");
     }
 
@@ -87,6 +87,7 @@ class MavenIT {
         assertContains(run(1, "supercov:changes", "-Dsupercov.minChangedLines=100"), "The tests do not run 100% of the changed lines.");
         assertContains(run(0, "supercov:changes", "-Dsupercov.minChangedLines=50"), "1/2  (floor 50%)");
         assertContains(run(1, "supercov:mutants", "-Dsupercov.failOn=no-coverage"), "--fail-on no-coverage", "exited with 1");
+        assertContains(run(1, "supercov:changes", "-Dsupercov.minChangedLine=50"), "Supercov has no setting supercov.minChangedLine.");
         assertContains(run(1, "supercov:changes", "-Dsupercov.base=origin/next"), "This change cannot be compared with origin/next");
         write("web/src/test/java/web/WrongTest.java", "package web;\n\n"
             + "class WrongTest {\n    @org.junit.jupiter.api.Test void wrong() {\n"
@@ -95,7 +96,8 @@ class MavenIT {
     }
 
     private void project(String plugin) throws Exception {
-        directory = Files.createDirectory(directory.resolve("shop"));
+        // By its long name, which Windows's temporary directory may not have.
+        directory = Files.createDirectory(directory.toRealPath().resolve("shop"));
         Repository repository = new Repository(directory);
         write("pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n<modelVersion>4.0.0</modelVersion>\n"
             + "<groupId>shop</groupId><artifactId>shop</artifactId><version>1</version><packaging>pom</packaging>\n"

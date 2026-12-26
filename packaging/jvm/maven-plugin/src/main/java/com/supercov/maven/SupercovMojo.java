@@ -29,6 +29,9 @@ import org.apache.maven.settings.Proxy;
 
 /** A goal that runs Supercov, once for the whole build. */
 abstract class SupercovMojo extends AbstractMojo {
+    private static final List<String> SETTINGS = Arrays.asList("supercov.args", "supercov.base", "supercov.binary", "supercov.downloadUrl",
+        "supercov.failOn", "supercov.minChangedLines", "supercov.testGoals");
+
     /** The goals that run the tests, with any options they take: {@code verify -Pslow}. */
     @Parameter(property = "supercov.testGoals", defaultValue = "test")
     private String testGoals;
@@ -81,6 +84,8 @@ abstract class SupercovMojo extends AbstractMojo {
     }
 
     private Build describe() {
+        Supercov.check(session.getUserProperties().stringPropertyNames(), SETTINGS);
+        Supercov.check(project.getProperties().stringPropertyNames(), SETTINGS);
         MavenExecutionRequest request = session.getRequest();
         Build build = new Build();
         build.directory = new File(session.getExecutionRootDirectory());
