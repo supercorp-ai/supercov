@@ -1,0 +1,40 @@
+name: scratch cost of a repository around a package
+on:
+  push:
+    branches: [scratch/cost]
+concurrency: { group: scratch-cost, cancel-in-progress: true }
+permissions: { actions: read, contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - { name: base, ref: f4835ac6b12aa394ea96752cec4f771ef495d758 }
+          - { name: new, ref: scratch/dep }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, ref: "${{ matrix.ref }}" }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: |
+          cargo build -q --profile measure -p supercov
+          mkdir -p out && cp target/measure/supercov out/${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "cost-${{ matrix.name }}", path: out, retention-days: 14 }
+  cost:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "cost-*", path: out, merge-multiple: true }
+      - run: |
+          set +e
+          chmod +x out/base out/new
+          mkdir -p $RUNNER_TEMP/w
+          python3 -I st/cost.py $RUNNER_TEMP/w 15 base=$GITHUB_WORKSPACE/out/base new=$GITHUB_WORKSPACE/out/new
