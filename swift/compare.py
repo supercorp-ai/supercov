@@ -16,7 +16,7 @@ def lcov(path, root):
         line = line.strip()
         if line.startswith("SF:"):
             name = line[3:]
-            name = os.path.relpath(name, root) if name.startswith("/") else name
+            name = os.path.relpath(os.path.realpath(name), root) if name.startswith("/") else name
             current = files.setdefault(name, {})
         elif line.startswith("DA:") and current is not None:
             number, count = line[3:].split(",")[:2]

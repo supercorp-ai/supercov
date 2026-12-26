@@ -56,10 +56,15 @@ class Xcode(Project):
                  *([[*xcrun, "clang", "-target", target, "-isysroot", root, "helper.c", "-o", "helper"]] if kit != "macosx" else []),
                  [*xcrun, "swiftc", "-target", target, "-sdk", root, "-emit-library", "-emit-module", "-enable-library-evolution", "-module-name", "SupercovProbes", "-parse-as-library", "-I", "include", "SupercovProbes.swift", "sc.o",
                   "-o", library, "-emit-module-path", "SupercovProbes.swiftmodule", "-Xlinker", "-install_name", "-Xlinker", library]]
-        for step in steps:
-            done = subprocess.run(step, cwd=self.runtime, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            if done.returncode != 0:
-                sys.exit(done.stdout.decode())
+        # A new library would make Xcode compile every file that imports it again.
+        sources = [open(os.path.join(self.runtime, n)).read() for n in ("sc.c", "include/sc.h", "sc_config.h", "SupercovProbes.swift")]
+        stamp, mark = json.dumps([steps, sources]), os.path.join(self.runtime, "built.json")
+        if not (os.path.exists(library) and os.path.exists(mark) and open(mark).read() == stamp):
+            for step in steps:
+                done = subprocess.run(step, cwd=self.runtime, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                if done.returncode != 0:
+                    sys.exit(done.stdout.decode())
+            open(mark, "w").write(stamp)
         hook = os.path.join(self.copy, self.options["hook"])
         original = open(os.path.join(self.package, self.options["hook"])).read()
         put(hook, original + "\n" + open(os.path.join(rt, "SupercovTests.swift")).read() + open(os.path.join(rt, "XcodeMain.swift")).read())

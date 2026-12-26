@@ -116,7 +116,9 @@ jobs:
           path: swift/tool/.build
           key: scswift-mac-${{ hashFiles('swift/tool/Package.*', 'swift/tool/Sources/**') }}
           restore-keys: scswift-mac-
-      - run: cd swift/tool && time swift build -c release --product scswift
+      - run: |
+          cd swift/tool && time swift build -c release --product scswift
+          cp .build/release/scswift /tmp/scswift && strip /tmp/scswift && gzip -9 -k /tmp/scswift && ls -la /tmp/scswift*
       - name: The three tools' own macOS releases
         env:
           GH_TOKEN: ${{ github.token }}
