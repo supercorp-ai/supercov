@@ -32088,9 +32088,13 @@ fn strong_statuses(project: &Project) -> std::collections::BTreeMap<String, Stri
 fn assert_cart_verdicts(project: &Project, command: &[&str], runner: &str) -> serde_json::Value {
     let mut measure = vec!["--"];
     measure.extend_from_slice(command);
-    project
-        .supercov_with(&measure, &[("SUPERCOV_MUTANTS", "1")])
-        .succeeds();
+    let mutants = [("SUPERCOV_MUTANTS", "1")];
+    if runner.contains("browser") {
+        project.supercov_in_a_browser(&measure, &mutants)
+    } else {
+        project.supercov_with(&measure, &mutants)
+    }
+    .succeeds();
     let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
     let said = ran.stderr();
     let reply = ran.json();
@@ -32536,7 +32540,7 @@ fn mutants_test_runs_vitest_browser_mode_mutants_one_job_at_a_time() {
     );
     let plan = {
         browser
-            .supercov_with(
+            .supercov_in_a_browser(
                 &["--", "npx", "vitest", "run"],
                 &[("SUPERCOV_MUTANTS", "1")],
             )
