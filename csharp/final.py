@@ -116,7 +116,7 @@ def coverage():
 
 def mutation(options):
     p.prepare()
-    p.run("build-plain", f"dotnet build {project['test']} -f {project['framework']}")
+    p.run("build-cold", p.build_command)
     rounds = int(os.environ.get("ROUNDS", "3"))
 
     def ours(mark, workers):
