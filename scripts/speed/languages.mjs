@@ -378,7 +378,9 @@ const projects = {
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
     nativeSetup: simplecov,
     repo: 'https://github.com/ruby-i18n/i18n', ref: 'v1.14.6',
-    setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
+    // Its last test changes an array that is a hash's key, and fails in one
+    // plain run of 200.
+    setup: "sed -i '/^class I18nCustomInterpolationPatternTest/,$d' test/i18n/interpolate_test.rb && bundle config set --local path vendor/bundle && bundle install --quiet",
     test: 'bundle exec rake test TESTOPTS=--seed=1',
   },
   'ruby-money': {

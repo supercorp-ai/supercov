@@ -384,6 +384,27 @@ pub(crate) fn claim_target(
         })
 }
 
+/// In a target directory whose builds hold the debug information
+/// `environment_for_plan` asks for. One without this file is of a Supercov
+/// that built with all of it.
+const TARGET_KIND: &str = ".supercov/rust-target-kind";
+
+/// The target directory, there to build in. Nothing of what an older
+/// Supercov built is used again: Cargo names every crate anew where the
+/// debug information differs, so the old ones would only take up room.
+pub(crate) fn open_target(project_root: &Path, target_directory: &Path) -> std::io::Result<()> {
+    let kind = target_directory.join(TARGET_KIND);
+    if fs::symlink_metadata(&kind).is_ok() {
+        return Ok(());
+    }
+    // What cannot be moved away now is in nobody's way.
+    let _ = crate::lifecycle::remove_scratch_tree_deferred(project_root, target_directory);
+    // fault-site: rust-build-cache.target
+    fs::create_dir_all(kind.parent().expect("the file is in a directory"))?;
+    // fault-site: rust-build-cache.write-kind
+    fs::write(kind, "1\n")
+}
+
 pub fn read_rust_build_cache(
     workspace: &Path,
     target_directory: &Path,
@@ -476,6 +497,41 @@ mod tests {
 
     use super::*;
     use crate::{coverage_analysis::PointKind, coverage_report::PointMeta};
+
+    /// A target directory an older Supercov built in is started anew, once:
+    /// what is built from then on stays.
+    #[test]
+    fn a_target_directory_of_an_older_supercov_is_started_anew() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "supercov-target-kind-{}-{nonce}",
+            std::process::id()
+        ));
+        let target = rust_target_directory(&root);
+        let built = target.join("debug/deps/libold.rlib");
+        fs::create_dir_all(built.parent().unwrap()).unwrap();
+        fs::write(&built, "with all its debug information").unwrap();
+        open_target(&root, &target).unwrap();
+        assert!(target.is_dir() && !built.exists());
+        fs::create_dir_all(built.parent().unwrap()).unwrap();
+        fs::write(&built, "without").unwrap();
+        open_target(&root, &target).unwrap();
+        assert_eq!(fs::read_to_string(&built).unwrap(), "without");
+        for site in [
+            "fs.create_dir_all#rust-build-cache.target",
+            "fs.write#rust-build-cache.write-kind",
+        ] {
+            let other = root.join(".supercov/strong/rust").join(site);
+            assert!(
+                crate::fault::during(site, || open_target(&root, &other)).is_err(),
+                "{site}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// Copies of a project build into one target directory, and Cargo goes by
     /// times: a copy keeps its files' times only while it alone built there.

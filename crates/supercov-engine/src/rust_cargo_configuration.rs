@@ -85,6 +85,10 @@ pub struct RustCargoRunnerPlan {
     /// no `RUSTFLAGS`; none when it gives none, or its targets differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rustflags: Option<Vec<String>>,
+    /// Whether the environment or the configuration says how much debug
+    /// information the tests are built with. A manifest can say it as well.
+    #[serde(default)]
+    pub says_debug: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -881,6 +885,17 @@ fn resolve_with_inputs(
             [flags] => flags.clone(),
             _ => None,
         },
+        // Tests are built with the profile `test`, which takes what it does
+        // not say from `dev`.
+        says_debug: [
+            ("dev", "CARGO_PROFILE_DEV_DEBUG"),
+            ("test", "CARGO_PROFILE_TEST_DEBUG"),
+        ]
+        .into_iter()
+        .any(|(profile, variable)| {
+            model_inputs.environment(variable).is_some()
+                || model.at(&["profile", profile, "debug"]).is_some()
+        }),
     })
 }
 
@@ -2423,6 +2438,43 @@ mod tests {
                 .to_string(),
             "invalid Cargo configuration: build.rustflags must be a string or string array"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// How much debug information the tests hold is said by a variable, a
+    /// configuration file or the command, for `dev` or for `test`; nothing
+    /// else of a profile, and no other profile, says it.
+    #[test]
+    fn debug_information_is_said_by_the_environment_or_the_configuration() {
+        let root = fixture();
+        let says = |config: &str, command: &[&str], inputs: CargoModelInputs| {
+            fs::write(root.join(".cargo/config.toml"), config).unwrap();
+            resolve_with_inputs(&root, &root, &invocation(command), inputs)
+                .unwrap()
+                .says_debug
+        };
+        for (config, expected) in [
+            ("", false),
+            ("[profile.dev]\nopt-level = 1\n", false),
+            ("[profile.release]\ndebug = true\n", false),
+            ("[profile.dev]\ndebug = 'full'\n", true),
+            ("[profile.test]\ndebug = 0\n", true),
+        ] {
+            assert_eq!(
+                says(config, &["test"], model_inputs()),
+                expected,
+                "{config}"
+            );
+        }
+        assert!(says(
+            "",
+            &["test", "--config", "profile.dev.debug=true"],
+            model_inputs()
+        ));
+        for variable in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"] {
+            let inputs = model_inputs_with([(OsString::from(variable), OsString::from("2"))]);
+            assert!(says("", &["test"], inputs), "{variable}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

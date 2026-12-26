@@ -1215,7 +1215,7 @@ fn build_test_artifacts(
         .args(invocation.arguments)
         .current_dir(&project.workspace_root)
         .env("CARGO_TARGET_DIR", &project.target_directory)
-        .env("RUSTFLAGS", capped_rustflags(project, lint_invocation))
+        .envs(build_environment(project, lint_invocation))
         // fault-site: rust-test-runner.build-test-artifacts
         .launch_output()
         .map_err(|error| RustTestRunnerError::Launch(error.to_string()))?;
@@ -2059,6 +2059,56 @@ fn library_path_environment(
     }
 }
 
+/// What every Cargo build of a run has in its environment beside the user's
+/// own: `environment_for_plan`, with the configuration read for it.
+pub(crate) fn build_environment(
+    project: &PreparedRustProject,
+    invocation: &CargoTestInvocation,
+) -> Vec<(String, String)> {
+    let plan = crate::rust_cargo_configuration::resolve_cargo_runner_plan(
+        &project.workspace_root,
+        &project.workspace_root,
+        invocation,
+    );
+    environment_for_plan(project, plan.as_ref().ok())
+}
+
+/// The flags for rustc (`flags_for_plan`) and, where nobody says how much
+/// debug information the tests are built with, no more than a backtrace
+/// reads: files, lines and functions, inlined ones too. What is left out,
+/// types and variables, is for a debugger, and took up to a fifth of a run
+/// after an edit. Line tables alone would name functions without their paths.
+pub(crate) fn environment_for_plan(
+    project: &PreparedRustProject,
+    plan: Option<&crate::rust_cargo_configuration::RustCargoRunnerPlan>,
+) -> Vec<(String, String)> {
+    let left_open =
+        plan.is_some_and(|plan| !plan.says_debug) && !manifest_says_debug(&project.workspace_root);
+    std::iter::once(("RUSTFLAGS", flags_for_plan(project, plan)))
+        .chain(left_open.then(|| ("CARGO_PROFILE_DEV_DEBUG", "1".to_owned())))
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect()
+}
+
+/// Whether the workspace's manifest says how much debug information the
+/// tests are built with, for all packages: `[profile.test]` or, where that
+/// says nothing, `[profile.dev]`. One that cannot be read may say it.
+fn manifest_says_debug(workspace: &Path) -> bool {
+    // fault-site: rust-test-runner.read-manifest
+    fs::read_to_string(workspace.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+        .is_none_or(|manifest| {
+            ["dev", "test"].into_iter().any(|name| {
+                manifest
+                    .get("profile")
+                    .and_then(|profiles| profiles.get(name))
+                    .and_then(|profile| profile.get("debug"))
+                    .is_some()
+            })
+        })
+}
+
 /// The compiler's flags for what Supercov builds: the project's own, with no
 /// lint reported. What is compiled is the rewritten source, and a lint on it
 /// is about Supercov's text: `cargo nextest run`, which shows its build,
@@ -2070,20 +2120,7 @@ fn library_path_environment(
 /// type" warnings, and wasm32 drops `dylib` and `proc-macro`, so with every
 /// lint allowed it cannot read the answer and stops. The probes'
 /// parentheses, the one lint they raise, are allowed by name.
-pub(crate) fn capped_rustflags(
-    project: &PreparedRustProject,
-    invocation: &CargoTestInvocation,
-) -> String {
-    let plan = crate::rust_cargo_configuration::resolve_cargo_runner_plan(
-        &project.workspace_root,
-        &project.workspace_root,
-        invocation,
-    )
-    .ok();
-    flags_for_plan(project, plan.as_ref())
-}
-
-pub(crate) fn flags_for_plan(
+fn flags_for_plan(
     project: &PreparedRustProject,
     plan: Option<&crate::rust_cargo_configuration::RustCargoRunnerPlan>,
 ) -> String {
@@ -3782,6 +3819,54 @@ mod tests {
             error.contains("rustc --print target-libdir exited with exit status: 3"),
             "{error}"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What a backtrace reads is all the debug information a build is given,
+    /// unless its environment, configuration or manifest says how much there
+    /// is, or none of them can be read.
+    #[test]
+    fn a_build_holds_no_more_debug_information_than_a_backtrace_reads() {
+        let root = scratch("debug-information");
+        let project = PreparedRustProject::empty(root.clone());
+        use crate::rust_cargo_configuration as configuration;
+        let plan = |says_debug| configuration::RustCargoRunnerPlan {
+            compiler: configuration::RustCargoCompilerCommandPlan {
+                rustc: configuration::RustCargoRunnerProgram::SearchPath {
+                    value: "rustc".into(),
+                },
+                rustc_wrapper: None,
+                rustc_workspace_wrapper: None,
+            },
+            targets: Vec::new(),
+            rustflags: None,
+            says_debug,
+        };
+        let given = |says_debug: Option<bool>| {
+            environment_for_plan(&project, says_debug.map(plan).as_ref())
+                .into_iter()
+                .find(|(name, _)| name == "CARGO_PROFILE_DEV_DEBUG")
+                .map(|(_, value)| value)
+        };
+        let package = "[package]\nname = 'w'\n";
+        for (manifest, limited) in [
+            ("", true),
+            ("[profile]\n", true),
+            ("[profile.dev]\nopt-level = 1\n", true),
+            ("[profile.dev.package.w]\ndebug = true\n", true),
+            ("[profile.release]\ndebug = true\n", true),
+            ("[profile.dev]\ndebug = true\n", false),
+            ("[profile.test]\ndebug = 0\n", false),
+            ("[profile.dev", false),
+        ] {
+            fs::write(root.join("Cargo.toml"), format!("{package}{manifest}")).unwrap();
+            let expected = limited.then(|| "1".to_owned());
+            assert_eq!(given(Some(false)), expected, "{manifest}");
+            assert_eq!(given(Some(true)), None, "{manifest}");
+            assert_eq!(given(None), None, "{manifest}");
+        }
+        fs::remove_file(root.join("Cargo.toml")).unwrap();
+        assert_eq!(given(Some(false)), None);
         fs::remove_dir_all(root).unwrap();
     }
 
