@@ -831,3 +831,91 @@ fn marks(bytes: &[u8]) -> Vec<u32> {
     marks.dedup();
     marks
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(words: &[&str]) -> Asked {
+        Asked::of(&words.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_response_file_s_words_are_read_as_a_compiler_reads_them() {
+        for (text, expected) in [
+            ("-c a.c\n-o a.o", vec!["-c", "a.c", "-o", "a.o"]),
+            (r#""a b.c" 'c "d'"#, vec!["a b.c", "c \"d"]),
+            (r"a\ b\\c", vec!["a b\\c"]),
+            (r#"-DX="" """#, vec!["-DX=", ""]),
+            ("  ", vec![]),
+        ] {
+            assert_eq!(words(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_a_compiler_is_asked_is_known_by_its_arguments() {
+        for (words, compiles, sources, outputs) in [
+            (&["-c", "a.c", "-o", "a.o"][..], true, 1, vec!["a.o"]),
+            (&["-c", "a.c", "-oa.o"], true, 1, vec!["a.o"]),
+            (&["-c", "x/a.cpp", "b.cc"], true, 2, vec!["a.o", "b.o"]),
+            (&["a.c", "b.o"], true, 1, vec!["a.out"]),
+            (&["a.o", "b.o", "-o", "a"], false, 0, vec!["a"]),
+            (&["-E", "a.c"], false, 1, vec!["a.out"]),
+            (&["-MM", "a.c"], false, 1, vec!["a.out"]),
+            (&["-x", "c++", "-c", "a.inc"], true, 1, vec!["a.o"]),
+            (&["-xassembler", "-c", "a.c"], false, 0, vec![]),
+            (&["-include", "a.c", "-c", "b.c"], true, 1, vec!["b.o"]),
+            (&["--version"], false, 0, vec!["a.out"]),
+            (&["-MF", "a.c", "-MD", "-c", "b.c"], true, 1, vec!["b.o"]),
+        ] {
+            let asked = asked(words);
+            assert_eq!(asked.compiles, compiles, "{words:?}");
+            assert_eq!(asked.sources.len(), sources, "{words:?}");
+            let names = asked.outputs().into_iter();
+            let names = names.map(|path| path.file_name().unwrap().to_owned());
+            assert_eq!(names.collect::<Vec<_>>(), outputs, "{words:?}");
+        }
+        let place = Place {
+            workspace: std::env::current_dir().unwrap(),
+            ..Place::default()
+        };
+        for (source, check) in [
+            ("a.c", false),
+            ("conftest.c", true),
+            ("CMakeFiles/CMakeTmp/a.c", true),
+            ("../a.c", true),
+        ] {
+            assert_eq!(asked(&["-c", source]).is_a_check(&place), check, "{source}");
+        }
+    }
+
+    #[test]
+    fn compilers_go_by_many_names() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in [
+            "gcc-14",
+            "x86_64-linux-gnu-g++",
+            "arm-none-eabi-gcc-9.2",
+            "clang-tidy",
+            "clang-format-18",
+            "gcc-ar",
+            "python3-12",
+        ] {
+            std::fs::write(directory.path().join(name), "").unwrap();
+        }
+        let names = compiler_names(directory.path().as_os_str());
+        let odd = names.iter().filter(|name| name.contains('-'));
+        assert_eq!(
+            odd.collect::<Vec<_>>(),
+            ["arm-none-eabi-gcc-9.2", "gcc-14", "x86_64-linux-gnu-g++"]
+        );
+        assert!(names.contains("c++") && names.contains("ccache"));
+    }
+
+    #[test]
+    fn nothing_that_is_no_object_has_marks() {
+        assert!(marks(b"").is_empty());
+        assert!(marks(b"no object").is_empty());
+    }
+}

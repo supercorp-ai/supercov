@@ -514,3 +514,125 @@ pub(crate) fn is_of_the_copy(workspace: &Path, relative: &Path) -> bool {
         // Made of sources with probes: one file of a whole library.
         || fs::read(&path).is_ok_and(|text| memchr::memmem::find(&text, b"__SCV_").is_some())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn says(command: &str) -> Says {
+        Says {
+            words: words(command).collect(),
+        }
+    }
+
+    #[test]
+    fn a_cache_s_entries_are_read_and_its_paths_moved() {
+        let text = "# This is the CMakeCache file.\n//Said of it\nCC:FILEPATH=/usr/bin/cc\n\n\"a b\":STRING=x=y\nno entry\n";
+        let entry = |name: &str, kind: &str, value: &str| Entry {
+            name: name.into(),
+            kind: kind.into(),
+            value: value.into(),
+        };
+        assert_eq!(
+            cache(text),
+            [
+                entry("CC", "FILEPATH", "/usr/bin/cc"),
+                entry("a b", "STRING", "x=y")
+            ]
+        );
+        let roots = ["/tmp/a".to_owned(), "/private/tmp/a".to_owned()].into();
+        for (value, expected) in [
+            ("/tmp/a", "/w"),
+            ("/tmp/a/x;/private/tmp/a/y", "/w/x;/w/y"),
+            ("/tmp/ab", "/tmp/ab"),
+            ("/old/tmp/a", "/old/tmp/a"),
+            ("-I/tmp/a -g", "-I/w -g"),
+            ("ON", "ON"),
+        ] {
+            // Letters right before a path are no part of an option.
+            let expected = if value.starts_with("-I") {
+                value
+            } else {
+                expected
+            };
+            assert_eq!(moved(value, &roots, "/w"), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_command_s_words_say_which_build_it_needs() {
+        let root = std::env::temp_dir().join("supercov-cpp-build-of-nothing");
+        let files = |builds: &[&str]| CppFiles {
+            builds: builds.iter().map(|build| (*build).to_owned()).collect(),
+            ..CppFiles::default()
+        };
+        let named = |command: &str, found: &[&str]| {
+            builds(&root, &files(found), &says(command))
+                .into_iter()
+                .map(|build| build.directory)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for (command, found, expected) in [
+            ("ctest --test-dir build", &["build", "out"][..], "build"),
+            ("cd out && ctest", &["build", "out"], "out"),
+            ("./out/tests/all -v", &["build", "out"], "out"),
+            (
+                "ctest --test-dir ./out/debug",
+                &["out/debug", "out/release"],
+                "out/debug",
+            ),
+            ("./run.sh", &["build"], "build"),
+            ("./run.sh", &["build", "out"], ""),
+            ("./run.sh", &[], ""),
+            ("ctest --test-dir build", &[], ""),
+            ("cmake -B build && ctest --test-dir build", &["build"], ""),
+            ("ctest", &[""], ""),
+        ] {
+            assert_eq!(named(command, found), expected, "{command}");
+        }
+        assert_eq!(builds(&root, &files(&[""]), &says("ctest")).len(), 1);
+        for (command, builds_it) in [
+            ("cmake --build build", true),
+            ("cmake --build build --target test", false),
+            ("cmake --build build --target=check", false),
+            ("cmake --build build -t all", true),
+            ("ctest", false),
+        ] {
+            assert_eq!(says(command).builds(), builds_it, "{command}");
+        }
+        for (command, configuration) in [
+            ("ctest -C Debug", Some("Debug")),
+            ("make -C src", None),
+            ("cmake --build b --config Release", Some("Release")),
+        ] {
+            assert_eq!(says(command).configuration(), configuration, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_compiler_named_by_its_path_is_one_of_ours() {
+        let state = State(PathBuf::from("/s"));
+        let of = |name: &str, value: &str| {
+            let given = vec![
+                (OsString::from("PATH"), OsString::from("/bin")),
+                (OsString::from(name), OsString::from(value)),
+            ];
+            let found = environment(&state, given);
+            let found = found.into_iter().find(|(one, _)| one == name);
+            found.unwrap().1.into_string().unwrap()
+        };
+        let launcher = format!("/s/tools/supercov-compiler{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(of("CC", "gcc-14"), "gcc-14");
+        assert_eq!(of("CMAKE_C_COMPILER_LAUNCHER", "ccache"), launcher);
+        #[cfg(unix)]
+        {
+            assert_eq!(of("CC", "/usr/bin/cc"), format!("{launcher} /usr/bin/cc"));
+            assert_eq!(
+                of("CXX", "/usr/bin/c++ -m32"),
+                format!("{launcher} /usr/bin/c++ -m32")
+            );
+            assert_eq!(of("PATH", "/usr/bin"), "/s/tools:/usr/bin");
+        }
+    }
+}

@@ -655,3 +655,179 @@ pub(crate) fn name_kinds(results: &mut [RawTestResult]) {
         result.provenance.kind = kind.into();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(kind: u32, framework: u32, at: u64, name: &str, numbers: &[u32]) -> Vec<u8> {
+        let mut head = vec![kind, name.len() as u32, numbers.len() as u32, framework];
+        head.extend([0, 0, at as u32, (at >> 32) as u32]);
+        let head = head.into_iter().flat_map(u32::to_le_bytes);
+        let numbers = numbers.iter().flat_map(|number| number.to_le_bytes());
+        head.chain(name.bytes()).chain(numbers).collect()
+    }
+
+    fn started(parent: u32, at: u64, arguments: &[&str]) -> Vec<u8> {
+        let mut log = record(0, 0, at, &format!("{parent} /w/build"), &[]);
+        for argument in arguments {
+            log.extend(record(1, 0, at, argument, &[]));
+        }
+        log
+    }
+
+    /// Each number proves a probe of the same number.
+    fn measured() -> Measured {
+        Measured {
+            manifest: serde_json::from_value(
+                serde_json::json!({"decisions": [], "points": [], "branches": [], "scope": null}),
+            )
+            .unwrap(),
+            probes: BTreeMap::new(),
+            widths: Vec::new(),
+            proven: (0..64).map(|number| (number, vec![number])).collect(),
+            ways: std::collections::HashMap::new(),
+            files: 1,
+        }
+    }
+
+    /// `package/name status: numbers`, and `(setup)` where it is no test.
+    fn credited(processes: Vec<Process>, tests: Vec<Listed>, exit: i32) -> Vec<String> {
+        let builds = ["build".to_owned()];
+        let files = ["tests/a_test.cc".to_owned()];
+        let naming = Naming {
+            workspace: Path::new("/w"),
+            builds: &builds,
+            tests: &files,
+        };
+        let recorded = credit(processes, tests, &naming, &measured(), exit);
+        let tests = recorded.evidence.tests.iter().zip(&recorded.outcomes);
+        tests
+            .map(|(test, outcome)| {
+                let numbers = test.probes.keys().map(u32::to_string);
+                format!(
+                    "{}/{} {}{}: {}",
+                    test.package,
+                    test.name,
+                    test.status,
+                    if outcome.setup { " (setup)" } else { "" },
+                    numbers.collect::<Vec<_>>().join(" ")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn what_ran_in_a_test_is_that_test_s() {
+        let mut log = started(1, 10, &["/w/build/all"]);
+        log.extend(record(3, 1, 11, "A", &[1]));
+        log.extend(record(4, 1, 12, "../tests/a_test.cc\nA.one", &[2]));
+        log.extend(record(5, 1, 20, "p", &[3]));
+        log.extend(record(4, 1, 21, "x.cc\nA.two", &[]));
+        log.extend(record(5, 1, 30, "s", &[]));
+        log.extend(record(4, 1, 31, "x.cc\nA.three", &[]));
+        let whole = process(7, &log, &[0, 0, 0, 0, 1]);
+        assert_eq!(whole.tests[0].file, "../tests/a_test.cc");
+        assert_eq!(
+            credited(vec![whole], Vec::new(), 1),
+            [
+                "all/A.one passed: 3",
+                "all/A.three failed: 4",
+                "all/A.two skipped: ",
+                "all/all#<outside every test> passed (setup): 1 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn what_a_test_starts_is_the_test_s() {
+        let mut log = started(1, 10, &["all"]);
+        log.extend(record(4, 1, 12, "a.cc\nA.dies", &[]));
+        log.extend(record(5, 1, 20, "p", &[3]));
+        log.extend(record(6, 1, 30, "0", &[]));
+        let parent = process(7, &log, &[]);
+        // One that wrote no end was killed, and its memory is as it left it.
+        let child = process(8, &started(7, 15, &["all"]), &[0, 1]);
+        let mut late = started(7, 25, &["all"]);
+        late.extend(record(6, 0, 26, "0", &[2]));
+        // Another process was given the number of the first since.
+        let mut other = started(7, 40, &["other"]);
+        other.extend(record(6, 0, 41, "0", &[5]));
+        let processes = vec![
+            parent,
+            child,
+            process(9, &late, &[]),
+            process(7, &other, &[]),
+        ];
+        assert_eq!(
+            credited(processes, Vec::new(), 0),
+            [
+                "./other passed: 5",
+                "all/A.dies passed: 1 3",
+                "all/all#<outside every test> passed (setup): 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_program_is_the_test_ctest_ran_it_as() {
+        let text = concat!(
+            "Start testing: Dec 27 01:19 EET\n",
+            "1/3 Testing: one\n1/3 Test: one\nCommand: \"/w/build/all\" \"a b\"\n",
+            "Directory: /w/build\n\"one\" start time: Dec 27 01:19 EET\nOutput:\n",
+            "9/9 Test: printed\n<end of output>\nTest time =   0.25 sec\nTest Passed.\n",
+            "2/3 Testing: two\n2/3 Test: two\nCommand: \"/bin/sh\" \"run.sh\"\n",
+            "Directory: /w/build\nOutput:\n<end of output>\nTest time =   1.00 sec\nTest Failed.\n",
+            "3/3 Testing: three\n3/3 Test: three\nCommand: \"/w/build/none\"\n",
+            "Directory: /w/build\nOutput:\n<end of output>\nTest time =   0.00 sec\nTest Skipped.\n",
+        );
+        let tests = listed(text);
+        assert_eq!(tests.len(), 3);
+        assert_eq!(tests[0].command, ["/w/build/all", "a b"]);
+        assert_eq!(tests[0].milliseconds, Some(250));
+        let one = process(7, &started(1, 10, &["/w/build/all", "a b"]), &[1]);
+        let mut script = started(5, 20, &["./tool"]);
+        script.extend(record(2, 0, 20, "/bin/sh\0run.sh\0", &[]));
+        let two = process(8, &script, &[0, 1]);
+        // What the command built with is no test.
+        let generator = process(9, &started(1, 5, &["./generate"]), &[0, 0, 1]);
+        assert_eq!(
+            credited(vec![generator, one, two], tests, 8),
+            [
+                "./generate#<outside every test> passed (setup): 2",
+                "./one passed: 0",
+                "./three skipped: ",
+                "./two failed: 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_program_of_no_framework_failed_if_it_said_so_or_was_the_last() {
+        let run = |exits: [&str; 2], code| {
+            let processes = exits.iter().zip(1..).map(|(exit, at)| {
+                let mut log = started(1, at, &[&format!("t{at}")]);
+                log.extend(record(6, 0, at, exit, &[]));
+                process(at, &log, &[])
+            });
+            let tests = credited(processes.collect(), Vec::new(), code).into_iter();
+            let status = tests.map(|test| test.split(' ').nth(1).unwrap()[..4].to_owned());
+            status.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(run(["0", "0"], 0), "pass pass");
+        assert_eq!(run(["1", "0"], 0), "pass pass");
+        assert_eq!(run(["1", "0"], 2), "fail pass");
+        assert_eq!(run(["", ""], 2), "pass fail");
+    }
+
+    #[test]
+    fn a_log_that_was_cut_is_read_as_far_as_it_goes() {
+        let mut log = started(1, 10, &["all"]);
+        let whole = log.len();
+        log.extend(record(6, 0, 12, "0", &[1, 2]));
+        let read = process(7, &log[..log.len() - 1], &[]);
+        assert!(!read.finished && read.rest.is_empty());
+        assert_eq!(records(&log[..whole + 5]).count(), 2);
+        assert_eq!(legible(b"a\nb\xff"), "a\\nb\u{fffd}");
+    }
+}
