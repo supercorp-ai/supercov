@@ -4901,8 +4901,9 @@ mod tests {
             }
             let packages = fs::symlink_metadata(copy.join("packages")).unwrap();
             assert!(packages.is_dir());
-            // A package of a linked directory that cannot be copied.
-            let unmade = format!("{fault},fs.create_dir_all#workspace.walk.create-dir-all@2");
+            // The fourth directory made is in `nested/vendor`, where that is
+            // copied.
+            let unmade = format!("{fault},fs.create_dir_all#workspace.walk.create-dir-all@4");
             let failed = crate::fault::during(unmade.trim_start_matches(','), || {
                 prepare_workspace_as_asked(&root, &lock, asked)
             });

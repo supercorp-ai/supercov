@@ -13,7 +13,7 @@ export function composerInstall(root, packages, env = process.env) {
   // release with an advisory, as the last ones for an old PHP have.
   manifest.config = { 'allow-plugins': { 'pestphp/pest-plugin': true }, policy: { advisories: { block: false } } };
   writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
-  const words = ['composer', 'update', '--no-interaction', '--no-progress', '--quiet'];
+  const words = ['composer', 'update', '--no-interaction', '--no-progress'];
   // On Windows it is a batch file, which only a command interpreter starts.
   const [command, ...args] = process.platform === 'win32' ? [process.env.ComSpec ?? 'cmd.exe', '/d', '/s', '/c', ...words] : words;
   const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', env });

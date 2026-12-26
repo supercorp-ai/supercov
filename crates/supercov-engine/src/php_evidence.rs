@@ -384,9 +384,17 @@ fn assemble(
         let reached = unit.map_or(&mut outside, |unit| &mut unit.reached);
         reached.add(rest);
     }
+    // An attempt that failed and was followed by another is not how the test
+    // ended, and what it reached is no evidence that anything works.
+    let retried = |unit: &Unit| {
+        unit.end
+            .as_ref()
+            .is_some_and(|(status, _)| status == "retried")
+    };
     let units = processes
         .into_values()
         .flat_map(|process| process.units.into_values())
+        .filter(|unit| !retried(unit))
         .collect::<Vec<_>>();
     // Pest runs the classes written for PHPUnit too.
     let pest = units.iter().any(|unit| unit.kind == b'p');
@@ -818,6 +826,27 @@ mod tests {
                 ". ATest::testA tests/ATest.php failed 11 [] [f(); g(($a || $b) && $c); false] 0=11/0",
                 ". ATest::testB tests/ATest.php failed 1 [] []",
             ]
+        );
+    }
+
+    /// An attempt that another followed is no test of its own, and leaves
+    /// nothing of what it and the processes it started reached.
+    #[test]
+    fn a_test_that_is_tried_again_is_what_the_last_attempt_was() {
+        let run = Run::new();
+        let file = "/copy/tests/ATest.php";
+        let one = Written::began("", "/copy")
+            .test(0, "ATest::testA", file)
+            .reached(0, &[1])
+            .ended(0, 5, "retried")
+            .test(1, "ATest::testA", file)
+            .reached(1, &[2])
+            .ended(1, 6, "passed");
+        let started = Written::began("1-a:0", "/copy").reached(NOBODY, &[1]);
+        let recorded = run.read(&[("1-a", one), ("2-b", started)], 0);
+        assert_eq!(
+            run.lines(&recorded),
+            [". ATest::testA tests/ATest.php passed 6 [] [g(($a || $b) && $c);]"]
         );
     }
 

@@ -51,8 +51,11 @@ const RUNNERS = [
   { name: 'Pest 1', packages: { 'pestphp/pest': '^1.23' }, from: 70300, until: 80400, command: ['vendor/bin/pest', 'tests/pest'], runner: 'pest' },
   { name: 'Pest 2', packages: { 'pestphp/pest': '^2.36' }, from: 80100, until: 80500, command: ['vendor/bin/pest', 'tests/pest'], runner: 'pest' },
   { name: 'Pest 3', packages: { 'pestphp/pest': '^3.8' }, from: 80200, until: 80500, command: ['vendor/bin/pest', 'tests/pest'], runner: 'pest' },
-  { name: 'Pest 4', packages: { 'pestphp/pest': '^4.0' }, from: 80300, command: ['vendor/bin/pest', 'tests/pest'], runner: 'pest' },
-  { name: 'ParaTest 6', packages: { 'brianium/paratest': '^6.11' }, from: 70300, until: 80000, command: ['vendor/bin/paratest', '-p', '2'] },
+  { name: 'Pest 4', packages: { 'pestphp/pest': '^4.0' }, from: 80300, until: 80600, command: ['vendor/bin/pest', 'tests/pest'], runner: 'pest' },
+  { name: 'Pest 5', packages: { 'pestphp/pest': '^5.0' }, from: 80400, command: ['vendor/bin/pest', 'tests/pest'], runner: 'pest' },
+  { name: 'Pest 5 in parallel', packages: { 'pestphp/pest': '^5.0' }, from: 80400, command: ['vendor/bin/pest', 'tests/pest', '--parallel', '--processes=2'], runner: 'pest' },
+  // It runs every suite of phpunit.xml unless it is told of one.
+  { name: 'ParaTest 6', packages: { 'brianium/paratest': '^6.11' }, from: 70300, until: 80000, command: ['vendor/bin/paratest', '-p', '2', '--testsuite', 'unit'] },
   { name: 'ParaTest 7', packages: { 'brianium/paratest': '^7.0' }, from: 80300, command: ['vendor/bin/paratest', '-p', '2'] },
 ].filter(({ name, from, until = Infinity }) => (process.argv.length > 2 ? process.argv.includes(name) : version >= from && version < until));
 
@@ -173,6 +176,15 @@ try {
   measured(project, phpunit('failing'), 2);
   assert.deepEqual(outcomes(project), { passed: 2, failed: 2, skipped: 2 });
   assert.deepEqual(testsOf(project, 'src/Shapes.php:42'), ['FailingTest::testPasses']);
+
+  // A test that is tried again is what its last attempt was: what one that
+  // failed reached proves nothing.
+  if (RUNNERS.some(({ name }) => name === 'PHPUnit 13')) {
+    measured(project, phpunit('retried'), 1);
+    assert.deepEqual(outcomes(project), { passed: 2, failed: 1, skipped: 0 });
+    assert.deepEqual(testsOf(project, 'src/Shapes.php:29'), []);
+    assert.deepEqual(testsOf(project, 'src/Shapes.php:33'), ['RetriedTest::testPassesInTheEnd']);
+  }
 
   // The process ends in the middle of a test, which an older PHPUnit says
   // nothing of: the one before it passed, it failed, and the one after it

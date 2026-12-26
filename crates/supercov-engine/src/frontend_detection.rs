@@ -614,6 +614,55 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A PHP application often has a `package.json` too, for what its pages
+    /// are built with: an opaque command runs JavaScript tests only where a
+    /// script of it does.
+    #[test]
+    fn php_runners_and_manifests_select_the_php_frontend() {
+        use FrontendLanguage::{JavaScript, Php};
+        let opaque = ["make", "test"];
+        for (files, command, expected) in [
+            (vec![], vec!["vendor/bin/phpunit"], vec![Php]),
+            (vec![("composer.json", "{}")], opaque.to_vec(), vec![Php]),
+            (vec![("phpunit.xml", "")], opaque.to_vec(), vec![Php]),
+            (
+                vec![("composer.json", "{}"), ("package.json", "{}")],
+                opaque.to_vec(),
+                vec![JavaScript],
+            ),
+            (
+                vec![
+                    ("phpunit.xml", ""),
+                    (
+                        "package.json",
+                        r#"{"scripts":{"build":"vite build","odd":1}}"#,
+                    ),
+                ],
+                opaque.to_vec(),
+                vec![Php],
+            ),
+            (
+                vec![
+                    ("phpunit.xml", ""),
+                    ("package.json", r#"{"scripts":{"test":"vitest run"}}"#),
+                ],
+                opaque.to_vec(),
+                vec![JavaScript, Php],
+            ),
+        ] {
+            let root = fixture("php");
+            for (file, text) in &files {
+                fs::write(root.join(file), text).unwrap();
+            }
+            let command = command.iter().map(|word| (*word).to_owned());
+            let detected = detect_frontends(&root, &command.collect::<Vec<_>>());
+            let mut found = detected.frontends;
+            found.sort_by_key(|language| *language == Php);
+            assert_eq!(found, expected, "{files:?}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn an_explicit_unsupported_command_is_authoritative_over_manifests() {
         let root = fixture("swift-with-package-json");

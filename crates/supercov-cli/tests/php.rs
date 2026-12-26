@@ -88,6 +88,15 @@ fn a_script_s_run_counts_as_a_whole() {
         .json();
     let gaps = gaps["data"].to_string();
     assert!(gaps.contains("src/w.php"), "{gaps}");
+    let assessed = project.supercov(&["runs", "latest", "assertions", "assess"]);
+    assert!(
+        assessed
+            .stderr()
+            .contains("assertions are not assessed for PHP yet"),
+        "{}",
+        assessed.stderr()
+    );
+    assessed.exits(2);
 }
 
 /// The command's exit code is the run's, and what ran in one that failed is

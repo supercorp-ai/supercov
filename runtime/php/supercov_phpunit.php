@@ -30,32 +30,60 @@ use PHPUnit\Event\TestSuite\StartedSubscriber as SuiteStartedSubscriber;
 /** The test being run, if one is. */
 final class PHPUnit_SupercovTest
 {
-    private ?string $id = null;
-    private ?HRTime $began = null;
+    private static ?string $id = null;
+    private static ?HRTime $began = null;
+
+    /** The last attempt at a test that was told of while it was being made. */
+    private static ?string $attempt = null;
+
+    /**
+     * A test can be tried again where it fails. PHPUnit tells of an attempt
+     * once it is over, and of one that another follows not even that, but to
+     * who asks for it of each while it is being made: `$early`.
+     */
+    public function __construct(private bool $early)
+    {
+    }
 
     public function begin(Test $test, HRTime $at): void
     {
-        $this->finish($at);
-        $this->id = $test->id();
-        $this->began = $at;
+        if ($this->isKnown($test)) {
+            return;
+        }
+        self::finish($at);
+        self::$id = $test->id();
+        self::$began = $at;
+        if ($this->early) {
+            self::$attempt = self::$id;
+        }
         PHPUnit_Supercov::begin(...self::names($test));
     }
 
-    /** One that never began, as when it asks for a PHP this is not, begins here. */
     public function ended(Test $test, HRTime $at, string $status): void
     {
-        if ($this->id !== $test->id()) {
+        if ($this->isKnown($test)) {
+            return;
+        }
+        if (self::$id !== $test->id()) {
+            // It never began, as when it asks for a PHP this is not.
             $this->begin($test, $at);
         }
-        PHPUnit_Supercov::ended($status);
+        $again = $this->early && $status === 'failed' && $test->attempt() < $test->maxAttempts();
+        PHPUnit_Supercov::ended($again ? 'retried' : $status);
     }
 
-    public function finish(HRTime $at): void
+    public static function finish(HRTime $at): void
     {
-        if ($this->id !== null) {
-            PHPUnit_Supercov::finish($at->duration($this->began)->asFloat());
-            $this->id = null;
+        if (self::$id !== null) {
+            PHPUnit_Supercov::finish($at->duration(self::$began)->asFloat());
+            self::$id = null;
         }
+    }
+
+    /** Whether it is an attempt that was told of already. */
+    private function isKnown(Test $test): bool
+    {
+        return !$this->early && self::$attempt === $test->id();
     }
 
     /** @return array{0: string, 1: string, 2?: string, 3?: list<string>} */
@@ -76,111 +104,109 @@ final class PHPUnit_SupercovTest
             $name = preg_replace('/^P\\\\/', '', $class) . '::' . $test->testDox()->prettifiedMethodName();
             return [$name, $file, 'p', $groups];
         }
-        return [$test->nameWithClass(), $test->file(), 't', $groups];
+        // Each attempt is at the same test.
+        $name = preg_replace('/ \(attempt \d+ of \d+\)$/', '', $test->nameWithClass());
+        return [$name, $test->file(), 't', $groups];
     }
 }
 
-(static function (PHPUnit_SupercovTest $current): void {
-    Facade::instance()->registerSubscribers(
-        new class ($current) implements SuiteStartedSubscriber {
-            public function __construct(private PHPUnit_SupercovTest $current)
-            {
-            }
+/** What each of PHPUnit's listeners to a test's events has. */
+trait PHPUnit_SupercovSubscriber
+{
+    private PHPUnit_SupercovTest $tests;
 
+    public function __construct(bool $early)
+    {
+        $this->tests = new PHPUnit_SupercovTest($early);
+    }
+}
+
+(static function (): void {
+    $tests = static fn (bool $early): array => [
+        new class ($early) implements PreparationStartedSubscriber {
+            use PHPUnit_SupercovSubscriber;
+
+            public function notify(PreparationStarted $event): void
+            {
+                $this->tests->begin($event->test(), $event->telemetryInfo()->time());
+            }
+        },
+        new class ($early) implements SkippedSubscriber {
+            use PHPUnit_SupercovSubscriber;
+
+            public function notify(Skipped $event): void
+            {
+                $this->tests->ended($event->test(), $event->telemetryInfo()->time(), 'skipped');
+            }
+        },
+        new class ($early) implements MarkedIncompleteSubscriber {
+            use PHPUnit_SupercovSubscriber;
+
+            public function notify(MarkedIncomplete $event): void
+            {
+                $this->tests->ended($event->test(), $event->telemetryInfo()->time(), 'skipped');
+            }
+        },
+        new class ($early) implements FailedSubscriber {
+            use PHPUnit_SupercovSubscriber;
+
+            public function notify(Failed $event): void
+            {
+                $this->tests->ended($event->test(), $event->telemetryInfo()->time(), 'failed');
+            }
+        },
+        new class ($early) implements ErroredSubscriber {
+            use PHPUnit_SupercovSubscriber;
+
+            public function notify(Errored $event): void
+            {
+                $this->tests->ended($event->test(), $event->telemetryInfo()->time(), 'failed');
+            }
+        },
+        new class ($early) implements FinishedSubscriber {
+            use PHPUnit_SupercovSubscriber;
+
+            public function notify(Finished $event): void
+            {
+                $this->tests->finish($event->telemetryInfo()->time());
+            }
+        },
+    ];
+    Facade::instance()->registerSubscribers(
+        new class () implements SuiteStartedSubscriber {
             public function notify(SuiteStarted $event): void
             {
                 $suite = $event->testSuite();
                 if ($suite->isForTestClass()) {
                     // One whose set-up failed, or skipped it, never finished.
-                    $this->current->finish($event->telemetryInfo()->time());
+                    PHPUnit_SupercovTest::finish($event->telemetryInfo()->time());
                     PHPUnit_Supercov::enterClass($suite->className(), $suite->file());
                 }
             }
         },
-        new class ($current) implements SuiteFinishedSubscriber {
-            public function __construct(private PHPUnit_SupercovTest $current)
-            {
-            }
-
+        new class () implements SuiteFinishedSubscriber {
             public function notify(SuiteFinished $event): void
             {
                 if ($event->testSuite()->isForTestClass()) {
-                    $this->current->finish($event->telemetryInfo()->time());
+                    PHPUnit_SupercovTest::finish($event->telemetryInfo()->time());
                     PHPUnit_Supercov::leaveClass();
                 }
             }
         },
-        new class ($current) implements SuiteSkippedSubscriber {
-            public function __construct(private PHPUnit_SupercovTest $current)
-            {
-            }
+        new class (false) implements SuiteSkippedSubscriber {
+            use PHPUnit_SupercovSubscriber;
 
             public function notify(SuiteSkipped $event): void
             {
                 foreach ($event->testSuite()->tests() as $test) {
-                    $this->current->ended($test, $event->telemetryInfo()->time(), 'skipped');
+                    $this->tests->ended($test, $event->telemetryInfo()->time(), 'skipped');
                 }
             }
         },
-        new class ($current) implements PreparationStartedSubscriber {
-            public function __construct(private PHPUnit_SupercovTest $current)
-            {
-            }
-
-            public function notify(PreparationStarted $event): void
-            {
-                $this->current->begin($event->test(), $event->telemetryInfo()->time());
-            }
-        },
-        new class ($current) implements SkippedSubscriber {
-            public function __construct(private PHPUnit_SupercovTest $current)
-            {
-            }
-
-            public function notify(Skipped $event): void
-            {
-                $this->current->ended($event->test(), $event->telemetryInfo()->time(), 'skipped');
-            }
-        },
-        new class ($current) implements MarkedIncompleteSubscriber {
-            public function __construct(private PHPUnit_SupercovTest $current)
-            {
-            }
-
-            public function notify(MarkedIncomplete $event): void
-            {
-                $this->current->ended($event->test(), $event->telemetryInfo()->time(), 'skipped');
-            }
-        },
-        new class ($current) implements FailedSubscriber {
-            public function __construct(private PHPUnit_SupercovTest $current)
-            {
-            }
-
-            public function notify(Failed $event): void
-            {
-                $this->current->ended($event->test(), $event->telemetryInfo()->time(), 'failed');
-            }
-        },
-        new class ($current) implements ErroredSubscriber {
-            public function __construct(private PHPUnit_SupercovTest $current)
-            {
-            }
-
-            public function notify(Errored $event): void
-            {
-                $this->current->ended($event->test(), $event->telemetryInfo()->time(), 'failed');
-            }
-        },
-        new class ($current) implements FinishedSubscriber {
-            public function __construct(private PHPUnit_SupercovTest $current)
-            {
-            }
-
-            public function notify(Finished $event): void
-            {
-                $this->current->finish($event->telemetryInfo()->time());
-            }
-        }
+        ...$tests(false)
     );
-})(new PHPUnit_SupercovTest());
+    if (method_exists(Facade::class, 'registerSubscribersForCollectedEvents')) {
+        // PHPUnit 13.4.2 and later.
+        Facade::instance()->registerSubscribersForCollectedEvents(...$tests(true));
+    }
+})();
