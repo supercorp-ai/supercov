@@ -183,6 +183,7 @@ pub fn run_direct_cpp(
         return Err("test command must not be empty".into());
     }
     let total_started = Instant::now();
+    // fault-site: cpp-run.canonicalize
     let root = canonicalize_simplified(&request.root)
         .map_err(|error| format!("{}: {error}", request.root.display()))?;
     let mut lock =
