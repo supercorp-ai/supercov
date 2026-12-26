@@ -1,0 +1,31 @@
+name: scratch-tl
+on:
+  push:
+    branches: [scratch/tl]
+permissions:
+  contents: read
+jobs:
+  tl:
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [commander-node, express]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tl-fp
+          save-if: true
+      - run: cargo build --release -p supercov
+        env:
+          RUSTFLAGS: -C force-frame-pointers=yes
+          CARGO_PROFILE_RELEASE_STRIP: none
+      - run: sudo apt-get update -qq && (sudo apt-get install -y -qq linux-tools-$(uname -r) || sudo apt-get install -y -qq linux-tools-azure) > /dev/null 2>&1; perf --version
+      - run: bash st/t.sh ${{ matrix.project }} 7
