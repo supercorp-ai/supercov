@@ -14,12 +14,51 @@ jobs:
     timeout-minutes: 5
     outputs:
       baselines: ${{ steps.plan.outputs.baselines }}
+      prototypes: ${{ steps.plan.outputs.prototypes }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - id: plan
-        run: echo "baselines=$(jq -c . csharp/plan.json)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "baselines=$(jq -c .baselines csharp/plan.json)" >> "$GITHUB_OUTPUT"
+          echo "prototypes=$(jq -c .prototypes csharp/plan.json)" >> "$GITHUB_OUTPUT"
+
+  prototype:
+    needs: plan
+    if: ${{ needs.plan.outputs.prototypes != '[]' }}
+    name: prototype ${{ matrix.job.project }} ${{ matrix.job.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.prototypes) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
+      - name: Run the prototype
+        env:
+          WORK: ${{ runner.temp }}/work
+        run: python3 -u csharp/${{ matrix.job.script || 'proto.py' }} ${{ matrix.job.project }} out ${{ matrix.job.steps }}
+      - id: name
+        if: ${{ !cancelled() }}
+        env:
+          NAME: prototype-${{ matrix.job.project }}-${{ matrix.job.tag }}
+        run: echo "name=$(echo "$NAME" | tr ' ' '-' | sed 's/-*$//')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: out
+          retention-days: 7
 
   baseline:
     needs: plan

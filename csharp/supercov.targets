@@ -1,0 +1,37 @@
+<Project>
+  <!-- Imported after Microsoft.Common.targets, without touching the project. -->
+  <PropertyGroup>
+    <ProvideCommandLineArgs>true</ProvideCommandLineArgs>
+    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
+    <CompilerGeneratedFilesOutputPath>$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework).generated</CompilerGeneratedFilesOutputPath>
+  </PropertyGroup>
+  <!-- The generated files are written inside the project's reach only through the property above. -->
+  <PropertyGroup Condition="'$(MSBuildProjectFullPath)' == '$(SupercovTests)'">
+    <SupercovIsTest>true</SupercovIsTest>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(SupercovIsTest)' == 'true'">
+    <Reference Include="Supercov.Runtime">
+      <HintPath>$(SupercovTools)/Supercov.Runtime.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <!-- Which xUnit the project uses is known once references are resolved. -->
+  <Target Name="SupercovHook" BeforeTargets="CoreCompile" DependsOnTargets="ResolveAssemblyReferences" Condition="'$(SupercovIsTest)' == 'true'">
+    <ItemGroup>
+      <_SupercovXunit3 Include="@(ReferencePath)" Condition="'%(Filename)' == 'xunit.v3.core'" />
+      <_SupercovXunit2 Include="@(ReferencePath)" Condition="'%(Filename)' == 'xunit.execution.dotnet'" />
+      <Compile Include="$(SupercovTools)/Xunit3.cs" Condition="'@(_SupercovXunit3)' != ''" />
+      <Compile Include="$(SupercovTools)/Xunit2.cs" Condition="'@(_SupercovXunit3)' == '' and '@(_SupercovXunit2)' != ''" />
+      <Compile Include="$(SupercovOut)/SupercovAttribute.cs" />
+    </ItemGroup>
+    <PropertyGroup>
+      <_SupercovAttribute Condition="'@(_SupercovXunit3)' != ''">// &lt;auto-generated/&gt;%0A[assembly: Xunit.TestFramework(typeof(SupercovHook.Framework))]</_SupercovAttribute>
+      <_SupercovAttribute Condition="'@(_SupercovXunit3)' == ''">// &lt;auto-generated/&gt;%0A[assembly: Xunit.TestFramework("SupercovHook.Framework", "$(AssemblyName)")]</_SupercovAttribute>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(SupercovOut)/SupercovAttribute.cs" Lines="$(_SupercovAttribute)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+  <Target Name="SupercovCapture" AfterTargets="CoreCompile">
+    <WriteLinesToFile File="$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework).rsp" Lines="@(CscCommandLineArgs)" Overwrite="true" Condition="'@(CscCommandLineArgs)' != ''" />
+    <WriteLinesToFile File="$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework).target" Lines="$(TargetPath);$(MSBuildProjectDirectory);$(AssemblyName);$(RoslynTargetsPath)" Overwrite="true" />
+  </Target>
+</Project>

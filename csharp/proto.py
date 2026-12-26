@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""The prototype, end to end, on one project.
+
+  proto.py <project> <out> coverage     rewrite, compile, run the project's own `dotnet test`, merge the evidence
+  proto.py <project> <out> mutate       every mutant in one build, switched at run time
+"""
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROJECTS = json.loads((HERE / "projects.json").read_text())
+os.environ.update(DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1", DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1", DOTNET_ROLL_FORWARD="LatestMajor", DOTNET_ROLL_FORWARD_TO_PRERELEASE="1")
+
+
+class Prototype:
+    def __init__(self, name, out, work):
+        self.name, self.project = name, PROJECTS[name]
+        self.out, self.work = Path(out).resolve(), Path(work).resolve()
+        self.tools = self.work / "supercov-tools"
+        self.at = self.work / "supercov"
+        self.capture = self.work / "supercov-capture"
+        self.logs = self.out / "logs"
+        self.logs.mkdir(parents=True, exist_ok=True)
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.times = []
+
+    def run(self, label, command, cwd=None, env=None, limit=1800, check=True):
+        started = time.monotonic()
+        log = self.logs / f"{label}.log"
+        with log.open("w") as stream:
+            stream.write(f"$ {command}\n")
+            stream.flush()
+            try:
+                code = subprocess.run(["bash", "-c", command], cwd=cwd or self.at, stdout=stream, stderr=subprocess.STDOUT, timeout=limit, env={**os.environ, **(env or {})}).returncode
+            except subprocess.TimeoutExpired:
+                code = "timeout"
+        seconds = round(time.monotonic() - started, 2)
+        self.note(label, seconds, exit=code)
+        if code != 0:
+            print("\n".join(log.read_text(errors="replace").splitlines()[-40:]), flush=True)
+            if check:
+                raise SystemExit(f"{label} failed")
+        return code
+
+    def note(self, label, seconds, **more):
+        row = {"project": self.name, "label": label, "seconds": seconds, **more}
+        self.times.append(row)
+        with (self.out / "times.jsonl").open("a") as stream:
+            stream.write(json.dumps(row) + "\n")
+        print(f"{label}: {seconds}s {more}", flush=True)
+
+    # ---- set up: not part of what a user waits for
+
+    def prepare(self):
+        """The prototype's own pieces, compiled once; a release would ship them."""
+        if not self.at.exists():
+            self.run("clone", f"git clone -q {self.project['repo']} {self.at} && git -C {self.at} checkout -q {self.project['sha']}", self.work)
+        version = subprocess.run(["dotnet", "--version"], cwd=self.at, capture_output=True, text=True).stdout.strip()
+        listed = subprocess.run(["dotnet", "--list-sdks"], capture_output=True, text=True).stdout.splitlines()
+        sdk = next(Path(line.split(" [")[1].rstrip("]")) / version for line in listed if line.startswith(version + " "))
+        roslyn = sdk / "Roslyn" / "bincore"
+        print(f"SDK {sdk}", flush=True)
+        self.tools.mkdir(parents=True, exist_ok=True)
+        sources = self.work / "supercov-sources"
+        shutil.copytree(HERE, sources, dirs_exist_ok=True)
+        self.run("tools-runtime", f"dotnet build -c Release {sources}/runtime/Supercov.Runtime.csproj -o {self.tools}", self.work)
+        self.run("tools-helper", f"dotnet build -c Release {sources}/helper/helper.csproj -p:Roslyn={roslyn} -o {self.tools}/helper", self.work)
+        self.run("tools-worker", f"dotnet build -c Release {sources}/worker/worker.csproj -o {self.tools}/worker", self.work)
+        for file in ("Xunit2.cs", "Xunit3.cs"):
+            shutil.copy(sources / "hook" / file, self.tools)
+        shutil.copy(sources / "supercov.targets", self.tools)
+
+    @property
+    def build_command(self):
+        test = self.at / self.project["test"]
+        return (f"dotnet build {self.project['test']} -f {self.project['framework']} -p:CustomAfterMicrosoftCommonTargets={self.tools}/supercov.targets "
+                f"-p:SupercovOut={self.capture} -p:SupercovTools={self.tools} -p:SupercovTests={test}")
+
+    def build(self, label="build"):
+        self.capture.mkdir(parents=True, exist_ok=True)
+        self.run(label, self.build_command)
+        source, test = Path(self.project["source"]).stem, Path(self.project["test"]).stem
+        captured = list(self.capture.glob(f"{source}.*.rsp"))
+        assert len(captured) == 1, captured
+        self.source = str(captured[0])[:-len(".rsp")]
+        facts = Path(self.source + ".target").read_text().splitlines()
+        self.assembly = facts[2]
+        self.tests = Path((self.capture / f"{test}.{self.project['framework']}.target").read_text().splitlines()[0])
+        self.library = self.tests.parent / f"{self.assembly}.dll"
+        self.kept = self.out / "original"
+        self.kept.mkdir(exist_ok=True)
+        for suffix in (".dll", ".pdb"):
+            if self.library.with_suffix(suffix).exists():
+                shutil.copy(self.library.with_suffix(suffix), self.kept)
+
+    def helper(self, mode, label=None):
+        output = self.out / mode
+        self.run(label or f"helper-{mode}", f"dotnet exec {self.tools}/helper/supercov-csharp.dll {mode} {self.source} {self.tools}/Supercov.Runtime.dll {output}")
+        for suffix in (".dll", ".pdb"):
+            if (output / f"{self.assembly}{suffix}").exists():
+                shutil.copy(output / f"{self.assembly}{suffix}", self.library.with_suffix(suffix))
+        return json.loads((output / "map.json").read_text())
+
+    def test_command(self):
+        if self.project.get("direct"):
+            return self.project["direct"]
+        target = f"--project {self.project['test']}" if self.project["platform"] == "mtp" else self.project["test"]
+        return f"dotnet test {target} -f {self.project['framework']} --no-build"
+
+    # ---- coverage
+
+    def coverage(self, label="coverage"):
+        map_ = json.loads((self.out / "coverage" / "map.json").read_text())
+        evidence = self.out / "evidence" / label
+        shutil.rmtree(evidence, ignore_errors=True)
+        env = {"SUPERCOV_EVIDENCE": str(evidence), "SUPERCOV_PROBES": str(map_["map"]["next"])}
+        self.run(f"tests-{label}", self.test_command(), env=env, check=False)
+        started = time.monotonic()
+        summary = merge(map_, evidence)
+        self.note(f"merge-{label}", round(time.monotonic() - started, 2))
+        (self.out / f"summary-{label}.json").write_text(json.dumps(summary))
+        print(json.dumps(summary["totals"], indent=1), flush=True)
+        return summary
+
+    # ---- mutation
+
+    def worker(self):
+        deps = self.tests.with_suffix(".deps.json")
+        config = self.tests.with_suffix(".runtimeconfig.json")
+        for file in (self.tools / "worker").glob("supercov-worker.*"):
+            if not (self.tests.parent / file.name).exists():
+                shutil.copy(file, self.tests.parent)
+        env = {**os.environ, "SUPERCOV_PROBES": str(self.map["map"]["next"]), "DOTNET_TieredPGO": "0", "DOTNET_gcServer": "0", "DOTNET_GCHeapHardLimit": hex(1 << 31)}
+        return Worker(["dotnet", "exec", "--depsfile", str(deps), "--runtimeconfig", str(config), str(self.tests.parent / "supercov-worker.dll"), str(self.tests), self.assembly], self.tests.parent, env, self.logs)
+
+    def mutate(self, workers=None, label="mutate", confirm=True):
+        workers = workers or os.cpu_count()
+        whole = time.monotonic()
+        self.map = json.loads((self.out / "mutate" / "map.json").read_text())
+        mutants = {m[0]: m for m in self.map["map"]["mutants"]}
+        built = [k for k, m in mutants.items() if m[10] == "built"]
+
+        started = time.monotonic()
+        cases_file = self.out / f"cases-{label}.json"
+        recorder = self.worker()
+        record = recorder.ask({"do": "record", "cases": str(cases_file), "parallel": False}, 900)
+        recorder.stop()
+        if "rows" not in record:
+            raise SystemExit(f"record failed: {record}")
+        cases = json.loads(cases_file.read_text())
+        self.note(f"record-{label}", round(time.monotonic() - started, 2), cases=len(cases), listed=round(record["listed"], 2), failures=len(record["failures"]))
+        for f in record["failures"][:12]:
+            print("  fails without a mutant:", f["type"], f["name"], f["why"][:300], flush=True)
+        known = [f"{f['type']}|{f['method']}|{f['name']}" for f in record["failures"]]
+
+        # Which cases reach which mutants, and how long each case takes.
+        by_name, by_method = defaultdict(list), defaultdict(list)
+        for index, (_, type_, method, display) in enumerate(cases):
+            by_name[type_, method, display].append(index)
+            by_method[type_, method].append(index)
+        reach, seconds, turns, groups = defaultdict(set), [0.0] * len(cases), [0] * len(cases), defaultdict(set)
+        outside = set()
+        for row in record["rows"]:
+            if row["kind"] != "test":
+                continue
+            owners = by_name.get((row["type"], row["method"], row["name"])) or by_method.get((row["type"], row["method"]), [])
+            groups[row["group"]].update(owners)
+            for index in owners:
+                seconds[index] += row["seconds"]
+                turns[index] = max(turns[index], row["turns"])
+                for k in row["ids"]:
+                    reach[k].add(index)
+        for row in record["rows"]:
+            if row["kind"] == "group":
+                for k in row["ids"]:
+                    reach[k].update(groups[row["group"]])
+            elif row["kind"] == "outside":
+                outside.update(row["ids"])
+        everything = set(range(len(cases)))
+        for k in outside:
+            reach[k] = everything
+
+        results, history, lock = {}, Counter(), threading.Lock()
+        jobs = queue.Queue()
+        for k in built:
+            if reach.get(k):
+                jobs.put(k)
+            else:
+                results[k] = {"status": "NoCoverage"}
+        started = time.monotonic()
+
+        def work():
+            process = None
+            while True:
+                try:
+                    k = jobs.get_nowait()
+                except queue.Empty:
+                    break
+                chosen = sorted(reach[k], key=lambda i: seconds[i])
+                ask = {"do": "run", "mutant": k, "cases": chosen, "turns": 100 * max(turns[i] for i in chosen) + 1_000_000, "confirm": confirm, "known": known}
+                limit = 3 * sum(seconds[i] for i in chosen) + 10
+                for attempt in range(4):
+                    if process is None:
+                        process = self.worker()
+                        process.ask({"do": "cases", "file": str(cases_file)}, 60)
+                    answer = process.ask(ask, limit)
+                    if "mutant" not in answer:
+                        process.stop()
+                        process = None
+                        break
+                    if answer["memory"] > 1.5e9:
+                        process.stop()
+                        process = None
+                    if answer.get("confirmed") != "no":
+                        break
+                    ask["known"] = ask["known"] + [answer["killer"]]
+                answer["status"] = ("Timeout" if answer.get("timeout") or answer.get("spent") else "Crash" if "mutant" not in answer else "Killed" if answer["killer"] or answer["error"] else "Survived")
+                answer["candidates"] = len(chosen)
+                with lock:
+                    results[k] = answer
+            if process is not None:
+                process.stop()
+
+        threads = [threading.Thread(target=work) for _ in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.note(f"mutants-{label}", round(time.monotonic() - started, 2), workers=workers, ran=len(built) - sum(r["status"] == "NoCoverage" for r in results.values()))
+        self.note(f"all-{label}", round(time.monotonic() - whole, 2))
+        counts = Counter(r["status"] for r in results.values())
+        print(dict(counts), "confirmed:", dict(Counter(r.get("confirmed") for r in results.values() if r.get("killer"))), flush=True)
+        for k, r in results.items():
+            if r.get("error") or r["status"] == "Crash":
+                print("  ", k, mutants[k][6:8], r["status"], (r.get("error") or r.get("stderr") or "")[:600], flush=True)
+        ran = [r for r in results.values() if "seconds" in r]
+        if ran:
+            print("per mutant: load", round(sum(r["loaded"] for r in ran) / len(ran), 3), "tests", round(sum(r["seconds"] - r["loaded"] for r in ran) / len(ran), 3), "confirm", round(sum(r["total"] - r["seconds"] for r in ran) / len(ran), 3), flush=True)
+        (self.out / f"verdicts-{label}.json").write_text(json.dumps({"map": self.map, "results": results, "counts": counts, "cases": len(cases), "names": [c[1:] for c in cases], "seconds": seconds}))
+        return results
+
+
+class Worker:
+    count = 0
+
+    def __init__(self, command, cwd, env, logs):
+        Worker.count += 1
+        self.log = logs / f"worker-{Worker.count}.log"
+        self.process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log.open("w"), text=True, bufsize=1)
+
+    def ask(self, command, limit):
+        late = []
+        def stop():
+            late.append(True)
+            self.process.kill()
+        timer = threading.Timer(limit, stop)
+        timer.start()
+        try:
+            self.process.stdin.write(json.dumps(command) + "\n")
+            self.process.stdin.flush()
+            line = self.process.stdout.readline()
+        except BrokenPipeError:
+            line = ""
+        finally:
+            timer.cancel()
+        if line:
+            return json.loads(line)
+        return {"timeout": bool(late), "stderr": self.log.read_text(errors="replace")[-2000:]}
+
+    def stop(self):
+        self.process.kill()
+        self.process.wait()
+
+
+def merge(map_, evidence):
+    """Totals, per line and per test, from the evidence of one run."""
+    m = map_["map"]
+    tests, hit = [], Counter()
+    groups = defaultdict(set)
+    for file in Path(evidence).glob("*.tsv"):
+        for line in file.open():
+            kind, group, type_, method, display, passed, seconds, ids = line.rstrip("\n").split("\t")
+            numbers, last = [], 0
+            for step in ids.split():
+                last += int(step)
+                numbers.append(last)
+            if kind == "test":
+                tests.append((group, type_, method, display, passed == "1", numbers))
+            hit.update(numbers)
+            if kind == "group":
+                groups[group].update(numbers)
+    def pair(rows):
+        return [sum(1 for r in rows if hit[r[0]]), len(rows)]
+    conditions = covered = decisions = outcomes = 0
+    for d in m["decisions"]:
+        seen = [(o, tuple(v)) for i, o, v in d["ends"] if hit[i]]
+        decisions += 2
+        outcomes += len({o for o, _ in seen})
+        for c in range(len(d["conditions"])):
+            conditions += 1
+            # Masking: two runs with different outcomes in which this condition differs and no other evaluated one does.
+            covered += any(a[0] != b[0] and a[1][c] >= 0 and b[1][c] >= 0 and a[1][c] != b[1][c] and all(x == y or x < 0 or y < 0 for n, (x, y) in enumerate(zip(a[1], b[1])) if n != c) for a in seen for b in seen)
+    totals = {"tests": len(tests), "failed": sum(not t[4] for t in tests), "functions": pair(m["functions"]), "statements": pair(m["statements"]), "arms": pair(m["arms"]), "decision outcomes": [outcomes, decisions], "conditions (MC/DC)": [covered, conditions],
+              "probes per test": round(sum(len(t[5]) for t in tests) / max(1, len(tests)), 1), "bad probes": len(m["bad"]), "counts": m["counts"]}
+    return {"totals": totals, "hits": {str(k): v for k, v in hit.items()}}
+
+
+if __name__ == "__main__":
+    p = Prototype(sys.argv[1], sys.argv[2], os.environ.get("WORK", "work"))
+    p.prepare()
+    p.run("build-cold", p.build_command)
+    p.build()
+    if "coverage" in sys.argv[3:]:
+        p.run("tests-plain", p.test_command(), check=False)
+        p.helper("coverage")
+        p.coverage()
+    if "mutate" in sys.argv[3:]:
+        map_ = p.helper("mutate")
+        print("\n".join(map_["map"]["log"][:150]), flush=True)
+        print(Counter(m[10].split(" ")[0] for m in map_["map"]["mutants"]), flush=True)
+        p.mutate()

@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Optimize>true</Optimize>
+    <RollForward>LatestMajor</RollForward>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AssemblyName>supercov-csharp</AssemblyName>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <TieredPGO>false</TieredPGO>
+    <NoWarn>$(NoWarn);RS1024</NoWarn>
+  </PropertyGroup>
+  <!-- The compiler the SDK already ships, precompiled: nothing to download, and the same version the project builds with. -->
+  <ItemGroup>
+    <Reference Include="$(Roslyn)/Microsoft.CodeAnalysis.dll" />
+    <Reference Include="$(Roslyn)/Microsoft.CodeAnalysis.CSharp.dll" />
+  </ItemGroup>
+</Project>

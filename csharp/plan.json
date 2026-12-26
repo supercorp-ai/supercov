@@ -1,6 +1,9 @@
-[
-  {"project": "guardclauses", "leg": "stryker vstest", "tag": "filtered", "options": "--test-case-filter 'FullyQualifiedName!~ReturnsExpectedValueWhenGivenValidSqlDateTime'"},
-  {"project": "guardclauses", "leg": "stryker vstest", "tag": "coverage-off", "options": "--coverage-analysis off"},
-  {"project": "fluentvalidation", "leg": "stryker vstest", "tag": "annotated", "options": "--annotate"},
-  {"project": "polly", "leg": "coverage", "tag": "direct"}
-]
+{
+ "baselines": [],
+ "prototypes": [
+  {
+   "project": "guardclauses",
+   "steps": "coverage mutate"
+  }
+ ]
+}
