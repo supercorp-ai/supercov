@@ -331,7 +331,7 @@ def muter_prepare(copy, files):
             break
         mutants = {m["id"]: (os.path.relpath(m["filePath"], copy + "_mutated"), m["range"]["start"]["line"], m["mutationOperatorId"]) for g in json.load(open(found[0]))["mappings"] for m in g["mappings"]}
         os.remove(found[0])
-        code = run(f"muter-prepare-{attempt}-build", ["swift", "build", "--build-tests", "--scratch-path", os.path.join(os.path.dirname(copy), "build-m")], cwd=copy + "_mutated", timeout=2400)
+        code = run(f"muter-prepare-{attempt}-build", ["swift", "build", "--build-tests", "--scratch-path", os.path.join(os.path.dirname(copy), "build-m")], cwd=copy + "_mutated", timeout=1500)
         if code == 0:
             ok = True
             break
@@ -366,12 +366,15 @@ def muter_run():
     """Muter on the same files and operators, first with its own default of one worker, then with as many as the prototype."""
     root, files = os.path.join(WORK, "muter"), mutated_files()
     shutil.rmtree(root, ignore_errors=True)
+    limit = int(os.environ.get("MUTER_LIMIT", "5400"))
     for count in [int(w) for w in os.environ.get("MUTER_WORKERS", "2,1").split(",")]:
         folder = os.path.join(root, f"w{count}")
         copy = os.path.join(folder, NAME)
         shutil.copytree(SRC, copy, symlinks=True, ignore=lambda d, names: [n for n in names if n.startswith(".build")])
         if not os.path.exists(os.path.join(OUT, "muter-shifts.json")):
             json.dump(muter_prepare(copy, files), open(os.path.join(OUT, "muter-shifts.json"), "w"))
+            if not json.load(open(os.path.join(OUT, "muter-prepare.json")))["builds"]:
+                limit = min(limit, 1500)
             shutil.copytree(copy, os.path.join(root, "ready"), symlinks=True, ignore=lambda d, names: [n for n in names if n.startswith(".build")])
         else:
             shutil.rmtree(copy)
@@ -383,7 +386,7 @@ def muter_run():
         open(conf, "w").write(text + f"mutationTestWorkers: {count}\n")
         report = os.path.join(OUT, f"muter-{count}.json")
         run(f"muter-run-{count}", [os.environ["MUTER"], "run", *[w for f in files for w in ("--files-to-mutate", f)], "--operators", *OPERATORS.split(","), "--format", "stryker", "--output", report,
-                                  "--skip-update-check", "-c", conf], cwd=copy, timeout=int(os.environ.get("MUTER_LIMIT", "9000")))
+                                  "--skip-update-check", "-c", conf], cwd=copy, timeout=limit)
         show(f"muter-run-{count}")
         for name in os.listdir(folder):
             if name.endswith("_logs"):
@@ -393,6 +396,9 @@ def muter_run():
                                       os.path.join(OUT, "muter-shifts.json"), os.path.join(OUT, f"verdicts-{count}.json")])
             show(f"verdicts-{count}")
         shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.exists(report):
+            print("no report, so no second run", flush=True)
+            break
 
 
 XCMUTATE = {"equality-flip", "logical-connector", "boolean-literal", "ternary-swap", "side-effect-removal"}
@@ -410,7 +416,7 @@ def xcmutate_run():
     off = [w for name in sorted(known - XCMUTATE) for w in ("--disable-operator", name)]
     only = [w for t in SPEC.get("only", []) for w in ("--only-testing", t)]
     run("xcmutate-run", [tool, "run", "--package", ".", "--runner", "swiftpm", "--workers", str(max(1, (os.cpu_count() or 2) // 2)), "--destination", "platform=Linux", *off, *only,
-                         "--json-output", os.path.join(OUT, "xcmutate.json"), *mutated_files()], cwd=copy, timeout=int(os.environ.get("MUTER_LIMIT", "9000")))
+                         "--json-output", os.path.join(OUT, "xcmutate.json"), *mutated_files()], cwd=copy, timeout=int(os.environ.get("MUTER_LIMIT", "5400")))
     show("xcmutate-run")
 
 
