@@ -106,15 +106,34 @@ pub(crate) fn with_kept_tools(
     program: Option<&Path>,
     store: &Path,
 ) -> Vec<String> {
-    let (Some(program), Some(store)) = (program.and_then(quoted), quoted(store)) else {
-        return command.to_vec();
-    };
-    with_flag(
-        command,
-        ambient,
-        &["toolexec"],
-        format!("-toolexec={program} {TOOL_COMMAND} {store}"),
-    )
+    match program {
+        Some(program) => with_tools_through(command, ambient, program, TOOL_COMMAND, &[store]),
+        None => command.to_vec(),
+    }
+}
+
+/// `command` with each tool Go starts given to `program`'s `hidden` command,
+/// after `paths`, where it is `go test` itself.
+pub(crate) fn with_tools_through(
+    command: &[String],
+    ambient: Option<&str>,
+    program: &Path,
+    hidden: &str,
+    paths: &[&Path],
+) -> Vec<String> {
+    let words = std::iter::once(quoted(program))
+        .chain([Some(hidden.to_owned())])
+        .chain(paths.iter().map(|path| quoted(path)))
+        .collect::<Option<Vec<_>>>();
+    match words {
+        Some(words) => with_flag(
+            command,
+            ambient,
+            &["toolexec"],
+            format!("-toolexec={}", words.join(" ")),
+        ),
+        None => command.to_vec(),
+    }
 }
 
 /// `command` with its own packages compiled without debug information, where
@@ -200,15 +219,29 @@ pub fn run_tool(arguments: &[OsString]) -> i32 {
     }
 }
 
+/// The variables of `environment` a tool may read, `NAME=value`, in order.
+pub(crate) fn tool_variables(environment: &[(OsString, OsString)]) -> Vec<String> {
+    let mut variables = environment
+        .iter()
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_some_and(|name| TOOL_VARIABLES.iter().any(|read| name.starts_with(read)))
+        })
+        .map(|(name, value)| format!("{}={}", name.display(), value.display()))
+        .collect::<Vec<_>>();
+    variables.sort();
+    variables
+}
+
 /// The tool, with this process's own input and output.
-fn passed_on(tool: &OsStr, arguments: &[OsString]) -> i32 {
+pub(crate) fn passed_on(tool: &OsStr, arguments: &[OsString]) -> i32 {
     match Command::new(tool).args(arguments).launch_status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => could_not_start(tool, &error),
     }
 }
 
-fn could_not_start(tool: &OsStr, error: &std::io::Error) -> i32 {
+pub(crate) fn could_not_start(tool: &OsStr, error: &std::io::Error) -> i32 {
     let _ = writeln!(std::io::stderr(), "{}: {error}", tool.display());
     1
 }
@@ -255,16 +288,7 @@ impl KeptOutput {
             _ => return None,
         };
         said.push(program_identity(Path::new(tool))?);
-        let mut variables = environment
-            .iter()
-            .filter(|(name, _)| {
-                name.to_str()
-                    .is_some_and(|name| TOOL_VARIABLES.iter().any(|read| name.starts_with(read)))
-            })
-            .map(|(name, value)| format!("{}={}", name.display(), value.display()))
-            .collect::<Vec<_>>();
-        variables.sort();
-        said.extend(variables);
+        said.extend(tool_variables(environment));
         let mut hash = Sha256::new();
         said.iter().for_each(|said| {
             hash.update((said.len() as u64).to_le_bytes());
@@ -401,7 +425,7 @@ fn by_contents(value: &mut serde_json::Value, work: &Path) -> bool {
 }
 
 /// The digest Go's build cache names a file's contents by: `ab/ab12…-d`.
-fn cached_contents(path: &Path) -> Option<&str> {
+pub(crate) fn cached_contents(path: &Path) -> Option<&str> {
     let (directory, name) = path.to_str()?.rsplit_once(['/', '\\'])?;
     let digest = name.strip_suffix("-d")?;
     (digest.len() == 64
@@ -415,7 +439,7 @@ fn in_go_s_cache(path: &Path) -> bool {
 }
 
 /// A file's contents, by their digest.
-fn contents_of(path: &Path) -> Option<String> {
+pub(crate) fn contents_of(path: &Path) -> Option<String> {
     if let Some(digest) = cached_contents(path) {
         return Some(digest.to_owned());
     }
@@ -424,7 +448,7 @@ fn contents_of(path: &Path) -> Option<String> {
 }
 
 /// Which program a path is: a toolchain's is replaced, not edited.
-fn program_identity(path: &Path) -> Option<String> {
+pub(crate) fn program_identity(path: &Path) -> Option<String> {
     let metadata = fs::metadata(path).ok()?;
     Some(format!(
         "{} {} {:?}",

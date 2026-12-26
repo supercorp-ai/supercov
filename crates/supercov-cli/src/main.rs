@@ -320,6 +320,11 @@ fn main() -> ExitCode {
         if command == supercov_engine::go_tools::TOOL_COMMAND {
             return ExitCode::from(supercov_engine::go_tools::run_tool(&rest()).clamp(0, 255) as u8);
         }
+        if command == supercov_engine::go_ahead::AHEAD_COMMAND {
+            return ExitCode::from(
+                supercov_engine::go_ahead::run_ahead(&rest()).clamp(0, 255) as u8
+            );
+        }
         if command == supercov_engine::rust_worker::WRANGLER_COMMAND {
             return ExitCode::from(
                 supercov_engine::rust_worker::launch_wrangler(rest()).clamp(0, 255) as u8,

@@ -39,6 +39,7 @@ pub mod fault_fs;
 pub mod fault_process;
 pub mod frontend_detection;
 pub mod frontend_protocol;
+pub mod go_ahead;
 pub mod go_instrumenter;
 mod go_kept;
 pub mod go_mutants;

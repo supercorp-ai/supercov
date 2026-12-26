@@ -997,6 +997,16 @@ pub fn run_direct_go(
         } else {
             crate::go_tools::without_debug_information(&request.command, ambient_flags.as_deref())
         };
+        let environment = with_go_recorder(
+            // The run's id, for a test that wants to know it is measured;
+            // and Go's flags where Supercov added any.
+            crate::rust_runtime::measured_environment(
+                std::env::vars_os(),
+                go_flags.map(|value| ("GOFLAGS", value)),
+                &request.run_id,
+            ),
+            recorder.as_ref(),
+        );
         let command = crate::go_tools::with_kept_tools(
             &measured_command,
             ambient_flags.as_deref(),
@@ -1006,6 +1016,25 @@ pub fn run_direct_go(
                 .filter(|_| ran_before && unchanged),
             &kept_tools,
         );
+        // After an edit, what the last run's `go test` compiled is known.
+        let ahead = request
+            .program
+            .as_deref()
+            .filter(|_| ran_before && !unchanged)
+            .and_then(|program| {
+                let ahead = crate::go_ahead::Ahead::start(
+                    work_directory.join("go-ahead"),
+                    crate::go_ahead::kept_for(&root, &measured_command, &environment),
+                    environment.clone(),
+                )
+                .ok()?;
+                let command = ahead.command(&measured_command, ambient_flags.as_deref(), program);
+                Some((ahead, command))
+            });
+        let (ahead, command) = match ahead {
+            Some((ahead, command)) => (Some(ahead), command),
+            None => (None, command),
+        };
         let test_started = Instant::now();
         let tests_began = std::time::SystemTime::now();
         let plan = ExecutionPlan {
@@ -1017,16 +1046,7 @@ pub fn run_direct_go(
                     program: command[0].clone().into(),
                     arguments: command[1..].iter().map(OsString::from).collect(),
                     cwd: workspace.clone(),
-                    // The run's id, for a test that wants to know it is
-                    // measured; and Go's flags where Supercov added any.
-                    environment: Some(with_go_recorder(
-                        crate::rust_runtime::measured_environment(
-                            std::env::vars_os(),
-                            go_flags.map(|value| ("GOFLAGS", value)),
-                            &request.run_id,
-                        ),
-                        recorder.as_ref(),
-                    )),
+                    environment: Some(environment),
                     captured_output: None,
                     keep_failed_output: false,
                     console: Some(crate::workspace::console_names(&root, &workspace)),
@@ -1054,6 +1074,7 @@ pub fn run_direct_go(
         let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
             .map_err(|error| error.to_string())?;
         let test_command_ms = elapsed_ms(test_started);
+        ahead.into_iter().for_each(crate::go_ahead::Ahead::end);
         crate::go_tools::drop_unused(&kept_tools, tests_began);
         // `go test -coverprofile=cover.out` left no `cover.out` in the
         // project, a golden file a test rewrote stayed in the copy, and a
