@@ -661,3 +661,513 @@ fn through(mut used: BTreeSet<PathBuf>, users: &Users) -> BTreeSet<PathBuf> {
     }
     found
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::test_directory::TestDirectory;
+    use std::os::unix::fs::symlink;
+
+    /// A directory with `files`, and with `links`: where each is, and what it
+    /// says.
+    fn tree(files: &[(&str, &str)], links: &[(&str, &str)]) -> TestDirectory {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("supercov-dependents-{}-{number}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let root = TestDirectory::adopt(root.canonicalize().unwrap());
+        write(&root, files);
+        for (link, to) in links {
+            let link = root.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(to, link).unwrap();
+        }
+        root
+    }
+
+    fn write(root: &Path, files: &[(&str, &str)]) {
+        for (file, text) in files {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+    }
+
+    fn packages(tree: &Path, project: &str) -> Packages {
+        Packages {
+            tree: tree.into(),
+            project: project.into(),
+        }
+    }
+
+    fn paths(paths: &[&str]) -> BTreeSet<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    const VITEST: [&str; 3] = ["npx", "vitest", "run"];
+
+    /// Those of the project at `project`, tested by `command`.
+    fn of(tree: &Path, project: &str, command: &[&str]) -> Dependents {
+        let command = command.iter().map(|word| (*word).into());
+        Dependents::of(&packages(tree, project), &command.collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_link_leads_to_a_package_developed_here_or_to_one_in_a_store() {
+        let tree = tree(
+            &[
+                ("packages/a/dist/index.js", ""),
+                ("packages/a/node_modules/x/index.js", ""),
+                ("packages/own/part/index.js", ""),
+            ],
+            &[],
+        );
+        let packages = packages(&tree, "packages/own");
+        let linked = |link: &str, to: &str| packages.package(Path::new(link), Path::new(to));
+        for (link, to, package) in [
+            ("node_modules/own", "../packages/own", "packages/own"),
+            (
+                "node_modules/part",
+                "../packages/own/part",
+                "packages/own/part",
+            ),
+            ("node_modules/a", "../packages/a", "packages/a"),
+            // What is published of it looks for what it uses from there.
+            ("node_modules/a", "../packages/a/dist", "packages/a"),
+            // The project is in it, so it is no package beside it.
+            ("node_modules/all", "../packages", "packages"),
+            ("node_modules/b", "../packages/b/dist", "packages/b/dist"),
+            (
+                "packages/own/node_modules/x",
+                "../../../node_modules/.pnpm/x@1/node_modules/x",
+                "node_modules/.pnpm/x@1",
+            ),
+            (
+                "node_modules/.bun/y@1/node_modules/@s/x",
+                "../../../x@1/node_modules/@s/x",
+                "node_modules/.bun/x@1",
+            ),
+            (
+                "node_modules/x",
+                ".store/x-npm-1/package",
+                "node_modules/.store/x-npm-1",
+            ),
+            // One that is hoisted, a store itself, what is not in the tree, and
+            // what is Supercov's are known by the link.
+            (
+                "node_modules/x",
+                "../packages/a/node_modules/x",
+                "node_modules/x",
+            ),
+            ("node_modules/x", ".pnpm", "node_modules/x"),
+            ("node_modules/x", "../../elsewhere/x", "node_modules/x"),
+            ("node_modules/x", "../.supercov/x", "node_modules/x"),
+        ] {
+            assert_eq!(linked(link, to), Path::new(package), "{link} -> {to}");
+        }
+        let absolute = tree.join("packages/a");
+        assert_eq!(
+            linked("node_modules/a", absolute.to_str().unwrap()),
+            Path::new("packages/a")
+        );
+    }
+
+    /// pnpm's layout: `third` has `own` as its peer and `fourth` uses it,
+    /// `fifth` neither.
+    fn pnpm() -> TestDirectory {
+        let store = |path: &str| format!("node_modules/.pnpm/{path}");
+        let manifest = "{}";
+        let files = [
+            store("third@1/node_modules/third/package.json"),
+            store("fourth@1/node_modules/fourth/package.json"),
+            store("fifth@1/node_modules/fifth/package.json"),
+            "packages/own/package.json".into(),
+            "packages/helper/package.json".into(),
+            "packages/other/package.json".into(),
+        ];
+        let files = files.iter().map(|file| (file.as_str(), manifest));
+        let third = "../../../node_modules/.pnpm/third@1/node_modules/third";
+        let fourth = "../../../node_modules/.pnpm/fourth@1/node_modules/fourth";
+        let fifth = "../../../node_modules/.pnpm/fifth@1/node_modules/fifth";
+        let links = [
+            (
+                store("third@1/node_modules/own"),
+                "../../../../packages/own",
+            ),
+            (
+                store("fourth@1/node_modules/third"),
+                "../../third@1/node_modules/third",
+            ),
+            (
+                store("fifth@1/node_modules/sixth"),
+                "../../sixth@1/node_modules/sixth",
+            ),
+            ("packages/own/node_modules/fourth".into(), fourth),
+            ("packages/own/node_modules/helper".into(), "../../helper"),
+            ("packages/own/node_modules/fifth".into(), fifth),
+            ("packages/helper/node_modules/third".into(), third),
+            ("packages/other/node_modules/own".into(), "../../own"),
+        ];
+        let links = links.iter().map(|(link, to)| (link.as_str(), *to));
+        tree(&files.collect::<Vec<_>>(), &links.collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_package_uses_the_project_by_itself_or_through_another() {
+        let tree = pnpm();
+        let own = of(&tree, "packages/own", &VITEST);
+        assert_eq!(
+            own.packages,
+            paths(&[
+                "node_modules/.pnpm/fourth@1",
+                "node_modules/.pnpm/third@1",
+                // `other` uses it too, but is no part of its tests.
+                "packages/helper",
+            ])
+        );
+        assert_eq!(own.around, paths(&["node_modules"]));
+        assert!(own.are_named_in(Path::new("node_modules")));
+        assert!(own.hold(Path::new("packages/helper")));
+        assert!(!own.hold(Path::new("packages/own")));
+        assert!(own.have(Path::new("packages/own")));
+        assert!(!own.have(Path::new("packages/other")));
+        assert!(own.any_in(Path::new("packages")));
+        assert!(own.any_in(Path::new("node_modules/.pnpm")));
+        assert!(!own.any_in(Path::new("packages/helper")));
+        // The same for a run of the repository, whose copy has each of its
+        // packages.
+        let whole = of(&tree, "", &VITEST);
+        assert_eq!(
+            whole.packages,
+            paths(&["node_modules/.pnpm/fourth@1", "node_modules/.pnpm/third@1"])
+        );
+        assert_eq!(whole.around, paths(&[]));
+        // Nothing in it uses `other`, or finds it by its name.
+        assert_eq!(of(&tree, "packages/other", &VITEST), Dependents::default());
+    }
+
+    #[test]
+    fn a_hoisted_package_uses_what_its_manifest_names() {
+        let peer = r#"{"peerDependencies": {"own": "*"}, "dependencies": 1}"#;
+        let tree = tree(
+            &[
+                ("node_modules/third/package.json", peer),
+                (
+                    "node_modules/@s/fourth/package.json",
+                    r#"{"dependencies": {"third": "1"}}"#,
+                ),
+                // One in it needs what is beside it, or in between.
+                (
+                    "node_modules/nested/package.json",
+                    r#"{"dependencies": {"inner": "1"}}"#,
+                ),
+                (
+                    "node_modules/nested/node_modules/inner/package.json",
+                    r#"{"optionalDependencies": {"third": "1"}}"#,
+                ),
+                (
+                    "node_modules/apart/package.json",
+                    r#"{"dependencies": {"third": "2"}}"#,
+                ),
+                ("node_modules/apart/node_modules/third/package.json", "{}"),
+                // What only its own development needs is not installed.
+                (
+                    "node_modules/fifth/package.json",
+                    r#"{"devDependencies": {"own": "*"}}"#,
+                ),
+                ("node_modules/broken/package.json", "{"),
+                ("node_modules/.hidden/package.json", peer),
+                ("node_modules/a-file", ""),
+                (
+                    "packages/own/package.json",
+                    r#"{"devDependencies": {"helper": "*"}}"#,
+                ),
+                (
+                    "packages/helper/package.json",
+                    r#"{"devDependencies": {"@s/fourth": "1"}}"#,
+                ),
+            ],
+            &[
+                ("node_modules/own", "../packages/own"),
+                ("node_modules/helper", "../packages/helper"),
+            ],
+        );
+        let hoisted = [
+            "node_modules/@s/fourth",
+            "node_modules/nested",
+            "node_modules/third",
+        ];
+        assert_eq!(of(&tree, "", &VITEST).packages, paths(&hoisted));
+        let own = of(&tree, "packages/own", &VITEST);
+        let mut found = paths(&hoisted);
+        found.insert("packages/helper".into());
+        assert_eq!(own.packages, found);
+        assert_eq!(own.around, paths(&["node_modules"]));
+    }
+
+    /// What was found of the npm packages is kept until something is installed
+    /// again, whatever became of it since.
+    #[test]
+    fn what_uses_the_project_is_read_once_for_each_installation() {
+        let tree = pnpm();
+        let find = || of(&tree, "packages/own", &VITEST);
+        let kept = tree.join("packages/own").join(KEPT);
+        let first = find();
+        let text = std::fs::read_to_string(&kept).unwrap();
+        assert!(
+            text.contains("fourth@1") && !text.contains("fifth"),
+            "{text}"
+        );
+        let mut other = serde_json::from_str::<Value>(&text).unwrap();
+        other["users"] = serde_json::json!({});
+        std::fs::write(&kept, other.to_string()).unwrap();
+        assert_eq!(find(), Dependents::default());
+        std::fs::write(&kept, "{").unwrap();
+        assert_eq!(find(), first);
+        std::fs::write(&kept, other.to_string()).unwrap();
+        write(
+            &tree,
+            &[("node_modules/.modules.yaml", "layoutVersion: 5\n")],
+        );
+        assert_eq!(find(), first);
+        // Kept or not, it is found.
+        std::fs::remove_file(&kept).unwrap();
+        for fault in [
+            "fs.read#dependents.kept",
+            "fs.open_with#dependents.keep",
+            "fs.metadata#dependents.installation",
+        ] {
+            assert_eq!(crate::fault::during(fault, find), first, "{fault}");
+        }
+    }
+
+    /// pnpm says of each package it installed what that uses. Where none uses
+    /// one that is developed here, the thousands it has are not looked at.
+    #[test]
+    fn a_store_that_uses_none_of_the_projects_own_is_not_read() {
+        let tree = pnpm();
+        let importers = "importers:\n  packages/own:\n    version: link:../helper\n";
+        let lock = |packages: &str| {
+            let text = format!("{importers}\npackages:\n{packages}");
+            write(&tree, &[("node_modules/.pnpm/lock.yaml", &text)]);
+        };
+        lock("  third@1:\n    peerDependencies: { own: '*' }\n");
+        assert_eq!(of(&tree, "packages/own", &VITEST).packages, paths(&[]));
+        lock("  third@1:\n    dependencies:\n      own: link:packages/own\n");
+        assert_eq!(of(&tree, "packages/own", &VITEST).packages.len(), 3);
+        write(&tree, &[("node_modules/.pnpm/lock.yaml", importers)]);
+        assert_eq!(of(&tree, "packages/own", &VITEST).packages, paths(&[]));
+        // A note that cannot be read says nothing.
+        std::fs::remove_file(tree.join("packages/own").join(KEPT)).unwrap();
+        let read = || of(&tree, "packages/own", &VITEST).packages.len();
+        assert_eq!(crate::fault::during("fs.read#dependents.lock@7", read), 3);
+    }
+
+    /// A package beside the project may be installed alone, with a store of
+    /// its own, and leads to the project through that.
+    #[test]
+    fn a_package_beside_the_project_has_a_store_of_its_own() {
+        let store = "packages/helper/node_modules/.pnpm/third@1/node_modules";
+        let tree = tree(
+            &[
+                ("packages/own/package.json", "{}"),
+                ("packages/helper/package.json", "{}"),
+                (&format!("{store}/third/package.json"), "{}"),
+            ],
+            &[
+                ("packages/own/node_modules/helper", "../../helper"),
+                (&format!("{store}/own"), "../../../../../own"),
+                (
+                    "packages/helper/node_modules/third",
+                    ".pnpm/third@1/node_modules/third",
+                ),
+            ],
+        );
+        assert_eq!(
+            of(&tree, "packages/own", &VITEST).packages,
+            paths(&[
+                "packages/helper",
+                "packages/helper/node_modules/.pnpm/third@1"
+            ])
+        );
+    }
+
+    /// The project alone, with a link to itself, a manifest with `fields`, and
+    /// `files`.
+    fn alone(fields: &str, files: &[&str]) -> TestDirectory {
+        let mut all = vec![("package.json", fields)];
+        all.extend(files.iter().map(|file| match file.split_once(':') {
+            Some((file, text)) => (file, text),
+            None => (*file, "export {};\n"),
+        }));
+        tree(&all, &[("node_modules/own", "..")])
+    }
+
+    #[test]
+    fn a_projects_copy_has_what_is_imported_of_it() {
+        // Whether what uses the project finds the copy, and with what of the
+        // checkout's build.
+        for (fields, files, command, expected) in [
+            // All of it is source, or there is no build yet.
+            (
+                r#"{"main": "src/index.js"}"#,
+                vec!["src/index.js", "dist/index.js"],
+                "npx vitest",
+                Some(""),
+            ),
+            (
+                r#"{"main": "./dist/index.js"}"#,
+                vec![],
+                "npx vitest",
+                Some(""),
+            ),
+            (
+                r#"{}"#,
+                vec!["index.js", "dist/index.js"],
+                "npx vitest",
+                Some(""),
+            ),
+            (
+                r#"{"main": "lib", "types": "dist.d.ts"}"#,
+                vec!["lib/index.js", "dist/x"],
+                "npx vitest",
+                Some(""),
+            ),
+            // `out` is in the copy as it is.
+            (
+                r#"{"main": "out/index.js"}"#,
+                vec!["out/index.js"],
+                "npx vitest",
+                Some(""),
+            ),
+            // It has a build and the command makes none.
+            (
+                r#"{"main": "./dist/index.js"}"#,
+                vec!["dist/index.js"],
+                "npx vitest",
+                None,
+            ),
+            (
+                r#"{"module": "build/a.js"}"#,
+                vec!["build/a.js"],
+                "npx vitest",
+                None,
+            ),
+            (
+                r#"{"exports": {".": [{"import": "./dist/a.js"}]}}"#,
+                vec!["dist/a.js", "index.js"],
+                "npx vitest",
+                None,
+            ),
+            (
+                r#"{"main": "dist/a.js", "types": "own.d.ts"}"#,
+                vec!["dist/a.js", "own.d.ts"],
+                "npx vitest",
+                None,
+            ),
+            // The command makes it.
+            (
+                r#"{"main": "dist/a.js", "scripts": {"build": "rollup -c", "test": "npm run build && vitest"}}"#,
+                vec!["dist/a.js"],
+                "npm test",
+                Some(""),
+            ),
+            (
+                r#"{"main": "dist/a.js", "scripts": {"pretest": "npm run build:js", "build:js": "tsup", "test": "vitest"}}"#,
+                vec!["dist/a.js"],
+                "npm test",
+                Some(""),
+            ),
+            // Some of it is source, as the tool that asks has it.
+            (
+                r#"{"exports": {".": {"source": "./src/index.ts", "default": "./dist/index.js"}}}"#,
+                vec!["src/index.ts", "dist/index.js"],
+                "npx vitest",
+                Some("dist"),
+            ),
+            (
+                r#"{"exports": {"./*": {"types": "./src/*.ts", "default": "./dist/*.js"}}}"#,
+                vec!["src/a.ts", "dist/a.js"],
+                "npx vitest",
+                Some("dist"),
+            ),
+            (
+                r#"{"exports": {"./*": {"types": "./gone/*.ts", "default": "./dist/*.js"}}}"#,
+                vec!["dist/a.js"],
+                "npx vitest",
+                None,
+            ),
+            // The source leads to the build.
+            (
+                r#"{"main": "index.js"}"#,
+                vec![
+                    "index.js:module.exports = require('./dist/own.cjs');",
+                    "dist/own.cjs",
+                ],
+                "npx vitest",
+                Some("dist"),
+            ),
+            (
+                r#"{"main": "lib/index"}"#,
+                vec![
+                    "lib/index.js:export * from \"../build/own.js\";",
+                    "build/own.js",
+                ],
+                "npx vitest",
+                Some("build"),
+            ),
+            (
+                r#"{"main": "lib/index"}"#,
+                vec![
+                    "lib/index.js:export * from \"./build/own.js\";",
+                    "build/own.js",
+                ],
+                "npx vitest",
+                Some(""),
+            ),
+        ] {
+            let tree = alone(fields, &files);
+            let command = command.split(' ').collect::<Vec<_>>();
+            let found = of(&tree, "", &command);
+            let built = found.project.as_ref().map(|_| found.built().clone());
+            let expected = expected.map(|built| {
+                paths(
+                    &built
+                        .split(',')
+                        .filter(|name| !name.is_empty())
+                        .collect::<Vec<_>>(),
+                )
+            });
+            assert_eq!(built, expected, "{fields} {files:?}");
+        }
+        // One that nothing leads to is not asked about.
+        let tree = tree(&[("package.json", "{}")], &[]);
+        assert_eq!(of(&tree, "", &VITEST), Dependents::default());
+    }
+
+    /// A program that lays out the packages of a copy again goes by what was
+    /// found for it.
+    #[test]
+    fn what_was_found_is_left_in_the_copy() {
+        let tree = pnpm();
+        let copy = tree.join("copy");
+        Dependents::default().leave_in(&copy).unwrap();
+        assert!(!copy.exists());
+        assert_eq!(Dependents::in_copy(&copy), Dependents::default());
+        let found = of(&tree, "packages/own", &VITEST);
+        for fault in [
+            "fs.create_dir_all#dependents.leave-in.create-dir-all",
+            "fs.write#dependents.leave-in.write",
+        ] {
+            let left = crate::fault::during(fault, || found.leave_in(&copy));
+            assert!(left.is_err(), "{fault}");
+        }
+        found.leave_in(&copy).unwrap();
+        assert_eq!(Dependents::in_copy(&copy), found);
+        let read = || Dependents::in_copy(&copy);
+        let read = crate::fault::during("fs.read#dependents.in-copy", read);
+        assert_eq!(read, Dependents::default());
+    }
+}
