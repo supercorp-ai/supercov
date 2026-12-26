@@ -1688,7 +1688,7 @@ impl<'s, 't> Collector<'s, 't> {
             self.branch(at, kind, outcomes);
             return nodes;
         }
-        let (decision, arms) = self.decision(at, kind, &shape);
+        let (decision, arms) = self.decision(kind, &shape);
         let conditions = &shape.conditions;
         let several = conditions.iter().any(Condition::has_several_ways);
         let held = several.then(|| self.hold());
@@ -1744,7 +1744,7 @@ impl<'s, 't> Collector<'s, 't> {
 
     /// Declares a decision of several conditions, and the branch its outcomes
     /// are. Returns its place and the probes of the outcomes.
-    fn decision(&mut self, at: (usize, usize), kind: &str, shape: &Shape) -> (u32, [u64; 2]) {
+    fn decision(&mut self, kind: &str, shape: &Shape) -> (u32, [u64; 2]) {
         let place = range(shape.node);
         let id = self.id("decision", place);
         let branch = format!("{id}:outcome");
@@ -1754,10 +1754,13 @@ impl<'s, 't> Collector<'s, 't> {
                     branch: branch.clone(),
                     alternative: format!("{branch}:{outcome}"),
                 },
-                at.0,
+                place.0,
             )
         });
-        let (line, column) = self.position(at.0);
+        let (line, column) = self.position(place.0);
+        // All of it, however many lines it takes: which runs would show each
+        // condition is read from it.
+        let source = self.written(shape.node).to_owned();
         self.branches.push(BranchMeta {
             alternatives: [true, false]
                 .iter()
@@ -1771,15 +1774,14 @@ impl<'s, 't> Collector<'s, 't> {
             file: self.file.to_owned(),
             line,
             column,
-            source: self.text(at),
+            source: source.clone(),
         });
-        let (line, column) = self.position(place.0);
         self.decisions.push(DecisionMeta {
             id,
             file: self.file.to_owned(),
             line,
             column,
-            source: self.text(place),
+            source,
             conditions: shape
                 .conditions
                 .iter()
@@ -2581,6 +2583,23 @@ mod tests {
     /// A statement writes its number as it begins, and a function's first one
     /// says too that the function was entered. One without a statement to say so
     /// is given it.
+    #[test]
+    fn a_compound_condition_s_branch_is_its_decision_s_outcome() {
+        let source = "f(a, b, n) {\n  if (a &&\n      (b || n > 1)) g();\n  while (n > 0 && b) n--;\n  if (a) g();\n  return a ||\n      b;\n}\n";
+        let dart = build_dart_obligations("lib/a.dart", source, true).unwrap();
+        let named = crate::go_instrumenter::tests::branches_and_whose(&dart.manifest);
+        assert_eq!(
+            named,
+            [
+                ("if 2:7 a &&\n      (b || n > 1)", true),
+                ("while 4:10 n > 0 && b", true),
+                ("if 5:3 if (a) g();", false),
+                ("value 6:10 a ||\n      b", true),
+            ]
+            .map(|(branch, outcome)| (branch.to_owned(), outcome))
+        );
+    }
+
     #[test]
     fn a_statement_writes_its_number_and_a_function_its_first_statements() {
         copied(&[
@@ -3538,7 +3557,7 @@ mod tests {
             [
                 "2:21 logical-value `a ?? 1`: left value used, right value used",
                 "3:3 if `if (a) {`: true, false",
-                "5:10 if `if (b && c) {`: true, false",
+                "5:14 if `b && c`: true, false",
                 "8:3 if `if (a case int d when d > 1) { }`: true, false",
                 "8:25 match-guard `d > 1`: true, false",
                 "9:3 while `while (a) {`: true, false",
@@ -3546,7 +3565,7 @@ mod tests {
                 "13:3 for `for (; a;) {`: true, false",
                 "15:3 for-in `for (final b in a) {`: zero iterations, entered",
                 "17:3 switch `switch (a) {`: case 1, case 2 when b || c, case 3, no case matched",
-                "19:17 match-guard `b`: true, false",
+                "19:17 match-guard `b\n        || c`: true, false",
                 "24:3 switch `switch (a) {`: default",
                 "27:3 try `try {`: completed without catch, on B catch (e), catch (e)",
                 "32:13 switch `switch (b) { 1 || 2 => c?.d, _ when c => c ? 1 : 2, _ => 3 }`: 1 || 2, _ when c, _",
@@ -3576,7 +3595,7 @@ mod tests {
             decisions.collect::<Vec<_>>(),
             [
                 "5:14 if `b && c`: b, c",
-                "19:17 match-guard `b`: b, c",
+                "19:17 match-guard `b\n        || c`: b, c",
                 "34:5 value `!(a || b)`: a, b",
             ]
         );
