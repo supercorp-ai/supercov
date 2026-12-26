@@ -356,6 +356,10 @@ pub const STRONG_RUNNERS: &[&str] = &[
     "minitest",
     "test-unit",
     "cucumber",
+    // PHP's (`php_strong`): each mutant in a fork of the loaded suite, or
+    // where PHP cannot fork, in the command started again.
+    "phpunit",
+    "pest",
 ];
 
 /// The JavaScript runners whose strong pass is `strongJobs.mjs`: each job
@@ -424,6 +428,8 @@ const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
     "minitest",
     "test-unit",
     "cucumber",
+    "phpunit",
+    "pest",
 ];
 
 pub fn drives(language: &str, runner: &str) -> bool {
@@ -444,6 +450,7 @@ pub fn drives(language: &str, runner: &str) -> bool {
         crate::ruby_mutants::RUBY => {
             matches!(runner, "rspec" | "minitest" | "test-unit" | "cucumber")
         }
+        crate::php_mutants::PHP => matches!(runner, "phpunit" | "pest"),
         _ => false,
     }
 }
@@ -479,6 +486,7 @@ pub fn has_driver(language: &str) -> bool {
             | crate::go_mutants::GO
             | crate::python_mutants::PYTHON
             | crate::ruby_mutants::RUBY
+            | crate::php_mutants::PHP
     )
 }
 
@@ -547,6 +555,7 @@ pub fn run_strong_pass(
         }
         crate::python_mutants::PYTHON => crate::python_strong::run_strong_python(pass, diagnostics),
         crate::ruby_mutants::RUBY => crate::ruby_run::run_strong_ruby(pass, diagnostics),
+        crate::php_mutants::PHP => crate::php_strong::run_strong_php(pass, diagnostics),
         other => Err(format!("no strong mutation driver for {other} yet")),
     }
 }

@@ -91,6 +91,7 @@ mod php_outline;
 pub mod php_project;
 mod php_reading;
 pub mod php_run;
+pub mod php_strong;
 pub mod php_workspace;
 pub mod probe_v2;
 pub mod process_supervision;

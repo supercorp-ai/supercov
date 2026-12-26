@@ -162,6 +162,11 @@ const mappings = [
     "supercov_runtime.php",
     "supercov_phpunit.php",
     "supercov_phpunit9.php",
+    "supercov_shared.php",
+    "supercov_strong.php",
+    "supercov_strong_phpunit.php",
+    "supercov_strong_phpunit9.php",
+    "supercov_suite.php",
   ]),
   ...runtimeFiles("ruby", [
     "supercov_cucumber.rb",

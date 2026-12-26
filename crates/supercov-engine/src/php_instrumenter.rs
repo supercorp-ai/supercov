@@ -560,7 +560,7 @@ fn is_constant(expression: &Expression) -> bool {
 }
 
 /// Whether a call is of PHP's function `name`, however it is written.
-fn calls(function: &Expression, name: &[u8]) -> bool {
+pub(crate) fn calls(function: &Expression, name: &[u8]) -> bool {
     let Expression::Identifier(identifier) = function else {
         return false;
     };
@@ -2425,6 +2425,19 @@ fn obligations_of(
 }
 
 impl PhpFileObligations {
+    /// `code`, the file with other changes in what runs, with the statement
+    /// that loads the runtime.
+    pub(crate) fn loading(&self, code: &[u8], runtime: &str) -> Vec<u8> {
+        let mut written = Vec::with_capacity(code.len() + runtime.len());
+        let at = self.header.map_or(0, |header| {
+            written.extend_from_slice(&code[..header.at]);
+            header.write(runtime, &mut written);
+            header.at
+        });
+        written.extend_from_slice(&code[at..]);
+        written
+    }
+
     /// The file with its probes: `runtime` is the statement that loads what
     /// they write to, `numbers` how many numbers files before this one take,
     /// and `sums` where the numbers of its ranges start.

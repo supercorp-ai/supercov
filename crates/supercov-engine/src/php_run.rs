@@ -27,6 +27,7 @@ use crate::php_evidence::{name_kinds, php_coverage_model, php_declaration, read_
 use crate::php_project::{
     PhpFiles, RUNTIME, discover_php_files, php_integrity_inputs, prepare_php_project,
 };
+use crate::php_workspace::Purpose;
 use crate::process_supervision::{CommandSpec, SupervisionOptions};
 use crate::project_discovery::expanded_command;
 use crate::run_store::{RawEvidenceMetadata, RunIntegrity, RunMetadata, RunTimings};
@@ -108,6 +109,31 @@ fn copied(files: &PhpFiles) -> (Vec<String>, Vec<&str>) {
     (linked.cloned().collect(), kept.into_iter().collect())
 }
 
+/// The files a pass that runs a run's mutants has to do with.
+pub(crate) fn files_of_a_pass(root: &Path, command: &[String]) -> Result<PhpFiles, String> {
+    let ambient = std::env::vars().collect::<BTreeMap<_, _>>();
+    let source_roots = configured_source_roots(&ambient);
+    discovered(root, command, source_roots.as_deref())
+}
+
+/// A copy of the project in `directory` for such a pass, and the ways to say
+/// where it is.
+pub(crate) fn copy_for_a_pass(
+    root: &Path,
+    directory: &Path,
+    files: &PhpFiles,
+) -> Result<(PathBuf, Vec<(String, String)>), String> {
+    let (linked, kept) = copied(files);
+    let asked = Asked {
+        linked: &linked,
+        kept: &kept,
+    };
+    let workspace =
+        crate::workspace::copy_into(root, directory, asked).map_err(|error| error.to_string())?;
+    let places = console_names(root, &workspace).places;
+    Ok((workspace, places))
+}
+
 pub fn run_direct_php(
     request: &DirectPhpRunRequest,
     diagnostics: &mut dyn Write,
@@ -171,7 +197,14 @@ pub fn run_direct_php(
             ));
         }
         let names = console_names(&root, &workspace);
-        crate::php_workspace::furnish(&root, &workspace, &project, &names.places)?;
+        crate::php_workspace::furnish(
+            &root,
+            &workspace,
+            &project.files,
+            &project.instrumented,
+            Purpose::Coverage,
+            &names.places,
+        )?;
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         let _ = writeln!(
             diagnostics,

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::classes::Classes;
+use super::schemata::FileMutants;
 use super::*;
 
 /// The PHP files under `directory`, as paths from `root`, sorted.
@@ -36,7 +37,7 @@ fn listed_under(root: &Path, directory: &Path) -> Vec<Value> {
         if build_php_obligations(&file, &source).is_err() || std::str::from_utf8(&source).is_err() {
             continue;
         }
-        let mutants = mutants_of(&file, &source, &classes);
+        let (_, mutants) = mutants_of(&file, &source, &classes);
         let described = described(&source, &mutants);
         for (mutant, described) in mutants.iter().zip(described) {
             let line = source[..mutant.at.0]
@@ -91,7 +92,7 @@ fn the_mutants_with_another_operator_are_those_of_the_rules_that_swap_one() {
     let mut swapped = BTreeSet::new();
     for file in &files {
         let source = std::fs::read(root.join(file)).unwrap();
-        for mutant in mutants_of(file, &source, &classes) {
+        for mutant in mutants_of(file, &source, &classes).1 {
             let operator = matches!(mutant.kind, Kind::Operator(..));
             if operator {
                 swapped.insert(mutant.mutator);
@@ -106,7 +107,7 @@ fn the_mutants_with_another_operator_are_those_of_the_rules_that_swap_one() {
 fn made(source: &str) -> Vec<String> {
     let nowhere = tempfile::tempdir().unwrap();
     let classes = Classes::of(nowhere.path(), &[]);
-    let mutants = mutants_of("a.php", source.as_bytes(), &classes);
+    let (_, mutants) = mutants_of("a.php", source.as_bytes(), &classes);
     let made = mutants.iter().map(|mutant| {
         let text = String::from_utf8_lossy(&mutant.text);
         let (start, end) = mutant.edit;
@@ -219,4 +220,184 @@ fn the_mutants_of_named_projects() {
         let lines = listed.iter().map(|mutant| format!("{mutant}\n"));
         std::fs::write(list, lines.collect::<String>()).unwrap();
     }
+}
+
+/// What a program does, as its tree says it: without parentheses, braces and
+/// what only counts turns, and of each switch what `active` has it do.
+struct Shape<'s> {
+    source: &'s [u8],
+    active: u32,
+    written: String,
+}
+
+impl Shape<'_> {
+    fn of(source: &[u8], active: u32) -> String {
+        Self::each(source, &[active]).remove(0)
+    }
+
+    /// What it does with each of `active` on.
+    fn each(source: &[u8], active: &[u32]) -> Vec<String> {
+        let arena = bumpalo::Bump::new();
+        let program = parse(&arena, "a.php", source);
+        let text = String::from_utf8_lossy(source);
+        assert!(!program.has_errors(), "{:?}\n{text}", program.errors);
+        let shapes = active.iter().map(|active| {
+            let mut shape = Shape {
+                source,
+                active: *active,
+                written: String::new(),
+            };
+            shape.read(Node::Program(program));
+            shape.written
+        });
+        shapes.collect()
+    }
+
+    fn text(&self, node: &impl mago_span::HasSpan) -> String {
+        let (start, end) = range(node);
+        String::from_utf8_lossy(&self.source[start..end]).into_owned()
+    }
+
+    /// Whether the switch with this condition is on, if it is one.
+    fn is_on(&self, condition: &Expression) -> Option<bool> {
+        let text = self.text(condition);
+        let text = text.replace("\\PHPUnit_Supercov::$m", "$__sm");
+        let numbers = text.split("&&").map(|part| {
+            let part = part.strip_prefix("$__sm")?;
+            let number = part.trim_start_matches(['=', '<', '>']);
+            let active = i64::from(self.active) - number.parse::<i64>().unwrap();
+            Some(match &part[..part.len() - number.len()] {
+                "===" => active == 0,
+                ">=" => active >= 0,
+                "<=" => active <= 0,
+                other => panic!("{other}"),
+            })
+        });
+        numbers
+            .collect::<Option<Vec<_>>>()
+            .map(|all| !all.contains(&false))
+    }
+
+    fn read(&mut self, node: Node) {
+        use mago_syntax::ast::{IfBody, Statement};
+        match node {
+            Node::Conditional(conditional) => {
+                if let Some(on) = self.is_on(conditional.condition) {
+                    let chosen = if on {
+                        conditional.then.unwrap()
+                    } else {
+                        conditional.r#else
+                    };
+                    return self.read(Node::Expression(chosen));
+                }
+            }
+            Node::If(statement) => {
+                if let (Some(on), IfBody::Statement(body)) =
+                    (self.is_on(statement.condition), &statement.body)
+                {
+                    let otherwise = body.else_clause.as_ref().map(|clause| clause.statement);
+                    let chosen = if on { Some(body.statement) } else { otherwise };
+                    return self.read(Node::Statement(chosen.unwrap()));
+                }
+            }
+            Node::ExpressionStatement(statement) => {
+                let text = self.text(statement);
+                if text.starts_with("$__sm=") || text.starts_with("--\\PHPUnit_Supercov") {
+                    return;
+                }
+            }
+            Node::StaticMethodCall(call) if self.text(call).starts_with("\\PHPUnit_Super") => {
+                let arguments = call.argument_list.arguments.as_slice();
+                return self.read(Node::Expression(arguments[0].value()));
+            }
+            Node::Literal(Literal::String(string)) => {
+                self.written.push_str(&format!("{:?}", string.value));
+                return;
+            }
+            Node::Statement(Statement::Noop(_)) | Node::Terminator(_) => return,
+            _ => {}
+        }
+        let mut children = Vec::new();
+        node.visit_children(|child| children.push(child));
+        if matches!(
+            node,
+            Node::Expression(_) | Node::Statement(_) | Node::Parenthesized(_) | Node::Block(_)
+        ) && (!children.is_empty() || matches!(node, Node::Block(_)))
+        {
+            children.into_iter().for_each(|child| self.read(child));
+            return;
+        }
+        self.written.push_str(&format!("({:?} ", node.kind()));
+        if children.is_empty() {
+            // An array with nothing in it but a comment has the comment.
+            let text = match node {
+                Node::Array(_) => "[]".to_owned(),
+                _ => self.text(&node),
+            };
+            self.written.push_str(&text.replace('\n', "\\n"));
+        }
+        children.into_iter().for_each(|child| self.read(child));
+        self.written.push_str(")\n");
+    }
+}
+
+/// The first line that two trees do not have in common, with some around it.
+fn difference(expected: &str, made: &str) -> Option<String> {
+    let lines = |tree: &str| tree.lines().map(str::to_owned).collect::<Vec<_>>();
+    let (expected, made) = (lines(expected), lines(made));
+    let same = expected.iter().zip(&made).take_while(|(a, b)| a == b);
+    let at = same.count();
+    let around = |lines: &[String]| {
+        let from = at.saturating_sub(8);
+        let to = (at + 8).min(lines.len());
+        lines[from..to].join(" ")
+    };
+    (expected != made).then(|| format!("{}\n   {}", around(&expected), around(&made)))
+}
+
+/// That each mutant of a file does behind its switch, or in a file of its
+/// own, what the changed source does, and that no switch does anything where
+/// it is off. Returns how many there are and how many have a file of their
+/// own.
+fn check_switches(root: &Path, file: &str, classes: &Classes) -> (usize, usize) {
+    let source = std::fs::read(root.join(file)).unwrap();
+    let (text, mutants) = mutants_of(file, &source, classes);
+    let listed = FileMutants::of(file, &source, classes);
+    let all = (0..mutants.len()).collect::<Vec<_>>();
+    let switched = listed.switched(&all, 7);
+    let lines = |code: &[u8]| code.iter().filter(|byte| **byte == b'\n').count();
+    assert_eq!(lines(&switched.code), lines(&source), "{file}");
+    let on = switched.numbers.iter();
+    let (places, on): (Vec<_>, Vec<_>) = on.map(|(index, number)| (*index, *number)).unzip();
+    let shapes = Shape::each(&switched.code, &on);
+    let shapes = places.into_iter().zip(shapes).collect::<HashMap<_, _>>();
+    let off = difference(&Shape::of(&text, 0), &Shape::of(&switched.code, 0));
+    let mut wrong = off.into_iter().collect::<Vec<_>>();
+    for (index, mutant) in mutants.iter().enumerate() {
+        let (start, end) = mutant.read;
+        let expected = [&text[..start], &mutant.text, &text[end..]].concat();
+        let alone = switched.alone(index).map(|alone| Shape::of(&alone, 0));
+        assert_ne!(alone.is_some(), shapes.contains_key(&index), "{mutant:?}");
+        let made = alone.as_ref().or_else(|| shapes.get(&index)).unwrap();
+        let differs = difference(&Shape::of(&expected, 0), made);
+        wrong.extend(differs.map(|differs| format!("{}\n   {differs}", listed.ids[index])));
+    }
+    assert!(
+        wrong.is_empty(),
+        "{file}: {}\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(12)].join("\n")
+    );
+    (mutants.len(), mutants.len() - switched.numbers.len())
+}
+
+#[test]
+fn a_switch_does_what_its_mutant_would() {
+    let (root, _) = fixture();
+    let files = php_files(&root, &root.join("src"));
+    let classes = Classes::of(&root, &files);
+    let own = crate::threads::parallel_map(&files, |file| check_switches(&root, file, &classes));
+    let own = own.into_iter();
+    let own = own.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+    assert_eq!(own, (1815, 101));
 }

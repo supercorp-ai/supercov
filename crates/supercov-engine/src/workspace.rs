@@ -1685,6 +1685,33 @@ pub(crate) fn prepare_workspace_as_asked(
         .inspect(|workspace| let_copy_be_scanned(workspace))
 }
 
+/// A copy of the project in a directory of the caller's, laid out as one of
+/// the store's is. No lock is needed: nobody else has that directory.
+pub(crate) fn copy_into(
+    root: &Path,
+    directory: &Path,
+    asked: Asked<'_>,
+) -> Result<PathBuf, WorkspaceError> {
+    let workspace = directory.join(copy_layout(root)?);
+    // fault-site: workspace.copy-into.create-dir-all
+    fs::create_dir_all(&workspace).map_err(|error| io_error(&workspace, error))?;
+    copy_project(
+        CopyRoots {
+            source: root,
+            destination: &workspace,
+            final_destination: &workspace,
+            canonical_source: root,
+            left: &BTreeSet::new(),
+            asked,
+        },
+        None,
+        &mut SystemWorkspaceOperations,
+    )?;
+    link_repository_around(root, &workspace);
+    let_be_scanned(directory);
+    Ok(workspace)
+}
+
 /// [`prepare_cached_workspace`], leaving the copy it replaces to the caller,
 /// who reads it and removes it.
 pub(crate) fn replace_cached_workspace(
@@ -3392,6 +3419,11 @@ fn let_copy_be_scanned(workspace: &Path) {
     // A workspace is its project's layout below one of the store's copies.
     let copy =
         copy_directory_of(workspace).expect("a workspace lies below a copy directory in the store");
+    let_be_scanned(&copy);
+}
+
+/// The same for the copy in `copy`.
+fn let_be_scanned(copy: &Path) {
     let ignore = copy.join(".gitignore");
     if std::fs::symlink_metadata(&ignore).is_err() {
         let _ = std::fs::write(&ignore, "!*\n");

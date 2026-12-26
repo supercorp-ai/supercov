@@ -713,6 +713,7 @@ pub(crate) fn loading(workspace: &Path, file: &str) -> String {
          elseif(\\is_file(__DIR__.'{beside}'))require __DIR__.'{beside}';\
          else eval('final class PHPUnit_Supercov{{\
          public static $h=[];public static $w=[];\
+         public static $m=0;public static $n=\\PHP_INT_MAX;\
          static function f($a,$b,$c,&$d){{return $a;}}\
          static function m($a,$b,$c,&$d){{return $a;}}\
          static function watch(){{}}\

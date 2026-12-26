@@ -332,15 +332,23 @@ struct StoredMutants {
 }
 
 /// The id a mutant of `file` has from its span, mutator and descriptor.
+pub(crate) fn spelled_id(
+    file: &str,
+    (line, column): (u32, u32),
+    (end_line, end_column): (u32, u32),
+    mutator: &str,
+    replacement: &str,
+) -> String {
+    format!("{file}:{line}:{column}-{end_line}:{end_column}:{mutator}:{replacement}")
+}
+
 fn mutant_id(file: &str, mutant: &CandidateMutant) -> String {
-    format!(
-        "{file}:{}:{}-{}:{}:{}:{}",
-        mutant.start.0,
-        mutant.start.1,
-        mutant.end.0,
-        mutant.end.1,
-        mutant.mutator,
-        mutant.replacement
+    spelled_id(
+        file,
+        mutant.start,
+        mutant.end,
+        &mutant.mutator,
+        &mutant.replacement,
     )
 }
 

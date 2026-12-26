@@ -11,6 +11,7 @@
 
 mod classes;
 mod operators;
+pub(crate) mod schemata;
 mod statements;
 #[cfg(test)]
 mod tests;
@@ -111,6 +112,8 @@ struct Mutant {
     at: (usize, usize),
     kind: Kind,
     edit: (usize, usize),
+    /// `edit` where the parser was given it (`crate::php_reading`).
+    read: (usize, usize),
     text: Text,
 }
 
@@ -576,6 +579,7 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
             at,
             kind,
             edit,
+            read: edit,
             text,
         })
     }
@@ -709,9 +713,10 @@ impl Mutant {
     }
 }
 
-/// A file's mutants in the order they are numbered in. Of two that make the
-/// same code, one.
-fn mutants_of(file: &str, source: &[u8], classes: &Classes) -> Vec<Mutant> {
+/// What the parser is given of a file (`crate::php_reading`), and the file's
+/// mutants in the order they are numbered in. Of two that make the same code,
+/// one.
+fn mutants_of(file: &str, source: &[u8], classes: &Classes) -> (Text, Vec<Mutant>) {
     let mut reading = Reading::of(source);
     let mut mutants = loop {
         let arena = bumpalo::Bump::new();
@@ -731,7 +736,7 @@ fn mutants_of(file: &str, source: &[u8], classes: &Classes) -> Vec<Mutant> {
         let (start, end, text) = mutant.change(source);
         (start != end || !text.is_empty()) && seen.insert((start, end, text.to_vec()))
     });
-    mutants
+    (reading.text.into_owned(), mutants)
 }
 
 /// A mutant's name and place in a list, the place as lines and columns.
@@ -740,6 +745,13 @@ struct Described {
     end: (u32, u32),
     /// Its descriptor, with a number if another at the same place has it.
     replacement: String,
+}
+
+impl Described {
+    /// What a mutant in `file` is called.
+    fn id(&self, file: &str, mutator: &str) -> String {
+        crate::mutant_list::spelled_id(file, self.start, self.end, mutator, &self.replacement)
+    }
 }
 
 fn described(source: &[u8], mutants: &[Mutant]) -> Vec<Described> {
@@ -823,7 +835,7 @@ fn candidates(
 ) -> Vec<CandidateMutant> {
     let mut points = Points::of(obligations);
     let text = |(start, end): (usize, usize)| String::from_utf8_lossy(&source[start..end]);
-    let mutants = mutants_of(file, source, classes);
+    let (_, mutants) = mutants_of(file, source, classes);
     let described = described(source, &mutants);
     mutants
         .into_iter()
@@ -901,4 +913,80 @@ pub(crate) fn list_mutants(
         mutants: MutantsFile::listed(PHP, MUTANT_SET, mutants),
         changed,
     }
+}
+
+/// A file with the mutants a pass runs in it.
+pub(crate) struct Mutated {
+    pub(crate) file: String,
+    obligations: PhpFileObligations,
+    code: Text,
+    /// The number of each mutant by its place in the file's list.
+    pub(crate) numbers: BTreeMap<usize, u32>,
+    /// The file with each of those that no switch can hold.
+    alone: BTreeMap<usize, Text>,
+}
+
+impl Mutated {
+    /// The file as the copy in `workspace` has it.
+    pub(crate) fn within(&self, workspace: &Path) -> Text {
+        self.loading(workspace, &self.code)
+    }
+
+    /// The same with a mutant that no switch can hold in the file's place,
+    /// if the one at `index` is one.
+    pub(crate) fn alone_within(&self, index: usize, workspace: &Path) -> Option<Text> {
+        Some(self.loading(workspace, self.alone.get(&index)?))
+    }
+
+    pub(crate) fn is_alone(&self, index: usize) -> bool {
+        self.alone.contains_key(&index)
+    }
+
+    fn loading(&self, workspace: &Path, code: &[u8]) -> Text {
+        let runtime = crate::php_project::loading(workspace, &self.file);
+        self.obligations.loading(code, &runtime)
+    }
+}
+
+/// The files of `wanted` with the mutants it names, each by its place in the
+/// file's list and what it was called there. One that is called something
+/// else now has no number. `measured` are all files whose mutants a run
+/// lists.
+pub(crate) fn mutated(
+    root: &Path,
+    measured: &[String],
+    wanted: &BTreeMap<String, BTreeMap<usize, String>>,
+) -> Vec<Mutated> {
+    let classes = Classes::of(root, measured);
+    let mut next = 1;
+    let wanted = wanted.iter().map(|(file, named)| {
+        let first = next;
+        next += named.len() as u32;
+        (file, named, first)
+    });
+    let wanted = wanted.collect::<Vec<_>>();
+    let read = crate::threads::parallel_map(&wanted, |(file, named, first)| {
+        let source = std::fs::read(root.join(file)).ok()?;
+        let obligations = build_php_obligations(file, &source).ok()?;
+        let mutants = schemata::FileMutants::of(file, &source, &classes);
+        let same = named
+            .iter()
+            .filter(|(index, id)| mutants.ids.get(**index) == Some(id));
+        let same = same.map(|(index, _)| *index).collect::<Vec<_>>();
+        let switched = mutants.switched(&same, *first);
+        let alone = same.iter();
+        let alone = alone.filter_map(|index| Some((*index, switched.alone(*index)?)));
+        let alone = alone.collect::<BTreeMap<_, _>>();
+        let mut numbers = switched.numbers;
+        let after = *first + numbers.len() as u32;
+        numbers.extend(alone.keys().copied().zip(after..));
+        Some(Mutated {
+            file: (*file).clone(),
+            obligations,
+            code: switched.code,
+            numbers,
+            alone,
+        })
+    });
+    read.into_iter().flatten().collect()
 }

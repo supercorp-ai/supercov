@@ -19,7 +19,7 @@ use crate::owned_evidence::{
     ARM_TAKEN, OwnedEvidence, OwnedTestEvidence, OwnedTestOutcome, PackedVector, ended,
     exact_per_test, owned_attribution_limitations, read_ends,
 };
-use crate::php_project::{PhpNumbers, PreparedPhpProject};
+use crate::php_project::{PhpFiles, PhpNumbers, PreparedPhpProject};
 
 /// What a test class's own work is called, after its name: its set-up, and
 /// what else runs between its tests.
@@ -168,6 +168,27 @@ fn legible(text: &[u8]) -> String {
         }
     }
     written
+}
+
+/// The package and the name of a test in a run, as a process calls it that
+/// says where it has the copy.
+pub(crate) fn identity(
+    files: &PhpFiles,
+    places: &[(String, String)],
+    root: &str,
+    name: &str,
+    file: &str,
+) -> (String, String) {
+    let file = file.replace('\\', "/");
+    let file = file.strip_prefix(&root.replace('\\', "/"));
+    let file = file.unwrap_or_default().trim_start_matches('/');
+    let name = if name.is_empty() {
+        file.to_owned()
+    } else {
+        let name = legible(name.as_bytes());
+        crate::workspace::project_named(&name, places).unwrap_or(name)
+    };
+    (files.package_of(file).to_owned(), name)
 }
 
 /// What a frame tells of a test or a class: `place` is where the copy is, as
