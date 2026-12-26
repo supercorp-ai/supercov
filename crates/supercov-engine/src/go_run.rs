@@ -31,8 +31,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     frontend_protocol::validate_frontend_report_request,
     go_instrumenter::{RUNTIME_ALIAS, RUNTIME_IMPORT, rewrite},
-    go_project::{PreparedGoProject, go_integrity_inputs, module_path},
-    go_test_harness::{probe_size_file, synthesized_harness},
+    go_project::{
+        PreparedGoProject, build_constraint, go_integrity_inputs, module_path, package_clause,
+    },
+    go_test_harness::{GoTestFile, Harness, HarnessedFile, probe_size_file},
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
@@ -84,9 +86,6 @@ pub(crate) fn runtime_files() -> [(&'static str, &'static str); 5] {
 /// The runtime's file that says how many probes its array holds, written for
 /// each module.
 const SIZE_FILE: &str = "size.go";
-
-/// The generated file that arms the runtime and binds each test.
-const HARNESS_FILE: &str = "supercov_generated_test.go";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -179,36 +178,6 @@ fn directory_of(relative: &str) -> String {
 /// already parses every file once, which is enough.
 fn package_name(source: &str) -> Option<String> {
     package_clause(source).map(|(_, name)| name.to_owned())
-}
-
-/// Where the package clause starts, and the package it names: only blank
-/// space and comments precede it in Go, so no parse is needed to find it.
-fn package_clause(source: &str) -> Option<(usize, &str)> {
-    let bytes = source.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        let rest = &source[at..];
-        if rest.starts_with("//") {
-            at += rest.find('\n').map_or(rest.len(), |end| end + 1);
-        } else if rest.starts_with("/*") {
-            // An unterminated comment is not Go; there is no clause to find.
-            at += rest.find("*/").map_or(rest.len(), |end| end + 2);
-        } else if bytes[at].is_ascii_whitespace() {
-            at += 1;
-        } else {
-            return rest
-                .strip_prefix("package")
-                .and_then(|rest| rest.strip_prefix(|c: char| c.is_ascii_whitespace()))
-                .and_then(|rest| rest.split_whitespace().next())
-                // The instrumented text ends the clause with `;`, as the
-                // rewriter writes an import on the same line.
-                .map(|name| name.trim_end_matches(';'))
-                // `package (` names no package: it is not Go.
-                .filter(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
-                .map(|name| (at, name));
-        }
-    }
-    None
 }
 
 #[track_caller]
@@ -310,12 +279,12 @@ fn evidence_name(directory: &str) -> String {
 /// they import, a probe array per package, and a harness per test package.
 /// A workspace's sources rewritten with probes: the project, each module's
 /// runtime import, the probe count every package reserves, and the package
-/// of each source directory.
+/// of each directory.
 struct InstrumentedSources {
     project: PreparedGoProject,
     runtimes: Vec<(String, String)>,
     probe_count: usize,
-    source_packages: BTreeMap<String, String>,
+    packages: BTreeMap<String, String>,
 }
 
 impl InstrumentedSources {
@@ -383,24 +352,26 @@ fn instrument_sources(
         project,
         runtimes,
         probe_count,
-        source_packages: BTreeMap::new(),
+        packages: BTreeMap::new(),
     };
 
-    // A directory's package is the one most of its files declare: one behind
-    // a constraint the build leaves out can name another (`package main` for
-    // a tool), and a generated file in that package stops the real one
-    // compiling. Its tests vote too, an external `p_test` for `p`, since they
-    // are built with the package a generated file has to join.
-    let mut declared: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // A directory's package is the one its files declare that are in every
+    // build, or else the one most of them do: one behind a constraint the
+    // build leaves out can name another (`package main` for a tool), and a
+    // generated file in that package stops the real one compiling. Its tests
+    // vote too, an external `p_test` for `p`, since they are built with the
+    // package a generated file has to join.
+    let mut declared: BTreeMap<String, Vec<(bool, String)>> = BTreeMap::new();
     for relative in &sources.project.files.tests {
-        if let Some(name) = package_name(&read(&project_root.join(relative))?) {
+        let source = read(&project_root.join(relative))?;
+        if let Some(name) = package_name(&source) {
             let name = name
                 .strip_suffix("_test")
                 .map_or(name.clone(), str::to_owned);
             declared
                 .entry(directory_of(relative))
                 .or_default()
-                .push(name);
+                .push((build_constraint(relative, &source).is_none(), name));
         }
     }
     for (relative, instrumented) in &sources.project.instrumented {
@@ -410,7 +381,7 @@ fn instrument_sources(
             declared
                 .entry(directory_of(relative))
                 .or_default()
-                .push(name);
+                .push((build_constraint(relative, &instrumented).is_none(), name));
         }
         // fault-site: go-run.instrument-sources.write-2
         write(
@@ -418,26 +389,22 @@ fn instrument_sources(
             &named_for_the_project(project_root, relative, &instrumented),
         )?;
     }
-    let measured: BTreeSet<String> = sources
-        .project
-        .instrumented
-        .iter()
-        .map(|(relative, _)| directory_of(relative))
-        .collect();
-    let source_packages: BTreeMap<String, String> = declared
+    sources.packages = declared
         .into_iter()
-        .filter(|(directory, _)| measured.contains(directory))
         .map(|(directory, names)| {
-            let mut counts =
-                names
-                    .into_iter()
-                    .fold(Vec::<(usize, String)>::new(), |mut counts, name| {
-                        match counts.iter_mut().find(|(_, seen)| *seen == name) {
-                            Some((count, _)) => *count += 1,
-                            None => counts.push((1, name)),
-                        }
-                        counts
-                    });
+            // One that is in every build outweighs all that are not.
+            let every = names.len();
+            let mut counts = names.into_iter().fold(
+                Vec::<(usize, String)>::new(),
+                |mut counts, (always, name)| {
+                    let votes = if always { every } else { 1 };
+                    match counts.iter_mut().find(|(_, seen)| *seen == name) {
+                        Some((count, _)) => *count += votes,
+                        None => counts.push((votes, name)),
+                    }
+                    counts
+                },
+            );
             // The first of the most declared, so a tie goes to the tests.
             let best = counts
                 .iter()
@@ -451,7 +418,6 @@ fn instrument_sources(
             (directory, counts.swap_remove(best).1)
         })
         .collect();
-    sources.source_packages = source_packages;
     Ok(sources)
 }
 
@@ -511,7 +477,7 @@ fn instrument_workspace(
         mut project,
         runtimes,
         probe_count,
-        source_packages,
+        packages: package_of,
     } = instrumented_sources?;
     let import_for = |relative: &str| runtime_for(&runtimes, relative);
     let mut unparseable_tests: Vec<(String, String)> = Vec::new();
@@ -530,11 +496,7 @@ fn instrument_workspace(
         let evidence_literal = literal_of(&directory);
         let mut declared_in = BTreeMap::new();
         let mut unattributed = BTreeSet::new();
-        let mut declares_test_main = false;
-        // The harness joins whichever package the tests are in. A directory
-        // can hold both `foo` and `foo_test` files; the internal one wins,
-        // because that is where the instrumented sources are.
-        let mut harness_package: Option<String> = None;
+        let mut harnessed = Vec::new();
         // Grouped from the tests, so a directory has one at least.
         tests
             .into_iter()
@@ -545,13 +507,30 @@ fn instrument_workspace(
                     return Ok(());
                 };
                 let name = package_name(source).expect("it was instrumented for its package");
+                // The directory's own package or its external tests, `foo_test`
+                // for `foo`. A file of any other is behind a constraint the
+                // build leaves out: Go builds one package from a directory.
+                let own = &package_of[&directory];
+                let external = name.strip_suffix("_test") == Some(own);
+                if !external && name != *own {
+                    return Ok(());
+                }
                 // The package a harness joins is read from the text, so it is
                 // known whether or not the file parses -- and a package whose only
-                // test file is unreadable still needs one.
-                let internal = source_packages.get(&directory) == Some(&name);
-                if internal || harness_package.is_none() {
-                    harness_package = Some(name);
-                }
+                // test file is unreadable still needs one. A TestMain nobody could
+                // read is still a TestMain, and Go permits one per package.
+                // Synthesising a second does not fail to measure, it fails to
+                // build -- so this is scanned for rather than parsed for, which is
+                // the one question that cannot go unanswered.
+                harnessed.push(HarnessedFile {
+                    external,
+                    constraint: build_constraint(relative, source),
+                    names_the_harness: file.as_ref().is_ok_and(GoTestFile::names_the_harness),
+                    declares_test_main: file.as_ref().map_or_else(
+                        |_| declares_test_main_textually(source),
+                        |file| file.declares_test_main,
+                    ),
+                });
                 let file = match file {
                     Ok(file) => file,
                     Err(error) => {
@@ -566,16 +545,9 @@ fn instrument_workspace(
                             crate::go_project::unparseable_limitation(relative, &error.to_string()),
                         );
                         unparseable_tests.push((relative.clone(), error.to_string()));
-                        // A TestMain nobody could read is still a TestMain, and Go
-                        // permits one per package. Synthesising a second does not
-                        // fail to measure, it fails to build -- so this is scanned
-                        // for rather than parsed for, which is the one question
-                        // that cannot go unanswered.
-                        declares_test_main |= declares_test_main_textually(source);
                         return Ok(());
                     }
                 };
-                declares_test_main |= file.declares_test_main;
                 for test in &file.tests {
                     declared_in.insert(test.clone(), relative.clone());
                 }
@@ -592,22 +564,22 @@ fn instrument_workspace(
                 )?;
                 Ok(())
             })?;
-        let Some(package) = harness_package else {
+        if harnessed.is_empty() {
             continue;
-        };
-        // fault-site: go-run.instrument-workspace
-        write(
-            &workspace.join(&directory).join(HARNESS_FILE),
-            &synthesized_harness(
-                &package,
-                RUNTIME_ALIAS,
-                import_for(&format!("{directory}/x.go")),
-                probe_count,
-                &project.decision_widths,
-                &evidence_literal,
-                declares_test_main,
-            ),
-        )?;
+        }
+        Harness {
+            alias: RUNTIME_ALIAS,
+            import: import_for(&format!("{directory}/x.go")),
+            probe_count,
+            decision_widths: &project.decision_widths,
+            evidence_path: &evidence_literal,
+        }
+        .files(&package_of[&directory], &harnessed)
+        .into_iter()
+        .try_for_each(|(name, text)| {
+            // fault-site: go-run.instrument-workspace
+            write(&workspace.join(&directory).join(name), &text)
+        })?;
         packages.push(GoTestPackage {
             directory,
             evidence,
@@ -1228,9 +1200,10 @@ pub fn run_direct_go(
             run_id: request.run_id.clone(),
             run_directory,
             exit_code,
+            // Two packages can each have a test of one name.
             tests: outcomes
                 .iter()
-                .map(|outcome| outcome.name.as_str())
+                .map(|outcome| (outcome.package.as_str(), outcome.name.as_str()))
                 .collect::<BTreeSet<_>>()
                 .len(),
             unattributed,
@@ -1349,18 +1322,24 @@ impl GoServer {
             .collect::<Vec<_>>()
             .join(", ");
         let mains = sources
-            .source_packages
+            .project
+            .instrumented
             .iter()
-            .filter(|(_, package)| *package == "main")
-            .collect::<Vec<_>>();
-        // A directory has a package only for a file instrumented in it.
+            .map(|(relative, _)| directory_of(relative))
+            .filter(|directory| {
+                sources
+                    .packages
+                    .get(directory)
+                    .is_some_and(|package| package == "main")
+            })
+            .collect::<BTreeSet<_>>();
         if mains.is_empty() {
             return Ok(None);
         }
-        mains.into_iter().try_for_each(|(directory, _)| {
+        mains.into_iter().try_for_each(|directory| {
             // fault-site: go-run.prepare.write
             write(
-                &workspace.join(directory).join(SERVER_FILE),
+                &workspace.join(&directory).join(SERVER_FILE),
                 &format!(
                     "// Code generated by Supercov. DO NOT EDIT.\n\npackage main\n\nimport {RUNTIME_ALIAS} \"{}\"\n\nfunc init() {{\n\t{RUNTIME_ALIAS}.Serve({}, []uint8{{{widths}}})\n}}\n",
                     sources.import_for(&format!("{directory}/x.go")),
@@ -1734,8 +1713,8 @@ mod tests {
     #[test]
     fn a_package_s_files_vote_its_probe_file_s_package_and_its_tests_its_harness() {
         let root = temporary_root("go-votes");
-        // A test behind a constraint names another package; two sources
-        // outvote it.
+        // A test behind a constraint names another package: whatever the build
+        // takes from the directory, it is no test of `lib`.
         write(
             &root.join("lib/a.go"),
             "package lib\n\nfunc A() int {\n\treturn 1\n}\n",
@@ -1771,15 +1750,27 @@ mod tests {
         let size = root.join(RUNTIME_DIRECTORY).join(SIZE_FILE);
         let size = fs::read_to_string(size).unwrap();
         assert!(size.contains("const size = 1024\n"), "{size}");
-        let harness = fs::read_to_string(root.join(HARNESS_FILE)).unwrap();
+        let generated = |directory: &str| {
+            let mut names = fs::read_dir(root.join(directory))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("supercov_generated"))
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        assert_eq!(generated("."), ["supercov_generated_external_test.go"]);
+        let harness = root.join("supercov_generated_external_test.go");
+        let harness = fs::read_to_string(harness).unwrap();
         assert!(harness.contains("package m_test\n"), "{harness}");
-        assert!(!root.join("none").join(HARNESS_FILE).exists());
+        assert!(generated("none").is_empty());
+        assert!(generated("lib").is_empty());
         let packages = instrumented
             .packages
             .iter()
             .map(|package| package.directory.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(packages, [".", "lib"]);
+        assert_eq!(packages, ["."]);
         // A workspace that cannot be listed is refused.
         assert!(
             instrument_workspace(&root, &root.join("gone"), &root, false, None, "")
