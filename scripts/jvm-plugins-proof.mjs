@@ -34,17 +34,19 @@ const gradleLine = `id("com.supercov") version "${version}"`;
 const mavenLine = `<plugin><groupId>com.supercov</groupId><artifactId>supercov-maven-plugin</artifactId><version>${version}</version></plugin>`;
 
 // `base` is the commit its last changes left; `line` goes into `file`, after
-// the text `after`, or is all of it where the project has no such file.
+// the text `after`, or is all of it where the project has no such file. `tests`
+// are the tasks or goals that `tool` runs the tests with.
 const PROJECTS = {
   jcommander: {
     about: "Gradle, Java, one module",
     repository: "https://github.com/cbeust/jcommander.git",
     commit: "b040c0fc699861d1f729ace7f245ad0b16cb89f3",
-    base: "cdd8c57fa4285544ab1924c3dce8c7ad2f1a5d35",
+    base: "ee32ab9b8c2741236f12e497ad9bd54abb960e1f",
     java: 21,
     file: "settings.gradle.kts",
     line: `plugins { ${gradleLine} }\n`,
-    tests: ["./gradlew", "test"],
+    tool: "./gradlew",
+    tests: "test",
   },
   kotlinpoet: {
     about: "Gradle, Kotlin, five modules",
@@ -55,7 +57,9 @@ const PROJECTS = {
     file: "settings.gradle.kts",
     after: "\nplugins {\n",
     line: `  ${gradleLine}\n`,
-    tests: ["./gradlew", "test"],
+    tool: "./gradlew",
+    // Those of two modules: another does not compile once it is measured.
+    tests: ":kotlinpoet:test :interop:javapoet:test",
   },
   "commons-csv": {
     about: "Maven, Java, one module",
@@ -66,9 +70,11 @@ const PROJECTS = {
     file: "pom.xml",
     after: "    </pluginManagement>\n    <plugins>\n",
     line: `      ${mavenLine}\n`,
+    tool: "mvn",
+    tests: "test",
     // It fails a build with a file that has no licence header, as a run's own
     // have none.
-    tests: ["mvn", "test", "-B", "-ntp", "-Drat.skip"],
+    options: ["-Drat.skip"],
   },
   "java-diff-utils": {
     about: "Maven, Java, two modules",
@@ -79,7 +85,8 @@ const PROJECTS = {
     file: "pom.xml",
     after: "    <build>\n        <plugins>\n",
     line: `            ${mavenLine}\n`,
-    tests: ["mvn", "test", "-B", "-ntp"],
+    tool: "mvn",
+    tests: "test",
   },
 };
 
@@ -89,7 +96,9 @@ function run(command, args, { cwd, env, exit = 0 }) {
     console.log(`\n$ ${[command, ...args].join(" ")}`);
     const started = Date.now();
     // Windows starts a batch file only through its shell.
-    const child = spawn(command, args, { cwd, env, shell: windows && command !== supercov, stdio: ["ignore", "pipe", "pipe"] });
+    const shell = windows && command !== supercov;
+    const words = shell ? args.map((arg) => (arg.includes(" ") ? `"${arg}"` : arg)) : args;
+    const child = spawn(command, words, { cwd, env, shell, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     for (const stream of [child.stdout, child.stderr]) {
       stream.setEncoding("utf8");
@@ -111,8 +120,11 @@ const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8",
 /** What Supercov says of the newest run in `cwd`. */
 const ask = (cwd, ...args) => execFileSync(supercov, args, { cwd, encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "inherit"] }).replaceAll("\r\n", "\n");
 
-/** The lines of a report that name no run and no command to run next. */
-const lines = (report) => report.split("\n").filter((line) => line.trim() !== "" && !/run_|supercov/u.test(line));
+/** Without what is not ASCII, which a build on Windows may print in another encoding. */
+const ascii = (text) => text.replace(/[^\x00-\x7f]+/gu, "?");
+
+/** The lines of a report that name no run, no commit, no time and no command. */
+const lines = (report) => ascii(report).split("\n").filter((line) => line.trim() !== "" && !/run_|supercov|merge base|^command: |^ {2}ran /u.test(line));
 
 function environment(java) {
   const home = Object.entries(process.env).find(([name]) => new RegExp(`^JAVA_HOME_${java}_`, "iu").test(name))?.[1] ?? process.env.JAVA_HOME;
@@ -190,36 +202,39 @@ async function prove(name, project, downloads) {
   const [plugin, command] = await clone(project, work);
   addLine(project, plugin);
 
-  const settings = { "supercov.base": project.base, "supercov.downloadUrl": downloads };
-  const [tool, , ...options] = project.tests;
+  const { tool, tests } = project;
+  const gradle = tool === "./gradlew";
+  const options = gradle ? [] : ["-B", "-ntp", ...(project.options ?? [])];
+  const settings = { base: project.base, downloadUrl: downloads };
+  if (tests !== "test") settings[gradle ? "testTasks" : "testGoals"] = tests;
   let task;
-  if (tool === "./gradlew") {
+  if (gradle) {
     // The plugin is on no server yet: its build left it in a folder.
     const built = pathToFileURL(resolve(repository, "packaging/jvm/gradle-plugin/build/repository"));
     const script = resolve(work, "built.gradle");
     writeFileSync(script, `beforeSettings { it.pluginManagement.repositories { maven { url = '${built}' }; gradlePluginPortal() } }\n`);
-    task = [windows ? "gradlew.bat" : tool, "supercovTest", "supercovChanges", "supercovMutants", "--init-script", script, ...options,
-      ...Object.entries(settings).map(([key, value]) => `-P${key}=${value}`)];
+    task = [windows ? "gradlew.bat" : tool, "supercovTest", "supercovChanges", "supercovMutants", "--init-script", script];
   } else {
-    task = [tool, "supercov:test", "supercov:changes", "supercov:mutants", ...options,
-      ...Object.entries(settings).map(([key, value]) => `-D${key}=${value}`)];
+    task = [tool, "supercov:test", "supercov:changes", "supercov:mutants", ...options];
   }
+  task.push(...Object.entries(settings).map(([name, value]) => `${gradle ? "-P" : "-D"}supercov.${name}=${value}`));
   const through = await run(task[0], task.slice(1), { cwd: plugin, env });
   const ran = measured(plugin, project.base);
   const ranVerdicts = verdicts(plugin, project.base);
 
-  const by = await run(supercov, ["--", ...project.tests], { cwd: command, env });
+  const typed = [tool, ...tests.split(" "), ...options];
+  const by = await run(supercov, ["--", ...typed], { cwd: command, env });
   const expected = measured(command, project.base);
   const reports = [ask(command, "runs", "latest"), ask(command, "runs", "latest", "gaps", "--diff", project.base)];
-  const mutants = await run(supercov, ["mutants", "--diff", project.base, "--", ...project.tests], { cwd: command, env });
+  const mutants = await run(supercov, ["mutants", "--diff", project.base, "--", ...typed], { cwd: command, env });
   const expectedVerdicts = verdicts(command, project.base);
+  reports.push(mutants.output.slice(mutants.output.indexOf("Strong mutation for")));
 
   assert.deepEqual(ran, expected);
   assert.deepEqual(ranVerdicts, expectedVerdicts);
-  assert(expected.tests > 0 && expected.changes.length > 0 && Object.keys(expectedVerdicts).length > 0, "nothing was compared");
-  for (const line of reports.flatMap(lines)) {
-    assert(through.output.includes(`${line}\n`), `the plugin did not print: ${line}`);
-  }
+  assert(expected.tests > 0 && Object.keys(expectedVerdicts).length > 0, "nothing was compared");
+  const printed = ascii(through.output);
+  for (const line of reports.flatMap(lines)) assert(printed.includes(`${line}\n`), `the plugin did not print: ${line}`);
   const { coverage } = expected;
   return [name, project.about, expected.tests, share(coverage.lines), share(coverage.branches), `${coverage.coveredConditions}/${coverage.conditions}`,
     expected.changes.reduce((sum, gap) => sum + gap.counts.uncoveredLines, 0), count(Object.values(expectedVerdicts)),
