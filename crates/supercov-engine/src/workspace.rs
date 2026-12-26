@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fault_fs::{self as fs, OpenOptions};
 use crate::lifecycle::{LifecycleError, ProjectLock, remove_scratch_tree_deferred};
-use crate::source_tools::sorted_entries;
+use crate::source_view::sorted_entries;
 
 pub(crate) const WORKSPACE_MARKER: &str = ".supercov-workspace-store";
 pub(crate) const WORKSPACE_MARKER_CONTENTS: &[u8] =
@@ -402,14 +402,12 @@ fn copy_directory_name(copy: usize) -> String {
     }
 }
 
-/// Everything in the container that belongs to one copy: the copy, and the
-/// view of the author's source kept beside it.
-pub(crate) fn copy_directories(container: &Path, copy: usize) -> [PathBuf; 2] {
-    let name = copy_directory_name(copy);
-    [
-        container.join(&name),
-        container.join(name.replacen("workspace", "source", 1)),
-    ]
+/// Everything in the container that belongs to one copy: the copy, and what
+/// is beside it for the programs that read its files themselves.
+pub(crate) fn copy_directories(container: &Path, copy: usize) -> Vec<PathBuf> {
+    let copy = container.join(copy_directory_name(copy));
+    let views = crate::source_view::beside(&copy);
+    std::iter::once(copy).chain(views).collect()
 }
 
 /// Where the copy a run holds is.
@@ -1046,7 +1044,7 @@ fn link_nested_node_modules(
 
 /// Whether a link could not be resolved because it leads nowhere: to
 /// nothing, through a file, or round a loop of links.
-fn resolves_to_nothing(error: &io::Error) -> bool {
+pub(crate) fn resolves_to_nothing(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -1065,7 +1063,7 @@ fn link_loop(_error: &io::Error) -> bool {
 
 /// `to` as a link at `from` names it: relative to the link's directory, or
 /// `to` itself where the two have nothing in common.
-fn pathdiff(from: &Path, to: &Path) -> PathBuf {
+pub(crate) fn pathdiff(from: &Path, to: &Path) -> PathBuf {
     let from_components = from
         .parent()
         .map_or_else(Vec::new, |directory| directory.components().collect());
@@ -1684,13 +1682,14 @@ fn same_bytes(before: &Path, now: &Path) -> bool {
 }
 
 /// Gives one file the time another has, and says which.
-fn keep_time(before: &Path, now: &Path) -> io::Result<SystemTime> {
-    fs::symlink_metadata(before)
-        .and_then(|metadata| metadata.modified())
-        .and_then(|time| give_time(now, time).map(|()| time))
+#[track_caller]
+pub(crate) fn keep_time(before: &Path, now: &Path) -> io::Result<SystemTime> {
+    let time = fs::symlink_metadata(before).and_then(|metadata| metadata.modified())?;
+    give_time(now, time).map(|()| time)
 }
 
-fn give_time(path: &Path, time: SystemTime) -> io::Result<()> {
+#[track_caller]
+pub(crate) fn give_time(path: &Path, time: SystemTime) -> io::Result<()> {
     // Windows sets the time of a file open for writing; elsewhere a file the
     // project keeps read-only, or a directory, is opened to be read.
     fs::open_with(OpenOptions::new().read(true).write(cfg!(windows)), path)
@@ -2941,19 +2940,25 @@ pub fn prune_cached_workspace_sources(
             }
         }
     }
-    clear_around(workspace);
+    clear_around(root, workspace);
     removed.sort();
     Ok(removed)
 }
 
 /// Removes what lies around a package's copy -- the rest of its repository,
-/// linked or copied beside it on the way up -- which the next run makes
-/// again. Left in the project's `.supercov`, it was the repository's other
-/// packages to a test runner started in the project: Vitest's includes
-/// followed the links and ran a monorepo's other apps' tests too. Best
-/// effort, as making it is.
-fn clear_around(workspace: &Path) {
+/// linked or copied beside it on the way up -- and the views beside the copy,
+/// which the next run makes again. Left in the project's `.supercov`, the
+/// first was the repository's other packages to a test runner started in the
+/// project, and a view the project itself once more: Vitest's includes
+/// followed the links and ran a monorepo's other apps' tests too, and after a
+/// run that had linted the project, Vitest and Jest ran each of its tests
+/// twice. Best effort, as making them is.
+fn clear_around(root: &Path, workspace: &Path) {
     let copy = copy_directory_of(workspace).expect("a workspace lies in its copy");
+    for view in crate::source_view::beside(&copy) {
+        // fault-site: workspace.clear-around.view
+        let _ = remove_scratch_tree_deferred(root, &view);
+    }
     // The package's copy and each directory above it, short of the copy's.
     let path_down = workspace
         .ancestors()

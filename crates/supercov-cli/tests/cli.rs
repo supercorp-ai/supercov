@@ -19689,11 +19689,11 @@ fn a_tools_change_to_a_file_edited_while_the_command_ran_is_kept_back() {
             "the source changes the command's tools made could not be applied",
         ),
         (
-            "fs.read_dir entry#source-tools.refresh-directory.sorted-entries-1",
+            "fs.read_dir entry#source-view.mirror.of",
             "reads the instrumented files",
         ),
         (
-            "fs.read_dir entry#source-tools.refresh-directory.sorted-entries-2",
+            "fs.read_dir entry#source-view.mirror.beyond",
             "reads the instrumented files",
         ),
         (
