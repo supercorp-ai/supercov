@@ -67,6 +67,7 @@ class Prototype:
         version = subprocess.run(["dotnet", "--version"], cwd=self.at, capture_output=True, text=True).stdout.strip()
         listed = subprocess.run(["dotnet", "--list-sdks"], capture_output=True, text=True).stdout.splitlines()
         sdk = next(Path(line.split(" [")[1].rstrip("]")) / version for line in listed if line.startswith(version + " "))
+        self.sdk = sdk
         roslyn = sdk / "Roslyn" / "bincore"
         print(f"SDK {sdk}", flush=True)
         self.tools.mkdir(parents=True, exist_ok=True)
@@ -90,12 +91,16 @@ class Prototype:
         self.run(label, self.build_command)
         source, test = Path(self.project["source"]).stem, Path(self.project["test"]).stem
         captured = [f for f in self.capture.glob(f"{source}.*.rsp") if re.fullmatch(r"net[a-z]*[0-9.]+", f.name[len(source) + 1:-len(".rsp")])]
-        assert len(captured) == 1, captured
-        self.source = str(captured[0])[:-len(".rsp")]
-        facts = Path(self.source + ".target").read_text().splitlines()
-        self.assembly = facts[2]
         self.tests = Path((self.capture / f"{test}.{self.project['framework']}.target").read_text().splitlines()[0])
-        self.library = self.tests.parent / f"{self.assembly}.dll"
+        # A library built for several frameworks: the tests load the one that was copied next to them.
+        for file in captured:
+            facts = file.with_suffix(".target").read_text().splitlines()
+            self.assembly = facts[2]
+            self.library = self.tests.parent / f"{self.assembly}.dll"
+            if len(captured) == 1 or self.library.read_bytes() == Path(facts[0]).read_bytes():
+                self.source = str(file)[:-len(".rsp")]
+                break
+        print(f"code under test: {self.source}, {[f.name for f in captured]}", flush=True)
         self.kept = self.out / "original"
         self.kept.mkdir(exist_ok=True)
         for suffix in (".dll", ".pdb"):
@@ -130,6 +135,28 @@ class Prototype:
         (self.out / f"summary-{label}.json").write_text(json.dumps(summary))
         print(json.dumps(summary["totals"], indent=1), flush=True)
         return summary
+
+    # ---- the other way: rewriting from Rust, then the project's own compiler
+
+    def rust(self):
+        """What a Rust rewriter would have to work with: its parser on the same files, and one more compile by csc."""
+        crate = self.work / "supercov-sources" / "parse"
+        self.run("tools-parse", f"cargo build -q --release --manifest-path {crate}/Cargo.toml", self.work)
+        map_ = json.loads((self.out / "coverage" / "map.json").read_text())
+        listed = self.out / "sources.txt"
+        listed.write_text("\n".join(map_["files"]))
+        self.run("rust-parse", f"{crate}/target/release/csharp-parse < {listed}")
+        print((self.logs / "rust-parse.log").read_text(), flush=True)
+        # The same compile through the SDK's compiler: on its own, and through the build server once it is warm.
+        directory = Path(self.source + ".target").read_text().splitlines()[1]
+        arguments = [a for a in Path(self.source + ".rsp").read_text().splitlines() if a and not re.match(r"[-/](out|refout|pdb|generatedfilesout|noconfig|errorlog)", a)]
+        response = self.out / "csc.rsp"
+        response.write_text("\n".join(f'"{a}"' if " " in a and '"' not in a else a for a in arguments) + f"\n/out:{self.out}/csc/{self.assembly}.dll\n")
+        (self.out / "csc").mkdir(exist_ok=True)
+        csc = f"dotnet exec {self.sdk}/Roslyn/bincore/csc.dll /noconfig"
+        self.run("csc-alone", f"{csc} @{response}", directory, check=False)
+        for mark in ("cold", "r1", "r2", "r3"):
+            self.run(f"csc-server-{mark}", f"{csc} /shared @{response}", directory, check=False)
 
     # ---- mutation
 
@@ -323,6 +350,8 @@ if __name__ == "__main__":
         p.run("tests-plain", p.test_command(), check=False)
         p.helper("coverage")
         p.coverage()
+    if "rust" in sys.argv[3:]:
+        p.rust()
     if "mutate" in sys.argv[3:]:
         map_ = p.helper("mutate")
         print("\n".join(map_["map"]["log"][:150]), flush=True)

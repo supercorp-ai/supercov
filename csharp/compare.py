@@ -102,7 +102,9 @@ def mutants(verdicts, report):
     ours, theirs = json.loads(Path(verdicts).read_text()), json.loads(Path(report).read_text())
     files = ours["map"]["files"]
     strip = lambda p: re.sub(r"^.*?/(stryker-[a-z]+|supercov)/", "", p)
-    bare = lambda s: re.sub(r"[\s()]+", "", s).rstrip(";") or ";"
+    # Ours has no comments; theirs keeps those inside the mutated code.
+    plain = lambda s: re.sub(r"(?m)(^|\s)//.*$|/\*.*?\*/", "", s)
+    bare = lambda s: re.sub(r"[\s()]+", "", plain(s)).rstrip(";") or ";"
     root = theirs["projectRoot"].rstrip("/")
     detected = {"Killed": "detected", "Timeout": "detected", "Crash": "detected", "RuntimeError": "detected", "Survived": "survived", "NoCoverage": "no coverage"}
     mine, other = {}, {}
