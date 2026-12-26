@@ -1,0 +1,11 @@
+{
+  "name": "example/shop",
+  "description": "What scripts/php-coverage-integration.mjs measures",
+  "autoload": {
+    "psr-4": { "Shop\\": "src/" },
+    "files": ["src/functions.php"]
+  },
+  "scripts": {
+    "test": "phpunit"
+  }
+}
