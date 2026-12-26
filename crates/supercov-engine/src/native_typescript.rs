@@ -1638,7 +1638,7 @@ mod tests {
         let whole = "workspace/p -p . CODE ALONE";
         let alone = "workspace/p -p . CODE ALONE --noResolve true --noLib true --types ";
         // `b.ts` is there for being imported by a file of the project.
-        let one = "put dist/a.js";
+        let one = "put dist/a.js; [ $code ] || put dist/a.d.ts";
         let two = r#"
             put dist/a.js
             case "$*" in *--noResolve*) ;; *) put dist/b.js;; esac"#;
@@ -1756,6 +1756,10 @@ mod tests {
             ]
         );
         assert_eq!(fixture.read("a/dist/a.js").unwrap(), "probes author");
+        // What a build puts out of no project that is there is as it is.
+        let ran = fixture.run("put x.js", &["-b", "gone"]);
+        assert_eq!(ran.started, ["types/p -b gone --listEmittedFiles"]);
+        assert_eq!(fixture.read("x.js").unwrap(), "author");
         // One whose notes are elsewhere may have been.
         let ran = fixture.run(script, &["-b", "d", "--tsBuildInfoFile", "/elsewhere"]);
         assert_eq!(
