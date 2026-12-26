@@ -205,20 +205,19 @@ fn a_php_run_refuses_what_it_cannot_use() {
     let project = project("php-refuses", &[]);
     let outside = Project::empty("php-refuses-outside");
     let outside = format!("src,{}", outside.root.display());
-    let mut cases = vec![
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("src", project.root.join("linked")).unwrap();
+    let cases = [
         ("SUPERCOV_SOURCE_ROOTS", "missing", "missing"),
         ("SUPERCOV_SOURCE_ROOTS", &outside, "outside the project"),
+        #[cfg(unix)]
+        ("SUPERCOV_SOURCE_ROOTS", "linked", "linked"),
         (
             "SUPERCOV_COMMAND_TIMEOUT_MS",
             "soon",
             "SUPERCOV_COMMAND_TIMEOUT_MS",
         ),
     ];
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink("src", project.root.join("linked")).unwrap();
-        cases.push(("SUPERCOV_SOURCE_ROOTS", "linked", "linked"));
-    }
     for (name, value, named) in cases {
         let ran = project.supercov_with(&["--", &php, "tests/run.php"], &[(name, value)]);
         let said = ran.stderr();

@@ -13,7 +13,7 @@ final class KilledTest extends TestCase
             $this->markTestSkipped('this PHP cannot kill a process');
         }
         $words = [PHP_BINARY, __DIR__ . '/../../bin/greet.php', 'and die'];
-        $child = proc_open(implode(' ', array_map('escapeshellarg', $words)), [1 => ['pipe', 'w']], $pipes);
+        $child = proc_open($words, [1 => ['pipe', 'w']], $pipes);
         $this->assertSame('hi and die', trim(stream_get_contents($pipes[1])));
         fclose($pipes[1]);
         $this->assertNotSame(0, proc_close($child));

@@ -12,7 +12,7 @@ final class ProcessesTest extends TestCase
     public function testAProgramOfTheProject(): void
     {
         $words = [PHP_BINARY, __DIR__ . '/../../bin/greet.php', 'ann'];
-        $child = proc_open(implode(' ', array_map('escapeshellarg', $words)), [1 => ['pipe', 'w']], $pipes);
+        $child = proc_open($words, [1 => ['pipe', 'w']], $pipes);
         $this->assertSame('hi ann', trim(stream_get_contents($pipes[1])));
         fclose($pipes[1]);
         $this->assertSame(0, proc_close($child));
