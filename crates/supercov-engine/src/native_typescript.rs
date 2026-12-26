@@ -21,6 +21,7 @@ use crate::lifecycle::{Held, take_lock};
 use crate::source_view::{
     Place, copy_file, current_source, link_file, mirror, point, remove, status,
 };
+use crate::threads::both;
 use crate::typescript_imports::json;
 use crate::workspace::{
     canonicalize_simplified, give_time, keep_time, pathdiff, resolves_to_nothing, unfold_links_to,
@@ -31,7 +32,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The hidden command the launcher starts instead of the compiler:
 /// `supercov __typescript <compiler> <arguments>`.
@@ -450,8 +451,11 @@ impl Layout<'_> {
     /// What the author wrote of the file at `path`, if Supercov changed it.
     fn authored(&self, path: &Path) -> Option<PathBuf> {
         let source = path.strip_prefix(&self.compile.place.project).ok()?;
+        if !self.rewritten.contains(source) {
+            return None;
+        }
         let authored = current_source(&self.workspace, source);
-        if !self.rewritten.contains(source) || !authored.is_file() {
+        if !authored.is_file() {
             return None;
         }
         // `-b` goes by times first. By this one the notes of a check in the
@@ -504,6 +508,7 @@ fn run(
     if variable("SUPERCOV_STRONG").is_some_and(|strong| strong == "1") {
         return compile.switched(|| as_it_is(&mut unchanged));
     }
+    let started = Instant::now();
     let (place, _held) = free_view(&compile.place);
     compile.place = place;
     if let Err(error) = compile.lay_out() {
@@ -519,22 +524,36 @@ fn run(
     compile
         .place
         .enter(&mut command, &compile.local, variables.iter().cloned());
-    let mut child = match command.stdout(Stdio::piped()).launch() {
-        Ok(child) => child,
-        // It says why.
-        Err(_) => return as_it_is(&mut unchanged),
-    };
-    let said = child.stdout.take().expect("it is piped");
+    let laid_out = started.elapsed();
     let lists = compile.on("listEmittedFiles");
-    let files = written(said, |line, file| {
-        if !file || lists == Some(true) {
-            let line = compile.place.out_of_view(line);
-            // Nobody may be reading any more.
-            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+    let mut check = || {
+        let mut child = command.stdout(Stdio::piped()).launch().ok()?;
+        let said = child.stdout.take().expect("it is piped");
+        let files = written(said, |line, file| {
+            if !file || lists == Some(true) {
+                let line = compile.place.out_of_view(line);
+                // Nobody may be reading any more.
+                let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+            }
+        });
+        let code = child.reap().ok().and_then(|status| status.code());
+        Some((files, code))
+    };
+    let new = compile.new_output();
+    let (printed, checked) = match &new {
+        // Each has all it reads, and sees nothing of what the other writes.
+        Some(made) => {
+            let (printed, checked) = both(|| compile.print(|_| true), check);
+            (Some((printed, &**made)), checked)
         }
-    });
-    let code = child.reap().ok().and_then(|status| status.code());
-    match compile.settle(&files) {
+        None => (None, check()),
+    };
+    let Some((files, code)) = checked else {
+        // It says why.
+        return as_it_is(&mut unchanged);
+    };
+    let compiled = started.elapsed();
+    match compile.settle(&files, printed) {
         Ok(0) => {}
         Ok(unmeasured) => eprintln!(
             "[supercov] {unmeasured} of the files {} wrote run unmeasured: it did not compile the instrumented source of them",
@@ -544,6 +563,14 @@ fn run(
             "[supercov] what {} wrote could not be brought into the workspace: {error}",
             compiler.display()
         ),
+    }
+    if variable("SUPERCOV_PHASE_TIMING").is_some_and(|asked| asked == "1") {
+        eprintln!(
+            "[supercov] tsc timings view={:.1?} compiler={:.1?} code={:.1?}",
+            laid_out,
+            compiled - laid_out,
+            started.elapsed() - compiled
+        );
     }
     code.unwrap_or(1)
 }
@@ -679,11 +706,57 @@ impl Compile<'_> {
         Ok(())
     }
 
+    /// The directory that is made for the code of a single project, where the
+    /// copy has none for it yet. That code can be printed before it is known
+    /// whether the compiler puts out any: it writes over nothing.
+    fn new_output(&self) -> Option<PathBuf> {
+        let [project] = &*self.projects else {
+            return None;
+        };
+        let only_declares = project.on("emitDeclarationOnly") == Some(true);
+        if project.checks() || only_declares || project.options.contains_key("outFile") {
+            return None;
+        }
+        let output = Path::new(project.options.get("outDir")?.as_str()?);
+        let missing = |path: &&Path| fs::symlink_metadata(path).is_err();
+        let made = output.ancestors().take_while(missing).last()?;
+        lies_in(&self.place.copy, made).then(|| made.to_owned())
+    }
+
+    /// Removes `printed`, and the directories that were made for it down from
+    /// `made`.
+    fn take_back(&self, printed: &BTreeSet<PathBuf>, made: &Path) -> io::Result<()> {
+        for file in printed.iter().map(|local| self.place.copy.join(local)) {
+            // fault-site: native-typescript.take-back
+            remove(&file)?;
+            let directories = file.ancestors().skip(1);
+            let mut directories = directories.take_while(|directory| directory.starts_with(made));
+            // Each that has nothing else in it.
+            while directories
+                .next()
+                .is_some_and(|it| fs::remove_dir(it).is_ok())
+            {}
+        }
+        Ok(())
+    }
+
     /// Brings what the compiler wrote in the view, `written`, to the copy, with
-    /// the code of the copy in place of its own. Returns how many files of
-    /// code it has as the author wrote them.
-    fn settle(&self, written: &[PathBuf]) -> io::Result<usize> {
+    /// the code of the copy in place of its own: `printed`, if that has been
+    /// made. Returns how many files of code it has as the author wrote them.
+    fn settle(
+        &self,
+        written: &[PathBuf],
+        printed: Option<(BTreeSet<PathBuf>, &Path)>,
+    ) -> io::Result<usize> {
         let (view, copy) = (&self.place.view, &self.place.copy);
+        let code = written.iter().any(|file| is_code(file));
+        let printed = match printed {
+            Some((printed, made)) if !code => {
+                self.take_back(&printed, made)?;
+                None
+            }
+            printed => printed.map(|(printed, _)| printed),
+        };
         let mut notes = BTreeMap::new();
         for project in &self.projects {
             notes.extend(project.notes.clone().map(|notes| (notes, project.checks())));
@@ -702,11 +775,18 @@ impl Compile<'_> {
         for local in inside.iter().filter(|local| !is_code(local)) {
             move_to(&view.join(local), &copy.join(local))?;
         }
-        let printed = if written.iter().any(|file| is_code(file)) {
-            self.print(written)
-        } else {
-            BTreeSet::new()
-        };
+        let printed = printed.unwrap_or_else(|| {
+            // It lists the notes of each project it built, with its code.
+            let built = |project: &Project| {
+                let notes = project.notes.as_ref();
+                notes.is_none_or(|notes| written.contains(&view.join(notes)))
+            };
+            if code {
+                self.print(built)
+            } else {
+                BTreeSet::new()
+            }
+        });
         for local in printed.difference(&inside) {
             // The compiler wrote what had changed, and what else there was
             // is there still. The rest it would not have written.
@@ -751,10 +831,10 @@ impl Compile<'_> {
         Ok(())
     }
 
-    /// Compiles each project the compiler put out code of once more, in the
-    /// copy, for its code: `written` is all it wrote. Returns the files that
-    /// makes, by their path in the copy's directory.
-    fn print(&self, written: &[PathBuf]) -> BTreeSet<PathBuf> {
+    /// Compiles each project that is `built` once more, in the copy, for its
+    /// code. Returns the files that makes, by their path in the copy's
+    /// directory.
+    fn print(&self, built: impl Fn(&Project) -> bool) -> BTreeSet<PathBuf> {
         // As many projects as the compiler builds at once.
         const AT_ONCE: usize = 4;
         // Nothing is checked, and nothing written that is the author's: no
@@ -776,12 +856,8 @@ impl Compile<'_> {
         ];
         let copy = &self.place.copy;
         let compiles = if self.asked.builds {
-            // It lists the notes of each project it built, with its code.
-            let built = |project: &&Project| {
-                let notes = project.notes.as_ref();
-                notes.is_none_or(|notes| written.contains(&self.place.view.join(notes)))
-            };
-            let built = self.projects.iter().filter(|it| !it.checks()).filter(built);
+            let builds = |it: &&Project| !it.checks() && built(it);
+            let built = self.projects.iter().filter(builds);
             let project = |file: &PathBuf| {
                 let file = copy.join(file).into_os_string();
                 [&["-p".into(), file], &*self.asked.code].concat()
@@ -1346,8 +1422,10 @@ mod tests {
             "types/p -p . --listEmittedFiles",
             "workspace/p -p . CODE ALONE",
         ];
-        let ran = fixture.run(BUILD, &["-p", "."]);
+        let mut ran = fixture.run(BUILD, &["-p", "."]);
         assert_eq!((ran.code, &*ran.said), (2, &*said("")));
+        // At once, as the copy has no `dist` yet.
+        ran.started.sort();
         assert_eq!(ran.started, twice);
         for (file, text) in [
             ("dist/a.js", "probes author"),
@@ -1411,6 +1489,83 @@ mod tests {
         let ran = during("spawn@2", || fixture.run(script, &["-p", "."]));
         assert_eq!((ran.code, ran.started.len()), (0, 1));
         assert_eq!(fixture.read("dist/a.js").unwrap(), "author");
+    }
+
+    #[test]
+    fn code_is_printed_beside_the_check_where_all_of_it_can_be_taken_back() {
+        let fixture = build();
+        let elsewhere = tempfile::tempdir().unwrap();
+        symlink(elsewhere.path(), fixture.copy("away")).unwrap();
+        fs::create_dir(fixture.copy("there")).unwrap();
+        let puts =
+            |out: &str| format!("[ $code ] && {{ put {out}/a.js; put {out}/lib/b.js; }}; exit 1");
+        let alone = &*puts("out/js");
+        let cases: [(&str, &[&str], bool); 12] = [
+            (r#"{ "outDir": "out/js" }"#, &["-p", "."], true),
+            (r#"{ "outDir": "out/js" }"#, &["-b"], true),
+            (r#"{}"#, &["--outDir", "out/js"], true),
+            (r#"{ "outDir": "there/js" }"#, &[], true),
+            // It could have written over something, or puts out no code.
+            (r#"{}"#, &[], false),
+            (r#"{ "outDir": "there" }"#, &[], false),
+            (r#"{ "outDir": "out", "outFile": "a.js" }"#, &[], false),
+            (r#"{ "outDir": "out", "noEmit": true }"#, &[], false),
+            (
+                r#"{ "outDir": "out", "emitDeclarationOnly": true }"#,
+                &[],
+                false,
+            ),
+            // Not the copy's to take back.
+            (r#"{ "outDir": "away/js" }"#, &[], false),
+            (r#"{ "outDir": "/no/such/place" }"#, &[], false),
+            (r#"{ "outDir": 7 }"#, &[], false),
+        ];
+        for (options, arguments, at_once) in cases {
+            write(
+                &fixture.copy("tsconfig.json"),
+                &format!(r#"{{ "compilerOptions": {options} }}"#),
+            );
+            let there = options.contains("there");
+            let script = puts(if there { "there/js" } else { "out/js" });
+            let ran = fixture.run(&script, arguments);
+            let started = if at_once { 2 } else { 1 };
+            assert_eq!((ran.code, ran.started.len()), (1, started), "{options}");
+            // The compiler put out no code, so there is none.
+            assert!(!fixture.copy("out").exists(), "{options}");
+            let there = fs::read_dir(fixture.copy("there")).unwrap();
+            assert_eq!(there.count(), 0, "{options}");
+        }
+        // What something else in the command puts there meanwhile stays.
+        write(
+            &fixture.copy("tsconfig.json"),
+            r#"{ "compilerOptions": { "outDir": "out/js" } }"#,
+        );
+        let other = format!("{alone}\n").replace(
+            "exit 1",
+            &format!("echo x > '{}'; exit 1", fixture.copy("out/x").display()),
+        );
+        let other = format!("mkdir -p '{}'\n{other}", fixture.copy("out").display());
+        fixture.run(&other, &[]);
+        assert_eq!(fixture.read("out/x").as_deref(), Some("x\n"));
+        assert!(!fixture.copy("out/js").exists());
+        fs::remove_dir_all(fixture.copy("out")).unwrap();
+        // One that cannot be taken back is left, and said to be.
+        let ran = during("fs.remove_file#native-typescript.take-back", || {
+            fixture.run(alone, &[])
+        });
+        assert_eq!(ran.code, 1);
+        // The other of two projects goes by what the first one declares.
+        write(
+            &fixture.copy("tsconfig.json"),
+            r#"{ "references": [{ "path": "lib" }], "compilerOptions": { "outDir": "out/js" } }"#,
+        );
+        write(&fixture.copy("lib/tsconfig.json"), "{}");
+        assert_eq!(fixture.run(alone, &["-b"]).started.len(), 1);
+        // How long each part took is told to who asks.
+        for asked in ["0", "1"] {
+            let timing = [("SUPERCOV_PHASE_TIMING", Some(asked))];
+            assert_eq!(fixture.run_with("", &[], &timing, false).code, 0);
+        }
     }
 
     #[test]
@@ -1581,7 +1736,8 @@ mod tests {
             .status();
         assert!(pipe.unwrap().success());
         for _ in 0..2 {
-            assert_eq!(fixture.run("", &[]).started, ["types/p --listEmittedFiles"]);
+            let started = fixture.run("", &["--noEmit"]).started;
+            assert_eq!(started, ["types/p --noEmit --listEmittedFiles"]);
             for (file, text) in [
                 ("src/a.ts", Some("author")),
                 ("src/changed.ts", Some("a formatter's")),
@@ -1645,7 +1801,7 @@ mod tests {
             "fs.symlink#native-typescript.layout.package",
             "fs.read#native-typescript.layout.notes",
             "fs.open_with#native-typescript.layout.time",
-            "fs.metadata#native-typescript.layout.file",
+            "fs.hard_link#native-typescript.layout.file,fs.metadata#native-typescript.layout.file",
             "fs.write#workspace.record-unfolded",
         ] {
             let ran = during(step, || fixture.run("exit 3", &["-p", "."]));
@@ -1677,7 +1833,8 @@ mod tests {
             (&["--pretty", "false"], &[], true, false),
         ] {
             let ran = fixture.run_with("", arguments, variables, terminal);
-            let pretty = ran.started[0].ends_with("--listEmittedFiles --pretty");
+            let mut started = ran.started.iter();
+            let pretty = started.any(|line| line.ends_with("--listEmittedFiles --pretty"));
             assert_eq!(pretty, asked, "{ran:?}");
         }
     }

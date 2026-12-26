@@ -210,27 +210,30 @@ pub(crate) fn sorted_entries(directory: &Path) -> io::Result<Vec<fs::DirEntry>> 
 
 /// Makes `view` a directory that has what `place` puts there of each entry of
 /// `from`, and nothing else. `place` is given the entry and its path in the
-/// view, and says whether the view has it.
+/// view, and says whether it has put it there.
 pub(crate) fn mirror(
     from: &Path,
     view: &Path,
     mut place: impl FnMut(&fs::DirEntry, &Path) -> io::Result<bool>,
 ) -> io::Result<()> {
     // fault-site: source-view.mirror.make-directory
-    make_directory(view)?;
+    let mut clean = make_directory(view)?;
     let mut present = BTreeSet::new();
     // fault-site: source-view.mirror.of
     for entry in sorted_entries(from)? {
         let name = entry.file_name();
         match place(&entry, &view.join(&name)) {
             // Something else in the command has removed it in the meantime.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => clean = false,
             placed => {
                 if placed? {
                     present.insert(name);
                 }
             }
         }
+    }
+    if clean {
+        return Ok(());
     }
     // fault-site: source-view.mirror.beyond
     for entry in sorted_entries(view)? {
@@ -242,14 +245,15 @@ pub(crate) fn mirror(
     Ok(())
 }
 
-/// Makes `path` a directory, whatever it was.
+/// Makes `path` a directory, whatever it was. Returns whether it was none.
 #[track_caller]
-pub(crate) fn make_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn make_directory(path: &Path) -> io::Result<bool> {
     if fs::symlink_metadata(path).is_ok_and(|current| current.file_type().is_dir()) {
-        return Ok(());
+        return Ok(false);
     }
     remove(path)?;
-    fs::create_dir_all(path)
+    fs::create_dir_all(path)?;
+    Ok(true)
 }
 
 #[cfg(unix)]
@@ -295,9 +299,13 @@ pub(crate) fn point(link: &Path, target: &Path) -> io::Result<()> {
     link_to(target, link)
 }
 
-/// Make the file at `to` the file at `from`.
+/// Make the file at `to` the file at `from`. A view is made for each run, so
+/// as a rule nothing is there yet.
 #[track_caller]
 pub(crate) fn link_file(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
     let source = fs::metadata(from)?;
     if fs::symlink_metadata(to).is_ok_and(|current| same_file(&current, &source)) {
         return Ok(());
@@ -559,8 +567,10 @@ mod tests {
         for _ in 0..2 {
             mirror(&from, &view, |entry, to| {
                 assert_eq!(to.parent(), Some(&*view));
-                link_file(&entry.path(), to)?;
-                Ok(entry.file_name() == "a")
+                if entry.file_name() == "b" {
+                    return Ok(false);
+                }
+                link_file(&entry.path(), to).map(|()| true)
             })
             .unwrap();
             assert!(same_file(
@@ -568,7 +578,20 @@ mod tests {
                 &fs::metadata(view.join("a")).unwrap()
             ));
             assert!(!view.join("b").exists());
+            assert!(!view.join("c").exists());
             fs::create_dir_all(view.join("c/d")).unwrap();
+        }
+        // One that is removed while it is laid out, half of it there.
+        let halfway = |entry: &fs::DirEntry, to: &Path| {
+            fs::create_dir_all(to)?;
+            fs::metadata(entry.path().join("gone")).map(|_| true)
+        };
+        fs::create_dir(from.join("d")).unwrap();
+        mirror(&from.join("d"), &view.join("d"), halfway).unwrap();
+        fs::create_dir(from.join("d/e")).unwrap();
+        for view in [view.join("d"), view.join("f")] {
+            mirror(&from.join("d"), &view, halfway).unwrap();
+            assert_eq!(sorted_entries(&view).unwrap().len(), 0);
         }
         // A file system without hard links has a copy.
         crate::fault::during("fs.hard_link", || {

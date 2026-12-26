@@ -604,7 +604,6 @@ mod tests {
             ),
             ("view", "fs.read_dir#source-view.mirror.of"),
             ("view", "fs.read_dir#source-view.mirror.of@2"),
-            ("view", "fs.read_dir#source-view.mirror.beyond"),
             (
                 "view",
                 "fs.file_type#source-tools.refresh-directory.file-type",
@@ -622,17 +621,21 @@ mod tests {
                 "fs.symlink_metadata#source-tools.refresh-directory.authored@2",
             ),
             ("view", "fs.write#source-tools.refresh-directory.authored"),
-            ("view", "fs.metadata#source-tools.refresh-directory.file"),
             (
                 "view",
-                "fs.symlink_metadata#source-tools.refresh-directory.file@2",
+                "fs.hard_link#source-tools.refresh-directory.file,fs.metadata#source-tools.refresh-directory.file",
             ),
             (
                 "view",
-                "fs.hard_link#source-tools.refresh-directory.file,fs.copy#source-tools.refresh-directory.file",
+                "fs.hard_link#source-tools.refresh-directory.file,fs.symlink_metadata#source-tools.refresh-directory.file@2",
+            ),
+            (
+                "view",
+                "fs.hard_link#source-tools.refresh-directory.file,fs.hard_link#source-tools.refresh-directory.file@2,fs.copy#source-tools.refresh-directory.file",
             ),
             ("view", "fs.create_dir#source-tools.refresh.boundary"),
             // Laid out over one an earlier tool left.
+            ("again", "fs.read_dir#source-view.mirror.beyond"),
             ("again", "fs.remove_file#source-view.mirror.remove"),
             // What a tool did in it, brought back.
             ("reconcile", "fs.remove_file#source-tools.reconcile.removed"),
@@ -656,7 +659,7 @@ mod tests {
             ),
             (
                 "reconcile",
-                "fs.metadata#source-tools.reconcile-directory.file",
+                "fs.hard_link#source-tools.reconcile-directory.file,fs.metadata#source-tools.reconcile-directory.file",
             ),
             (
                 "reconcile",
