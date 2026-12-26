@@ -39,6 +39,7 @@ use crate::coverage_report::{
     BranchAlternativeMeta, BranchMeta, CoverageManifest, DecisionMeta, PointMeta,
 };
 use crate::go_instrumenter::{GoProbe, GoProbeTarget, stable_obligation_id};
+use crate::php_reading::{Reading, unended};
 
 /// Why a file carries no obligations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,6 +321,8 @@ struct Condition<'b, 'arena> {
 
 struct Collector<'s> {
     file: &'s str,
+    reading: &'s Reading<'s>,
+    /// What the parser was given, which every place here is one of.
     source: &'s [u8],
     /// Where each line begins.
     lines: Vec<usize>,
@@ -339,6 +342,8 @@ struct Collector<'s> {
     edits: Vec<Edit>,
     /// Where each `//` and `#` comment begins.
     comments: Vec<usize>,
+    /// Each `yield` and `print` that ends before the parser had it end.
+    unended: Vec<(usize, usize)>,
     /// The `?>`s that a `;` has to go before, since something else does.
     ended: BTreeSet<usize>,
     functions: Vec<Function>,
@@ -398,7 +403,9 @@ fn first_of<'b, 'arena>(statements: &'b [Statement<'arena>]) -> Option<&'b State
         .find(|statement| !matches!(statement, Statement::Noop(_)))
 }
 
-pub(crate) fn unparenthesized<'b, 'arena>(mut expression: &'b Expression<'arena>) -> &'b Expression<'arena> {
+pub(crate) fn unparenthesized<'b, 'arena>(
+    mut expression: &'b Expression<'arena>,
+) -> &'b Expression<'arena> {
     while let Expression::Parenthesized(inner) = expression {
         expression = inner.expression;
     }
@@ -565,13 +572,14 @@ fn calls(function: &Expression, name: &[u8]) -> bool {
 }
 
 impl<'s> Collector<'s> {
-    fn new(file: &'s str, source: &'s [u8], branches_measured: bool) -> Self {
+    fn new(file: &'s str, reading: &'s Reading<'s>, branches_measured: bool) -> Self {
         let lines = std::iter::once(0)
-            .chain(memchr::memchr_iter(b'\n', source).map(|at| at + 1))
+            .chain(memchr::memchr_iter(b'\n', reading.source).map(|at| at + 1))
             .collect();
         Self {
             file,
-            source,
+            reading,
+            source: &reading.text,
             lines,
             branches_measured,
             points: Vec::new(),
@@ -586,6 +594,7 @@ impl<'s> Collector<'s> {
             taken_by_ranges: 0,
             edits: Vec::new(),
             comments: Vec::new(),
+            unended: Vec::new(),
             ended: BTreeSet::new(),
             functions: Vec::new(),
             statements: HashMap::new(),
@@ -597,13 +606,14 @@ impl<'s> Collector<'s> {
 
     /// Line and column, both from one, the column in bytes.
     fn position(&self, at: usize) -> (usize, usize) {
+        let at = self.reading.place(at);
         let line = self.lines.partition_point(|start| *start <= at);
         (line, at - self.lines[line - 1] + 1)
     }
 
     /// The first line of what is written there.
-    fn text(&self, (start, end): (usize, usize)) -> String {
-        let written = &self.source[start..end];
+    fn text(&self, at: (usize, usize)) -> String {
+        let written = self.reading.written(at);
         let line = written.split(|byte| *byte == b'\n').next();
         String::from_utf8_lossy(line.unwrap_or_default())
             .trim()
@@ -611,6 +621,7 @@ impl<'s> Collector<'s> {
     }
 
     fn id(&self, kind: &str, (start, end): (usize, usize)) -> String {
+        let (start, end) = (self.reading.place(start), self.reading.place(end));
         stable_obligation_id("php", self.file, kind, start, end)
     }
 
@@ -647,6 +658,7 @@ impl<'s> Collector<'s> {
 
     fn probe(&mut self, target: GoProbeTarget, at: usize) -> u64 {
         let id = self.probes.len() as u64 + 1;
+        let at = self.reading.place(at);
         self.probes.insert(id, GoProbe { id, target, at });
         id
     }
@@ -665,8 +677,9 @@ impl<'s> Collector<'s> {
             }),
         };
         self.proves(number, target(id.clone()), at.0);
+        let place = |at| self.reading.place(at);
         self.point_spans
-            .push((id.clone(), kind.clone(), at.0, at.1));
+            .push((id.clone(), kind.clone(), place(at.0), place(at.1)));
         self.points.push(PointMeta {
             id,
             kind,
@@ -1650,6 +1663,7 @@ impl<'s> Collector<'s> {
         function: usize,
         tasks: &mut Vec<Task<'b, 'arena>>,
     ) {
+        self.unended.extend(unended(expression));
         match expression {
             Expression::Parenthesized(node) => tasks.push(Task {
                 node: Node::Expression(node.expression),
@@ -2134,8 +2148,8 @@ impl<'s> Collector<'s> {
         let written = conditions
             .iter()
             .map(|condition| {
-                let (start, end) = range(condition.expression);
-                String::from_utf8_lossy(&self.source[start..end]).into_owned()
+                let written = self.reading.written(range(condition.expression));
+                String::from_utf8_lossy(written).into_owned()
             })
             .collect();
         self.decisions.push(DecisionMeta {
@@ -2303,14 +2317,22 @@ fn build_php_obligations_for(
     source: &[u8],
     branches_measured: bool,
 ) -> Result<PhpFileObligations, PhpRefusal> {
+    obligations_of(file, &Reading::of(source), branches_measured)
+}
+
+fn obligations_of(
+    file: &str,
+    reading: &Reading,
+    branches_measured: bool,
+) -> Result<PhpFileObligations, PhpRefusal> {
     let arena = bumpalo::Bump::new();
-    let program = parse(&arena, file, source);
-    let mut collector = Collector::new(file, source, branches_measured);
+    let program = parse(&arena, file, &reading.text);
+    let mut collector = Collector::new(file, reading, branches_measured);
     if let Some(error) = program.errors.first() {
-        let at = range(error);
-        let (line, column) = collector.position(at.0.min(source.len()));
-        let start = collector.lines[line - 1];
-        let mut written = collector.text((start, source.len()));
+        let end = reading.text.len();
+        let start = range(error).0.min(end);
+        let (line, column) = collector.position(start);
+        let mut written = collector.text((start + 1 - column, end));
         if written.chars().count() > 120 {
             written = written.chars().take(117).collect::<String>() + "...";
         }
@@ -2335,15 +2357,34 @@ fn build_php_obligations_for(
         writes: 0,
     });
     collector.read(program.statements.as_slice(), 0);
+    if !collector.unended.is_empty() {
+        let reading = reading.closed(&collector.unended);
+        return obligations_of(file, &reading, branches_measured);
+    }
     if let Some(at) = collector.short_tag {
         return Err(PhpRefusal::ShortTags {
             line: collector.position(at).0,
         });
     }
     let header = collector.header(program.statements.as_slice());
+    let header = header.map(|header| Header {
+        at: reading.place(header.at),
+        ..header
+    });
     let mut edits = collector.edits;
     edits.retain(|edit| !edit.pieces.is_empty());
+    // What goes where a parenthesis is goes before it.
+    edits.extend(reading.parentheses().map(|(at, parenthesis)| Edit {
+        at,
+        side: Side::Before,
+        other: i64::MAX,
+        order: 0,
+        pieces: vec![text(parenthesis)],
+    }));
     edits.sort_by_key(Edit::key);
+    edits
+        .iter_mut()
+        .for_each(|edit| edit.at = reading.place(edit.at));
     // In the order they are written: what a statement holds was read before
     // the branch it is.
     collector
@@ -3487,6 +3528,54 @@ $x = !($a or $b);
         assert_eq!((or.line, or.column), (27, 6));
         assert_eq!(or.conditions, ["$a", "$b"]);
         assert!(manifest.limitations.is_empty());
+    }
+
+    /// What `yield` and `print` are given ends before an `and`, an `or` or a
+    /// `xor`, also where the parser reads on: the operator is the whole
+    /// expression's. Parentheses say so in the copy, and every place is still
+    /// the file's own.
+    #[test]
+    fn a_yield_and_a_print_end_before_a_low_operator() {
+        copied(
+            false,
+            &[
+                (
+                    "<?php yield $a and f();",
+                    "<?php R; S::$h[1]=1;(yield $a) and f();",
+                ),
+                (
+                    "<?php $x = yield $k => $a xor $b or $c;",
+                    "<?php R; S::$h[1]=1;$x = (yield $k => $a) xor $b or $c;",
+                ),
+                (
+                    "<?php yield from $a or f(); print $a && $b;",
+                    "<?php R; S::$h[1]=1;(yield from $a) or f(); S::$h[2]=1;print $a && $b;",
+                ),
+                (
+                    "<?php print yield $a and $b;",
+                    "<?php R; S::$h[1]=1;(print (yield $a)) and $b;",
+                ),
+                (
+                    "<?php f((yield $a and $b), yield);",
+                    "<?php R; S::$h[1]=1;f(((yield $a) and $b), yield);",
+                ),
+            ],
+        );
+        let source = "<?php\nif ($c && print $a or $b) { f(); }";
+        let read = read(source);
+        let [decision] = read.manifest.decisions.as_slice() else {
+            panic!("{:?}", read.manifest.decisions);
+        };
+        assert_eq!(decision.conditions, ["$c", "print $a", "$b"]);
+        assert_eq!(decision.source, "$c && print $a or $b");
+        let last = read.manifest.points.last().unwrap();
+        assert_eq!(
+            (last.line, last.column, last.source.as_str()),
+            (2, 29, "f();")
+        );
+        let copy = read.render(source.as_bytes(), "R;", 0, 0);
+        let copy = String::from_utf8(copy).unwrap();
+        assert!(copy.contains("&& (((print $a)"), "{copy}");
     }
 
     /// A function has its name where it has one, and points come in the
