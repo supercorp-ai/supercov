@@ -27,6 +27,7 @@ use crate::php_mutants::Mutated;
 use crate::php_project::PhpFiles;
 use crate::php_workspace::Purpose;
 use crate::strong_driver::{MUTANT_HIT_LIMIT, STOPPED_AT, StrongPass};
+use crate::workspace::canonicalize_simplified;
 
 /// The turns of loops a test may take beyond 20 times what it takes without
 /// a mutant.
@@ -135,9 +136,9 @@ pub fn run_strong_php(request: &StrongPass, diagnostics: &mut dyn Write) -> Resu
     let results = &request.strong.results;
     // fault-site: php-strong.results
     let results = fs::open_with(&options, results).map_err(failed(results))?;
+    let asked = &request.root;
     // fault-site: php-strong.root
-    let root =
-        crate::workspace::canonicalize_simplified(&request.root).map_err(failed(&request.root))?;
+    let root = canonicalize_simplified(asked).map_err(failed(asked))?;
     let files = crate::php_run::files_of_a_pass(&root, &request.command)?;
     let jobs = jobs(|name| std::env::var(name).ok());
     let planned = plan.tests.iter().filter_map(|test| test.duration_ms);
