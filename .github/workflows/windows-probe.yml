@@ -1,7 +1,7 @@
 name: Windows probe
 
-# Throwaway probe on a scratch branch: Supercov started from inside a Gradle
-# task and a Maven goal, on the project that task belongs to.
+# Throwaway probe on a scratch branch: Supercov built from this branch, started
+# from inside a Gradle task on Windows.
 on:
   workflow_dispatch:
     inputs:
@@ -21,53 +21,34 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest]
     defaults:
       run:
         shell: bash
-    env:
-      VERSION: 5.2.13
     steps:
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
         with:
-          distribution: temurin
-          java-version: |
-            21
-            17
-      - name: Supercov from npm, and whether npm serves the release's bytes
-        run: |
-          mkdir -p "$RUNNER_TEMP/sc" && cd "$RUNNER_TEMP/sc"
-          npm init -y > /dev/null
-          npm install --no-audit --no-fund "supercov@$VERSION"
-          binary=$(ls node_modules/@supercov/cli-*/bin/supercov*)
-          binary="$PWD/$binary"
-          [ "$RUNNER_OS" = Windows ] && binary=$(cygpath -m "$binary")
-          echo "BINARY=$binary" >> "$GITHUB_ENV"
-          "$binary" --version
-          for platform in darwin-arm64 linux-x64-gnu win32-x64; do
-            curl -q -sSfL --retry 5 -o gh.tgz "https://github.com/supercorp-ai/supercov/releases/download/v$VERSION/supercov-cli-$platform-$VERSION.tgz"
-            curl -q -sSfL --retry 5 -o npm.tgz "https://registry.npmjs.org/@supercov/cli-$platform/-/cli-$platform-$VERSION.tgz"
-            if cmp gh.tgz npm.tgz; then echo "SAME BYTES $platform"; else echo "DIFFERENT $platform"; fi
-          done
-          tar -tzf npm.tgz
+          shared-key: ci
+          save-if: false
+      - run: time cargo build --locked -p supercov
+      - run: time cargo test --locked -p supercov-engine --lib -- a_lock_gradle_holds_is_not_copied
       - name: Gradle, several modules
         if: ${{ !cancelled() }}
         run: |
-          export JAVA_HOME="$JAVA_HOME_17_X64"; [ -n "$JAVA_HOME" ] || export JAVA_HOME="$JAVA_HOME_17_arm64"
-          export PATH="$JAVA_HOME/bin:$PATH"
+          export JAVA_HOME="$JAVA_HOME_17_X64" PATH="$JAVA_HOME_17_X64/bin:$PATH"
+          BINARY=$(cygpath -m "$PWD/target/debug/supercov.exe")
           cd "$RUNNER_TEMP"
           git -c core.autocrlf=false clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet.git
           cd kotlinpoet
-          gradlew=./gradlew
-          [ "$RUNNER_OS" = Windows ] && gradlew=gradlew.bat
           cat >> build.gradle.kts <<KTS
 
           abstract class Nested @javax.inject.Inject constructor(private val exec: org.gradle.process.ExecOperations) : DefaultTask() {
             @TaskAction
             fun run() {
-              println("OUTER ENVIRONMENT " + System.getenv().keys.sorted().joinToString(" "))
               val result = exec.exec {
-                commandLine("$BINARY", "--", "$gradlew", ":kotlinpoet:test", ":interop:javapoet:test")
+                commandLine("$BINARY", "--", "gradlew.bat", ":kotlinpoet:test", ":interop:javapoet:test")
                 isIgnoreExitValue = true
               }
               println("NESTED EXIT " + result.exitValue)
@@ -75,30 +56,11 @@ jobs:
           }
           tasks.register<Nested>("nested")
           KTS
-          echo "::group::first, before the project was ever built"
-          time ./gradlew nested || echo "FAILED $?"
-          echo "::endgroup::"
-          ls -la .gradle || true
-          echo "::group::a second time"
-          time ./gradlew nested || echo "FAILED $?"
-          echo "::endgroup::"
-          echo "::group::with the copy of the last run gone, after a build of the project"
-          ./gradlew -q :kotlinpoet:compileKotlin || true
-          rm -rf .supercov/workspaces
-          time ./gradlew nested || echo "FAILED $?"
-          echo "::endgroup::"
-          "$BINARY" runs || true
+          for round in first second; do
+            echo "::group::$round"
+            time ./gradlew nested || echo "FAILED $?"
+            echo "::endgroup::"
+          done
           "$BINARY" runs latest || true
-      - name: Maven, one module
-        if: ${{ !cancelled() }}
-        run: |
-          export JAVA_HOME="$JAVA_HOME_21_X64"; [ -n "$JAVA_HOME" ] || export JAVA_HOME="$JAVA_HOME_21_arm64"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          mvn --version
-          cd "$RUNNER_TEMP"
-          git -c core.autocrlf=false clone -q --depth 1 --branch rel/commons-csv-1.12.0 https://github.com/apache/commons-csv.git
-          cd commons-csv
-          time mvn -B -q org.codehaus.mojo:exec-maven-plugin:3.5.0:exec "-Dexec.executable=$BINARY" "-Dexec.args=-- mvn test -Drat.skip" || echo "FAILED $?"
-          "$BINARY" runs latest || true
-          time "$BINARY" -- mvn -B -q test -Drat.skip || echo "FAILED $?"
+          "$BINARY" -- gradlew.bat :kotlinpoet:test :interop:javapoet:test > /dev/null 2>&1; echo "PLAIN EXIT $?"
           "$BINARY" runs latest || true
