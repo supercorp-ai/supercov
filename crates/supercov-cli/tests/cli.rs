@@ -22405,6 +22405,39 @@ fn a_javascript_run_that_cannot_walk_its_inputs_says_so() {
     }
 }
 
+/// Git is asked about the checkout beside a run's other work. A run that ends
+/// before it needs the answer has waited for it: git would still be at work in
+/// the project, and could have the index locked for the next command.
+#[cfg(unix)]
+#[test]
+fn a_run_that_ends_early_leaves_no_git_at_work() {
+    let project = Project::cart("no-git-left");
+    let slow = Project::empty("slow-git");
+    slow.write_script(
+        "git",
+        r#"#!/bin/sh
+PATH="$REAL_PATH" git "$@"
+code=$?
+if [ "$1" = status ]; then sleep 1; : > "$GIT_ENDED"; fi
+exit $code
+"#,
+    );
+    let path = std::env::var("PATH").unwrap();
+    let ended = slow.root.join("ended");
+    let ran = project.supercov_with(
+        &["--", "node", "--test"],
+        &[
+            ("PATH", &format!("{}:{path}", slow.root.display())),
+            ("REAL_PATH", &path),
+            ("GIT_ENDED", ended.to_str().unwrap()),
+            ("SUPERCOV_TEST_FAULT", "fs.read_dir#integrity.walk-files"),
+        ],
+    );
+    let left = !ended.is_file();
+    assert_eq!(ran.code(), 1, "{}", ran.stderr());
+    assert!(!left, "git was still at work: {}", ran.stderr());
+}
+
 /// Asked to keep its work, a Python run copies its work directory beside
 /// the store for diagnosis. Each step of that copy failing -- the directory
 /// made, listed, one below it, an entry's type, a file copied -- ends the run

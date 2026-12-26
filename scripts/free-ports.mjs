@@ -1,13 +1,15 @@
 // Ports free right now, for gates that start servers on a port they name.
 //
-// Drawn at random from 20000-32767, below every system's ephemeral range
-// (Linux's starts at 32768, macOS's and Windows' at 49152), and each one
-// bound before it is given. A port the system picked (listening on port 0)
-// was handed out again to whatever asked next in the gap before the gate's
-// server bound it: wrangler's own servers, Chrome's driver, an outgoing
-// connection; the gate then failed with EADDRINUSE or a server that never
-// answered. Nothing is handed a port from below that range unless it names
-// one, and one a leftover server holds fails its bind and is drawn again.
+// Drawn at random from 20000-27999, below every system's ephemeral range
+// (Linux's starts at 32768, macOS's and Windows' at 49152) and below the
+// ports Supercov draws for itself (28000-32767, `free_port` in
+// rust_worker.rs), and each one bound before it is given. A port the system
+// picked (listening on port 0) was handed out again to whatever asked next
+// in the gap before the gate's server bound it: wrangler's own servers,
+// Chrome's driver, an outgoing connection; the gate then failed with
+// EADDRINUSE or a server that never answered. Nothing is handed a port from
+// below the ephemeral range unless it names one, and one a leftover server
+// holds fails its bind and is drawn again.
 //
 // And each one claimed until this process exits: a file of its number in
 // the temporary directory's `supercov-ports`, holding this process's id, as
@@ -20,7 +22,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const FIRST = 20000;
-const COUNT = 12768;
+const COUNT = 8000;
 
 const held = (port) =>
   new Promise((settle) => {
