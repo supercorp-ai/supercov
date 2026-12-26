@@ -26,8 +26,9 @@ for file in both:
     text = open(file, "rb").read() if a or b else b""
     for entry in list(b):
         kind, start, end = entry.split()
-        shorter = f"{kind} {start} {int(end) - (2 if text[:int(end)].endswith(b'?>\r\n') else 1)}"
-        if text[: int(end)].endswith((b"?>\n", b"?>\r\n")) and a[shorter]:
+        before = text[: int(end)]
+        shorter = f"{kind} {start} {len(before.rstrip(bytes([13, 10])))}"
+        if before.endswith((b"?>\n", b"?>\r\n")) and a[shorter]:
             same = min(a[shorter], b[entry])
             line_breaks += same
             a[shorter] -= same
