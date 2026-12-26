@@ -1840,15 +1840,16 @@ fn instrument_workspace(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     strong: Option<&StrongWorkspace>,
 ) -> Result<InstrumentedWorkspace, String> {
-    let project = prepare_jvm_project(workspace, command, roots)?;
-    instrument_prepared(
-        workspace,
-        evidence_directory,
-        command,
-        exact_attribution,
-        project,
-        strong,
-    )
+    prepare_jvm_project(workspace, command, roots).and_then(|project| {
+        instrument_prepared(
+            workspace,
+            evidence_directory,
+            command,
+            exact_attribution,
+            project,
+            strong,
+        )
+    })
 }
 
 /// [`instrument_workspace`] of a project already prepared.
@@ -6739,6 +6740,29 @@ mod tests {
         assert!(error.contains("before any test reported"), "{error}");
         assert_eq!(said.matches("the build failed at").count(), 1, "{said}");
         assert!(!said.contains("does not compile with"), "{said}");
+
+        // A compiler that names one more file each time is not asked for
+        // ever.
+        for number in 0..STRONG_STARTS {
+            write(
+                &root.join(format!("src/main/java/app/N{number}.java")),
+                &format!("package app;\nclass N{number} {{ int n() {{ return 1; }} }}\n"),
+            )
+            .unwrap();
+        }
+        let command = "for f in $(find src/main/java -name '*.java' | grep -v upercov); do if grep -q upercov $f; then echo \"[ERROR] $PWD/$f:[2,5] no such symbol\"; exit 1; fi; done; exit 1";
+        let mut diagnostics = Vec::new();
+        run_direct_jvm(
+            &jvm_request(&root, &["sh", "-c", command]),
+            &mut diagnostics,
+        )
+        .unwrap_err();
+        let said = String::from_utf8_lossy(&diagnostics);
+        assert_eq!(
+            said.matches("the build failed at").count(),
+            STRONG_STARTS - 1,
+            "{said}"
+        );
         fs::remove_file(&prepared).ok();
         fs::remove_dir_all(&root).ok();
     }
