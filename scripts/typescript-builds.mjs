@@ -1,8 +1,7 @@
 // A command that builds its TypeScript with `tsc` before its tests, or checks
 // it with `tsc --noEmit`, prints and ends as it does without Supercov, and the
-// build it makes is measured. With real releases of TypeScript, the oldest of
-// which keep all of their code on one object; the repository's own is 7, whose
-// `tsc` is no program of Node's.
+// build it makes is measured. With real releases of TypeScript: the oldest keep
+// all of their code on one object, and from 7 on `tsc` starts a native program.
 //
 // Before this:
 //   - a type error in a file Supercov measures went unseen, and the tests ran
@@ -25,7 +24,7 @@ const repository = resolve(import.meta.dirname, '..');
 const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`);
 const temporary = mkdtempSync(resolve(tmpdir(), 'supercov-typescript-builds-'));
 const project = resolve(temporary, 'project');
-const VERSIONS = ['4.7.4', '5.4.5', '5.9.3', '6.0.3'];
+const VERSIONS = ['4.7.4', '5.4.5', '5.9.3', '6.0.3', '7.1.2'];
 
 const write = (file, text) => {
   mkdirSync(dirname(resolve(project, file)), { recursive: true });
@@ -196,7 +195,8 @@ try {
     // A check's notes are kept for the next run's, apart from the project's.
     clean();
     run([[tsc, '-p', 'tsconfig.types.json']], true);
-    assert.ok(existsSync(resolve(project, '.supercov/cache/typescript/workspace/tsconfig.types.tsbuildinfo')), `${version}: a check's notes`);
+    const kept = version.startsWith('7') ? 'types/project' : 'workspace';
+    assert.ok(existsSync(resolve(project, `.supercov/cache/typescript/${kept}/tsconfig.types.tsbuildinfo`)), `${version}: a check's notes`);
     assert.ok(!existsSync(resolve(project, 'tsconfig.types.tsbuildinfo')), `${version}: a check's notes in the project`);
     // They are from before what was written while that run went, whenever it
     // wrote them: the next one looks at it.
