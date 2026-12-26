@@ -26,6 +26,7 @@ Supported interpreters: CPython 3.9 and newer.
 from __future__ import annotations
 
 import atexit
+import builtins
 import contextvars
 import _thread
 import itertools
@@ -36,6 +37,23 @@ import time
 import zlib
 import operator as _operator
 import math as _math
+
+
+def _own(module):
+    """`module` as it is now, in a module of Supercov's."""
+    own = type(module)(module.__name__)
+    own.__dict__.update(module.__dict__)
+    return own
+
+
+# A test puts a stand-in for what the code it tests calls -- `os.getpid`,
+# `time.time`, `open` -- or takes it away, and its phase ends with that still
+# in place. This module calls each as it was when the interpreter started: its
+# functions find their built-in ones by `__builtins__` here.
+__builtins__ = dict(vars(builtins))
+os, mmap, time, zlib = map(_own, (os, mmap, time, zlib))
+os.path = _own(os.path)
+_getrefcount = sys.getrefcount
 
 PLAN_VERSION = 1
 EVIDENCE_VERSION = 1
@@ -1205,10 +1223,12 @@ class Runtime:
         if os.path.exists(path):
             return
         partial = f"{path}.{os.getpid()}.{self.output_token}.partial"
-        import json
+        # Encoded whole, in C: `json.dump` goes piece by piece, in Python.
+        from json.encoder import JSONEncoder
 
+        layout = JSONEncoder(separators=(",", ":")).encode(self.index.layout())
         with open(partial, "w", encoding="utf-8") as stream:
-            json.dump(self.index.layout(), stream, separators=(",", ":"))
+            stream.write(layout)
         try:
             os.replace(partial, path)
         except OSError:
@@ -1313,7 +1333,7 @@ class Runtime:
 
     @staticmethod
     def _holders(items: list, index: int) -> int:
-        return sys.getrefcount(items[index])
+        return _getrefcount(items[index])
 
     def _reclaim(self) -> None:
         """Free every slot nothing but this list holds any more -- no
@@ -1548,6 +1568,20 @@ class Runtime:
                 )
         return _monitoring.DISABLE
 
+    def __reduce__(self):
+        # As a probe of a function that is pickled; see `pickled`.
+        import supercov_instrument
+
+        return supercov_instrument.pickled("value_probe")
+
+    def _reduce_variable(self, variable):
+        if variable is not self.hits_var:
+            # Refused, as without Supercov.
+            return variable.__reduce_ex__(2)
+        import supercov_instrument
+
+        return supercov_instrument.pickled("hits_get")
+
     def _install_probes(self) -> None:
         import supercov_probes
 
@@ -1651,6 +1685,11 @@ class Runtime:
                 self.limitation("python-unittest-adapter-unavailable", f"unittest adapter failed to install: {error!r}")
 
         self.probing.after_import("unittest", install_unittest)
+
+        def install_pickling(module):
+            module.pickle(contextvars.ContextVar, self._reduce_variable)
+
+        self.probing.after_import("copyreg", install_pickling)
 
     def _stop_observing(self) -> None:
         # The detector's global event off and its callback withdrawn: nothing

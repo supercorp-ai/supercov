@@ -280,6 +280,160 @@ pub(crate) fn build_ignored(source: &str) -> bool {
     })
 }
 
+/// Where the package clause starts, and the package it names: only blank
+/// space and comments precede it in Go, so no parse is needed to find it.
+pub(crate) fn package_clause(source: &str) -> Option<(usize, &str)> {
+    let bytes = source.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &source[at..];
+        if rest.starts_with("//") {
+            at += rest.find('\n').map_or(rest.len(), |end| end + 1);
+        } else if rest.starts_with("/*") {
+            // An unterminated comment is not Go; there is no clause to find.
+            at += rest.find("*/").map_or(rest.len(), |end| end + 2);
+        } else if bytes[at].is_ascii_whitespace() {
+            at += 1;
+        } else {
+            return rest
+                .strip_prefix("package")
+                .and_then(|rest| rest.strip_prefix(|c: char| c.is_ascii_whitespace()))
+                .and_then(|rest| rest.split_whitespace().next())
+                // The instrumented text ends the clause with `;`, as the
+                // rewriter writes an import on the same line.
+                .map(|name| name.trim_end_matches(';'))
+                // `package (` names no package: it is not Go.
+                .filter(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+                .map(|name| (at, name));
+        }
+    }
+    None
+}
+
+/// The systems and processors the end of a file's name can stand for, those
+/// of the toolchain's `internal/syslist`.
+const SYSTEMS: &[&str] = &[
+    "aix",
+    "android",
+    "darwin",
+    "dragonfly",
+    "freebsd",
+    "hurd",
+    "illumos",
+    "ios",
+    "js",
+    "linux",
+    "nacl",
+    "netbsd",
+    "openbsd",
+    "plan9",
+    "solaris",
+    "wasip1",
+    "windows",
+    "zos",
+];
+const PROCESSORS: &[&str] = &[
+    "386",
+    "amd64",
+    "amd64p32",
+    "arm",
+    "arm64",
+    "arm64be",
+    "armbe",
+    "loong64",
+    "mips",
+    "mips64",
+    "mips64le",
+    "mips64p32",
+    "mips64p32le",
+    "mipsle",
+    "ppc",
+    "ppc64",
+    "ppc64le",
+    "riscv",
+    "riscv64",
+    "s390",
+    "s390x",
+    "sparc",
+    "sparc64",
+    "wasm",
+];
+
+/// What must hold for the toolchain to take a file into a build, as a
+/// `//go:build` line says it; nothing for a file that is in every build. A
+/// line above the package clause can say so, and a name that ends in a system
+/// or a processor: `poll_linux_test.go`.
+///
+/// Whether it holds is the build's to say: a generated file repeats it.
+pub(crate) fn build_constraint(relative: &str, source: &str) -> Option<String> {
+    let parts = name_constraint(relative)
+        .into_iter()
+        .chain(header_constraint(source))
+        .map(|part| format!("({part})"))
+        .collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join(" && "))
+}
+
+/// The toolchain's `goodOSArchFile`: what comes before the first `_` is the
+/// file's own, and a `_test` at the end is not looked at.
+fn name_constraint(relative: &str) -> Option<String> {
+    let name = &relative[relative.rfind('/').map_or(0, |slash| slash + 1)..];
+    let name = &name[..name.find('.').unwrap_or(name.len())];
+    let words = name.split('_').skip(1).collect::<Vec<_>>();
+    match words.strip_suffix(&["test"]).unwrap_or(&words) {
+        [.., system, processor] if SYSTEMS.contains(system) && PROCESSORS.contains(processor) => {
+            Some(format!("{system} && {processor}"))
+        }
+        [.., word] if SYSTEMS.contains(word) || PROCESSORS.contains(word) => {
+            Some((*word).to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// The toolchain's `shouldBuild`: a `//go:build` line, or else every
+/// `// +build` line a blank line follows, above all other comments.
+fn header_constraint(source: &str) -> Option<String> {
+    let header = &source[..package_clause(source)?.0];
+    let mut older = Vec::new();
+    let mut settled = 0;
+    let (mut line_comments_alone, mut within_a_block) = (true, false);
+    for line in header.lines().map(str::trim) {
+        if within_a_block {
+            within_a_block = !line.contains("*/");
+        } else if let Some(comment) = line.strip_prefix("//") {
+            let said = |comment: &'_ str, word: &str| {
+                comment
+                    .strip_prefix(word)
+                    .filter(|rest| rest.starts_with(char::is_whitespace))
+                    .map(|rest| rest.trim().to_owned())
+            };
+            if let Some(expression) = said(comment, "go:build") {
+                return Some(expression);
+            }
+            older.extend(said(comment.trim_start(), "+build"));
+        } else if !line.is_empty() {
+            line_comments_alone = false;
+            within_a_block = !line.contains("*/");
+        } else if line_comments_alone {
+            settled = older.len();
+        }
+    }
+    older.truncate(settled);
+    // Spaces separate alternatives, commas join terms, and lines each other.
+    let older = older
+        .iter()
+        .map(|options| {
+            let options = options
+                .split_whitespace()
+                .map(|option| option.replace(',', " && "))
+                .collect::<Vec<_>>();
+            format!("({})", options.join(" || "))
+        })
+        .collect::<Vec<_>>();
+    (!older.is_empty()).then(|| older.join(" && "))
+}
+
 /// Every `.go` file under a directory the toolchain ignores.
 fn ignored_by_the_toolchain(
     root: &Path,
@@ -1070,6 +1224,78 @@ mod tests {
         assert!(!build_ignored(
             "// +build ignore,linux darwin\n\npackage p\n"
         ));
+    }
+
+    /// What the build decides a file by is said again as it would read it:
+    /// the end of its name, and the lines above its package clause.
+    #[test]
+    fn a_file_s_constraint_is_the_one_the_toolchain_builds_it_by() {
+        let plain = "package p\n";
+        for (relative, constraint) in [
+            ("p.go", None),
+            ("p_test.go", None),
+            ("a/poll_linux.go", Some("(linux)")),
+            ("a/poll_linux_test.go", Some("(linux)")),
+            ("poll_arm64_test.go", Some("(arm64)")),
+            ("poll_windows_amd64_test.go", Some("(windows && amd64)")),
+            // Two words are a system and a processor in that order only.
+            ("poll_amd64_windows.go", Some("(windows)")),
+            ("poll_fast_amd64.go", Some("(amd64)")),
+            ("poll_linux_fast.go", None),
+            // What comes before the first `_` names the file.
+            ("linux.go", None),
+            ("linux_test.go", None),
+            ("windows_amd64.go", Some("(amd64)")),
+            // The first dot ends the name.
+            ("poll.linux_test.go", None),
+            ("poll_linux.pb.go", Some("(linux)")),
+        ] {
+            assert_eq!(
+                build_constraint(relative, plain).as_deref(),
+                constraint,
+                "{relative}"
+            );
+        }
+        for (header, constraint) in [
+            ("", None),
+            ("// Copyright.\n\n", None),
+            ("//go:build a && b\n\n", Some("(a && b)")),
+            ("// Copyright.\n//go:build a || b\n", Some("(a || b)")),
+            ("/* Copyright. */\n//go:build a\n\n", Some("(a)")),
+            ("/*\n//go:build a\n*/\n\n", None),
+            ("/*\nCopyright.\n*/\n//go:build a\n\n", Some("(a)")),
+            ("//go:builder a\n\n", None),
+            // The older spelling: spaces are alternatives, commas and lines
+            // join, and a blank line comes before the package clause.
+            ("// +build a\n\n", Some("((a))")),
+            ("//+build a,!b c\n\n", Some("((a && !b || c))")),
+            ("// +build a\n// +build b\n\n", Some("((a) && (b))")),
+            ("// +build a\n", None),
+            ("// +build a\n\n// +build b\n", Some("((a))")),
+            ("// +builds a\n\n", None),
+            // It is not looked for below a comment of the other kind.
+            ("/* Copyright. */\n\n// +build a\n\n", None),
+            ("// +build a\n\n/* Copyright. */\n\n", Some("((a))")),
+            // Where both are there, the newer one is the one that counts.
+            ("//go:build a\n// +build b\n\n", Some("(a)")),
+            ("// +build b\n//go:build a\n\n", Some("(a)")),
+        ] {
+            assert_eq!(
+                build_constraint("p.go", &format!("{header}{plain}")).as_deref(),
+                constraint,
+                "{header}"
+            );
+        }
+        assert_eq!(
+            build_constraint("p_linux.go", "//go:build a || b\n\npackage p\n").as_deref(),
+            Some("(linux) && (a || b)")
+        );
+        // Text below the clause is text, and a file with none is no Go file.
+        assert_eq!(
+            build_constraint("p.go", "package p\n\n//go:build a\n"),
+            None
+        );
+        assert_eq!(build_constraint("p.go", "//go:build a\n"), None);
     }
 
     /// Generics need Go 1.18: a module that declares less, or a file built

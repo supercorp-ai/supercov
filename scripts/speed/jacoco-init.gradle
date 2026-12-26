@@ -1,0 +1,9 @@
+// JaCoCo for every JVM project of a Gradle build, as its users turn it on,
+// with the CSV report that languages.mjs reads.
+allprojects { project ->
+  project.plugins.withId('java') {
+    // `apply plugin:` in an init script applies to Gradle itself.
+    project.pluginManager.apply('jacoco')
+    project.tasks.withType(JacocoReport).configureEach { reports { csv.required = true } }
+  }
+}

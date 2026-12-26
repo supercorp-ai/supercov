@@ -872,7 +872,7 @@ pub(crate) fn coverage_request(
                     "Usage: supercov runs <run-id> test <id|name-fragment>",
                 ));
             }
-            request.selector = Some(options.positional.join(" ").to_lowercase());
+            request.selector = Some(options.positional.join(" "));
         }
         // `minimize`, the last of the commands the hierarchy lets through.
         _ => {

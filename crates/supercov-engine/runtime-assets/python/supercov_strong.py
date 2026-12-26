@@ -36,11 +36,27 @@ Stdlib only, CPython 3.9 or newer, POSIX (the driver forks).
 
 from __future__ import annotations
 
+import _thread
 import ast
+import builtins
 import json
 import os
 import sys
 import time
+
+
+def _own(module):
+    """`module` as it is now, in a module of Supercov's."""
+    own = type(module)(module.__name__)
+    own.__dict__.update(module.__dict__)
+    return own
+
+
+# As in supercov_runtime: what a test puts a stand-in for is not what this
+# module calls, which notes a mutant's timeout and a test's outcome meanwhile.
+__builtins__ = dict(vars(builtins))
+json, os, time = map(_own, (json, os, time))
+os.path = _own(os.path)
 
 SCHEMATA_ENV = "SUPERCOV_PYTHON_SCHEMATA"
 PLAN_ENV = "SUPERCOV_STRONG_PLAN"
@@ -555,14 +571,12 @@ class _Schemata:
             self.failed[relative] = failed
         code = compile(tree, filename, "exec", dont_inherit=True)
         try:
-            import tempfile
-
             os.makedirs(self.cache, exist_ok=True)
-            descriptor, temporary = tempfile.mkstemp(dir=self.cache, suffix=".tmp")
-            with os.fdopen(descriptor, "wb") as stream:
+            temporary = f"{cached}.{os.getpid()}-{_thread.get_ident()}.tmp"
+            with open(temporary, "wb") as stream:
                 marshal.dump((key, failed, code), stream)
             os.replace(temporary, cached)
-        except OSError:
+        except Exception:  # noqa: BLE001 - it is compiled again next time
             pass
         return code
 
@@ -587,6 +601,9 @@ class _Loader:
     def exec_module(self, module) -> None:
         filename = module.__spec__.origin
         code = self._schemata.compile(self._inner.get_data(filename), filename, self._relative)
+        # `exec` gives a module the built-in functions of the code that calls
+        # it, and this module has its own.
+        module.__dict__.setdefault("__builtins__", vars(builtins))
         exec(code, module.__dict__)
 
 

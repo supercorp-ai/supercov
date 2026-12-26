@@ -1,0 +1,1 @@
+- Python: a measured function that is sent to another process by value, as `cloudpickle` and with it joblib, Ray, Dask and PySpark do, can be pickled as it can without Supercov. It failed with "cannot pickle '_contextvars.ContextVar' object".
