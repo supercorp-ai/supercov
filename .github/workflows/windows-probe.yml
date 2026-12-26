@@ -9,15 +9,8 @@ name: Windows probe
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - packaging/jvm/**
-      # A release changes nothing in it but the version.
-      - "!packaging/jvm/maven-plugin/pom.xml"
-      - scripts/jvm-release.mjs
-      - scripts/jvm-plugins-proof.mjs
-      - scripts/publish-jvm-plugins.mjs
-      - .github/workflows/jvm-plugins.yml
+  push:
+    branches: [claude/jvm-plugin-probe]
 
 permissions:
   contents: read
@@ -25,7 +18,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: jvm-plugins-${{ github.run_id }}
+  group: jvm-plugins-${{ github.ref }}
   cancel-in-progress: true
 
 # A cache whose download stalls is given up after three minutes a segment, and
