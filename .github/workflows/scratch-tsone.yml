@@ -1,0 +1,153 @@
+name: scratch TypeScript one program, proof and timing
+on:
+  push:
+    branches: [scratch/tsone]
+concurrency: { group: scratch-tsone, cancel-in-progress: true }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, fetch-depth: 3 }
+      - run: git checkout -q $(git rev-parse HEAD~1)
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: scratch-measure }
+      - run: git log --oneline -2; npm run -s sync:rust-assets; cargo build --locked --profile measure --bin supercov; mkdir out; cp target/measure/supercov out/one
+      - uses: actions/upload-artifact@v4
+        with: { name: bin-one, path: out, retention-days: 3 }
+  same:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: { typescript: ["5.0.4", "5.4.5", "5.6.3", "5.7.3", "5.9.3", "6.0.3"] }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-one, path: bin }
+      - run: |
+          chmod +x bin/*
+          git clone -q --depth 1 --branch v10.4.15 https://github.com/nestjs/nest $RUNNER_TEMP/nest
+          cd $RUNNER_TEMP/nest && npm ci --no-audit --no-fund --silent
+          npm install --no-save --no-audit --no-fund --silent --legacy-peer-deps typescript@${{ matrix.typescript }} ts-jest@29.4.16 jest@29.7.0
+          npx tsc --version
+          cp -R node_modules/ts-node node_modules/tsnplain; cp -R node_modules/ts-jest node_modules/tsjplain
+          find packages -name '*.ts' -not -name '*.d.ts' -not -path '*/node_modules/*' | sort | awk 'NR % 3 == 0' > $RUNNER_TEMP/files
+          wc -l $RUNNER_TEMP/files
+      - env: { NODE_OPTIONS: "--no-experimental-strip-types --max-old-space-size=6000" }
+        run: |
+          status=0; n=0; P=$GITHUB_WORKSPACE/st; R=$RUNNER_TEMP; cd $R/nest
+          same() { # <tool> <node|host|jest> <options>
+            n=$((n + 1))
+            node $P/one.cjs $1 $2 "$3" $R/files $R/plain-$n > $R/log-plain-$n 2>&1 &
+            $GITHUB_WORKSPACE/bin/one -- node $P/one.cjs $1 $2 "$3" $R/files $R/one-$n > $R/log-one-$n 2>&1
+            $GITHUB_WORKSPACE/bin/one -- node $P/one.cjs $(echo $1 | sed 's/ts-node/tsnplain/;s/ts-jest/tsjplain/') $2 "$3" $R/files $R/today-$n > $R/log-today-$n 2>&1
+            wait
+            for how in plain one today; do grep ' files, ' $R/log-$how-$n || tail -c 1500 $R/log-$how-$n; done
+            python3 $P/same.py $R/plain-$n $R/one-$n $R/today-$n $R/one-$n.copies || status=1
+          }
+          same ts-node node '{}'
+          same ts-node node '{"strict": true, "noUncheckedIndexedAccess": true, "exactOptionalPropertyTypes": true, "noUnusedLocals": true}'
+          same ts-node node '{"strict": true, "module": "nodenext", "moduleResolution": "nodenext"}'
+          same ts-node host '{"strict": true}'
+          same ts-jest jest '{}'
+          same ts-jest jest '{"strict": true, "exactOptionalPropertyTypes": true, "noUnusedLocals": true, "importHelpers": true, "target": "es5"}'
+          exit $status
+  nest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: { actions: read, contents: read }
+    strategy:
+      fail-fast: false
+      matrix: { typescript: ["", "5.9.3"] }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: supercov, path: bin, run-id: 51944233916, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-both, path: bin, run-id: 51958114797, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-one, path: bin }
+      - run: |
+          chmod +x bin/*; ls -l bin
+          git clone -q --depth 1 --branch v10.4.15 https://github.com/nestjs/nest $RUNNER_TEMP/nest
+          cd $RUNNER_TEMP/nest && npm ci --no-audit --no-fund --silent
+          if [ -n "${{ matrix.typescript }}" ]; then npm install --no-save --no-audit --no-fund --silent typescript@${{ matrix.typescript }}; fi
+          npx tsc --version
+      - env: { NODE_OPTIONS: "--no-experimental-strip-types", SUPERCOV_PHASE_TIMING: "1" }
+        run: |
+          T='npx mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts --reporter dot'
+          N=$RUNNER_TEMP/nest; B=$GITHUB_WORKSPACE/bin
+          python3 st/rounds.py 6 "plain=$N==$T" "nyc=$N==${T/mocha/nyc --reporter=text mocha}" "before=$N==$B/supercov -- $T" "both=$N==$B/both -- $T" "one=$N==$B/one -- $T"
+  jest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: { actions: read, contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: class-validator, repo: typestack/class-validator, ref: v0.14.1, install: "npm ci --no-audit --no-fund --silent" }
+          - { name: ts-pattern, repo: gvergnaud/ts-pattern, ref: v5.6.0, install: "npm ci --no-audit --no-fund --silent" }
+          - { name: swagger, repo: nestjs/swagger, ref: 8.1.0, install: "npm ci --no-audit --no-fund --silent --legacy-peer-deps" }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: supercov, path: bin, run-id: 51944233916, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-one, path: bin }
+      - run: |
+          chmod +x bin/*
+          git clone -q --depth 1 --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }} $RUNNER_TEMP/p 2>/dev/null
+          cd $RUNNER_TEMP/p && ${{ matrix.install }} || true
+      - env: { SUPERCOV_PHASE_TIMING: "1" }
+        run: |
+          P=$RUNNER_TEMP/p; B=$GITHUB_WORKSPACE/bin; T='npx jest --no-cache'
+          python3 st/rounds.py 7 "plain=$P==$T" "coverage=$P==$T --coverage --coverageReporters=text" "before=$P==$B/supercov -- $T" "one=$P==$B/one -- $T"
+  real:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions: { actions: read, contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: unified, repo: unifiedjs/unified, ref: 11.0.5, install: "npm install --no-audit --no-fund --silent", test: "npm test" }
+          - { name: mdast-util-from-markdown, repo: syntax-tree/mdast-util-from-markdown, ref: 2.0.2, install: "npm install --no-audit --no-fund --silent", test: "npm test" }
+          - { name: micromark, repo: micromark/micromark, ref: main, install: "npm install --no-audit --no-fund --silent", test: "npm test" }
+          - { name: yargs, repo: yargs/yargs, ref: v17.7.2, install: "npm install --no-audit --no-fund --silent --ignore-scripts", test: "npm run compile && npx mocha --enable-source-maps ./test/*.cjs --require ./test/before.cjs --timeout=24000 --check-leaks" }
+          - { name: graphql, repo: graphql/graphql-js, ref: v16.9.0, install: "npm ci --no-audit --no-fund --silent", test: "npm run check && npm run testonly" }
+          - { name: ajv, repo: ajv-validator/ajv, ref: v8.17.1, install: "git submodule update --init -q; npm install --no-audit --no-fund --silent --ignore-scripts; npm run build --silent; npm run json-tests --silent", test: "npm run test-spec" }
+          - { name: inversify, repo: inversify/InversifyJS, ref: 6.0.2, install: "npm install --no-audit --no-fund --silent --ignore-scripts", test: "npx tsc -p src/tsconfig.json --noEmit false && npx mocha --require ts-node/register --require reflect-metadata/Reflect test/*.test.ts test/**/*.test.ts" }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: supercov, path: bin, run-id: 51944233916, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-one, path: bin }
+      - run: |
+          chmod +x bin/*
+          git clone -q --depth 1 --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }} $RUNNER_TEMP/p 2>/dev/null
+          cd $RUNNER_TEMP/p && (${{ matrix.install }}) || true
+          node -p "JSON.stringify(require('./package.json').scripts, null, 1)" | head -40; ls node_modules/typescript/package.json && node -p "require('typescript/package.json').version"; git status --short | head
+      - run: python3 st/real.py $RUNNER_TEMP/p 3 '${{ matrix.test }}' before=$PWD/bin/supercov one=$PWD/bin/one
