@@ -43,7 +43,7 @@ while (at < raw.length) {
     for (const kind of ['runtime', 'browser']) {
       for (const snapshot of record[kind] ?? []) {
         for (const [key, value] of Object.entries(snapshot)) {
-          if (key === 'eventColumns' || key === 'eventRuns') {
+          if (key === 'eventColumns' || key === 'eventRuns' || key === 'log') {
             for (const [column, data] of Object.entries(value)) add(`${kind}.${key}.${column}`, size(data), Array.isArray(data) ? data.length : 1);
           } else {
             add(`${kind}.${key}`, size(value), Array.isArray(value) ? value.length : 1);

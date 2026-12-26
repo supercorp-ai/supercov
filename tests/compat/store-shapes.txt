@@ -460,7 +460,7 @@ type GitIntegrity, written and read = closed {
 
 type InlineAttempt, read = closed {
   scope: ExecutionScope
-  log?: ServerLog
+  log?: ProbeLog
   blocks?: [ServerBlock]
 }
 
@@ -636,6 +636,14 @@ type PointSite, read = {
   source: string
   name?: string | null
   covered: boolean
+}
+
+type ProbeLog, read = closed {
+  modules: [(string, uint, uint, uint, uint)]
+  probes: [ServerProbe]
+  contexts: [LogContext]
+  marks: [(uint, uint, int)]
+  ids: [uint]
 }
 
 type ProbeTableIds, written and read = closed {
@@ -828,6 +836,7 @@ type RuntimeSnapshot, read = closed {
   events?: [RuntimeEvent]
   eventColumns?: EventColumns | null
   eventRuns?: EventRuns | null
+  log?: ProbeLog | null
   logicals?: [LogicalSnapshot]
   comparisons?: [ComparisonSnapshot]
   phaseId?: string | null
@@ -839,16 +848,8 @@ type ServerBlock, read = closed {
   rows: [(uint, int, [uint])]
 }
 
-type ServerLog, read = closed {
-  modules: [(string, uint, uint, uint, uint)]
-  probes: [ServerProbe]
-  contexts: [LogContext]
-  marks: [(uint, uint, int)]
-  ids: [uint]
-}
-
 type ServerLogLine, read = closed {
-  log: ServerLog
+  log: ProbeLog
 }
 
 type ServerProbe, read = closed {

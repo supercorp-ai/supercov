@@ -243,10 +243,9 @@ function observe(runner, runtime, write) {
     }
     // What ran since the last test or setup ended, outside any test.
     function flushSetup(name) {
-        // Its events as columns, as Vitest's are written (vitest.mjs).
-        const snapshot = runtime.coverageSnapshotColumns(true);
+        const snapshot = runtime.runtimeSnapshot();
         runtime.resetCoverage();
-        if (!snapshot.hits.length && !(snapshot.eventRuns ?? snapshot).decisions.length)
+        if (!snapshot.log.ids.length)
             return;
         setups += 1;
         const id = { runner: "mocha", name, role: "setup", registrationOrdinal: setups };
@@ -257,7 +256,7 @@ function observe(runner, runtime, write) {
         active = undefined;
         if (!current)
             return;
-        record(current.id, current.status, current.scope, runtime.coverageSnapshotColumns(true), current.test.duration);
+        record(current.id, current.status, current.scope, runtime.runtimeSnapshot(), current.test.duration);
         runtime.resetCoverage();
         runtime.activateCoverageScope();
     }

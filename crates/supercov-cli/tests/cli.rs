@@ -27818,11 +27818,11 @@ fn a_summary_whose_unclassified_source_cannot_be_read_is_refused() {
     );
 }
 
-/// A worker's empty event table is still a test that ran. Its neighbour's
-/// hit must stay with that neighbour when both records enter the report.
+/// A worker's empty log is still a test that ran. Its neighbour's hit must
+/// stay with that neighbour when both records enter the report.
 #[test]
-fn an_empty_event_table_counts_its_test_without_claiming_a_hit() {
-    let project = Project::cart("empty-event-table");
+fn an_empty_log_counts_its_test_without_claiming_a_hit() {
+    let project = Project::cart("empty-log");
     project.write(
         "test/empty.test.js",
         r#"import test from "node:test";
@@ -27832,8 +27832,8 @@ import path from "node:path";
 test("writes a worker record", () => {
   const directory = path.join(process.env.SUPERCOV_SERVER_EVIDENCE_ROOT, process.env.SUPERCOV_RUN_ID);
   fs.mkdirSync(directory, { recursive: true });
-  const eventRuns = { phases: [], data: [], decisions: [], logicals: [] };
-  const record = { test: "empty worker", testId: "vitest:empty", status: "passed", runtime: [{ hits: [], eventRuns }] };
+  const log = { modules: [], probes: [], contexts: [], marks: [], ids: [] };
+  const record = { test: "empty worker", testId: "vitest:empty", status: "passed", runtime: [{ log }] };
   fs.writeFileSync(path.join(directory, "empty.mcdc.jsonl"), JSON.stringify(record) + "\n");
 });
 "#,

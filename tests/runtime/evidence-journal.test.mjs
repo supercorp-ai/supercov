@@ -145,14 +145,20 @@ test('what a test reached is in its own line of the journal, however much that i
       ids: Array.from({ length: count }, (_, i) => (i * 7) % 1e6),
     },
   });
+  // A runner that reads its own process's snapshot has it there (Vitest).
+  const snapshot = (count) => [{ log: log(count).log, comparisons: [{ id: 'site "ids":[]', outcomes: ['lt'] }] }];
   const expected = [
     { test: 'before', server: [] }, { test: 'small', server: log(2) }, { test: 'large', server: log(16384) },
     { server: log(33001) }, { test: 'exact', server: log(32768) }, { test: 'after', server: log(16383) },
+    { test: 'of a snapshot "ids":[]', runtime: snapshot(16384), browser: [], server: [] },
+    { test: 'of a small one', runtime: snapshot(3), server: [] }, { test: 'of none', runtime: [], server: [] },
   ];
+  const given = structuredClone(expected);
   for (const result of expected) appendEvidenceRecord(directory, 'node_test', result);
   // One journal: the size kept for it is what the lines took.
   assert.equal(fs.readdirSync(directory).length, 1);
   assert.deepEqual(records(directory), expected);
+  assert.deepEqual(expected, given, 'a record is as it was given');
 });
 
 test('a test with thousands of assertions says the same in its result and its journal', async t => {

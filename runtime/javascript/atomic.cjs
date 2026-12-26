@@ -198,8 +198,14 @@ function appendEvidenceRecord(directory, prefix, payload) {
     // V8's longest string. It is one line of the journal still, which ends
     // once the last of it is written.
     const piece = 16384;
-    if (payload.server?.log?.ids.length >= piece) {
-        const { server: { scope, log: { ids, ...tables } }, ...rest } = payload;
+    const log = payload.server?.log ?? payload.runtime?.[0]?.log;
+    if (log?.ids.length >= piece) {
+        const { ids } = log;
+        // A text that says the same has its quotes escaped.
+        const numbers = '"ids":[]';
+        log.ids = [];
+        const [before, after] = JSON.stringify(payload).split(numbers);
+        log.ids = ids;
         makeDirectory(directory);
         const descriptor = openSync(journal.path, "a", fileMode());
         const write = text => {
@@ -207,10 +213,10 @@ function appendEvidenceRecord(directory, prefix, payload) {
             journal.size += Buffer.byteLength(text);
         };
         try {
-            write(JSON.stringify({ ...rest, server: { scope, log: { ...tables, ids: [] } } }).slice(0, -"]}}}".length));
+            write(before + numbers.slice(0, -1));
             for (let at = 0; at < ids.length; at += piece)
                 write((at ? "," : "") + ids.slice(at, at + piece).join(","));
-            write("]}}}\n");
+            write(`]${after}\n`);
             fsyncSync(descriptor);
         }
         finally {

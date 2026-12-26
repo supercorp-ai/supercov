@@ -65,8 +65,8 @@ function writeEvidence(payload) {
 // there at the next test's start, or at the file's end, is that work.
 const fileWork = new Map();
 function writeFileWork(file, testFile, title) {
-    const snapshot = runtime.coverageSnapshotColumns(true);
-    if (!snapshot.hits.length && !(snapshot.eventRuns ?? snapshot).decisions.length)
+    const snapshot = runtime.runtimeSnapshot();
+    if (!snapshot.log.ids.length)
         return;
     const nth = (fileWork.get(file.id) ?? 0) + 1;
     fileWork.set(file.id, nth);
@@ -119,9 +119,8 @@ beforeEach((context) => {
         .join("/");
     if (!emittedSetupFiles.has(testFile)) {
         emittedSetupFiles.add(testFile);
-        // The snapshot as its evidence carries it, its events as columns.
-        const setupSnapshot = runtime.coverageSnapshotColumns(true);
-        if (setupSnapshot.hits.length || (setupSnapshot.eventRuns ?? setupSnapshot).decisions.length) {
+        const setupSnapshot = runtime.runtimeSnapshot();
+        if (setupSnapshot.log.ids.length) {
             writeEvidence({
                 testId: `vitest:${task.file.id}:setup`,
                 test: `${testFile} > module setup`,
@@ -191,10 +190,7 @@ afterEach((context) => {
             tags: testTags(task.tags, [...titlePath(task)]),
         }),
         ...(scope ? { phases: runtime.takeNodeAssertionPhases(scope) } : {}),
-        // Its events as columns, as Playwright's are written: a test's first
-        // hits written as objects repeated every key and phase for each, and
-        // serializing them was most of what a test's teardown cost.
-        runtime: [runtime.coverageSnapshotColumns(true)],
+        runtime: [runtime.runtimeSnapshot()],
         browser: [],
         server: [],
     };

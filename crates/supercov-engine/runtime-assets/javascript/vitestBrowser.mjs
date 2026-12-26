@@ -8,7 +8,7 @@
 // write a file -- it hands to node over Vitest's browser command channel, so
 // that contract has one implementation.
 import { afterEach, beforeEach } from "vitest";
-import { coverageSnapshot, activateCoverageScope, enableRuntimeSnapshotEvidence, resetCoverage, setActiveMutant, takeNodeAssertionPhases, } from "./runtime.mjs";
+import { coverageSnapshot, activateCoverageScope, resetCoverage, setActiveMutant, takeNodeAssertionPhases, } from "./runtime.mjs";
 // Vitest exposes the command channel at "vitest/browser" from v4 and at
 // "@vitest/browser/context" before that. Both are tried so a project is not
 // forced onto one Vitest line to be measured.
@@ -42,7 +42,6 @@ function strongSelects(task) {
 const attempts = new Map();
 const activeScopes = new Map();
 const emittedSetupFiles = new Set();
-enableRuntimeSnapshotEvidence();
 function attemptStatus(state) {
     if (state === "pass")
         return "passed";
