@@ -102,7 +102,7 @@ impl Asked {
                     .find(|name| name.eq_ignore_ascii_case(&option))
                     .copied()
             };
-            if let Some(name) = named(&["noEmit", "listEmittedFiles", "pretty"]) {
+            if let Some(name) = named(&SWITCHES) {
                 asked.given.insert(name.into(), on.into());
             } else if let Some(name) = named(&PATHS) {
                 let path = rest.next().map(|path| normalized(&directory.join(path)));
@@ -134,6 +134,16 @@ impl Asked {
 /// The options that are paths, and say where the compiler has its notes.
 const PATHS: [&str; 3] = ["outDir", "rootDir", "tsBuildInfoFile"];
 
+/// Those that are on or off, of the ones read here.
+const SWITCHES: [&str; 6] = [
+    "noEmit",
+    "listEmittedFiles",
+    "pretty",
+    "isolatedModules",
+    "verbatimModuleSyntax",
+    "emitDecoratorMetadata",
+];
+
 /// A project the compiler goes by, in the copy.
 #[derive(Debug, PartialEq)]
 struct Project {
@@ -154,6 +164,14 @@ impl Project {
     /// Whether it puts out nothing but notes.
     fn checks(&self) -> bool {
         self.on("noEmit") == Some(true)
+    }
+
+    /// Whether the code of each file is the same without what the file
+    /// imports. It is for a compiler that sees one file at a time, but for
+    /// what decorators are told of imported types.
+    fn stands_alone(&self) -> bool {
+        let on = |option| self.on(option) == Some(true);
+        (on("isolatedModules") || on("verbatimModuleSyntax")) && !on("emitDecoratorMetadata")
     }
 }
 
@@ -543,7 +561,7 @@ fn run(
     let (printed, checked) = match &new {
         // Each has all it reads, and sees nothing of what the other writes.
         Some(made) => {
-            let (printed, checked) = both(|| compile.print(|_| true), check);
+            let (printed, checked) = both(|| compile.print(false, |_| true), check);
             (Some((printed, &**made)), checked)
         }
         None => (None, check()),
@@ -775,18 +793,24 @@ impl Compile<'_> {
         for local in inside.iter().filter(|local| !is_code(local)) {
             move_to(&view.join(local), &copy.join(local))?;
         }
-        let printed = printed.unwrap_or_else(|| {
-            // It lists the notes of each project it built, with its code.
-            let built = |project: &Project| {
-                let notes = project.notes.as_ref();
-                notes.is_none_or(|notes| written.contains(&view.join(notes)))
-            };
+        // It lists the notes of each project it built, with its code.
+        let built = |project: &Project| {
+            let notes = project.notes.as_ref();
+            notes.is_none_or(|notes| written.contains(&view.join(notes)))
+        };
+        let mut printed = printed.unwrap_or_else(|| {
             if code {
-                self.print(built)
+                self.print(false, built)
             } else {
                 BTreeSet::new()
             }
         });
+        // One that is in a project for being imported is missing where nothing
+        // was looked up.
+        let misses = |local: &PathBuf| is_code(local) && !printed.contains(local);
+        if self.projects.iter().any(Project::stands_alone) && inside.iter().any(misses) {
+            printed.extend(self.print(true, built));
+        }
         for local in printed.difference(&inside) {
             // The compiler wrote what had changed, and what else there was
             // is there still. The rest it would not have written.
@@ -832,9 +856,10 @@ impl Compile<'_> {
     }
 
     /// Compiles each project that is `built` once more, in the copy, for its
-    /// code. Returns the files that makes, by their path in the copy's
-    /// directory.
-    fn print(&self, built: impl Fn(&Project) -> bool) -> BTreeSet<PathBuf> {
+    /// code. What its files import is looked up where their code can depend on
+    /// it, or where `all` of it is to be. Returns the files that makes, by
+    /// their path in the copy's directory.
+    fn print(&self, all: bool, built: impl Fn(&Project) -> bool) -> BTreeSet<PathBuf> {
         // As many projects as the compiler builds at once.
         const AT_ONCE: usize = 4;
         // Nothing is checked, and nothing written that is the author's: no
@@ -854,27 +879,36 @@ impl Compile<'_> {
             "--listEmittedFiles",
             "true",
         ];
+        const NOTHING_IMPORTED: [&str; 6] =
+            ["--noResolve", "true", "--noLib", "true", "--types", ""];
         let copy = &self.place.copy;
+        let imported = |project: &Project| -> &[&str] {
+            if all || !project.stands_alone() {
+                &[]
+            } else {
+                &NOTHING_IMPORTED
+            }
+        };
         let compiles = if self.asked.builds {
             let builds = |it: &&Project| !it.checks() && built(it);
             let built = self.projects.iter().filter(builds);
-            let project = |file: &PathBuf| {
-                let file = copy.join(file).into_os_string();
-                [&["-p".into(), file], &*self.asked.code].concat()
+            let project = |project: &Project| {
+                let file = copy.join(project.file.as_ref()?).into_os_string();
+                let arguments = [&["-p".into(), file], &*self.asked.code].concat();
+                Some((arguments, imported(project)))
             };
-            built
-                .filter_map(|it| it.file.as_ref())
-                .map(project)
-                .collect()
+            built.filter_map(project).collect()
         } else {
-            vec![self.arguments.to_vec()]
+            let imported = self.projects.first().map(imported);
+            vec![(self.arguments.to_vec(), imported.unwrap_or_default())]
         };
         let directory = copy.join(&self.local);
-        let print = |arguments: &Vec<OsString>| {
+        let print = |(arguments, imported): &(Vec<OsString>, &[&str])| {
             let mut command = Command::new(self.compiler);
             command
                 .args(arguments)
                 .args(CODE_ALONE)
+                .args(*imported)
                 .current_dir(&directory)
                 .env("PWD", &directory);
             let said = command.launch_output();
@@ -1590,6 +1624,69 @@ mod tests {
             let timing = [("SUPERCOV_PHASE_TIMING", Some(asked))];
             assert_eq!(fixture.run_with("", &[], &timing, false).code, 0);
         }
+    }
+
+    #[test]
+    fn code_that_stands_alone_is_printed_without_what_it_imports() {
+        let fixture = build();
+        let whole = "workspace/p -p . CODE ALONE";
+        let alone = "workspace/p -p . CODE ALONE --noResolve true --noLib true --types ";
+        // `b.ts` is there for being imported by a file of the project.
+        let one = "put dist/a.js";
+        let two = r#"
+            put dist/a.js
+            case "$*" in *--noResolve*) ;; *) put dist/b.js;; esac"#;
+        let cases: [(&str, &str, &[&str], &[&str]); 7] = [
+            (one, r#""isolatedModules": true"#, &[], &[alone]),
+            (one, r#""verbatimModuleSyntax": true"#, &[], &[alone]),
+            (one, r#""isolatedModules": false"#, &[], &[whole]),
+            (
+                one,
+                r#""isolatedModules": true, "emitDecoratorMetadata": true"#,
+                &[],
+                &[whole],
+            ),
+            (
+                one,
+                r#""isolatedModules": true"#,
+                &["--isolatedModules", "false"],
+                &["workspace/p -p . --isolatedModules false CODE ALONE"],
+            ),
+            (two, r#""isolatedModules": true"#, &[], &[whole, alone]),
+            (two, r#""strict": true"#, &[], &[whole]),
+        ];
+        for (script, options, arguments, printed) in cases {
+            write(
+                &fixture.copy("tsconfig.json"),
+                &format!(r#"{{ "compilerOptions": {{ "outDir": "dist", {options} }} }}"#),
+            );
+            let ran = fixture.run(script, &[&["-p", "."], arguments].concat());
+            let mut started = ran.started;
+            started.retain(|line| line.starts_with("workspace"));
+            started.sort();
+            assert_eq!(started, printed, "{options}");
+            let b = (script == two).then_some("probes author");
+            assert_eq!(fixture.read("dist/a.js").as_deref(), Some("probes author"));
+            assert_eq!(fixture.read("dist/b.js").as_deref(), b, "{options}");
+            fs::remove_dir_all(fixture.copy("dist")).unwrap();
+        }
+        // Each project of a build by its own options.
+        for (project, options) in [("lib", r#""isolatedModules": true"#), ("app", "")] {
+            write(
+                &fixture.copy(&format!("{project}/tsconfig.json")),
+                &format!(r#"{{ "compilerOptions": {{ {options} }} }}"#),
+            );
+        }
+        let script = "put app/a.js; put app/tsconfig.tsbuildinfo; put lib/tsconfig.tsbuildinfo";
+        let mut started = fixture.run(script, &["-b", "app", "lib"]).started;
+        started.sort();
+        assert_eq!(
+            started[1..],
+            [
+                "workspace/p -p workspace/p/app/tsconfig.json CODE ALONE",
+                "workspace/p -p workspace/p/lib/tsconfig.json CODE ALONE --noResolve true --noLib true --types ",
+            ]
+        );
     }
 
     #[test]
