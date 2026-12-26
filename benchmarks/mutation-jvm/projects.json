@@ -95,5 +95,28 @@
     "jdk": "21",
     "pit": false,
     "shards": 1
+  },
+  "javapoet": {
+    "repository": "https://github.com/palantir/javapoet.git",
+    "tag": "0.5.0",
+    "build": "gradle",
+    "module": "javapoet",
+    "flags": "-Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_21_X64",
+    "targets": "com.palantir.javapoet.*",
+    "junit5": true,
+    "jdk": "21",
+    "shards": 3
+  },
+  "jcommander": {
+    "repository": "https://github.com/cbeust/jcommander.git",
+    "tag": "3.0",
+    "build": "gradle",
+    "flags": "",
+    "targets": "com.beust.jcommander.*",
+    "junit5": false,
+    "testng": true,
+    "jdk": "17",
+    "pitJvmArgs": "--add-exports java.base/sun.reflect.annotation=ALL-UNNAMED",
+    "shards": 2
   }
 }

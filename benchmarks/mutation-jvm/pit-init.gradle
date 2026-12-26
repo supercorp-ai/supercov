@@ -19,9 +19,11 @@ allprojects { project ->
             // shard's class names leave without a test: every test of the
             // project, as Maven's plugin does.
             if (System.getenv("PIT_TESTS")) { targetTests = System.getenv("PIT_TESTS").split(",") as List }
-            if (System.getenv("PIT_TESTNG") == "1") { testPlugin = "testng" }
             failWhenNoMutations = false
-            jvmArgs = ["-Xmx1g"]
+            jvmArgs = ["-Xmx1g"] + (System.getenv("PIT_JVM_ARGS") ?: "").tokenize(" ")
+        }
+        if (System.getenv("PIT_TESTNG") == "1") {
+            project.dependencies.add("pitest", "org.pitest:pitest-testng-plugin:1.0.0")
         }
     }
 }
