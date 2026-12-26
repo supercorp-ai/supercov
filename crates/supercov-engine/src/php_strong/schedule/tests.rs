@@ -1,0 +1,472 @@
+use super::*;
+
+/// What a test does, given what ran in its process before it.
+struct Run<'r> {
+    test: usize,
+    mutant: Option<usize>,
+    before: &'r [usize],
+    /// How many processes run tests at the time.
+    beside: usize,
+    cold: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Does {
+    Passes,
+    Fails,
+    Loops,
+    TakesTooLong,
+    Ends,
+}
+use Does::*;
+
+/// A suite whose tests do what a function says, run by a `Round`.
+struct Suite<F> {
+    round: Round,
+    workers: usize,
+    does: F,
+    /// Every job that ran: its mutant and the tests it ran.
+    jobs: Vec<(Option<usize>, Vec<usize>, bool)>,
+    /// The jobs whose process is lost, by how many jobs there were before.
+    lost: Vec<usize>,
+    strict: bool,
+}
+
+fn limits(workers: usize) -> Limits {
+    Limits {
+        workers,
+        turns: 1000,
+        seconds: 60,
+    }
+}
+
+/// Tests of the classes given, each expected to take a millisecond.
+fn listed(classes: &[u32]) -> Vec<Listed> {
+    let listed = classes.iter().map(|class| Listed {
+        class: *class,
+        expected: 1.0,
+    });
+    listed.collect()
+}
+
+fn wanted(mutant: usize, candidates: &[usize]) -> Wanted {
+    Wanted {
+        mutant,
+        own_file: false,
+        before_tests: false,
+        candidates: candidates.to_vec(),
+    }
+}
+
+impl<F: Fn(Run) -> Does> Suite<F> {
+    fn of(classes: &[u32], mutants: Vec<Wanted>, workers: usize, does: F) -> Self {
+        Self {
+            round: Round::new(listed(classes), mutants, limits(workers)),
+            workers,
+            does,
+            jobs: Vec::new(),
+            lost: Vec::new(),
+            strict: true,
+        }
+    }
+
+    fn answer(&self, job: &Job, beside: usize) -> Answer {
+        let mut answer = Answer {
+            outcome: Outcome::Passed,
+            why: String::new(),
+            ran: Vec::new(),
+            failed: Vec::new(),
+            needs: Vec::new(),
+            strict: self.strict,
+            classes: BTreeMap::from([("Vendor".to_owned(), true)]),
+            memory: 300 << 20,
+            ms: 1,
+            cold: job.cold,
+        };
+        let mut before = Vec::new();
+        for test in self.round.lists.tests(job.list) {
+            let does = (self.does)(Run {
+                test: *test,
+                mutant: job.mutant,
+                before: &before,
+                beside,
+                cold: job.cold,
+            });
+            answer.ran.push(Some(*test));
+            before.push(*test);
+            answer.needs.push(Needs {
+                time: 1000 * (*test as u64 + 1),
+                before: 10,
+                turns: 7,
+            });
+            let ended = match does {
+                Passes => None,
+                Fails if job.baseline => {
+                    answer.failed.push(*test);
+                    None
+                }
+                Fails => Some((Outcome::Failed, "")),
+                Loops => Some((Outcome::Timeout, LOOPS)),
+                TakesTooLong => Some((Outcome::Timeout, "it took too long")),
+                Ends => Some((Outcome::Died, "it ended")),
+            };
+            if let Some((outcome, why)) = ended {
+                answer.outcome = outcome;
+                answer.why = why.to_owned();
+                break;
+            }
+            if job.until == Some(*test) {
+                break;
+            }
+        }
+        answer
+    }
+
+    /// Runs all there is to do, and gives what each mutant was found to be.
+    fn run(&mut self) -> BTreeMap<usize, Finding> {
+        let mut found = Vec::new();
+        let mut running = VecDeque::new();
+        loop {
+            match self.round.next() {
+                Next::Do(id, job) => {
+                    running.push_back((id, job));
+                    if running.len() < self.workers {
+                        continue;
+                    }
+                }
+                Next::Know(known) => {
+                    found.extend(known);
+                    continue;
+                }
+                Next::Wait => assert!(!running.is_empty(), "nothing runs to wait for"),
+                Next::Done if running.is_empty() => break,
+                Next::Done => {}
+            }
+            let beside = running.len();
+            let (id, job) = running.pop_front().unwrap();
+            let answer = self.answer(&job, beside);
+            let ran = answer.ran.iter().flatten().copied().collect();
+            let number = self.jobs.len();
+            self.jobs.push((job.mutant, ran, job.cold));
+            found.extend(if self.lost.contains(&number) {
+                self.round.lost(id)
+            } else {
+                self.round.done(id, answer)
+            });
+        }
+        let all = found.len();
+        let found = found.into_iter().map(|each| (each.mutant, each.finding));
+        let found = found.collect::<BTreeMap<_, _>>();
+        assert_eq!(all, found.len(), "one finding for each mutant");
+        found
+    }
+
+    fn jobs_of(&self, mutant: Option<usize>) -> Vec<Vec<usize>> {
+        let jobs = self.jobs.iter().filter(|(theirs, ..)| *theirs == mutant);
+        jobs.map(|(_, ran, _)| ran.clone()).collect()
+    }
+}
+
+fn killed(by: usize) -> Finding {
+    Finding::Killed {
+        by: Some(by),
+        why: String::new(),
+    }
+}
+
+fn nothing(why: &str) -> Finding {
+    Finding::Nothing {
+        why: why.to_owned(),
+    }
+}
+
+/// Quick tests first, up to the first that fails, and nothing more is run
+/// for a kill in an order that is known to pass.
+#[test]
+fn a_mutant_is_killed_by_the_first_test_that_fails() {
+    for workers in [1, 4] {
+        let mutants = vec![wanted(10, &[0, 1, 2]), wanted(11, &[1, 2]), wanted(12, &[])];
+        let mut suite = Suite::of(&[0, 0, 1], mutants, workers, |run| {
+            match (run.mutant, run.test) {
+                (Some(10), 1 | 2) => Fails,
+                _ => Passes,
+            }
+        });
+        let found = suite.run();
+        assert_eq!(found[&10], killed(1));
+        assert_eq!(found[&11], Finding::Survived);
+        assert_eq!(
+            found[&12],
+            nothing("its tests fail without a mutant as well")
+        );
+        assert_eq!(suite.jobs_of(Some(10)), [[0, 1]]);
+        assert_eq!(suite.jobs_of(Some(11)), [[1, 2]]);
+        assert!(suite.round.has_begun() && suite.round.strict);
+        assert_eq!(suite.round.turns(1), 7);
+        assert_eq!(suite.round.classes["Vendor"], true);
+        // Shares hold whole classes: class 0's two tests are one.
+        let shares = suite.jobs_of(None);
+        let expected: &[Vec<usize>] = if workers == 1 {
+            &[vec![0, 1, 2]]
+        } else {
+            &[vec![0, 1], vec![2]]
+        };
+        assert_eq!(shares, expected);
+    }
+}
+
+/// A mutant with a file of its own goes first, before anybody has loaded
+/// that file, and then those that take longest.
+#[test]
+fn the_order_of_mutants() {
+    let mut mutants = vec![wanted(0, &[0]), wanted(1, &[1, 2]), wanted(2, &[0])];
+    mutants[2].own_file = true;
+    let mut suite = Suite::of(&[0, 0, 0], mutants, 1, |_| Passes);
+    suite.run();
+    let order = suite.jobs.iter().filter_map(|(mutant, ..)| *mutant);
+    assert_eq!(order.collect::<Vec<_>>(), [2, 1, 0]);
+    // The memory and the time a mutant gets come from what its tests need.
+    let job = suite.round.mutated(0, None, false);
+    assert_eq!((job.seconds, job.memory), (11, 600 << 20));
+}
+
+/// Tests are taken by how long they take, in steps, and those of a class
+/// stay together.
+#[test]
+fn the_order_of_tests() {
+    let mut round = Round::new(listed(&[0, 1, 0, 1, 2]), Vec::new(), limits(1));
+    for (test, ms) in [(0, 900), (1, 1), (2, 40), (3, 3), (4, 1)] {
+        let needs = Needs {
+            time: ms * 1000,
+            ..Needs::default()
+        };
+        round.needs.insert(test, needs);
+    }
+    assert_eq!(
+        [0, 1, 2, 3, 4].map(|test| round.step(test)),
+        [5, 0, 3, 1, 0]
+    );
+    assert_eq!(round.together(vec![1, 4, 3, 2, 0]), [1, 3, 4, 2, 0]);
+    assert_eq!(round.next(), Next::Done);
+}
+
+/// A loop that has no turns left did that for the mutant. A test that took
+/// too long, or whose process ended, may have done so without it.
+#[test]
+fn what_is_no_failure() {
+    let mutants = (0..4).map(|mutant| wanted(mutant, &[1])).collect();
+    let mut suite = Suite::of(&[0, 0], mutants, 1, |run| match run.mutant {
+        Some(0) => Loops,
+        Some(1) => TakesTooLong,
+        Some(2) => Ends,
+        _ => Passes,
+    });
+    let found = suite.run();
+    let timeout = |why: &str| Finding::Timeout {
+        why: why.to_owned(),
+    };
+    assert_eq!(found[&0], timeout(LOOPS));
+    assert_eq!(found[&1], timeout("it took too long"));
+    let ended = Finding::Killed {
+        by: Some(1),
+        why: "it ended".to_owned(),
+    };
+    assert_eq!(found[&2], ended);
+    assert_eq!(found[&3], Finding::Survived);
+}
+
+/// A failure in an order nobody has run without a mutant is looked at
+/// again: here the order alone makes the test fail.
+#[test]
+fn a_test_that_needs_the_one_before_it() {
+    // Test 1 needs test 0, which no mutant's code is run by.
+    let does = |run: Run| {
+        let needs = run.test == 1 && !run.before.contains(&0);
+        let broken = run.mutant == Some(1) && run.test == 1;
+        if needs || broken { Fails } else { Passes }
+    };
+    // Whether 0 is a test some mutant asks for or not, the class whole
+    // decides where a mutant's own list does not pass.
+    for more in [Vec::new(), vec![wanted(3, &[0])]] {
+        let mut mutants = vec![wanted(0, &[1, 2]), wanted(1, &[1, 2]), wanted(2, &[2])];
+        mutants.extend(more);
+        let mut suite = Suite::of(&[0, 0, 0], mutants, 1, does);
+        let found = suite.run();
+        assert_eq!(found[&0], Finding::Survived);
+        assert_eq!(found[&1], killed(1));
+        assert_eq!(found[&2], Finding::Survived);
+        assert_eq!(suite.jobs_of(Some(0)), [vec![1], vec![0, 1, 2]]);
+        assert_eq!(suite.jobs_of(Some(1)), [vec![1], vec![0, 1]]);
+    }
+}
+
+/// Tests that pass in no order but the suite's say nothing, and one that
+/// fails there is left out.
+#[test]
+fn a_class_that_does_not_pass_whole() {
+    // The tests of class 1 need test 0, of class 0.
+    let does = |run: Run| match run.test {
+        1 | 2 if !run.before.contains(&0) => Fails,
+        _ => Passes,
+    };
+    let mutants = vec![wanted(0, &[1]), wanted(1, &[0]), wanted(2, &[1])];
+    let mut suite = Suite::of(&[0, 1, 1], mutants, 1, does);
+    let found = suite.run();
+    let order = nothing("its tests pass only in the order of the whole suite");
+    assert_eq!(found[&0], order);
+    assert_eq!(found[&1], Finding::Survived);
+    assert_eq!(found[&2], order);
+
+    // Test 1 alone does: what is left of its class still judges.
+    let does = |run: Run| match (run.test, run.mutant) {
+        (1, _) if !run.before.contains(&0) => Fails,
+        (2, Some(0)) => Fails,
+        _ => Passes,
+    };
+    let mutants = vec![wanted(0, &[1, 2]), wanted(1, &[0])];
+    let mut suite = Suite::of(&[0, 1, 1], mutants, 1, does);
+    let found = suite.run();
+    assert_eq!(found[&0], killed(2));
+    assert_eq!(found[&1], Finding::Survived);
+}
+
+/// Where the order goes on breaking something else, it is given up.
+#[test]
+fn rounds_without_an_end() {
+    let classes = [vec![0], vec![1; 40]].concat();
+    // Each test of class 1 fails as the first of its process.
+    let does = |run: Run| {
+        let first = run.test > 0 && run.before.is_empty();
+        if first { Fails } else { Passes }
+    };
+    let mutants = vec![wanted(0, &[30, 31]), wanted(1, &[0])];
+    let mut suite = Suite::of(&classes, mutants, 1, does);
+    let found = suite.run();
+    let order = nothing("its tests pass only in the order of the whole suite");
+    assert_eq!(found[&0], order);
+    assert_eq!(suite.jobs_of(None).len(), 22);
+
+    // A process that ends before any test says nothing of which to leave out.
+    let mut suite = Suite::of(&[0, 1, 1], vec![wanted(0, &[1])], 1, |_| Passes);
+    let Next::Do(id, job) = suite.round.next() else {
+        panic!()
+    };
+    let answer = suite.answer(&job, 1);
+    suite.round.done(id, answer);
+    for expected in [Some(0), None, None] {
+        let Next::Do(id, job) = suite.round.next() else {
+            panic!()
+        };
+        assert_eq!(job.mutant, expected);
+        let ended = Answer {
+            outcome: Outcome::Died,
+            ran: Vec::new(),
+            needs: Vec::new(),
+            ..suite.answer(&job, 1)
+        };
+        let found = suite.round.done(id, ended);
+        assert_eq!(found.is_empty(), job.until.is_none() && !job.baseline);
+    }
+    assert_eq!(suite.round.next(), Next::Done);
+}
+
+/// Tests that fail while others run beside them have the machine to
+/// themselves, and so do the mutants.
+#[test]
+fn tests_that_disturb_each_other() {
+    let mutants = vec![wanted(0, &[0]), wanted(1, &[1]), wanted(2, &[2])];
+    let mut suite = Suite::of(&[0, 1, 2], mutants, 3, |run| {
+        let disturbed = run.test == 1 && run.beside > 1;
+        let broken = run.mutant == Some(run.test) && run.test == 2;
+        if disturbed || broken { Fails } else { Passes }
+    });
+    let found = suite.run();
+    assert!(suite.round.one_at_a_time);
+    assert_eq!(found[&1], Finding::Survived);
+    assert_eq!(found[&2], killed(2));
+
+    // One that fails alone as well is no candidate, and its class goes on.
+    let mutants = vec![wanted(0, &[0, 1]), wanted(1, &[1]), wanted(2, &[2])];
+    let mut suite = Suite::of(&[0, 0, 1], mutants, 3, |run| match run.test {
+        1 => Fails,
+        _ => Passes,
+    });
+    let found = suite.run();
+    assert!(!suite.round.one_at_a_time);
+    assert_eq!(found[&0], Finding::Survived);
+    let fail = nothing("its tests fail without a mutant as well");
+    assert_eq!(found[&1], fail);
+    assert_eq!(found[&2], Finding::Survived);
+}
+
+/// Where the command's exit code says a suite without failures failed, it
+/// says nothing of a mutant.
+#[test]
+fn a_suite_that_is_not_strict() {
+    let mut suite = Suite::of(&[0], vec![wanted(0, &[0])], 1, |_| Passes);
+    suite.strict = false;
+    suite.run();
+    assert!(!suite.round.strict);
+}
+
+/// Code that ran before the tests has run in a fork as well: a survivor is
+/// run again from the command's start.
+#[test]
+fn code_that_runs_before_the_tests() {
+    let mutants = vec![wanted(0, &[0, 1]), wanted(1, &[0, 1])];
+    let mutants = mutants.into_iter().map(|wanted| Wanted {
+        before_tests: true,
+        ..wanted
+    });
+    let mut suite = Suite::of(&[0, 0], mutants.collect(), 2, |run| {
+        match (run.mutant, run.cold, run.test) {
+            (Some(0), true, 1) => Fails,
+            _ => Passes,
+        }
+    });
+    let found = suite.run();
+    assert_eq!(found[&0], killed(1));
+    assert_eq!(found[&1], Finding::Survived);
+    // The kill was looked at from the command's start too.
+    let cold = suite.jobs.iter().filter(|(_, _, cold)| *cold);
+    assert_eq!(cold.count(), 3);
+}
+
+/// What a process was doing when it was lost is done again, once.
+#[test]
+fn a_process_that_is_lost() {
+    // Jobs: the share, the mutant, and here and there the control.
+    let run = |lost: &[usize]| {
+        let mut suite = Suite::of(&[0, 0], vec![wanted(0, &[1])], 1, |run| match run.mutant {
+            Some(_) => Fails,
+            None => Passes,
+        });
+        suite.lost = lost.to_vec();
+        let found = suite.run().remove(&0).unwrap();
+        (found, suite.jobs.len())
+    };
+    assert_eq!(run(&[]), (killed(1), 2));
+    assert_eq!(run(&[0]), (killed(1), 3));
+    assert_eq!(run(&[1]), (killed(1), 3));
+    let twice = nothing("the process that runs its tests ended twice");
+    assert_eq!(run(&[1, 2]), (twice, 3));
+    // A share lost twice is run by its classes, and then given up.
+    let fail = nothing("its tests fail without a mutant as well");
+    assert_eq!(run(&[0, 1]), (killed(1), 5));
+    assert_eq!(run(&[0, 1, 2, 3]), (fail, 4));
+
+    // A control and a settling that are lost say nothing.
+    let mut suite = Suite::of(
+        &[0, 0, 0],
+        vec![wanted(0, &[1, 2]), wanted(1, &[0])],
+        1,
+        |run| match run.mutant {
+            Some(0) if run.test == 2 => Fails,
+            _ => Passes,
+        },
+    );
+    suite.lost = vec![2, 3];
+    let found = suite.run();
+    let order = nothing("its tests pass only in the order of the whole suite");
+    assert_eq!(found[&0], order);
+}

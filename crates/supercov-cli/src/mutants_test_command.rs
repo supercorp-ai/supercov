@@ -350,8 +350,8 @@ Usage: supercov mutants [options] [-- <test command>]
 Mutation-tests the project: lists the mutants of every source the tests ran,
 as each language's established tool makes them (StrykerJS for JavaScript and
 TypeScript, cargo-mutants for Rust, PIT for Java and Kotlin, mutmut for
-Python; in preview, Gremlins for Go and mutant for Ruby), runs each against only the tests that run its
-code, and saves the verdicts (killed, survived, timeout) into the run.
+Python, Infection for PHP; in preview, Gremlins for Go and mutant for Ruby),
+runs each against only the tests that run its code, and saves the verdicts (killed, survived, timeout) into the run.
 It reads the latest run, and measures one first, with the latest run's test
 command or the one after --, when there is none, the checkout changed since,
 or it is a plain run (supercov -- <tests>), which does nothing for mutants
@@ -1868,7 +1868,7 @@ pub(crate) fn run_plan(
         .map(|plan| (plan, planned.file_wall_ms))
         .ok_or_else(|| {
             format!(
-                "run {} listed no mutants and measured no source to list them from: supercov mutants reads JavaScript, TypeScript, Python, Ruby, Go, Rust, Java and Kotlin",
+                "run {} listed no mutants and measured no source to list them from: supercov mutants reads JavaScript, TypeScript, Python, Ruby, Go, Rust, Java, Kotlin and PHP",
                 run.id
             )
         })
@@ -4727,7 +4727,7 @@ mod tests {
         use supercov_engine::strong_plan::{
             Candidate, CandidateReason, PlannedMutant, PlannedTest,
         };
-        let tests = ["jest", "phpunit", "vitest-browser"]
+        let tests = ["jest", "behat", "vitest-browser"]
             .map(|runner| PlannedTest {
                 id: runner.into(),
                 file: None,
@@ -4797,7 +4797,7 @@ mod tests {
         assert_eq!(
             counted,
             std::collections::BTreeMap::from([
-                ("phpunit".to_owned(), 2),
+                ("behat".to_owned(), 2),
                 ("vitest-browser".to_owned(), 1)
             ])
         );
@@ -4810,7 +4810,7 @@ mod tests {
                 "notRun": counted},
         }));
         assert!(
-            text.contains("  2 mutant(s) not run: no strong driver for phpunit\n")
+            text.contains("  2 mutant(s) not run: no strong driver for behat\n")
                 && text.contains("  1 mutant(s) not run: no strong driver for vitest-browser\n"),
             "{text}"
         );

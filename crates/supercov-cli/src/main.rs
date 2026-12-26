@@ -99,7 +99,7 @@ Inspect a run with small, paginated answers:
   supercov runs <id> --help            every run query
   supercov runs <run-id> [resource]    query one immutable run
 
-Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python; Go and Ruby in preview):
+Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python, PHP; Go and Ruby in preview):
   supercov mutants                     which mutants the tests kill, run by run
   supercov mutants --diff main         only the mutants on changed lines
 
@@ -4008,7 +4008,7 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
             if soundness_violated(&output) {
                 ExitCode::from(1)
             } else {
-                if latest_summary && !is_of_php(&output) {
+                if latest_summary {
                     let cli = launcher_command();
                     println!(
                         "Mutation testing for changed lines: {cli} mutants --diff main (CI guide: {cli} docs ci-mutants)"
@@ -4034,22 +4034,6 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
             ExitCode::from(2)
         }
     }
-}
-
-/// Whether a summary is of a run of PHP, which `supercov mutants` does not
-/// read yet.
-fn is_of_php(output: &PublicQueryOutput) -> bool {
-    use supercov_engine::indexed_query::{IndexedQueryData, IndexedQueryOutput};
-    matches!(
-        output,
-        PublicQueryOutput::Coverage {
-            output: IndexedQueryOutput {
-                data: IndexedQueryData::Summary(summary),
-                ..
-            },
-            ..
-        } if summary.source_scope.as_ref().is_some_and(|scope| scope.language == "php")
-    )
 }
 
 /// Whether `mutants --stryker` found a mutant this run says no test infects

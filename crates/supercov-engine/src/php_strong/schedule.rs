@@ -155,7 +155,8 @@ struct Doubt {
 #[derive(Debug)]
 enum Task {
     /// Some classes' tests without a mutant. Where some fail, first all of
-    /// them run again with nothing beside them, and then each class alone.
+    /// them run again with nothing beside them, and then each class alone
+    /// and whole.
     Share {
         stage: Stage,
         again: bool,
@@ -579,8 +580,9 @@ impl Round {
             let classes = wrong.iter().map(|test| self.tests[*test].class);
             let classes = classes.collect::<BTreeSet<_>>();
             for class in classes {
-                let of_class = tests.iter().copied();
-                let of_class = of_class.filter(|test| self.tests[*test].class == class);
+                // With the tests no mutant asks for: one may need another.
+                let all = 0..self.tests.len();
+                let of_class = all.filter(|test| self.tests[*test].class == class);
                 self.share(of_class.collect(), Stage::Class, false);
             }
         }
@@ -751,3 +753,6 @@ impl Round {
 
 /// What a process says whose loop had no turns left.
 pub(super) const LOOPS: &str = "a loop did not end";
+
+#[cfg(test)]
+mod tests;
