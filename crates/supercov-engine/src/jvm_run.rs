@@ -5003,6 +5003,364 @@ mod tests {
         );
     }
 
+    /// Where a build names no framework its tests' imports do. Kotlin's own
+    /// annotations are JUnit 4's until the build asks for the platform.
+    #[test]
+    fn a_test_s_imports_name_its_framework() {
+        let source = "package app\n\nimport org.junit.Rule\n  import static  org.junit.Assert.*;\nimport  java.util.List;\nimportant()\n";
+        assert_eq!(
+            imports(source).collect::<Vec<_>>(),
+            ["org.junit.Rule", "org.junit.Assert.*;", "java.util.List;"]
+        );
+        let of = |names: &str, asked: bool| {
+            imported_frameworks(&names.split(' ').map(str::to_owned).collect(), || asked)
+                .map(|found| (found.platform, found.testng, found.junit4))
+        };
+        let platform = Some((true, false, false));
+        let testng = Some((false, true, false));
+        let junit4 = Some((false, false, true));
+        for (names, asked, expected) in [
+            ("org.junit.jupiter.api.Test", false, platform),
+            ("org.junit.platform.suite.api.Suite;", false, platform),
+            ("io.kotest.core.spec.style.StringSpec", false, platform),
+            ("spock.lang.Specification", false, platform),
+            ("org.testng.annotations.Test;", true, testng),
+            ("org.junit.Test;", true, junit4),
+            ("junit.framework.TestCase;", false, junit4),
+            // A move from one to the other runs both on the platform.
+            ("org.junit.Test org.junit.jupiter.api.Test", false, platform),
+            (
+                "org.junit.Test org.testng.annotations.Test",
+                false,
+                Some((false, true, true)),
+            ),
+            ("kotlin.test.Test", false, junit4),
+            ("kotlin.test.Test", true, platform),
+            ("kotlin.test.Test org.junit.Rule", true, junit4),
+            ("app.Test kotlin.testing.Test", true, None),
+        ] {
+            assert_eq!(of(names, asked), expected, "{names} {asked}");
+        }
+    }
+
+    #[test]
+    fn a_build_asks_for_the_platform_in_a_script_or_in_its_own_plugin() {
+        for (file, asks) in [
+            ("build.gradle.kts", true),
+            ("buildSrc/src/main/kotlin/conventions.gradle.kts", true),
+            ("buildSrc/src/main/kotlin/Conventions.kt", true),
+            ("README.md", false),
+            ("src/test/kotlin/ApiTest.kt", false),
+        ] {
+            let root = temporary_root("asks-for-the-platform");
+            write(&root.join("settings.gradle.kts"), "").unwrap();
+            write(&root.join(file), "test.useJUnitPlatform()\n").unwrap();
+            let files = crate::jvm_project::discover_jvm_files(&root, &[]).unwrap();
+            assert_eq!(asks_for_the_platform(&root, &files), asks, "{file}");
+            fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    /// A copy of a Kotlin module, its `build` file and its one test as given,
+    /// with what an instrumentation for `command` adds to it.
+    fn kotlin_module(
+        build: (&str, &str),
+        main: &[&str],
+        test: (&str, &str),
+        command: &str,
+    ) -> (PathBuf, InstrumentedWorkspace) {
+        let root = temporary_root("kotlin-module");
+        write(&root.join(build.0), build.1).unwrap();
+        for file in main {
+            write(
+                &root.join(file),
+                "package app\n\nfun size(a: Int): Int {\n    if (a > 1) return 1\n    return 2\n}\n",
+            )
+            .unwrap();
+        }
+        write(&root.join(test.0), test.1).unwrap();
+        let command = command.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &command, false, None, None)
+                .expect("instrument");
+        (root, instrumented)
+    }
+
+    /// Tests written with Kotlin's own annotations alone run on JUnit 4 until
+    /// the build asks for the platform. The copy runs them there through
+    /// Vintage, and keeps Kotlin's annotations the ones on JUnit 4.
+    #[test]
+    fn kotlin_s_own_annotations_stay_on_the_framework_they_were_on() {
+        let kotlin_test = "import kotlin.test.Test\n\nclass ApiTest { @Test fun t() {} }\n";
+        let rule = "import org.junit.Rule\n\nclass ApiTest { @Test fun t() {} }\n";
+        for name in ["build.gradle.kts", "build.gradle"] {
+            let made = |script: &str, test: &str| {
+                let (root, instrumented) = kotlin_module(
+                    (name, script),
+                    &["src/main/kotlin/app/Api.kt"],
+                    ("src/test/kotlin/app/ApiTest.kt", test),
+                    "gradle test",
+                );
+                let text = fs::read_to_string(root.join(name)).unwrap();
+                assert!(root.join("src/test/resources").join(SERVICES_FILE).exists());
+                fs::remove_dir_all(&root).ok();
+                assert_eq!(instrumented.added_vintage, text.contains(VINTAGE_ARTIFACT));
+                (
+                    instrumented.added_vintage,
+                    text.contains("kotlin-test-junit"),
+                )
+            };
+            let plugins = "plugins { id(\"org.jetbrains.kotlin.jvm\") }\n";
+            let on_platform = format!("{plugins}tasks.test {{ useJUnitPlatform() }}\n");
+            let named =
+                format!("{plugins}dependencies {{ testImplementation(kotlin(\"test\")) }}\n");
+            for (script, test, expected) in [
+                (plugins, kotlin_test, (true, true)),
+                (&*on_platform, kotlin_test, (false, false)),
+                // JUnit 4's own annotations have one variant alone, and are
+                // read beside Kotlin's assertions where the build names them.
+                (plugins, rule, (true, false)),
+                (&*named, rule, (true, true)),
+            ] {
+                assert_eq!(made(script, test), expected, "{name} {script} {test}");
+            }
+        }
+        // Maven has no such choice to make: the pom names the variant.
+        let (root, instrumented) = kotlin_module(
+            ("pom.xml", "<project><artifactId>a</artifactId></project>"),
+            &["src/main/kotlin/app/Api.kt"],
+            ("src/test/kotlin/app/ApiTest.kt", kotlin_test),
+            "mvn test",
+        );
+        assert!(!instrumented.added_vintage);
+        fs::remove_dir_all(&root).ok();
+        let (root, instrumented) = kotlin_module(
+            ("pom.xml", "<project><artifactId>a</artifactId></project>"),
+            &["src/main/kotlin/app/Api.kt"],
+            ("src/test/kotlin/app/ApiTest.kt", rule),
+            "mvn test",
+        );
+        assert!(instrumented.added_vintage);
+        assert!(
+            !fs::read_to_string(root.join("pom.xml"))
+                .unwrap()
+                .contains("kotlin-test")
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A Kotlin Multiplatform module gets in its JVM target's source sets and
+    /// configurations what a JVM module gets in its own, and one helper for
+    /// the source set the others see.
+    #[test]
+    fn a_multiplatform_module_is_measured_in_its_jvm_source_sets() {
+        let main = [
+            "src/commonMain/kotlin/app/Shared.kt",
+            "src/jvmMain/kotlin/app/Api.kt",
+        ];
+        for (name, junit4) in [
+            ("build.gradle.kts", true),
+            ("build.gradle", true),
+            ("build.gradle.kts", false),
+        ] {
+            let script = if junit4 {
+                "kotlin { jvm() }\n"
+            } else {
+                "kotlin { jvm() }\ntasks.withType<Test> { useJUnitPlatform() }\n// org.junit.jupiter:junit-jupiter:5.11.0\n"
+            };
+            let (root, instrumented) = kotlin_module(
+                (name, script),
+                &main,
+                (
+                    "src/commonTest/kotlin/app/ApiTest.kt",
+                    "import kotlin.test.Test\n",
+                ),
+                "gradle jvmTest",
+            );
+            for (file, there) in [
+                (
+                    "src/jvmMain/java/com/supercorp/supercov/Supercov.java",
+                    true,
+                ),
+                (
+                    "src/jvmTest/java/com/supercorp/supercov/SupercovListener.java",
+                    true,
+                ),
+                ("src/commonMain/kotlin/app/SupercovConditions.kt", true),
+                ("src/jvmMain/kotlin/app/SupercovConditions.kt", false),
+                ("src/main", false),
+                ("src/test", false),
+            ] {
+                assert_eq!(root.join(file).exists(), there, "{name} {file}");
+            }
+            assert!(
+                root.join("src/jvmTest/resources")
+                    .join(SERVICES_FILE)
+                    .exists()
+            );
+            let text = fs::read_to_string(root.join(name)).unwrap();
+            assert_eq!(instrumented.added_launcher, [name]);
+            assert_eq!(instrumented.added_vintage, junit4, "{text}");
+            assert!(text.contains("jvmTestImplementation"), "{text}");
+            assert!(!text.contains("plugins.withId(\"java\")"), "{text}");
+            let list = match (name, junit4) {
+                ("build.gradle", _) => "in [\"\"]",
+                (_, true) => "in listOf<String>(\"\")",
+                (_, false) => "in listOf<String>()",
+            };
+            assert!(text.contains(list), "{text}");
+            assert_eq!(text.contains("kotlin-test-junit"), junit4, "{text}");
+            let version = if junit4 { "1.10.2" } else { "1.11.0" };
+            assert!(
+                text.contains(&format!("{LAUNCHER_ARTIFACT}:{version}")),
+                "{text}"
+            );
+            for placeholder in ["LAUNCHER", "VINTAGE", "DIRECTORY", "JUNIT4", "PROJECTS"] {
+                assert!(!text.contains(placeholder), "{placeholder}: {text}");
+            }
+            fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    /// The helper stands beside a file that calls it: one for each source set
+    /// of each module, and one where a source set sees another's.
+    #[test]
+    fn the_condition_helper_stands_beside_what_calls_it() {
+        let files = |list: &[&str]| {
+            let texts = list
+                .iter()
+                .map(|file| {
+                    let text = format!("if ({}(1, 2, a)) b()", crate::kotlin_conditions::BRANCH);
+                    ((*file).to_owned(), text)
+                })
+                .collect::<BTreeMap<_, _>>();
+            kotlin_helper_files(texts.iter())
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        for (called_in, beside) in [
+            (
+                vec![
+                    "src/main/java/app/A.java",
+                    "src/main/kotlin/app/B.kt",
+                    "src/main/kotlin/other/C.kt",
+                ],
+                vec!["src/main/kotlin/app/SupercovConditions.kt"],
+            ),
+            (
+                vec!["core/src/main/kotlin/A.kt", "src/main/kotlin/A.kt"],
+                vec![
+                    "core/src/main/kotlin/SupercovConditions.kt",
+                    "src/main/kotlin/SupercovConditions.kt",
+                ],
+            ),
+            (
+                vec!["src/commonMain/kotlin/A.kt", "src/jvmMain/kotlin/B.kt"],
+                vec!["src/commonMain/kotlin/SupercovConditions.kt"],
+            ),
+            (
+                vec!["a/src/commonMain/kotlin/A.kt", "b/src/jvmMain/kotlin/B.kt"],
+                vec![
+                    "a/src/commonMain/kotlin/SupercovConditions.kt",
+                    "b/src/jvmMain/kotlin/SupercovConditions.kt",
+                ],
+            ),
+            (vec!["Main.kt"], vec!["SupercovConditions.kt"]),
+            (vec!["src/main/java/app/A.java"], vec![]),
+        ] {
+            assert_eq!(files(&called_in), beside, "{called_in:?}");
+        }
+        let plain = ("src/main/kotlin/A.kt".to_owned(), "fun a() {}".to_owned());
+        assert!(kotlin_helper_files([(&plain.0, &plain.1)].into_iter()).is_empty());
+    }
+
+    /// A pom is the artifact it names itself, not its parent's: the parent
+    /// between a module and the root was passed over, and the versions the
+    /// root manages with it.
+    #[test]
+    fn a_pom_s_parent_is_found_through_the_one_between() {
+        let parent = |name: &str| {
+            format!(
+                "<parent><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version></parent>"
+            )
+        };
+        for (pom, artifact) in [
+            (
+                "<project><artifactId> a </artifactId></project>".to_owned(),
+                Some("a"),
+            ),
+            (
+                format!(
+                    "<project>{}<artifactId>b</artifactId></project>",
+                    parent("a")
+                ),
+                Some("b"),
+            ),
+            (format!("<project>{}</project>", parent("a")), None),
+            ("<project/>".to_owned(), None),
+        ] {
+            assert_eq!(maven_artifact(&pom).as_deref(), artifact, "{pom}");
+        }
+        let root = temporary_root("nested-parents");
+        write(
+            &root.join("pom.xml"),
+            "<project><artifactId>top</artifactId><dependencyManagement><dependencies><dependency><artifactId>junit-jupiter</artifactId><version>5.11.0</version></dependency></dependencies></dependencyManagement></project>",
+        )
+        .unwrap();
+        write(
+            &root.join("group/pom.xml"),
+            &format!(
+                "<project>{}<artifactId>group</artifactId></project>",
+                parent("top")
+            ),
+        )
+        .unwrap();
+        let module = root.join("group/module");
+        fs::create_dir_all(&module).unwrap();
+        let pom = format!(
+            "<project>{}<artifactId>module</artifactId></project>",
+            parent("group")
+        );
+        assert_eq!(
+            maven_launcher_version(&module, &pom).as_deref(),
+            Some("1.11.0")
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// The declarations of a block on one line are read one by one.
+    #[test]
+    fn dependencies_on_one_line_are_read_one_by_one() {
+        let launcher = "'org.junit.platform:junit-platform-launcher:1.10.2'";
+        for (script, declared) in [
+            (
+                format!(
+                    "dependencies {{ testImplementation 'a:b:1'; testRuntimeOnly {launcher} }}"
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "dependencies {{ testRuntimeOnly 'a:b:1'; testImplementation {launcher} }}"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "dependencies {{\n    testRuntimeOnly {launcher}\n    testCompileOnly 'a:b:1'\n}}"
+                ),
+                false,
+            ),
+            (format!("dependencies {{\n    testApi {launcher}\n}}"), true),
+        ] {
+            assert_eq!(
+                declares_launcher_for_compilation(&script),
+                declared,
+                "{script}"
+            );
+        }
+    }
+
     #[test]
     fn a_module_whose_tests_are_a_java_module_is_left_to_run_as_it_did() {
         // gson's test-jpms declares `module com.google.gson.jpms_test`, which
@@ -5511,6 +5869,11 @@ mod tests {
             .unwrap();
             java_module(&root, "plain", true);
             write(&root.join("plain/build.gradle"), junit4).unwrap();
+            write(
+                &root.join("plain/src/main/kotlin/app/Size.kt"),
+                "fun size(a: Int): Int {\n    if (a > 1) return 1\n    return 2\n}\n",
+            )
+            .unwrap();
             root
         };
         let root = make();
@@ -5523,6 +5886,7 @@ mod tests {
             "jvm-run.instrument-workspace.write-3",
             "jvm-run.instrument-workspace.write-4",
             "jvm-run.instrument-workspace.write-5",
+            "jvm-run.instrument-workspace.kotlin-conditions",
         ] {
             let root = make();
             let fault = format!("fs.write#{place}");
@@ -6095,6 +6459,43 @@ mod tests {
                 .is_none()
         );
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// A server's Kotlin gets the helper its conditions call, and one in a
+    /// Multiplatform module the runtime in its JVM source set.
+    #[test]
+    fn a_kotlin_server_gets_the_helper_its_conditions_call() {
+        for source_set in ["main", "jvmMain"] {
+            let root = temporary_root("kotlin-server");
+            let workspace = root.join("copy");
+            let file = format!("src/{source_set}/kotlin/app/Size.kt");
+            for tree in [&root, &workspace] {
+                write(
+                    &tree.join(&file),
+                    "fun size(a: Int): Int {\n    if (a > 1) return 1\n    return 2\n}\n",
+                )
+                .unwrap();
+            }
+            let prepare = || {
+                let command = ["npm".to_owned(), "test".to_owned()];
+                JvmServer::prepare(&root, &workspace, "2026-01-02T00-00-00-000Z", &command)
+            };
+            assert!(
+                crate::fault::during("fs.write#jvm-run.prepare.kotlin-conditions", prepare)
+                    .is_err()
+            );
+            assert!(prepare().unwrap().is_some());
+            let beside = workspace.join(&file).with_file_name(KOTLIN_CONDITIONS_FILE);
+            assert!(beside.exists());
+            let runtime = workspace.join("src").join(source_set).join("java");
+            assert!(
+                runtime
+                    .join(PACKAGE_DIRECTORY)
+                    .join("Supercov.java")
+                    .exists()
+            );
+            fs::remove_dir_all(&root).ok();
+        }
     }
 
     #[test]

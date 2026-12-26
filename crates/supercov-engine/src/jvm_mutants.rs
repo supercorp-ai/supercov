@@ -283,12 +283,10 @@ fn opening_rank(span: Range) -> i32 {
     30 + (1_000_000 - (span.1 - span.0).min(999_999) as i32)
 }
 
-/// The rank of a probe's closing at its span's end: outside the coverage
-/// wrappers' parentheses (5, 20, 21) that close there, inside the braces
-/// (60) and `else` arms of statements that end there.
-fn closing_rank_of(_node: Node) -> i32 {
-    50
-}
+/// The rank of a returned value's probe's closing: outside the coverage
+/// wrappers' parentheses that close there (below 40), inside the braces (60)
+/// and `else` arms of statements that end there.
+const RETURN_CLOSING_RANK: i32 = 50;
 
 /// Whether a Kotlin expression ends in a construct whose branches the
 /// coverage instrumenter braces (`if`, `when`, `try`, a lambda): a probe
@@ -3624,7 +3622,7 @@ fn return_probe(value: Node, helper: &str, result: Option<&str>, cast: Option<&s
     ValueProbe {
         kind: ProbeKind::Return,
         span: range,
-        edits: vec![(range.0, 1, open), (range.1, closing_rank_of(value), close)],
+        edits: vec![(range.0, 1, open), (range.1, RETURN_CLOSING_RANK, close)],
     }
 }
 
@@ -5416,17 +5414,18 @@ impl Enumerator<'_> {
     }
 
     fn kotlin_infix(&mut self, node: Node, context: Context) {
+        // kotlinc folds an operator of constants (`1 shl 3`), and leaves
+        // nothing to mutate.
+        if self.kotlin_constant_value(node).is_some() {
+            return;
+        }
         // The grammar's infix call is an expression, the function's name and
         // an expression.
         let parts = named_children(node).collect::<Vec<_>>();
         let (left, name, right) = (parts[0], parts[1], parts[2]);
         let operator = text(name, self.source).to_owned();
         // `and`, `or`, `xor`, `shl`, `shr` and `ushr` are the operators.
-        // kotlinc folds one of constants (`1 shl 3`), and leaves nothing to
-        // mutate.
-        if let Some((to, helper)) = math_of(&operator)
-            && self.kotlin_constant_value(node).is_none()
-        {
+        if let Some((to, helper)) = math_of(&operator) {
             let left_ty = self.kotlin_type_of(left);
             if !matches!(left_ty, Ty::Object(_) | Ty::Str) {
                 self.arith(node, left, right, &operator, to, helper);
@@ -5802,12 +5801,9 @@ impl Enumerator<'_> {
             // `1 shl 4`, `READ or WRITE`: the operators Kotlin spells.
             "infix_expression" => {
                 let parts = named_children(node).collect::<Vec<_>>();
-                let [left, operator, right] = parts.as_slice() else {
-                    return None;
-                };
-                let left = self.kotlin_constant_value(*left)?;
-                let right = self.kotlin_constant_value(*right)?;
-                Some(match (left, text(*operator, self.source), right) {
+                let left = self.kotlin_constant_value(parts[0])?;
+                let right = self.kotlin_constant_value(parts[2])?;
+                Some(match (left, text(parts[1], self.source), right) {
                     (Constant::Number(a), operator, Constant::Number(b)) => {
                         let (a, b) = (a as i64, b as i64);
                         let value = match operator {
@@ -8925,5 +8921,336 @@ object Registry {
             listed_on(&listed, 8).contains(&"Math:-".to_owned()),
             "{listed:?}"
         );
+    }
+
+    /// A Kotlin expression that never ends with a value is of the type
+    /// `Nothing`: a throw, a jump, a call of a function that always throws,
+    /// declared so or read from its body, and what joins such branches alone.
+    #[test]
+    fn a_kotlin_expression_that_never_ends_with_a_value_is_nothing() {
+        let project = "object Own { fun error(why: String): Int = 1 }\nclass Fails { fun stop(): Nothing = throw E() }\nfun fail(why: String): Nothing = throw E(why)\nfun fail(): Int = 1\nfun refuse(why: String) = throw E(why)\nfun ok(why: String) = 1\n";
+        let index = ProjectIndex::of([("a/P.kt", project)]);
+        let never = |expression: &str, class: &str| {
+            let source = format!("fun probe(x: Int) = {expression}\n");
+            let tree = crate::jvm_instrumenter::parse(&source, JvmLanguage::Kotlin)
+                .unwrap_or_else(|error| panic!("{error}: {source}"));
+            let function = tree.root_node().named_child(0).expect("a function");
+            let body = kotlin_expression_body(function, &source).expect("an expression");
+            kotlin_never_returns(body, &source, class, &index)
+        };
+        for (expression, expected) in [
+            ("throw E()", true),
+            ("(throw E())", true),
+            ("return 1", true),
+            ("fail(\"no\")", true),
+            // The one that takes no reason returns.
+            ("fail()", false),
+            ("fail(\"no\") { 1 }", false),
+            ("refuse(\"no\")", true),
+            ("x.stop()", true),
+            ("ok(\"no\")", false),
+            // The standard library's, and others of the name.
+            ("error(\"no\")", true),
+            ("TODO()", true),
+            ("kotlin.error(\"no\")", true),
+            ("kotlin.system.exitProcess(1)", true),
+            ("kotlin.fail(\"no\")", false),
+            ("log.error(\"no\")", false),
+            ("this.error(\"no\")", false),
+            ("handlers[0](x)", false),
+            ("if (x > 1) fail(\"a\") else throw E()", true),
+            (
+                "if (x > 1) { ok(\"a\"); fail(\"a\") } else refuse(\"b\")",
+                true,
+            ),
+            ("if (x > 1) fail(\"a\") else x", false),
+            ("if (x > 1) x else fail(\"a\")", false),
+            ("if (x > 1) fail(\"a\")", false),
+            ("when (x) { 1 -> fail(\"a\"); else -> { throw E() } }", true),
+            ("when (x) { 1 -> fail(\"a\"); else -> 2 }", false),
+            ("when (x) { }", false),
+            ("try { fail(\"a\") } catch (e: E) { throw e }", true),
+            ("try { fail(\"a\") } catch (e: E) { 1 }", false),
+            ("try { fail(\"a\") } finally { ok(\"a\") }", true),
+            ("@Suppress(\"X\") fail(\"a\")", true),
+            ("x", false),
+        ] {
+            assert_eq!(never(expression, "Other"), expected, "{expression}");
+        }
+        // A class's own function of the name is what its code calls.
+        assert!(!never("error(\"no\")", "Own"));
+        assert!(!never("this.error(\"no\")", "Own"));
+        assert!(never("this.stop()", "Fails"));
+    }
+
+    /// A call that never returns is no value a mutant could change and no
+    /// call one could take away; what it is joined with keeps its own type.
+    #[test]
+    fn a_call_that_never_returns_leaves_nothing_to_mutate() {
+        let source = r#"package a
+
+fun fail(why: String): Nothing = throw IllegalStateException(why)
+fun always(x: Int): Int = fail("always")
+fun early(x: Int): Int { if (x > 1) { return fail("big") }
+    fail("small") }
+fun none(): Nothing? = null
+fun first(x: Int) = if (x > 1) fail("a") else 3
+fun last(x: Int) = if (x > 1) 3 else fail("a")
+fun chosen(x: Int) = when (x) { 1 -> fail("a"); else -> "b" }
+fun boxed(x: Int?) = x ?: fail("a")
+fun some(x: String?) = x ?: fail("a")
+fun unknown() = other() ?: fail("a")
+fun other(x: Int) = other() ?: x
+"#;
+        let listed = enumerated("a/N.kt", source);
+        let returns = |line: u32| {
+            listed_on(&listed, line)
+                .into_iter()
+                .filter(|mutant| mutant.contains("Return") || mutant.contains("Call"))
+                .collect::<Vec<_>>()
+        };
+        for (line, expected) in [
+            (3, &[][..]),
+            (4, &[]),
+            (5, &[]),
+            (6, &[]),
+            (7, &[]),
+            (8, &["PrimitiveReturns:0"]),
+            (9, &["PrimitiveReturns:0"]),
+            (10, &["EmptyObjectReturnVals:\"\""]),
+            (11, &["PrimitiveReturns:0"]),
+            (12, &["EmptyObjectReturnVals:\"\""]),
+            (13, &[]),
+            (14, &["PrimitiveReturns:0"]),
+        ] {
+            assert_eq!(returns(line), expected, "{line}");
+        }
+    }
+
+    /// The text a mutant's probe opens with, on `line`.
+    fn opened(listed: &[JvmMutant], line: u32, kind: ProbeKind) -> Vec<String> {
+        let mut texts = listed
+            .iter()
+            .filter(|mutant| mutant.start.0 == line)
+            .filter_map(|mutant| mutant.probe.as_ref())
+            .filter(|probe| probe.kind == kind)
+            .map(|probe| probe.edits[0].2.replace(PROBES, ""))
+            .collect::<Vec<_>>();
+        texts.dedup();
+        texts
+    }
+
+    /// A returned value goes to the helper of the type the source writes,
+    /// which gives a literal and a generic call the type they had; to the
+    /// overload of its own type where none is written. Java's `byte`, `short`
+    /// and `char` have no helper a constant could be given to, and a boxed one
+    /// of them casts its constant.
+    #[test]
+    fn a_returned_value_goes_to_the_helper_of_its_written_type() {
+        let kotlin = Some(JvmLanguage::Kotlin);
+        for (returns, written, language, name) in [
+            (Ty::Prim(Prim::Boolean), Some("Boolean"), kotlin, "wrZ"),
+            (Ty::Prim(Prim::Byte), Some("Byte"), kotlin, "wrB"),
+            (Ty::Prim(Prim::Short), Some("Short"), kotlin, "wrS"),
+            (Ty::Prim(Prim::Char), Some("Char"), kotlin, "wrC"),
+            (Ty::Prim(Prim::Int), Some("Int"), kotlin, "wrI"),
+            (Ty::Prim(Prim::Long), Some("long"), None, "wrJ"),
+            (Ty::Prim(Prim::Float), Some("float"), None, "wrF"),
+            (Ty::Prim(Prim::Double), Some("double"), None, "wrD"),
+            (Ty::Prim(Prim::Byte), Some("byte"), None, "wr"),
+            (Ty::Prim(Prim::Short), Some("short"), None, "wr"),
+            (Ty::Prim(Prim::Char), Some("char"), None, "wr"),
+            (Ty::Prim(Prim::Long), None, kotlin, "wr"),
+            (Ty::Boxed(Prim::Int), Some("Int?"), kotlin, "wrL"),
+            (Ty::Str, Some("String"), None, "wr"),
+        ] {
+            let language = language.unwrap_or(JvmLanguage::Java);
+            assert_eq!(
+                named_helper("wr", &returns, written, language),
+                name,
+                "{returns:?} {written:?} {language:?}"
+            );
+        }
+        let source = r#"package a
+fun long(): Long = 5
+fun guessed() = 5
+fun decoded(text: String): List<Int> { return Json.decode(text) }
+val stored: Long get() = 5
+"#;
+        let listed = enumerated("a/H.kt", source);
+        for (line, open) in [
+            (2, ".wrJ(\u{2}, "),
+            (3, ".wr(\u{2}, "),
+            (4, ".wrL(\u{2}, "),
+            (5, ".wrJ(\u{2}, "),
+        ] {
+            assert_eq!(opened(&listed, line, ProbeKind::Return), [open], "{line}");
+        }
+        let source = r#"class H {
+    Byte constant() { return 5; }
+    Character letter(char c) { return c; }
+    Short own(Short s) { return s; }
+    byte small() { return 5; }
+    long wide() { return 5; }
+    Integer boxed() { return 5; }
+}
+"#;
+        let listed = enumerated("H.java", source);
+        for (line, open) in [
+            (2, ".wr(\u{2}, (byte) ("),
+            (3, ".wr(\u{2}, (char) ("),
+            (4, ".wr(\u{2}, "),
+            (5, "((byte) .wr(\u{2}, "),
+            (6, ".wrJ(\u{2}, "),
+            (7, ".wr(\u{2}, "),
+        ] {
+            assert_eq!(opened(&listed, line, ProbeKind::Return), [open], "{line}");
+        }
+    }
+
+    /// An assignment or a step is a statement, a value, or a lambda's body,
+    /// which may be either as the type the lambda is given to says.
+    #[test]
+    fn an_assignment_stands_as_a_statement_a_value_or_a_lambda_s_body() {
+        let source = r#"class S {
+    int n;
+    void f(java.util.List<Integer> xs) {
+        n++;
+        int a = n++;
+        Runnable r = () -> n++;
+        take(() -> n++);
+        n *= 2;
+        int b = (n *= 2);
+        for (int i = 0; i < 3; i++, n++) { }
+    }
+}
+"#;
+        let listed = enumerated("S.java", source);
+        for (line, expected) in [
+            (4, Stands::AsStatement),
+            (5, Stands::AsValue),
+            (6, Stands::AsStatement),
+            (7, Stands::AsLambda),
+            (8, Stands::AsStatement),
+            (9, Stands::AsValue),
+            (10, Stands::AsStatement),
+        ] {
+            let stands = listed
+                .iter()
+                .filter(|mutant| mutant.start.0 == line)
+                .filter_map(|mutant| match mutant.placement.form {
+                    Form::Compound { stands, .. } | Form::Step { stands, .. } => Some(stands),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(!stands.is_empty(), "{line}");
+            assert!(
+                stands.iter().all(|found| *found == expected),
+                "{line}: {stands:?}"
+            );
+        }
+    }
+
+    /// kotlinc folds the operators Kotlin spells, of constants: nothing is
+    /// left to mutate, and a condition on one goes one way.
+    #[test]
+    fn kotlin_s_spelled_operators_of_constants_are_folded() {
+        let source = r#"package a
+fun f(x: Int): Int {
+    var n = 0
+    if (6 and 3 == 2) n += 1 else n -= 1
+    if ((6 and 3) == 2) n += 1 else n -= 1
+    if ((4 or 3) == 7) n += 1 else n -= 1
+    if ((5 xor 1) == 5) n += 1 else n -= 1
+    if ((1 shl 3) == 8) n += 1 else n -= 1
+    if ((16 shr 2) == 5) n += 1 else n -= 1
+    if ((16 ushr 2) == 4) n += 1 else n -= 1
+    if (true and false) n += 1 else n -= 1
+    if (true or false) n += 1 else n -= 1
+    if (true xor true) n += 1 else n -= 1
+    if ((1 max 2) == 2) n += 1 else n -= 1
+    if ((true max false) == true) n += 1 else n -= 1
+    if ((x shl 3) == 8) n += 1 else n -= 1
+    if ((3 shl x) == 8) n += 1 else n -= 1
+    return n
+}
+"#;
+        let listed = enumerated("a/I.kt", source);
+        const TAKEN: &[&str] = &["Increments:-="];
+        const PASSED: &[&str] = &["Increments:+="];
+        const OPEN: &[&str] = &[
+            "Increments:+=",
+            "Increments:-=",
+            "NegateConditionals:negated",
+        ];
+        const SHIFTED: &[&str] = &[
+            "Increments:+=",
+            "Increments:-=",
+            "Math:shr",
+            "NegateConditionals:negated",
+        ];
+        for (line, expected) in [
+            (5, TAKEN),
+            (6, TAKEN),
+            (7, PASSED),
+            (8, TAKEN),
+            (9, PASSED),
+            (10, TAKEN),
+            (11, PASSED),
+            (12, TAKEN),
+            (13, PASSED),
+            (14, OPEN),
+            (15, OPEN),
+            (16, SHIFTED),
+            (17, SHIFTED),
+        ] {
+            assert_eq!(listed_on(&listed, line), expected, "{line}");
+        }
+    }
+
+    /// A negated condition says what it leaves not null, for the code that
+    /// goes on with the name; a comment before a returned value is none of
+    /// it; and the operator a probe keeps in a comment opens no other.
+    #[test]
+    fn a_probe_and_a_switch_leave_the_code_around_them_readable() {
+        let source = "fun f(x: String?, a: Int, b: Int): Int {\n    if (x == \"a\") return x.length\n    if (x == \"b\") return 1\n    return // why\n        a / b\n}\n";
+        let listed = enumerated("a/K.kt", source);
+        let known = |line: u32| {
+            listed
+                .iter()
+                .filter(|mutant| mutant.start.0 == line)
+                .find_map(|mutant| match &mutant.placement.form {
+                    Form::Negate { known, bound } => {
+                        assert_eq!(*bound, None);
+                        Some(known.as_ref().map(|known| known.arguments()))
+                    }
+                    _ => None,
+                })
+        };
+        assert_eq!(known(2), Some(Some("x, \"\", ".to_owned())));
+        assert_eq!(known(3), Some(None));
+        let probed = |file: &str, source: &str| {
+            let listed = enumerated(file, source);
+            let edits = listed
+                .iter()
+                .filter_map(|mutant| mutant.probe.as_ref())
+                .flat_map(|probe| probe.edits.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|(at, rank, text)| crate::go_instrumenter::GoEdit { at, rank, text })
+                .collect::<Vec<_>>();
+            crate::jvm_instrumenter::rewrite_plain(source, &edits).replace(PROBES, "")
+        };
+        for (file, source) in [
+            ("a/K.kt", source),
+            (
+                "K.java",
+                "class K { int f(int a, int b) {\n    return // why\n        a / b;\n} }\n",
+            ),
+        ] {
+            let text = probed(file, source);
+            assert!(text.contains("return // why\n"), "{text}");
+            assert!(text.contains("(\u{2}, a /* / */, b)"), "{text}");
+        }
     }
 }

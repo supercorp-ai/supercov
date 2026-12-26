@@ -1405,25 +1405,34 @@ fn record_loop_ran(collector: &mut Collector, node: Node, language: JvmLanguage)
     true
 }
 
+/// A statement with the annotations it is written with: Kotlin's grammar
+/// reads `@Suppress("X") g()` as an annotated expression, the call in it.
+fn with_annotations(statement: Node) -> Node {
+    let mut whole = statement;
+    while let Some(parent) = whole
+        .parent()
+        .filter(|parent| parent.kind() == "annotated_expression")
+    {
+        whole = parent;
+    }
+    whole
+}
+
 /// Where a statement starts, with the annotations written before it:
 /// `@OptIn(InternalApi::class)` on one line and `return name` on the next.
-/// Kotlin's grammar reads the arguments as an expression the annotation is
-/// of, a statement by itself; what is written between the two would be what
-/// the compiler takes the annotation for.
+/// Where another function follows, Kotlin's grammar reads the arguments as an
+/// expression the annotation is of, a statement by itself; what is written
+/// between the two would be what the compiler takes the annotation for.
 pub(crate) fn annotated_start(statement: Node, language: JvmLanguage) -> usize {
     if language == JvmLanguage::Java {
         return statement.start_byte();
     }
-    let mut start = statement;
+    let mut start = with_annotations(statement);
     while let Some(before) = start.prev_sibling() {
         let bare = before.kind() == "annotated_expression"
             && before
-                .child(0)
-                .zip(before.child(1))
-                .is_some_and(|(annotation, arguments)| {
-                    arguments.kind() == "parenthesized_expression"
-                        && annotation.end_byte() == arguments.start_byte()
-                });
+                .child(1)
+                .is_some_and(|arguments| arguments.kind() == "parenthesized_expression");
         if !bare && !before.is_extra() {
             break;
         }
@@ -1437,7 +1446,7 @@ pub(crate) fn annotated_start(statement: Node, language: JvmLanguage) -> usize {
 }
 
 fn in_statement_position(node: Node, _language: JvmLanguage) -> bool {
-    node.parent().is_some_and(|parent| {
+    with_annotations(node).parent().is_some_and(|parent| {
         matches!(
             parent.kind(),
             "block" | "statements" | "switch_block_statement_group" | "constructor_body"
@@ -2424,6 +2433,177 @@ class Outer {
             .map(|point| point.source.as_str())
             .collect::<Vec<_>>();
         assert!(statements.contains(&"return 2;"), "{statements:?}");
+    }
+
+    /// A line that starts with `+` or `-` is a statement of its own, as a
+    /// builder writes its text (`+"more"`); in brackets it goes on with the
+    /// line before, and an arrow is no `-`.
+    #[test]
+    fn a_kotlin_line_starting_with_a_sign_is_a_statement() {
+        let (obligations, _) = kotlin(
+            "fun page(a: Int, b: Int): Int {\n    p { +\"link\" }\n    +\"more\"\n    // why\n    -b\n    val sum = (a\n        + b)\n    show(a\n        - b)\n    return when (a) {\n        1\n        -> 2\n        else -> 3\n    }\n}\n",
+        );
+        let statements = obligations
+            .manifest
+            .points
+            .iter()
+            .filter(|point| point.kind == PointKind::Statement)
+            .map(|point| point.source.lines().next().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            statements,
+            [
+                "p { +\"link\" }",
+                "+\"more\"",
+                "-b",
+                "val sum = (a",
+                "show(a",
+                "return when (a) {"
+            ]
+        );
+    }
+
+    /// A statement is measured with the annotations it is written with, and a
+    /// probe goes before them: what stands between the two is what the
+    /// compiler takes an annotation for. The grammar reads one as a statement
+    /// by itself where another function follows.
+    #[test]
+    fn a_probe_goes_before_a_statement_s_annotations() {
+        for (body, first) in [
+            ("@OptIn(A::class)\n    return a", "@OptIn(A::class)"),
+            ("@OptIn (A::class) return a", "@OptIn (A::class)"),
+            (
+                "@OptIn(A::class) // why\n    @Suppress(\"X\")\n    return a",
+                "@OptIn(A::class)",
+            ),
+            ("@Marker\n    return a", "@Marker"),
+            ("// first\n    return a", "return a"),
+            ("g(a) // first\n    return a", "return a"),
+            ("@Marker g()\n    return a", "return a"),
+        ] {
+            for after in ["", "fun g() {}\n"] {
+                let source = format!("fun f(a: Int): Int {{\n    {body}\n}}\n{after}");
+                let (obligations, _) = kotlin(&source);
+                let plain = rewrite_plain(&source, &obligations.edits);
+                let last = obligations
+                    .manifest
+                    .points
+                    .iter()
+                    .rfind(|point| point.kind == PointKind::Statement)
+                    .unwrap_or_else(|| panic!("{plain}"));
+                assert_eq!(last.source, "return a", "{plain}");
+                let line = source.lines().position(|line| line.ends_with("return a"));
+                assert_eq!(last.line, line.unwrap() + 1);
+                assert!(
+                    plain.contains(&format!("] = 2; {first}")),
+                    "{first}: {plain}"
+                );
+            }
+        }
+        // A loop's flag is declared there too.
+        let (_, out) = kotlin(
+            "fun f(xs: List<P>) {\n    @Suppress(\"X\")\n    for ((x, y) in xs) { g(x) }\n}\n",
+        );
+        assert!(out.contains("= false; /*line :2:5*/@Suppress"), "{out}");
+    }
+
+    /// A contract named in full opens its function as one imported does: it
+    /// stays first, what it holds is not measured, and what follows it on its
+    /// line is parted from the probe by one semicolon.
+    #[test]
+    fn a_contract_named_in_full_stays_first() {
+        for contract in ["contract", "kotlin.contracts.contract"] {
+            let source = format!(
+                "fun f(a: Any?): Boolean {{ {contract} {{ returns(true) implies (a is String && a != null) }}; return a is String }}\n"
+            );
+            let (obligations, _) = kotlin(&source);
+            let plain = rewrite_plain(&source, &obligations.edits);
+            assert!(
+                plain.contains(&format!("{{ {contract} {{ returns(true)")),
+                "{plain}"
+            );
+            assert!(!plain.contains(";;"), "{plain}");
+            assert!(plain.contains("] = 2; com.supercorp"), "{plain}");
+            assert!(obligations.manifest.decisions.is_empty());
+            assert!(obligations.manifest.limitations.is_empty());
+        }
+    }
+
+    /// A Java condition that assigns only where an operator lets it is
+    /// recorded in the arms of a conditional on it, from which the compiler
+    /// reads what the condition reads: each of these is compiled and run.
+    #[test]
+    fn a_condition_that_may_assign_is_recorded_in_its_arms() {
+        let (_, probed) = java_runs_alike(
+            "class X {\n  static int next = 3;\n  static int next() { return next--; }\n  static int f(int n, boolean b) {\n    int x, y, z, w;\n    if (!(n > 1 && (x = next()) > 2)) return 1;\n    if (n > 5 ? (y = next()) > 0 : (y = 7) > 0) x += y;\n    while ((z = next()) > 0) x += z;\n    if (n < 0 || (w = n) > 3) return x;\n    return x + w;\n  }\n  public static void main(String[] args) {\n    for (int n : new int[] {0, 2, 4, 9}) { next = 3 + n; System.out.println(f(n, n > 2)); }\n  }\n}\n",
+        );
+        assert!(probed.contains("(/*line :6:9*/!("), "{probed}");
+        assert!(probed.contains("true) || true : "), "{probed}");
+        // The loop's assigns whichever way it goes: the call takes it.
+        assert!(
+            probed.contains(", /*line :8:12*/(z = next()) > 0)"),
+            "{probed}"
+        );
+    }
+
+    /// A `for` loop on one line, body and all.
+    #[test]
+    fn a_kotlin_loop_on_one_line_records_whether_it_ran() {
+        let source =
+            "fun f(xs: List<Int>): Int { var n = 0; for (x in xs) { n += x }; return n }\n";
+        let (obligations, _) = kotlin(source);
+        let plain = rewrite_plain(source, &obligations.edits);
+        assert!(plain.contains(" = 2 };  com.supercorp"), "{plain}");
+        assert!(obligations.manifest.limitations.is_empty());
+    }
+
+    /// A call written where a keyword touches what it takes needs a space
+    /// before it.
+    #[test]
+    fn what_would_run_into_a_keyword_is_parted_from_it() {
+        assert!(runs_together("return", "com"));
+        assert!(runs_together("a$", "_b") && runs_together("a_", "1"));
+        assert!(!runs_together("return ", "com") && !runs_together("return", "(com"));
+        assert!(!runs_together("", "com") && !runs_together("return", ""));
+        let (_, probed) = java_runs_alike(
+            "class X {\n  static boolean f(boolean a, boolean b) {\n    return!a || b;\n  }\n  public static void main(String[] args) {\n    System.out.println(f(true, false) + \" \" + f(false, false));\n  }\n}\n",
+        );
+        assert!(probed.contains("return "), "{probed}");
+        // Two probes at one place take one space.
+        let edits = ["a", "b"].map(|text| GoEdit {
+            at: 6,
+            rank: 1,
+            text: text.into(),
+        });
+        assert_eq!(rewrite_plain("return(1)", &edits), "return ba(1)");
+    }
+
+    /// An equality on a safe cast narrows what is cast, which no contract
+    /// tells Kotlin before 2: where the function goes on with the name, the
+    /// condition stays as written.
+    #[test]
+    fn an_equality_on_a_safe_cast_stays_as_written() {
+        for (after, limited) in [("x.length", true), ("1", false)] {
+            let source = format!(
+                "fun f(x: Any?): Int {{\n    if ((x as? String)?.length == 3) return {after}\n    return 0\n}}\n"
+            );
+            let (obligations, out) = kotlin(&source);
+            assert_eq!(
+                !obligations.manifest.limitations.is_empty(),
+                limited,
+                "{out}"
+            );
+            assert_eq!(out.contains(kotlin_conditions::BRANCH), !limited, "{out}");
+        }
+        // One on the name itself is measured, and says what is not null.
+        let (obligations, out) = kotlin(
+            "fun f(x: String?): Int {\n    if (x == \"a\" || x?.length == 2) return x.length\n    return 0\n}\n",
+        );
+        assert!(obligations.manifest.limitations.is_empty());
+        for index in 0..2 {
+            let call = format!("{}(0, {index}, x, \"\", ", kotlin_conditions::CONDITION);
+            assert!(out.contains(&call), "{out}");
+        }
     }
 
     // Coverage of the plain rewrite.

@@ -201,6 +201,11 @@ const KOTLIN_SOURCE: &str = r#"object Classify {
 }
 "#;
 
+/// What instrumented Kotlin calls around its conditions, beside it as in a
+/// run's copy.
+const KOTLIN_CONDITIONS: &str =
+    include_str!("../runtime-assets/jvm/com/supercorp/supercov/SupercovConditions.kt");
+
 fn kotlinc() -> Option<PathBuf> {
     // Through the shared lookup, which knows that on Windows this is a .bat
     // and that a bare name there resolves to .exe and nothing else.
@@ -279,6 +284,7 @@ fun main() {{
         ),
     );
 
+    write(&root, "SupercovConditions.kt", KOTLIN_CONDITIONS);
     let compile = Command::new(&kotlinc)
         .args([
             "-cp",
@@ -287,6 +293,7 @@ fun main() {{
             "classes",
             "Classify.kt",
             "Harness.kt",
+            "SupercovConditions.kt",
             "-nowarn",
         ])
         .current_dir(&root)
@@ -1754,16 +1761,29 @@ object Terse {
 /// Compile a Kotlin file that has already been instrumented, and say what the
 /// compiler said when it refuses.
 fn kotlin_still_compiles(name: &str, source: &str, obligations: &JvmFileObligations) -> bool {
+    kotlin_prints(name, source, obligations, &[&[]]).is_some()
+}
+
+/// What the instrumented Kotlin file's `main` prints, where it has one,
+/// compiled with each of `options`; nothing without a Kotlin compiler. An
+/// option the compiler at hand no longer takes is passed over.
+fn kotlin_prints(
+    name: &str,
+    source: &str,
+    obligations: &JvmFileObligations,
+    options: &[&[&str]],
+) -> Option<Vec<String>> {
     let Some(kotlinc) = kotlinc() else {
         common::skip("jvm", "no Kotlin toolchain found");
-        return false;
+        return None;
     };
-    let Some(javac) = common::tool("javac") else {
+    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
         common::skip("jvm", "no JDK found");
-        return false;
+        return None;
     };
     let root = temporary(name);
     write(&root, &format!("{name}.kt"), source);
+    write(&root, "SupercovConditions.kt", KOTLIN_CONDITIONS);
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("runtime-assets/jvm/com/supercorp/supercov/Supercov.java");
     let probes = obligations.probes.len() + 1;
@@ -1785,18 +1805,132 @@ fn kotlin_still_compiles(name: &str, source: &str, obligations: &JvmFileObligati
         "{}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let compile = Command::new(&kotlinc)
-        .args(["-cp", ".", &format!("{name}.kt"), "-d", "."])
-        .current_dir(&root)
-        .output()
-        .expect("kotlinc");
-    assert!(
-        compile.status.success(),
-        "instrumented Kotlin must still compile:\n{}\n--- source ---\n{source}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
+    let mut printed = Vec::new();
+    for options in options {
+        // With Kotlin's library in it, so that Java alone runs it.
+        let jar = format!("{name}.jar");
+        let compile = Command::new(&kotlinc)
+            .args(["-cp", ".", "-include-runtime", "-d", &jar])
+            .args(["SupercovConditions.kt", &format!("{name}.kt")])
+            .args(*options)
+            .current_dir(&root)
+            .output()
+            .expect("kotlinc");
+        let said = String::from_utf8_lossy(&compile.stderr);
+        if said.contains("is no longer supported") {
+            continue;
+        }
+        assert!(
+            compile.status.success(),
+            "instrumented Kotlin must still compile {options:?}:\n{said}\n--- source ---\n{source}",
+        );
+        if source.contains("fun main(") {
+            let run = Command::new(&java)
+                .arg("-cp")
+                .arg(std::env::join_paths([".", &jar]).unwrap())
+                .arg(format!("app.{name}Kt"))
+                .current_dir(&root)
+                .output()
+                .expect("java");
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            printed.push(String::from_utf8_lossy(&run.stdout).trim().to_owned());
+        }
+    }
     std::fs::remove_dir_all(root).ok();
-    true
+    Some(printed)
+}
+
+/// Kotlin's compiler reads a condition to narrow types in the code after it:
+/// an equality with a constant, a safe call's, a function's with a contract.
+/// Each of these is measured, and the code after it compiles and answers as
+/// before, with this compiler's own rules and with those of Kotlin 1.9, which
+/// takes less from a helper's contract.
+#[test]
+fn what_a_measured_condition_narrows_stays_narrowed() {
+    let _building = common::building();
+    const NARROWED: &str = r#"package app
+
+import kotlin.contracts.ExperimentalContracts
+import kotlin.contracts.contract
+
+enum class Kind { SHORT, LONG; fun size() = name.length }
+
+@OptIn(ExperimentalContracts::class)
+fun text(x: Any?): Boolean { contract { returns(true) implies (x is String) }; return x is String }
+
+class Held(val kind: String?) {
+    fun stored(): Int { if (this.kind == "ab") return this.kind.length; return 0 }
+    fun after(): Int { if (kind != "ab") return 0; return kind.length }
+}
+
+fun constant(x: String?): Int = if (x == "ab") x.length else 0
+fun empty(x: String?): Int = if (x?.isEmpty() == false) x.length else 0
+fun safe(x: String?): Int = if (x?.length == 2 && x[0] == 'a') x.length else 0
+fun negated(x: String?): Int = if (!(x != "ab")) x.length else 0
+fun turned(x: Kind?): Int { if (Kind.LONG == x) return x.size(); return 0 }
+fun either(x: Kind?): Int { if (x == Kind.LONG || x == Kind.SHORT) return x.size(); return 0 }
+fun contracted(x: Any?): Int = if (text(x)) x.length else 0
+fun named(x: String?): Int { val n = x?.length; if (n == 2) return x.length; return 0 }
+fun looped(x: String?): Int { while (x == "ab") { return x.length }; return 0 }
+fun cast(x: Any?): Int = if ((x as? String)?.length == 2) x.length else 0
+fun picked(x: String?): Int = when { x == "ab" -> x.length; else -> 0 }
+fun both(x: String?, y: String?): Int { if (x == "ab" && y == "abc") return x.length + y.length; return 0 }
+fun never(why: String): Nothing = throw IllegalStateException(why)
+fun assigned(x: Int): Int { val y: Int; if (x > 1) y = 1 else never("small"); return y }
+
+fun main() {
+    val texts = listOf<(String?) -> Int>(
+        ::constant, ::empty, ::safe, ::negated, ::contracted, ::named, ::looped, ::cast, ::picked,
+        { both(it, "abc") }, { Held(it).stored() }, { Held(it).after() },
+    )
+    println(texts.map { it("ab") } + texts.map { it("xyz") } + texts.map { it(null) })
+    println(listOf(turned(Kind.LONG), turned(null), either(Kind.SHORT), either(null), assigned(2)))
+}
+"#;
+    let mut next = 0;
+    let mut decisions = 0;
+    let obligations = build_jvm_obligations(
+        "Narrowed.kt",
+        NARROWED,
+        JvmLanguage::Kotlin,
+        &mut next,
+        &mut decisions,
+    )
+    .expect("obligations");
+    // The cast alone stays as written.
+    let left = obligations
+        .manifest
+        .limitations
+        .iter()
+        .map(|limitation| limitation["source"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        left,
+        ["if ((x as? String)?.length == 2) x.length else 0"],
+        "{left:?}"
+    );
+    let instrumented = rewrite(NARROWED, &obligations.edits);
+    let Some(printed) = kotlin_prints(
+        "Narrowed",
+        &instrumented,
+        &obligations,
+        &[&[], &["-language-version", "1.9"]],
+    ) else {
+        return;
+    };
+    let zeros = |count: usize| ", 0".repeat(count);
+    let expected = format!(
+        "[2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 2, 2, 0, 3, 0, 0, 3{}]\n[4, 0, 5, 0, 1]",
+        zeros(7 + 12)
+    );
+    assert!(!printed.is_empty());
+    for printed in printed {
+        assert_eq!(printed.replace("\r\n", "\n"), expected);
+    }
 }
 
 /// `while (node != null)` narrows `node` for the whole loop body, exactly as an

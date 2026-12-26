@@ -836,6 +836,112 @@ mod tests {
         );
     }
 
+    /// A choice between an assignment and its mutant is written for where it
+    /// stands: a value as it is, a statement and a lambda's body as a call,
+    /// as Java has no other expression that is a statement.
+    #[test]
+    fn a_java_choice_is_written_for_where_it_stands() {
+        let s = RUNTIME;
+        let on = format!("{s}.on(3, 0)");
+        for (stands, call) in [
+            (Stands::AsValue, String::new()),
+            (Stands::AsStatement, format!("{s}.v")),
+            (Stands::AsLambda, format!("{s}.body")),
+        ] {
+            let compound = Form::Compound {
+                from: "*=",
+                to: "/=",
+                stands,
+            };
+            assert_eq!(
+                one(
+                    "c *= 2",
+                    JvmLanguage::Java,
+                    crafted((0, 6), vec![(0, 1), (5, 6)], compound)
+                ),
+                format!("{call}({on} ? (c /= 2) : (c *= 2))")
+            );
+            for (prefix, source, hole, choice) in [
+                (true, "++n", (2, 3), "--n : ++n"),
+                (false, "n++", (0, 1), "n-- : n++"),
+            ] {
+                let step = Form::Step {
+                    from: "++",
+                    to: "--",
+                    prefix,
+                    stands,
+                };
+                assert_eq!(
+                    one(source, JvmLanguage::Java, crafted((0, 3), vec![hole], step)),
+                    format!("{call}({on} ? {choice})")
+                );
+            }
+        }
+        // Kotlin's `if` is a statement, and in parentheses a value.
+        for (stands, text) in [
+            (Stands::AsStatement, format!("if ({on}) n-- else n++")),
+            (Stands::AsValue, format!("(if ({on}) n-- else n++)")),
+        ] {
+            let step = Form::Step {
+                from: "++",
+                to: "--",
+                prefix: false,
+                stands,
+            };
+            assert_eq!(
+                one(
+                    "n++",
+                    JvmLanguage::Kotlin,
+                    crafted((0, 3), vec![(0, 1)], step)
+                ),
+                text
+            );
+        }
+    }
+
+    /// A switch in place of what touches the keyword before it is parted from
+    /// it, a value Java narrows only where it is returned is cast for its
+    /// helper, and a Kotlin negation says what it leaves not null.
+    #[test]
+    fn a_switch_compiles_where_its_code_did() {
+        let s = RUNTIME;
+        let returned = |cast: Option<&str>| {
+            crafted(
+                (6, 9),
+                vec![(6, 9)],
+                Form::Return {
+                    value: ReturnValue::Null,
+                    witness: Some("Byte".into()),
+                    cast: cast.map(str::to_owned),
+                },
+            )
+        };
+        assert_eq!(
+            one("return(5)", JvmLanguage::Java, returned(None)),
+            format!("return {s}.<Byte>rN(3, 0, (5))")
+        );
+        assert_eq!(
+            one("return(5)", JvmLanguage::Java, returned(Some("(byte)"))),
+            format!("return {s}.<Byte>rN(3, 0, (byte) ((5)))")
+        );
+        let negated = |known: Option<NotNull>| {
+            crafted((0, 6), vec![(0, 6)], Form::Negate { bound: None, known })
+        };
+        assert_eq!(
+            one("x == 1", JvmLanguage::Kotlin, negated(None)),
+            format!("{NEGATE}(3, 0, x == 1)")
+        );
+        let known = NotNull {
+            path: "x".into(),
+            when: true,
+            cast: false,
+        };
+        assert_eq!(
+            one("x == 1", JvmLanguage::Kotlin, negated(Some(known))),
+            format!("{NEGATE}(3, 0, x, \"\", x == 1)")
+        );
+    }
+
     /// Kotlin calls the same helpers with the type argument after the
     /// name; values with no type argument ignore the declared type.
     #[test]

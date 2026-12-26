@@ -395,7 +395,7 @@ fn shared_is_built_for_the_jvm(root: &Path, module: &str, command: &[String]) ->
         .join("\n");
     // Targets a plugin of the project's own declares leave their source sets.
     // fault-site: jvm-project.shared-is-built-for-the-jvm
-    let source_sets = crate::fault_fs::read_dir(&root.join(module).join("src"))
+    let source_sets = crate::fault_fs::read_dir(root.join(module).join("src"))
         .into_iter()
         .flatten()
         .flatten()
@@ -1364,6 +1364,156 @@ mod tests {
             "{:?}",
             files.excluded
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn words(command: &str) -> Vec<String> {
+        command.split(' ').map(str::to_owned).collect()
+    }
+
+    /// A project that keeps files of several builds is of the one its
+    /// command starts, by whatever path or through a shell, and of the first
+    /// of them where the command does not say.
+    #[test]
+    fn a_build_is_the_one_the_command_starts() {
+        let root = fixture("several-builds");
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(detect_build(&root, &words("mvn test")), JvmBuild::Plain);
+        for (file, build) in [
+            ("build.xml", JvmBuild::Ant),
+            ("settings.gradle.kts", JvmBuild::Gradle),
+            ("pom.xml", JvmBuild::Maven),
+        ] {
+            write(&root, file, "");
+            assert_eq!(detect_build(&root, &words("make test")), build, "{file}");
+        }
+        for (command, build) in [
+            ("./gradlew test", JvmBuild::Gradle),
+            ("gradlew.bat test", JvmBuild::Gradle),
+            ("C:\\app\\gradlew.bat test", JvmBuild::Gradle),
+            ("gradle -p app test", JvmBuild::Gradle),
+            ("./mvnw.cmd verify", JvmBuild::Maven),
+            ("mvnd verify", JvmBuild::Maven),
+            ("/usr/bin/ant test", JvmBuild::Ant),
+            ("./test.sh", JvmBuild::Maven),
+        ] {
+            assert_eq!(detect_build(&root, &words(command)), build, "{command}");
+        }
+        let shell = ["sh", "-c", "cd app && ./gradlew test"].map(str::to_owned);
+        assert_eq!(detect_build(&root, &shell), JvmBuild::Gradle);
+        // One it has no files of is not what it starts.
+        fs::remove_file(root.join("settings.gradle.kts")).unwrap();
+        assert_eq!(detect_build(&root, &shell), JvmBuild::Maven);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What a Gradle command asks for: no flag, no flag's value, and no task
+    /// it leaves out.
+    #[test]
+    fn a_gradle_command_names_its_tasks() {
+        for (command, tasks) in [
+            ("gradle", vec![]),
+            ("gradle --info", vec![]),
+            ("gradle test", vec!["test"]),
+            (
+                "gradle -x :a:lint :a:test --tests Some.name jvmTest -q",
+                vec![":a:test", "jvmTest"],
+            ),
+            (
+                "gradle -p app --settings-file s.gradle.kts check",
+                vec!["check"],
+            ),
+            ("gradle test -I", vec!["test"]),
+        ] {
+            assert_eq!(gradle_tasks(&words(command)), tasks, "{command}");
+        }
+        assert!(gradle_tasks(&[]).is_empty());
+    }
+
+    /// A Multiplatform module's shared code calls the runtime only where
+    /// every target the command builds it for is the JVM.
+    #[test]
+    fn shared_code_is_measured_where_the_command_builds_it_for_the_jvm_alone() {
+        const JVM: &str = "kotlin { jvm() }";
+        const JS: &str = "kotlin {\n    jvm()\n    js (IR) { nodejs() }\n}";
+        const ANDROID: &str = "kotlin { jvm(); androidTarget() }\nandroid { }";
+        for (script, source_sets, command, measured) in [
+            (JVM, "commonMain jvmMain", "make test", true),
+            (JVM, "commonMain", "gradle build", true),
+            // Another target, by the script or by the source set a plugin of
+            // the project's own left.
+            (JS, "commonMain", "gradle build", false),
+            (JS, "commonMain", "gradle test", true),
+            (JS, "commonMain", "gradle clean :app:jvmTest", true),
+            (JS, "commonMain", "gradle jvmTest jsTest", false),
+            (JS, "commonMain", "gradle jvm", false),
+            (
+                JS,
+                "commonMain",
+                "gradle compileKotlinJvm testClasses",
+                true,
+            ),
+            (JS, "commonMain", "gradle", false),
+            (JS, "commonMain", "make test", false),
+            (
+                "kotlin { jvm(); wasmJs { } }",
+                "commonMain",
+                "gradle build",
+                false,
+            ),
+            (
+                "kotlin { jvm(); iosX64() }",
+                "commonMain",
+                "gradle build",
+                false,
+            ),
+            (JVM, "commonMain nativeMain", "gradle build", false),
+            (JVM, "commonMain nativeMain", "gradle test", true),
+            // Android's own `test` builds it for Android too.
+            (ANDROID, "commonMain", "gradle test", false),
+            (ANDROID, "commonMain", "gradle jvmTest", true),
+            (JVM, "commonMain androidMain", "gradle classes", false),
+        ] {
+            let root = fixture("shared");
+            write(&root, "app/build.gradle.kts", script);
+            for source_set in source_sets.split(' ') {
+                write(&root, &format!("app/src/{source_set}/kotlin/A.kt"), "");
+            }
+            let why = format!("{script} {source_sets} {command}");
+            assert_eq!(
+                shared_is_built_for_the_jvm(&root, "app", &words(command)),
+                measured,
+                "{why}"
+            );
+            // And so where the root's script declares the targets.
+            fs::rename(root.join("app/build.gradle.kts"), root.join("build.gradle")).unwrap();
+            assert_eq!(
+                shared_is_built_for_the_jvm(&root, "app", &words(command)),
+                measured,
+                "{why}"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+        // A module whose sources cannot be listed has no other target there.
+        assert!(shared_is_built_for_the_jvm(Path::new("/absent"), ".", &[]));
+    }
+
+    /// Every Gradle script says what the build resolves to: one applied by
+    /// path, and a plugin of the build's own.
+    #[test]
+    fn every_gradle_script_is_a_dependency_file() {
+        let root = fixture("scripts");
+        let scripts = [
+            "build.gradle.kts",
+            "buildSrc/src/main/kotlin/conventions.gradle.kts",
+            "gradle/versions.gradle",
+        ];
+        for script in scripts {
+            write(&root, script, "");
+        }
+        write(&root, "gradle/versions.txt", "");
+        let files = discover_jvm_files(&root, &[]).unwrap();
+        assert_eq!(files.dependency_files, scripts.map(PathBuf::from));
         fs::remove_dir_all(root).unwrap();
     }
 }
