@@ -16,6 +16,7 @@ git checkout -q "$ref"
 export COMPOSER_ROOT_VERSION
 case $name in
   php-parser) COMPOSER_ROOT_VERSION=dev-master ;;
+  termwind) COMPOSER_ROOT_VERSION=2.x-dev ;;
   *) COMPOSER_ROOT_VERSION=dev-main ;;
 esac
 case $name in

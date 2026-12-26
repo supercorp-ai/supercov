@@ -2,7 +2,7 @@
 one machine, in rotated rounds, then their verdicts side by side.
 
 Tools: ours, ours-covers (only the tests that declare to cover the mutant's
-line, as PHPUnit credits them), default (Infection as it comes), covering
+line, as PHPUnit credits them), ours-no-fork (a new process for each mutant), default (Infection as it comes), covering
 (Infection with --only-covering-test-cases), and those two with `phar-` in
 front (with PHPUnit's archive instead of the project's PHPUnit). Each total starts from nothing and holds one
 coverage run: PCOV's for Infection, the prototype's own for the prototype.
@@ -38,7 +38,7 @@ for number in range(rounds):
         where.mkdir()
         mode = tool.removeprefix("phar-")
         script = [here / "mutants.sh", name] if tool.startswith("ours") else [here / "infection.sh", name, mode]
-        extra = {"COVERS": "1"} if tool == "ours-covers" else {"PHAR": "1"} if tool != mode else {}
+        extra = {"COVERS": "1"} if tool == "ours-covers" else {"SUPERCOV_NO_FORK": "1"} if tool == "ours-no-fork" else {"PHAR": "1"} if tool != mode else {}
         with open(where / "script.log", "wb") as log:
             subprocess.run(script, env={**os.environ, "OUT": str(where), **extra}, stdout=log, stderr=log)
         steps = times(where / "times.txt")

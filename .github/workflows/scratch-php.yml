@@ -49,17 +49,16 @@ jobs:
           retention-days: 7
 
   mutation:
-    name: mutation ${{ matrix.project }}
-    if: contains(github.event.head_commit.message, '[mutation]')
+    name: no-fork ${{ matrix.project }}
+    if: contains(github.event.head_commit.message, '[no-fork]')
     runs-on: ubuntu-24.04
     timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { project: psr7, rounds: 3, skip: "", tools: ours ours-covers default covering }
-          - { project: php-parser, rounds: 3, skip: "", tools: ours ours-covers default covering }
-          - { project: diff, rounds: 2, skip: "", tools: ours ours-covers default phar-default phar-covering }
+          - { project: psr7, rounds: 1, skip: "", tools: ours ours-no-fork default }
+          - { project: php-parser, rounds: 1, skip: "", tools: ours ours-no-fork default }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -188,7 +187,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [termwind, math13]
+        project: [termwind]
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2

@@ -229,6 +229,11 @@ final class SupercovMutants
         $length = array_map(static fn (array $tests): int => array_sum(array_intersect_key($state['times'], array_flip($tests))), $plan['reach']);
         usort($plan['mutants'], static fn (array $a, array $b): int => [$length[$b['reach']], $a['n']] <=> [$length[$a['reach']], $b['n']]);
         foreach ($plan['mutants'] as $mutant) {
+            if (getenv('SUPERCOV_NO_FORK') !== false) {
+                // As it has to be where PHP cannot fork: Windows, and Docker's own PHP images.
+                $cold[] = $mutant;
+                continue;
+            }
             if ($mutant['kind'] === 'switch') {
                 $switch[] = $mutant;
                 continue;
