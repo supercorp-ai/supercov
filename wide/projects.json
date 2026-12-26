@@ -40,7 +40,7 @@
 {"name": "clikt", "repo": "ajalt/clikt", "ref": "5.2.1", "jdk": 21, "run": "./gradlew jvmTestClasses", "test": "./gradlew :test:jvmTest"},
 {"name": "kotlin-result", "repo": "michaelbull/kotlin-result", "ref": "2.3.1", "jdk": 21, "run": "./gradlew :kotlin-result:jvmTestClasses :kotlin-result-coroutines:jvmTestClasses", "test": "./gradlew :kotlin-result:jvmTest :kotlin-result-coroutines:jvmTest"},
 {"name": "konform", "repo": "konform-kt/konform", "ref": "v0.11.1", "jdk": 21, "run": "./gradlew jvmTestClasses", "test": "./gradlew jvmTest"},
-{"name": "mordant", "repo": "ajalt/mordant", "ref": "3.1.1", "jdk": 26, "run": "./gradlew :mordant-core:jvmTestClasses", "test": "./gradlew :mordant-core:jvmTest"},
+{"name": "mordant", "repo": "ajalt/mordant", "ref": "3.1.1", "jdk": 26, "run": "./gradlew :mordant:jvmTestClasses", "test": "./gradlew :mordant:jvmTest"},
 {"name": "mockito", "repo": "mockito/mockito", "ref": "v5.25.0", "jdk": 21, "run": "./gradlew :mockito-core:testClasses", "test": "./gradlew :mockito-core:test --tests org.mockito.internal.*"},
 {"name": "vavr", "repo": "vavr-io/vavr", "ref": "v1.1.0", "jdk": 21, "run": "mvn -B test-compile", "test": "mvn -B test -Dtest=io.vavr.collection.VectorTest,io.vavr.control.*Test -Dsurefire.failIfNoSpecifiedTests=false"},
 {"name": "mybatis", "repo": "mybatis/mybatis-3", "ref": "mybatis-3.5.20", "jdk": 21, "run": "./mvnw -B test-compile", "test": "./mvnw -B test -Dtest=org.apache.ibatis.parsing.*Test,org.apache.ibatis.reflection.**.*Test,org.apache.ibatis.type.*Test"},

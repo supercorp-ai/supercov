@@ -28,6 +28,8 @@ timeout 1500 "${compile[@]}" > "$out/plain-compile.log" 2>&1
 code=$?
 if [ $code -ne 0 ]; then tail -40 "$out/plain-compile.log"; say plain-build-failed; exit 0; fi
 say "plain compiled in $((SECONDS - started)) s"
+# Again over what it built, as a measured run finds it: a failure here is the build's own.
+timeout 1500 "${compile[@]}" > "$out/plain-again.log" 2>&1 || { say "plain-again exit $?"; grep -E 'ERROR|^e: ' "$out/plain-again.log" | head -8; }
 
 # <label> <words…>: a run of the command under Supercov; sets `exit` and `log`
 measure() {
@@ -47,7 +49,7 @@ if [[ " $MODES " == *" tests "* ]]; then
   includes=$(python3 "$root/wide/packages.py" .)
   touch "$RUNNER_TEMP/plain"; started=$SECONDS
   # Apache RAT counts what the run before left in .supercov.
-  MAVEN_OPTS="-Drat.skip" JAVA_TOOL_OPTIONS="-javaagent:$BIN/jacocoagent.jar=destfile=$RUNNER_TEMP/jacoco.exec,append=true,classdumpdir=$RUNNER_TEMP/classes,includes=$includes" \
+  MAVEN_OPTS="-Drat.skip -Djacoco.skip" JAVA_TOOL_OPTIONS="-javaagent:$BIN/jacocoagent.jar=destfile=$RUNNER_TEMP/jacoco.exec,append=true,classdumpdir=$RUNNER_TEMP/classes,includes=$includes" \
     timeout 1800 "${test[@]}" > "$out/plain-test.log" 2>&1
   say "plain-test exit $?, $(python3 "$root/wide/tests.py" . "$RUNNER_TEMP/plain") in $((SECONDS - started)) s"
   sleep 1; touch "$RUNNER_TEMP/measured"
