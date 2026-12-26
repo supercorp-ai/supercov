@@ -264,18 +264,18 @@ fn projects(asked: &Asked, copy: &Path, directory: &Path) -> Vec<Project> {
         options.extend(asked.given.clone());
         let notes = notes_of(file, &options);
         let notes = notes.and_then(|notes| Some(notes.strip_prefix(copy).ok()?.to_owned()));
+        let below = |file: &Path| file.strip_prefix(copy).expect("it is below").to_owned();
         Project {
-            // It is below, by `seen`.
-            file: file.and_then(|file| Some(file.strip_prefix(copy).ok()?.to_owned())),
+            file: file.map(below),
             options,
             notes,
         }
     };
-    if named.is_empty() {
-        return vec![project(None, Map::new())];
-    }
     let mut seen = BTreeSet::new();
     let mut projects = Vec::new();
+    if named.is_empty() {
+        projects.push(project(None, Map::new()));
+    }
     while let Some(file) = named.pop() {
         // One that a link leads to is the checkout's, and none of it is
         // measured: it is compiled where it is.
@@ -1447,6 +1447,8 @@ mod tests {
             "fs.write#native-typescript.note.write",
             "fs.create_dir_all#native-typescript.move-to.create-dir-all",
             "fs.rename#native-typescript.move-to.rename",
+            // The third file, after two of declarations.
+            "fs.rename#native-typescript.move-to.rename@3",
         ] {
             write(&fixture.copy("dist/tsconfig.tsbuildinfo"), step);
             let ran = during(step, || fixture.run(BUILD, &["-p", "."]));
@@ -1471,7 +1473,8 @@ mod tests {
         write(&fixture.copy("dist/old.js"), "old");
         let script = r#"
             [ $code ] && { put dist/b.js; put dist/old.js; }
-            [ $code ] || { put dist/a.js; echo "TSFILE: /elsewhere/c.js"; }"#;
+            [ $code ] || put dist/a.js
+            echo "TSFILE: /elsewhere/c.js""#;
         let ran = fixture.run(script, &["-p", "."]);
         assert_eq!((ran.code, &*ran.said, ran.started.len()), (0, "", 2));
         assert_eq!(fixture.read("dist/a.js").unwrap(), "author");
@@ -1489,6 +1492,27 @@ mod tests {
         let ran = during("spawn@2", || fixture.run(script, &["-p", "."]));
         assert_eq!((ran.code, ran.started.len()), (0, 1));
         assert_eq!(fixture.read("dist/a.js").unwrap(), "author");
+    }
+
+    #[test]
+    fn a_project_that_is_no_part_of_the_copy_is_compiled_where_it_is() {
+        let fixture = build();
+        let elsewhere = tempfile::tempdir().unwrap();
+        write(&elsewhere.path().join("tsconfig.json"), "{}");
+        symlink(elsewhere.path(), fixture.copy("away")).unwrap();
+        let script =
+            r#"[ $code ] || put away/a.d.ts; put away/a.js; put away/tsconfig.tsbuildinfo"#;
+        for (strong, started) in [(None, 2), (Some("1"), 1)] {
+            let strong = [("SUPERCOV_STRONG", strong)];
+            let ran = fixture.run_with(script, &["-p", "away"], &strong, false);
+            assert_eq!((ran.code, ran.started.len()), (0, started), "{ran:?}");
+            for file in ["a.js", "tsconfig.tsbuildinfo"] {
+                assert!(elsewhere.path().join(file).is_file(), "{file}");
+            }
+        }
+        // Nothing of it is Supercov's.
+        assert!(!fixture.copy(".supercov/typescript").exists());
+        assert!(!fixture.kept("").exists());
     }
 
     #[test]

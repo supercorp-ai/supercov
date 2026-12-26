@@ -61,10 +61,10 @@ impl Place {
     pub(crate) fn beside(workspace: &Path, name: &str) -> Option<Self> {
         let copy = copy_directory_of(workspace)?;
         let view = copy.with_file_name(format!("{name}{}", number(&copy)?));
-        let project = workspace.strip_prefix(&copy).ok()?.to_owned();
+        let project = workspace.strip_prefix(&copy).expect("it is in the copy");
         project.file_name()?;
         Some(Self {
-            project,
+            project: project.to_owned(),
             named: copy.clone(),
             copy,
             view,
@@ -176,8 +176,9 @@ pub(crate) fn beside(copy: &Path) -> Vec<PathBuf> {
             let (name, second) = name.split_once('.').unwrap_or((name, "2"));
             ["source", "types"].contains(&name) && second.parse::<usize>().is_ok()
         };
+        let directory = copy.parent().expect("it has a name");
         // fault-site: source-view.beside
-        fs::read_dir(copy.parent()?)
+        fs::read_dir(directory)
             .ok()?
             .flatten()
             .filter(|entry| entry.file_name().to_str().is_some_and(of_copy))

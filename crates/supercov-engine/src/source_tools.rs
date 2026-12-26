@@ -613,6 +613,10 @@ mod tests {
                 "fs.symlink#source-tools.refresh-directory.dependencies",
             ),
             ("view", "fs.read_link#source-tools.refresh-directory.link"),
+            (
+                "view",
+                "fs.symlink_metadata#source-tools.refresh-directory.link",
+            ),
             ("view", "fs.symlink#source-tools.refresh-directory.link"),
             ("view", "fs.symlink#source-tools.refresh-directory.nested"),
             ("view", "fs.read#source-tools.refresh-directory.authored"),
