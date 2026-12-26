@@ -344,6 +344,12 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4"
+      # The PHP gates run PHPUnit, and the newest syntax there is.
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+          tools: composer:v2
       # The Go server gate builds its server with `go run`.
       - uses: actions/setup-go@v6
         with:
