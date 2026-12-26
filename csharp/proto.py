@@ -7,6 +7,7 @@
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -88,7 +89,7 @@ class Prototype:
         self.capture.mkdir(parents=True, exist_ok=True)
         self.run(label, self.build_command)
         source, test = Path(self.project["source"]).stem, Path(self.project["test"]).stem
-        captured = list(self.capture.glob(f"{source}.*.rsp"))
+        captured = [f for f in self.capture.glob(f"{source}.*.rsp") if re.fullmatch(r"net[a-z]*[0-9.]+", f.name[len(source) + 1:-len(".rsp")])]
         assert len(captured) == 1, captured
         self.source = str(captured[0])[:-len(".rsp")]
         facts = Path(self.source + ".target").read_text().splitlines()

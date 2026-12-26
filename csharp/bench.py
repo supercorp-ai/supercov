@@ -140,6 +140,9 @@ def stryker(runner, extra):
     if "--annotate" in extra:
         extra = [option for option in extra if option != "--annotate"]
         annotate(at)
+    # `env:NAME=VALUE` sets a variable for the whole run, builds included.
+    env = dict(option[4:].split("=", 1) for option in extra if option.startswith("env:"))
+    extra = [option for option in extra if not option.startswith("env:")]
     binary = tool("dotnet-stryker", STRYKER)
     tests = (at / project["test"]).parent
     results = out / f"stryker-{runner}"
@@ -149,7 +152,7 @@ def stryker(runner, extra):
         "-r json -r cleartext -r html", "--verbosity info --log-to-file", f"--output {results}",
         *(["--test-runner mtp"] if runner == "mtp" else []), *map(shlex.quote, extra),
     ])
-    run(f"stryker-{runner}", f"{binary} {options}", tests, limit=limit)
+    run(f"stryker-{runner}", f"{binary} {options}", tests, limit=limit, env=env)
     # The trace log is hundreds of megabytes on a big project: its end says why it stopped.
     for log in glob.glob(str(results / "**" / "*.txt"), recursive=True):
         if os.path.getsize(log) > 20_000_000:
