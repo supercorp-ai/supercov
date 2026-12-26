@@ -1,0 +1,1 @@
+- Rust: tests are built with the debug information a backtrace reads (`debug = 1`), not with all of it, wherever the project does not say how much it wants. A run after an edit takes up to 15% less time, and `.supercov` needs less room.

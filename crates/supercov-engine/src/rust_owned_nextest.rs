@@ -36,9 +36,9 @@ use crate::{
         parse_nextest_version_output,
     },
     rust_test_runner::{
-        CargoTestInvocation, RustTestRunnerError, flags_for_plan, instrumented_stack_environment,
-        io_error, nextest_list_invocation, nextest_version_arguments, relative_source,
-        snapshot_reader,
+        CargoTestInvocation, RustTestRunnerError, environment_for_plan,
+        instrumented_stack_environment, io_error, nextest_list_invocation,
+        nextest_version_arguments, relative_source, snapshot_reader,
     },
 };
 
@@ -156,17 +156,17 @@ pub(crate) fn run_nextest(
         .and_then(fs::canonicalize)
         .map_err(io_error)?;
     // Resolve the compiler, targets and runners once for this invocation.
-    // The version check, listing, graph and run all use the same flags.
+    // The version check, listing, graph and run all build the same way.
     let resolved =
         resolve_cargo_runner_plan(&project.workspace_root, &project.workspace_root, invocation);
-    let flags = flags_for_plan(project, resolved.as_ref().ok());
+    let build = environment_for_plan(project, resolved.as_ref().ok());
     let cargo = |arguments: &[String]| {
         let mut command = Command::new(&invocation.program);
         command
             .args(arguments)
             .current_dir(&project.workspace_root)
             .env("CARGO_TARGET_DIR", &project.target_directory)
-            .env("RUSTFLAGS", &flags)
+            .envs(build.iter().cloned())
             .env(crate::rust_runtime::RUN_ID_ENV, run_id)
             // Every test process descends from this one, through this
             // program as nextest's runner: a test that starts `wrangler dev`

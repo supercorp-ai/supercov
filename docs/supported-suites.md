@@ -242,6 +242,14 @@ npx supercov -- cargo test --workspace
 npx supercov -- cargo nextest run --workspace
 ```
 
+Tests are built with the debug information a backtrace reads, `debug = 1`,
+which compiles faster than Cargo's default: files, lines and functions, but
+no types or variables. A project that says how much it wants gets that, with
+`debug` in `[profile.dev]` or `[profile.test]` of its `Cargo.toml` or Cargo's
+configuration, or with `CARGO_PROFILE_DEV_DEBUG` or
+`CARGO_PROFILE_TEST_DEBUG`. Tests that read types from their own binary need
+`debug = true` there.
+
 `cross` is not supported yet. Unsupported command shapes fail with an
 explanation instead of silently falling back to plausible but inaccurate
 attribution.

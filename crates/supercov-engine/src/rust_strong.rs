@@ -549,6 +549,10 @@ fn pass(
 
     // The switched build, with every mutant it can hold.
     let places = Places::under(&root);
+    [&places.switched_target, &places.plain_target]
+        .into_iter()
+        .try_for_each(|target| crate::rust_build_cache::open_target(&root, target))
+        .map_err(|error| error.to_string())?;
     let mut unviable = BTreeMap::<usize, String>::new();
     // A Rust Worker a test starts with `wrangler dev`: its wasm must build
     // with the switches, and each test's `wrangler dev` serves it built once
@@ -1251,10 +1255,9 @@ fn cargo_build(
             .args(&arguments)
             .current_dir(&project.workspace_root)
             .env("CARGO_TARGET_DIR", &project.target_directory)
-            .env(
-                "RUSTFLAGS",
-                crate::rust_test_runner::capped_rustflags(project, invocation),
-            ),
+            .envs(crate::rust_test_runner::build_environment(
+                project, invocation,
+            )),
         None,
         stop,
     )
@@ -2084,13 +2087,8 @@ impl Nextest {
     ) -> Result<Self, String> {
         let position = invocation.command_position();
         let prefix = invocation.arguments[..position].to_vec();
-        let environment = [
-            ("CARGO_TARGET_DIR".to_owned(), target.display().to_string()),
-            (
-                "RUSTFLAGS".to_owned(),
-                crate::rust_test_runner::capped_rustflags(project, invocation),
-            ),
-        ];
+        let mut environment = crate::rust_test_runner::build_environment(project, invocation);
+        environment.push(("CARGO_TARGET_DIR".to_owned(), target.display().to_string()));
         let (kept, build) = Self::options(invocation);
         let metadata = target.join("supercov-nextest");
         // fault-site: rust-strong.prepare.create-dir-all
@@ -2214,7 +2212,8 @@ struct DoctestCommand {
     arguments: Vec<String>,
     workspace: PathBuf,
     target: PathBuf,
-    rustflags: String,
+    /// The measured project's `build_environment`.
+    build: Vec<(String, String)>,
     /// All examples in this build, including ones outside the plan.
     listings: Mutex<BTreeMap<String, Vec<String>>>,
 }
@@ -2267,7 +2266,7 @@ impl DoctestCommand {
             arguments,
             workspace: project.workspace_root.clone(),
             target: target.to_path_buf(),
-            rustflags: crate::rust_test_runner::capped_rustflags(project, invocation),
+            build: crate::rust_test_runner::build_environment(project, invocation),
             listings: Mutex::default(),
         }
     }
@@ -2279,7 +2278,7 @@ impl DoctestCommand {
             .args(["-p", package, "--"])
             .current_dir(&self.workspace)
             .env("CARGO_TARGET_DIR", &self.target)
-            .env("RUSTFLAGS", &self.rustflags);
+            .envs(self.build.iter().cloned());
         command
     }
 
@@ -5643,6 +5642,10 @@ exec cargo "$@"
                 .collect(),
         );
         std::fs::write(&request.plan, serde_json::to_vec(&small).unwrap()).unwrap();
+        // The directories it builds in, which are there from the first pass on.
+        let site = "fs.create_dir_all#rust-build-cache.target";
+        let refused = crate::fault::during(site, || run_strong_rust(&request, &mut Vec::new()));
+        assert_eq!(refused.unwrap_err(), "injected fault at fs");
         // Under nextest, the places only nextest reaches.
         let nextest_start = line_of(body, "impl Nextest {");
         let nextest_end = nextest_start

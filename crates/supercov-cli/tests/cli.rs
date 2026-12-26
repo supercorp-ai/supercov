@@ -21112,6 +21112,122 @@ fn a_crate_builds_with_the_rustflags_its_cargo_configuration_sets() {
     }
 }
 
+/// Tests are built with the debug information a backtrace reads and no more:
+/// a test that reads its own, inlined functions included, and a build script
+/// that asks whether there is any see what they see under `cargo test`. The
+/// tests and the doctests share one library, and what the project says about
+/// debug information is kept.
+#[test]
+fn a_rust_build_holds_the_debug_information_a_backtrace_reads() {
+    let project = Project::empty("rust-debug-information");
+    let manifest = "[package]\nname = \"traced\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    project.write("Cargo.toml", manifest);
+    project.write(
+        "build.rs",
+        "fn main() {\n    println!(\"cargo:rustc-env=DEBUG_ASKED={}\", std::env::var(\"DEBUG\").unwrap());\n}\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"#[inline(always)]
+fn inner() -> String {
+    std::backtrace::Backtrace::force_capture().to_string()
+}
+
+/// ```
+/// assert!(traced::outer().contains("traced::outer"));
+/// ```
+pub fn outer() -> String {
+    inner()
+}
+
+pub const DEBUG: &str = env!("DEBUG_ASKED");
+"#,
+    );
+    project.write(
+        "tests/trace.rs",
+        r#"#[test]
+fn reads_its_own_backtrace() {
+    let trace = traced::outer().replace('\\', "/");
+    let mut rest = trace.as_str();
+    for next in [
+        "traced::inner",
+        "src/lib.rs:3",
+        "traced::outer",
+        "src/lib.rs:10",
+        "trace::reads_its_own_backtrace",
+        "tests/trace.rs:3",
+    ] {
+        let at = rest.find(next).unwrap_or_else(|| panic!("{next}: {trace}"));
+        rest = &rest[at + next.len()..];
+    }
+}
+
+#[test]
+fn has_debug_information() {
+    assert_eq!(traced::DEBUG, "true");
+}
+"#,
+    );
+    // Every rustc a build starts, one line each.
+    #[cfg(unix)]
+    {
+        project.write_script(
+            "rustc.sh",
+            "#!/bin/sh\necho \"$@\" >> \"$COMPILED\"\nexec \"$@\"\n",
+        );
+        project.write(
+            ".cargo/config.toml",
+            "[build]\nrustc-wrapper = \"./rustc.sh\"\n",
+        );
+    }
+    project.write(".gitignore", "target/\ncompiled.txt\n");
+    project.git(&["init", "-q"]);
+    let compiled = project.root.join("compiled.txt");
+    // The debug information of each library built for tests to link.
+    let levels = |command: &mut std::process::Command| {
+        std::fs::write(&compiled, "").unwrap();
+        let ran = command
+            .env("COMPILED", &compiled)
+            .env_remove("CARGO_PROFILE_DEV_DEBUG")
+            .env_remove("CARGO_PROFILE_TEST_DEBUG")
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        std::fs::read_to_string(&compiled)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("--crate-name traced ") && !line.contains(" --test "))
+            .filter_map(|line| {
+                Some(
+                    line.split_once("debuginfo=")?
+                        .1
+                        .split(' ')
+                        .next()?
+                        .to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for (profile, plain, measured) in [
+        ("", "2", "1"),
+        ("\n[profile.dev]\ndebug = \"full\"\n", "2", "2"),
+    ] {
+        project.write("Cargo.toml", &format!("{manifest}{profile}"));
+        let mut cargo = std::process::Command::new("cargo");
+        let of_cargo = levels(cargo.arg("test").current_dir(&project.root));
+        let of_supercov = levels(&mut project.supercov_command(&["--", "cargo", "test"]));
+        if cfg!(unix) {
+            assert_eq!(of_cargo, [plain], "{profile}");
+            assert_eq!(of_supercov, [measured], "{profile}");
+        }
+    }
+}
+
 /// A Ruby new enough for Supercov's Ruby frontend (3.3 or newer).
 #[cfg(unix)]
 fn ruby() -> Option<String> {
@@ -21956,7 +22072,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read_to_string@4",
             "fs.read_to_string@5",
             "fs.read_to_string@6",
-            "fs.write@3",
+            "fs.write#rust-project.write-source => rust-project.write-source",
             "fs.write#rust-project.write-runtime => rust-project.write-runtime",
             "fs.create_dir_all#rust-test-runner.evidence-root => rust-test-runner.evidence-root",
             "fs.create_dir_all#rust-build-cache.write => rust-build-cache.write",
@@ -21979,7 +22095,8 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read@5",
             "fs.open@1",
             "fs.read_dir@5",
-            "fs.create_dir_all#rust-run.target => rust-run.target",
+            "fs.create_dir_all#rust-build-cache.target => rust-build-cache.target",
+            "fs.write#rust-build-cache.write-kind => rust-build-cache.write-kind",
             "fs.create_dir_all#rust-build-cache.owner-directory => rust-build-cache.owner-directory",
             "fs.read_dir@11",
             "fs.read_dir#7@3",
