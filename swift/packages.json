@@ -1,0 +1,22 @@
+{
+  "SwiftyJSON": {
+    "repo": "SwiftyJSON/SwiftyJSON", "commit": "3d2544101a03f22b2217d464dc7d359eeb86e159",
+    "edit": "Source/SwiftyJSON/SwiftyJSON.swift", "sources": ["Source/SwiftyJSON"]
+  },
+  "swift-algorithms": {
+    "repo": "apple/swift-algorithms", "commit": "c7ad20f895b0b5548a79cb80013dfb669de8a40f",
+    "edit": "Sources/Algorithms/Chunked.swift", "sources": ["Sources/Algorithms"]
+  },
+  "swift-argument-parser": {
+    "repo": "apple/swift-argument-parser", "commit": "56a2bc5f22e05cce8d3dfddda6112bd7aca01141",
+    "edit": "Sources/ArgumentParser/Parsing/ArgumentSet.swift", "sources": ["Sources/ArgumentParser", "Sources/ArgumentParserToolInfo"]
+  },
+  "swift-collections": {
+    "repo": "apple/swift-collections", "commit": "c423e344e9d88520855da70b8e51c38624895e8b",
+    "edit": "Sources/DequeModule/_DequeSlot.swift", "sources": ["Sources"]
+  },
+  "vapor": {
+    "repo": "vapor/vapor", "commit": "7bb6ad2c83fd7e9b2f68306c2255dd0e5e14f7f0",
+    "edit": "Sources/Vapor/Utilities/URI.swift", "sources": ["Sources/Vapor"], "apt": ["zlib1g-dev"]
+  }
+}

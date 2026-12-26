@@ -1,0 +1,87 @@
+name: scratch swift
+
+# The Swift trial's baselines and prototype. Lives on scratch/swift only.
+on:
+  push:
+    branches: [scratch/swift]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      bench: ${{ steps.plan.outputs.bench }}
+      tools: ${{ steps.plan.outputs.tools }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        run: |
+          echo "bench=$(jq -c '.bench // []' swift/plan.json)" >> "$GITHUB_OUTPUT"
+          echo "tools=$(jq -c '.tools // false' swift/plan.json)" >> "$GITHUB_OUTPUT"
+
+  tools:
+    needs: plan
+    runs-on: ubuntu-24.04
+    container: swift:6.4
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v5
+        id: cache
+        with:
+          path: tools
+          key: swift-tools-${{ hashFiles('swift/tools.sh') }}
+      - if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        run: bash swift/tools.sh
+      - run: ls -la tools
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools
+          path: tools
+          retention-days: 7
+
+  bench:
+    needs: [plan, tools]
+    if: ${{ needs.plan.outputs.bench != '[]' }}
+    name: ${{ matrix.job.package }} ${{ matrix.job.tag }}
+    runs-on: ubuntu-24.04
+    container: swift:6.4
+    timeout-minutes: ${{ matrix.job.minutes || 150 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.bench) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: tools
+          path: tools
+      - run: |
+          apt-get update -qq && apt-get install -y -qq python3 jq unzip curl zlib1g-dev > /dev/null
+          chmod +x tools/* || true
+          git config --global --add safe.directory '*'
+      - name: Measure
+        env:
+          WORK: /work
+          ROUNDS: ${{ matrix.job.rounds || 1 }}
+          LEGS: ${{ matrix.job.legs }}
+          PACKAGE: ${{ matrix.job.package }}
+        run: |
+          export MUTER="$PWD/tools/muter" XCMUTATE="$PWD/tools/xcmutate"
+          python3 swift/bench.py "$PACKAGE" out $LEGS
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.job.package }}-${{ matrix.job.tag || 'base' }}
+          path: out
+          retention-days: 7

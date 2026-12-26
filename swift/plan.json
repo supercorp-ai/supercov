@@ -1,0 +1,8 @@
+{"tools": true,
+ "bench": [
+  {"package": "SwiftyJSON", "legs": "plain coverage muter-plan xcmutate-plan"},
+  {"package": "swift-algorithms", "legs": "plain coverage muter-plan xcmutate-plan"},
+  {"package": "swift-argument-parser", "legs": "plain coverage muter-plan xcmutate-plan"},
+  {"package": "swift-collections", "legs": "plain coverage muter-plan xcmutate-plan"},
+  {"package": "vapor", "legs": "plain coverage muter-plan xcmutate-plan"}
+ ]}
