@@ -801,7 +801,7 @@ fn run_javascript(
             })
         })
     };
-    let git = crate::integrity::git_integrity_beside(&root);
+    let git = crate::integrity::GitBeside::of(&root);
     // Two copies' runtimes in one process, where a suite runs Supercov, keep
     // apart by this name.
     let collector_id = format!(
@@ -1533,7 +1533,7 @@ fn run_javascript(
     });
     let given_back = || -> Result<_, String> {
         // The checkout as it was before anything is written back to it.
-        integrity.git = git.join().unwrap_or_else(crate::threads::rethrow);
+        integrity.git = git.said();
         // Leave the real working tree as the command alone would have:
         // updated snapshots, generated fixtures, and reports belong in the
         // repository, not in the cache. Deletions and instrumented-source

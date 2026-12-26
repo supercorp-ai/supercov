@@ -753,10 +753,27 @@ fn git_integrity(root: &Path) -> Option<GitIntegrity> {
 }
 
 /// [`git_integrity`] on a core of its own: git reads the whole checkout, and
-/// so does the fingerprint beside it.
-pub(crate) fn git_integrity_beside(root: &Path) -> crate::threads::Thread<Option<GitIntegrity>> {
-    let root = root.to_owned();
-    crate::threads::spawn(move || git_integrity(&root))
+/// so does the fingerprint beside it. Where the run ends without the answer,
+/// it has waited for it all the same: git would still be in the project's
+/// folder, with the index locked for the command after Supercov's.
+pub(crate) struct GitBeside(Option<crate::threads::Thread<Option<GitIntegrity>>>);
+
+impl GitBeside {
+    pub(crate) fn of(root: &Path) -> Self {
+        let root = root.to_owned();
+        Self(Some(crate::threads::spawn(move || git_integrity(&root))))
+    }
+
+    pub(crate) fn said(mut self) -> Option<GitIntegrity> {
+        let asked = self.0.take();
+        asked.and_then(|git| git.join().unwrap_or_else(crate::threads::rethrow))
+    }
+}
+
+impl Drop for GitBeside {
+    fn drop(&mut self) {
+        let _ = self.0.take().map(crate::threads::Thread::join);
+    }
 }
 
 /// Lockfiles an install rewrites: no line of one is code a change holds.
@@ -1095,10 +1112,10 @@ pub fn create_run_integrity(
     project: &CoverageProject,
     frontend: &FrontendIntegrityInputs,
 ) -> Result<RunIntegrity, IntegrityError> {
-    let git = git_integrity_beside(root);
+    let git = GitBeside::of(root);
     let inputs = JavascriptInputs::read(root, project, ProjectFiles::of(root)?)?;
     let mut integrity = inputs.integrity(frontend)?;
-    integrity.git = git.join().unwrap_or_else(crate::threads::rethrow);
+    integrity.git = git.said();
     Ok(integrity)
 }
 
@@ -1115,7 +1132,7 @@ pub fn create_explicit_run_integrity(
     if !valid_sha256(&frontend.engine_execution_sha256) {
         return Err(IntegrityError::InvalidEngineDigest("execution engine"));
     }
-    let git = git_integrity_beside(root);
+    let git = GitBeside::of(root);
     let source = digest_files(root, inputs.source_files.iter().map(|path| root.join(path)))?;
     let tests = digest_files(root, inputs.test_files.iter().map(|path| root.join(path)))?;
     let dependencies = digest_manifests(
@@ -1181,7 +1198,7 @@ pub fn create_explicit_run_integrity(
     Ok(RunIntegrity {
         schema_version: RUN_INTEGRITY_SCHEMA_VERSION,
         instrumenter_version: format!("supercov-{}-{}", frontend.language, frontend.version),
-        git: git.join().unwrap_or_else(crate::threads::rethrow),
+        git: git.said(),
         fingerprint: RunFingerprint {
             // The frozen store contract names the digest primitive here. The
             // domain-separation version belongs to the producer implementation,
