@@ -172,13 +172,34 @@ class Coverage {
         state['$line'] = hit ? 1 : 0;
         lcov.writeln('DA:$line,${hit ? 1 : 0}');
       }
+      final source = File(p.join(workspace.package, name)).readAsStringSync();
+      final starts = [0, for (var i = 0; i < source.length; i++) if (source.codeUnitAt(i) == 10) i + 1];
+      int lineOf(int offset) {
+        var low = 0, high = starts.length - 1;
+        while (low < high) {
+          final middle = (low + high + 1) >> 1;
+          if (starts[middle] <= offset) {
+            low = middle;
+          } else {
+            high = middle - 1;
+          }
+        }
+        return low + 1;
+      }
+
+      // Where the code of each point starts, to compare with other tools.
+      final at = <int, int>{};
+      for (final span in [...map.statements, ...map.regions]) {
+        final line = lineOf(span.start);
+        if (line < (at[span.point] ?? 1 << 30)) at[span.point] = line;
+      }
       final branchRows = <List<Object?>>[];
       for (final branch in map.branches) {
         for (final (i, point) in branch.points.indexed) {
           arms++;
           final hit = ran(point);
           if (hit) armsRan++;
-          branchRows.add([branch.kind, branch.line, i, hit ? 1 : 0]);
+          branchRows.add([branch.kind, branch.line, i, hit ? 1 : 0, at[point]]);
           lcov.writeln('BRDA:${branch.line},${branch.offset},$i,${hit ? 1 : 0}');
         }
       }
@@ -208,7 +229,12 @@ class Coverage {
         }
         decisionRows.add([decision.line, decision.shape, shown]);
       }
-      files[name] = {'lines': state, 'branches': branchRows, 'decisions': decisionRows};
+      files[name] = {
+        'lines': state,
+        'branches': branchRows,
+        'decisions': decisionRows,
+        'functions': [for (final function in map.functions) [function.name, function.line, ran(function.point) ? 1 : 0]],
+      };
     }
     final tests = evidence.scopes.where((scope) => scope.kind == 'test').toList();
     final totals = <String, Object?>{

@@ -81,6 +81,8 @@ class Mutant {
         'line': line,
         'column': column,
         'operator': operator,
+        'start': start,
+        'end': end,
         'original': original,
         'description': description,
         'place': place.name,
@@ -105,20 +107,42 @@ class MutantFile {
 
 /// A stretch of generated text that belongs to a mutant's changed copy.
 class Copy {
-  Copy(this.mutant, this.start);
+  Copy(this.mutant, this.start, {required this.added});
   final int mutant;
   final int start;
   int end = 0;
+
+  /// Whether the text stands beside the original, so that its line breaks move
+  /// what follows.
+  final bool added;
 }
 
 class Built {
   Built(this.text, this.copies);
   final String text;
   final List<Copy> copies;
+
+  /// The line of the original source at [offset] of the text, which no copy
+  /// contains.
+  int lineAt(int offset) {
+    int breaks(int from, int to) {
+      var count = 0;
+      for (var i = from; i < to; i++) {
+        if (text.codeUnitAt(i) == 10) count++;
+      }
+      return count;
+    }
+
+    var line = 1 + breaks(0, offset);
+    for (final copy in copies) {
+      if (copy.added && copy.end <= offset) line -= breaks(copy.start, copy.end);
+    }
+    return line;
+  }
 }
 
 /// Writes [file] with every mutant behind a switch, and with [own], if given,
-/// in place for good. No line moves.
+/// in place for good.
 Built build(MutantFile file, String runtime, {Mutant? own}) {
   final sites = [
     for (final mutant in file.mutants)
@@ -194,7 +218,7 @@ Built build(MutantFile file, String runtime, {Mutant? own}) {
             : '(${on(mutant)}?(${changed(mutant)}):($original))';
       } else if (mutant.statement) {
         // Marks an empty copy, so that an error here can be traced.
-        text = 'if(!(${on(mutant)}))\uE000${mutant.id}\uE001{$original}\uE002';
+        text = 'if(!(${on(mutant)}))\uE000${mutant.id}!\uE001{$original}\uE002';
       } else {
         text = '(${on(mutant)}?(${changed(mutant)}):($original))';
       }
@@ -218,7 +242,8 @@ Built build(MutantFile file, String runtime, {Mutant? own}) {
     switch (marked.codeUnitAt(i)) {
       case 0xE000:
         final end = marked.indexOf('\uE001', i);
-        final copy = Copy(int.parse(marked.substring(i + 1, end)), out.length);
+        final own = marked.substring(i + 1, end);
+        final copy = Copy(int.parse(own.replaceFirst('!', '')), out.length, added: !own.endsWith('!'));
         copies.add(copy);
         open.add(copy);
         i = end;

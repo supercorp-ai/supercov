@@ -6,6 +6,7 @@ Steps: fixture   cov:<project>   mut:<project>[:<files,>[:<options,>]]
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +31,17 @@ def build(out):
     subprocess.run(['dart', 'compile', 'exe', 'bin/supercov_dart.dart', '-o', TOOL], cwd=proto, check=True)
 
 
+def limited(args, seconds, **options):
+    """Runs a command in a group of its own and ends all of it after a limit."""
+    process = subprocess.Popen([str(a) for a in args], start_new_session=True, **options)
+    try:
+        return process.wait(seconds)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        return f'stopped after {seconds} s'
+
+
 def show(path, lines=60):
     text = Path(path).read_text(errors='replace').replace('\r', '\n').splitlines()
     print('\n'.join(text[-lines:]), flush=True)
@@ -42,7 +54,7 @@ def try_package(name, package, out, command, vm_command, env=None):
 
     def run(label, args):
         with open(out / 'logs' / f'{name}-{label}.log', 'w') as log:
-            code = subprocess.run([str(a) for a in args], cwd=package, stdout=log, stderr=subprocess.STDOUT, env=env).returncode
+            code = limited(args, 240, cwd=package, stdout=log, stderr=subprocess.STDOUT, env=env)
         print(f'== {name} {label}: exit {code}', flush=True)
         return code
 
@@ -57,7 +69,7 @@ def try_package(name, package, out, command, vm_command, env=None):
     show(out / 'logs' / f'{name}-ours.log', 90 if code else 8)
     if (report / 'lcov.info').exists() and lcov.exists():
         subprocess.run([sys.executable, HERE / 'compare.py', out / f'{name}-vm.info', report / 'lcov.info', package,
-                        out / f'{name}-compare.json'])
+                        out / f'{name}-compare.json', report / 'report.json'])
     copy = next(iter(Path('/tmp/supercov-dart').glob(f'*/*')), None)
     return copy
 
@@ -67,8 +79,8 @@ def mutate(name, package, out, command, options=()):
     (out / 'logs').mkdir(parents=True, exist_ok=True)
     log = out / 'logs' / f'{name}-mutate.log'
     with open(log, 'w') as file:
-        code = subprocess.run([str(a) for a in [TOOL, 'mutate', '--out', out / f'{name}-mutate', *options, '--', *command]],
-                              cwd=package, stdout=file, stderr=subprocess.STDOUT).returncode
+        code = limited([TOOL, 'mutate', '--out', out / f'{name}-mutate', *options, '--', *command], 240,
+                       cwd=package, stdout=file, stderr=subprocess.STDOUT)
     print(f'== {name} mutate: exit {code}', flush=True)
     show(log, 70 if code else 5)
 

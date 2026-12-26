@@ -199,17 +199,18 @@ class Mutation {
       // proved is lost. Give every mutant of the function a body of its own.
       final source = _sources[name]!;
       int lineOf(int offset) => '\n'.allMatches(source.substring(0, offset)).length + 1;
+      final at = built.lineAt(offset);
       var found = false;
       for (final mutant in files[name]!.mutants) {
         if (mutant.place != Place.here || mutant.body == null) continue;
-        if (lineOf(mutant.body!.$1) <= error.line && error.line <= lineOf(mutant.body!.$2)) {
+        if (lineOf(mutant.body!.$1) <= at && at <= lineOf(mutant.body!.$2)) {
           moved.add(mutant);
           found = true;
         }
       }
       if (!found) {
         for (final mutant in files[name]!.mutants) {
-          if (mutant.line == error.line && mutant.place != Place.nowhere) moved.add(mutant);
+          if (mutant.line == at && mutant.place != Place.nowhere) moved.add(mutant);
         }
       }
     }
@@ -247,6 +248,9 @@ class Mutation {
     ));
     final (output, errors) = await _compiler.compile(runner);
     if (errors.isNotEmpty) {
+      for (final error in errors) {
+        log('  ${error.path}:${error.line}:${error.column} ${error.message}');
+      }
       throw StateError('The runner does not compile: ${errors.first.path}:${errors.first.line} ${errors.first.message}');
     }
     _output['main'] = File(output!).copySync(p.join(root, 'main.dill')).path;

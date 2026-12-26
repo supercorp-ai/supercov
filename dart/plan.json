@@ -1,5 +1,3 @@
 [
-  {"project": "dev", "tag": "mutants", "script": "dev.py", "steps": "fixture mut:bloc mut:shelf mut:flutter_bloc", "minutes": 20},
-  {"project": "bloc", "tag": "rival", "steps": "mt-dry mutant:3000", "minutes": 58},
-  {"project": "shelf", "tag": "rival", "steps": "mt-dry mutant:3000", "minutes": 58}
+  {"project": "dev", "tag": "mutants2", "script": "dev.py", "steps": "fixture mut:bloc mut:shelf mut:flutter_bloc", "minutes": 20}
 ]

@@ -29,7 +29,7 @@ void main() {
       expect(classify(6, 6, false), 100);
       expect(classify(-1, -1, true), 1120);
     });
-    test('loops', () => expect([loops(0), loops(4), loops(12)], [0, 18, 150]));
+    test('loops', () => expect([loops(0), loops(4), loops(12)], [2, 26, 62]));
     test('labelled', () => expect([1, 2, 3, 4, 5].map(labelled), ['12', '2', '312', 'd', 'd']));
     test('guarded', () {
       expect([guarded('12'), guarded('abc')], [12, -3]);

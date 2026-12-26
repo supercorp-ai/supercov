@@ -49,8 +49,15 @@ import 'dart:ffi';
 import 'dart:ui' show IsolateNameServer, PlatformDispatcher;
 import 'package:flutter_test/flutter_test.dart' show LocalFileComparator, autoUpdateGoldenFiles, goldenFileComparator;
 ''' : ''}
-import 'package:test_api/backend.dart';
+import 'package:test_api/src/backend/declarer.dart';
+import 'package:test_api/src/backend/group.dart';
+import 'package:test_api/src/backend/invoker.dart';
+import 'package:test_api/src/backend/live_test.dart';
 import 'package:test_api/src/backend/operating_system.dart';
+import 'package:test_api/src/backend/runtime.dart';
+import 'package:test_api/src/backend/suite.dart';
+import 'package:test_api/src/backend/suite_platform.dart';
+import 'package:test_api/src/backend/test.dart';
 
 import '$runtime' as s;
 import '$recorder' as c;
