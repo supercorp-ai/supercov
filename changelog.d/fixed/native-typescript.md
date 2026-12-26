@@ -1,0 +1,3 @@
+- **TypeScript 7: `tsc` reports the errors it reports without Supercov, and writes the same declarations.** A type error in a measured file went unseen, and `tsc -b` over projects that refer to each other could stop on errors your files do not have.
+- After a run whose command lints with Biome, oxlint, dprint, cspell or knip, Vitest or Jest started without Supercov no longer runs each test twice. A copy of your source stayed in `.supercov`, where they found it.
+- Biome, oxlint, dprint, cspell and knip read your source as you wrote it in a package of a monorepo too.
