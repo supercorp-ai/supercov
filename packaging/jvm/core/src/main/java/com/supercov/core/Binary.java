@@ -1,6 +1,7 @@
 package com.supercov.core;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
@@ -174,7 +175,7 @@ class Binary {
                 tar.readFully(header);
                 long size = Long.parseLong("0" + text(header, 124, 12), 8);
                 boolean wanted = text(header, 0, 100).equals("package/bin/" + name);
-                try (OutputStream file = wanted ? Files.newOutputStream(to) : null) {
+                try (OutputStream file = wanted ? new BufferedOutputStream(Files.newOutputStream(to)) : null) {
                     byte[] block = new byte[512];
                     for (long left = size; left > 0; left -= block.length) {
                         tar.readFully(block);

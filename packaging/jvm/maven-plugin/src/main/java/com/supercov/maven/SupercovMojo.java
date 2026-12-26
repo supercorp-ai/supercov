@@ -159,7 +159,8 @@ abstract class SupercovMojo extends AbstractMojo {
      */
     private static List<String> typed() {
         String line = System.getProperty("sun.java.command", "");
-        List<String> typed = new ArrayList<>(line.contains("classworlds") ? Arrays.asList(line.split(" ")) : Collections.<String>emptyList());
+        boolean own = line.contains("classworlds") || line.contains("MavenWrapperMain");
+        List<String> typed = new ArrayList<>(own ? Arrays.asList(line.split(" ")) : Collections.<String>emptyList());
         typed.removeAll(Words.of(Objects.toString(System.getenv("MAVEN_ARGS"), "")));
         return typed;
     }
