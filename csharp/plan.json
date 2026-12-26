@@ -2,12 +2,12 @@
  "baselines": [],
  "prototypes": [
   {
-   "project": "serilog",
+   "project": "mediatr",
    "steps": "coverage rust mutate"
   },
   {
-   "project": "guardclauses",
-   "steps": "coverage rust"
+   "project": "polly",
+   "steps": "coverage rust mutate"
   }
  ]
 }

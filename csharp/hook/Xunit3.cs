@@ -119,6 +119,7 @@ namespace SupercovHook
     {
         static List<IXunitTestCase> Find(IXunitTestAssembly assembly, Type[] types)
         {
+            Xunit.TestContext.SetForInitialization(null, false, false);
             var found = new List<IXunitTestCase>();
             var options = new Options();
             options.SetValue<bool?>("xunit.discovery.PreEnumerateTheories", true);
