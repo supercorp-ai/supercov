@@ -698,14 +698,6 @@ fn runtime_declarations() -> String {
         ("parenthesizedAssignmentValue", 0),
         ("withRequestPhase", 0),
     ];
-    const OTHERS: &[&str] = &[
-        "coverageHit",
-        "defaultEnteredV2",
-        "mcdcBegin",
-        "registerProbeV2",
-        "coverageHitV2",
-        "mcdcEndV2",
-    ];
     // Generated files must be immune to the HOST project's lint policy --
     // the same rule the Rust runtime enforces with #[allow(warnings)].
     // Next.js runs the project's eslint over the build graph, and
@@ -720,7 +712,7 @@ fn runtime_declarations() -> String {
             "export declare function {name}<T>({leading}value: T, ...rest: any[]): T;\n"
         ));
     }
-    for name in OTHERS {
+    for name in crate::js_instrumenter::UNTYPED_HELPERS {
         text.push_str(&format!(
             "export declare function {name}(...args: any[]): any;\n"
         ));
@@ -1101,8 +1093,7 @@ fn compact_runtime(runtime_source: &str) -> String {
 }
 
 /// Where the declaration of a file's first helper starts: `<name> =
-/// <global>.mcdcBegin`, or, in TypeScript, `<name>: typeof import("…")
-/// .mcdcBegin = <global>.mcdcBegin`.
+/// <global>.mcdcBegin`, or, in TypeScript, `<name>: any = <global>.mcdcBegin`.
 fn helper_declaration(code: &str, name: &str) -> Option<usize> {
     // Spaced as the code generator prints it or as the copy of the author's
     // text inserts it, on one line: `h = g.mcdcBegin` or `h=g.mcdcBegin`.
@@ -1948,9 +1939,9 @@ impl<'a> JavascriptFrontend<'a> {
         if output.runtime.is_none() {
             return Ok(());
         }
-        // A directly run TypeScript file names its helpers' types from the
-        // runtime's declarations, which sit beside the runtime in the
-        // workspace.
+        // A directly run TypeScript file names the types of the helpers that
+        // hand its values back from the runtime's declarations, which sit
+        // beside the runtime in the workspace.
         if output
             .code
             .contains(crate::js_instrumenter::RUNTIME_TYPES_MODULE)
@@ -3478,7 +3469,7 @@ for (const x of [1]) { break; }\n";
     /// author's first code shares their line and still maps to its own place.
     #[test]
     fn a_longer_helper_type_specifier_moves_the_authors_columns_with_it() {
-        let source = "export const a = 1;\n";
+        let source = "export const a = (b?: number) => b ?? 1;\n";
         let mut output =
             crate::js_instrumenter::instrument_direct_candidate(source, "src/a.ts").unwrap();
         let from = crate::js_instrumenter::RUNTIME_TYPES_MODULE;
@@ -3545,22 +3536,13 @@ for (const x of [1]) { break; }\n";
             (format!("var x = 1;\nvar h_1 = {VALUE}, c_1 = 2;"), Some(15)),
             // As the copy of the author's text inserts it.
             (format!("var h_1={VALUE},c_1=2;const a = 1;"), Some(4)),
-            (
-                format!("var h_1:typeof import(\"./r.mjs\").mcdcBegin={VALUE};"),
-                Some(4),
-            ),
-            (
-                format!("var h_1: typeof import(\"./r.mjs\").mcdcBegin = {VALUE}, c_1 = 2;"),
-                Some(4),
-            ),
+            (format!("var h_1:any={VALUE};"), Some(4)),
+            (format!("var h_1: any = {VALUE}, c_1 = 2;"), Some(4)),
             // A use of the name elsewhere is not its declaration.
             (format!("h_1(); var h_1 = {VALUE};"), Some(11)),
             (format!("oh_1 = 1;\nconst h_1 = {VALUE};\n"), Some(16)),
             // Another value, typed or not, or no such name.
-            (
-                "var h_1: typeof import(\"./r.mjs\").mcdcBegin = other.mcdcBegin;".into(),
-                None,
-            ),
+            ("var h_1: any = other.mcdcBegin;".into(), None),
             ("var h_1 = other.mcdcBegin;".into(), None),
             ("var x = 1;".into(), None),
         ] {
