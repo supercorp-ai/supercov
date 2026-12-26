@@ -4368,6 +4368,11 @@ for (const x of [1]) { break; }\n";
         let small = without_comments(&functions);
         assert!(printed(&small) == printed(&functions));
         assert!(small.len() < functions.len() * 2 / 3 && script.is_ascii());
+        assert_eq!(
+            without_comments("/* a\n * b */\n\n  // c\n  let d = `\n  // e\n`;\n"),
+            "let d = `\n  // e\n`;\n"
+        );
+        assert_eq!(without_comments(""), "");
     }
 
     /// The collector's id replaces the runtime's marker in either quote;

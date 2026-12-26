@@ -21010,9 +21010,10 @@ export function shapes(n: number): unknown {
 
     /// A returned equality over a property TypeScript narrows its object by
     /// stays as written, through `!` and a private field too; one over a
-    /// literal key of a call's result is only a value, and is recorded. A
-    /// block of one statement returns nothing. An argument is recorded the
-    /// same way: an assertion's argument over a name narrows.
+    /// literal key of a call's result is only a value, and is recorded, and so
+    /// is the `typeof` of one. A block of one statement returns nothing. An
+    /// argument is recorded the same way: an assertion's argument over a name
+    /// narrows.
     #[test]
     fn a_returned_equality_is_recorded_only_where_no_operand_narrows() {
         MUTANTS_FOR_TEST.with(|flag| flag.set(Some(true)));
@@ -21038,6 +21039,12 @@ export function shapes(n: number): unknown {
             "  new Set([0]).add(Number(g() !== 2));\n",
             "  f(x !== null);\n",
             "}\n",
+            "export function numeric(g: () => unknown, x: unknown) {\n",
+            "  return [typeof g() === 'number', () => typeof x === 'number'];\n",
+            "}\n",
+            "export function gives(g: () => unknown) {\n",
+            "  return typeof g() === 'number';\n",
+            "}\n",
         );
         let code = instrument_candidate(source, "src/sites.ts").unwrap().code;
         MUTANTS_FOR_TEST.with(|flag| flag.set(None));
@@ -21045,6 +21052,7 @@ export function shapes(n: number): unknown {
             "\"src/sites.ts:11:10\"",
             "\"src/sites.ts:18:5\"",
             "\"src/sites.ts:19:27\"",
+            "\"src/sites.ts:26:10\"",
         ] {
             assert!(code.contains(recorded), "{recorded}:\n{code}");
         }
@@ -21053,6 +21061,7 @@ export function shapes(n: number): unknown {
             "\"src/sites.ts:8:10\"",
             "\"src/sites.ts:14:9\"",
             "\"src/sites.ts:20:5\"",
+            "\"src/sites.ts:23:42\"",
         ] {
             assert!(!code.contains(untouched), "{untouched}:\n{code}");
         }
