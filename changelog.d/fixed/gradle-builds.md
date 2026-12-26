@@ -1,0 +1,1 @@
+- Gradle projects laid out in other ways are measured: tests in `buildSrc` and in included builds, projects whose scripts are named after them (`core/core.gradle`), projects with no script of their own, and tests a `make` target or a script starts Gradle for. The build state of such projects also no longer ends up in your checkout.

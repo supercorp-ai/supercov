@@ -877,6 +877,14 @@ whatever else your `junit-platform.properties` set; and it stops the copy
 failing its build on warnings, because the copy holds instrumented code your
 project never wrote a style policy for. Warnings are still reported.
 
+Gradle skips a test task whose inputs are what they were, and a test that does
+not run records no coverage. In the copy every task that runs tests or a
+program (`Test`, `JavaExec`) therefore always runs; every other task runs only
+where something changed, so a second run compiles what you edited and nothing
+else. A task of your own that starts the tests another way, and that Gradle
+finds up to date, needs `--rerun-tasks` in your command:
+`npx supercov -- ./gradlew integrationTest --rerun-tasks`.
+
 If tests do run concurrently anyway, Supercov says so and stops attributing
 rather than reporting numbers nobody can trust: statements and branches still
 count run-wide, and condition coverage is dropped, because concurrent
