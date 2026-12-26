@@ -49,7 +49,7 @@ if [[ " $MODES " == *" tests "* ]]; then
   includes=$(python3 "$root/wide/packages.py" .)
   touch "$RUNNER_TEMP/plain"; started=$SECONDS
   # Apache RAT counts what the run before left in .supercov.
-  MAVEN_OPTS="-Drat.skip -Djacoco.skip" JAVA_TOOL_OPTIONS="-javaagent:$BIN/jacocoagent.jar=destfile=$RUNNER_TEMP/jacoco.exec,append=true,classdumpdir=$RUNNER_TEMP/classes,includes=$includes" \
+  MAVEN_OPTS="-Drat.skip=true -Djacoco.skip=true" JAVA_TOOL_OPTIONS="-javaagent:$BIN/jacocoagent.jar=destfile=$RUNNER_TEMP/jacoco.exec,append=true,classdumpdir=$RUNNER_TEMP/classes,includes=$includes" \
     timeout 1800 "${test[@]}" > "$out/plain-test.log" 2>&1
   say "plain-test exit $?, $(python3 "$root/wide/tests.py" . "$RUNNER_TEMP/plain") in $((SECONDS - started)) s"
   sleep 1; touch "$RUNNER_TEMP/measured"
