@@ -453,7 +453,7 @@ impl<Operations: WorkspaceOperations> Around<'_, Operations> {
             Ok(())
         });
         if made.is_err() {
-            let _ = fs::remove_dir_all(to);
+            let _ = fs::remove_file(to).or_else(|_| fs::remove_dir_all(to));
         }
         made.is_ok()
     }
@@ -483,6 +483,10 @@ impl<Operations: WorkspaceOperations> Around<'_, Operations> {
             left_out: BTreeMap::new(),
         };
         walk.directory(from, to, &local_name(local))?;
+        // What is no package's own, as another checkout, has no copy.
+        if !fs::symlink_metadata(to).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(WorkspaceError::UnsupportedEntry(from.to_owned()));
+        }
         self.operations.copy_files(&walk.files)?;
         self.whole.push(Whole {
             package: from.to_owned(),
@@ -957,6 +961,12 @@ fn copy_project<Operations: WorkspaceOperations>(
     );
     copied?;
     let beside = linked?;
+    walk.files.clear();
+    for folder in beside.dependents.built() {
+        let (from, to) = (roots.source.join(folder), roots.destination.join(folder));
+        walk.directory(&from, &to, &local_name(folder))?;
+    }
+    operations.copy_files(&walk.files)?;
     // Written over what was copied.
     #[cfg(not(unix))]
     for (tools, to) in &walk.launchers {

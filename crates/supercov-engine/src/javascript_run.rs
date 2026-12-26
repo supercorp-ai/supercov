@@ -2048,7 +2048,7 @@ fn run_javascript(
 
 /// Where JavaScript builds write their output: none is source, and the copy
 /// a command runs in starts without them.
-const BUILD_OUTPUTS: &[&str] = &[
+pub(crate) const BUILD_OUTPUTS: &[&str] = &[
     ".next",
     ".nuxt",
     ".output",

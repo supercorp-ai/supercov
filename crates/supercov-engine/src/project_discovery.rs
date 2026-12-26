@@ -144,7 +144,7 @@ fn regular_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn source_file(path: &Path) -> bool {
+pub(crate) fn source_file(path: &Path) -> bool {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())

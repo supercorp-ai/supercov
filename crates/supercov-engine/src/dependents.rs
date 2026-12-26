@@ -16,12 +16,14 @@
 //!
 //! The copy starts without the project's build, though, which is what most
 //! packages are entered by. Where the checkout has one and the command makes
-//! none, those that use the project have the checkout's.
+//! none, those that use the project have the checkout's, unless some of what
+//! they import is in the source: then the copy has that build too.
 
 use crate::ant_build::normalized;
 use crate::fault_fs as fs;
+use crate::javascript_run::BUILD_OUTPUTS;
 use crate::lifecycle::atomic_cache_write;
-use crate::project_discovery::command_builds;
+use crate::project_discovery::{command_builds, source_file};
 use crate::threads::parallel_map;
 use crate::workspace::{enclosing_tree, is_left_out};
 use serde::{Deserialize, Serialize};
@@ -85,6 +87,8 @@ pub(crate) struct Dependents {
     around: BTreeSet<PathBuf>,
     /// The project, where its copy has what is imported of it.
     project: Option<PathBuf>,
+    /// The folders of the checkout's build that its copy has for that.
+    built: BTreeSet<PathBuf>,
 }
 
 /// What is in one `node_modules`.
@@ -125,13 +129,12 @@ impl Dependents {
         let mut users = packages.installed(&levels);
         packages.add_beside(&levels, &mut users);
         let names = levels.iter().flat_map(|level| level.names.all.values());
-        let mut used = users.values().flatten().chain(names).cloned();
-        let mut used = used
-            .by_ref()
-            .filter(|package| packages.is_ours(package))
-            .collect::<BTreeSet<_>>();
-        let entered = used.contains(project) && packages.is_entered(command);
-        if !entered {
+        let used = users.values().flatten().chain(names);
+        let used = used.filter(|package| packages.is_ours(package));
+        let mut used = used.cloned().collect::<BTreeSet<_>>();
+        let is_used = used.contains(project);
+        let built = is_used.then(|| packages.entered(command)).flatten();
+        if built.is_none() {
             used.remove(project);
         }
         let found = through(used.clone(), &users);
@@ -144,7 +147,8 @@ impl Dependents {
         });
         Self {
             around: around.collect(),
-            project: entered.then(|| project.clone()),
+            project: built.is_some().then(|| project.clone()),
+            built: built.unwrap_or_default(),
             packages: found,
         }
     }
@@ -179,6 +183,11 @@ impl Dependents {
     /// one of them, or the project.
     pub(crate) fn have(&self, path: &Path) -> bool {
         self.hold(path) || self.project.as_deref() == Some(path)
+    }
+
+    /// The folders of the checkout's build that the project's copy has.
+    pub(crate) fn built(&self) -> &BTreeSet<PathBuf> {
+        &self.built
     }
 
     /// Whether one of them is somewhere in the directory `path`.
@@ -227,31 +236,58 @@ impl Packages {
         is_own(package) && package.starts_with(&self.project)
     }
 
-    /// Whether the project's copy will have what is imported of it as
-    /// `command` runs.
-    fn is_entered(&self, command: &[String]) -> bool {
+    /// Which folders of the checkout's build the project's copy needs, so that
+    /// it has what is imported of it as `command` runs. None where all of that
+    /// is in such a folder: then it is the checkout's.
+    fn entered(&self, command: &[String]) -> Option<BTreeSet<PathBuf>> {
         let root = self.root();
         let manifest = manifest(&root);
-        let mut entries = vec!["index.js"];
+        let mut entries = Vec::new();
         for entry in ENTRIES.iter().filter_map(|field| manifest.get(field)) {
             strings(entry, &mut entries);
         }
-        let is_built = |entry: &str| {
-            let entry = normalized(Path::new(entry));
-            is_left_out(&entry) && root.join(entry.iter().next().unwrap_or_default()).is_dir()
+        if manifest.get("main").or(manifest.get("exports")).is_none() {
+            entries.push("index");
+        }
+        let build = |path: &Path| {
+            let folder = path.iter().next()?;
+            let is_built = BUILD_OUTPUTS.iter().any(|output| folder == *output);
+            (is_built && is_left_out(path) && root.join(folder).is_dir()).then(|| folder.into())
         };
-        let leads_to_a_build = |entry: &&str| {
+        let (mut built, mut has_source) = (BTreeSet::<PathBuf>::new(), false);
+        for entry in entries {
+            let entry = normalized(Path::new(entry));
+            if let Some(folder) = build(&entry) {
+                built.insert(folder);
+                continue;
+            }
+            let entry = entry.to_string_lossy();
+            let directory = |path: &str| Path::new(path).parent().map(Path::to_owned);
+            if entry.contains('*') {
+                // `./src/*.ts` stands for each file there.
+                let directory = directory(&entry).unwrap_or_default();
+                has_source |= is_source(&entry) && root.join(directory).is_dir();
+                continue;
+            }
+            let ends = ["", ".js", ".ts", "/index.js", "/index.ts"];
+            let mut files = ends.iter().map(|end| format!("{entry}{end}"));
+            let Some(file) = files.find(|file| root.join(file).is_file()) else {
+                continue;
+            };
+            has_source |= is_source(&file);
             // `module.exports = require("./dist/own.cjs")` in `index.js`.
             // fault-site: dependents.entry
-            let text = fs::read(root.join(entry)).unwrap_or_default();
-            let mut texts = text.split(|byte| matches!(byte, b'"' | b'\'' | b'`'));
-            texts.any(|text| {
-                text.starts_with(b"./") && std::str::from_utf8(text).is_ok_and(is_built)
-            })
-        };
-        let built =
-            entries.iter().any(|entry| is_built(entry)) || entries.iter().any(leads_to_a_build);
-        !built || command_builds(&root, command)
+            let text = fs::read(root.join(&file)).unwrap_or_default();
+            let texts = text.split(|byte| matches!(byte, b'"' | b'\'' | b'`'));
+            let texts = texts.filter(|text| text.starts_with(b"."));
+            let texts = texts.filter_map(|text| std::str::from_utf8(text).ok());
+            let directory = directory(&file).unwrap_or_default();
+            built.extend(texts.filter_map(|text| build(&normalized(&directory.join(text)))));
+        }
+        if built.is_empty() || command_builds(&root, command) {
+            return Some(BTreeSet::new());
+        }
+        has_source.then_some(built)
     }
 
     /// The project.
@@ -448,7 +484,13 @@ impl Packages {
                 continue;
             }
             let names = self.names(&package);
-            let within = self.side_by_side(&package, &names, levels);
+            let mut within = self.side_by_side(&package, &names, levels);
+            // Installed for it alone, it has a store of its own.
+            for store in STORES.map(|store| package.join(MODULES).join(store)) {
+                if may_use_own(&self.tree.join(&store)) {
+                    within.extend(self.stored(&store));
+                }
+            }
             next.extend(within.values().flatten().cloned());
             users.extend(within);
             let uses = self.uses(&package, &names, levels);
@@ -556,6 +598,13 @@ fn manifest(package: &Path) -> Value {
     let manifest = fs::read(package.join("package.json")).ok();
     let manifest = manifest.and_then(|text| serde_json::from_slice(&text).ok());
     manifest.unwrap_or_default()
+}
+
+/// Whether the file at `path` is code, and no declaration of what other code
+/// has.
+fn is_source(path: &str) -> bool {
+    let mut declarations = [".d.ts", ".d.mts", ".d.cts"].iter();
+    source_file(Path::new(path)) && !declarations.any(|end| path.ends_with(end))
 }
 
 /// Adds each text in `value`, however deep.
