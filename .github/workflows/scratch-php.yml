@@ -221,9 +221,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: diff, shard: 0, shards: 3 }
-          - { project: diff, shard: 1, shards: 3 }
-          - { project: diff, shard: 2, shards: 3 }
+          - { project: php-parser, shard: 0, shards: 3 }
+          - { project: php-parser, shard: 1, shards: 3 }
+          - { project: php-parser, shard: 2, shards: 3 }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2

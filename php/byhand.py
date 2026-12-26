@@ -41,7 +41,7 @@ shutil.rmtree(where, ignore_errors=True)
 (where / "files").mkdir(parents=True)
 (where / "ids").write_text("\n".join(m["id"] for m, _, _ in apart))
 env = projects.environment(name, {"INFECTION": str(projects.HOME / "tools/infection")})
-print(subprocess.run(["php", here / "proto/byhand.php", work, projects.PROJECTS[name]["source"], where / "ids", where / "files"],
+print(subprocess.run(["php", here / "proto/byhand.php", work, projects.PROJECTS[name]["source"], where / "ids", where / "files", projects.PROJECTS[name].get("filter", "")],
                      env=env, check=True, capture_output=True, text=True).stdout.strip(), "for", len(apart), "disagreements")
 slots = os.cpu_count() or 4
 free = []

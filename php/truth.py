@@ -33,7 +33,7 @@ subprocess.run(["php", here / "proto/mutate.php", work, project["source"], where
                env=env, check=True, stdout=subprocess.DEVNULL)
 mutants = json.load(open(where / "mutants.json"))[shard::shards]
 (where / "ids").write_text("\n".join(m["id"] for m in mutants))
-print(subprocess.run(["php", here / "proto/byhand.php", work, project["source"], where / "ids", where / "files"],
+print(subprocess.run(["php", here / "proto/byhand.php", work, project["source"], where / "ids", where / "files", project.get("filter", "")],
                      env=env, check=True, capture_output=True, text=True).stdout.strip(), flush=True)
 
 runner = ["php", project.get("runner", "vendor/bin/phpunit"), "--order-by", "default", "--stop-on-defect",
