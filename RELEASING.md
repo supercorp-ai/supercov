@@ -87,7 +87,7 @@ generate a user token. Every file is signed with a PGP key whose public half is
 on a key server:
 
 ```sh
-gpg --quick-generate-key "Supercorp <address>" rsa4096 sign never
+gpg --quick-generate-key "Supercorp <hello@supercorp.ai>" rsa4096 sign never
 gpg --keyserver keyserver.ubuntu.com --send-keys <fingerprint>
 gpg --armor --export-secret-keys <fingerprint> | gh secret set MAVEN_GPG_KEY
 gh secret set MAVEN_GPG_PASSPHRASE
