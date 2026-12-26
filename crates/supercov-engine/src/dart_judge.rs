@@ -118,6 +118,18 @@ struct First {
     problem: Option<String>,
 }
 
+impl First {
+    /// How long `numbers` took, in microseconds: the file's own time without
+    /// that of its other tests.
+    fn usual(&self, numbers: &[i64]) -> u64 {
+        let asked = numbers.iter().collect::<BTreeSet<_>>();
+        let others = self.micros.iter();
+        let others = others.filter(|(number, _)| !asked.contains(number));
+        self.whole
+            .saturating_sub(others.map(|(_, micros)| micros).sum())
+    }
+}
+
 /// What caught a mutant: a file, the tests that ran (all, where that is none),
 /// and the one that failed.
 #[derive(Debug, Clone)]
@@ -353,7 +365,7 @@ impl<'a> Judge<'a> {
             "tests": numbers,
             "loops": own(first.loops),
             "turns": own(first.turns),
-            "wall": (first.whole / 1000 * 5 + 5000).max(5000),
+            "wall": first.usual(numbers) / 1000 * 5 + 5000,
             "patience": if mutant == 0 { 600 } else { (first.quiet * 10).max(10) },
             "limit": self.files[file].limit,
         })
@@ -1155,5 +1167,24 @@ pub(crate) fn judge(trial: &Trial) -> (BTreeMap<usize, Verdict>, Counts) {
             let broken = numbers.map(|number| (number, broken.clone()));
             (broken.collect(), Counts::default())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_limit_is_that_of_the_tests_asked_for() {
+        let first = First {
+            whole: 10_000,
+            micros: BTreeMap::from([(0, 1_000), (1, 8_000), (2, 500)]),
+            ..First::default()
+        };
+        assert_eq!(first.usual(&[0, 1, 2]), 10_000);
+        assert_eq!(first.usual(&[0]), 1_500);
+        // Tests timed apart can add up to more than their file.
+        let first = First { whole: 1, ..first };
+        assert_eq!(first.usual(&[0]), 0);
     }
 }
