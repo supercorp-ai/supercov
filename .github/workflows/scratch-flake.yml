@@ -1,0 +1,36 @@
+name: scratch flake
+on:
+  push:
+    branches: [scratch/flake]
+jobs:
+  flake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: { actions: read, contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: plain, mode: same, runs: 700, with: "" }
+          - { name: main same a, mode: same, runs: 450, with: "main" }
+          - { name: main same b, mode: same, runs: 450, with: "main" }
+          - { name: main edited a, mode: edited, runs: 450, with: "main" }
+          - { name: main edited b, mode: edited, runs: 450, with: "main" }
+          - { name: main clean, mode: clean, runs: 350, with: "main" }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: ruby/setup-ruby@v1
+        with: { ruby-version: "3.3" }
+      - uses: actions/download-artifact@v4
+        with: { name: supercov, path: bin, run-id: 51944233916, github-token: "${{ github.token }}" }
+      - env: { SPEED_PROJECT: ruby-i18n, SPEED_ROUNDS: "1", SPEED_OUTPUT: "${{ runner.temp }}/results" }
+        run: chmod +x bin/*; lscpu | grep 'Model name'; SUPERCOV_BINARIES=supercov=$PWD/bin/supercov node scripts/speed/languages.mjs | tail -5 | cut -c1-300
+      - env: { WITH: "${{ matrix.with }}" }
+        run: |
+          prefix=""; [ -n "$WITH" ] && prefix="$PWD/bin/supercov -- "
+          dir="$RUNNER_TEMP/project-supercov"; [ -n "$WITH" ] || dir="$RUNNER_TEMP/project-plain"
+          python3 st/flake.py "$dir" lib/i18n/utils.rb ${{ matrix.runs }} ${{ matrix.mode }} "$prefix bundle exec rake test TESTOPTS=--seed=1"
