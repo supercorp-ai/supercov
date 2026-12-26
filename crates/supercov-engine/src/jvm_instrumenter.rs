@@ -2796,6 +2796,8 @@ class Outer {
             "annotation class A(val paths: Array<String> = [])\n",
             "fun f() {\n    try {\n        g()\n    } catch (\n        @Suppress(\"x\") t: Throwable,\n    ) {\n        h()\n    }\n}\n",
             "val a = b[1] as String?\n\n/** c */\nval d = 1\n",
+            "@JvmName(\"get\") public fun Type.asTypeName(): TypeName = TypeName.get(this, m())\n",
+            "@JvmName(\"get\") open fun Type.asTypeName(): TypeName = TypeName.get(this, m())\n",
         ] {
             parse(source, JvmLanguage::Kotlin)
                 .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
