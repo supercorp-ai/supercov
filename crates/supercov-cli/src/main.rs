@@ -4008,7 +4008,7 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
             if soundness_violated(&output) {
                 ExitCode::from(1)
             } else {
-                if latest_summary && has_mutants(&output) {
+                if latest_summary && !is_of_php(&output) {
                     let cli = launcher_command();
                     println!(
                         "Mutation testing for changed lines: {cli} mutants --diff main (CI guide: {cli} docs ci-mutants)"
@@ -4036,17 +4036,20 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
     }
 }
 
-/// Whether `supercov mutants` reads the language of the run a summary is of.
-fn has_mutants(output: &PublicQueryOutput) -> bool {
-    use supercov_engine::indexed_query::IndexedQueryData;
-    let PublicQueryOutput::Coverage { output, .. } = output else {
-        return false;
-    };
-    let IndexedQueryData::Summary(summary) = &output.data else {
-        return false;
-    };
-    let scope = summary.source_scope.as_ref();
-    scope.is_none_or(|scope| scope.language != "php")
+/// Whether a summary is of a run of PHP, which `supercov mutants` does not
+/// read yet.
+fn is_of_php(output: &PublicQueryOutput) -> bool {
+    use supercov_engine::indexed_query::{IndexedQueryData, IndexedQueryOutput};
+    matches!(
+        output,
+        PublicQueryOutput::Coverage {
+            output: IndexedQueryOutput {
+                data: IndexedQueryData::Summary(summary),
+                ..
+            },
+            ..
+        } if summary.source_scope.as_ref().is_some_and(|scope| scope.language == "php")
+    )
 }
 
 /// Whether `mutants --stryker` found a mutant this run says no test infects
