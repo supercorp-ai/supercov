@@ -1,0 +1,43 @@
+name: scratch packages of real repositories
+on:
+  push:
+    branches: [scratch/mono]
+concurrency: { group: scratch-mono, cancel-in-progress: true }
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: scratch-measure, save-if: false }
+      - run: cargo build -q -p supercov --profile measure && mkdir out && cp target/measure/supercov out/new
+      - uses: actions/upload-artifact@v4
+        with: { name: bin-new, path: out, retention-days: 7 }
+  packages:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 7
+      matrix:
+        repo: [query, router, zod, toolkit, kit, effect, tldraw, react-router, otel, langchain, tseslint, xstate, ai, vite]
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-new, path: out }
+      - env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", COREPACK_ENABLE_STRICT: "0", NX_DAEMON: "false", HUSKY: "0" }
+        run: |
+          set +e
+          chmod +x out/new
+          npm install -g --silent corepack@latest; corepack enable
+          mkdir $RUNNER_TEMP/released; (cd $RUNNER_TEMP/released; npm init -y >/dev/null; npm install --silent supercov@5.2.14)
+          before=$(find $RUNNER_TEMP/released/node_modules/@supercov -type f -name supercov | head -1); $before --version; out/new --version
+          python3 -I st/mono.py ${{ matrix.repo }} 5.2.14=$before new=$GITHUB_WORKSPACE/out/new 2>&1 | cut -c1-900
