@@ -2202,7 +2202,8 @@ fn a_case_entered_by_fallthrough_is_not_credited_as_selected() {
 /// records each way it was evaluated: whether each of its conditions is
 /// reached one way (`a && b`), when the last one evaluated records it, or not
 /// (`(a || b) && c`), when each records itself; and whether its operands have
-/// a boolean type of the project's own or are untyped comparisons.
+/// a boolean type of the project's own or are untyped comparisons. One of
+/// more conditions than are recorded together still records both outcomes.
 #[test]
 fn a_decision_used_as_a_value_keeps_its_type_and_records_its_vectors() {
     let Some(go) = go_binary() else {
@@ -2211,15 +2212,21 @@ fn a_decision_used_as_a_value_keeps_its_type_and_records_its_vectors() {
     };
     let root = temporary("value-decisions");
     write(&root, "go.mod", "module example.com/flags\n\ngo 1.22\n");
+    let wide = (0..25)
+        .map(|n| format!("x > {n}"))
+        .collect::<Vec<_>>()
+        .join(" && ");
     write(
         &root,
         "flags.go",
-        "package flags\n\ntype Flag bool\n\nfunc And(a, b Flag) Flag { return a && b }\n\nfunc Or(a, b Flag) Flag { return a || b }\n\nfunc Mixed(a, b, c Flag) Flag { return (a || b) && c }\n\nfunc Between(x, low, high int) Flag { return x > low && x < high }\n\nfunc Outside(x, low, high, step int) Flag { return (x < low || x > high) && step > 0 }\n",
+        &format!(
+            "package flags\n\ntype Flag bool\n\nfunc And(a, b Flag) Flag {{ return a && b }}\n\nfunc Or(a, b Flag) Flag {{ return a || b }}\n\nfunc Mixed(a, b, c Flag) Flag {{ return (a || b) && c }}\n\nfunc Between(x, low, high int) Flag {{ return x > low && x < high }}\n\nfunc Outside(x, low, high, step int) Flag {{ return (x < low || x > high) && step > 0 }}\n\nfunc Wide(x int) Flag {{ return {wide} }}\n"
+        ),
     );
     write(
         &root,
         "flags_test.go",
-        "package flags\n\nimport \"testing\"\n\nfunc TestValues(t *testing.T) {\n\tfor _, got := range []Flag{And(true, true), Or(false, true), Mixed(false, true, true), Between(2, 1, 3), Outside(0, 1, 3, 1)} {\n\t\tif !got {\n\t\t\tt.Fatal(\"false\")\n\t\t}\n\t}\n\tfor _, got := range []Flag{And(false, true), Or(false, false), Mixed(true, false, false), Between(4, 1, 3), Outside(2, 1, 3, 1)} {\n\t\tif got {\n\t\t\tt.Fatal(\"true\")\n\t\t}\n\t}\n}\n",
+        "package flags\n\nimport \"testing\"\n\nfunc TestValues(t *testing.T) {\n\tfor _, got := range []Flag{And(true, true), Or(false, true), Mixed(false, true, true), Between(2, 1, 3), Outside(0, 1, 3, 1), Wide(25)} {\n\t\tif !got {\n\t\t\tt.Fatal(\"false\")\n\t\t}\n\t}\n\tfor _, got := range []Flag{And(false, true), Or(false, false), Mixed(true, false, false), Between(4, 1, 3), Outside(2, 1, 3, 1), Wide(9)} {\n\t\tif got {\n\t\t\tt.Fatal(\"true\")\n\t\t}\n\t}\n}\n",
     );
     let request = DirectGoRunRequest {
         root: root.to_path_buf(),
@@ -2275,14 +2282,14 @@ fn a_decision_used_as_a_value_keeps_its_type_and_records_its_vectors() {
     assert_eq!(vectors(9), ["FTT=T", "T-F=F"]);
     assert_eq!(vectors(11), ["TF=F", "TT=T"]);
     assert_eq!(vectors(13), ["FF-=F", "T-T=T"]);
-    // Both arms of every expression ran, as its own branch has them; the
-    // report adds the decision's outcomes, which it takes from the vectors.
-    for line in [5, 7, 9, 11, 13] {
+    assert!(vectors(15).is_empty(), "{:?}", vectors(15));
+    // Both outcomes of every expression were seen, and each is counted once.
+    for line in [5, 7, 9, 11, 13, 15] {
         let taken = report
             .view
             .branches
             .iter()
-            .filter(|branch| branch.meta.line == line && branch.meta.id.starts_with("go:branch:"))
+            .filter(|branch| branch.meta.line == line)
             .flat_map(|branch| &branch.alternatives)
             .map(|alternative| (alternative.label.as_str(), alternative.covered))
             .collect::<Vec<_>>();

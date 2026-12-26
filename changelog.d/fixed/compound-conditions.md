@@ -1,0 +1,2 @@
+- **Go, Java and Kotlin: branch coverage counts the two outcomes of a compound condition once.** It counted those of `a && b` and `a || b` twice, so your branch percentages change, up or down: a file that read 3/6 reads 2/4, with the same outcomes missing. The file view no longer lists "decision never false" twice for one condition.
+- Go, Java and Kotlin: a condition written over several lines says which values would show each part of it, as one on a single line does.

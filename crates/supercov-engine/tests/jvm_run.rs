@@ -861,6 +861,27 @@ fn a_kotlin_project_is_measured_like_any_other_jvm_one() {
         "{manifest}"
     );
     assert_eq!(manifest.matches("\"conditions\"").count(), 1, "{manifest}");
+
+    // `if (a > 10 && loud)` went both ways, and `if (loud)` only when it
+    // was: four outcomes, each counted once.
+    let report = supercov_engine::coverage_report::analyze_coverage_archive(
+        &supercov_engine::coverage_report::ArchiveReportRequest {
+            archive_path: result.run_directory.join("evidence.raw.gz"),
+            run_id: "run-jvm-kotlin".into(),
+            generated_at: "2026-01-01T00:00:00.000Z".into(),
+            integrity: None,
+            test_exit_code: supercov_engine::coverage_report::ExitCodeInput::Present(Some(0)),
+            test_filter: None,
+        },
+    )
+    .expect("report");
+    let branches = &report.view.summary.branches;
+    assert_eq!(
+        (branches.covered, branches.total),
+        (3, 4),
+        "{:?}",
+        report.view.branches
+    );
     std::fs::remove_dir_all(root).ok();
 }
 
