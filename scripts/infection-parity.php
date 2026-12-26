@@ -1,0 +1,200 @@
+<?php
+// Compares Supercov's list of PHP mutants with the ones Infection makes.
+//
+//   SUPERCOV_INFECTION_PARITY=<project>:<directory>=<list> \
+//     cargo test -p supercov-engine --lib the_mutants_of_named_projects -- --ignored
+//   INFECTION=<directory> php scripts/infection-parity.php <project> <list>
+//
+// <directory> is where `composer require infection/infection:0.35.16` was run.
+//
+// Each mutant is made as a whole file, ours by replacing the bytes the list
+// names, Infection's by its own classes, and both are parsed and printed
+// without comments and layout: two mutants are the same when their programs
+// are. What differs is counted by its reason, and what has none is shown and
+// makes the script fail.
+declare(strict_types=1);
+
+namespace Supercov\InfectionParity;
+
+use Infection\Logger\MutationGeneration\PsrMutationGenerationDiagnosticLogger;
+use Infection\Mutant\MutantCodeFactory;
+use Infection\Mutant\MutantCodePrinter;
+use Infection\Mutator\MutatorFactory;
+use Infection\Mutator\MutatorResolver;
+use Infection\Mutator\NodeMutationGenerator;
+use Infection\PhpParser\InfectionPrettyPrinter;
+use Infection\PhpParser\NodeTraverserFactory;
+use Infection\PhpParser\Visitor\LabelNodesAsEligibleVisitor;
+use Infection\Source\MatcherLine\NullSourceLineMatcher;
+use Infection\TestFramework\Tracing\Trace\EmptyTrace;
+use Infection\TestFramework\Tracing\Trace\LineRangeCalculator;
+use PhpParser\Error;
+use PhpParser\Node;
+use PhpParser\NodeTraverser;
+use PhpParser\NodeVisitor;
+use PhpParser\NodeVisitorAbstract;
+use PhpParser\ParserFactory;
+use PhpParser\PrettyPrinter\Standard;
+use Psr\Log\NullLogger;
+use SplFileInfo;
+
+[, $project, $list] = $argv;
+$only = $argv[3] ?? '';
+$infection = getenv('INFECTION') ?: exit("INFECTION names no directory\n");
+require "{$infection}/vendor/autoload.php";
+$version = \Composer\InstalledVersions::getPrettyVersion('infection/infection');
+if ($version !== '0.35.16') {
+    exit("Infection {$version} is installed; the list is of 0.35.16\n");
+}
+$project = realpath($project);
+if (is_file("{$project}/vendor/autoload.php")) {
+    require "{$project}/vendor/autoload.php";
+}
+
+/** Forgets comments, layout and the way a value is written. */
+final class Plain extends NodeVisitorAbstract
+{
+    public function leaveNode(Node $node): ?int
+    {
+        $node->setAttributes([]);
+
+        return $node instanceof Node\Stmt\Nop ? NodeVisitor::REMOVE_NODE : null;
+    }
+}
+
+$parser = (new ParserFactory())->createForHostVersion();
+$plainly = new Standard();
+$program = static function (string $code) use ($parser, $plainly): string {
+    try {
+        $tree = $parser->parse($code);
+    } catch (Error $error) {
+        return "no PHP: {$error->getMessage()}";
+    }
+
+    return $plainly->prettyPrint((new NodeTraverser(new Plain()))->traverse($tree));
+};
+
+$mutators = (new MutatorFactory())->create((new MutatorResolver())->resolve(['@default' => true]), false);
+$traversers = new NodeTraverserFactory(
+    new NullSourceLineMatcher(),
+    new LineRangeCalculator(),
+    false,
+    new PsrMutationGenerationDiagnosticLogger(new NullLogger(), false),
+    array_keys($mutators),
+    [],
+);
+$writer = new MutantCodeFactory(new MutantCodePrinter(new InfectionPrettyPrinter()));
+
+$listed = [];
+foreach (file($list, FILE_IGNORE_NEW_LINES) as $line) {
+    $mutant = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+    $listed[$mutant['file']][] = $mutant;
+}
+
+$counts = $unexplained = [];
+$count = static function (string $reason, string $mutator) use (&$counts): void {
+    $counts[$reason][$mutator] = ($counts[$reason][$mutator] ?? 0) + 1;
+};
+$show = static function (string $whose, array $mutant, string $original, string $made) use (&$unexplained): void {
+    // The first line of the program that is another, on both sides.
+    $before = explode("\n", $original);
+    $after = explode("\n", $made);
+    $at = 0;
+    while (($before[$at] ?? null) === ($after[$at] ?? null) && isset($before[$at])) {
+        ++$at;
+    }
+    $unexplained[$mutant['mutator']][] = sprintf(
+        "%s %s:%d %s\n    %s\n    %s",
+        $whose,
+        $mutant['file'],
+        $mutant['line'],
+        $mutant['mutator'],
+        trim($before[$at] ?? ''),
+        trim($after[$at] ?? ''),
+    );
+};
+
+$same = 0;
+foreach ($listed as $file => $ours) {
+    if ($only !== '' && preg_match("#{$only}#", $file) !== 1) {
+        continue;
+    }
+    $path = "{$project}/{$file}";
+    $source = file_get_contents($path);
+    $tree = $parser->parse($source);
+    $tokens = $parser->getTokens();
+    $info = new SplFileInfo($path);
+    $traversers->createEnrichmentTraverser($info, new EmptyTrace($info))->traverse($tree);
+    $generator = new NodeMutationGenerator($mutators, $path, $tree, $tokens, $source);
+    $collector = new class($generator) extends NodeVisitorAbstract {
+        /** @var list<array{Node, \Infection\Mutation\Mutation}> */
+        public array $found = [];
+        /** @var list<array{int, int}> what Infection reads */
+        public array $read = [];
+
+        public function __construct(private readonly NodeMutationGenerator $generator)
+        {
+        }
+
+        public function leaveNode(Node $node): null
+        {
+            if (LabelNodesAsEligibleVisitor::isEligible($node)) {
+                $this->read[] = [$node->getStartFilePos(), $node->getEndFilePos() + 1];
+            }
+            foreach ($this->generator->generate($node) as $mutation) {
+                $this->found[] = [$node, $mutation];
+            }
+
+            return null;
+        }
+    };
+    (new NodeTraverser($collector))->traverse($tree);
+
+    $original = $program($source);
+    // program => the mutators that make it
+    $made = $theirs = [];
+    foreach ($collector->found as [$node, $mutation]) {
+        $code = $program($writer->createCode($mutation));
+        $theirs[] = [['file' => $file, 'line' => $node->getStartLine(), 'mutator' => $mutation->getMutatorName()], $code];
+        $made[$code][] = $mutation->getMutatorName();
+    }
+    $listedHere = [];
+    foreach ($ours as $mutant) {
+        $code = $program(substr($source, 0, $mutant['start']) . $mutant['text'] . substr($source, $mutant['end']));
+        $listedHere[$code][] = $mutant['mutator'];
+        if (str_starts_with($code, 'no PHP')) {
+            $show('OURS IS NO PHP', $mutant, $original, $code);
+        } elseif (in_array($mutant['mutator'], $made[$code] ?? [], true)) {
+            ++$same;
+        } elseif (isset($made[$code])) {
+            $count('the same program under another name', "{$mutant['mutator']} for " . implode('/', array_unique($made[$code])));
+        } elseif (array_filter($collector->read, static fn (array $range): bool => $range[0] <= $mutant['start'] && $mutant['end'] <= $range[1]) === []) {
+            $count('ours, where Infection does not look', $mutant['mutator']);
+        } else {
+            $show('only ours', $mutant, $original, $code);
+        }
+    }
+    foreach ($theirs as [$mutant, $code]) {
+        if (in_array($mutant['mutator'], $listedHere[$code] ?? [], true)) {
+            continue;
+        }
+        if ($code === $original) {
+            $count('theirs, but it changes nothing', $mutant['mutator']);
+        } elseif (isset($listedHere[$code])) {
+            $count('the same program, listed once', "{$mutant['mutator']} by " . implode('/', array_unique($listedHere[$code])));
+        } else {
+            $show('only Infection', $mutant, $original, $code);
+        }
+    }
+}
+
+echo count($listed), " files, {$same} mutants the same\n";
+foreach ($counts as $reason => $by) {
+    arsort($by);
+    echo array_sum($by), " {$reason}: ", json_encode($by, JSON_UNESCAPED_SLASHES), "\n";
+}
+foreach ($unexplained as $mutator => $shown) {
+    echo "\n", count($shown), " {$mutator}\n", implode("\n", array_slice($shown, 0, (int) (getenv('SHOW') ?: 4))), "\n";
+}
+echo "\n", array_sum(array_map(count(...), $unexplained)), " unexplained\n";
+exit($unexplained === [] ? 0 : 1);
