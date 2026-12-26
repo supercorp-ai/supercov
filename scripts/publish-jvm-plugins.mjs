@@ -40,7 +40,8 @@ const REGISTRIES = {
     metadata: "https://repo1.maven.org/maven2/com/supercov/supercov-maven-plugin/maven-metadata.xml",
     secrets: ["MAVEN_CENTRAL_USERNAME", "MAVEN_CENTRAL_PASSWORD", "MAVEN_GPG_KEY", "MAVEN_GPG_PASSPHRASE"],
     directory: "packaging/jvm/maven-plugin",
-    command: (dryRun) => ["./mvnw", "-B", "-ntp", "-Prelease", "-s", "central-settings.xml", "deploy", dryRun ? "-DskipUpload=true" : "-Dreleased=true"],
+    // As the installation's settings (-gs): the user's own may name a mirror.
+    command: (dryRun) => ["./mvnw", "-B", "-ntp", "-Prelease", "-gs", "central-settings.xml", "deploy", dryRun ? "-DskipUpload=true" : "-Dreleased=true"],
     made: (directory) => execFileSync("jar", ["tf", resolve(directory, "target/central-publishing/central-bundle.zip")], { encoding: "utf8" })
       .split(/\r?\n/u).map((path) => path.split("/").at(-1)),
     // Central refuses a file without its signature and its checksums.
