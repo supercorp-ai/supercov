@@ -2341,6 +2341,16 @@ fn run_state(relative: &Path) -> bool {
     })
 }
 
+/// Whether a file is TypeScript's notes on a build in the copy
+/// (`.tsbuildinfo`), which the runtime keeps a record of (typeChecks.cjs):
+/// they say what that build put out, and the project has none of it.
+fn build_notes(workspace: &Path, relative: &Path) -> bool {
+    workspace
+        .join(".supercov/typescript")
+        .join(relative)
+        .is_file()
+}
+
 /// `sync_command_outputs` for a command of any of the languages that run in
 /// a copy.
 pub fn sync_outputs_of(
@@ -2371,7 +2381,10 @@ pub fn sync_outputs_of(
     let mut cargo_targets = CargoTargets::new(workspace);
     let mut gradle_projects = BTreeMap::new();
     for (relative, state) in &current {
-        if baseline.entries.get(relative) == Some(state) || run_state(relative) {
+        if baseline.entries.get(relative) == Some(state)
+            || run_state(relative)
+            || build_notes(workspace, relative)
+        {
             continue;
         }
         if !protected.contains(relative) {
@@ -2485,7 +2498,10 @@ pub fn sync_outputs_of(
     for relative in baseline.entries.keys() {
         // Only what the project still has is worth a line: a rebuilt `.next`
         // that never left the workspace "deleted" files nobody can find.
-        if !current.contains_key(relative) && fs::symlink_metadata(root.join(relative)).is_ok() {
+        if !current.contains_key(relative)
+            && fs::symlink_metadata(root.join(relative)).is_ok()
+            && !build_notes(workspace, relative)
+        {
             sync.deleted_in_workspace.push(relative.clone());
         }
     }
@@ -2966,7 +2982,7 @@ fn clear_around(workspace: &Path) {
 /// `../../../tools/master`, beside the component's own repository rather
 /// than in it, so the repository alone does not hold what the build reads.
 fn ant_anchor(root: &Path) -> Option<(PathBuf, PathBuf)> {
-    if crate::jvm_project::detect_build(root) != crate::jvm_project::JvmBuild::Ant {
+    if crate::jvm_project::detect_build(root, &[]) != crate::jvm_project::JvmBuild::Ant {
         return None;
     }
     let build = crate::ant_build::read_ant_build(root, &std::collections::BTreeMap::new());
@@ -4975,6 +4991,40 @@ mod tests {
         let sync = sync_command_outputs(&root, &workspace, &baseline, &BTreeSet::new()).unwrap();
         assert_eq!(sync.deleted_in_workspace, [PathBuf::from("stale.txt")]);
         assert!(root.join("stale.txt").exists());
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn typescripts_notes_on_a_build_in_the_copy_stay_there() {
+        let (root, workspace) = writeback_fixture("build-notes");
+        // What a build of the project's said, which the copy's removes and
+        // writes anew, or does not come to write.
+        for file in ["tsconfig.tsbuildinfo", "tsconfig.failed.tsbuildinfo"] {
+            fs::write(root.join(file), "the project's").unwrap();
+            fs::write(workspace.join(file), "the project's").unwrap();
+        }
+        let baseline = workspace_output_baseline(&workspace).unwrap();
+        fs::remove_file(workspace.join("tsconfig.failed.tsbuildinfo")).unwrap();
+        fs::create_dir_all(workspace.join("lib")).unwrap();
+        fs::create_dir_all(workspace.join(".supercov/typescript/lib")).unwrap();
+        for file in [
+            "tsconfig.tsbuildinfo",
+            "tsconfig.failed.tsbuildinfo",
+            "lib/own.tsbuildinfo",
+        ] {
+            fs::write(workspace.join(".supercov/typescript").join(file), "").unwrap();
+        }
+        fs::write(workspace.join("tsconfig.tsbuildinfo"), "of the copy").unwrap();
+        fs::write(workspace.join("lib/own.tsbuildinfo"), "of the copy").unwrap();
+        fs::write(workspace.join("lib/other.tsbuildinfo"), "another tool's").unwrap();
+        let sync = sync_command_outputs(&root, &workspace, &baseline, &BTreeSet::new()).unwrap();
+        assert_eq!(sync.synced_paths, [PathBuf::from("lib/other.tsbuildinfo")]);
+        assert!(sync.deleted_in_workspace.is_empty());
+        assert!(sync.skipped_instrumented.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join("tsconfig.tsbuildinfo")).unwrap(),
+            "the project's"
+        );
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 

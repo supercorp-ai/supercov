@@ -116,10 +116,10 @@ such mutant behind a switch reading `Supercov.on(file, index)`
   in PIT's negated bytecode. Null stays unmatched: the bytecode goes on with
   the name null, which no pattern can bind, so a test that gives only null
   cannot tell this mutant. A returned value is
-  `Supercov.rZ(f, k, v)` and the like; a removed call `{ if (!on) call(); }`;
+  `Supercov.rZI(f, k, v)` and the like; a removed call `{ if (!on) call(); }`;
   an increment or compound assignment both forms behind a conditional,
   through `Supercov.v(...)` where Java requires a statement expression (a
-  `for` update).
+  `for` update), and `Supercov.body(...)` in a lambda, which may be either.
 - **Kotlin** has no implicit widening for overloads to follow, so an
   operator's switch binds its operands with `let` and applies the operator
   itself: `(a).let { l -> (b).let { r -> if (on) l <= r else l < r } }`. A
@@ -127,7 +127,17 @@ such mutant behind a switch reading `Supercov.on(file, index)`
   says what the condition says, so the smart casts the condition made still
   compile (`if (x != null) x.length`); with the mutant on the branch runs
   without them and fails where it relies on them, as PIT's negated jump
-  does.
+  does. Kotlin before 2 takes less from a contract: an equality with a
+  constant (`x == "a"`, `x?.length == 2`) names what it leaves not null as
+  well, `supercovNegate(f, k, x, "", c)`.
+
+A returned value's helper is named for the type the source writes (`rZJ` for
+a `long`, `rZC` for a Kotlin `Char`), because a value may have its type from
+where it goes: `return 5` of a `Long`, `return Json.decode(text)` of a
+`List<Int>`. Given to an overloaded helper such a value has no type. Where no
+type is written the value has its own, and the overload of it is the helper.
+What never ends with a value (`fun fail(): Nothing`, `x ?: error("no x")`'s
+right side) has no return the compiler writes, and no mutant.
 
 **The copy's static checks.** A Maven build that checks every source
 file (Checkstyle, PMD, SpotBugs, Spotless, Apache RAT's license headers)

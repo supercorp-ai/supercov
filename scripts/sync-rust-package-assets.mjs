@@ -109,6 +109,7 @@ const mappings = [
     "supportNotes.cjs",
     "tap.mjs",
     "transport.cjs",
+    "typeChecks.cjs",
     "v8Coverage.cjs",
     "v8CoverageHook.cjs",
     "vitest.mjs",
@@ -155,7 +156,7 @@ const mappings = [
     "com/supercorp/supercov/SupercovStrongAnt.java",
     "com/supercorp/supercov/SupercovStrongListener.java",
     "com/supercorp/supercov/SupercovStrongTestNGListener.java",
-    "com/supercorp/supercov/SupercovSwitch.kt",
+    "com/supercorp/supercov/SupercovConditions.kt",
   ]),
   ...runtimeFiles("ruby", [
     "supercov_cucumber.rb",

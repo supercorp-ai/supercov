@@ -110,7 +110,7 @@ fn compare(run_id: &str, reports: &[String], only: &[String]) -> Result<Value, S
         .map(|mutant| mutant.file.clone())
         .filter(|file| only.is_empty() || only.contains(file))
         .collect::<std::collections::BTreeSet<_>>();
-    let sources = supercov_engine::jvm_project::discover_jvm_files(&root)?
+    let sources = supercov_engine::jvm_project::discover_jvm_files(&root, &run.metadata.command)?
         .sources
         .into_iter()
         .map(|(file, _)| file)

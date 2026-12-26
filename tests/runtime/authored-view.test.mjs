@@ -53,6 +53,25 @@ test("a Next process that also bundles keeps reading the instrumented copies", t
   assert.equal(read(root, "node_modules/next/dist/bin/next"), "instrumented\n");
 });
 
+test("a file the command made again is read, and changed, where it is", t => {
+  const root = workspace(t);
+  const file = resolve(root, "lib/client.ts");
+  const { length } = readFileSync(file);
+  writeFileSync(resolve(root, ".supercov/node_modules/authored-sizes.json"), JSON.stringify([length, length]));
+  mkdirSync(resolve(root, "node_modules/.bin"), { recursive: true });
+  writeFileSync(resolve(root, "node_modules/.bin/prettier"), `
+    const fs = require("node:fs");
+    const text = fs.readFileSync(process.argv[2], "utf8");
+    process.stdout.write(text);
+    if (process.argv[2] && text.startsWith("made")) fs.writeFileSync(process.argv[2], "formatted " + text);
+  `);
+  assert.equal(read(root, "node_modules/.bin/prettier"), "authored\n");
+  writeFileSync(file, "made again\n");
+  assert.equal(read(root, "node_modules/.bin/prettier"), "made again\n");
+  assert.equal(readFileSync(file, "utf8"), "formatted made again\n");
+  assert.equal(read(root, "node_modules/next/dist/compiled/jest-worker/processChild.js"), "formatted made again\n");
+});
+
 test("a formatter's change to a rewritten file is kept beside the copy and read back", t => {
   // Prettier with `--write` and ESLint with `--fix` wrote the source they had
   // read over the instrumented copy: the file ran unmeasured from then on,
