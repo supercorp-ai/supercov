@@ -1,0 +1,1 @@
+- A source file that your command generates before it checks it (`node gen.mjs && biome check`) is read as it is by then. Linters, formatters, tests that read it and the code under a failure had the text from before the run.

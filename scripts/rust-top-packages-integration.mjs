@@ -3,7 +3,9 @@
 //
 // - semver, js-yaml and picomatch lint before they test. ESLint read the
 //   instrumented copies, and Supercov's own .supercov/*.mjs, and failed on
-//   code nobody wrote. A linter or formatter now reads what the author wrote.
+//   code nobody wrote. A linter or formatter now reads what the author wrote,
+//   and so do type-coverage, which remark's packages run before their tests,
+//   and dependency-cruiser.
 // - uuid compiles its TypeScript tests with tsc --strict. A wrapped assertion
 //   ran in a callback, which TypeScript narrows nothing into (TS18048,
 //   TS7034, TS7005), and an `asserts` signature narrowed nothing after it.
@@ -93,7 +95,7 @@ try {
     name: 'lint-fixture',
     private: true,
     scripts: {
-      lint: 'node node_modules/eslint/bin/eslint.js && node node_modules/prettier/bin/prettier.cjs',
+      lint: 'node node_modules/eslint/bin/eslint.js && node node_modules/prettier/bin/prettier.cjs && type-coverage && depcruise',
       test: 'npm run lint && node --test && node --test',
     },
   }));
@@ -142,6 +144,13 @@ const walk = (directory) => {
 walk(process.cwd());
 if (!seen.includes(path.join('lib', 'index.js')) || !seen.includes(path.join('test', 'index.test.js'))) throw new Error('did not read ' + seen);
 `));
+  // These two are started as npm starts them: by their names in `.bin`.
+  mkdirSync(resolve(lint, 'node_modules/.bin'), { recursive: true });
+  for (const [name, file] of [['type-coverage', 'type-coverage/bin/type-coverage'], ['depcruise', 'dependency-cruiser/bin/dependency-cruise.js']]) {
+    write(lint, `node_modules/${file}`, `#!/usr/bin/env node\nrequire(${JSON.stringify(resolve(lint, 'node_modules/eslint/bin/eslint.js'))});\n`);
+    chmodSync(resolve(lint, 'node_modules', file), 0o755);
+    symlinkSync(`../${file}`, resolve(lint, 'node_modules/.bin', name));
+  }
   write(lint, 'node_modules/prettier/bin/prettier.cjs', linter(`
 (async () => {
   for (const entry of await fs.promises.readdir(process.cwd(), { recursive: true })) {

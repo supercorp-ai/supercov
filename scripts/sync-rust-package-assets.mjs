@@ -109,6 +109,7 @@ const mappings = [
     "supportNotes.cjs",
     "tap.mjs",
     "transport.cjs",
+    "typeChecks.cjs",
     "v8Coverage.cjs",
     "v8CoverageHook.cjs",
     "vitest.mjs",

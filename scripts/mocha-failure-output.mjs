@@ -13,6 +13,10 @@
 //     argumentsList)` was falsy, not the call.
 // And with ts-node an application frame read `src/crypto.ts:37:10` for line
 // 8, because TypeScript reads no source map in the text it compiles.
+//
+// A type error stops the tests as it does without Supercov too, whichever way
+// ts-node is loaded. One in a file Supercov measures went unseen: ts-node was
+// given the copy to check, which says `@ts-nocheck`, and the tests passed.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -127,7 +131,50 @@ try {
     const measured = failure(binary, ['--', process.execPath, mocha, ...args]);
     assert.deepEqual(measured, plain, name);
   }
-  console.log('[mocha-failure-output] a Mocha failure reads as it does without Supercov, in JavaScript and under ts-node');
+
+  // The second error is of a type another file gives, and its first operand
+  // is one that a probe around the condition would keep TypeScript from
+  // narrowing.
+  writeFileSync(resolve(project, 'src/wrong.ts'), [
+    'import { type Sealed, seal } from "./sealed";',
+    'export const size = (sealed: Sealed | null): string => sealed !== null && sealed.body ? sealed.body.length : "";',
+    'export const body: number = seal("abcd", "x").body;',
+    '',
+  ].join('\n'));
+  writeFileSync(resolve(project, 'test/wrong.test.ts'),
+    'import { size } from "../src/wrong";\nif (typeof it === "function") it("runs", () => { size(null); });\n');
+  writeFileSync(resolve(project, 'test/right.test.ts'),
+    'import { size } from "../src/right";\nif (size(null) !== "") throw new Error("wrong size");\n');
+  writeFileSync(resolve(project, 'src/right.ts'), [
+    'import { type Sealed } from "./sealed";',
+    'export const size = (sealed: Sealed | null): string => sealed !== null && sealed.body ? sealed.body.toLowerCase() : "";',
+    '',
+  ].join('\n'));
+  const typeErrors = (command, args, env) => {
+    const result = spawnSync(command, args, {
+      cwd: project,
+      encoding: 'utf8',
+      env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0', CI: '1', TS_NODE_PRETTY: 'false', ...env },
+    });
+    const output = `${result.stdout}${result.stderr}`;
+    return { status: result.status, output, errors: output.match(/\S+\(\d+,\d+\): error TS\d+: .*/gu) ?? [] };
+  };
+  for (const [name, args, env] of [
+    ['Mocha loads ts-node', [mocha, '-r', 'ts-node/register', 'test/wrong.test.ts']],
+    ['Node loads ts-node', ['-r', 'ts-node/register', 'test/wrong.test.ts']],
+    ['node:test', ['--test', '-r', 'ts-node/register', 'test/wrong.test.ts']],
+    ['ts-node without a language service', ['-r', 'ts-node/register', 'test/wrong.test.ts'], { TS_NODE_COMPILER_HOST: 'true' }],
+  ]) {
+    const plain = typeErrors(process.execPath, args, env);
+    assert.deepEqual(plain.errors.map((error) => error.replace(/,\d+\)|: Type .*/gu, '')), ['src/wrong.ts(2: error TS2322', 'src/wrong.ts(3: error TS2322'], `${name}\n${plain.output}`);
+    const measured = typeErrors(binary, ['--', process.execPath, ...args], env);
+    assert.deepEqual([measured.errors, measured.status], [plain.errors, plain.status], `${name}\n${measured.output}`);
+    // And none where the author made none.
+    const right = typeErrors(binary, ['--', process.execPath, ...args.with(-1, 'test/right.test.ts')], env);
+    if (name !== 'Mocha loads ts-node')
+      assert.deepEqual([right.errors, right.status], [[], 0], `${name}\n${right.output}`);
+  }
+  console.log('[mocha-failure-output] a Mocha failure reads as it does without Supercov, in JavaScript and under ts-node, and so does a type error');
 } finally {
   rmSync(temporary, { recursive: true, force: true });
 }

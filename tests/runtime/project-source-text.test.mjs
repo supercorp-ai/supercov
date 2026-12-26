@@ -131,6 +131,26 @@ test("the measured files' lengths are worked out once a run and read by later pr
   assert.equal(JSON.parse(unreadable.stdout).sandboxed, "instrumented");
 });
 
+test("a source the command made again is what a test reads, and one it removed is gone", t => {
+  const { copy, authored } = project(t);
+  const file = resolve(copy, "assets/widget.js");
+  const { length } = readFileSync(file);
+  writeFileSync(resolve(copy, ".supercov/node_modules/authored-sizes.json"), JSON.stringify([length, length]));
+  const seen = () => {
+    const result = run(copy, ["test/read.cjs"]);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  assert.equal(seen().test, authored);
+  const made = "window.label = 'made again';\n";
+  writeFileSync(file, made);
+  const { harnessed, sandboxed, ...texts } = seen();
+  assert.deepEqual(texts, { test: made, promised: made, callback: made, served: made, ownServer: made, bundled: made });
+  assert.deepEqual([harnessed, sandboxed], ["made again", "made again"]);
+  rmSync(file);
+  assert.match(run(copy, ["test/read.cjs"]).stderr, /ENOENT/);
+});
+
 test("a file a tool of the command wrote to is looked at as it is now", t => {
   const { copy } = project(t);
   const cache = resolve(copy, ".supercov/evidence/compile-cache-run_test");
