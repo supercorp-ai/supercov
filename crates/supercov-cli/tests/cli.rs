@@ -12148,6 +12148,94 @@ fn a_package_is_the_same_one_from_what_its_repository_shares() {
     }
 }
 
+/// What fails in a package beside the project is said to fail there, as each
+/// runner says it without Supercov: the copy of that package has another path,
+/// and Mocha, AVA and node:test each shorten a path in their own way, or not.
+#[cfg(unix)]
+#[test]
+fn a_failure_beside_the_project_reads_as_it_does_without_supercov() {
+    let repository = linked_project(
+        "failed-beside",
+        &[
+            ("package.json", r#"{ "name": "all", "private": true }"#),
+            (
+                "packages/own/package.json",
+                r#"{ "name": "own", "type": "module", "main": "index.js", "dependencies": { "helper": "*" } }"#,
+            ),
+            (
+                "packages/own/index.js",
+                "export const own = (n) => {\n  if (n > 1) throw new Error(`own ${n}`);\n  return n;\n};\n",
+            ),
+            (
+                "packages/helper/package.json",
+                r#"{ "name": "helper", "type": "module", "main": "index.js", "dependencies": { "own": "*" } }"#,
+            ),
+            (
+                "packages/helper/index.js",
+                "import { own } from 'own';\n\nexport const help = (n) => {\n  return own(n);\n};\n\nexport const refuse = () => {\n  throw new TypeError('refused');\n};\n",
+            ),
+            (
+                "packages/own/mocha.js",
+                "import { help, refuse } from 'helper';\n\nit('helps', () => help(2));\nit('refuses', () => refuse());\n",
+            ),
+            (
+                "packages/own/ava.js",
+                "import test from 'ava';\nimport { help, refuse } from 'helper';\n\ntest('helps', (t) => t.is(help(2), 2));\ntest('refuses', () => refuse());\n",
+            ),
+            (
+                "packages/own/node.js",
+                "import { test } from 'node:test';\nimport { help, refuse } from 'helper';\n\ntest('helps', () => help(2));\ntest('refuses', () => refuse());\n",
+            ),
+        ],
+    );
+    let project = Project {
+        root: repository.root.join("packages/own"),
+    };
+    for (link, to) in [
+        ("own/node_modules/helper", "../../helper"),
+        ("helper/node_modules/own", "../../own"),
+    ] {
+        let link = repository.root.join("packages").join(link);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(to, link).unwrap();
+    }
+    // Without what differs from run to run, or is Supercov's to say.
+    let said = |ran: &std::process::Output| {
+        let said = [&ran.stdout, &ran.stderr].map(|text| String::from_utf8_lossy(text));
+        let lines = said.iter().flat_map(|text| text.lines());
+        let lines = lines.filter(|line| {
+            !["[supercov]", "[coverage]", "duration_ms"]
+                .iter()
+                .any(|not| line.contains(not))
+        });
+        let word = |word: &&str| !word.trim_matches(['(', ')']).ends_with("ms");
+        let lines = lines.map(|line| line.split(' ').filter(word).collect::<Vec<_>>().join(" "));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let place = repository.root.canonicalize().unwrap();
+    let place = place.join("packages/helper/index.js:8:");
+    for command in [
+        "npx mocha mocha.js",
+        "npx ava ava.js",
+        "node --test node.js",
+    ] {
+        let words = command.split(' ').collect::<Vec<_>>();
+        let mut plain = std::process::Command::new(words[0]);
+        plain.args(&words[1..]).current_dir(&project.root);
+        let plain = plain.output().unwrap();
+        assert!(!plain.status.success(), "{command}");
+        assert!(
+            said(&plain).contains(place.to_str().unwrap()),
+            "{}",
+            said(&plain)
+        );
+        let args = [&["--"], words.as_slice()].concat();
+        let measured = project.supercov_command(&args).output().unwrap();
+        assert_eq!(measured.status.code(), plain.status.code(), "{command}");
+        assert_eq!(said(&measured), said(&plain), "{command}");
+    }
+}
+
 /// A run in one package of a repository has the rest of that around its copy,
 /// and a tool that judges the package finds it there too: the configuration
 /// they share.
