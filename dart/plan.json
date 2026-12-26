@@ -1,6 +1,6 @@
 [
-  {"project": "dev", "tag": "small5", "script": "dev.py", "steps": "fixture mut:shelf mut:bloc", "minutes": 15},
-  {"project": "dev", "tag": "flutter5", "script": "dev.py", "steps": "mut:flutter_bloc mut:fl_chart:lib/src/chart/line_chart/line_chart_painter.dart", "minutes": 20},
-  {"project": "dev", "tag": "dio5", "script": "dev.py", "steps": "mut:dio", "minutes": 20},
-  {"project": "dev", "tag": "parsers2", "script": "parsers.py", "steps": "", "minutes": 12}
+  {"project": "flutter_bloc", "tag": "final", "steps": "coverage:4 ours:900 mutant:900 dm:900 mt:900 verdicts", "minutes": 60},
+  {"project": "bloc", "tag": "final", "steps": "coverage:4 ours:900 mutant:1500 dm:900 mt:1200 verdicts", "minutes": 75},
+  {"project": "shelf", "tag": "final", "steps": "coverage:4 ours:900 mutant:1500 dm:600:lib/src/request.dart,lib/src/message.dart mt:900:lib/src/request.dart,lib/src/message.dart verdicts", "minutes": 75},
+  {"project": "wger", "tag": "coverage", "steps": "coverage:1:plain,coverage,ours:clean", "minutes": 60}
 ]

@@ -48,6 +48,16 @@ PROJECTS = {
         'flutter': True,
         'edit': 'lib/src/chart/line_chart/line_chart_painter.dart',
     },
+    # A real app with generated code of every kind; not one of the five.
+    'wger': {
+        'repo': 'https://github.com/wger-project/flutter.git',
+        'commit': '0c0ff53de0c8ad03f8ed72a1bb325033779e7c4f',
+        'package': '.',
+        'flutter': True,
+        'edit': 'lib/core/date.dart',
+        'apt': 'libsqlite3-dev',
+        'env': {'TZ': 'Europe/Berlin'},
+    },
 }
 
 
@@ -110,6 +120,10 @@ class Bench:
         subprocess.run([*git, 'checkout', '-q', 'FETCH_HEAD'], cwd=self.source, check=True)
         if self.name == 'dio':
             self.prepare_dio()
+        if 'apt' in project:
+            subprocess.run(['sudo', 'apt-get', 'install', '-y', '-qq', '--no-install-recommends', project['apt']],
+                           check=True, stdout=subprocess.DEVNULL)
+        os.environ.update(project.get('env', {}))
         tool = 'flutter' if project['flutter'] or 'bloc' in self.name else 'dart'
         self.run('pub-get', [tool, 'pub', 'get'], self.source / project['package'])
         subprocess.run(['git', 'add', '-A'], cwd=self.source, check=True)
@@ -146,8 +160,8 @@ class Bench:
         assert root.parent == WORK and root != self.source
         shutil.rmtree(root)
 
-    def edit(self, package, number):
-        with open(package / self.project['edit'], 'a') as file:
+    def edit(self, package, number, name=None):
+        with open(package / (name or self.project['edit']), 'a') as file:
             file.write(f'\n// edit {number}\n')
 
     def test_command(self, kind='plain'):

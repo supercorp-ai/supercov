@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import 'package:supercov_dart/compiler.dart';
 import 'package:supercov_dart/coverage.dart';
 import 'package:supercov_dart/evidence.dart';
+import 'package:supercov_dart/instrument.dart';
 import 'package:supercov_dart/mutate.dart';
 import 'package:supercov_dart/workspace.dart';
 
@@ -24,6 +25,10 @@ Future<void> main(List<String> arguments) async {
   final out = p.absolute(option('--out') ?? p.join(workspace.state, 'report'));
   final pubspec = File(p.join(workspace.package, 'pubspec.yaml')).readAsStringSync();
   final flutter = RegExp(r'^\s+sdk:\s*flutter\s*$', multiLine: true).hasMatch(pubspec);
+  final l10n = File(p.join(workspace.package, 'l10n.yaml'));
+  if (l10n.existsSync()) {
+    localizations = RegExp(r'^output-dir:\s*(\S+)', multiLine: true).firstMatch(l10n.readAsStringSync())?[1];
+  }
   if (command.isEmpty) command = flutter ? ['flutter', 'test', '--no-pub'] : ['dart', 'test'];
   switch (options.firstOrNull) {
     case 'coverage':

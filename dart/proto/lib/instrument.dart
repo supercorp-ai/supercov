@@ -23,7 +23,11 @@ final _generatedName = RegExp(
     r'\.(g|freezed|mocks|gr|config|gen|pb|pbenum|pbjson|pbserver|pbgrpc|chopper|swagger|reflectable|template)\.dart$');
 final _generatedHeader = RegExp(r'^\s*//.*(GENERATED CODE|DO NOT (MODIFY|EDIT))', multiLine: true, caseSensitive: false);
 
+/// Where `flutter gen-l10n` puts what it writes; its files say nothing about it.
+String? localizations;
+
 bool isGenerated(String path, String source) =>
+    localizations != null && path.startsWith('$localizations/') ||
     _generatedName.hasMatch(path) || _generatedHeader.hasMatch(source.length > 600 ? source.substring(0, 600) : source);
 
 /// Where an import can go without moving a line: before the first directive

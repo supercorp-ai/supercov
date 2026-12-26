@@ -1,9 +1,10 @@
 """Every tool on one project and one machine: usage bench.py <project> <out> <step>...
 
-Steps: coverage:<rounds>                      plain, --coverage, branch coverage and the prototype
+Steps: coverage:<rounds>[:<kinds>[:clean]]     plain, --coverage, branch coverage and the prototype
        mutant-dry   mt-dry                    mutants each would make
-       ours|mutant|dm|mt:<seconds>[:<files>]  mutation runs from a clean checkout, then
-                                              after an edit on the edited file alone
+       ours|mutant|dm|mt:<seconds>[:<files>]  mutation runs from a clean checkout, then after an
+                                              edit of one file (the first named), on that file alone
+       ours-all:<seconds>                     the prototype on the whole package
        verdicts                               each rival's verdicts against ours
 """
 
@@ -44,8 +45,8 @@ def mutated(bench):
     return sorted({m['file'] for m in json.loads(report.read_text())['mutants']}) if report.exists() else []
 
 
-def coverage(bench, rounds):
-    kinds = ['plain', 'coverage', 'branch', 'ours']
+def coverage(bench, rounds, kinds='plain,coverage,branch,ours', only=''):
+    kinds = kinds.split(',')
     tool = prototype(bench)
     for number in range(1, rounds + 1):
         # Each kind stands at each place once in four rounds.
@@ -54,9 +55,10 @@ def coverage(bench, rounds):
             root, package = bench.checkout(f'{kind}-{number}')
             ours = [tool, 'coverage', '--out', bench.out / 'ours', '--', *bench.test_command('plain')]
             command = ours if kind == 'ours' else bench.test_command(kind)
-            bench.run(f'{kind}/clean/{number}', command, package)
-            bench.edit(package, number)
-            bench.run(f'{kind}/edit/{number}', command, package)
+            bench.run(f'{kind}/clean/{number}', command, package, tail=3 if kind == 'ours' else 0)
+            if only != 'clean':
+                bench.edit(package, number)
+                bench.run(f'{kind}/edit/{number}', command, package)
             if kind == 'ours':
                 bench.discard(root)
                 shutil.rmtree(COPIES, ignore_errors=True)
@@ -72,6 +74,13 @@ def coverage(bench, rounds):
                 else:
                     bench.note(f'{kind}/lcov', missing=True)
             bench.discard(root)
+        theirs = [bench.out / f'lcov-{kind}.info' for kind in ('branch', 'coverage')]
+        theirs = next((path for path in theirs if path.exists()), None)
+        if number == 1 and theirs and 'ours' in kinds:
+            print(f'== lines and blocks against {theirs.name}', flush=True)
+            subprocess.run([sys.executable, HERE / 'compare.py', theirs, bench.out / 'ours' / 'lcov.info',
+                            bench.source / bench.project['package'], bench.out / 'compare.json',
+                            bench.out / 'ours' / 'report.json'])
 
 
 def activate(bench, tool):
@@ -92,6 +101,10 @@ def mutant_dry(bench):
     bench.discard(root)
 
 
+def edited(bench, files):
+    return files.split(',')[0] or bench.project['edit']
+
+
 def ours(bench, seconds, files=''):
     """The prototype's mutation testing, then again on one edited file."""
     tool = prototype(bench)
@@ -100,10 +113,19 @@ def ours(bench, seconds, files=''):
     command = bench.test_command('plain')
     bench.run('ours/mutate/clean', [tool, 'mutate', '--out', bench.out / 'ours-mutate', *scope, '--', *command],
               package, timeout=int(seconds), tail=25)
-    bench.edit(package, 1)
+    bench.edit(package, 1, edited(bench, files))
     bench.run('ours/mutate/edit', [tool, 'mutate', '--out', bench.out / 'ours-mutate-edit',
-                                   '--files', bench.project['edit'], '--', *command],
+                                   '--files', edited(bench, files), '--', *command],
               package, timeout=int(seconds), tail=12)
+    bench.discard(root)
+    shutil.rmtree(COPIES, ignore_errors=True)
+
+
+def ours_all(bench, seconds):
+    tool = prototype(bench)
+    root, package = bench.checkout('ours-all')
+    bench.run('ours/mutate/all', [tool, 'mutate', '--out', bench.out / 'ours-mutate-all', '--', *bench.test_command('plain')],
+              package, timeout=int(seconds), tail=25)
     bench.discard(root)
     shutil.rmtree(COPIES, ignore_errors=True)
 
@@ -116,8 +138,8 @@ def mutant(bench, seconds, files=''):
         scope += ['--files', name]
     bench.run('mutant/clean', ['mutant', 'run', *(scope or ['--all']), '--report-dir', bench.out / 'mutant'], package,
               timeout=int(seconds), tail=40)
-    bench.edit(package, 1)
-    bench.run('mutant/edit', ['mutant', 'run', '--files', bench.project['edit'], '--report-dir', bench.out / 'mutant-edit'],
+    bench.edit(package, 1, edited(bench, files))
+    bench.run('mutant/edit', ['mutant', 'run', '--files', edited(bench, files), '--report-dir', bench.out / 'mutant-edit'],
               package, timeout=int(seconds), tail=12)
     bench.discard(root)
 
@@ -136,8 +158,8 @@ def dart_mutant(bench, seconds, files=''):
 
     run('clean', [name for name in files.split(',') if name] or mutated(bench) or lib_files(package),
         bench.out / 'dart_mutant.json')
-    bench.edit(package, 1)
-    run('edit', [bench.project['edit']], bench.out / 'dart_mutant-edit.json')
+    bench.edit(package, 1, edited(bench, files))
+    run('edit', [edited(bench, files)], bench.out / 'dart_mutant-edit.json')
     bench.discard(root)
 
 
@@ -167,8 +189,8 @@ def mutation_test(bench, dry, seconds=600, files=''):
 
     run('dry' if dry else 'clean', names)
     if not dry:
-        bench.edit(package, 1)
-        run('edit', [bench.project['edit']])
+        bench.edit(package, 1, edited(bench, files))
+        run('edit', [edited(bench, files)])
     bench.discard(root)
 
 
@@ -192,13 +214,15 @@ def main():
     for step in steps:
         kind, *options = step.split(':')
         if kind == 'coverage':
-            coverage(bench, int(options[0]))
+            coverage(bench, int(options[0]), *options[1:])
         elif kind == 'mutant-dry':
             mutant_dry(bench)
         elif kind == 'mutant':
             mutant(bench, *options)
         elif kind == 'ours':
             ours(bench, *options)
+        elif kind == 'ours-all':
+            ours_all(bench, *options)
         elif kind == 'dm':
             dart_mutant(bench, *options)
         elif kind == 'mt-dry':
