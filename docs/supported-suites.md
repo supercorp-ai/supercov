@@ -978,8 +978,8 @@ none or a file changed since. What you give the build goes to the tests as
 well: `-P`, `-D`, `-x`, `-pl` and `--offline` do what they do without Supercov.
 
 Your change is everything since the branch it left: the one a pull request
-merges into in CI, and `main` or `master` elsewhere. CI needs the history for
-that, `fetch-depth: 0` with `actions/checkout`:
+merges into in CI, and the repository's default branch elsewhere. CI needs the
+history for that, `fetch-depth: 0` with `actions/checkout`:
 
 ```yaml
 - uses: actions/checkout@v6
