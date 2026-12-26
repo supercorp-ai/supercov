@@ -1,9 +1,9 @@
 //! The rules for values: literals, arrays, and what a function gives back.
 
 use mago_syntax::ast::{
-    Argument, ArrayElement, Expression, FunctionCall, FunctionPartialApplication,
-    KeyValueArrayElement, Literal, LiteralFloat, LiteralInteger, Node, UnaryPrefixOperator,
-    VariadicArrayElement, YieldPair,
+    Access, Argument, ArrayElement, CompositeString, DocumentKind, Expression, FunctionCall,
+    FunctionPartialApplication, KeyValueArrayElement, Literal, LiteralFloat, LiteralInteger, Node,
+    UnaryPrefixOperator, VariadicArrayElement, YieldPair,
 };
 
 use super::tree::{
@@ -201,10 +201,21 @@ pub(super) fn quoted(value: &[u8]) -> Text {
     text
 }
 
+/// Whether something can be assigned to an expression.
+fn can_be_assigned(expression: &Expression) -> bool {
+    matches!(
+        unparenthesized(expression),
+        Expression::Variable(_)
+            | Expression::ArrayAccess(_)
+            | Expression::ArrayAppend(_)
+            | Expression::Access(Access::Property(_) | Access::StaticProperty(_))
+    )
+}
+
 /// Whether an expression reads a property or calls a method, which can do
 /// more than give a value.
 fn can_do_more(expression: &Expression) -> bool {
-    use mago_syntax::ast::{Access, Call};
+    use mago_syntax::ast::Call;
     matches!(
         expression,
         Expression::Access(Access::Property(_) | Access::NullSafeProperty(_))
@@ -227,7 +238,7 @@ fn referred<'b, 'arena>(expression: &'b Expression<'arena>) -> &'b Expression<'a
 /// Whether a variable, a property or a method is named for how many or how
 /// long something is.
 fn is_a_count(expression: &Expression) -> bool {
-    use mago_syntax::ast::{Access, Call, ClassLikeMemberSelector};
+    use mago_syntax::ast::{Call, ClassLikeMemberSelector};
     let selected = match expression {
         Expression::Access(Access::Property(access)) => &access.property,
         Expression::Access(Access::NullSafeProperty(access)) => &access.property,
@@ -498,11 +509,13 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
     }
 
     fn preg_match(&mut self, whole: (usize, usize), arguments: &'ast [Argument<'arena>]) {
-        // The matches left empty, as if nothing matched.
-        if let Some(matches) = arguments.get(2) {
+        // The matches left empty, as if nothing matched. A third argument that
+        // is given by name can be another one.
+        let matches = arguments.get(2).map(Argument::value);
+        if let Some(matches) = matches.filter(|matches| can_be_assigned(matches)) {
             let text = [
                 b"(int) (",
-                self.piece(matches.value(), tight::REACHED_INTO).as_slice(),
+                self.piece(matches, tight::REACHED_INTO).as_slice(),
                 b" = [])",
             ]
             .concat();
@@ -511,12 +524,41 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
         let Some(pattern) = arguments.first().map(|first| unparenthesized(first.value())) else {
             return;
         };
-        let Expression::Literal(Literal::String(string)) = pattern else {
-            return;
+        let written = match pattern {
+            Expression::Literal(Literal::String(string)) => {
+                string.value.unwrap_or_default().to_vec()
+            }
+            Expression::CompositeString(CompositeString::Document(document))
+                if matches!(document.kind, DocumentKind::Nowdoc) =>
+            {
+                self.nowdoc(range(&document.open).1, range(&document.close).0)
+            }
+            _ => return,
         };
-        for (mutator, text) in other_patterns(string.value.unwrap_or_default()) {
-            self.found_at(mutator, range(string), quoted(&text));
+        for (mutator, text) in other_patterns(&written) {
+            self.found_at(mutator, range(pattern), quoted(&text));
         }
+    }
+
+    /// What a nowdoc says between its first line and its last: its lines
+    /// without the last one's indentation.
+    fn nowdoc(&self, start: usize, end: usize) -> Text {
+        let deep = |line: &[u8]| {
+            let blank = |byte: &&u8| matches!(byte, b' ' | b'\t');
+            line.iter().take_while(blank).count()
+        };
+        let last = deep(&self.source[end..]);
+        let lines = self.source[start..end].split_inclusive(|byte| *byte == b'\n');
+        let mut text = lines
+            .flat_map(|line| &line[last.min(deep(line))..])
+            .copied()
+            .collect::<Text>();
+        for ending in [b'\n', b'\r'] {
+            if text.last() == Some(&ending) {
+                text.pop();
+            }
+        }
+        text
     }
 
     /// `$key > $value` in place of `$key => $value`.

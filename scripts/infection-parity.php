@@ -49,6 +49,10 @@ if ($version !== '0.35.16') {
 $project = realpath($project);
 if (is_file("{$project}/vendor/autoload.php")) {
     require "{$project}/vendor/autoload.php";
+    // Infection's own classes before the project's of the same names.
+    $loader = \Composer\Autoload\ClassLoader::getRegisteredLoaders()[realpath("{$infection}/vendor")];
+    $loader->unregister();
+    $loader->register(true);
 }
 
 /** Forgets comments, layout, the way a value is written, and braces that only hold statements together. */
@@ -143,6 +147,23 @@ $show = static function (string $whose, array $mutant, string $original, string 
     );
 };
 
+// Why a mutant of Infection's is left out on purpose.
+$leftOut = static function (Node $node, string $mutator, string $code): ?string {
+    $parent = $node->getAttribute('parent');
+
+    return match (true) {
+        str_starts_with($code, 'no PHP') => 'theirs, which is no PHP',
+        // The bracket that opens a pattern is not the one that closes it.
+        str_starts_with($mutator, 'PregMatchRemove')
+            && preg_match('/^[({[<]/', $node->args[0]->value->value) === 1 => 'theirs, a pattern that PHP refuses',
+        $mutator === 'PublicVisibility'
+            && $parent instanceof Node\Stmt\Class_
+            && $parent->name === null
+            && $parent->implements !== [] => 'theirs, a method an interface asks an anonymous class for',
+        default => null,
+    };
+};
+
 $same = 0;
 foreach ($listed as $file => $ours) {
     if ($only !== '' && preg_match("#{$only}#", $file) !== 1) {
@@ -190,8 +211,9 @@ foreach ($listed as $file => $ours) {
     $made = $alone = $theirs = [];
     foreach ($collector->found as [$node, $mutation]) {
         $code = $program($writer->createCode($mutation));
-        $theirs[] = [['file' => $file, 'line' => $node->getStartLine(), 'mutator' => $mutation->getMutatorName()], $code];
-        $made[$code][] = $mutation->getMutatorName();
+        $mutator = $mutation->getMutatorName();
+        $theirs[] = [['file' => $file, 'line' => $node->getStartLine(), 'mutator' => $mutator], $code, $node];
+        $made[$code][] = $mutator;
     }
     foreach ($collector->alone as [, $mutation]) {
         $alone[$program($writer->createCode($mutation))][] = $mutation->getMutatorName();
@@ -208,17 +230,21 @@ foreach ($listed as $file => $ours) {
             $count('ours, left out for what Infection saw before', $mutant['mutator']);
         } elseif (isset($made[$code])) {
             $count('the same program under another name', "{$mutant['mutator']} for " . implode('/', array_unique($made[$code])));
+        } elseif (str_starts_with($mutant['mutator'], 'PregMatchRemove') && preg_match('/^.[({[<]/', $mutant['text']) === 1) {
+            $count('ours, where Infection makes a pattern that PHP refuses', $mutant['mutator']);
         } elseif (array_filter($collector->read, static fn (array $range): bool => $range[0] <= $mutant['start'] && $mutant['end'] <= $range[1]) === []) {
             $count('ours, where Infection does not look', $mutant['mutator']);
         } else {
             $show('only ours', $mutant, $original, $code);
         }
     }
-    foreach ($theirs as [$mutant, $code]) {
+    foreach ($theirs as [$mutant, $code, $node]) {
         if (in_array($mutant['mutator'], $listedHere[$code] ?? [], true)) {
             continue;
         }
-        if ($code === $original) {
+        if (null !== $reason = $leftOut($node, $mutant['mutator'], $code)) {
+            $count($reason, $mutant['mutator']);
+        } elseif ($code === $original) {
             $count('theirs, but it changes nothing', $mutant['mutator']);
         } elseif (!in_array($mutant['mutator'], $alone[$code] ?? [], true)) {
             $count('theirs, made for what Infection saw before', $mutant['mutator']);

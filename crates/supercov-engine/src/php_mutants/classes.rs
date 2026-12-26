@@ -14,7 +14,7 @@ use mago_syntax::ast::{
 };
 
 use crate::php_instrumenter::parse;
-use crate::php_project::{json_of, upwards};
+use crate::php_project::{files_below, json_of, upwards};
 
 /// PHP's own classes, written by `scripts/php-classes.mjs`.
 const BUILT_IN: &[u8] = include_bytes!("built-in.php");
@@ -265,16 +265,25 @@ impl Classes {
         }
         let composer = Composer::of(root, files);
         let mut asked = HashSet::new();
+        let mut lost = Vec::new();
+        let mut searched = false;
         loop {
             let Some(name) = named.pop() else {
-                return classes;
+                if lost.is_empty() || std::mem::replace(&mut searched, true) {
+                    return classes;
+                }
+                for file in elsewhere(root, files, &lost) {
+                    named.extend(classes.add(file));
+                }
+                continue;
             };
             let key = name.to_ascii_lowercase();
             if classes.known.contains_key(&key) || !asked.insert(key) {
                 continue;
             }
-            if let Some(source) = composer.source_of(&name) {
-                named.extend(classes.add(Read::of(&name, &source)));
+            match composer.source_of(&name) {
+                Some(source) => named.extend(classes.add(Read::of(&name, &source))),
+                None => lost.push(name),
             }
         }
     }
@@ -316,6 +325,27 @@ impl Classes {
             }
         }
     }
+}
+
+/// What the project's other files declare that name one of these classes: a
+/// file can load another by itself, without an autoloader.
+fn elsewhere(root: &Path, files: &[String], lost: &[String]) -> Vec<Read> {
+    let read = files.iter().collect::<HashSet<_>>();
+    let mut others = files_below(root, "").unwrap_or_default();
+    others.retain(|file| file.ends_with(".php") && !read.contains(file));
+    let names = lost
+        .iter()
+        .map(|name| name.rsplit('\\').next().unwrap_or_default())
+        .map(|name| memchr::memmem::Finder::new(name.as_bytes()))
+        .collect::<Vec<_>>();
+    crate::threads::parallel_map(&others, |file| {
+        let source = std::fs::read(root.join(file)).unwrap_or_default();
+        let named = names.iter().any(|name| name.find(&source).is_some());
+        named.then(|| Read::of(file, &source))
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Where Composer's autoloaders look for a class.
