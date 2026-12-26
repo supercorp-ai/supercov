@@ -408,7 +408,7 @@ impl Pass<'_> {
             "reason": reason,
         });
         let mut results = self.results.lock().expect("results");
-        let _ = fs::write_all(&mut *results, format!("{line}\n").as_bytes());
+        let _ = fs::write_all(&mut results, format!("{line}\n").as_bytes());
     }
 
     /// Writes of each mutant left that nothing could be said, and what the
@@ -434,6 +434,6 @@ impl Pass<'_> {
             "mutants": self.mutants.len(),
         });
         let mut results = self.results.lock().expect("results");
-        let _ = fs::write_all(&mut *results, format!("{summary}\n").as_bytes());
+        let _ = fs::write_all(&mut results, format!("{summary}\n").as_bytes());
     }
 }

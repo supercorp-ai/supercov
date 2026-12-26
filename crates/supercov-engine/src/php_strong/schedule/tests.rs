@@ -203,7 +203,7 @@ fn a_mutant_is_killed_by_the_first_test_that_fails() {
         assert_eq!(suite.jobs_of(Some(11)), [[1, 2]]);
         assert!(suite.round.has_begun() && suite.round.strict);
         assert_eq!(suite.round.turns(1), 7);
-        assert_eq!(suite.round.classes["Vendor"], true);
+        assert!(suite.round.classes["Vendor"]);
         // Shares hold whole classes: class 0's two tests are one.
         let shares = suite.jobs_of(None);
         let expected: &[Vec<usize>] = if workers == 1 {

@@ -753,9 +753,9 @@ mod tests {
     fn a_package_that_cannot_be_listed_fails_the_run() {
         let copy = Copied::new(&[("vendor/pestphp/pest/src/A.php", "<?php\n")]);
         let files = discover_php_files(&copy.root, "phpunit", false).unwrap();
-        let project = prepare_php_project(&copy.workspace, files, None).unwrap();
         let failed = crate::fault::during("fs.read_dir#php-project.walk.read-dir", || {
-            furnish(&copy.root, &copy.workspace, &project, &copy.places)
+            let (root, workspace) = (&copy.root, &copy.workspace);
+            furnish(root, workspace, &files, &[], Purpose::Mutants, &copy.places)
         });
         let error = failed.unwrap_err();
         assert!(error.starts_with("could not read "), "{error}");
