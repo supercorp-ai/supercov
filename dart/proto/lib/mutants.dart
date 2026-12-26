@@ -70,6 +70,9 @@ class Mutant {
   String? killer;
   String? message;
 
+  /// The tests that never ended with it.
+  (int, List<int>?)? hung;
+
   /// How many jobs it took, and their time together.
   int runs = 0;
   int micros = 0;

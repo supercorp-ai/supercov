@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 /// Starts one runner process. [port] is where it connects to.
 typedef Launch = Future<Process> Function(Map<String, String> environment);
@@ -34,21 +35,26 @@ class _Runner {
 /// Each process starts with [width] jobs at once. While they leave the
 /// processor idle, because their tests wait, it gets more, up to [most].
 class Runners {
-  Runners._(this._server, this._launch, this.processes, this.width, this.most, this.cores) {
+  Runners._(this._folder, this._server, this._launch, this.processes, this.width, this.most, this.cores) {
     _server.listen(_connected);
     if (most > width) _meter = Timer.periodic(const Duration(milliseconds: 100), (_) => _measure());
   }
 
   static Future<Runners> start(Launch launch,
       {required int processes, required int width, int most = 1, double cores = 1}) async {
-    final runners =
-        Runners._(await ServerSocket.bind(InternetAddress.loopbackIPv4, 0), launch, processes, width, most, cores);
+    // A socket file, not a port: code under test may connect to any port that
+    // was free a moment ago.
+    final folder = Directory.systemTemp.createTempSync('supercov');
+    final server =
+        await ServerSocket.bind(InternetAddress('${folder.path}/runner', type: InternetAddressType.unix), 0);
+    final runners = Runners._(folder, server, launch, processes, width, most, cores);
     for (var i = 0; i < processes; i++) {
       await runners._open();
     }
     return runners;
   }
 
+  final Directory _folder;
   final ServerSocket _server;
   final Launch _launch;
   final int processes;
@@ -60,6 +66,9 @@ class Runners {
   Timer? _meter;
   final _measured = Stopwatch()..start();
   int widest = 0;
+
+  /// Runs only a few more jobs at once than there are cores.
+  bool calm = false;
   final _runners = <int, _Runner>{};
   final _waiting = Queue<_Job>();
   var _numbers = 0;
@@ -73,7 +82,7 @@ class Runners {
   Future<void> _open() async {
     final number = _numbers++;
     started++;
-    final process = await _launch({'SUPERCOV_PORT': '${_server.port}', 'SUPERCOV_RUNNER': '$number'});
+    final process = await _launch({'SUPERCOV_SOCKET': _server.address.address, 'SUPERCOV_RUNNER': '$number'});
     final runner = _runners[number] = _Runner(process, width);
     void keep(String text) {
       if (output.length < 20000) output.write(text);
@@ -101,7 +110,6 @@ class Runners {
   }
 
   void _connected(Socket socket) {
-    socket.setOption(SocketOption.tcpNoDelay, true);
     _Runner? runner;
     utf8.decoder.bind(socket).transform(const LineSplitter()).listen((line) {
       final message = jsonDecode(line) as Map<String, Object?>;
@@ -135,15 +143,18 @@ class Runners {
       all += runner.load;
     }
     final free = Platform.numberOfProcessors * 0.85 - all;
+    final most = calm ? max(width, 4 * Platform.numberOfProcessors ~/ processes) : this.most;
     for (final runner in _runners.values) {
-      if (runner.load > cores * 0.95) {
-        runner.limit = runner.limit > width ? runner.limit - 1 : width;
+      if (runner.limit > most) {
+        runner.limit = most;
+      } else if (runner.load > cores * 0.95) {
+        runner.limit = max(width, runner.limit * 3 ~/ 4);
       } else if (_waiting.isNotEmpty &&
           free > 0 &&
           runner.load < cores * 0.75 &&
           runner.flying.length >= runner.limit &&
           runner.limit < most) {
-        runner.limit += 1 + runner.limit ~/ 4;
+        runner.limit += max(1, min(free, cores - runner.load).floor());
       }
     }
     _next();
@@ -187,5 +198,6 @@ class Runners {
       runner.process.kill(ProcessSignal.sigkill);
     }
     await _server.close();
+    _folder.deleteSync(recursive: true);
   }
 }

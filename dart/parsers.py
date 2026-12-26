@@ -5,7 +5,7 @@ usage: parsers.py dev <out> [seconds]
 
 import ctypes
 import json
-import os
+import site
 import subprocess
 import sys
 import time
@@ -107,6 +107,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--break-system-packages', 'tree-sitter'], check=True)
+    # The folder pip made did not exist when this program started.
+    sys.path.append(site.getusersitepackages())
     folders = {}
     for name in ('bloc', 'dio', 'shelf', 'fl_chart'):
         fetch(PROJECTS[name]['repo'], PROJECTS[name]['commit'], WORK / 'corpus' / name)
@@ -119,6 +121,8 @@ def main():
     lines = subprocess.run([WORK / 'ranges', *folders.values()], check=True, capture_output=True, text=True).stdout.splitlines()
     files = [json.loads(line) for line in lines]
     print(len(files), 'files,', sum(1 for f in files if f['errors']), 'with errors in the Dart parser')
+    for f in [f for f in files if f['errors']][:20]:
+        print('   Dart parser error in', f['path'].replace(str(WORK), '').replace(str(flutter), ''))
     from tree_sitter import Parser
     limit = float(sys.argv[3]) if len(sys.argv) > 3 else 150
     for name, (url, commit) in GRAMMARS.items():

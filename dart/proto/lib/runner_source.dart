@@ -39,7 +39,9 @@ String runnerSource({
   required List<String> tests,
   required List<String?> configs,
 }) =>
+    // It lies in the package's folder, but not in its language version.
     '''
+// @dart=3.10
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -73,9 +75,9 @@ final _wraps = <Function?>[${[
     ].join(', ')}];
 const _paths = [${tests.map((test) => "'$test'").join(', ')}];
 
-/// Runs the tests of one job and reports how they came out. [checked] gets the
-/// port that asks whether they still do anything.
-void _work(Map<String, Object?> job, void Function(SendPort) checked, void Function(Map<String, Object?>) done) {
+/// Runs the tests of one job and reports how they came out. [tell] gets a port
+/// first: each time it is asked, it checks whether the tests still do anything.
+void _work(Map<String, Object?> job, void Function(Object) tell, void Function(Map<String, Object?>) done) {
   final clock = Stopwatch()..start();
   c.off = true;
   s.m = job['mutant'] as int;
@@ -102,27 +104,28 @@ void _work(Map<String, Object?> job, void Function(SendPort) checked, void Funct
       });
   s.stop = () => finish('loop');
   // Tests that wait with no timer due in time can only be woken from outside.
-  // After much more silence than without a mutant they are given up on. This
-  // does not depend on how busy the machine is, unlike a limit on their time.
+  // After much more silence than without a mutant they are given up on. Silence
+  // is counted in questions, each asked a while after the last answer, so that
+  // a busy machine only makes it longer.
   final wall = (job['wall'] as int) * 1000, patience = job['patience'] as int;
-  var seen = 0, since = 0;
+  var seen = 0, silent = 0;
   final asked = RawReceivePort();
   asked
     // The engine of a Flutter test is deleted once it has no such port. An
     // isolate with nothing left to wait for may end, which tells at once.
     ..keepIsolateAlive = $flutter
     ..handler = (Object? _) {
-      final now = clock.elapsedMicroseconds;
       timers.removeWhere((timer, _) => !timer.isActive);
       if (turns != seen || timers.values.any((due) => due < wall)) {
         seen = turns;
-        since = now;
-        return;
+        silent = 0;
+      } else if (++silent > quiet) {
+        quiet = silent;
       }
-      if (now - since > quiet) quiet = now - since;
-      if (now - since > patience) finish('stuck');
+      if (silent >= patience) return finish('stuck');
+      tell(0);
     };
-  checked(asked.sendPort);
+  tell(asked.sendPort);
   runZonedGuarded(() async {
     final declarer = Declarer();
     final main = _mains[file]();
@@ -236,8 +239,8 @@ late final Socket _socket;
 void _answer(Map<String, Object?> result) => _socket.writeln(jsonEncode(result));
 
 Future<void> _connect(void Function(Map<String, Object?>) start) async {
-  _socket = await Socket.connect('127.0.0.1', int.parse(Platform.environment['SUPERCOV_PORT']!));
-  _socket.setOption(SocketOption.tcpNoDelay, true);
+  _socket = await Socket.connect(
+      InternetAddress(Platform.environment['SUPERCOV_SOCKET']!, type: InternetAddressType.unix), 0);
   _answer({'hello': int.parse(Platform.environment['SUPERCOV_RUNNER']!)});
   utf8.decoder.bind(_socket).transform(const LineSplitter()).listen(
       (line) => start(jsonDecode(line) as Map<String, Object?>),
@@ -247,19 +250,17 @@ Future<void> _connect(void Function(Map<String, Object?>) start) async {
 /// Waits for a job's isolate. When it ends without an answer, its tests wait
 /// for something that can no longer happen.
 class _Watch {
-  static final _all = <_Watch>{};
-  static Timer? _ask;
-
   _Watch(this.job) {
-    _all.add(this);
-    _ask ??= Timer.periodic(const Duration(milliseconds: 100), (_) {
-      for (final watch in _all) {
-        watch.check?.send(null);
-      }
-    });
+    void ask() {
+      if (!over) check?.send(null);
+    }
+
     port.handler = (Object? message) {
       if (message is SendPort) {
         check = message;
+        Timer(const Duration(milliseconds: 100), ask);
+      } else if (message is int) {
+        Timer(const Duration(milliseconds: 100), ask);
       } else if (message is String) {
         end(jsonDecode(message) as Map<String, Object?>);
       } else if (message is List && message.length == 2 && message[0] is String) {
@@ -282,7 +283,6 @@ class _Watch {
   void end(Map<String, Object?> result) {
     if (over) return;
     over = true;
-    _all.remove(this);
     timer.cancel();
     port.close();
     _answer(result);

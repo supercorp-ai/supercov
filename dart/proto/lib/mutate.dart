@@ -26,12 +26,11 @@ class _TestFile {
   /// The names of the tests that ran under the user's command.
   final List<String> names;
   final numbers = <int>[];
-  final ran = <String>[];
   final micros = <int, int>{};
   int whole = 0;
   int loops = 0;
 
-  /// The longest silence with no timer due, in microseconds.
+  /// The longest silence with no timer due, in tenths of a second.
   int quiet = 0;
 }
 
@@ -363,42 +362,42 @@ class Mutation {
           'names': ?names,
           'loops': mutant == 0 ? 0x7fffffffffffff : tests[file].loops * 10 + 1000000,
           'wall': mutant == 0 ? 120000 : math.max(5000, tests[file].whole ~/ 1000 * 5 + 5000),
-          'patience': mutant == 0 ? 60000000 : math.max(1000000, tests[file].quiet * 10),
+          'patience': mutant == 0 ? 600 : math.max(10, tests[file].quiet * 10),
         };
 
-    // Every test has to pass here without a mutant.
-    final broken = <String>[];
-    await Future.wait([
-      for (final (i, test) in tests.indexed)
-        () async {
-          final result = await runners.run(job(i, 0, null, names: test.names));
-          if (result['outcome'] != 'passed') {
-            broken.add('${test.path}: ${result['outcome']} ${result['failed']} ${result['message']}');
-          }
-          for (final row in ((result['ran'] ?? const []) as List).cast<List>()) {
-            final number = row[0] as int;
-            if (number < 0) continue;
-            test.numbers.add(number);
-            test.ran.add(row[1] as String);
-            test.micros[number] = row[3] as int;
-          }
-          test.whole = (result['micros'] ?? 0) as int;
-          test.loops = (result['loops'] ?? 0) as int;
-          test.quiet = (result['quiet'] ?? 0) as int;
-        }()
-    ]);
-    phases.done('check without mutants');
-    counts['tests that fail without a mutant'] = broken;
-    if (broken.isNotEmpty) log('  without a mutant: $broken\n${runners.output}');
-
-    // Which of its tests reach a point, for each file. Null: any of them may.
-    final reach = <int, Map<int, Set<int>?>>{};
+    // Which files reach a point, and how long their tests that do so take.
+    final filesOf = <int, Map<int, int>>{};
     for (final (i, test) in tests.indexed) {
-      final seen = <String, int>{};
-      final places = <String, List<int>>{};
-      for (final (at, name) in test.ran.indexed) {
-        (places[name] ??= []).add(test.numbers[at]);
+      for (final scope in byFile[test.path]!) {
+        for (final point in scope.points) {
+          final files = filesOf[point] ??= {};
+          files[i] = (files[i] ?? 0) + scope.micros;
+        }
       }
+    }
+
+    // Every test has to pass here without a mutant. This also numbers the
+    // tests, and says which of them reach a point. Null: any of them may.
+    final broken = <String>[];
+    final reach = [for (final _ in tests) <int, Set<int>?>{}];
+    Future<void> prepare(int i) async {
+      final test = tests[i];
+      final result = await runners.run(job(i, 0, null, names: test.names));
+      if (result['outcome'] != 'passed') {
+        broken.add('${test.path}: ${result['outcome']} ${result['failed']} ${result['message']}');
+      }
+      final places = <String, List<int>>{};
+      for (final row in ((result['ran'] ?? const []) as List).cast<List>()) {
+        final number = row[0] as int;
+        if (number < 0) continue;
+        test.numbers.add(number);
+        test.micros[number] = row[3] as int;
+        (places[row[1] as String] ??= []).add(number);
+      }
+      test.whole = (result['micros'] ?? 0) as int;
+      test.loops = (result['loops'] ?? 0) as int;
+      test.quiet = (result['quiet'] ?? 0) as int;
+      final seen = <String, int>{};
       for (final scope in byFile[test.path]!) {
         int? number;
         if (scope.kind == 'test') {
@@ -408,17 +407,22 @@ class Mutation {
           number = own[math.min(turn, own.length - 1)];
         }
         for (final point in scope.points) {
-          final files = reach[point] ??= {};
           if (number == null) {
-            files[i] = null;
-          } else if (!files.containsKey(i)) {
-            files[i] = {number};
+            reach[i][point] = null;
+          } else if (!reach[i].containsKey(point)) {
+            reach[i][point] = {number};
           } else {
-            files[i]?.add(number);
+            reach[i][point]?.add(number);
           }
         }
       }
     }
+
+    final ready = [for (var i = 0; i < tests.length; i++) prepare(i)];
+    unawaited(Future.wait(ready).then((_) {
+      phases.done('until all pass without mutants');
+      if (broken.isNotEmpty) log('  without a mutant: $broken\n${runners.output}');
+    }));
 
     final valid = <String, Future<bool>>{};
     Future<bool> passes(int file, List<int>? numbers) {
@@ -427,22 +431,24 @@ class Mutation {
           runners.run(job(file, 0, numbers)).then((result) => result['outcome'] == 'passed');
     }
 
-    var unknown = 0, elsewhere = 0;
+    var unknown = 0, elsewhere = 0, second = 0, confirmed = 0, wrong = 0;
     final processesOfTheirOwn = _Gate(math.max(1, Platform.numberOfProcessors ~/ 2));
     Future<void> decide(Mutant mutant) async {
       final map = coverage.maps[mutant.file]!;
       final points = [for (final point in map.pointsAt(mutant.start)) map.index << 16 | point];
-      final found = <int, Set<int>?>{};
+      final cost = <int, int>{};
       if (points.isEmpty) {
         unknown++;
-        found.addAll({for (var i = 0; i < tests.length; i++) i: null});
-      }
-      for (final point in points) {
-        for (final MapEntry(:key, :value) in (reach[point] ?? const <int, Set<int>?>{}).entries) {
-          found[key] = value == null || found.containsKey(key) && found[key] == null ? null : {...?found[key], ...value};
+        for (final (i, test) in tests.indexed) {
+          cost[i] = byFile[test.path]!.fold(0, (sum, scope) => sum + scope.micros);
         }
       }
-      if (found.isEmpty) {
+      for (final point in points) {
+        for (final MapEntry(:key, :value) in (filesOf[point] ?? const <int, int>{}).entries) {
+          cost[key] = math.max(cost[key] ?? 0, value);
+        }
+      }
+      if (cost.isEmpty) {
         mutant.status = 'no coverage';
         return;
       }
@@ -456,7 +462,7 @@ class Mutation {
         await processesOfTheirOwn.enter();
         pool = await Runners.start(_launch(_output['main']!, mutant: mutant.id), processes: 1, width: 1);
       }
-      var reached = _output.containsKey('${mutant.id}') || pool != runners;
+      var reached = pool != runners;
       Future<bool> kills(int file, List<int>? numbers) async {
         final result = await pool.run(job(file, number, numbers ?? tests[file].numbers));
         mutant.runs++;
@@ -465,30 +471,46 @@ class Mutation {
         final outcome = result['outcome'];
         if (outcome == 'passed' || !await passes(file, numbers)) return false;
         mutant.status = outcome == 'failed' ? 'killed' : 'timeout';
+        mutant.hung = outcome == 'loop' || outcome == 'failed' ? null : (file, numbers);
         mutant.killer = '${tests[file].path}: ${result['failed'] ?? outcome}';
         final message = '${result['message']}';
         mutant.message = message.length > 300 ? message.substring(0, 300) : message;
         return true;
       }
 
-      final parts = <(int, List<int>?)>[
-        for (final MapEntry(:key, :value) in found.entries)
-          (key, value == null || value.length == tests[key].numbers.length ? null : (value.toList()..sort())),
-      ];
-      int cost((int, List<int>?) part) =>
-          part.$2?.fold<int>(0, (sum, number) => sum + (tests[part.$1].micros[number] ?? 0)) ?? tests[part.$1].whole;
-      parts.sort((a, b) => cost(a) - cost(b));
+      /// The tests of [file] that reach the mutant, or null for all of them,
+      /// also when the others would add little.
+      List<int>? select(int file) {
+        final test = tests[file];
+        final chosen = <int>{};
+        if (points.isEmpty) return null;
+        for (final point in points) {
+          if (!reach[file].containsKey(point)) continue;
+          final numbers = reach[file][point];
+          if (numbers == null) return null;
+          chosen.addAll(numbers);
+        }
+        final time = chosen.fold<int>(0, (sum, number) => sum + (test.micros[number] ?? 0));
+        if (chosen.length == test.numbers.length || time > test.whole * 0.7) return null;
+        return chosen.toList()..sort();
+      }
+
       try {
-        for (final (file, numbers) in parts) {
+        final parts = <(int, List<int>)>[];
+        for (final file in cost.keys.toList()..sort((a, b) => cost[a]! - cost[b]!)) {
+          await ready[file];
+          final numbers = select(file);
+          if (numbers != null) parts.add((file, numbers));
           if (await kills(file, numbers)) return;
         }
         // A test that does not reach the change can still see what it left
         // behind, so whole files run before a mutant counts as a survivor.
-        final whole = await Future.wait([
-          for (final (file, numbers) in parts)
-            if (numbers != null) kills(file, null),
-        ]);
-        if (!whole.contains(true)) mutant.status = reached ? 'survived' : 'no coverage';
+        final whole = await Future.wait([for (final (file, _) in parts) kills(file, null)]);
+        if (whole.contains(true)) {
+          second++;
+        } else {
+          mutant.status = reached ? 'survived' : 'no coverage';
+        }
       } finally {
         if (pool != runners) {
           await pool.close();
@@ -514,9 +536,51 @@ class Mutation {
           }
         }()
     ]);
+    await Future.wait(ready);
     phases.done('mutants');
+    // Whether a test hangs can depend on how busy the machine was, so each that
+    // did is tried once more with nothing else going on.
+    runners.calm = true;
+    await Future.wait([
+      for (final mutant in all.where((mutant) => mutant.hung != null))
+        () async {
+          final (file, numbers) = mutant.hung!;
+          final program = _output['${mutant.id}'];
+          final alone = program != null || coverage.maps[mutant.file]!.pointsAt(mutant.start)
+              .any((point) => evidence.alone.contains(coverage.maps[mutant.file]!.index << 16 | point));
+          var pool = runners;
+          if (alone) {
+            await processesOfTheirOwn.enter();
+            pool = await Runners.start(
+                program != null ? _launch(program) : _launch(_output['main']!, mutant: mutant.id), processes: 1, width: 1);
+          }
+          final result = await pool.run(job(file, mutant.id, numbers ?? tests[file].numbers));
+          if (alone) {
+            await pool.close();
+            processesOfTheirOwn.leave();
+          }
+          mutant.runs++;
+          if (result['outcome'] == 'passed') {
+            wrong++;
+            mutant.hung = null;
+            mutant.killer = mutant.message = null;
+            await decide(mutant);
+          } else {
+            confirmed++;
+            if (result['outcome'] == 'failed') {
+              mutant.status = 'killed';
+              mutant.killer = '${tests[file].path}: ${result['failed']}';
+            }
+          }
+        }()
+    ]);
+    phases.done('try again what hung');
     await runners.close();
     counts.addAll({
+      'tests that fail without a mutant': broken,
+      'found only by tests that do not reach them': second,
+      'hung twice': confirmed,
+      'hung only under load': wrong,
       'jobs': runners.jobs,
       'checks of a list of tests': valid.length,
       'runner processes': runners.started,
