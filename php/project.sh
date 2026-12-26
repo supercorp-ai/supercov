@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# One project at a fixed commit in ~/work/<name>, with its dependencies.
+set -euxo pipefail
+name=$1
+case $name in
+  diff) repo=sebastianbergmann/diff ref=14223ec ;;
+  psr7) repo=guzzle/psr7 ref=82a3b59 ;;
+  php-parser) repo=nikic/PHP-Parser ref=de4244d ;;
+  math | math13) repo=brick/math ref=07741d2 ;;
+esac
+mkdir -p "$HOME/work"
+git clone -q "https://github.com/$repo" "$HOME/work/$name"
+cd "$HOME/work/$name"
+git checkout -q "$ref"
+export COMPOSER_ROOT_VERSION
+case $name in
+  php-parser) COMPOSER_ROOT_VERSION=dev-master ;;
+  *) COMPOSER_ROOT_VERSION=dev-main ;;
+esac
+case $name in
+  diff) composer require -q --dev shipmonk/turbocov-phpunit:^0.2 --no-update ;;
+  math13)
+    composer remove -q --dev phpstan/phpstan phpstan/phpstan-phpunit --no-update
+    composer require -q --dev phpunit/phpunit:^13.5 shipmonk/turbocov-phpunit:^0.2 --no-update
+    ;;
+esac
+composer update --no-progress --prefer-dist --no-interaction
+composer show | grep -E "phpunit/phpunit|php-code-coverage|turbocov" || true
+# The same configuration with turbocov's driver named in it.
+if [ -d vendor/shipmonk/turbocov-phpunit ]; then
+  python3 - <<'PY'
+import pathlib, re
+source = pathlib.Path("phpunit.xml").read_text()
+driver = '<coverage driver="ShipMonk\\Turbocov\\TurbocovDriver"/>'
+pathlib.Path("phpunit.turbocov.xml").write_text(source.replace("<source", driver + "\n    <source", 1))
+PY
+  cat phpunit.turbocov.xml
+fi

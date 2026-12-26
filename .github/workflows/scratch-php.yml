@@ -1,0 +1,44 @@
+name: scratch php
+
+# Temporary: the PHP go or no-go trial. The branch is deleted afterwards.
+on:
+  push:
+    branches: [scratch/php]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-php-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: probe ${{ matrix.project }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [diff, psr7, php-parser, math, math13]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+          tools: composer, pie
+          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/tools.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/project.sh ${{ matrix.project }}
+      - run: python3 php/probe.py ${{ matrix.project }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: probe-${{ matrix.project }}
+          path: out
+          retention-days: 7
