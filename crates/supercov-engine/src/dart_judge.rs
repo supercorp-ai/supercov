@@ -947,7 +947,7 @@ impl<'a> Judge<'a> {
             files.sort_by_key(|(file, tests)| cost(tests, *file));
             Mutex::new(Case {
                 number: *number,
-                mutant: *mutant,
+                mutant,
                 files,
                 caught: None,
                 excluded: BTreeSet::new(),

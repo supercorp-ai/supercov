@@ -296,10 +296,10 @@ impl<'s> Finder<'s> {
             | "extension_declaration"
             | "extension_type_declaration"
             | "enum_declaration" => return self.members(node, &around),
-            "top_level_variable_declaration" => {
-                if field(node, "modifier").is_some_and(|modifier| modifier.kind() == "const") {
-                    return Vec::new();
-                }
+            "top_level_variable_declaration"
+                if field(node, "modifier").is_some_and(|word| word.kind() == "const") =>
+            {
+                return Vec::new();
             }
             "declaration" | "initialized_variable_declaration" => {
                 if child(node, "const").is_some() {
@@ -424,11 +424,9 @@ impl<'s> Finder<'s> {
                 self.operator(node, "EqualityOperator", around);
                 self.numbers(node, around);
             }
-            "additive_expression" | "multiplicative_expression" => {
-                if !is_text(node) {
-                    self.operator(node, "ArithmeticOperator", around);
-                    self.numbers(node, around);
-                }
+            "additive_expression" | "multiplicative_expression" if !is_text(node) => {
+                self.operator(node, "ArithmeticOperator", around);
+                self.numbers(node, around);
             }
             "if_null_expression" => {
                 let right = children(node).last().map(|right| self.text(*right));
@@ -457,10 +455,8 @@ impl<'s> Finder<'s> {
                 around,
             ),
             "false" => self.replace(node, "BooleanLiteral", "true", vec!["true".into()], around),
-            "if_statement" | "if_element" => {
-                if child(node, "case").is_none() {
-                    self.negate(field(node, "condition"), around);
-                }
+            "if_statement" | "if_element" if child(node, "case").is_none() => {
+                self.negate(field(node, "condition"), around);
             }
             "conditional_expression" => self.negate(children(node).first().copied(), around),
             "while_statement" | "do_statement" => {
@@ -1166,29 +1162,192 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn show() {
-        for file in ["m1", "m2"] {
-            let source = std::fs::read_to_string(format!(
-                "/private/tmp/claude-501/s/629807090909/scratchpad/build/{file}.dart"
-            ))
-            .unwrap();
-            println!("{}", mutants(&source).join("\n"));
-            let found = find(&source).unwrap();
-            let placed = found
-                .mutants
-                .iter()
-                .enumerate()
-                .map(|(at, mutant)| Placed {
-                    number: at + 1,
-                    mutant,
-                    place: if mutant.own { Place::Own } else { Place::Here },
-                    text: 0,
-                })
-                .collect::<Vec<_>>();
-            let written = write(&source, &found, &placed, None, "'r'");
-            println!("{}", written.text);
-            parse(&written.text).unwrap();
+    fn assert_mutants(cases: &[(&str, &[&str])]) {
+        for (source, expected) in cases {
+            assert_eq!(&mutants(source), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn values_and_operators_change_by_the_rules() {
+        assert_mutants(&[
+            (
+                "bool f(int a) { return a > b; } int get g => 1; double d() => 2.5; String s() => a;",
+                &[
+                    "ReturnValue `a > b` > !(a > b)",
+                    "EqualityOperator `a > b` > a >= b",
+                    "ReturnValue `1` > 0",
+                    "ReturnValue `2.5` > 0.0",
+                    "ReturnValue `a` > ''",
+                ],
+            ),
+            (
+                "f() => [a + b, 'a' + b, -a, !a, a ?? b, a && b, true];",
+                &[
+                    "ArithmeticOperator `a + b` > a - b",
+                    "UnaryOperator `-a` > (a)",
+                    "BooleanLiteral `!a` > (a)",
+                    "NullCoalescing `a ?? b` > b",
+                    "LogicalOperator `a && b` > a || b",
+                    "BooleanLiteral `true` > false",
+                ],
+            ),
+            (
+                "Future<bool?> f(a) async { return a > b; } Stream<int> g() async* { return 1; }",
+                &[
+                    "ReturnValue `a > b` > null",
+                    "EqualityOperator `a > b` > a >= b",
+                ],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn statements_are_removed_and_conditions_turned_around() {
+        assert_mutants(&[
+            (
+                "void m() { this.x = 2; i++; for (var i = 0; i < 3; i++) t(); while (c) d(); final r = c ? 1 : 2; }",
+                &[
+                    "RemovedAssignment `this.x = 2;` > removed",
+                    "UpdateOperator `i++` > i--",
+                    "EqualityOperator `i < 3` > i <= 3",
+                    "NumberLiteral `3` > 4",
+                    "UpdateOperator `i++` > i--",
+                    "NegatedCondition `c` > !(c)",
+                    "NegatedCondition `c` > !(c)",
+                ],
+            ),
+            (
+                "f() { switch (a) { case 1: print(1); case > 1 when b: c(); default: d(); } }",
+                &[
+                    "CallExpression `c();` > removed",
+                    "CallExpression `d();` > removed",
+                ],
+            ),
+        ]);
+    }
+
+    /// What nobody would write a test for, and what the language wants to be
+    /// constant: the first has no mutant, the second a build of its own.
+    #[test]
+    fn constants_and_what_nobody_tests() {
+        assert_mutants(&[
+            (
+                "class A { static const int k = 1 + 1; String toString() => 'A'; int get hashCode => 1 + 2; void dispose() { a(); } }",
+                &[],
+            ),
+            (
+                "enum E { a(1 + 1); const E(this.v); final int v; } const k = 1 + 1; f() { assert(a > 1, 'x'); print(1); log('a'); }",
+                &[],
+            ),
+            (
+                "class A { final int y = 3 * 2; const A(); } f({int b = 1 + 2, c = const [1]}) {}",
+                &[
+                    "ArithmeticOperator `3 * 2` > 3 / 2 or 3 ~/ 2 (own)",
+                    "NumberLiteral `3` > 4 (own)",
+                    "NumberLiteral `2` > 3 (own)",
+                    "ArithmeticOperator `1 + 2` > 1 - 2 (own)",
+                    "NumberLiteral `1` > 2 (own)",
+                    "NumberLiteral `2` > 3 (own)",
+                ],
+            ),
+            (
+                "f() => const Foo(a: true, debugLabel: 'x');",
+                &["BooleanLiteral `true` > false (const)"],
+            ),
+        ]);
+    }
+
+    /// Writes every mutant of a source where it is, but for those that
+    /// `places` puts elsewhere, by their numbers.
+    fn written(source: &str, places: &[(usize, Place)], own: Option<usize>) -> Written {
+        let found = find(source).unwrap();
+        let placed = found.mutants.iter().zip(1..).map(|(mutant, number)| {
+            let place = places.iter().find(|(other, _)| *other == number);
+            Placed {
+                number,
+                mutant,
+                place: place.map_or(Place::Here, |(_, place)| *place),
+                text: 0,
+            }
+        });
+        let written = write(source, &found, &placed.collect::<Vec<_>>(), own, "'r'");
+        parse(&written.text).unwrap();
+        written
+    }
+
+    #[test]
+    fn every_mutant_stands_behind_a_switch_of_its_own() {
+        assert_eq!(
+            written("int f(a) { b(); return a + 1; }", &[], None).text,
+            "import 'r' as _$s;int f(a) { if(!(_$s.identical(_$s.m,1)&&_$s.r())){b();} return (_$s.identical(_$s.m,2)&&_$s.r()?((0)):((_$s.identical(_$s.m,3)&&_$s.r()?((a - 1)):(a + (_$s.identical(_$s.m,4)&&_$s.r()?((2)):(1)))))); }",
+        );
+        // A loop says that it turns.
+        assert_eq!(
+            written("f() { while (a) b(); }", &[(1, Place::Nowhere)], None).text,
+            "import 'r' as _$s;f() { while ((_$s.t()?(a):_$s.n)) b(); }",
+        );
+        // A constant is one no more where a part of it changes.
+        assert_eq!(
+            written("f() => const A(b: true);", &[], None).text,
+            "import 'r' as _$s;f() => (_$s.identical(_$s.m,1)&&_$s.r()?( A(b: (false))):(const A(b: true)));",
+        );
+    }
+
+    #[test]
+    fn a_mutant_can_have_the_function_s_body_or_a_build_to_itself() {
+        let source = "f(a) { if (a == 1) b(); }";
+        let body = [(1, Place::Body), (2, Place::Nowhere)];
+        assert_eq!(
+            written(source, &body, None).text,
+            "import 'r' as _$s;f(a) {if(_$s.identical(_$s.m,1)&&_$s.r()){ if ((a != 1)) b(); }else{ if (a == 1) b(); }}",
+        );
+        let own = [(1, Place::Own), (2, Place::Nowhere)];
+        assert_eq!(
+            written(source, &own, Some(1)).text,
+            "import 'r' as _$s;f(a) { if ((a != 1)) b(); }",
+        );
+    }
+
+    /// What the compiler says of a place is about the mutant whose copy it is
+    /// in, or about the line of the source.
+    #[test]
+    fn a_place_in_the_written_source_is_traced_back() {
+        let written = written("f(a) {\n  return a + 1;\n}", &[(2, Place::Nowhere)], None);
+        let line = written.text.lines().nth(1).unwrap();
+        let changed = written.offset(2, line.find("a - 1").unwrap() + 1);
+        assert_eq!(&written.text[changed..changed + 5], "a - 1");
+        assert_eq!(written.mutant_at(changed), Some(1));
+        let kept = written.offset(2, line.find("a + ").unwrap() + 1);
+        assert_eq!(written.mutant_at(kept), None);
+        assert_eq!(written.source_line(kept), 2);
+    }
+
+    #[test]
+    fn a_list_names_each_mutant_and_leaves_out_files_that_changed() {
+        let root = std::env::temp_dir().join(format!("supercov-dart-list-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let points = |file: &str, source: &str| {
+            let obligations = build_dart_obligations(file, source, true).unwrap();
+            obligations.ranges.into_keys().collect::<BTreeSet<_>>()
+        };
+        let source = "f() => x(!a);";
+        for (file, text) in [
+            ("a.dart", source),
+            ("b.dart", "f() {}"),
+            ("c.dart", "g() {}\nh() {}"),
+        ] {
+            std::fs::write(root.join(file), text).unwrap();
+        }
+        let recorded = ["a.dart", "b.dart", "c.dart", "gone.dart"].map(|file| {
+            let of = if file == "a.dart" { source } else { "f() {}" };
+            (file.to_owned(), points(file, of))
+        });
+        let listed = list_mutants(&root, &BTreeMap::from(recorded));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(listed.changed, ["c.dart", "gone.dart"]);
+        let mutants = &listed.mutants.files["a.dart"];
+        assert_eq!(listed.mutants.files.len(), 1);
+        assert_eq!(mutants[0].id, "a.dart:1:10-1:12:BooleanLiteral:removed");
     }
 }

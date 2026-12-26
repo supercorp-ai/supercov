@@ -8,7 +8,8 @@
 // no others have to read as uncovered, and each line has to name the tests
 // that ran it. Then programs and isolates that a test starts, tests that fail,
 // are skipped, are tried again or end their process, set-ups of several tests,
-// what the command writes, and which tests a change affects.
+// what the command writes, and which tests a change affects. Then the mutants
+// of each fixture, every one with the verdict a person gives it.
 import assert from 'node:assert/strict';
 import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -54,6 +55,31 @@ const FLUTTER_GAPS = {
     '38 statement _count = 0',
   ],
 };
+
+// How the mutants of the fixtures end, where that is not `killed`.
+const LEFT = {
+  'lib/shapes.dart': [
+    '26:14 EqualityOperator survived',
+    '26:18 NumberLiteral survived',
+    // The program counts what nothing reads.
+    '58:7 UpdateOperator survived',
+  ],
+  'lib/src/totals.dart': [
+    '8:26 UpdateOperator timeout',
+    '11:10 EqualityOperator survived',
+    '11:18 NumberLiteral survived',
+    '15:5 UpdateOperator timeout',
+    '16:12 EqualityOperator survived',
+    '16:20 NumberLiteral survived',
+  ],
+};
+// Under the tests that start a program and an isolate, which reach less.
+const PROCESSES = {
+  killed: 9,
+  left: { 'lib/greeting.dart': ['1:38 BooleanLiteral survived'], 'lib/shapes.dart': ['21:9 EqualityOperator survived', '21:13 NumberLiteral survived'] },
+  killers: { 'lib/greeting.dart:3 ReturnValue': 'a program of the project', 'lib/shapes.dart:22 ReturnValue': 'an isolate' },
+};
+const FLUTTER_LEFT = { 'lib/counter.dart': ['36:22 NumberLiteral survived', '36:27 BooleanLiteral survived'] };
 
 const run = (program, args, cwd, { shell = windows, env = environment } = {}) => {
   const result = spawnSync(program, args, { cwd, encoding: 'utf8', env, shell, maxBuffer: 1 << 26 });
@@ -115,6 +141,26 @@ function assertClean(project, before) {
   assert.equal(after.replace('!! .supercov/\n', ''), before);
 }
 const listed = (project) => run('git', ['status', '--porcelain', '--ignored'], project, { shell: false }).stdout;
+
+/** Runs every mutant the tests of `command` reach, and tells how each ended. */
+function assertMutants(project, command, { killed, left, killers }) {
+  const result = supercov(project, ['mutants', '--json', '--', ...command]);
+  assert.equal(result.status, 0, `mutants: ${result.stdout}\n${result.stderr}`);
+  const ran = query(project, ['mutants', '--limit', '0']).mutants.filter((mutant) => mutant.strong);
+  const others = {};
+  const caught = {};
+  for (const { id, strong } of ran) {
+    const [, file, line, column, mutator] = /^(.*?):(\d+):(\d+)-\d+:\d+:([^:]+)/u.exec(id);
+    if (strong.status === 'killed') caught[`${file}:${line} ${mutator}`] = strong.killedBy;
+    else (others[file] ??= []).push({ line: +line, column: +column, said: `${line}:${column} ${mutator} ${strong.status}` });
+  }
+  for (const [file, found] of Object.entries(others)) {
+    others[file] = found.sort((a, b) => a.line - b.line || a.column - b.column).map(({ said }) => said);
+  }
+  assert.deepEqual(others, left, result.stdout);
+  assert.equal(ran.length - Object.values(left).flat().length, killed);
+  for (const [place, name] of Object.entries(killers)) assert.match(String(caught[place]), new RegExp(`::${name}$`, 'u'), place);
+}
 
 function dart() {
   const project = installed('dart');
@@ -198,12 +244,20 @@ function dart() {
   assert.deepEqual(affected.stdout.trim().split('\n'), ['sizes']);
   writeFileSync(shapes, source);
 
+  assertMutants(project, ['dart', 'test'], {
+    killed: 28,
+    left: LEFT,
+    killers: { 'lib/shapes.dart:14 ReturnValue': 'classify both', 'lib/shapes.dart:45 RemovedAssignment': 'lengths', 'lib/src/totals.dart:21 LogicalOperator': '0' },
+  });
+  // A program and an isolate that a test starts have the mutant on too.
+  assertMutants(project, ['dart', 'test', 'suites/processes_test.dart'], PROCESSES);
+
   // A run that cannot be moved into the store says so, and none is published.
   const unpublished = supercov(project, ['--', 'dart', 'test'], { SUPERCOV_TEST_FAULT: 'fs.rename#lifecycle.publish-run-with-fault.rename' });
   assert.notEqual(unpublished.status, 0, unpublished.stderr);
   assert.match(unpublished.stderr, /test fault at fs \(lifecycle\.publish-run-with-fault\.rename/u, unpublished.stderr);
   assert.doesNotMatch(unpublished.stderr, /panicked/u, unpublished.stderr);
-  console.log('[dart-coverage] programs, isolates, failures, what the command writes and affected tests read as they are');
+  console.log('[dart-coverage] programs, isolates, failures, what the command writes and affected tests read as they are, and each mutant ends as it should');
 }
 
 function flutter() {
@@ -222,8 +276,9 @@ function flutter() {
   assert.ok(existsSync(report), 'flutter test --coverage left no report in the project');
   assert.doesNotMatch(readFileSync(report, 'utf8'), /\.supercov/u);
   rmSync(resolve(project, 'coverage'), { recursive: true });
+  assertMutants(project, ['flutter', 'test'], { killed: 9, left: FLUTTER_LEFT, killers: { 'lib/counter.dart:20 UpdateOperator': 'counts', 'lib/counter.dart:21 NegatedCondition': 'says when it is full' } });
   assertClean(project, before);
-  console.log('[dart-coverage] flutter test: each of its 3 tests is told apart, with exact totals');
+  console.log('[dart-coverage] flutter test: each of its 3 tests is told apart, with exact totals, and each mutant ends as it should');
 }
 
 try {
