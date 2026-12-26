@@ -24,6 +24,7 @@ static class Program
     static readonly List<string> Files = [];
     static readonly List<SyntaxTree> Trees = [];
     static readonly Dictionary<int, SyntaxTree> Rewritten = [];
+    static Func<CSharpCompilation, EmitResult> write = null!;
 
     static void Phase(string name)
     {
@@ -65,20 +66,16 @@ static class Program
 
         // Files the build wrote itself (assembly attributes, generated code) are compiled as they are.
         var own = Enumerable.Range(0, Files.Count).Where(i => !IsGenerated(Files[i], Trees[i])).ToList();
-        object map;
-        CSharpCompilation final;
-        if (mode == "coverage") (final, map) = Cover(own, first);
-        else (final, map) = Switch(own, first);
-
         var emit = parsed.EmitOptions.WithDebugInformationFormat(parsed.EmitOptions.DebugInformationFormat == DebugInformationFormat.Embedded ? DebugInformationFormat.Embedded : DebugInformationFormat.PortablePdb);
-        var resources = parsed.ManifestResources;
         var file = Path.Combine(output, Path.GetFileName(target));
-        EmitResult result;
-        using (var pe = File.Create(file))
-        using (var pdb = File.Create(Path.ChangeExtension(file, ".pdb")))
-        using (var win32 = final.CreateDefaultWin32Resources(true, parsed.NoWin32Manifest, null, null))
-            result = final.Emit(pe, emit.DebugInformationFormat == DebugInformationFormat.Embedded ? null : pdb, null, win32, resources, emit);
-        Phase("emit");
+        write = final =>
+        {
+            using var pe = File.Create(file);
+            using var pdb = File.Create(Path.ChangeExtension(file, ".pdb"));
+            using var win32 = final.CreateDefaultWin32Resources(true, parsed.NoWin32Manifest, null, null);
+            return final.Emit(pe, emit.DebugInformationFormat == DebugInformationFormat.Embedded ? null : pdb, null, win32, parsed.ManifestResources, emit);
+        };
+        var (result, map) = mode == "coverage" ? Cover(own, first) : Switch(own, first);
         var left = result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Take(20).Select(d => d.ToString()).ToArray();
         foreach (var d in left) Console.Error.WriteLine(d);
         Phases.Add(("total", Math.Round(Clock.Elapsed.TotalSeconds, 3)));
@@ -102,37 +99,33 @@ static class Program
 
     static CSharpCompilation Compilation() => original.RemoveAllSyntaxTrees().AddSyntaxTrees(Trees.Select((t, i) => Rewritten.GetValueOrDefault(i, t)));
 
-    /// <summary>Errors in the given files only.</summary>
-    static List<(int File, Diagnostic Error)> Errors(CSharpCompilation c, IEnumerable<int> files)
+    /// <summary>A failed build's errors, by file. Building at once saves a pass over the code when nothing is wrong.</summary>
+    static List<(int File, Diagnostic Error)> Errors(EmitResult r)
     {
-        var found = new List<(int, Diagnostic)>();
-        Parallel.ForEach(files, i =>
-        {
-            if (!Rewritten.TryGetValue(i, out var tree)) return;
-            foreach (var d in c.GetSemanticModel(tree).GetDiagnostics())
-                if (d.Severity == DiagnosticSeverity.Error) lock (found) found.Add((i, d));
-        });
-        return [.. found.OrderBy(f => f.Item1).ThenBy(f => f.Item2.Location.SourceSpan.Start)];
+        var files = Rewritten.ToDictionary(p => p.Value, p => p.Key);
+        return [.. r.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Select(d => (d.Location.SourceTree is { } t && files.TryGetValue(t, out var i) ? i : -1, d))
+            .OrderBy(f => f.Item1).ThenBy(f => f.d.Location.SourceSpan.Start)];
     }
 
     // ---- coverage
 
-    static (CSharpCompilation, object) Cover(List<int> own, int first)
+    static (EmitResult, object) Cover(List<int> own, int first)
     {
         var map = new Map(first);
         var changed = own.ToHashSet();
-        CSharpCompilation compilation = original;
+        EmitResult result = null!;
         var rounds = new List<string>();
-        for (var round = 0; round < 8 && changed.Count > 0; round++)
+        for (var round = 0; round < 12 && changed.Count > 0; round++)
         {
             Parallel.ForEach(changed.ToList(), i => { var t = Parse(i, new Coverage(Trees[i], original.GetSemanticModel(Trees[i]), i, map).Run()); lock (Rewritten) Rewritten[i] = t; });
-            compilation = Compilation();
             Phase($"rewrite {round + 1}");
-            var errors = Errors(compilation, changed);
-            Phase($"check {round + 1}");
+            result = write(Compilation());
+            Phase($"compile {round + 1}");
+            if (result.Success) break;
+            var errors = Errors(result);
             rounds.AddRange(errors.Take(10).Select(e => $"{round + 1}: {e.Error}"));
             changed.Clear();
-            foreach (var (i, e) in errors)
+            foreach (var (i, e) in errors.Where(x => x.File >= 0))
             {
                 // The smallest piece of code around the error that has probes loses them.
                 for (var n = Rewritten[i].GetRoot().FindNode(e.Location.SourceSpan, getInnermostNodeForTie: true); n != null; n = n.Parent)
@@ -147,7 +140,7 @@ static class Program
         }
         foreach (var id in map.Bad) { map.Functions.Remove(id); map.Statements.Remove(id); map.Arms.Remove(id); }
         foreach (var (key, d) in map.Decisions.ToList()) if (d.Ends.Any(e => map.Bad.Contains(e.Id))) map.Decisions.Remove(key);
-        return (compilation, new
+        return (result, new
         {
             first, next = map.Next, bad = map.Bad, rounds, counts = map.Counts,
             functions = map.Functions.Select(p => Row(p.Key, p.Value)), statements = map.Statements.Select(p => Row(p.Key, p.Value)), arms = map.Arms.Select(p => Row(p.Key, p.Value)),
@@ -165,7 +158,7 @@ static class Program
 
     // ---- mutants
 
-    static (CSharpCompilation, object) Switch(List<int> own, int first)
+    static (EmitResult, object) Switch(List<int> own, int first)
     {
         var all = new List<Mutant>();
         foreach (var i in own)
@@ -180,63 +173,85 @@ static class Program
         Phase("find mutants");
 
         var changed = own.ToHashSet();
-        CSharpCompilation compilation = original;
+        var compilation = original;
+        EmitResult result = null!;
         var log = new List<string>();
-        for (var round = 1; round <= 12 && changed.Count > 0; round++)
+        // The same rule as Stryker.NET: removing a block that has other mutants inside says little more than they do.
+        void Shade()
+        {
+            foreach (var g in byFile.Values)
+            {
+                var alive = g.Where(m => m.Dropped == null).ToList();
+                foreach (var m in alive.Where(m => m.Node is BlockSyntax))
+                {
+                    var covered = alive.Any(o => o.Node != m.Node && m.Node.Span.Contains(o.Node.Span));
+                    if (m.Ignored == covered) continue;
+                    m.Ignored = covered;
+                    changed.Add(m.File);
+                }
+            }
+        }
+        Shade();
+        for (var round = 1; round <= 16 && changed.Count > 0; round++)
         {
             Parallel.ForEach(changed.ToList(), i => { var t = Render(i, byFile); lock (Rewritten) Rewritten[i] = t; });
-            compilation = Compilation();
             Phase($"rewrite {round}");
-            var errors = Errors(compilation, changed);
-            Phase($"check {round}");
+            compilation = Compilation();
+            result = write(compilation);
+            Phase($"compile {round}");
+            if (result.Success)
+            {
+                changed.Clear();
+                Shade();
+                continue;
+            }
+            var errors = Errors(result);
             log.Add($"round {round}: {changed.Count} files, {errors.Count} errors");
             log.AddRange(errors.Take(25).Select(e => $"  {e.Error}"));
             changed.Clear();
-            var loose = new Dictionary<(int, TextSpan), List<Diagnostic>>();
+            var members = new Dictionary<(int File, int From, int To), (Diagnostic Error, bool Loose)>();
             foreach (var (i, e) in errors)
             {
+                if (i < 0) { log.Add($"  outside the rewritten files: {e}"); continue; }
                 var (inside, around, member) = Blame(Rewritten[i], e.Location.SourceSpan);
-                if (inside is { } bad) { if (byId[bad].Dropped == null) byId[bad].Dropped = e.Id + " " + e.GetMessage(); changed.Add(i); }
-                else if (around.Any(k => byId[k] is { Dropped: null, Level: < 3 }))
+                if (inside is { } bad) { byId[bad].Dropped ??= e.Id + " " + e.GetMessage(); changed.Add(i); }
+                var open = around.Where(k => byId[k] is { Dropped: null, Level: < 3 }).ToList();
+                // An assignment that no longer always happens shows up wherever the variable is used next, so look at the whole member.
+                if (member != null && (Flow.Contains(e.Id) || inside == null && open.Count == 0))
                 {
-                    foreach (var k in around.Where(k => byId[k].Dropped == null)) if (++byId[k].Level > 2) byId[k].Dropped = e.Id + " " + e.GetMessage();
+                    var lines = Rewritten[i].GetLineSpan(member.Span);
+                    var key = (i, lines.StartLinePosition.Line, lines.EndLinePosition.Line);
+                    members[key] = (e, inside == null || members.TryGetValue(key, out var before) && before.Loose);
+                }
+                else if (inside == null && open.Count > 0)
+                {
+                    foreach (var k in open) if (++byId[k].Level > 2) byId[k].Dropped = e.Id + " " + e.GetMessage();
                     changed.Add(i);
                 }
-                else if (member != null)
-                {
-                    if (!loose.TryGetValue((i, member.Span), out var l)) loose[(i, member.Span)] = l = [];
-                    l.Add(e);
-                }
-                else log.Add($"  nobody to blame: {e}");
+                else if (inside == null) log.Add($"  nobody to blame: {e}");
             }
-            // Flow errors show up away from the mutant that causes them: try the candidates of the member one at a time.
-            foreach (var ((i, span), errs) in loose)
+            foreach (var ((i, from, to), (e, loose)) in members)
             {
-                if (changed.Contains(i)) continue;
-                var suspects = Calls(Rewritten[i].GetRoot().FindNode(span)).Distinct().Where(k => byId.TryGetValue(k, out var m) && m.Dropped == null && m.Level > 0).ToList();
-                if (suspects.Count == 0) suspects = [.. Calls(Rewritten[i].GetRoot().FindNode(span)).Distinct().Where(k => byId.TryGetValue(k, out var m) && m.Dropped == null)];
-                var bad = new List<int>();
-                foreach (var k in suspects)
+                bool Within(Mutant m) { var l = Trees[i].GetLineSpan(m.Node.Span).StartLinePosition.Line; return l >= from && l <= to; }
+                var suspects = byFile.GetValueOrDefault(i, []).Where(m => m.Dropped == null && Within(m) && MovesFlow(m)).ToList();
+                var bad = new List<Mutant>();
+                var model = original.GetSemanticModel(Trees[i]);
+                Parallel.ForEach(suspects, m =>
                 {
-                    foreach (var o in suspects) if (o != k) byId[o].Dropped = "hidden";
-                    var tree = Render(i, byFile);
-                    foreach (var o in suspects) if (o != k) byId[o].Dropped = null;
-                    if (compilation.ReplaceSyntaxTree(Rewritten[i], tree).GetSemanticModel(tree).GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error)) bad.Add(k);
-                }
-                log.Add($"  {Path.GetFileName(Files[i])} {errs[0].Id} {errs[0].GetMessage()}: {suspects.Count} suspects, {bad.Count} at fault");
-                if (bad.Count == 0) bad = suspects;
-                foreach (var k in bad) byId[k].Dropped = errs[0].Id + " " + errs[0].GetMessage();
-                changed.Add(i);
+                    var tree = Parse(i, new Mutate(Trees[i], model, [m]).Run());
+                    var text = tree.GetText();
+                    var span = TextSpan.FromBounds(text.Lines[from].Start, text.Lines[to].End);
+                    if (original.ReplaceSyntaxTree(Trees[i], tree).GetSemanticModel(tree).GetDiagnostics(span).Any(d => d.Severity == DiagnosticSeverity.Error)) lock (bad) bad.Add(m);
+                });
+                log.Add($"  {Path.GetFileName(Files[i])}:{from + 1} {e.Id} {e.GetMessage()}: {suspects.Count} suspects, {bad.Count} at fault");
+                if (bad.Count == 0 && loose && !changed.Contains(i)) bad = suspects;
+                foreach (var m in bad) if (m.Level > 0 || ++m.Level > 2) m.Dropped = e.Id + " " + e.GetMessage();
+                if (bad.Count > 0) changed.Add(i);
             }
-        }
-        // The same rule as Stryker.NET: removing a block that has other mutants inside says little more than they do.
-        foreach (var g in byFile.Values)
-        {
-            var built = g.Where(m => m.Dropped == null).ToList();
-            foreach (var m in built.Where(m => m.Node is BlockSyntax)) m.Ignored = built.Any(o => o != m && o.Node != m.Node && m.Node.Span.Contains(o.Node.Span));
+            Shade();
         }
         Phase("done");
-        return (compilation, new
+        return (result, new
         {
             first, next, log,
             mutants = all.Select(m =>
@@ -246,6 +261,12 @@ static class Program
             }),
         });
     }
+
+    /// <summary>Errors about what is assigned or returned on some path.</summary>
+    static readonly HashSet<string> Flow = ["CS0165", "CS0177", "CS0269", "CS0170", "CS0171", "CS0188", "CS0161", "CS1643", "CS0163", "CS8070"];
+
+    static bool MovesFlow(Mutant m) => m.Level > 0 || m.Node.Kind() is SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression
+        || m.Host != null && m.Host.DescendantNodesAndSelf().Any(n => n is AssignmentExpressionSyntax or SingleVariableDesignationSyntax || n is ArgumentSyntax a && a.RefKindKeyword.IsKind(SyntaxKind.OutKeyword));
 
     static SyntaxTree Render(int file, Dictionary<int, List<Mutant>> byFile) =>
         byFile.TryGetValue(file, out var mutants) ? Parse(file, new Mutate(Trees[file], original.GetSemanticModel(Trees[file]), mutants).Run()) : Trees[file];
@@ -257,18 +278,20 @@ static class Program
     static (int? Inside, List<int> Around, SyntaxNode? Member) Blame(SyntaxTree tree, TextSpan span)
     {
         var around = new List<int>();
+        int? inside = null;
         SyntaxNode? statement = null, member = null;
         for (var n = tree.GetRoot().FindNode(span, getInnermostNodeForTie: true); n != null; n = n.Parent)
         {
-            if (n is ConditionalExpressionSyntax c && Switched(c.Condition) is { } k)
+            if (n is ConditionalExpressionSyntax c && Switched(c.Condition) is { } k && inside == null)
             {
-                if (c.WhenTrue.FullSpan.Contains(span)) return (k, around, null);
-                if (!c.WhenFalse.FullSpan.Contains(span)) around.Add(k);
+                if (c.WhenTrue.FullSpan.Contains(span)) inside = k;
+                else if (!c.WhenFalse.FullSpan.Contains(span)) around.Add(k);
             }
-            if (n is IfStatementSyntax i && Switched(i.Condition) is { } j && i.Statement.FullSpan.Contains(span)) return (j, around, null);
+            if (n is IfStatementSyntax i && Switched(i.Condition) is { } j && inside == null && i.Statement.FullSpan.Contains(span)) inside = j;
             if (n is StatementSyntax and not BlockSyntax) statement ??= n;
             if (n is MemberDeclarationSyntax and not BaseTypeDeclarationSyntax and not BaseNamespaceDeclarationSyntax) { member = n; break; }
         }
+        if (inside != null) return (inside, [], member);
         // The whole choice is what the error points at.
         foreach (var n in tree.GetRoot().FindNode(span, getInnermostNodeForTie: true).AncestorsAndSelf().TakeWhile(n => n.Span == span || n is ParenthesizedExpressionSyntax or ArgumentSyntax or EqualsValueClauseSyntax))
             foreach (var c in n.DescendantNodesAndSelf(x => x.Span == n.Span || x is ParenthesizedExpressionSyntax or ConditionalExpressionSyntax).OfType<ConditionalExpressionSyntax>())

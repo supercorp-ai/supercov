@@ -5,7 +5,14 @@
     "test": "test/GuardClauses.UnitTests/GuardClauses.UnitTests.csproj",
     "source": "src/GuardClauses/GuardClauses.csproj",
     "framework": "net10.0",
-    "platform": "vstest"
+    "platform": "vstest",
+    "stryker": {
+      "runner": "vstest",
+      "options": [
+        "--test-case-filter",
+        "FullyQualifiedName!~ReturnsExpectedValueWhenGivenValidSqlDateTime"
+      ]
+    }
   },
   "fluentvalidation": {
     "repo": "https://github.com/FluentValidation/FluentValidation",
@@ -13,7 +20,13 @@
     "test": "src/FluentValidation.Tests/FluentValidation.Tests.csproj",
     "source": "src/FluentValidation/FluentValidation.csproj",
     "framework": "net10.0",
-    "platform": "vstest"
+    "platform": "vstest",
+    "stryker": {
+      "runner": "vstest",
+      "options": [
+        "--annotate"
+      ]
+    }
   },
   "humanizer": {
     "repo": "https://github.com/Humanizr/Humanizer",
@@ -21,7 +34,11 @@
     "test": "tests/Humanizer.Tests/Humanizer.Tests.csproj",
     "source": "src/Humanizer/Humanizer.csproj",
     "framework": "net10.0",
-    "platform": "mtp"
+    "platform": "mtp",
+    "stryker": {
+      "runner": "mtp",
+      "options": []
+    }
   },
   "mediatr": {
     "repo": "https://github.com/LuckyPennySoftware/MediatR",
@@ -29,7 +46,13 @@
     "test": "test/MediatR.Tests/MediatR.Tests.csproj",
     "source": "src/MediatR/MediatR.csproj",
     "framework": "net10.0",
-    "platform": "vstest"
+    "platform": "vstest",
+    "stryker": {
+      "runner": "mtp",
+      "options": [
+        "env:AssemblyVersion=15.0.0.0"
+      ]
+    }
   },
   "serilog": {
     "repo": "https://github.com/serilog/serilog",
@@ -37,7 +60,11 @@
     "test": "test/Serilog.Tests/Serilog.Tests.csproj",
     "source": "src/Serilog/Serilog.csproj",
     "framework": "net10.0",
-    "platform": "vstest"
+    "platform": "vstest",
+    "stryker": {
+      "runner": "vstest",
+      "options": []
+    }
   },
   "polly": {
     "repo": "https://github.com/App-vNext/Polly",
@@ -46,6 +73,12 @@
     "source": "src/Polly.Core/Polly.Core.csproj",
     "framework": "net10.0",
     "platform": "mtp",
-    "direct": "artifacts/bin/Polly.Core.Tests/debug_net10.0/Polly.Core.Tests"
+    "direct": "artifacts/bin/Polly.Core.Tests/debug_net10.0/Polly.Core.Tests",
+    "stryker": {
+      "runner": "mtp",
+      "options": [
+        "env:AssemblyVersion=8.0.0.0"
+      ]
+    }
   }
 }

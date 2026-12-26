@@ -74,7 +74,8 @@ class Prototype:
         sources = self.work / "supercov-sources"
         shutil.copytree(HERE, sources, dirs_exist_ok=True)
         self.run("tools-runtime", f"dotnet build -c Release {sources}/runtime/Supercov.Runtime.csproj -o {self.tools}", self.work)
-        self.run("tools-helper", f"dotnet build -c Release {sources}/helper/helper.csproj -p:Roslyn={roslyn} -o {self.tools}/helper", self.work)
+        # Compiled ahead of time, as a release would ship it.
+        self.run("tools-helper", f"dotnet publish -c Release -r linux-x64 --no-self-contained -p:PublishReadyToRun=true {sources}/helper/helper.csproj -p:Roslyn={roslyn} -o {self.tools}/helper", self.work)
         self.run("tools-worker", f"dotnet build -c Release {sources}/worker/worker.csproj -o {self.tools}/worker", self.work)
         for file in ("Xunit2.cs", "Xunit3.cs"):
             shutil.copy(sources / "hook" / file, self.tools)
