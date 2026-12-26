@@ -2228,14 +2228,21 @@ impl<'s, 't> Collector<'s, 't> {
             self.mentions((question.target.end_byte(), whole.1), name, variable)
                 .then_some(name)
         };
-        // `Color?.red` asks nothing.
+        // `Color?.red` asks nothing, and nor do `int?.parse` and, with a
+        // library's name before it, `ui.Color?.red`.
         let names_a_type = |question: &Question<'t>| {
-            question.target.kind() == "identifier"
-                && !self.is_local(question.target)
-                && self
-                    .written(question.target)
-                    .trim_start_matches(['_', '$'])
-                    .starts_with(|first: char| first.is_ascii_uppercase())
+            let target = question.target;
+            let (first, name) = match target.kind() {
+                "identifier" => (Some(target), Some(target)),
+                "member_expression" => (field(target, "object"), field(target, "property")),
+                _ => (None, None),
+            };
+            let name = name.map_or("", |name| self.written(name));
+            first.is_some_and(|first| first.kind() == "identifier" && !self.is_local(first))
+                && (matches!(name, "bool" | "double" | "int" | "num")
+                    || name
+                        .trim_start_matches(['_', '$'])
+                        .starts_with(|first: char| first.is_ascii_uppercase()))
         };
         if questions.iter().any(names_a_type) {
             return;
@@ -2583,6 +2590,33 @@ mod tests {
     /// A statement writes its number as it begins, and a function's first one
     /// says too that the function was entered. One without a statement to say so
     /// is given it.
+    /// A type before `?.` is never null, and nothing can stand around it.
+    #[test]
+    fn a_type_is_not_asked_whether_it_is_null() {
+        let asked = |body: &str| {
+            let source = format!("f(num, x) {{ g({body}); }}\n");
+            let dart = build_dart_obligations("lib/a.dart", &source, true).unwrap();
+            dart.manifest.branches.len()
+        };
+        for body in [
+            "int?.parse(x)",
+            "Color?.red",
+            "ui.Color?.red",
+            "_Own?.of(x)",
+        ] {
+            assert_eq!(asked(body), 0, "{body}");
+        }
+        for body in [
+            "x?.y",
+            "num?.abs()",
+            "x.Color?.red",
+            "ui.color?.red",
+            "it()?.Red",
+        ] {
+            assert_eq!(asked(body), 1, "{body}");
+        }
+    }
+
     #[test]
     fn a_compound_condition_s_branch_is_its_decision_s_outcome() {
         let source = "f(a, b, n) {\n  if (a &&\n      (b || n > 1)) g();\n  while (n > 0 && b) n--;\n  if (a) g();\n  return a ||\n      b;\n}\n";

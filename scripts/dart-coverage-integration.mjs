@@ -32,7 +32,7 @@ const GAPS = {
     '26 branch false',
     '31 branch case List()',
     "38 statement return 'list';",
-    '45 branch skipped',
+    '45 branch assignment skipped',
     '47 branch right value used',
     '51 branch on StateError catch (error)',
     '56 statement return error.message;',

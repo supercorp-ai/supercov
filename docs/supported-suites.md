@@ -1022,6 +1022,7 @@ npx supercov -- ../../../run-single-test.sh . ALL
 | --- | --- | --- | --- |
 | `dart test` | Exact per test | Dart 3.0 or newer | Not yet |
 | `flutter test`, widget tests included | Exact per test | Flutter 3.10 or newer | Not yet |
+| `melos run test`, `very_good test`, `build_runner test` | Exact per test, in the tests they start | — | Not yet |
 | A Dart program of your own | Aggregate: its coverage counts run-wide | — | Not yet |
 | Tests in a browser or on a device | Not measured yet | — | Not yet |
 

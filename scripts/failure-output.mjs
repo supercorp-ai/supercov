@@ -294,7 +294,7 @@ languages.dart = () => {
   assert.equal(got.status, 0, `failure-output needs Dart on PATH: ${got.error ?? got.stderr}`);
   compare('dart test', root, dart, ['test', '--reporter=expanded', '--concurrency=1'], {
     // A probe moves what follows it on its line, never to another line.
-    tidy: (line) => line.replace(/^\d\d:\d\d /u, '').replace(/( \d+):\d+(?= |$)/u, '$1'),
+    tidy: (line) => line.replace(/^\d\d:\d\d /u, '').replace(/( \d+):\d+ *(?= |$)/u, '$1'),
     expects: [/^ *package:shop\/crypto\.dart 10 +seal$/u, /^ *test[\\/]crypto_test\.dart 7 +main\.<fn>$/u],
   });
 };
