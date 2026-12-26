@@ -34,14 +34,15 @@ env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
 
 jobs:
-  prove:
-    name: ${{ matrix.os }}
+  plugins:
+    name: ${{ matrix.what }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        what: [tests, proof]
     defaults:
       run:
         shell: bash
@@ -64,15 +65,17 @@ jobs:
           save-if: false
       - run: cargo build -p supercov
       - run: node scripts/jvm-release.mjs --binary target/debug/supercov
-      - name: The Gradle plugin's tests
+      - if: matrix.what == 'tests'
+        name: The Gradle plugin's tests
         working-directory: packaging/jvm/gradle-plugin
         run: ./gradlew build
-      - name: The Maven plugin's tests
+      - if: matrix.what == 'tests'
+        name: The Maven plugin's tests
         working-directory: packaging/jvm/maven-plugin
         run: ./mvnw -B -ntp install
       # What a release publishes on the two registries: made, signed with a
       # key of this job's own, and not uploaded. Once is enough.
-      - if: runner.os == 'Linux'
+      - if: matrix.what == 'tests' && runner.os == 'Linux'
         name: A dry run of publishing them
         env:
           MAVEN_GPG_PASSPHRASE: dry-run
@@ -83,7 +86,13 @@ jobs:
           export MAVEN_GPG_KEY
           node scripts/publish-jvm-plugins.mjs gradle --dry-run
           node scripts/publish-jvm-plugins.mjs maven --dry-run
-      - run: node scripts/jvm-plugins-proof.mjs
+      - if: matrix.what == 'proof'
+        name: Build the plugins
+        run: |
+          (cd packaging/jvm/gradle-plugin && ./gradlew publishAllPublicationsToTestRepository)
+          (cd packaging/jvm/maven-plugin && ./mvnw -B -ntp install -DskipTests)
+      - if: matrix.what == 'proof'
+        run: node scripts/jvm-plugins-proof.mjs
       # A failure here ends this commit's other runs too: no waiting on them.
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure
