@@ -11,6 +11,8 @@ tool works here is part of what is measured.
 import glob
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -78,6 +80,10 @@ mtp = project["platform"] == "mtp"
 
 
 def test_command(extra="", settings=""):
+    if project.get("direct"):
+        # The project adds its own coverage options to `dotnet test`: its test
+        # program run directly is the only plain run it has.
+        return f"{project['direct']} {settings.removeprefix('-- ')}".strip()
     target = f"--project {project['test']}" if mtp else project["test"]
     return f"dotnet test {target} -f {framework} {extra} {settings}".strip()
 
@@ -118,8 +124,22 @@ def coverage():
             one(label, f"r{index + 1}")
 
 
+def annotate(at):
+    """What Stryker.NET asks of a project whose source generator reads mutated
+    code: a comment on every method the generator copies."""
+    for source in (at / project["source"]).parent.rglob("*.cs"):
+        text = source.read_text(encoding="utf-8-sig")
+        marked = re.sub(r"(?m)^([ \t]*)(\[Zomp\.SyncMethodGenerator)", r"\1// Stryker disable once all : copied by a source generator\n\1\2", text)
+        if marked != text:
+            source.write_text(marked, encoding="utf-8")
+            print(f"annotated {source.relative_to(at)}", flush=True)
+
+
 def stryker(runner, extra):
     at = clone(f"stryker-{runner}")
+    if "--annotate" in extra:
+        extra = [option for option in extra if option != "--annotate"]
+        annotate(at)
     binary = tool("dotnet-stryker", STRYKER)
     tests = (at / project["test"]).parent
     results = out / f"stryker-{runner}"
@@ -127,7 +147,7 @@ def stryker(runner, extra):
     options = " ".join([
         f"--project {Path(project['source']).name}", f"--target-framework {framework}",
         "-r json -r cleartext -r html", "--verbosity info --log-to-file", f"--output {results}",
-        *(["--test-runner mtp"] if runner == "mtp" else []), *extra,
+        *(["--test-runner mtp"] if runner == "mtp" else []), *map(shlex.quote, extra),
     ])
     run(f"stryker-{runner}", f"{binary} {options}", tests, limit=limit)
     # The trace log is hundreds of megabytes on a big project: its end says why it stopped.

@@ -45,6 +45,7 @@
     "test": "test/Polly.Core.Tests/Polly.Core.Tests.csproj",
     "source": "src/Polly.Core/Polly.Core.csproj",
     "framework": "net10.0",
-    "platform": "mtp"
+    "platform": "mtp",
+    "direct": "artifacts/bin/Polly.Core.Tests/debug_net10.0/Polly.Core.Tests"
   }
 }
