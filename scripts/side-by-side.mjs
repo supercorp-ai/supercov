@@ -1,7 +1,7 @@
 // Runs of one project started at the same moment each have a copy of the
 // project to themselves, and all of them are recorded.
 //
-//   node scripts/side-by-side.mjs python ruby go rust node jvm
+//   node scripts/side-by-side.mjs python ruby go rust dart node jvm
 //
 // Each language gets one small project with a test that takes a moment, and
 // three measured runs of it are started together, twice: once with nothing
@@ -121,6 +121,14 @@ const PROJECTS = {
     files: {
       'Cargo.toml': '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
       'src/lib.rs': 'pub fn half(price: i32) -> i32 {\n    if price < 0 {\n        return 0;\n    }\n    price / 2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn halves() {\n        std::thread::sleep(std::time::Duration::from_millis(500));\n        assert_eq!(super::half(10), 5);\n    }\n}\n',
+    },
+  },
+  dart: {
+    command: ['dart', 'test'],
+    files: {
+      'pubspec.yaml': 'name: shop\npublish_to: none\n\nenvironment:\n  sdk: ^3.0.0\n\ndev_dependencies:\n  test: ^1.24.0\n',
+      'lib/price.dart': 'double half(int price) {\n  if (price < 0) {\n    return 0;\n  }\n  return price / 2;\n}\n',
+      'test/price_test.dart': "import 'package:shop/price.dart';\nimport 'package:test/test.dart';\n\nvoid main() {\n  test('half', () async {\n    await Future<void>.delayed(const Duration(milliseconds: 500));\n    expect(half(10), 5);\n  });\n}\n",
     },
   },
   jvm: {

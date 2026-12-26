@@ -97,6 +97,18 @@ impl FrontendIntegrityInputs {
         }
     }
 
+    pub fn embedded_dart() -> Self {
+        Self {
+            language: "dart".into(),
+            version: "dart-owned-v1".into(),
+            root: PathBuf::from("."),
+            instrumenter_files: Vec::new(),
+            execution_files: Vec::new(),
+            engine_instrumenter_sha256: env!("SUPERCOV_DART_FRONTEND_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
+        }
+    }
+
     pub fn embedded_ruby() -> Self {
         Self {
             language: "ruby".into(),
@@ -668,6 +680,8 @@ const TRACKED_MANIFESTS: &[&str] = &[
     "pdm.lock",
     "pnpm-lock.yaml",
     "poetry.lock",
+    "pubspec.lock",
+    "pubspec.yaml",
     "pyproject.toml",
     "setup.cfg",
     "setup.py",
@@ -791,6 +805,7 @@ const LOCKFILES: &[&str] = &[
     "Cargo.lock",
     "go.sum",
     "composer.lock",
+    "pubspec.lock",
 ];
 
 /// Directories package managers install into, where a project does not
@@ -807,6 +822,7 @@ const INSTALL_DIRECTORIES: &[&str] = &[
     "__pypackages__/",
     ".pnpm-store/",
     ".yarn/",
+    ".dart_tool/",
 ];
 
 /// Whether an entry of `git status --porcelain=v2` is no change to what the

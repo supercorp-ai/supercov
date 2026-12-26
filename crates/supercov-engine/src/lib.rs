@@ -30,6 +30,13 @@ pub mod coverage_html;
 pub mod coverage_index;
 pub mod coverage_query;
 pub mod coverage_report;
+mod dart_command;
+pub mod dart_evidence;
+pub mod dart_instrumenter;
+mod dart_outline;
+pub mod dart_project;
+pub mod dart_run;
+pub mod dart_workspace;
 pub mod decision_shape;
 #[cfg(unix)]
 pub mod docker_proxy;

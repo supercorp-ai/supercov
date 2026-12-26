@@ -1604,6 +1604,29 @@ pub(crate) fn prepare_timed_workspace(
     })
 }
 
+/// [`prepare_timed_workspace`] that goes on from the last copy: what `kept`
+/// names of it is moved into this one. The caller, who reads what is left of
+/// the last copy, removes it.
+pub(crate) fn continue_timed_workspace(
+    root: &Path,
+    lock: &ProjectLock,
+    kept: &[PathBuf],
+    placed: &BTreeSet<String>,
+    dependencies: Dependencies,
+) -> Result<(TimedCopy, Option<PathBuf>), WorkspaceError> {
+    let mut operations = TimedOperations { newest: UNIX_EPOCH };
+    let mut left = placed.clone();
+    left.extend(kept.iter().map(|path| local_name(path)));
+    let swapped = swap_in_copy(root, lock, kept, &left, Some(dependencies), &mut operations)?;
+    let_copy_be_scanned(&swapped.workspace);
+    let copy = TimedCopy {
+        workspace: swapped.workspace,
+        newest: operations.newest,
+        left_out: swapped.left_out,
+    };
+    Ok((copy, swapped.replaced))
+}
+
 pub fn prepare_cached_workspace(
     root: &Path,
     lock: &ProjectLock,
@@ -1684,7 +1707,7 @@ fn same_bytes(before: &Path, now: &Path) -> bool {
 }
 
 /// Gives one file the time another has, and says which.
-fn keep_time(before: &Path, now: &Path) -> io::Result<SystemTime> {
+pub(crate) fn keep_time(before: &Path, now: &Path) -> io::Result<SystemTime> {
     fs::symlink_metadata(before)
         .and_then(|metadata| metadata.modified())
         .and_then(|time| give_time(now, time).map(|()| time))
@@ -2233,13 +2256,74 @@ pub fn sync_command_outputs(
 /// unless asked, and what it is asked to build holds the runtime's package.
 /// Maven and Gradle compile into the tree, `target/` and `build/`, and what
 /// they compile there is the copy's: only the reports they write beside it
-/// are the command's own. Cargo builds outside the copy.
+/// are the command's own. Cargo builds outside the copy. Dart and Flutter
+/// keep what they compile and resolve in directories of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandOutputs {
     JavaScript,
+    Dart,
     Go,
     Jvm,
     Rust,
+}
+
+/// What Flutter builds in a package's `build`, each in a directory of its own.
+const FLUTTER_BUILDS: &[&str] = &[
+    "aar",
+    "app",
+    "flutter_assets",
+    "hooks_runner",
+    "host",
+    "ios",
+    "linux",
+    "macos",
+    "native_assets",
+    "native_hooks",
+    "test_cache",
+    "unit_test_assets",
+    "web",
+    "windows",
+];
+
+/// Whether a file a Dart command wrote is what its tools keep for themselves:
+/// what they compiled, or resolved for the package, which they do again in
+/// the project. A report somebody has written to `build` is not.
+fn kept_by_dart_s_tools(workspace: &Path, relative: &Path) -> bool {
+    let names = relative.iter().collect::<Vec<_>>();
+    let last = Path::new(names[names.len() - 1]);
+    if [
+        ".flutter-plugins",
+        ".flutter-plugins-dependencies",
+        "pubspec.lock",
+    ]
+    .iter()
+    .any(|name| last == Path::new(name))
+    {
+        return true;
+    }
+    let built = (0..names.len() - 1).any(|at| {
+        let first = names[at + 1].to_string_lossy();
+        let ours = FLUTTER_BUILDS.contains(&first.as_ref())
+            || first.starts_with('.')
+            || last.extension().is_some_and(|kind| kind == "dill");
+        let package = workspace.join(names[..at].iter().collect::<PathBuf>());
+        names[at] == "build" && ours && package.join("pubspec.yaml").is_file()
+    });
+    built || names.iter().any(|name| *name == ".dart_tool")
+}
+
+/// Whether the project has a file as the command left it: `text`, or what is
+/// at `from`.
+fn already_so(to: &Path, from: &Path, text: Option<&[u8]>) -> bool {
+    // fault-site: workspace.already-so.read
+    let Ok(before) = fs::read(to) else {
+        return false;
+    };
+    match text {
+        Some(text) => before == text,
+        // fault-site: workspace.already-so.read-copy
+        None => fs::read(from).is_ok_and(|now| now == before),
+    }
 }
 
 /// A Go binary built in the copy: it links the runtime, whose package path
@@ -2417,6 +2501,11 @@ pub fn sync_outputs_of(
                         built_directories.add(relative);
                     }
                 }
+                CommandOutputs::Dart => {
+                    if kept_by_dart_s_tools(workspace, relative) {
+                        continue;
+                    }
+                }
                 CommandOutputs::Go => {
                     if links_the_go_runtime(&workspace.join(relative))? {
                         built.insert(relative.clone());
@@ -2471,11 +2560,19 @@ pub fn sync_outputs_of(
         }
         validate_writeback_destination(root, relative)?;
         let to = root.join(relative);
+        let named = naming_the_project(&from, &places)?;
+        // Dart's tools write again what is there: generated code, and what
+        // Flutter tells the platforms' own builds.
+        if kind == CommandOutputs::Dart
+            && already_so(&to, &from, named.as_deref().map(str::as_bytes))
+        {
+            continue;
+        }
         // A name in the project, never the project itself: validated above.
         let parent = to.parent().expect("a destination in the project");
         // fault-site: workspace.bring-back.create-dir-all
         fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
-        match naming_the_project(&from, &places)? {
+        match named {
             Some(text) => {
                 // fault-site: workspace.bring-back.write
                 once_unshared(|| fs::write(&to, &text)).map_err(|error| io_error(&to, error))?;

@@ -56,7 +56,7 @@ const GRADLE_WRAPPER: &str = "./gradlew";
 pub fn discover(root: &Path) -> Result<Found, NotFound> {
     let mut commands = Vec::new();
     let mut doubts = Vec::new();
-    for answer in [javascript, rust, go, java, python, ruby]
+    for answer in [javascript, rust, go, java, python, ruby, dart]
         .into_iter()
         .filter_map(|language| language(root))
     {
@@ -297,5 +297,46 @@ fn ruby(root: &Path) -> Option<Result<Found, String>> {
             found(&run(&["rake", "test"]), "test/ and a Rakefile".into())
         }
         _ => None,
+    }
+}
+
+/// The files that say which Flutter a project is to be run with, by FVM.
+const FVM: [&str; 2] = [".fvm/fvm_config.json", ".fvmrc"];
+
+fn dart(root: &Path) -> Option<Result<Found, String>> {
+    let manifest = read(root, "pubspec.yaml").unwrap_or_default();
+    // A repository of many packages has scripts that run through them all.
+    for (file, text, path) in [
+        (
+            "melos.yaml",
+            read(root, "melos.yaml"),
+            &["scripts", "test"][..],
+        ),
+        (
+            "pubspec.yaml",
+            Some(manifest.clone()),
+            &["melos", "scripts", "test"],
+        ),
+    ] {
+        if crate::dart_project::value_at(&text.unwrap_or_default(), path).is_some() {
+            return found(
+                &["melos", "run", "test"],
+                format!("the test script in {file}"),
+            );
+        }
+    }
+    if manifest.is_empty() || !root.join("test").is_dir() {
+        return None;
+    }
+    let flutter = crate::dart_project::Pubspec::read(&manifest).flutter;
+    let program = if flutter { "flutter" } else { "dart" };
+    let because = if flutter {
+        "pubspec.yaml, which depends on flutter"
+    } else {
+        "pubspec.yaml and test/"
+    };
+    match FVM.into_iter().find(|file| exists(root, file)) {
+        Some(file) => found(&["fvm", program, "test"], format!("{because}, and {file}")),
+        None => found(&[program, "test"], because.into()),
     }
 }

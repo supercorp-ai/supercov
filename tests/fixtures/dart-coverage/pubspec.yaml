@@ -1,0 +1,9 @@
+name: shop
+description: The Dart fixture of Supercov's own tests.
+publish_to: none
+
+environment:
+  sdk: ^3.0.0
+
+dev_dependencies:
+  test: ^1.24.0

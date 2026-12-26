@@ -26,6 +26,7 @@ const required = {
   'test:go': ['SUPERCOV_REQUIRE_GO'],
   'test:launcher': ['SUPERCOV_REQUIRE_GO'],
   'test:jvm': ['SUPERCOV_REQUIRE_JVM'],
+  'test:dart': ['SUPERCOV_REQUIRE_DART'],
 };
 
 // A step is its `- run:` line and everything indented under it up to the next

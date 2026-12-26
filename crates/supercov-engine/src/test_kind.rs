@@ -68,6 +68,12 @@ pub fn with_tags(file: Option<&str>, tags: &[String]) -> &'static str {
 }
 
 pub fn from_path(file: Option<&str>) -> &'static str {
+    from_path_where(file, &[])
+}
+
+/// The kind a path names, where directories of the names in `also` say what
+/// a suite is too.
+pub(crate) fn from_path_where(file: Option<&str>, also: &[(&str, &'static str)]) -> &'static str {
     let Some(file) = file else {
         return "unit";
     };
@@ -79,6 +85,7 @@ pub fn from_path(file: Option<&str>) -> &'static str {
         .find_map(|directory| {
             DIRECTORIES
                 .iter()
+                .chain(also)
                 .find(|(name, _)| directory.eq_ignore_ascii_case(name))
                 .map(|(_, kind)| *kind)
                 .or_else(|| segment_kind(directory))

@@ -65,7 +65,7 @@ control flow.
 A decision is not only the condition of an `if` or a loop. `&&` and `||` used
 as a value are decisions too:
 
-- In Java, Kotlin, Go and Rust every operand is a boolean, so `ok = a && b`
+- In Java, Kotlin, Dart, Go and Rust every operand is a boolean, so `ok = a && b`
   is a decision over `a` and `b`.
 - In JavaScript, TypeScript, Python and Ruby, `&&` and `||` (`and`/`or`)
   return an operand. The left operand is always tested, and the right one is
@@ -227,7 +227,8 @@ whose name begins with `_` or `.`, which `go build ./...` walks past. The
 programs under a top-level `examples/` are left out too. A Rust run measures
 what the build compiled, so a bench or an example `cargo test` does not build
 is listed as not compiled. A Maven or Gradle project is measured by its source
-sets: `src/main` is source, `src/test` is tests.
+sets: `src/main` is source, `src/test` is tests. In a Dart or Flutter project
+it is the `lib`, `bin` and `web` of each package, generated files left out.
 
 Inside the roots, tests, fixtures, tool scripts and configuration files are
 still recognised by their path and left out. A root you name settles what it

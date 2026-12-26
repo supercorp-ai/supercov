@@ -158,6 +158,12 @@ const mappings = [
     "com/supercorp/supercov/SupercovStrongTestNGListener.java",
     "com/supercorp/supercov/SupercovSwitch.kt",
   ]),
+  ...runtimeFiles("dart", [
+    "attach.dart",
+    "record.dart",
+    "record_none.dart",
+    "supercov.dart",
+  ]),
   ...runtimeFiles("ruby", [
     "supercov_cucumber.rb",
     "supercov_minitest.rb",
