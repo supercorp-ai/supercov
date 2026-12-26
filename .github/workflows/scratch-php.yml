@@ -221,16 +221,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: termwind, shard: 0, shards: 1 }
-          - { project: psr7, shard: 0, shards: 2 }
-          - { project: psr7, shard: 1, shards: 2 }
-          - { project: php-parser, shard: 0, shards: 3 }
-          - { project: php-parser, shard: 1, shards: 3 }
-          - { project: php-parser, shard: 2, shards: 3 }
           - { project: diff, shard: 0, shards: 3 }
           - { project: diff, shard: 1, shards: 3 }
           - { project: diff, shard: 2, shards: 3 }
-          - { project: math, shard: 3, shards: 8 }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2

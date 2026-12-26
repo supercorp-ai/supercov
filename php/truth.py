@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -35,7 +36,7 @@ mutants = json.load(open(where / "mutants.json"))[shard::shards]
 print(subprocess.run(["php", here / "proto/byhand.php", work, project["source"], where / "ids", where / "files"],
                      env=env, check=True, capture_output=True, text=True).stdout.strip(), flush=True)
 
-runner = ["php", "-d", "memory_limit=1G", project.get("runner", "vendor/bin/phpunit"), "--order-by", "default", "--stop-on-defect",
+runner = ["php", project.get("runner", "vendor/bin/phpunit"), "--order-by", "default", "--stop-on-defect",
           "--fail-on-risky", "--fail-on-warning", "--do-not-record-test-run-history" if major == 13 else "--do-not-cache-result"]
 # The slow tests of diff only run for a mutant all its quick ones let through.
 runs = [["--exclude-filter", "IntegrationTest"], ["--filter", "IntegrationTest"]] if name == "diff" else [[]]
@@ -49,7 +50,8 @@ for slot in range(slots):
 def suite(copy, limit):
     started = time.monotonic()
     for arguments in runs:
-        process = subprocess.Popen([*runner, *arguments], cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        process = subprocess.Popen([*runner, *arguments], cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30)))
         try:
             text, _ = process.communicate(timeout=limit)
         except subprocess.TimeoutExpired:
