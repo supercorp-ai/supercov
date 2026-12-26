@@ -2253,33 +2253,47 @@ pub fn console_names(root: &Path, workspace: &Path) -> crate::process_supervisio
 /// `text` with each spelling of the copy's directory replaced by the
 /// project's, when it holds one.
 pub(crate) fn project_named(text: &str, places: &[(String, String)]) -> Option<String> {
+    let next = |copy: &str, from: usize| Some(from + text[from..].find(copy)?);
+    // Where each spelling comes next. It is looked for again only when the
+    // text was read past that: a report names a file for each of thousands of
+    // tests, and a spelling it never uses is a search through all of it.
+    let mut found = places
+        .iter()
+        .map(|(copy, _)| next(copy, 0))
+        .collect::<Vec<_>>();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    let mut read = 0;
     // The next place the copy is named, the longest spelling where two start
     // together (`places` is sorted so).
-    while let Some((at, copy, project)) = places
+    while let Some((at, place)) = found
         .iter()
-        .filter_map(|(copy, project)| Some((rest.find(copy.as_str())?, copy, project)))
-        .min_by_key(|(at, _, _)| *at)
+        .enumerate()
+        .filter_map(|(place, at)| Some(((*at)?, place)))
+        .min()
     {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + copy.len()..];
+        let (copy, project) = &places[place];
+        out.push_str(&text[read..at]);
         // The directory itself, not a neighbour whose name begins with it
         // (`app` beside `app-old`).
-        let continues = after
+        read = at + copy.len();
+        let continues = text[read..]
             .chars()
             .next()
             .is_some_and(|next| next.is_alphanumeric() || matches!(next, '-' | '_'));
         if continues {
-            let first = rest[at..].chars().next().expect("a match is not empty");
+            let first = text[at..].chars().next().expect("a match is not empty");
             out.push(first);
-            rest = &rest[at + first.len_utf8()..];
+            read = at + first.len_utf8();
         } else {
             out.push_str(project);
-            rest = after;
+        }
+        for ((copy, _), at) in places.iter().zip(&mut found) {
+            if at.is_some_and(|at| at < read) {
+                *at = next(copy, read);
+            }
         }
     }
-    out.push_str(rest);
+    out.push_str(&text[read..]);
     (out != text).then_some(out)
 }
 
@@ -7264,6 +7278,26 @@ mod tests {
         let places = [("/tmp/copy".to_owned(), "/home/project".to_owned())];
         assert_eq!(project_named("nothing here", &places), None);
         assert_eq!(project_named("/tmp/copy-old", &places), None);
+    }
+
+    /// Each spelling is renamed wherever it comes, and the longest one where
+    /// one is part of another.
+    #[test]
+    fn every_spelling_of_the_copy_is_renamed_wherever_it_is() {
+        let places = [
+            ("\\/tmp\\/copy", "\\/home\\/me"),
+            ("/tmp/copy", "/home/me"),
+            ("tmp/copy", "home/me"),
+        ]
+        .map(|(copy, project)| (copy.to_owned(), project.to_owned()));
+        assert_eq!(
+            project_named(
+                "/tmp/copy/a tmp/copy-b \\/tmp\\/copy /tmp/copy_c /tmp/copy tmp/copy:3",
+                &places,
+            )
+            .as_deref(),
+            Some("/home/me/a tmp/copy-b \\/home\\/me /tmp/copy_c /home/me home/me:3")
+        );
     }
 
     /// The workspace repository is best effort: a git that cannot start
