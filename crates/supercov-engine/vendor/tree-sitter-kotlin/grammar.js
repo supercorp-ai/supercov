@@ -241,7 +241,7 @@ module.exports = grammar({
 
     constructor_delegation_call: $ => seq(choice('this', 'super'), $.value_arguments),
 
-    type_parameters: $ => seq('<', commaSep1($.type_parameter), '>'),
+    type_parameters: $ => seq('<', commaSep1($.type_parameter), optional(','), '>'),
 
     type_parameter: $ => seq(
       optional($.type_parameter_modifiers),
@@ -620,7 +620,7 @@ module.exports = grammar({
       ),
     ),
 
-    type_arguments: $ => seq('<', commaSep1($.type_projection), '>'),
+    type_arguments: $ => seq('<', commaSep1($.type_projection), optional(','), '>'),
 
     type_projection: $ => choice(
       seq(repeat($.variance_modifier), $.type),
@@ -790,14 +790,21 @@ module.exports = grammar({
       $.expression,
     )),
 
-    call_expression: $ => prec.left(PREC.CALL, seq(
-      $.expression,
-      optional($.type_arguments),
-      choice(
-        $.value_arguments,
-        seq(optional($.value_arguments), $.annotated_lambda),
-      ),
-    )),
+    call_expression: $ => {
+      const call = (/** @type {RuleOrLiteral[]} */ ...callee) => prec.left(PREC.CALL, seq(
+        ...callee,
+        choice(
+          $.value_arguments,
+          seq(optional($.value_arguments), $.annotated_lambda),
+        ),
+      ));
+      return choice(
+        call($.expression),
+        // `listOf<A>(b)` reads as two comparisons as well, which no Kotlin
+        // compiler takes it for.
+        prec.dynamic(3, call($.expression, $.type_arguments)),
+      );
+    },
 
     annotated_lambda: $ => seq(
       repeat($.annotation),
@@ -909,7 +916,8 @@ module.exports = grammar({
           // Kotlin 2.1+ guard: `is Type if condition ->`
           optional(seq('if', field('guard', $.expression))),
         ),
-        'else',
+        // `else if condition ->`
+        seq('else', optional(seq('if', field('guard', $.expression)))),
       ),
       '->',
       choice($.block, $.statement),
@@ -990,7 +998,8 @@ module.exports = grammar({
     navigation_expression: $ => prec(PREC.CALL, seq(
       $.expression,
       choice('.', alias($._q_dot, '?.'), '::'),
-      $.identifier,
+      // `a.(b)()` calls the function `b` holds.
+      choice($.identifier, $.parenthesized_expression),
     )),
 
     object_literal: $ => seq(
