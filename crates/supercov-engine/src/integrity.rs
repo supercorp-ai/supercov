@@ -1339,6 +1339,12 @@ mod tests {
         assert!(dirty.dirty);
         assert!(!not_a_change(&root, "?"));
         assert!(!not_a_change(&root, "? empty/"));
+        // Composer's packages are where composer.json says, by any name.
+        fs::create_dir_all(root.join("libraries/composer")).unwrap();
+        fs::write(root.join("libraries/autoload.php"), "").unwrap();
+        assert!(!not_a_change(&root, "? libraries/"));
+        fs::write(root.join("libraries/composer/autoload_real.php"), "").unwrap();
+        assert!(not_a_change(&root, "? libraries/"));
         // A lockfile renamed, and one two branches both changed.
         let objects = "0123456 0123456";
         assert!(not_a_change(

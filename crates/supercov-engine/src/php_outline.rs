@@ -37,9 +37,8 @@ const PROSE: &[&str] = &[
 /// comment's lines that belong to no tag a program may look for. Its first
 /// line and its last are kept with the others.
 fn prose(comment: &str) -> Vec<(usize, usize)> {
-    let mut lines = Vec::new();
     let (mut at, mut read) = (0, false);
-    for line in comment.split_inclusive('\n') {
+    let lines = comment.split_inclusive('\n').map(|line| {
         let start = at + (line.len() - line.trim_start().len());
         at += line.len();
         let said = line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '/' | '*'));
@@ -48,8 +47,9 @@ fn prose(comment: &str) -> Vec<(usize, usize)> {
             let name = tag[..end.unwrap_or(tag.len())].to_ascii_lowercase();
             read = !PROSE.contains(&name.as_str());
         }
-        lines.push((start, at - usize::from(line.ends_with('\n')), read));
-    }
+        (start, at - usize::from(line.ends_with('\n')), read)
+    });
+    let lines = lines.collect::<Vec<_>>();
     if !lines.iter().any(|(_, _, read)| *read) {
         return vec![(0, comment.len())];
     }
@@ -95,7 +95,15 @@ pub(crate) fn outline(source: &str) -> Option<Outline> {
     let mut strings = Vec::new();
     let mut declarations = Vec::new();
     let mut nodes = vec![(Node::Program(program), &b""[..])];
-    while let Some((node, property)) = nodes.pop() {
+    loop {
+        let Some((node, property)) = nodes.pop() else {
+            return Some(Outline {
+                comments,
+                strings,
+                declarations,
+                separator: "::",
+            });
+        };
         let (mut start, end) = range(&node);
         let property = match node {
             Node::HookedProperty(node) => node.item.variable().name,
@@ -145,12 +153,6 @@ pub(crate) fn outline(source: &str) -> Option<Outline> {
         }
         node.visit_children(|child| nodes.push((child, property)));
     }
-    Some(Outline {
-        comments,
-        strings,
-        declarations,
-        separator: "::",
-    })
 }
 
 #[cfg(test)]
@@ -238,7 +240,7 @@ if (X) { function late() {} }
     fn what_a_program_reads_in_a_doc_comment_belongs_to_what_it_stands_before() {
         let source = |line: &str, prose: &str, kind: &str| {
             format!(
-                "<?php\nclass P\n{{\n    /** @var {kind} */\n    public $all;\n\n    /**\n     * {prose}\n     *\n     * @param list<{line}> $all\n     *   what they are\n     * @see {prose}\n     *   in full\n     * @Column(\n     *   type=\"int\"\n     * )\n     */\n    #[Pure]\n    function of($all) {{ return $all; }}\n\n    function other() {{}}\n}}\n"
+                "<?php\nclass P\n{{\n    /** @var {kind} */\n    public $all;\n\n    /**\n     * {prose}\n     *\n     * @phpstan-param list<{line}> $all\n     *   what they are\n     * @see {prose}\n     *   in full\n     * @Column(\n     *   type=\"int\"\n     * )\n     */\n    #[Pure]\n    function of($all) {{ return $all; }}\n\n    function other() {{}}\n}}\n"
             )
         };
         let before = source("Line", "Of all.", "array");

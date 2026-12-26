@@ -106,12 +106,14 @@ pub(crate) fn furnish(
         read_authored(workspace, vendor)?;
     }
     let linters = crate::source_tools::tools_and_those_named(LINTERS);
-    for directory in &project.files.tools {
-        for name in &linters {
-            send_home(root, workspace, &format!("{directory}/{name}"), places)?;
-        }
-    }
-    Ok(())
+    let directories = project.files.tools.iter();
+    directories
+        .flat_map(|directory| {
+            linters
+                .iter()
+                .map(move |name| format!("{directory}/{name}"))
+        })
+        .try_for_each(|tool| send_home(root, workspace, &tool, places))
 }
 
 /// Puts `text` in the place of a file of the copy. The file itself is kept
@@ -152,34 +154,30 @@ fn link_packages(root: &Path, workspace: &Path, vendor: &str) -> Result<(), Stri
         let entries = fs::read_dir(directory).and_then(Iterator::collect::<Result<Vec<_>, _>>);
         at(directory, entries)
     };
-    for owner in list(&root.join(vendor))? {
-        if !owner.path().is_dir() {
+    let owners = list(&root.join(vendor))?;
+    let owners = owners.iter().map(fs::DirEntry::path);
+    let packages = owners
+        .filter(|owner| owner.is_dir())
+        .map(|owner| list(&owner))
+        .collect::<Result<Vec<_>, _>>()?;
+    let packages = packages.iter().flatten().map(fs::DirEntry::path);
+    for from in packages.filter(|package| package.is_symlink()) {
+        let leads = |path: &Path| canonicalize_simplified(path).ok();
+        // One that leads nowhere is left as it is.
+        let Some(target) = leads(&from) else {
+            continue;
+        };
+        let target = match target.strip_prefix(root) {
+            Ok(inside) => workspace.join(inside),
+            Err(_) => target,
+        };
+        let to = workspace.join(from.strip_prefix(root).expect("it is in the project"));
+        if leads(&to).is_some_and(|there| Some(there) == leads(&target)) {
             continue;
         }
-        for package in list(&owner.path())? {
-            let from = package.path();
-            // One that leads nowhere is left as it is.
-            let Some(target) = from
-                .is_symlink()
-                .then(|| canonicalize_simplified(&from).ok())
-                .flatten()
-            else {
-                continue;
-            };
-            let target = match target.strip_prefix(root) {
-                Ok(inside) => workspace.join(inside),
-                Err(_) => target,
-            };
-            let to = workspace.join(vendor).join(owner.file_name());
-            let to = to.join(package.file_name());
-            let led = |path: &Path| canonicalize_simplified(path).ok();
-            if led(&to).is_some_and(|there| Some(there) == led(&target)) {
-                continue;
-            }
-            let _ = fs::remove_file(&to);
-            // fault-site: php-workspace.link-packages.create-link
-            at(&to, create_link(&target, &to, true))?;
-        }
+        let _ = fs::remove_file(&to);
+        // fault-site: php-workspace.link-packages.create-link
+        at(&to, create_link(&target, &to, true))?;
     }
     Ok(())
 }
@@ -211,11 +209,11 @@ fn read_authored(workspace: &Path, vendor: &str) -> Result<(), String> {
         if !workspace.join(&directory).is_dir() {
             continue;
         }
-        for file in files_below(workspace, &directory)? {
-            if let Some(text) = asking_for_authored(&read(workspace, &file)?) {
-                rewrite(workspace, &file, text.as_bytes())?;
-            }
-        }
+        let files = files_below(workspace, &directory)?;
+        files.iter().try_for_each(|file| {
+            let asking = asking_for_authored(&read(workspace, file)?);
+            asking.map_or(Ok(()), |text| rewrite(workspace, file, text.as_bytes()))
+        })?;
     }
     Ok(())
 }
@@ -401,6 +399,24 @@ mod tests {
         );
         let ends = "\\PHPUnit_Supercov::watch();return $loader;})(ComposerAutoloaderInit0123::getLoader());\n";
         assert!(after.ends_with(ends), "{after}");
+    }
+
+    /// A project without Composer has nothing else to be given.
+    #[test]
+    fn a_copy_without_packages_is_given_the_runtime() {
+        let (root, workspace) = (directory(), directory());
+        write(&root, "a.php", "<?php f();");
+        write(&workspace, "a.php", "<?php f();");
+        let files = discover_php_files(&root, "php a.php", false).unwrap();
+        let project = prepare_php_project(&workspace, files, None).unwrap();
+        furnish(&root, &workspace, &project, &[]).unwrap();
+        assert!(text(&workspace, "a.php").contains("$h[1]=1;f();"));
+        assert!(
+            workspace
+                .join(RUNTIME)
+                .join("supercov_runtime.php")
+                .is_file()
+        );
     }
 
     /// Where the packages' autoloader is not as Composer writes one, it is

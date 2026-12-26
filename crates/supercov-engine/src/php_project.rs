@@ -253,9 +253,9 @@ impl Places {
                 places.extend(there.filter(|path| glob.is_match(path)).cloned());
             }
         }
-        for place in places {
+        places.into_iter().for_each(|place| {
             self.0.entry(place).or_default().extend_from_slice(forms);
-        }
+        });
     }
 
     /// How long the path is that names `file`, or the nearest directory it is
@@ -361,9 +361,8 @@ impl Named {
         let php = [Form::ending(".php")];
         let read = |places: &mut Places, section: &str, kinds: &[&str]| {
             let mut paths = Vec::new();
-            for kind in kinds {
-                strings(&manifest[section][kind], &mut paths);
-            }
+            let kinds = kinds.iter();
+            kinds.for_each(|kind| strings(&manifest[section][kind], &mut paths));
             for path in paths {
                 // A path from here, with a `/` before it or not.
                 let path = path.trim_start_matches('/');
@@ -430,9 +429,10 @@ impl Named {
 fn configuration_of(tree: &Tree, command: &str) -> Option<String> {
     let there = |file: String| tree.files.binary_search(&file).is_ok().then_some(file);
     let in_directory = |directory: &str| {
-        CONFIGURATIONS
+        let mut files = CONFIGURATIONS
             .iter()
-            .find_map(|name| there(resolve(directory, name)?))
+            .filter_map(|name| resolve(directory, name));
+        files.find_map(there)
     };
     let words = command
         .split_whitespace()
@@ -468,7 +468,7 @@ fn named(root: &Path, tree: &Tree, command: &str) -> Named {
     // The configuration in use says all there is to say. Where it names no
     // source, each package's own does, or its manifest.
     if named.included.0.is_empty() {
-        for package in named.packages.clone() {
+        named.packages.clone().into_iter().for_each(|package| {
             let before = named.included.0.len();
             let own = CONFIGURATIONS
                 .iter()
@@ -480,7 +480,7 @@ fn named(root: &Path, tree: &Tree, command: &str) -> Named {
             if named.included.0.len() == before {
                 named.read_composer(root, tree, &package);
             }
-        }
+        });
     }
     named
 }
@@ -746,19 +746,18 @@ pub fn prepare_php_project(
     let mut project = Merged::new();
     let mut texts = Vec::new();
     let mut unparseable = Vec::new();
-    for (file, read) in files.sources.iter().zip(read) {
-        match read {
-            Ok((source, mut obligations)) => {
-                let before = project.add(&mut obligations);
-                texts.push((file, source, obligations, before));
-            }
-            Err(reason) => {
-                let limitation = unparseable_limitation(file, &reason);
-                project.manifest.limitations.push(limitation);
-                unparseable.push((file.clone(), reason));
-            }
+    let read = files.sources.iter().zip(read);
+    read.for_each(|(file, read)| match read {
+        Ok((source, mut obligations)) => {
+            let before = project.add(&mut obligations);
+            texts.push((file, source, obligations, before));
         }
-    }
+        Err(reason) => {
+            let limitation = unparseable_limitation(file, &reason);
+            project.manifest.limitations.push(limitation);
+            unparseable.push((file.clone(), reason));
+        }
+    });
     let instrumented =
         crate::threads::parallel_map(&texts, |(file, source, obligations, (numbers, sums))| {
             let runtime = loading(workspace, file);
@@ -1328,6 +1327,23 @@ mod tests {
         assert_eq!(found(&root, "phpunit").sources, ["a.php"]);
     }
 
+    /// A directory with nothing in it, a configuration that says nothing, and
+    /// a project without a file.
+    #[test]
+    fn what_is_empty_holds_nothing() {
+        let root = project(&[("phpunit.xml", ""), ("src/a.php", "")]);
+        fs::create_dir(root.join("cache")).unwrap();
+        assert_eq!(found(&root, "phpunit").sources, ["src/a.php"]);
+        let root = project(&[]);
+        assert_eq!(found(&root, "phpunit"), {
+            let packages = [String::new()].into();
+            PhpFiles {
+                packages,
+                ..PhpFiles::default()
+            }
+        });
+    }
+
     #[test]
     fn a_walk_that_cannot_read_a_directory_fails_discovery() {
         let root = project(&[("src/a.php", "")]);
@@ -1445,6 +1461,47 @@ mod tests {
                 "src/c.php false could not be parsed",
                 "src/d.php true PHP application source",
             ]
+        );
+    }
+
+    /// A second file's decisions and outcomes are counted on from the first's
+    /// where a number says which way a decision ended, too.
+    #[test]
+    fn a_decision_s_ends_go_on_from_file_to_file() {
+        let source = "<?php f($a && $b);";
+        let root = project(&[
+            ("src/a.php", source),
+            ("src/b.php", source),
+            ("tests/run.php", "<?php\n"),
+        ]);
+        let project = prepared(&root).unwrap();
+        // Each file: its statement, and the three ends of its decision.
+        for (number, place) in [(2, 0), (3, 0), (4, 0), (6, 1), (7, 1), (8, 1)] {
+            let [probe] = project.numbers.proven_by(number) else {
+                panic!("{number}: {:?}", project.numbers.proven_by(number));
+            };
+            let target = &project.probes[&u64::from(*probe)].target;
+            let GoProbeTarget::End {
+                decision,
+                alternative,
+                ..
+            } = target
+            else {
+                panic!("{number}: {target:?}");
+            };
+            assert_eq!(*decision, place, "{number}");
+            let taken = &project.probes[&u64::from(*alternative)].target;
+            let GoProbeTarget::Alternative { branch, .. } = taken else {
+                panic!("{number}: {taken:?}");
+            };
+            let of = &project.manifest.decisions[place as usize].id;
+            assert!(branch.starts_with(of.as_str()), "{number}: {branch}, {of}");
+        }
+        let scope = serde_json::from_value::<SourceScope>(project.manifest.scope.unwrap());
+        let last = scope.unwrap().entries.pop().unwrap();
+        assert_eq!(
+            (last.file.as_str(), last.reason.as_str()),
+            ("tests/run.php", TEST)
         );
     }
 

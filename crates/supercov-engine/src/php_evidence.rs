@@ -338,8 +338,8 @@ fn assemble(
     for (credit, rest) in rests {
         let unit =
             credit.and_then(|(name, number)| processes.get_mut(&name)?.units.get_mut(&number));
-        unit.map_or(&mut outside, |unit| &mut unit.reached)
-            .add(rest);
+        let reached = unit.map_or(&mut outside, |unit| &mut unit.reached);
+        reached.add(rest);
     }
     let units = processes
         .into_values()
@@ -810,7 +810,9 @@ mod tests {
             .frame(b'T', &name(9))
             .frame(b'T', &name(0))
             .reached(NOBODY, &[0, 900])
+            .reached(NOBODY, &[])
             .sums(NOBODY, &[9000])
+            .sums(NOBODY, &[])
             .test(5, "ATest::testA", "/copy/a.php")
             .of(b'E', 5, b"ab")
             .of(b'H', 5, b"abc");
@@ -818,6 +820,15 @@ mod tests {
             run.lines(&run.read(&[("1-a", written)], 0)),
             [". ATest::testA a.php failed - [] []"]
         );
+    }
+
+    /// A command that ran no PHP of the project's wrote nothing.
+    #[test]
+    fn no_process_is_no_test() {
+        let run = Run::new();
+        let recorded = run.read(&[], 0);
+        assert!(recorded.outcomes.is_empty() && recorded.evidence.tests.is_empty());
+        name_kinds(&mut []);
     }
 
     #[test]

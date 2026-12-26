@@ -2195,7 +2195,7 @@ fn copy_and_project(root: &Path, workspace: &Path) -> Vec<(String, String)> {
     let bare = |path: &str| path.strip_prefix('/').map(str::to_owned);
     let without = places
         .iter()
-        .filter_map(|(copy, project)| Some((bare(copy)?, bare(project)?)))
+        .filter_map(|(copy, project)| bare(copy).zip(bare(project)))
         .collect::<Vec<_>>();
     places.extend(without);
     // The longest first, so one spelling inside another is not cut short.
@@ -2287,11 +2287,10 @@ pub(crate) fn project_named(text: &str, places: &[(String, String)]) -> Option<S
         } else {
             out.push_str(project);
         }
-        for ((copy, _), at) in places.iter().zip(&mut found) {
-            if at.is_some_and(|at| at < read) {
-                *at = next(copy, read);
-            }
-        }
+        let passed = found.iter_mut().zip(places);
+        passed
+            .filter(|(at, _)| at.is_some_and(|at| at < read))
+            .for_each(|(at, (copy, _))| *at = next(copy, read));
     }
     out.push_str(&text[read..]);
     (out != text).then_some(out)
@@ -4865,6 +4864,7 @@ mod tests {
                 (&root, "nested/vendor/c/C.php"),
                 (&root, "build/tool.php"),
                 (&root, "dist/made.js"),
+                (&root, "nested/.supercov/of/an/earlier.run"),
             ] {
                 let path = directory.join(file);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -4881,6 +4881,7 @@ mod tests {
                 prepare_workspace_as_asked(&root, &lock, asked).unwrap()
             });
             assert!(!copy.join("dist").exists());
+            assert!(!copy.join("nested/.supercov").exists());
             assert!(copy.join("build/tool.php").is_file());
             for (file, own) in [
                 ("vendor/a/A.php", root.join("vendor/a/A.php")),
@@ -4900,6 +4901,12 @@ mod tests {
             }
             let packages = fs::symlink_metadata(copy.join("packages")).unwrap();
             assert!(packages.is_dir());
+            // A package of a linked directory that cannot be copied.
+            let unmade = format!("{fault},fs.create_dir_all#workspace.walk.create-dir-all@2");
+            let failed = crate::fault::during(unmade.trim_start_matches(','), || {
+                prepare_workspace_as_asked(&root, &lock, asked)
+            });
+            assert!(failed.is_err(), "{fault}");
             lock.release().unwrap();
             fs::remove_dir_all(root).unwrap();
             fs::remove_dir_all(store).unwrap();

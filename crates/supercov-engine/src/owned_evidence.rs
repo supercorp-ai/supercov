@@ -1674,6 +1674,69 @@ mod tests {
         assert!(result.runtime[0].hits.is_empty());
     }
 
+    /// A skipped test that reached nothing has no phase whose evidence could
+    /// be missing. One that reached something first has it.
+    #[test]
+    fn a_skipped_test_has_a_phase_where_it_reached_something() {
+        let probes = BTreeMap::from([(3, 1)]);
+        let vector = PackedVector {
+            decision: 0,
+            key: 5,
+        };
+        let phases = |status: &str, probes: BTreeMap<u32, u32>, vectors: Vec<PackedVector>| {
+            let test = OwnedTestEvidence {
+                name: "TestLater".into(),
+                package: "p".into(),
+                status: status.into(),
+                duration_ms: None,
+                runner: "go test".into(),
+                tags: Vec::new(),
+                unattributed: false,
+                probes,
+                vectors,
+            };
+            let run = build_frontend_run(OwnedRunInputs {
+                declaration: go_declaration(),
+                manifest: &CoverageManifest {
+                    metrics: None,
+                    decisions: Vec::new(),
+                    points: Vec::new(),
+                    branches: Vec::new(),
+                    limitations: Vec::new(),
+                    unmeasured: Vec::new(),
+                    scope: None,
+                    assertion_sites: Vec::new(),
+                    probe_tables: Default::default(),
+                },
+                probes: &BTreeMap::new(),
+                evidence: &OwnedEvidence {
+                    tests: vec![test],
+                    ..OwnedEvidence::default()
+                },
+                outcomes: &[OwnedTestOutcome {
+                    name: "TestLater".into(),
+                    runner: String::new(),
+                    package: "p".into(),
+                    file: None,
+                    status: status.into(),
+                    attributed: true,
+                    setup: false,
+                }],
+                run_id: "run",
+                generated_at: "now",
+                test_exit_code: 0,
+                coverage_model: go_coverage_model(),
+            });
+            let result = &run.request.raw_results[0];
+            assert_eq!(result.phases.len(), result.runtime.len());
+            result.phases.len()
+        };
+        assert_eq!(phases("skipped", BTreeMap::new(), Vec::new()), 0);
+        assert_eq!(phases("skipped", probes, Vec::new()), 1);
+        assert_eq!(phases("skipped", BTreeMap::new(), vec![vector]), 1);
+        assert_eq!(phases("passed", BTreeMap::new(), Vec::new()), 1);
+    }
+
     #[test]
     fn a_relation_only_unclaimed_work_saw_is_the_background_s() {
         // A test saw the operands apart (`lt`), an Example nobody can claim

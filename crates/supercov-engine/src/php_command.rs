@@ -220,7 +220,8 @@ mod tests {
                     "test": ["@unit", "@php vendor/bin/pest", "@composer lint"],
                     "unit": "vendor/bin/phpunit -c build",
                     "lint": "phpcs && @test",
-                    "again": "@again"
+                    "again": "@again",
+                    "nothing": ""
                 }}"#,
             ),
             (
@@ -245,6 +246,7 @@ mod tests {
         assert_eq!(written("composer --working-dir=api test"), api);
         assert_eq!(written("composer --working-dir api run test"), api);
         assert_eq!(written("composer again"), " @again");
+        assert_eq!(written("composer nothing"), " ");
         for command in [
             "composer",
             "composer install",

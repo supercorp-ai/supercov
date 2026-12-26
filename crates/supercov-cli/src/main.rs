@@ -4036,9 +4036,6 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
     }
 }
 
-/// Whether `mutants --stryker` found a mutant this run says no test infects
-/// or reaches that StrykerJS killed, or `--fail-on` a mutant with a status
-/// it refuses: either fails the command.
 /// Whether `supercov mutants` reads the language of the run a summary is of.
 fn has_mutants(output: &PublicQueryOutput) -> bool {
     use supercov_engine::indexed_query::IndexedQueryData;
@@ -4052,6 +4049,9 @@ fn has_mutants(output: &PublicQueryOutput) -> bool {
     scope.is_none_or(|scope| scope.language != "php")
 }
 
+/// Whether `mutants --stryker` found a mutant this run says no test infects
+/// or reaches that StrykerJS killed, or `--fail-on` a mutant with a status
+/// it refuses: either fails the command.
 fn soundness_violated(output: &PublicQueryOutput) -> bool {
     matches!(
         output,

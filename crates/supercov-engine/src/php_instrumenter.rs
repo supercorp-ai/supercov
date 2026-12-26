@@ -26,7 +26,7 @@ use mago_syntax::ast::{
     ClassLikeMember, ClosingTag, Closure, CompositeString, Conditional, Construct, DeclareBody,
     Expression, For, ForBody, Foreach, ForeachBody, FunctionLikeParameterList, If, IfBody,
     InlineKind, Literal, Match, MatchArm, MethodBody, NamespaceBody, Node, Program, Property,
-    PropertyHookBody, PropertyHookConcreteBody, PropertyHookList, Return, Statement, StringPart,
+    PropertyHook, PropertyHookBody, PropertyHookConcreteBody, Return, Statement, StringPart,
     Switch, SwitchBody, SwitchCase, Terminator, TriviaKind, Try, UnaryPrefixOperator, While,
     WhileBody,
 };
@@ -93,17 +93,16 @@ impl PhpRange {
     pub fn vector(&self, number: u64) -> u64 {
         let digits = 3_u64.pow(self.conditions.into());
         let outcome = (number - self.start) / digits;
-        let mut rest = (number - self.start) % digits;
-        let mut vector = outcome << OUTCOME_SHIFT;
-        for condition in 0..self.conditions {
-            vector |= match rest % 3 {
+        let sum = (number - self.start) % digits;
+        let conditions = (0..u32::from(self.conditions)).map(|condition| {
+            let evaluated = match sum / 3_u64.pow(condition) % 3 {
                 0 => 0,
-                1 => 1 << condition | 1 << (u32::from(condition) + VALUE_SHIFT),
-                _ => 1 << condition,
+                1 => 1 | 1 << VALUE_SHIFT,
+                _ => 1,
             };
-            rest /= 3;
-        }
-        vector
+            evaluated << condition
+        });
+        conditions.sum::<u64>() | outcome << OUTCOME_SHIFT
     }
 
     /// The probe of the outcome that number stands for.
@@ -461,76 +460,70 @@ fn is_decision(mut expression: &Expression) -> bool {
 /// an "and" leads when true is the first condition of its right side, and a
 /// generated chain of a thousand operands is as deep a tree.
 fn conditions_of<'b, 'arena>(root: &'b Expression<'arena>) -> Vec<Condition<'b, 'arena>> {
-    enum Step<'b, 'arena> {
-        Read(&'b Expression<'arena>, [Next; 2]),
-        /// The left side, once the right one is read.
-        Left(&'b Expression<'arena>, bool, [Next; 2]),
-    }
-    let outcomes = [Next::Outcome(true), Next::Outcome(false)];
-    let mut steps = vec![Step::Read(root, outcomes)];
-    let mut backwards = Vec::<Condition>::new();
-    while let Some(step) = steps.pop() {
-        match step {
-            Step::Left(left, and, [yes, no]) => {
-                let right = Next::Condition(backwards.len() - 1);
-                let next = if and { [right, no] } else { [yes, right] };
-                steps.push(Step::Read(left, next));
+    // The left sides, each read once its right one is.
+    let mut lefts = Vec::new();
+    let mut backwards = Vec::new();
+    let mut expression = root;
+    let mut next = [Next::Outcome(true), Next::Outcome(false)];
+    loop {
+        match unparenthesized(expression) {
+            Expression::Binary(binary) if connective(binary).is_some() => {
+                lefts.push((binary.lhs, connective(binary) == Some(true), next));
+                expression = binary.rhs;
+                continue;
             }
-            Step::Read(expression, next) => match unparenthesized(expression) {
-                Expression::Binary(binary) if connective(binary).is_some() => {
-                    let and = connective(binary) == Some(true);
-                    steps.push(Step::Left(binary.lhs, and, next));
-                    steps.push(Step::Read(binary.rhs, next));
-                }
-                Expression::UnaryPrefix(unary)
-                    if matches!(unary.operator, UnaryPrefixOperator::Not(_)) =>
-                {
-                    steps.push(Step::Read(unary.operand, [next[1], next[0]]));
-                }
-                condition => backwards.push(Condition {
-                    expression: condition,
-                    next,
-                }),
-            },
-        }
-    }
-    let last = backwards.len() - 1;
-    backwards.reverse();
-    for condition in &mut backwards {
-        for next in &mut condition.next {
-            if let Next::Condition(place) = next {
-                *place = last - *place;
+            Expression::UnaryPrefix(unary)
+                if matches!(unary.operator, UnaryPrefixOperator::Not(_)) =>
+            {
+                expression = unary.operand;
+                next.reverse();
+                continue;
             }
+            condition => backwards.push((condition, next)),
         }
+        let last = backwards.len() - 1;
+        let Some((left, and, [yes, no])) = lefts.pop() else {
+            let forwards = |next| match next {
+                Next::Condition(place) => Next::Condition(last - place),
+                outcome => outcome,
+            };
+            return backwards
+                .into_iter()
+                .rev()
+                .map(|(expression, next)| Condition {
+                    expression,
+                    next: next.map(forwards),
+                })
+                .collect();
+        };
+        let right = Next::Condition(last);
+        expression = left;
+        next = if and { [right, no] } else { [yes, right] };
     }
-    backwards
 }
 
 /// The vector each condition ends the decision with, when it is true and when
 /// it is false: `None` where the decision goes on. `None` altogether for a
 /// decision with a condition several paths reach.
 fn decision_ends(conditions: &[Condition]) -> Option<Vec<[Option<u64>; 2]>> {
-    let mut reached = vec![None::<u64>; conditions.len()];
-    reached[0] = Some(0);
-    let mut ends = Vec::with_capacity(conditions.len());
-    for (place, condition) in conditions.iter().enumerate() {
-        // Every condition follows some other, or is the first.
-        let before = reached[place]?;
-        let mut end = [None; 2];
-        for (side, next) in condition.next.iter().enumerate() {
-            let value = u64::from(side == 0);
-            let vector = before | 1 << place | value << (place as u32 + VALUE_SHIFT);
+    // What was evaluated on the way to each condition: nothing, to the first.
+    let mut reached = vec![0; conditions.len()];
+    let ends = conditions.iter().enumerate().map(|(place, condition)| {
+        let evaluated = reached[place] | 1 << place;
+        let mut end = |next, value: u64| {
+            let vector = evaluated | value << (place as u32 + VALUE_SHIFT);
             match next {
-                Next::Outcome(outcome) => {
-                    end[side] = Some(vector | u64::from(*outcome) << OUTCOME_SHIFT);
+                Next::Outcome(outcome) => Some(Some(vector | u64::from(outcome) << OUTCOME_SHIFT)),
+                Next::Condition(to) if reached[to] != 0 => None,
+                Next::Condition(to) => {
+                    reached[to] = vector;
+                    Some(None)
                 }
-                Next::Condition(to) if reached[*to].is_some() => return None,
-                Next::Condition(to) => reached[*to] = Some(vector),
             }
-        }
-        ends.push(end);
-    }
-    Some(ends)
+        };
+        Some([end(condition.next[0], 1)?, end(condition.next[1], 0)?])
+    });
+    ends.collect()
 }
 
 /// The labels for `goto` in a block. None of a function in it: a `goto` stays
@@ -538,14 +531,16 @@ fn decision_ends(conditions: &[Condition]) -> Option<Vec<[Option<u64>; 2]>> {
 fn labels(block: &Block) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
     let mut nodes = vec![Node::Block(block)];
-    while let Some(node) = nodes.pop() {
+    loop {
+        let Some(node) = nodes.pop() else {
+            return found;
+        };
         match node {
             Node::Label(label) => found.push(label.name.value.to_vec()),
             Node::Expression(_) | Node::Function(_) | Node::Class(_) => {}
             other => other.visit_children(|child| nodes.push(child)),
         }
     }
-    found
 }
 
 /// Whether a condition is written as a value, so it can go one way only.
@@ -1091,7 +1086,7 @@ impl<'s> Collector<'s> {
         // When every body leaves, what follows runs only if no condition held.
         let falls_out = parts.iter().any(|part| !leaves(part.body.statements()));
         let last = parts.len() - 1;
-        for (place, part) in parts.iter().enumerate() {
+        parts.iter().enumerate().for_each(|(place, part)| {
             // A decision's own numbers say how it ended.
             let lone = self.branches_measured
                 && !is_decision(part.condition)
@@ -1142,7 +1137,7 @@ impl<'s> Collector<'s> {
             };
             let kind = if place == 0 { "if" } else { "elseif" };
             self.condition(part.at, kind, part.condition, [held, failed], function);
-        }
+        });
     }
 
     fn while_loop(&mut self, node: &While, function: usize) {
@@ -1470,7 +1465,9 @@ impl<'s> Collector<'s> {
                 self.constants([Node::Expression(default.value)]);
             }
             if let Some(hooks) = &parameter.hooks {
-                self.hooks(parameter.variable.name, hooks);
+                let property = parameter.variable.name;
+                let hooks = hooks.hooks.iter();
+                hooks.for_each(|hook| self.hook(property, hook));
             }
         }
     }
@@ -1551,26 +1548,24 @@ impl<'s> Collector<'s> {
         self.arrow(range(node), None, node.expression, node.ampersand.is_some());
     }
 
-    fn hooks(&mut self, property: &[u8], list: &PropertyHookList) {
-        for hook in &list.hooks {
-            self.constants(hook.attribute_lists.iter().map(Node::AttributeList));
-            if let Some(parameters) = &hook.parameter_list {
-                self.parameters(parameters);
+    fn hook(&mut self, property: &[u8], hook: &PropertyHook) {
+        self.constants(hook.attribute_lists.iter().map(Node::AttributeList));
+        if let Some(parameters) = &hook.parameter_list {
+            self.parameters(parameters);
+        }
+        let name = Some(format!(
+            "{}::{}",
+            String::from_utf8_lossy(property),
+            String::from_utf8_lossy(hook.name.value)
+        ));
+        let by_reference = hook.ampersand.is_some();
+        match &hook.body {
+            PropertyHookBody::Abstract(_) => {}
+            PropertyHookBody::Concrete(PropertyHookConcreteBody::Block(block)) => {
+                self.function(range(hook), name, block, by_reference);
             }
-            let name = Some(format!(
-                "{}::{}",
-                String::from_utf8_lossy(property),
-                String::from_utf8_lossy(hook.name.value)
-            ));
-            let by_reference = hook.ampersand.is_some();
-            match &hook.body {
-                PropertyHookBody::Abstract(_) => {}
-                PropertyHookBody::Concrete(PropertyHookConcreteBody::Block(block)) => {
-                    self.function(range(hook), name, block, by_reference);
-                }
-                PropertyHookBody::Concrete(PropertyHookConcreteBody::Expression(body)) => {
-                    self.arrow(range(hook), name, body.expression, by_reference);
-                }
+            PropertyHookBody::Concrete(PropertyHookConcreteBody::Expression(body)) => {
+                self.arrow(range(hook), name, body.expression, by_reference);
             }
         }
     }
@@ -1589,7 +1584,9 @@ impl<'s> Collector<'s> {
                 ClassLikeMember::Property(Property::Hooked(node)) => {
                     self.constants(node.attribute_lists.iter().map(Node::AttributeList));
                     self.constants([Node::PropertyItem(&node.item)]);
-                    self.hooks(node.item.variable().name, &node.hook_list);
+                    let property = node.item.variable().name;
+                    let hooks = node.hook_list.hooks.iter();
+                    hooks.for_each(|hook| self.hook(property, hook));
                 }
                 ClassLikeMember::Property(Property::Plain(_))
                 | ClassLikeMember::TraitUse(_)
@@ -2064,24 +2061,22 @@ impl<'s> Collector<'s> {
         }
         let (decision, arms) = self.decision(at, kind, condition, &conditions);
         match decision_ends(&conditions) {
-            Some(ends) => {
-                for (condition, ends) in conditions.iter().zip(ends) {
-                    let hits = ends.map(|end| {
-                        end.map(|vector| {
-                            let number = self.number();
-                            let arm = usize::from(vector >> OUTCOME_SHIFT == 0);
-                            let target = GoProbeTarget::End {
-                                decision,
-                                vector,
-                                alternative: arms[arm] as u32,
-                            };
-                            self.proves(number, target, range(condition.expression).0);
-                            self.hit(function, number)
-                        })
-                    });
-                    self.observe(condition.expression, hits);
-                }
-            }
+            Some(ends) => conditions.iter().zip(ends).for_each(|(condition, ends)| {
+                let hits = ends.map(|end| {
+                    end.map(|vector| {
+                        let number = self.number();
+                        let arm = usize::from(vector >> OUTCOME_SHIFT == 0);
+                        let target = GoProbeTarget::End {
+                            decision,
+                            vector,
+                            alternative: arms[arm] as u32,
+                        };
+                        self.proves(number, target, range(condition.expression).0);
+                        self.hit(function, number)
+                    })
+                });
+                self.observe(condition.expression, hits);
+            }),
             None => self.add_up(&conditions, decision, arms),
         }
     }
@@ -2168,30 +2163,33 @@ impl<'s> Collector<'s> {
         self.taken_by_ranges = range_of.end();
         let digits = 3_u64.pow(conditions.len() as u32);
         let local = self.number();
-        for (place, condition) in conditions.iter().enumerate() {
-            let weight = 3_u64.pow(place as u32);
-            let [yes, no] =
-                [(1, condition.next[0]), (2, condition.next[1])].map(|(digit, next)| {
-                    let value = digit * weight;
-                    match next {
-                        Next::Condition(_) => vec![
-                            Piece::Local(local),
-                            text(if place == 0 { "=" } else { "+=" }),
-                            Piece::Text(value.to_string().into()),
-                        ],
-                        Next::Outcome(outcome) => vec![Piece::Sum {
-                            number: range_of.start + u64::from(outcome) * digits + value,
-                            local: (place > 0).then_some(local),
-                        }],
-                    }
-                });
-            let mut end = vec![text(")?(")];
-            end.extend(yes);
-            end.push(text("):!("));
-            end.extend(no);
-            end.push(text("))"));
-            self.wrap(range(condition.expression), vec![text("((")], end);
-        }
+        conditions
+            .iter()
+            .enumerate()
+            .for_each(|(place, condition)| {
+                let weight = 3_u64.pow(place as u32);
+                let [yes, no] =
+                    [(1, condition.next[0]), (2, condition.next[1])].map(|(digit, next)| {
+                        let value = digit * weight;
+                        match next {
+                            Next::Condition(_) => vec![
+                                Piece::Local(local),
+                                text(if place == 0 { "=" } else { "+=" }),
+                                Piece::Text(value.to_string().into()),
+                            ],
+                            Next::Outcome(outcome) => vec![Piece::Sum {
+                                number: range_of.start + u64::from(outcome) * digits + value,
+                                local: (place > 0).then_some(local),
+                            }],
+                        }
+                    });
+                let mut end = vec![text(")?(")];
+                end.extend(yes);
+                end.push(text("):!("));
+                end.extend(no);
+                end.push(text("))"));
+                self.wrap(range(condition.expression), vec![text("((")], end);
+            });
         self.ranges.push(range_of);
     }
 
@@ -2379,21 +2377,17 @@ impl PhpFileObligations {
     pub fn render(&self, source: &[u8], runtime: &str, numbers: u64, sums: u64) -> Vec<u8> {
         let mut written = Vec::with_capacity(source.len() * 2 + runtime.len());
         let mut at = 0;
-        let mut header = self.header.filter(|_| !self.edits.is_empty());
+        // Nothing before it has a probe.
+        if let Some(header) = self.header.filter(|_| !self.edits.is_empty()) {
+            written.extend_from_slice(&source[..header.at]);
+            header.write(runtime, &mut written);
+            at = header.at;
+        }
         for edit in &self.edits {
-            if let Some(place) = header
-                && (place.at, Side::Here) <= (edit.at, edit.side)
-            {
-                written.extend_from_slice(&source[at..place.at]);
-                at = place.at;
-                place.write(runtime, &mut written);
-                header = None;
-            }
             written.extend_from_slice(&source[at..edit.at]);
             at = edit.at;
-            for piece in &edit.pieces {
-                self.write(piece, numbers, sums, &mut written);
-            }
+            let pieces = edit.pieces.iter();
+            pieces.for_each(|piece| self.write(piece, numbers, sums, &mut written));
         }
         written.extend_from_slice(&source[at..]);
         written
@@ -2739,6 +2733,10 @@ mod tests {
                 (
                     "<?php while ($a): f(); endwhile;",
                     "<?php R; S::$h[1]=1;while ((($a)||!(S::$h[3]=1))): S::$h[2]=1;f(); endwhile;",
+                ),
+                (
+                    "<?php while ($a && $b) f();",
+                    "<?php R; S::$h[1]=1;while ((($a)||!(S::$h[3]=1)) && (($b)?(S::$h[4]=1):!(S::$h[5]=1))) {S::$h[2]=1;f();}",
                 ),
                 (
                     "<?php while (true) { if ($a) break; if ($b) continue; }",
@@ -3660,6 +3658,12 @@ function \xe9(\xffint $x) { }
         refused.unwrap_err().to_string()
     }
 
+    /// A file with nothing in it is copied as it is.
+    #[test]
+    fn an_empty_file_has_nothing_to_observe() {
+        copied(true, &[("", ""), ("<?php", "<?php")]);
+    }
+
     #[test]
     fn a_file_that_does_not_parse_is_refused_with_the_place() {
         assert_eq!(
@@ -3687,12 +3691,14 @@ function \xe9(\xffint $x) { }
             "<?if ($a): ?>",
             "<?ECHO 1 ?>",
         ] {
-            let source = format!("<?php f(); ?>\na\n{text}\n<? g();");
-            let said = refusal(&source);
-            assert!(
-                said.starts_with("line 3 opens PHP with `<?`"),
-                "{text}: {said}"
-            );
+            for after in ["<? g();", "<?php g(); ?>\n<? h();"] {
+                let source = format!("<?php f(); ?>\na\n{text}\n{after}");
+                let said = refusal(&source);
+                assert!(
+                    said.starts_with("line 3 opens PHP with `<?`"),
+                    "{source}: {said}"
+                );
+            }
         }
         for text in ["<?xml version=\"1.0\"?>", "a <?", "<?i", "a < ? b"] {
             let source = format!("{text}<?php f(); ?>{text}");
