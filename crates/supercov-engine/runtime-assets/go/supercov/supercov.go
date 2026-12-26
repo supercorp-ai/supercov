@@ -160,15 +160,6 @@ var (
 	flushComplained bool
 )
 
-// Hits is the array every probe stores into, reset at each test boundary.
-//
-// This is the shape Go's own cover tool and JaCoCo both settled on: a probe is
-// a single store into an array the code already holds, not a call that has to
-// find the array first. Its size is a constant, so `Hits[5] = 2` is one move
-// with no bounds check and no path that panics: the compiler has that much
-// less to compile in every function a suite's packages have.
-var Hits [size]uint32
-
 // Arm records how many probes the module has and how many conditions each
 // decision has. Probes that fired before it are in the array already.
 func Arm(count int, conditions []uint8) {
@@ -498,6 +489,12 @@ func A(id uint32) { P(id) }
 // wrapping an operand cannot change what the expression evaluates to. Go
 // evaluates a call argument only when the call is reached, which is what keeps
 // `&&` and `||` short-circuiting through the wrapper.
+//
+// go:norace, as on all that writes a decision's state: goroutines that
+// evaluate one decision at the same time write it together, and the race
+// detector would report that as the project's own race.
+//
+//go:norace
 func C(id uint32, index uint8, value bool) bool {
 	if uint(id) >= uint(len(states)) || index >= 64 {
 		return value
@@ -565,6 +562,8 @@ func F(end uint32, value bool) bool {
 // a `for`, so its outcome is the value this wrapper already holds — a separate
 // outcome wrapper would observe it a second time, and profiling put 38% of an
 // instrumented tight loop in exactly that second call.
+//
+//go:norace
 func BD(whenTrue, whenFalse, id uint32, value bool) bool {
 	if value {
 		if int(whenTrue) < len(Hits) {
@@ -596,6 +595,7 @@ func BD(whenTrue, whenFalse, id uint32, value bool) bool {
 // vector this test has not produced before.
 //
 //go:noinline
+//go:norace
 func remember(state *decisionState, id uint32, key uint64) {
 	// Read the depth once: another goroutine may change it between the check
 	// and the index, and a stale-but-bounded read is the whole point.

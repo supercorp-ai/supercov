@@ -53,6 +53,15 @@ fn write(root: &Path, relative: &str, contents: &str) {
     std::fs::write(path, contents).unwrap();
 }
 
+/// The recorder, but for the size of its array.
+fn write_recorder(root: &Path) {
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/go/supercov");
+    for name in ["supercov.go", "hits.go"] {
+        let source = std::fs::read_to_string(runtime.join(name)).expect("runtime source");
+        write(root, &format!("supercov/{name}"), &source);
+    }
+}
+
 /// What a run generates beside `package`'s one test file.
 fn write_harness(
     root: &Path,
@@ -124,18 +133,12 @@ fn measure(go: &Path, label: &str, source: &str, bench_source: &str) -> (f64, f6
     let before = bench(go, &plain);
 
     let instrumented = temporary(&format!("{label}-instrumented"));
-    let runtime =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/go/supercov/supercov.go");
     write(
         &instrumented,
         "go.mod",
         "module example.com/probe\n\ngo 1.22\n",
     );
-    write(
-        &instrumented,
-        "supercov/supercov.go",
-        &std::fs::read_to_string(runtime).expect("runtime"),
-    );
+    write_recorder(&instrumented);
     let mut next = 0;
     let mut decisions = 0;
     let obligations =

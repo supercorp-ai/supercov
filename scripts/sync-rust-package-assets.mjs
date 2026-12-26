@@ -133,6 +133,9 @@ const mappings = [
   // its package path, so the layout is part of what makes these compile.
   ...runtimeFiles("go", [
     "supercov/supercov.go",
+    "supercov/hits.go",
+    "supercov/race.go",
+    "supercov/race_windows.go",
     "supercov/values.go",
     "supercov/strong.go",
     "supercov/mutants.go",

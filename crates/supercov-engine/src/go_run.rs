@@ -68,14 +68,23 @@ const RUNTIME_STRONG_SOURCE: &str = include_str!("../runtime-assets/go/supercov/
 /// Weak mutation's value probes, behind `go1.21`.
 const RUNTIME_MUTANTS_SOURCE: &str = include_str!("../runtime-assets/go/supercov/mutants.go");
 const RUNTIME_SIZE_SOURCE: &str = include_str!("../runtime-assets/go/supercov/size.go");
+/// The array the probes store into, and what stands in for it in a build with
+/// the race detector.
+const RUNTIME_HITS_SOURCE: &str = include_str!("../runtime-assets/go/supercov/hits.go");
+const RUNTIME_RACE_SOURCE: &str = include_str!("../runtime-assets/go/supercov/race.go");
+const RUNTIME_RACE_WINDOWS_SOURCE: &str =
+    include_str!("../runtime-assets/go/supercov/race_windows.go");
 
 /// The runtime package's directory in a module's copy.
 pub(crate) const RUNTIME_DIRECTORY_NAME: &str = RUNTIME_DIRECTORY;
 
 /// The runtime package's files, by name.
-pub(crate) fn runtime_files() -> [(&'static str, &'static str); 5] {
+pub(crate) fn runtime_files() -> [(&'static str, &'static str); 8] {
     [
         ("supercov.go", RUNTIME_SOURCE),
+        ("hits.go", RUNTIME_HITS_SOURCE),
+        ("race.go", RUNTIME_RACE_SOURCE),
+        ("race_windows.go", RUNTIME_RACE_WINDOWS_SOURCE),
         ("values.go", RUNTIME_VALUES_SOURCE),
         ("strong.go", RUNTIME_STRONG_SOURCE),
         ("mutants.go", RUNTIME_MUTANTS_SOURCE),
@@ -1065,6 +1074,7 @@ pub fn run_direct_go(
                 };
                 let mut evidence = read_evidence(&bytes)
                     .map_err(|error| format!("{}: {error}", package.evidence.display()))?;
+                crate::owned_evidence::merge_repeated(&mut evidence, |_| true);
                 for test in &mut evidence.tests {
                     test.package = package.directory.clone();
                 }

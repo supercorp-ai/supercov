@@ -1644,6 +1644,272 @@ fn a_parallel_test_is_recorded_as_having_run_and_credited_with_nothing() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// A race the project does not have is not reported: goroutines that run one
+/// line, or evaluate one decision, at the same time write what Supercov keeps
+/// of them together, which the detector failed the test for. The project's own
+/// race still is.
+#[test]
+fn the_race_detector_reports_the_project_s_races_and_none_of_supercov_s() {
+    let Some(go) = go_binary() else {
+        common::skip("go", "no Go toolchain found");
+        return;
+    };
+    let root = temporary("race");
+    write(&root, "go.mod", "module example.com/raced\n\ngo 1.22\n");
+    write(
+        &root,
+        "sum.go",
+        r#"package raced
+
+import "sync"
+
+// Sum doubles each value in a goroutine of its own.
+func Sum(values []int) int {
+	var group sync.WaitGroup
+	var lock sync.Mutex
+	total := 0
+	for _, value := range values {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			doubled := double(value)
+			lock.Lock()
+			defer lock.Unlock()
+			total += doubled
+		}()
+	}
+	group.Wait()
+	return total
+}
+
+func double(value int) int {
+	even := value%2 == 0 && value > 2
+	if even || value < 0 {
+		return value * 2
+	}
+	return value + value
+}
+
+// Racy adds up without a lock.
+func Racy(values []int) int {
+	var group sync.WaitGroup
+	total := 0
+	for _, value := range values {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			total += value
+		}()
+	}
+	group.Wait()
+	return total
+}
+"#,
+    );
+    write(
+        &root,
+        "sum_test.go",
+        r#"package raced
+
+import (
+	"os"
+	"testing"
+)
+
+func values() []int {
+	all := make([]int, 300)
+	for at := range all {
+		all[at] = at - 20
+	}
+	return all
+}
+
+func TestSum(t *testing.T) {
+	if got := Sum(values()); got != 77700 {
+		t.Fatal(got)
+	}
+}
+
+func TestSumsBesideEachOther(t *testing.T) {
+	for _, name := range []string{"one", "two", "three"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if got := Sum(values()); got != 77700 {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestRacy(t *testing.T) {
+	if os.Getenv("RACY") == "" {
+		t.Skip("only where it is asked for")
+	}
+	Racy(values())
+}
+"#,
+    );
+    // It needs a C compiler, and some systems have no race detector.
+    let plainly = Command::new(&go)
+        .args(["test", "-count=1", "-race", "./..."])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&plainly.stderr);
+    if said.contains("-race is not supported on") {
+        eprintln!("[go] skipped: {said}");
+        return;
+    }
+    if !plainly.status.success() {
+        common::skip("go", &said);
+        return;
+    }
+    let run = |run_id: &str, program: &[&str]| {
+        let request = DirectGoRunRequest {
+            root: root.to_path_buf(),
+            command: program
+                .iter()
+                .map(|word| (*word).to_owned())
+                .chain([go.display().to_string()])
+                .chain(["test", "-race", "./..."].map(str::to_owned))
+                .collect(),
+            run_id: run_id.into(),
+            started_at: "2026-01-01T00:00:00.000Z".into(),
+            exact_attribution: false,
+            program: None,
+        };
+        let mut diagnostics = Vec::new();
+        run_direct_go(&request, &mut diagnostics).unwrap_or_else(|error| {
+            panic!(
+                "run failed: {error}\n--- diagnostics ---\n{}",
+                String::from_utf8_lossy(&diagnostics)
+            )
+        })
+    };
+    let result = run("run-go-race", &[]);
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.tests, 3);
+    let reached = supercov_engine::evidence_archive::read_archive(
+        &result.run_directory.join("evidence.raw.gz"),
+    )
+    .expect("published archive")
+    .into_iter()
+    .filter(|entry| entry.path.ends_with("mcdc.json"))
+    .map(|entry| String::from_utf8(entry.contents).expect("utf-8"))
+    .find(|record| record.contains("\"test\":\"TestSum\""))
+    .expect("TestSum is in the run");
+    // What the goroutines ran is recorded, their decisions' vectors too.
+    assert!(reached.contains("go:statement:"), "{reached}");
+    assert!(reached.contains("\"vectors\":[{"), "{reached}");
+    if cfg!(unix) {
+        let result = run("run-go-racy", &["env", "RACY=1"]);
+        assert_eq!(result.exit_code, 1);
+    }
+}
+
+/// A test the binary runs several times (`-count=2`, `-cpu 1,2`) is one test,
+/// with all that any of its runs reached and failed where one of them did.
+/// The run was refused: "duplicate frontend phase ID".
+#[test]
+fn a_test_run_several_times_is_one_test_with_what_every_run_reached() {
+    let Some(go) = go_binary() else {
+        common::skip("go", "no Go toolchain found");
+        return;
+    };
+    let root = temporary("repeated");
+    write(&root, "go.mod", "module example.com/again\n\ngo 1.22\n");
+    write(
+        &root,
+        "side.go",
+        "package again\n\nfunc Side(left bool) string {\n\tif left {\n\t\treturn \"left\"\n\t}\n\treturn \"right\"\n}\n\nfunc Never() int {\n\treturn 1\n}\n",
+    );
+    write(
+        &root,
+        "side_test.go",
+        r#"package again
+
+import "testing"
+
+var runs int
+
+func TestSide(t *testing.T) {
+	runs++
+	if side := Side(runs%2 == 0); side == "" {
+		t.Fatal(side)
+	}
+}
+
+func TestLastRunFails(t *testing.T) {
+	if runs == 4 && testing.Short() {
+		t.Fatal("the fourth run")
+	}
+}
+
+func TestBesideOthers(t *testing.T) {
+	t.Parallel()
+	Side(true)
+}
+
+func ExampleSide() {
+	println(Side(true))
+	// Output:
+}
+"#,
+    );
+    let run = |run_id: &str, flags: &[&str]| {
+        let request = DirectGoRunRequest {
+            root: root.to_path_buf(),
+            command: [go.display().to_string(), "test".to_owned()]
+                .into_iter()
+                .chain(flags.iter().map(|flag| (*flag).to_owned()))
+                .chain(["./...".to_owned()])
+                .collect(),
+            run_id: run_id.into(),
+            started_at: "2026-01-01T00:00:00.000Z".into(),
+            exact_attribution: false,
+            program: None,
+        };
+        let mut diagnostics = Vec::new();
+        let result = run_direct_go(&request, &mut diagnostics).unwrap_or_else(|error| {
+            panic!(
+                "run failed: {error}\n--- diagnostics ---\n{}",
+                String::from_utf8_lossy(&diagnostics)
+            )
+        });
+        let records = supercov_engine::evidence_archive::read_archive(
+            &result.run_directory.join("evidence.raw.gz"),
+        )
+        .expect("published archive")
+        .into_iter()
+        .filter(|entry| entry.path.ends_with("mcdc.json"))
+        .map(|entry| String::from_utf8(entry.contents).expect("utf-8"))
+        .collect::<Vec<_>>();
+        let named = |name: &str| {
+            let of = records
+                .iter()
+                .filter(|record| record.contains(&format!("\"test\":\"{name}\"")))
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(of.len(), 1, "{name}: {of:?}");
+            of[0].clone()
+        };
+        let statements = named("TestSide").matches("\"go:statement:").count();
+        (result, statements, named("TestLastRunFails"))
+    };
+    let (once, one_way, _) = run("run-go-once", &["-count=1"]);
+    assert_eq!((once.exit_code, once.tests), (0, 4));
+    // Each run takes the arm the one before it did not.
+    let (twice, both_ways, last) = run("run-go-twice", &["-count=2"]);
+    assert_eq!((twice.exit_code, twice.tests), (0, 4));
+    assert_eq!(both_ways, one_way + 1);
+    assert!(last.contains("\"status\":\"passed\""), "{last}");
+    // Two processor counts, twice each: the last of the four runs fails.
+    let (four, both_ways, last) = run("run-go-four", &["-count=2", "-cpu=1,2", "-short"]);
+    assert_eq!((four.exit_code, four.tests), (1, 4));
+    assert_eq!(both_ways, one_way + 1);
+    assert!(last.contains("\"status\":\"failed\""), "{last}");
+}
+
 /// Which tests a change could have reached, when nothing recorded what half of
 /// them ran.
 ///
