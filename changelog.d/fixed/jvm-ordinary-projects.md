@@ -14,6 +14,7 @@
     build's Java would ("Inconsistent JVM Target Compatibility").
   - Maven modules whose parent has a parent of its own, and JUnit dependencies
     declared on one line in a Gradle script.
+  - Maven builds that turn on Kotlin's incremental compiler.
   - Kotlin loops whose body is one statement on the next line (`for (x in xs)`
     without braces): the copy ran the statement once, after the loop.
   - A `pom.xml` that names its source directory (`src/main/kotlin`, as Kotlin's

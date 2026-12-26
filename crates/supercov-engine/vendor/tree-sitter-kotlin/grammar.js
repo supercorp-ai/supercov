@@ -64,9 +64,10 @@ module.exports = grammar({
     [$.type, $._receiver_type, $._reserved_identifier],
     [$.type, $._reserved_identifier],
     [$._receiver_type, $._reserved_identifier],
-    [$.inheritance_modifier, $._reserved_identifier],
-    [$.member_modifier, $._reserved_identifier],
-    [$.visibility_modifier, $._reserved_identifier],
+    [$.function_modifier, $._modifier_identifier],
+    [$.inheritance_modifier, $._modifier_identifier],
+    [$.member_modifier, $._modifier_identifier],
+    [$.visibility_modifier, $._modifier_identifier],
     [$.modifiers, $.function_type],
     [$.type_modifiers, $._reserved_identifier],
     [$.function_modifier, $.type_modifiers, $._reserved_identifier],
@@ -1097,7 +1098,7 @@ module.exports = grammar({
 
     label: _ => token(/[a-zA-Z_][a-zA-Z_0-9]*@/),
 
-    _identifier: $ => choice($.identifier, $._reserved_identifier),
+    _identifier: $ => choice($.identifier, $._reserved_identifier, $._modifier_identifier),
 
     identifier: _ => token(choice(
       /[\p{L}_][\p{L}_\p{Nd}]*/u,
@@ -1116,15 +1117,23 @@ module.exports = grammar({
         'enum',
         'expect',
         'inner',
-        'open',
         'get',
         'set',
         'operator',
         'suspend',
         'value',
-        // Modifiers that name parameters, properties and enum entries too.
+      ),
+      $.identifier,
+    )),
+
+    // Modifiers that name parameters, properties and enum entries too. Their
+    // reading as a modifier goes first: of many readings at once the parser
+    // keeps the few that rank highest (`@JvmName("get") public fun T.f()`).
+    _modifier_identifier: $ => prec.dynamic(-1, alias(
+      choice(
         'inline',
         'internal',
+        'open',
         'override',
         'private',
         'public',

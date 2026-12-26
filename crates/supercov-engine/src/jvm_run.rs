@@ -1445,7 +1445,9 @@ fn note_relaxations(existing: &str, updated: &str, relaxed: &mut Vec<&'static st
         || existing.contains("-Werror") && !updated.contains("-Werror");
     let error_prone =
         existing.contains("Xplugin:ErrorProne") && !updated.contains("Xplugin:ErrorProne");
+    let incremental = existing.contains(KOTLIN_INCREMENTAL) != updated.contains(KOTLIN_INCREMENTAL);
     for (changed, note) in [
+        (incremental, "compiled all Kotlin in one go"),
         (warnings, "stopped the build failing on warnings"),
         (error_prone, "switched Error Prone off"),
     ] {
@@ -1454,6 +1456,9 @@ fn note_relaxations(existing: &str, updated: &str, relaxed: &mut Vec<&'static st
         }
     }
 }
+
+/// What turns on the incremental Kotlin compiler in a pom.
+const KOTLIN_INCREMENTAL: &str = "<kotlin.compiler.incremental>true<";
 
 /// A build file with its warnings-as-errors policy relaxed.
 ///
@@ -1482,6 +1487,9 @@ fn without_warnings_as_errors(build_file: &str) -> Option<String> {
         ("<compilerArgument>-Werror</compilerArgument>", ""),
         ("options.compilerArgs << '-Werror'", ""),
         ("allWarningsAsErrors = true", "allWarningsAsErrors = false"),
+        // Maven's incremental Kotlin compiler takes what the copy brought of
+        // the last build for sources of its own: "Conflicting overloads".
+        (KOTLIN_INCREMENTAL, "<kotlin.compiler.incremental>false<"),
     ] {
         updated = updated.replace(from, to);
     }
@@ -5128,6 +5136,12 @@ mod tests {
             &mut maven,
         );
         assert_eq!(maven, ["stopped the build failing on warnings"]);
+        let pom = "<kotlin.compiler.incremental>true</kotlin.compiler.incremental>";
+        let updated = without_warnings_as_errors(pom).unwrap();
+        assert!(updated.contains(">false<"), "{updated}");
+        let mut kotlin = Vec::new();
+        note_relaxations(pom, &updated, &mut kotlin);
+        assert_eq!(kotlin, ["compiled all Kotlin in one go"]);
         let mut unchanged = Vec::new();
         note_relaxations("-Xlint:all", "-Xlint:all", &mut unchanged);
         note_relaxations(
