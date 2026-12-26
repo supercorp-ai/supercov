@@ -1355,6 +1355,32 @@ fn catalog_versions(catalog: &str) -> String {
     out
 }
 
+/// Kotlin's Gradle plugin fails a module whose Kotlin and Java compile for
+/// different JVM versions, once it has any Java: a module with none passes
+/// until the copy adds Supercov's own. The copy's `gradle.properties` turns
+/// that check off, where a Gradle project has Kotlin.
+fn ignores_jvm_target_mismatch(
+    workspace: &Path,
+    build: JvmBuild,
+    files: &crate::jvm_project::JvmFiles,
+) -> Result<bool, String> {
+    let kotlin = files
+        .sources
+        .iter()
+        .chain(&files.tests)
+        .any(|(file, _)| file.ends_with(".kt"));
+    if build != JvmBuild::Gradle || !kotlin {
+        return Ok(false);
+    }
+    let path = workspace.join("gradle.properties");
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    write(
+        &path,
+        &format!("{existing}\nkotlin.jvm.target.validation.mode=ignore\n"),
+    )?;
+    Ok(true)
+}
+
 /// What relaxing one build file's warning policy changed, each said once
 /// however many build files changed it. Switching a static analyser off is
 /// named separately: it is a bigger thing than not failing on a warning, and
@@ -1993,6 +2019,9 @@ fn instrument_prepared(
         note_relaxations(&existing, &updated, &mut relaxed);
         // fault-site: jvm-run.instrument-workspace.write-2
         write(&path, &updated)?;
+    }
+    if ignores_jvm_target_mismatch(workspace, build, &project.files)? {
+        relaxed.push("let Kotlin and Java compile for different JVM versions");
     }
     let source_checks = if build == JvmBuild::Maven {
         source_checks(workspace)
@@ -6614,6 +6643,48 @@ mod tests {
         }
         let coloured = "[\u{1b}[1;31mERROR\u{1b}[m] /x/A.java:[1,2] no";
         assert_eq!(compile_errors(coloured, Path::new("/x"))[0].file, "A.java");
+    }
+
+    /// Only a Gradle project with Kotlin has the check to turn off, in its
+    /// sources or its tests; its other properties stay.
+    #[test]
+    fn a_gradle_copy_with_kotlin_ignores_a_jvm_version_mismatch() {
+        let root = temporary_root("jvm-target");
+        fs::create_dir_all(&root).unwrap();
+        let properties = root.join("gradle.properties");
+        let files = |source: &str, test: &str| crate::jvm_project::JvmFiles {
+            sources: vec![(source.into(), crate::jvm_instrumenter::JvmLanguage::Java)],
+            tests: vec![(test.into(), crate::jvm_instrumenter::JvmLanguage::Java)],
+            ..Default::default()
+        };
+        for (build, files) in [
+            (JvmBuild::Maven, files("A.kt", "T.kt")),
+            (JvmBuild::Gradle, files("A.java", "T.java")),
+        ] {
+            assert_eq!(ignores_jvm_target_mismatch(&root, build, &files), Ok(false));
+            assert!(!properties.exists());
+        }
+        let ignored = "\nkotlin.jvm.target.validation.mode=ignore\n";
+        for (existing, files) in [
+            ("", files("A.kt", "T.java")),
+            ("a=b", files("A.java", "T.kt")),
+        ] {
+            fs::write(&properties, existing).unwrap();
+            assert_eq!(
+                ignores_jvm_target_mismatch(&root, JvmBuild::Gradle, &files),
+                Ok(true)
+            );
+            assert_eq!(
+                fs::read_to_string(&properties).unwrap(),
+                format!("{existing}{ignored}")
+            );
+        }
+        fs::remove_file(&properties).unwrap();
+        fs::create_dir(&properties).unwrap();
+        assert!(
+            ignores_jvm_target_mismatch(&root, JvmBuild::Gradle, &files("A.kt", "T.kt")).is_err()
+        );
+        fs::remove_dir_all(&root).ok();
     }
 
     // Driven by a shell command.
