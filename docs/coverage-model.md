@@ -59,13 +59,13 @@ owners are allowed, and everyone else is denied. Branches, decision vectors, and
 MC/DC expose those missing cases instead of treating one executed line as proof
 that the decision is safe.
 
-The same principle applies to Rust, Python, and Ruby boolean expressions and
-control flow.
+The same principle applies to the boolean expressions and control flow of every
+other language Supercov measures.
 
 A decision is not only the condition of an `if` or a loop. `&&` and `||` used
 as a value are decisions too:
 
-- In Java, Kotlin, Go and Rust every operand is a boolean, so `ok = a && b`
+- In Java, Kotlin, C#, Go and Rust every operand is a boolean, so `ok = a && b`
   is a decision over `a` and `b`.
 - In JavaScript, TypeScript, Python and Ruby, `&&` and `||` (`and`/`or`)
   return an operand. The left operand is always tested, and the right one is
@@ -227,7 +227,9 @@ whose name begins with `_` or `.`, which `go build ./...` walks past. The
 programs under a top-level `examples/` are left out too. A Rust run measures
 what the build compiled, so a bench or an example `cargo test` does not build
 is listed as not compiled. A Maven or Gradle project is measured by its source
-sets: `src/main` is source, `src/test` is tests.
+sets: `src/main` is source, `src/test` is tests. In a C# project the source is
+what the test command's build compiles, in every project that has no tests of
+its own; samples, benchmarks and code a tool wrote are left out.
 
 Inside the roots, tests, fixtures, tool scripts and configuration files are
 still recognised by their path and left out. A root you name settles what it

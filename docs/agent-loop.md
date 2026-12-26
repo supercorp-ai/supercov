@@ -50,8 +50,8 @@ list only what is left on the lines the branch changed, and
 
 Everything after `--` is your project's test command. Use your actual command
 and file paths in place of the examples. For example,
-Rust projects can use `cargo test`, Python projects `pytest`, and Ruby projects
-`bundle exec rspec`. Keep the baseline and verification commands identical.
+Rust projects can use `cargo test`, Python projects `pytest`, Ruby projects
+`bundle exec rspec`, and C# projects `dotnet test`. Keep the baseline and verification commands identical.
 
 A loss in the comparison is not always a regression. An end-to-end suite
 reaches slightly different code from one run to the next, and adding a test

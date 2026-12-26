@@ -199,6 +199,7 @@ directory and says which it chose and why:
 | `test*.py` files or a `test` package, no pytest | `python -m unittest` |
 | A Gemfile, gemspec or Rakefile, with `spec/` or `.rspec` | `bundle exec rspec`, or `rspec` without a Gemfile |
 | ... with `test/` | `bin/rails test`, or `bundle exec rake test` |
+| A `.sln`, `.slnx` or project of .NET's | `dotnet test`, with the solution's name where projects lie beside it |
 
 npm's own placeholder script (`echo "Error: no test specified"`) is not a
 suite. Where two languages each name a command, or a language's files leave its
