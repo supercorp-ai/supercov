@@ -11818,6 +11818,190 @@ fn a_workspace_packages_own_tool_reads_source_as_it_was_written() {
     );
 }
 
+/// A repository installed as pnpm does it, whose package `money` is tested
+/// with two others that use it: `helper`, beside it, and `third`, from npm.
+#[cfg(unix)]
+fn money_and_its_users(label: &str) -> (Project, Project) {
+    let repository = Project::empty(label);
+    let third = "node_modules/.pnpm/third@1.0.0/node_modules";
+    for (file, contents) in [
+        (".gitignore", "node_modules\n.supercov\ndist\n"),
+        (
+            "package.json",
+            r#"{ "name": "all", "private": true, "scripts": { "test": "node --test" } }"#,
+        ),
+        (
+            "packages/money/package.json",
+            r#"{ "name": "money", "type": "module", "exports": "./src/money.js", "scripts": { "test": "node --test" } }"#,
+        ),
+        (
+            "packages/money/src/money.js",
+            "export class Money {\n  constructor(cents) {\n    this.cents = cents;\n  }\n}\nexport function add(left, right) {\n  if (!(right instanceof Money)) return left;\n  return new Money(left.cents + right.cents);\n}\n",
+        ),
+        (
+            "packages/money/test/money.test.js",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add, Money } from '../src/money.js';\nimport { euro, check } from 'helper';\nimport { twice } from 'third';\ntest('helper', () => assert.equal(add(new Money(1), euro).cents, 101));\ntest('third', () => assert.equal(twice(new Money(2)).cents, 4));\ntest('check', () => check(euro));\n",
+        ),
+        (
+            "packages/helper/package.json",
+            r#"{ "name": "helper", "type": "module", "exports": "./index.js" }"#,
+        ),
+        (
+            "packages/helper/index.js",
+            "import assert from 'node:assert/strict';\nimport { Money } from 'money';\nexport const euro = new Money(100);\nexport function check(money) {\n  assert.equal(money.cents, 100);\n}\n",
+        ),
+        (
+            &format!("{third}/third/package.json"),
+            r#"{ "name": "third", "type": "module", "exports": "./index.js" }"#,
+        ),
+        (
+            &format!("{third}/third/index.js"),
+            "import { add } from 'money';\nexport const twice = (money) => add(money, money);\n",
+        ),
+    ] {
+        repository.write(file, contents);
+    }
+    for (link, to) in [
+        (
+            format!("{third}/money"),
+            "../../../../packages/money".into(),
+        ),
+        (
+            "packages/helper/node_modules/money".into(),
+            "../../money".into(),
+        ),
+        (
+            "packages/money/node_modules/helper".into(),
+            "../../helper".into(),
+        ),
+        (
+            "packages/money/node_modules/third".into(),
+            format!("../../../{third}/third"),
+        ),
+        ("node_modules/money".into(), "../packages/money".into()),
+    ] {
+        let link = repository.root.join(link);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink::<String, _>(to, link).unwrap();
+    }
+    repository.git(&["init", "-q"]);
+    repository.commit("money");
+    let project = Project {
+        root: repository.root.join("packages/money"),
+    };
+    (repository, project)
+}
+
+/// A package of a repository is loaded by others that its tests use: by a
+/// helper beside it and by one from npm. They found the checkout's, a second
+/// one beside the copy's: two classes `Money` where there is one, code that ran
+/// unmeasured, and a test that passed where it fails.
+#[cfg(unix)]
+#[test]
+fn a_package_that_its_tests_load_through_others_is_the_same_one_everywhere() {
+    let (repository, project) = money_and_its_users("own-users");
+    for (place, file) in [
+        (&project, "src/money.js"),
+        (&repository, "packages/money/src/money.js"),
+    ] {
+        place.supercov(&["--", "npm", "test"]).succeeds();
+        let line = |line: usize| {
+            let line = format!("{file}:{line}");
+            let args = ["runs", "latest", "line", &line];
+            place.supercov(&args).succeeds()
+        };
+        contains_all(&line(8), &["helper [", "third ["]);
+    }
+    // Nothing is left of the others in the project, to be found twice.
+    let mut directories = vec![project.root.join(".supercov/workspaces/workspace")];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap().flatten() {
+            let helper = entry.file_name() == "helper" && entry.path().exists();
+            assert!(!helper, "{}", entry.path().display());
+            if entry.file_type().unwrap().is_dir() {
+                directories.push(entry.path());
+            }
+        }
+    }
+    // What fails in the helper fails, and names the file its author has.
+    project.edit(
+        "src/money.js",
+        "this.cents = cents",
+        "this.cents = cents + 1",
+    );
+    let failed = project.supercov(&["--", "npm", "test"]);
+    assert_eq!(failed.code(), 1, "{}", failed.stdout());
+    let said = failed.stdout();
+    let frame = repository.root.join("packages/helper/index.js:5");
+    assert!(said.contains(frame.to_str().unwrap()), "{said}");
+    assert!(!said.contains(".supercov/workspaces"), "{said}");
+}
+
+/// A package entered by its build is the copy's for those that use it where
+/// the command makes that build. Where it does not, they have the one the
+/// checkout has.
+#[cfg(unix)]
+#[test]
+fn a_package_entered_by_its_build_is_found_by_its_users() {
+    let (repository, project) = money_and_its_users("own-build");
+    project.write(
+        "build.mjs",
+        "import { cpSync } from 'node:fs';\ncpSync('src', 'dist', { recursive: true });\n",
+    );
+    project.write(
+        "package.json",
+        r#"{ "name": "money", "type": "module", "exports": "./dist/money.js", "scripts": { "pretest": "npm run build", "build": "node build.mjs", "test": "node --test" } }"#,
+    );
+    let test = project.read("test/money.test.js");
+    project.write("test/money.test.js", &test.replace("../src/", "../dist/"));
+    repository.commit("built");
+    // As the checkout is cloned, and once it has been built.
+    for built in [false, true] {
+        assert_eq!(project.root.join("dist").exists(), built);
+        let ran = project.supercov(&["--", "npm", "test"]);
+        let said = ran.stderr();
+        assert_eq!(ran.code(), 0, "{built}: {}{said}", ran.stdout());
+        // The command builds before it tests, so nothing says it does not.
+        assert!(!said.contains("npm run build"), "{built}: {said}");
+        let line = project.supercov(&["runs", "latest", "line", "src/money.js:8"]);
+        contains_all(&line.succeeds(), &["helper [", "third ["]);
+        let mut build = std::process::Command::new("node");
+        build.arg("build.mjs").current_dir(&project.root);
+        assert!(build.status().unwrap().success());
+    }
+}
+
+/// What a command writes in a package beside the project is that package's,
+/// though it runs on a copy of it.
+#[cfg(unix)]
+#[test]
+fn what_a_command_writes_in_a_package_beside_the_project_is_brought_there() {
+    let (repository, project) = money_and_its_users("own-outputs");
+    repository.write("packages/helper/old.txt", "old\n");
+    repository.write("packages/helper/notes.txt", "as it was\n");
+    repository.commit("notes");
+    project.write(
+        "write.mjs",
+        "import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';\nimport { euro } from 'helper';\nmkdirSync('../helper/dist', { recursive: true });\nwriteFileSync('../helper/report.txt', `${euro.cents} in ${process.cwd()}\\n`);\ncopyFileSync('src/money.js', '../helper/dist/money.js');\nrmSync('../helper/old.txt');\n",
+    );
+    let ran = project.supercov(&["--", "node", "write.mjs"]);
+    let said = ran.stderr();
+    assert_eq!(ran.code(), 0, "{said}");
+    let report = repository.read("packages/helper/report.txt");
+    let place = std::fs::canonicalize(&project.root).unwrap();
+    assert_eq!(report, format!("100 in {}\n", place.display()));
+    // Code with probes in it stays, as it does of the project's own.
+    assert!(
+        !repository
+            .root
+            .join("packages/helper/dist/money.js")
+            .exists()
+    );
+    assert_eq!(repository.read("packages/helper/notes.txt"), "as it was\n");
+    assert_eq!(repository.read("packages/helper/old.txt"), "old\n");
+    contains_all(&said, &["../helper/ 1"]);
+}
+
 /// A run in one package of a repository has the rest of that around its copy,
 /// and a tool that judges the package finds it there too: the configuration
 /// they share.
