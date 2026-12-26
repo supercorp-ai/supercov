@@ -1504,14 +1504,19 @@ func TestRacy(t *testing.T) {
 }
 "#,
     );
-    // It needs a C compiler, and is not made for every system.
+    // It needs a C compiler, and some systems have no race detector.
     let plainly = Command::new(&go)
         .args(["test", "-count=1", "-race", "./..."])
         .current_dir(&root)
         .output()
         .unwrap();
+    let said = String::from_utf8_lossy(&plainly.stderr);
+    if said.contains("-race is not supported on") {
+        eprintln!("[go] skipped: {said}");
+        return;
+    }
     if !plainly.status.success() {
-        common::skip("go", &String::from_utf8_lossy(&plainly.stderr));
+        common::skip("go", &said);
         return;
     }
     let run = |run_id: &str, program: &[&str]| {
