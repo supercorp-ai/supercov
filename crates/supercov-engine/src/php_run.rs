@@ -22,7 +22,7 @@ use crate::lifecycle::{
 };
 use crate::orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan};
 use crate::owned_evidence::{OwnedRunInputs, build_frontend_run};
-use crate::php_evidence::{php_coverage_model, php_declaration, read_php_evidence};
+use crate::php_evidence::{name_kinds, php_coverage_model, php_declaration, read_php_evidence};
 use crate::php_project::{
     PhpFiles, RUNTIME, discover_php_files, php_integrity_inputs, prepare_php_project,
 };
@@ -179,6 +179,7 @@ pub fn run_direct_php(
             workspace.display()
         );
 
+        let places = names.places.clone();
         let test_started = Instant::now();
         // One that Supercov's own PHP tests run in has a test of its own.
         let inherited = std::env::vars_os().filter(|(name, _)| name != TEST_VARIABLE);
@@ -231,13 +232,13 @@ pub fn run_direct_php(
 
         let publication_started = Instant::now();
         let directory = workspace.join(RUNTIME).join("evidence");
-        let recorded = read_php_evidence(&directory, &project, exit_code)?;
+        let recorded = read_php_evidence(&directory, &project, &places, exit_code)?;
         if recorded.evidence.tests.is_empty() {
             let command = expanded_command(&root, &request.command);
             return Err(nothing_recorded(&command, exit_code));
         }
         measured.replace(Some(directory));
-        let run = build_frontend_run(OwnedRunInputs {
+        let mut run = build_frontend_run(OwnedRunInputs {
             declaration: php_declaration(),
             manifest: &project.manifest,
             probes: &project.probes,
@@ -248,6 +249,7 @@ pub fn run_direct_php(
             test_exit_code: exit_code,
             coverage_model: php_coverage_model(),
         });
+        name_kinds(&mut run.request.raw_results);
         // Before anything is written: a run that cannot be read back is not
         // a run.
         validate_frontend_report_request(&run.declaration, &run.request)

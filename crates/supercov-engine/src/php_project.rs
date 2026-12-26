@@ -494,6 +494,8 @@ pub fn discover_php_files(root: &Path, command: &str, roots: bool) -> Result<Php
     let manifest = json_of(&root.join("composer.json"));
     let tools = manifest["config"]["bin-dir"].as_str();
     let tools = tools.and_then(|directory| resolve("", directory));
+    // Beside the project's own files a program of that name may be its own.
+    let tools = tools.filter(|directory| !directory.is_empty());
     let beside = tree.vendors.iter().map(|vendor| format!("{vendor}/bin"));
     let mut files = PhpFiles {
         tools: beside.chain(tools).collect(),

@@ -25,7 +25,7 @@ use mago_syntax::ast::{
     Access, ArrowFunction, AssignmentOperator, Binary, BinaryOperator, Block, Call,
     ClassLikeMember, ClosingTag, Closure, CompositeString, Conditional, Construct, DeclareBody,
     Expression, For, ForBody, Foreach, ForeachBody, FunctionLikeParameterList, If, IfBody,
-    InlineKind, Literal, Match, MatchArm, MethodBody, NamespaceBody, Node, Property,
+    InlineKind, Literal, Match, MatchArm, MethodBody, NamespaceBody, Node, Program, Property,
     PropertyHookBody, PropertyHookConcreteBody, PropertyHookList, Return, Statement, StringPart,
     Switch, SwitchBody, SwitchCase, Terminator, TriviaKind, Try, UnaryPrefixOperator, While,
     WhileBody,
@@ -346,8 +346,21 @@ struct Collector<'s> {
     short_tag: Option<usize>,
 }
 
+/// Reads a file, in which `<?` alone opens no PHP.
+pub(crate) fn parse<'arena>(
+    arena: &'arena bumpalo::Bump,
+    file: &str,
+    source: &[u8],
+) -> &'arena Program<'arena> {
+    let lexer = LexerSettings {
+        enable_short_tags: false,
+    };
+    let settings = ParserSettings { lexer };
+    parse_file_content_with_settings(arena, FileId::new(file.as_bytes()), source, settings)
+}
+
 /// Where a node begins and ends.
-fn range(node: &impl HasSpan) -> (usize, usize) {
+pub(crate) fn range(node: &impl HasSpan) -> (usize, usize) {
     let span = node.span();
     (span.start.offset as usize, span.end.offset as usize)
 }
@@ -2293,16 +2306,7 @@ fn build_php_obligations_for(
     branches_measured: bool,
 ) -> Result<PhpFileObligations, PhpRefusal> {
     let arena = bumpalo::Bump::new();
-    let program = parse_file_content_with_settings(
-        &arena,
-        FileId::new(file.as_bytes()),
-        source,
-        ParserSettings {
-            lexer: LexerSettings {
-                enable_short_tags: false,
-            },
-        },
-    );
+    let program = parse(&arena, file, source);
     let mut collector = Collector::new(file, source, branches_measured);
     if let Some(error) = program.errors.first() {
         let at = range(error);

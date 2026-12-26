@@ -13,7 +13,7 @@ use supercov_contracts::{
     FrontendRunnerDeclaration, LANGUAGE_FRONTEND_PROTOCOL_VERSION, StructuralSource,
 };
 
-use crate::coverage_report::CoverageModelDeclaration;
+use crate::coverage_report::{CoverageModelDeclaration, RawTestResult};
 use crate::fault_fs as fs;
 use crate::owned_evidence::{
     ARM_TAKEN, OwnedEvidence, OwnedTestEvidence, OwnedTestOutcome, PackedVector, ended,
@@ -27,6 +27,16 @@ const CLASS_SETUP: &str = "#<class setup>";
 
 /// What ran before the tests and between their classes.
 const OUTSIDE: &str = "#<outside every test>";
+
+/// Directories that PHP projects keep tests of one kind in: Laravel has its
+/// tests of whole requests in `Feature` and those in a browser in `Browser`,
+/// and Symfony and Codeception theirs in `Functional` and `Acceptance`.
+const KINDS: &[(&str, &str)] = &[
+    ("acceptance", "e2e"),
+    ("browser", "e2e"),
+    ("feature", "integration"),
+    ("functional", "integration"),
+];
 
 /// How PHP's runners attribute what they record. PHPUnit tells of each test
 /// it runs, and Pest and ParaTest run theirs with it.
@@ -105,6 +115,8 @@ struct Unit {
     name: String,
     /// Where it is in the project: empty where it is not.
     file: String,
+    /// The groups it is in.
+    groups: Vec<String>,
     /// How the test ended and how many milliseconds it took: unknown where
     /// its process died with it.
     end: Option<(String, u64)>,
@@ -138,6 +150,20 @@ fn number(content: &[u8]) -> Option<(u32, &[u8])> {
     Some((u32::from_le_bytes(*number), rest))
 }
 
+/// Text as a report can hold it, whose names have no line breaks in them: the
+/// name of a data set can be any string.
+fn legible(text: &[u8]) -> String {
+    let mut written = String::with_capacity(text.len());
+    for character in String::from_utf8_lossy(text).chars() {
+        if character.is_control() {
+            written.extend(character.escape_default());
+        } else {
+            written.push(character);
+        }
+    }
+    written
+}
+
 /// What a frame tells of a test or a class: `place` is where the copy is, as
 /// the process that wrote it calls it.
 fn unit(content: &[u8], place: &str) -> Option<Unit> {
@@ -147,8 +173,9 @@ fn unit(content: &[u8], place: &str) -> Option<Unit> {
     let file = String::from_utf8_lossy(file).replace('\\', "/");
     Some(Unit {
         kind: *kind,
-        name: String::from_utf8_lossy(name).into_owned(),
+        name: legible(name),
         file: file.strip_prefix(place).unwrap_or_default().to_owned(),
+        groups: Vec::new(),
         end: None,
         reached: Reached::default(),
     })
@@ -181,6 +208,12 @@ fn read_process(bytes: &[u8], numbers: &PhpNumbers) -> Process {
             continue;
         }
         let unit = process.units.get_mut(&owner);
+        if kind == b'G' {
+            if let Some(unit) = unit {
+                unit.groups = content.split(|byte| *byte == b'\n').map(legible).collect();
+            }
+            continue;
+        }
         if kind == b'E' {
             // A fork that goes on to the end of its parent's test has no such
             // unit, and its parent says how the test ended.
@@ -215,6 +248,7 @@ fn read_process(bytes: &[u8], numbers: &PhpNumbers) -> Process {
 /// outside both.
 struct Record {
     file: String,
+    groups: Vec<String>,
     setup: bool,
     status: String,
     duration_ms: Option<u64>,
@@ -241,11 +275,25 @@ pub struct PhpRecorded {
     pub outcomes: Vec<OwnedTestOutcome>,
 }
 
-/// Reads what the processes of a run wrote in `directory`: `exit_code` is how
-/// the command that started them ended.
+/// Says what kind each test is of: the one a group of its names, or else its
+/// directory.
+pub(crate) fn name_kinds(results: &mut [RawTestResult]) {
+    for result in results {
+        let by_group = crate::test_kind::from_tags(&result.provenance.tags);
+        let kind = by_group.unwrap_or_else(|| {
+            crate::test_kind::from_path_where(result.test_file.as_deref(), KINDS)
+        });
+        result.provenance.kind = kind.into();
+    }
+}
+
+/// Reads what the processes of a run wrote in `directory`: `places` turns the
+/// copy's paths into the project's, and `exit_code` is how the command that
+/// started them ended.
 pub fn read_php_evidence(
     directory: &Path,
     project: &PreparedPhpProject,
+    places: &[(String, String)],
     exit_code: i32,
 ) -> Result<PhpRecorded, String> {
     let unreadable = |error| format!("{}: {error}", directory.display());
@@ -263,10 +311,16 @@ pub fn read_php_evidence(
         let bytes = fs::read(path)?;
         Ok((name.into_owned(), read_process(&bytes, &project.numbers)))
     });
-    let processes = processes
+    let mut processes = processes
         .into_iter()
         .collect::<Result<BTreeMap<_, _>, _>>()
         .map_err(unreadable)?;
+    // A data set named after a file is named after the project's.
+    for unit in processes.values_mut().flat_map(|it| it.units.values_mut()) {
+        if let Some(name) = crate::workspace::project_named(&unit.name, places) {
+            unit.name = name;
+        }
+    }
     Ok(assemble(processes, project, exit_code))
 }
 
@@ -316,6 +370,7 @@ fn assemble(
         let identity = (project.files.package_of(&unit.file).to_owned(), name);
         let record = Record {
             file: unit.file,
+            groups: unit.groups,
             setup,
             status,
             duration_ms,
@@ -333,6 +388,7 @@ fn assemble(
         let failed = exit_code != 0 && records.is_empty();
         let record = Record {
             file: String::new(),
+            groups: Vec::new(),
             setup: true,
             status: if failed { "failed" } else { "passed" }.to_owned(),
             duration_ms: None,
@@ -360,7 +416,7 @@ fn assemble(
                 status: record.status,
                 duration_ms: record.duration_ms,
                 runner: runner.to_owned(),
-                tags: Vec::new(),
+                tags: record.groups,
                 unattributed: false,
                 probes: record.reached.probes,
                 vectors: vectors

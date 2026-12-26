@@ -40,10 +40,19 @@ final class PHPUnit_SupercovListener implements TestListener
         } elseif (method_exists($class, 'getPrintableTestCaseName')) {
             // Pest: a class it made up, for a file and descriptions somebody wrote.
             $name = $class::getPrintableTestCaseName() . '::' . $test->getName();
-            PHPUnit_Supercov::begin($name, self::file($class), 'p');
+            PHPUnit_Supercov::begin($name, self::file($class), 'p', self::groups($test));
         } else {
-            PHPUnit_Supercov::begin($class . '::' . $test->getName(), self::file($class));
+            $name = $class . '::' . $test->getName();
+            PHPUnit_Supercov::begin($name, self::file($class), 't', self::groups($test));
         }
+    }
+
+    /** The groups somebody named: PHPUnit has some of its own among them. */
+    private static function groups(TestCase $test): array
+    {
+        return array_filter($test->getGroups(), static function (string $group): bool {
+            return $group !== 'default' && strncmp($group, '__phpunit_', 10) !== 0;
+        });
     }
 
     public function endTest(Test $test, float $time): void

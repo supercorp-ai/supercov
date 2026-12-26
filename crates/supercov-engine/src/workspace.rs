@@ -2190,6 +2190,14 @@ fn copy_and_project(root: &Path, workspace: &Path) -> Vec<(String, String)> {
     ) {
         add(&copy, &project);
     }
+    // A name made of a path can leave out what it begins with: PHP-Parser
+    // calls its data sets `home/me/project/test/…`.
+    let bare = |path: &str| path.strip_prefix('/').map(str::to_owned);
+    let without = places
+        .iter()
+        .filter_map(|(copy, project)| Some((bare(copy)?, bare(project)?)))
+        .collect::<Vec<_>>();
+    places.extend(without);
     // The longest first, so one spelling inside another is not cut short.
     places.sort_by_key(|(copy, _)| std::cmp::Reverse(copy.len()));
     places
@@ -6534,8 +6542,9 @@ mod tests {
             root.join("other").display().to_string(),
         );
         assert!(pairs.contains(&native), "{pairs:?}");
-        // Windows names the same paths in JSON's and in forward slashes too.
-        assert_eq!(pairs.len(), if cfg!(windows) { 3 } else { 1 }, "{pairs:?}");
+        // Windows names the same paths in JSON's and in forward slashes too,
+        // and elsewhere PHP's JSON has `\/` and a name no `/` before it.
+        assert_eq!(pairs.len(), 3, "{pairs:?}");
         fs::remove_dir_all(root).unwrap();
     }
 

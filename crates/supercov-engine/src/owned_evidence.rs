@@ -894,6 +894,9 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
             source: source.clone(),
             tags: test.tags.clone(),
         };
+        // A skipped test that reached nothing had nothing to do: with a phase
+        // it would count among the tests whose evidence was lost.
+        let idle = outcome.status == "skipped" && test.probes.is_empty() && test.vectors.is_empty();
         RawTestResult {
             duration_ms: test.duration_ms,
             span: None,
@@ -934,18 +937,24 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
             // nothing of setup or teardown. One declared phase says
             // exactly that, and leaves the events with somewhere real to
             // point rather than at a phase nobody declared.
-            phases: vec![CoveragePhase {
-                id: phase.clone(),
-                kind: role.into(),
-                operation: format!("{} {}", provenance.runner, outcome.name),
-                source: outcome.file.clone(),
-                caused_by_phase_id: None,
-                started_at_ms: 0,
-                ended_at_ms: None,
-                status: Some(outcome.status.clone()),
-                error: None,
-            }],
-            runtime: vec![snapshot(test, manifest, &by_probe, &sites, &phase)],
+            phases: (!idle)
+                .then(|| CoveragePhase {
+                    id: phase.clone(),
+                    kind: role.into(),
+                    operation: format!("{} {}", provenance.runner, outcome.name),
+                    source: outcome.file.clone(),
+                    caused_by_phase_id: None,
+                    started_at_ms: 0,
+                    ended_at_ms: None,
+                    status: Some(outcome.status.clone()),
+                    error: None,
+                })
+                .into_iter()
+                .collect(),
+            runtime: (!idle)
+                .then(|| snapshot(test, manifest, &by_probe, &sites, &phase))
+                .into_iter()
+                .collect(),
             browser: Vec::new(),
             server: Vec::new(),
         }

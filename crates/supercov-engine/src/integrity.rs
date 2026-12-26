@@ -846,6 +846,7 @@ fn not_a_change(root: &Path, line: &str) -> bool {
     INSTALL_DIRECTORIES
         .iter()
         .any(|directory| path == *directory || path.ends_with(&format!("/{directory}")))
+        || crate::php_project::installed_by_composer(&root.join(path))
         || (path.ends_with('/')
             // Git lists no empty directory.
             && fs::read_dir(root.join(path)).is_ok_and(|entries| {

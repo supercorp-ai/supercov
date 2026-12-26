@@ -182,10 +182,13 @@ final class PHPUnit_Supercov
     }
 
     /** `$kind` is `t` for a test, and `p` for one that Pest made. */
-    public static function begin(string $name, string $file, string $kind = 't'): void
+    public static function begin(string $name, string $file, string $kind = 't', array $groups = []): void
     {
         self::write();
         self::$owner = self::number($kind, $name, $file);
+        if ($groups !== []) {
+            self::write(self::frame('G', pack('V', self::$owner) . implode("\n", $groups)));
+        }
         self::$status = 'passed';
         self::announce();
     }

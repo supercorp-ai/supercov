@@ -58,21 +58,25 @@ final class PHPUnit_SupercovTest
         }
     }
 
-    /** @return array{0: string, 1: string, 2?: string} */
+    /** @return array{0: string, 1: string, 2?: string, 3?: list<string>} */
     private static function names(Test $test): array
     {
         if (!$test->isTestMethod()) {
             // A `.phpt` file, named by where it is.
             return ['', $test->file()];
         }
+        $groups = [];
+        foreach ($test->metadata()->isGroup() as $group) {
+            $groups[] = $group->groupName();
+        }
         $class = $test->className();
         if (property_exists($class, '__filename')) {
             // Pest: a class it made up, for a file and a description somebody wrote.
             $file = Closure::bind(static fn (): string => self::$__filename, null, $class)();
             $name = preg_replace('/^P\\\\/', '', $class) . '::' . $test->testDox()->prettifiedMethodName();
-            return [$name, $file, 'p'];
+            return [$name, $file, 'p', $groups];
         }
-        return [$test->nameWithClass(), $test->file()];
+        return [$test->nameWithClass(), $test->file(), 't', $groups];
     }
 }
 
