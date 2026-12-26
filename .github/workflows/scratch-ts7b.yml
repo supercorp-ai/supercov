@@ -1,0 +1,145 @@
+name: scratch TypeScript 7, proof and timing
+on:
+  push:
+    branches: [scratch/ts7b]
+concurrency: { group: scratch-ts7b, cancel-in-progress: true }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, fetch-depth: 3 }
+      - run: git checkout -q $(git rev-parse HEAD~1)
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: scratch-measure }
+      - run: git log --oneline -2; npm run -s sync:rust-assets; cargo build --locked --profile measure --bin supercov; mkdir out; cp target/measure/supercov out/ts7
+      - uses: actions/upload-artifact@v4
+        with: { name: bin-ts7, path: out, retention-days: 3 }
+  real:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: { actions: read, contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: h3
+            repo: unjs/h3
+            sets: '["--noEmit"] ;; ["-p", ".", "--noEmit", "false", "--emitDeclarationOnly", "false", "--declaration", "--outDir", "<out>"]'
+            time: '--noEmit ;; -p . --noEmit false --emitDeclarationOnly false --outDir /tmp/out'
+          - name: kysely
+            repo: kysely-org/kysely
+            sets: '["--noEmit"] ;; {"args": [], "tree": true}'
+            time: '--noEmit ;; -p .'
+          - name: date-fns
+            repo: date-fns/date-fns
+            sets: '{"args": ["-b"], "tree": true}'
+            time: '-b'
+          - name: nest
+            repo: nestjs/nest
+            ref: v11.1.9
+            then: npm install --no-save --no-audit --no-fund --silent --legacy-peer-deps typescript@7.1.2
+            sets: '{"args": ["-b", "packages"], "tree": true}'
+            time: '-b packages'
+          - name: vite
+            repo: vitejs/vite
+            sets: '["-p", "packages/vite", "--noEmit"] ;; ["-p", "packages/vite/src/node", "--noEmit"] ;; ["-p", "packages/create-vite", "--noEmit"]'
+            time: '-p packages/vite/src/node --noEmit'
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-one, path: bin, run-id: 51970111812, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-ts7, path: bin }
+      - run: |
+          chmod +x bin/*; ls -l bin
+          git clone -q --depth 1 ${REF:+--branch $REF} https://github.com/${{ matrix.repo }} $RUNNER_TEMP/p
+          cd $RUNNER_TEMP/p; git log --oneline -1
+          if [ -f pnpm-lock.yaml ]; then
+            npm install -g --silent corepack@latest; corepack enable; pnpm install --frozen-lockfile --silent || pnpm install --silent || true
+          else npm ci --no-audit --no-fund --silent --legacy-peer-deps || npm install --no-audit --no-fund --silent --legacy-peer-deps; fi
+          ${{ matrix.then }}
+          node -p "require(require.resolve('typescript/package.json')).version"
+          git status --short | head -5; git ls-files | wc -l
+        env: { REF: "${{ matrix.ref }}", COREPACK_ENABLE_DOWNLOAD_PROMPT: "0" }
+      - name: Proof
+        if: always()
+        env: { SETS: "${{ matrix.sets }}" }
+        run: |
+          python3 -c "import os; open(os.environ['RUNNER_TEMP'] + '/sets', 'w').write('\n'.join(os.environ['SETS'].split(' ;; ')) + '\n')"
+          mkdir -p $RUNNER_TEMP/out; C=$RUNNER_TEMP/p/node_modules/typescript/bin/tsc
+          python3 st/proof7.py $RUNNER_TEMP/p $PWD/bin/one $PWD/bin/ts7 $RUNNER_TEMP/out $C -- $RUNNER_TEMP/sets 2>&1 | cut -c1-2500 || true
+      - name: Time
+        if: always()
+        env: { TIME: "${{ matrix.time }}", SUPERCOV_PHASE_TIMING: "1" }
+        run: |
+          P=$RUNNER_TEMP/p; B=$GITHUB_WORKSPACE/bin; C=node_modules/typescript/bin/tsc
+          python3 - <<'PY' > $RUNNER_TEMP/times
+          import os
+          print('\n'.join(os.environ['TIME'].split(' ;; ')))
+          PY
+          (cd $P && git clean -qfdx -e node_modules)
+          cp -a $P $P-before; cp -a $P $P-after
+          while read -r args; do
+            echo "### tsc $args"
+            for d in $P $P-before $P-after; do (cd $d && git clean -qfdx -e node_modules -e .supercov); done
+            python3 st/rounds.py 7 "plain=$P==rm -rf /tmp/out; node $C $args" "before=$P-before==rm -rf /tmp/out; $B/one -- node $C $args" "after=$P-after==rm -rf /tmp/out; $B/ts7 -- node $C $args" 2>&1 | grep -v "^/" | grep -E "^(plain|before|after) |^###|^-?[0-9]+ (plain|before|after) .*(exit|timings)" | cut -c1-520
+          done < $RUNNER_TEMP/times
+  flags:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: { repo: [kysely-org/kysely, unjs/h3] }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: "0" }
+        run: |
+          git clone -q --depth 1 https://github.com/${{ matrix.repo }} $RUNNER_TEMP/p; cd $RUNNER_TEMP/p
+          npm install -g --silent corepack@latest; corepack enable; pnpm install --frozen-lockfile --silent || true
+          C='node node_modules/typescript/bin/tsc -p . --noEmit false --emitDeclarationOnly false --listEmittedFiles true --noEmitOnError false --composite false --incremental false'
+          P=$RUNNER_TEMP/p; N='--declaration false --declarationMap false'
+          python3 $GITHUB_WORKSPACE/st/rounds.py 9 "full=$P==$C --outDir /tmp/full" "nocheck=$P==$C $N --noCheck --outDir /tmp/nocheck" "nolib=$P==$C $N --noCheck --noLib true --outDir /tmp/nolib" "notypes=$P==$C $N --noCheck --types '' --outDir /tmp/notypes" "neither=$P==$C $N --noCheck --noLib true --types '' --outDir /tmp/neither" "skip=$P==$C $N --noCheck --skipLibCheck true --outDir /tmp/skip" "single=$P==$C $N --noCheck --singleThreaded true --outDir /tmp/single" 2>&1 | grep -E "^(full|nocheck|nolib|notypes|neither|skip|single) " | cut -c1-200
+          for d in nolib notypes neither skip single; do diff -rq /tmp/nocheck /tmp/$d | head -3; echo "$d compared: $(find /tmp/$d -type f | wc -l) files"; done
+          diff -rq /tmp/full /tmp/nocheck | grep -v "Only in /tmp/full" | head -3; echo "full compared"
+  suite:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: { actions: read, contents: read }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-one, path: bin, run-id: 51970111812, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-ts7, path: bin }
+      - run: |
+          chmod +x bin/*
+          git clone -q --depth 1 https://github.com/kysely-org/kysely $RUNNER_TEMP/p
+          cd $RUNNER_TEMP/p; npm install -g --silent corepack@latest; corepack enable; pnpm install --frozen-lockfile --silent || true
+          grep -rn "DIALECTS" test/node/src/test-setup.ts | head -5; node -p "JSON.stringify(require('./package.json').scripts, null, 1)" | head -20
+        env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: "0" }
+      - env: { DIALECTS: sqlite, SUPERCOV_PHASE_TIMING: "1" }
+        run: |
+          P=$RUNNER_TEMP/p; B=$GITHUB_WORKSPACE/bin; npm install -g --silent c8@11
+          cp -a $P $P-before; cp -a $P $P-after; cp -a $P $P-c8
+          cat > $RUNNER_TEMP/suite.sh <<'SH'
+          node node_modules/typescript/bin/tsc && node node_modules/typescript/bin/tsc -p test/node && npx mocha --timeout 15000 --reporter dot 'test/node/dist/**/*.test.js'
+          SH
+          T="sh $RUNNER_TEMP/suite.sh"
+          python3 st/rounds.py 5 "plain=$P==$T" "c8=$P-c8==c8 --reporter=text-summary $T" "before=$P-before==$B/one -- $T" "after=$P-after==$B/ts7 -- $T" 2>&1 | cut -c1-600
+          cd $P-after && $B/ts7 runs latest summary
