@@ -404,18 +404,15 @@ fn instrumented_go_compiles_and_reports_what_actually_ran() {
         summary.lines.total
     );
     assert_eq!(summary.conditions, 2, "one decision of two conditions");
-    assert!(
-        summary.branches.total > 0,
-        "the if, the loop and the switch all declared arms"
-    );
-    // TestBig returns before the switch and TestZero never enters the loop, so
-    // some arms are genuinely untaken: a report that showed everything covered
-    // would be the wrong answer.
-    assert!(
-        summary.branches.covered < summary.branches.total,
-        "{}/{}",
-        summary.branches.covered,
-        summary.branches.total
+    // The if's two outcomes, the loop's two, and the switch's two: its case,
+    // and no case matched. Each is counted once, the compound condition's
+    // too. TestBig returns before the loop, and TestZero never enters it and
+    // matches the case, so one outcome of each of those is untaken.
+    assert_eq!(
+        (summary.branches.covered, summary.branches.total),
+        (4, 6),
+        "{:?}",
+        report.view.branches
     );
 
     std::fs::remove_dir_all(root).unwrap();
