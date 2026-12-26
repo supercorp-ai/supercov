@@ -1,0 +1,50 @@
+{
+  "guardclauses": {
+    "repo": "https://github.com/ardalis/GuardClauses",
+    "sha": "7a5cbc075fe80066682359b2d086ad3b86864c44",
+    "test": "test/GuardClauses.UnitTests/GuardClauses.UnitTests.csproj",
+    "source": "src/GuardClauses/GuardClauses.csproj",
+    "framework": "net10.0",
+    "platform": "vstest"
+  },
+  "fluentvalidation": {
+    "repo": "https://github.com/FluentValidation/FluentValidation",
+    "sha": "5903fa65863ec66dabf10646b9c09b33130a03e8",
+    "test": "src/FluentValidation.Tests/FluentValidation.Tests.csproj",
+    "source": "src/FluentValidation/FluentValidation.csproj",
+    "framework": "net10.0",
+    "platform": "vstest"
+  },
+  "humanizer": {
+    "repo": "https://github.com/Humanizr/Humanizer",
+    "sha": "aa97eb39ec379f500a200d3eda27480bb4338bf5",
+    "test": "tests/Humanizer.Tests/Humanizer.Tests.csproj",
+    "source": "src/Humanizer/Humanizer.csproj",
+    "framework": "net10.0",
+    "platform": "mtp"
+  },
+  "mediatr": {
+    "repo": "https://github.com/LuckyPennySoftware/MediatR",
+    "sha": "1fad4c7a35c8dd4e733a0f8d43e28eddc1aa5f5b",
+    "test": "test/MediatR.Tests/MediatR.Tests.csproj",
+    "source": "src/MediatR/MediatR.csproj",
+    "framework": "net10.0",
+    "platform": "vstest"
+  },
+  "serilog": {
+    "repo": "https://github.com/serilog/serilog",
+    "sha": "f951c20cbccf2154eb09920437bd95e8b37f75c0",
+    "test": "test/Serilog.Tests/Serilog.Tests.csproj",
+    "source": "src/Serilog/Serilog.csproj",
+    "framework": "net10.0",
+    "platform": "vstest"
+  },
+  "polly": {
+    "repo": "https://github.com/App-vNext/Polly",
+    "sha": "63b0c8b820679e060cfa7414ad91a85805643cb9",
+    "test": "test/Polly.Core.Tests/Polly.Core.Tests.csproj",
+    "source": "src/Polly.Core/Polly.Core.csproj",
+    "framework": "net10.0",
+    "platform": "mtp"
+  }
+}

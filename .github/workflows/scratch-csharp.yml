@@ -1,0 +1,59 @@
+name: scratch csharp
+
+# The C# trial's baselines and prototype. Lives on scratch/csharp only.
+on:
+  push:
+    branches: [scratch/csharp]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      baselines: ${{ steps.plan.outputs.baselines }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        run: echo "baselines=$(jq -c . csharp/plan.json)" >> "$GITHUB_OUTPUT"
+
+  baseline:
+    needs: plan
+    if: ${{ needs.plan.outputs.baselines != '[]' }}
+    name: ${{ matrix.job.project }} ${{ matrix.job.leg }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.baselines) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+            11.0.x
+      - name: Measure
+        env:
+          WORK: ${{ runner.temp }}/work
+        run: python3 csharp/bench.py ${{ matrix.job.project }} out ${{ matrix.job.leg }} ${{ matrix.job.options }}
+      - id: name
+        if: ${{ !cancelled() }}
+        env:
+          NAME: ${{ matrix.job.project }}-${{ matrix.job.leg }}-${{ matrix.job.tag }}
+        run: echo "name=$(echo "$NAME" | tr ' ' '-' | sed 's/-*$//')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: out
+          retention-days: 7

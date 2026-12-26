@@ -1,0 +1,20 @@
+[
+  {"project": "guardclauses", "leg": "coverage"},
+  {"project": "fluentvalidation", "leg": "coverage"},
+  {"project": "humanizer", "leg": "coverage"},
+  {"project": "mediatr", "leg": "coverage"},
+  {"project": "serilog", "leg": "coverage"},
+  {"project": "polly", "leg": "coverage"},
+  {"project": "guardclauses", "leg": "stryker vstest"},
+  {"project": "fluentvalidation", "leg": "stryker vstest"},
+  {"project": "humanizer", "leg": "stryker vstest"},
+  {"project": "mediatr", "leg": "stryker vstest"},
+  {"project": "serilog", "leg": "stryker vstest"},
+  {"project": "polly", "leg": "stryker vstest"},
+  {"project": "guardclauses", "leg": "stryker mtp"},
+  {"project": "fluentvalidation", "leg": "stryker mtp"},
+  {"project": "humanizer", "leg": "stryker mtp"},
+  {"project": "mediatr", "leg": "stryker mtp"},
+  {"project": "serilog", "leg": "stryker mtp"},
+  {"project": "polly", "leg": "stryker mtp"}
+]
