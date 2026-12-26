@@ -4334,7 +4334,7 @@ impl Enumerator<'_> {
             match child.kind() {
                 "package_header" => {
                     self.package = named_children(child)
-                        .find(|name| matches!(name.kind(), "qualified_identifier" | "identifier"))
+                        .next()
                         .map(|name| text(name, self.source).to_owned())
                         .unwrap_or_default();
                 }
@@ -5938,18 +5938,11 @@ impl Enumerator<'_> {
             }
             "infix_expression" => {
                 let parts = named_children(node).collect::<Vec<_>>();
-                if parts.len() == 3 {
-                    match text(parts[1], self.source) {
-                        "and" | "or" | "xor" | "shl" | "shr" | "ushr" => {
-                            return self.kotlin_type_of(parts[0]);
-                        }
-                        "until" | "downTo" | "step" | "to" => {
-                            return Ty::Object("Range".into());
-                        }
-                        _ => {}
-                    }
+                match text(parts[1], self.source) {
+                    "and" | "or" | "xor" | "shl" | "shr" | "ushr" => self.kotlin_type_of(parts[0]),
+                    "until" | "downTo" | "step" | "to" => Ty::Object("Range".into()),
+                    _ => Ty::Unknown,
                 }
-                Ty::Unknown
             }
             "unary_expression" => {
                 let operator = node
@@ -8844,7 +8837,8 @@ class Single {
     /// two `Short`s (no helper of theirs), an `Int` and a `Long`, a right
     /// side that ends in an `if`, shifts by a `Long` or of a `Double`,
     /// `and` of mixed or of `Byte`s, and `-` of a `Short` or of an `if`. Two
-    /// `Int`s have one.
+    /// `Int`s have one. A `length()` is a `Long` of a `File`, whatever a
+    /// function of that name here gives.
     #[test]
     fn kotlin_operators_without_a_probe() {
         let source = r#"package a
@@ -8859,8 +8853,14 @@ fun andMixed(n: Int, m: Long): Long = n and m
 fun andBytes(p: Byte, q: Byte): Byte = p and q
 fun negShort(s: Short): Int = -s
 fun negIf(c: Boolean, a: Int, b: Int): Int = -if (c) a else b
+fun length(): Int = 1
+fun long(f: File, n: Int): Long = f.length() + n
 "#;
         let listed = enumerated("a/P.kt", source);
+        let long = listed
+            .iter()
+            .find(|mutant| mutant.start.0 == 14 && mutant.mutator == Mutator::Math);
+        assert!(long.expect("a sum").probe.is_none(), "{long:?}");
         for line in 3..=12 {
             let mutator = if line >= 11 {
                 Mutator::InvertNegs

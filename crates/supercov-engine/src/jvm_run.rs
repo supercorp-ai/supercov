@@ -5192,7 +5192,7 @@ mod tests {
         // Vintage runs JUnit 4 tests on the platform, so a project with both
         // is a platform project.
         let both = frameworks(
-            "<artifactId>junit</artifactId><artifactId>junit-vintage-engine</artifactId>",
+            "<groupId>junit</groupId><artifactId>junit</artifactId><artifactId>junit-vintage-engine</artifactId>",
         )
         .unwrap();
         assert!(both.platform && !both.junit4);
