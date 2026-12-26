@@ -12,7 +12,8 @@
 //!
 //! So the copy has each package that uses the project whole, whether it does
 //! by itself or through another: what such a package looks for is found from
-//! where it is.
+//! where it is. It has only those that the project uses in turn. A library
+//! has many users in its repository, and its tests load few of them.
 //!
 //! The copy starts without the project's build, though, which is what most
 //! packages are entered by. Where the checkout has one and the command makes
@@ -117,7 +118,7 @@ struct Kept {
 }
 
 impl Dependents {
-    /// Those of the project that `command` tests.
+    /// Those that the project uses, as `command` tests it.
     pub(crate) fn of(packages: &Packages, command: &[String]) -> Self {
         let project = &packages.project;
         let levels = project.ancestors();
@@ -127,7 +128,13 @@ impl Dependents {
         });
         let levels = levels.collect::<Vec<_>>();
         let mut users = packages.installed(&levels);
-        packages.add_beside(&levels, &mut users);
+        let mut uses = packages.uses(project, &levels[0].names, &levels);
+        // What is installed in the project is for all that is developed there.
+        let within = users.keys().filter(|user| user.starts_with(project));
+        uses.extend(within.cloned());
+        let shared = packages.shared(&levels);
+        let next = uses.iter().chain(shared.values()).cloned();
+        packages.add_beside(&levels, next.collect(), &mut users);
         let names = levels.iter().flat_map(|level| level.names.all.values());
         let used = users.values().flatten().chain(names);
         let used = used.filter(|package| packages.is_ours(package));
@@ -137,7 +144,12 @@ impl Dependents {
         if built.is_none() {
             used.remove(project);
         }
-        let found = through(used.clone(), &users);
+        let mut found = through(used.clone(), &users);
+        let shared = shared.into_iter();
+        let shared = shared.filter(|(_, package)| found.contains(package));
+        uses.extend(packages.named(shared.collect(), command));
+        let reached = reached(uses, &users);
+        found.retain(|package| reached.contains(package));
         let in_copy = |package: &PathBuf| used.contains(package) || found.contains(package);
         let around = levels.iter().skip(1).filter_map(|level| {
             let modules = level.directory.join(MODULES);
@@ -455,47 +467,95 @@ impl Packages {
     /// What `package`, one that is developed here, uses. It has `names` in its
     /// own `node_modules`.
     fn uses(&self, package: &Path, names: &Names, levels: &[Level<'_>]) -> BTreeSet<PathBuf> {
-        let declared = declared(&self.tree.join(package), &DEVELOPED).into_iter();
-        let others = declared.filter(|name| !names.all.contains_key(name));
-        let others = others.filter_map(|name| above(levels, package, &name));
-        names.all.values().chain(others).cloned().collect()
+        let manifest = manifest(&self.tree.join(package));
+        let mut declared = declared(&manifest, &INSTALLED);
+        let mut developed = self::declared(&manifest, &["devDependencies"]);
+        // Published, it has whatever it imports installed with it. What only
+        // its own tests need is no part of the project's.
+        if self.is_ours(package) || !is_published(&manifest) {
+            declared.append(&mut developed);
+        }
+        let here = names.all.iter();
+        let here = here.filter(|(name, _)| declared.contains(*name) || !developed.contains(*name));
+        let others = declared.iter();
+        let others = others.filter(|name| !names.all.contains_key(*name));
+        let others = others.filter_map(|name| above(levels, package, name));
+        here.map(|(_, package)| package)
+            .chain(others)
+            .cloned()
+            .collect()
     }
 
-    /// Adds the packages of the repository that the project uses, by itself or
-    /// through another. The rest of those that use the project are no part of
-    /// its tests.
-    fn add_beside(&self, levels: &[Level<'_>], users: &mut Users) {
-        let (project, around) = levels.split_first().expect("the project is one");
-        if around.is_empty() {
+    /// What the directories around the project declare: every package in them
+    /// finds it by its name.
+    fn shared(&self, levels: &[Level<'_>]) -> BTreeMap<PathBuf, PathBuf> {
+        let mut shared = BTreeMap::new();
+        for level in levels.iter().skip(1) {
+            let manifest = manifest(&self.tree.join(level.directory));
+            for name in declared(&manifest, &DEVELOPED) {
+                if let Some(package) = level.names.all.get(&name) {
+                    shared.entry(name).or_insert_with(|| package.clone());
+                }
+            }
+        }
+        shared
+    }
+
+    /// Which of `shared` the project's code names, or `command` does. Each has
+    /// the project itself among what it uses.
+    fn named(&self, shared: BTreeMap<PathBuf, PathBuf>, command: &[String]) -> Vec<PathBuf> {
+        if shared.is_empty() {
+            return Vec::new();
+        }
+        let names = shared.keys().map(|name| name.as_os_str());
+        let names = names.map(OsStr::as_encoded_bytes).collect::<Vec<_>>();
+        let named_in = |text: &[u8]| {
+            let is_in = |name: &&[u8]| memchr::memmem::find(text, name).is_some();
+            names.iter().map(is_in).collect::<Vec<_>>()
+        };
+        let mut named = parallel_map(&code_in(&self.root()), |file| {
+            // fault-site: dependents.named
+            named_in(&fs::read(file).unwrap_or_default())
+        });
+        named.push(named_in(command.join(" ").as_bytes()));
+        let packages = shared.values().enumerate();
+        let packages = packages.filter(|(at, _)| named.iter().any(|text| text[*at]));
+        packages.map(|(_, package)| package.clone()).collect()
+    }
+
+    /// Adds the packages of the repository among `next`, what the project
+    /// uses, and those that they use. The rest of those that use the project
+    /// are no part of its tests.
+    fn add_beside(&self, levels: &[Level<'_>], mut next: BTreeSet<PathBuf>, users: &mut Users) {
+        if levels.len() == 1 {
             return;
         }
-        let mut next = self.uses(&self.project, &project.names, levels);
-        // Every package finds what the ones it is in use.
-        for level in around {
-            let shared = declared(&self.tree.join(level.directory), &DEVELOPED);
-            let shared = shared.iter().filter_map(|name| level.names.all.get(name));
-            next.extend(shared.cloned());
-        }
-        next.extend(users.values().flatten().cloned());
+        let mut seen = BTreeSet::new();
         while let Some(package) = next.pop_first() {
+            if !seen.insert(package.clone()) {
+                continue;
+            }
+            if let Some(uses) = users.get(&package) {
+                next.extend(uses.iter().cloned());
+                continue;
+            }
             // What the project is in is never whole.
-            let beside = is_own(&package) && !self.project.starts_with(&package);
-            if !beside || users.contains_key(&package) {
+            if !is_own(&package) || self.project.starts_with(&package) {
                 continue;
             }
             let names = self.names(&package);
-            let mut within = self.side_by_side(&package, &names, levels);
+            users.extend(self.side_by_side(&package, &names, levels));
             // Installed for it alone, it has a store of its own.
             for store in STORES.map(|store| package.join(MODULES).join(store)) {
                 if may_use_own(&self.tree.join(&store)) {
-                    within.extend(self.stored(&store));
+                    users.extend(self.stored(&store));
                 }
             }
-            next.extend(within.values().flatten().cloned());
-            users.extend(within);
             let uses = self.uses(&package, &names, levels);
             next.extend(uses.iter().cloned());
-            users.insert(package, uses);
+            if !self.is_ours(&package) {
+                users.insert(package, uses);
+            }
         }
     }
 
@@ -617,9 +677,46 @@ fn strings<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
     }
 }
 
-/// The names in the manifest of the package at `path` of each of `kinds`.
-fn declared(path: &Path, kinds: &[&str]) -> BTreeSet<PathBuf> {
-    let manifest = manifest(path);
+/// Whether the package with `manifest` is one that others install.
+fn is_published(manifest: &Value) -> bool {
+    let version = manifest.get("version").and_then(Value::as_str);
+    manifest.get("private") != Some(&Value::Bool(true))
+        && version.is_some_and(|version| version != "0.0.0")
+}
+
+/// The files with code in the project at `root`, and those that say how it
+/// runs.
+fn code_in(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut directories = vec![PathBuf::new()];
+    while let Some(directory) = directories.pop() {
+        // fault-site: dependents.code-in
+        let entries = fs::read_dir(root.join(&directory)).into_iter().flatten();
+        for entry in entries.flatten() {
+            let path = directory.join(entry.file_name());
+            if is_left_out(&path) {
+                continue;
+            }
+            match fs::file_type(&entry) {
+                Ok(kind) if kind.is_dir() => directories.push(path),
+                Ok(kind) if kind.is_file() && has_code(&path) => found.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Whether the file at `path` is code, or one that tells a tool what to do.
+fn has_code(path: &Path) -> bool {
+    let Some(ending) = path.extension().and_then(OsStr::to_str) else {
+        return true;
+    };
+    source_file(path) || matches!(ending, "astro" | "json" | "svelte" | "vue" | "yaml" | "yml")
+}
+
+/// The names in `manifest` of each of `kinds`.
+fn declared(manifest: &Value, kinds: &[&str]) -> BTreeSet<PathBuf> {
     let names = kinds
         .iter()
         .filter_map(|kind| manifest.get(kind)?.as_object());
@@ -635,12 +732,23 @@ fn needs(path: &Path, nearer: &mut Vec<BTreeSet<PathBuf>>, needed: &mut BTreeSet
     let within = listed(&modules);
     let links = within.links.into_iter().map(|(name, _)| name);
     nearer.push(within.packages.iter().cloned().chain(links).collect());
-    let names = declared(path, &INSTALLED).into_iter();
+    let names = declared(&manifest(path), &INSTALLED).into_iter();
     needed.extend(names.filter(|name| !nearer.iter().any(|within| within.contains(name))));
     for package in within.packages {
         needs(&modules.join(package), nearer, needed);
     }
     nearer.pop();
+}
+
+/// The packages `next`, and all they use.
+fn reached(mut next: BTreeSet<PathBuf>, users: &Users) -> BTreeSet<PathBuf> {
+    let mut reached = BTreeSet::new();
+    while let Some(package) = next.pop_first() {
+        if reached.insert(package.clone()) {
+            next.extend(users.get(&package).into_iter().flatten().cloned());
+        }
+    }
+    reached
 }
 
 /// The packages that use one of `used`, or one that does.
@@ -992,6 +1100,95 @@ mod tests {
                 "packages/helper/node_modules/.pnpm/third@1"
             ])
         );
+    }
+
+    /// A library has many users in its repository. Its copy has those that its
+    /// tests can load.
+    #[test]
+    fn a_package_that_the_project_does_not_use_is_not_copied_with_it() {
+        let uses = r#""dependencies": {"own": "*"}"#;
+        let develops = r#""devDependencies": {"own": "*"}"#;
+        let mut files = vec![
+            (
+                "package.json".into(),
+                r#"{"devDependencies": {"setup": "*", "register": "*", "lint-own": "*", "gone": "*"}}"#
+                    .into(),
+            ),
+            (
+                "packages/own/package.json".into(),
+                r#"{"version": "1.0.0", "devDependencies": {"published": "*", "private": "*", "early": "*"}}"#
+                    .into(),
+            ),
+            ("node_modules/third/package.json".into(), format!("{{{uses}}}")),
+            // What is installed, what is built and what holds no code is not
+            // looked at.
+            ("packages/own/node_modules/x/x.js".into(), "'lint-own'".into()),
+            ("packages/own/dist/x.js".into(), "'lint-own'".into()),
+            ("packages/own/notes.txt".into(), "lint-own".into()),
+        ];
+        let own = || "../../own".to_owned();
+        let mut links = vec![
+            ("packages/published/node_modules/own".to_owned(), own()),
+            ("packages/private/node_modules/own".to_owned(), own()),
+        ];
+        for (name, manifest) in [
+            ("own", String::new()),
+            ("unused", uses.into()),
+            // What only its own tests use is no part of it, once it is
+            // installed.
+            ("published", format!(r#""version": "1.0.0", {develops}"#)),
+            (
+                "private",
+                format!(r#""version": "1.0.0", "private": true, {develops}"#),
+            ),
+            ("early", format!(r#""version": "0.0.0", {develops}"#)),
+            // Any package finds these by their names.
+            ("setup", uses.into()),
+            ("register", uses.into()),
+            ("lint-own", uses.into()),
+        ] {
+            links.push((
+                format!("node_modules/{name}"),
+                format!("../packages/{name}"),
+            ));
+            if name != "own" {
+                files.push((
+                    format!("packages/{name}/package.json"),
+                    format!("{{{manifest}}}"),
+                ));
+            }
+        }
+        let files = files
+            .iter()
+            .map(|(file, text): &(String, String)| (file.as_str(), text.as_str()));
+        let links = links.iter().map(|(link, to)| (link.as_str(), to.as_str()));
+        let tree = tree(&files.collect::<Vec<_>>(), &links.collect::<Vec<_>>());
+        let found = |command: &[&str]| of(&tree, "packages/own", command).packages;
+        let used = ["packages/early", "packages/private"];
+        assert_eq!(found(&VITEST), paths(&used));
+        let named = ["npx", "mocha", "-r", "register/node"];
+        let with = |name| paths(&[used[0], used[1], name]);
+        assert_eq!(found(&named), with("packages/register"));
+        for (file, text) in [
+            ("test/deep/a.test.ts", "import 'setup';"),
+            ("App.vue", "<script>import 'setup'</script>"),
+            (".mocharc.yml", "require: setup/node"),
+            (".babelrc", r#"{"presets": ["setup"]}"#),
+        ] {
+            let file = format!("packages/own/{file}");
+            write(&tree, &[(&file, text)]);
+            assert_eq!(found(&VITEST), with("packages/setup"), "{file}");
+            // What cannot be read names nothing: one of the two files, or the
+            // directory they are in.
+            let misses = |fault: &str| {
+                let found = crate::fault::during(fault, || found(&VITEST));
+                usize::from(found == paths(&used))
+            };
+            let read = [1, 2].map(|at| misses(&format!("fs.read#dependents.named@{at}")));
+            assert_eq!(read.iter().sum::<usize>(), 1, "{file}");
+            assert_eq!(misses("fs.read_dir#dependents.code-in"), 1, "{file}");
+            std::fs::remove_file(tree.join(file)).unwrap();
+        }
     }
 
     /// The project alone, with a link to itself, a manifest with `fields`, and
