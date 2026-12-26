@@ -2,6 +2,22 @@
  "baselines": [],
  "prototypes": [
   {
+   "project": "guardclauses",
+   "steps": "coverage mutate"
+  },
+  {
+   "project": "fluentvalidation",
+   "steps": "coverage mutate"
+  },
+  {
+   "project": "serilog",
+   "steps": "coverage mutate"
+  },
+  {
+   "project": "mediatr",
+   "steps": "coverage mutate"
+  },
+  {
    "project": "polly",
    "steps": "coverage mutate"
   }

@@ -149,6 +149,9 @@ class Prototype:
         listed.write_text("\n".join(map_["files"]))
         self.run("rust-parse", f"{crate}/target/release/csharp-parse < {listed}")
         print((self.logs / "rust-parse.log").read_text(), flush=True)
+        # The Roslyn helper doing the same work ten times over in one process: a helper that stays running.
+        self.run("helper-repeat", f"SUPERCOV_REPEAT=10 dotnet exec {self.tools}/helper/supercov-csharp.dll coverage {self.source} {self.tools}/Supercov.Runtime.dll {self.out}/repeat")
+        print((self.logs / "helper-repeat.log").read_text(), flush=True)
         # The same compile through the SDK's compiler: on its own, and through the build server once it is warm.
         directory = Path(self.source + ".target").read_text().splitlines()[1]
         arguments = [a for a in Path(self.source + ".rsp").read_text().splitlines() if a and not re.match(r"[-/](out|refout|pdb|generatedfilesout|noconfig|errorlog)", a)]
@@ -228,6 +231,7 @@ class Prototype:
             else:
                 results[k] = {"status": "NoCoverage"}
         waiting = jobs.qsize()
+        killers = defaultdict(list)
         started = time.monotonic()
 
         def work():
@@ -237,9 +241,15 @@ class Prototype:
                     k = jobs.get_nowait()
                 except queue.Empty:
                     break
-                chosen = sorted(reach[k], key=lambda i: seconds[i])
-                ask = {"do": "run", "mutant": k, "cases": chosen, "turns": 100 * max(turns[i] for i in chosen) + 1_000_000, "confirm": confirm, "known": known}
-                limit = 3 * sum(seconds[i] for i in chosen) + 10
+                # Tests that killed a mutant nearby come first, then the quickest.
+                file, line = mutants[k][1:3]
+                with lock:
+                    near = [i for _, i in sorted((abs(at - line), i) for at, i in killers[file])][:12]
+                first = [i for i in dict.fromkeys(near) if i in reach[k]][:3]
+                chosen = first + sorted(reach[k] - set(first), key=lambda i: seconds[i])
+                ask = {"do": "run", "mutant": k, "cases": chosen, "turns": 100 * max(turns[i] for i in chosen) + 1_000_000, "confirm": confirm, "known": known,
+                       "fresh": bool(mutants[k][9]) or k in outside or os.environ.get("SUPERCOV_WARM") == "0"}
+                limit = 6 * sum(seconds[i] for i in chosen) + 15
                 for attempt in range(4):
                     if process is None:
                         process = self.worker()
@@ -259,6 +269,9 @@ class Prototype:
                 answer["candidates"] = len(chosen)
                 with lock:
                     results[k] = answer
+                    if answer.get("killer") and answer["status"] == "Killed":
+                        owner = by_name.get(tuple(answer["killer"].split("|", 2))) or by_method.get(tuple(answer["killer"].split("|", 2)[:2]), [])
+                        killers[file].extend((line, i) for i in owner[:1])
             if process is not None:
                 process.stop()
 
@@ -276,7 +289,11 @@ class Prototype:
                 print("  ", k, mutants[k][6:8], r["status"], (r.get("error") or r.get("stderr") or "")[:600], flush=True)
         ran = [r for r in results.values() if "seconds" in r]
         if ran:
-            print("per mutant: load", round(sum(r["loaded"] for r in ran) / len(ran), 3), "tests", round(sum(r["seconds"] - r["loaded"] for r in ran) / len(ran), 3), "confirm", round(sum(r["total"] - r["seconds"] for r in ran) / len(ran), 3), flush=True)
+            for where in ("warm", "fresh"):
+                for status in ("Killed", "Survived", "Timeout"):
+                    group = [r for r in ran if r["where"] == where and r["status"] == status]
+                    if group:
+                        print(f"  {status} in a {where} copy: {len(group)}, {sum(r['total'] for r in group) / len(group):.3f} s each, {sum(r['ran'] for r in group) / len(group):.0f} tests of {sum(r['candidates'] for r in group) / len(group):.0f}", flush=True)
         (self.out / f"verdicts-{label}.json").write_text(json.dumps({"map": self.map, "results": results, "counts": counts, "cases": len(cases), "names": [c[1:] for c in cases], "seconds": seconds}))
         return results
 

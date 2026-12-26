@@ -130,19 +130,19 @@ static class Program
         Answer(new { listed, seconds = clock.Elapsed.TotalSeconds, cases = cases.Length, rows, failures });
     }
 
-    static void Try(JsonElement r, string[][] cases)
+    /// <summary>A copy used for one mutant after another. It is fast, because its code is compiled already, and only its confirmed kills count.</summary>
+    static Copy? warm;
+
+    sealed record Outcome(int Ran, string[]? Killer, string? Error, bool Spent);
+
+    static Outcome Attempt(Copy copy, int mutant, long turns, string[][] chosen, HashSet<string> flaky)
     {
-        var clock = Stopwatch.StartNew();
-        var mutant = r.GetProperty("mutant").GetInt32();
-        var chosen = r.GetProperty("cases").EnumerateArray().Select(c => cases[c.GetInt32()]).ToArray();
-        var turns = r.GetProperty("turns").GetInt64();
-        var flaky = r.TryGetProperty("known", out var known) ? known.EnumerateArray().Select(k => k.GetString()!).ToHashSet() : [];
-        var confirm = r.GetProperty("confirm").GetBoolean();
-        var copy = new Copy { Active = mutant, Limit = turns };
-        var loaded = clock.Elapsed.TotalSeconds;
         var ran = 0;
         string[]? killer = null;
         string? error = null;
+        copy.Stopped = false;
+        copy.Limit = turns;
+        copy.Active = mutant;
         try
         {
             copy.Run([.. chosen.Select(c => c[0])], false, t =>
@@ -154,22 +154,56 @@ static class Program
             });
         }
         catch (Exception e) { error = e.ToString(); }
-        var spent = copy.Stopped;
-        var first = clock.Elapsed.TotalSeconds;
-        // A kill counts only if the same test passes without the mutant, here or in a fresh copy.
-        string? confirmed = null;
-        if (confirm && killer != null && !spent)
+        copy.Active = 0;
+        return new(ran, killer, error, copy.Stopped);
+    }
+
+    static void Try(JsonElement r, string[][] cases)
+    {
+        var clock = Stopwatch.StartNew();
+        var mutant = r.GetProperty("mutant").GetInt32();
+        var chosen = r.GetProperty("cases").EnumerateArray().Select(c => cases[c.GetInt32()]).ToArray();
+        var turns = r.GetProperty("turns").GetInt64();
+        var flaky = r.TryGetProperty("known", out var known) ? known.EnumerateArray().Select(k => k.GetString()!).ToHashSet() : [];
+        var confirm = r.GetProperty("confirm").GetBoolean();
+
+        // The killer's own cases, to run again without the mutant.
+        string[] Again(string[] killer)
         {
             var same = chosen.Where(c => c[1] == killer[0] && c[2] == killer[1]).ToArray();
             var named = same.Where(c => c[3] == killer[2]).ToArray();
-            string[] again = [.. (named.Length > 0 ? named : same).Select(c => c[0])];
-            confirmed = Passes(copy, again, killer) ? "here" : Passes(new Copy(), again, killer) ? "fresh" : "no";
+            return [.. (named.Length > 0 ? named : same).Select(c => c[0])];
         }
-        Answer(new
+
+        void Reply(Outcome x, string? confirmed, double decided, string where) => Answer(new
         {
-            mutant, ran, killer = killer == null ? null : string.Join("|", killer.Take(3)), why = killer?[4], spent, error, confirmed,
-            loaded = Math.Round(loaded, 4), seconds = Math.Round(first, 4), total = Math.Round(clock.Elapsed.TotalSeconds, 4), memory = Environment.WorkingSet,
+            mutant, ran = x.Ran, killer = x.Killer == null ? null : string.Join("|", x.Killer.Take(3)), why = x.Killer?[4], spent = x.Spent, error = x.Error, confirmed, where,
+            seconds = Math.Round(decided, 4), total = Math.Round(clock.Elapsed.TotalSeconds, 4), memory = Environment.WorkingSet,
         });
+
+        if (!r.GetProperty("fresh").GetBoolean())
+        {
+            warm ??= new Copy();
+            var quick = Attempt(warm, mutant, turns, chosen, flaky);
+            var first = clock.Elapsed.TotalSeconds;
+            if (quick.Spent || quick.Error == null && quick.Killer != null && Passes(warm, Again(quick.Killer), quick.Killer))
+            {
+                if (quick.Spent) warm = null;
+                Reply(quick, quick.Spent ? null : "here", first, "warm");
+                return;
+            }
+            // Something the mutant or an earlier one left behind: start over.
+            if (quick.Error != null || quick.Killer != null) warm = null;
+        }
+
+        // A survivor is one only if it survives with nothing set up beforehand.
+        var copy = new Copy();
+        var o = Attempt(copy, mutant, turns, chosen, flaky);
+        var took = clock.Elapsed.TotalSeconds;
+        string? sure = null;
+        if (confirm && o.Killer != null && !o.Spent)
+            sure = Passes(copy, Again(o.Killer), o.Killer) ? "here" : Passes(new Copy(), Again(o.Killer), o.Killer) ? "fresh" : "no";
+        Reply(o, sure, took, "fresh");
     }
 
     static bool Passes(Copy copy, string[] cases, string[] killer)

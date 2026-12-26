@@ -257,6 +257,8 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, int file, Map map) :
     {
         var type = Model.GetTypeInfo(value).Type;
         if (type == null || TypeName(type) == null || type.TypeKind == TypeKind.Dynamic || value is ThisExpressionSyntax or BaseExpressionSyntax) return null;
+        // The second link of `a?.b?.c` starts with a dot: it is no expression of its own.
+        if (value.GetFirstToken().Parent is MemberBindingExpressionSyntax or BracketedArgumentListSyntax { Parent: ElementBindingExpressionSyntax }) { map.Count("null checks inside a chain, not measured"); return null; }
         // N marks the first number for null and the second otherwise.
         var group = map.Pair(file, whole, "null");
         var second = group + 1;

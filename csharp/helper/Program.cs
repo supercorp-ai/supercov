@@ -17,6 +17,7 @@ namespace Supercov.Helper;
 static class Program
 {
     static readonly Stopwatch Clock = Stopwatch.StartNew();
+    static double started;
     static readonly List<(string, double)> Phases = [];
     static double last;
     static CSharpParseOptions parse = null!;
@@ -33,7 +34,20 @@ static class Program
         last = now;
     }
 
+    /// <summary>SUPERCOV_REPEAT does the same work several times in one process: what it would cost in a helper that stays running.</summary>
     static int Main(string[] argv)
+    {
+        var code = Once(argv);
+        for (var i = 1; i < (int.TryParse(Environment.GetEnvironmentVariable("SUPERCOV_REPEAT"), out var n) ? n : 1); i++)
+        {
+            Phases.Clear(); Files.Clear(); Trees.Clear(); Rewritten.Clear();
+            started = last = Clock.Elapsed.TotalSeconds;
+            Once(argv);
+        }
+        return code;
+    }
+
+    static int Once(string[] argv)
     {
         var (mode, captured, runtime, output) = (argv[0], argv[1], argv[2], argv[3]);
         var first = argv.Length > 4 ? int.Parse(argv[4]) : 1;
@@ -78,7 +92,7 @@ static class Program
         var (result, map) = mode == "coverage" ? Cover(own, first) : Switch(own, first);
         var left = result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Take(20).Select(d => d.ToString()).ToArray();
         foreach (var d in left) Console.Error.WriteLine(d);
-        Phases.Add(("total", Math.Round(Clock.Elapsed.TotalSeconds, 3)));
+        Phases.Add(("total", Math.Round(Clock.Elapsed.TotalSeconds - started, 3)));
         File.WriteAllText(Path.Combine(output, "map.json"), JsonSerializer.Serialize(new { assembly = name, target, ok = result.Success, errors = left, phases = Phases.ToDictionary(p => p.Item1, p => p.Item2), files = Files, map }));
         Console.WriteLine($"{mode} {name}: {(result.Success ? "ok" : "FAILED")} {string.Join(", ", Phases.Select(p => $"{p.Item1} {p.Item2:0.00}"))}");
         return result.Success ? 0 : 1;

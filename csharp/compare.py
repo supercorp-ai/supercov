@@ -21,9 +21,22 @@ def coverage(out, coverlet, repo):
 
     # Our lines: every line of a statement's own text (its head, for a compound statement).
     lines = defaultdict(lambda: defaultdict(list))
+    bodies = defaultdict(list)
+    for _, file, _, body, _ in m["functions"]:
+        bodies[file].append(body)
+    # So does the line of a switch expression's case: it runs only when that case is chosen.
+    cases = defaultdict(lambda: defaultdict(list))
+    for id_, file, at, kind, group in m["arms"]:
+        if kind == "case":
+            cases[file][at[0]].append(id_)
     for id_, file, head, _, kind in m["statements"]:
+        # The lines of a function written inside a statement belong to that function.
+        inner = [b for b in bodies[file] if (b[0], b[1]) > (head[0], head[1]) and (b[2], b[3]) <= (head[2], head[3]) and b[2] > b[0]]
         for line in range(head[0], head[2] + 1):
-            lines[files[file]][line].append((hits.get(id_, 0) > 0, kind))
+            if line > head[0] and cases[file][line]:
+                lines[files[file]][line].append((any(hits.get(i) for i in cases[file][line]), "case"))
+            elif not any(max(b[0], head[0] + 1) <= line <= b[2] and (line != b[2] or b[2] != head[2]) for b in inner):
+                lines[files[file]][line].append((hits.get(id_, 0) > 0, kind))
     branches = defaultdict(lambda: defaultdict(list))
     for id_, file, at, kind, group in m["arms"]:
         branches[files[file]][at[0]].append((kind, hits.get(id_, 0) > 0))
