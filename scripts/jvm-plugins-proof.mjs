@@ -17,7 +17,7 @@
 // in packaging/jvm/maven-plugin.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, delimiter, resolve } from "node:path";
@@ -234,6 +234,9 @@ async function prove(name, project, downloads) {
   assert.deepEqual(ranVerdicts, expectedVerdicts);
   assert(expected.tests > 0 && Object.keys(expectedVerdicts).length > 0, "nothing was compared");
   for (const line of reports.flatMap(lines)) assert(printed.includes(`${line}\n`), `the plugin did not print: ${line}`);
+  // Clones that differ are kept to look into. Windows removes nothing that a
+  // Gradle daemon has open.
+  if (!windows) rmSync(work, { recursive: true });
   const { coverage } = expected;
   return [name, project.about, expected.tests, share(coverage.lines), share(coverage.branches), `${coverage.coveredConditions}/${coverage.conditions}`,
     expected.changes.reduce((sum, gap) => sum + gap.counts.uncoveredLines, 0), count(Object.values(expectedVerdicts))];
