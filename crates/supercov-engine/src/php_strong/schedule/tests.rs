@@ -470,3 +470,83 @@ fn a_process_that_is_lost() {
     let order = nothing("its tests pass only in the order of the whole suite");
     assert_eq!(found[&0], order);
 }
+
+/// Two mutants whose lists do not pass wait for the same whole class. Where
+/// that no longer has a test of one of them, it says nothing of it, and what
+/// the suite has only with a mutant is no test of the list.
+#[test]
+fn mutants_that_wait_for_the_same_class() {
+    // 2 and 3 need 0, 3 fails in the whole class too, and 1 fails always.
+    let does = |run: Run| match run.test {
+        1 => Fails,
+        2 if !run.before.contains(&0) => Fails,
+        3 if run.before.len() != 1 => Fails,
+        _ => Passes,
+    };
+    let mutants = vec![
+        wanted(0, &[2, 3]),
+        wanted(1, &[2]),
+        wanted(2, &[3]),
+        wanted(3, &[0]),
+    ];
+    for workers in [1, 3] {
+        let mut suite = Suite::of(&[0, 0, 0, 0], mutants.clone(), workers, does);
+        let found = suite.run();
+        assert_eq!(found[&0], Finding::Survived);
+        assert_eq!(found[&1], Finding::Survived);
+        assert_eq!(found[&3], Finding::Survived);
+    }
+}
+
+/// A list that was settled in a fork, and whose tests do not pass where the
+/// command starts again, is settled there too.
+#[test]
+fn a_class_that_passes_only_in_a_fork() {
+    let does = |run: Run| match (run.test, run.cold) {
+        (1, false) if run.before.is_empty() => Fails,
+        (1, true) => Fails,
+        _ => Passes,
+    };
+    let mut mutant = wanted(0, &[1]);
+    mutant.before_tests = true;
+    let mut suite = Suite::of(&[0, 0, 1], vec![mutant, wanted(1, &[2])], 1, does);
+    let found = suite.run();
+    let order = nothing("its tests pass only in the order of the whole suite");
+    assert_eq!(found[&0], order);
+}
+
+/// A control that passes without having come to the test in question settles
+/// nothing.
+#[test]
+fn a_control_that_ends_early() {
+    let mut suite = Suite::of(&[0, 0], vec![wanted(0, &[1])], 1, |_| Passes);
+    suite.round.begun = true;
+    let list = suite.round.lists.of(vec![1]);
+    let trial = Trial {
+        wanted: 0,
+        list,
+        cold: false,
+        again: false,
+        tests: 0,
+        ms: 0,
+    };
+    let mut job = suite.round.mutated(list, None, false);
+    job.until = Some(1);
+    let doubt = Doubt {
+        trial,
+        finding: killed(1),
+    };
+    suite.round.doubts.insert(5, vec![doubt]);
+    let answer = Answer {
+        ran: Vec::new(),
+        ..suite.answer(&job, 1)
+    };
+    assert_eq!(suite.round.controlled(5, &job, &answer), []);
+    let answer = Answer {
+        ran: vec![Some(0), None, Some(1)],
+        needs: vec![Needs::default(); 3],
+        ..suite.answer(&job, 1)
+    };
+    let whole = suite.round.lists.of(vec![0, 1]);
+    assert_eq!(suite.round.settled(whole, &job, &answer), []);
+}

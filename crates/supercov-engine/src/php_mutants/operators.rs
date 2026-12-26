@@ -75,13 +75,15 @@ fn joined<'b, 'arena>(
 fn chain<'b, 'arena>(root: &'b Binary<'arena>, and: Option<bool>) -> Vec<&'b Expression<'arena>> {
     let mut found = Vec::new();
     let mut open = vec![root.rhs, root.lhs];
-    while let Some(expression) = open.pop() {
+    loop {
+        let Some(expression) = open.pop() else {
+            return found;
+        };
         match joined(expression, and) {
             Some(binary) => open.extend([binary.rhs, binary.lhs]),
             None => found.push(expression),
         }
     }
-    found
 }
 
 /// What is tested in `$x instanceof C`: the variable, and the class.
@@ -339,21 +341,22 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
         {
             let mut text = Text::new();
             let mut from = start;
-            for operand in &operands {
+            operands.iter().for_each(|operand| {
                 let (at, to) = range(*operand);
                 text.extend_from_slice(&self.source[from..at]);
                 text.extend(self.turned(operand, strong + 1));
                 from = to;
-            }
+            });
             text.extend_from_slice(&self.source[from..end]);
             self.instead(all, (start, end), &text, strong);
         }
-        for operand in operands {
-            if is_single_operand(unparenthesized(operand)) {
+        operands
+            .into_iter()
+            .filter(|operand| is_single_operand(unparenthesized(operand)))
+            .for_each(|operand| {
                 let text = [b"!", self.source_of(operand)].concat();
                 self.found_at(single, range(operand), text);
-            }
-        }
+            });
     }
 
     /// Whether turning an operand of a chain around changes more than what a
@@ -432,10 +435,12 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
         };
         let last = rest.len() - 1;
         let mut text = self.piece(first, tight::COALESCE + 1);
-        for (index, expression) in rest.into_iter().enumerate() {
-            text.extend_from_slice(b" ?? ");
-            text.extend(self.piece(expression, tight::COALESCE + u8::from(index < last)));
-        }
+        rest.into_iter()
+            .enumerate()
+            .for_each(|(index, expression)| {
+                text.extend_from_slice(b" ?? ");
+                text.extend(self.piece(expression, tight::COALESCE + u8::from(index < last)));
+            });
         self.instead("Coalesce", range(binary), &text, tight::COALESCE);
     }
 

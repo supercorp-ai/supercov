@@ -433,14 +433,14 @@ impl Round {
     fn together(&self, tests: Vec<usize>) -> Vec<usize> {
         let mut classes = Vec::<(u32, Vec<usize>)>::new();
         let mut places = HashMap::new();
-        for test in tests {
+        tests.into_iter().for_each(|test| {
             let class = self.tests[test].class;
             let place = *places.entry(class).or_insert(classes.len());
             if place == classes.len() {
                 classes.push((class, Vec::new()));
             }
             classes[place].1.push(test);
-        }
+        });
         classes.into_iter().flat_map(|(_, tests)| tests).collect()
     }
 
@@ -579,12 +579,12 @@ impl Round {
             self.strict = false;
             let classes = wrong.iter().map(|test| self.tests[*test].class);
             let classes = classes.collect::<BTreeSet<_>>();
-            for class in classes {
+            classes.into_iter().for_each(|class| {
                 // With the tests no mutant asks for: one may need another.
                 let all = 0..self.tests.len();
                 let of_class = all.filter(|test| self.tests[*test].class == class);
                 self.share(of_class.collect(), Stage::Class, false);
-            }
+            });
         }
     }
 
@@ -652,11 +652,10 @@ impl Round {
                 .map(|doubt| self.found(&doubt.trial, doubt.finding))
                 .collect();
         }
-        let mut found = Vec::new();
-        for Doubt { trial, .. } in doubts {
-            found.extend(self.with_whole_classes(trial));
-        }
-        found
+        let doubts = doubts.into_iter();
+        doubts
+            .filter_map(|doubt| self.with_whole_classes(doubt.trial))
+            .collect()
     }
 
     /// Has a mutant whose tests do not pass in this order run them as the
@@ -715,11 +714,11 @@ impl Round {
     fn settled(&mut self, list: ListId, job: &Job, answer: &Answer) -> Vec<Found> {
         let waiting = self.lists.all[list].settling.take();
         let waiting = waiting.expect("a list is settled for somebody");
-        for (test, needs) in answer.ran.iter().zip(&answer.needs) {
-            if let Some(test) = test {
-                self.needs.entry(*test).or_insert(*needs);
-            }
-        }
+        let ran = answer.ran.iter().zip(&answer.needs);
+        ran.filter_map(|(test, needs)| test.map(|test| (test, *needs)))
+            .for_each(|(test, needs)| {
+                self.needs.entry(test).or_insert(needs);
+            });
         let mut left = self.lists.tests(list).to_vec();
         let wrong = match answer.outcome {
             Outcome::Passed => answer.failed.clone(),
@@ -729,9 +728,8 @@ impl Round {
             self.passing.extend(trail(job.cold, &answer.ran));
             // The command would fail for what is no failure of a test's.
             self.strict &= answer.strict;
-            for trial in waiting {
-                self.queue_trial(trial, true);
-            }
+            let waiting = waiting.into_iter();
+            waiting.for_each(|trial| self.queue_trial(trial, true));
             return Vec::new();
         }
         left.retain(|test| !wrong.contains(test));
@@ -740,14 +738,15 @@ impl Round {
         let nothing = wrong.is_empty() || self.lists.tests(next).is_empty();
         self.lists.all[next].rounds = self.lists.all[next].rounds.max(rounds);
         self.lists.all[next].hopeless |= nothing;
-        let mut found = Vec::new();
-        for trial in waiting {
-            found.extend(self.settle(Trial {
-                list: next,
-                ..trial
-            }));
-        }
-        found
+        let waiting = waiting.into_iter();
+        waiting
+            .filter_map(|trial| {
+                self.settle(Trial {
+                    list: next,
+                    ..trial
+                })
+            })
+            .collect()
     }
 }
 

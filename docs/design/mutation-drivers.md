@@ -362,6 +362,16 @@ time limit. Not yet: wasm in Vitest Browser Mode's pages, which no run
 measures yet, so none of its mutants are planned; and a mutant a switch
 cannot hold is not built on its own.
 
+## PHP
+
+| Contract | PHP |
+| --- | --- |
+| enumerator | `php_mutants/` (Infection 0.35.16's default profile; `docs/design/php-mutation.md`), compared one by one by `scripts/infection-parity.php` |
+| schemata | `php_mutants/schemata.rs`; a mutant no switch can hold has a file of its own in the original's place |
+| runtime switch | `runtime/php/supercov_strong.php` (`PHPUnit_Supercov::$m`) |
+| driver | `php_strong/`: the command runs once in each copy of the project; where PHPUnit would begin, `supercov_strong.php` takes jobs from a connection, a fork each, or a new process where PHP cannot fork |
+| value probes | none: every test that reaches a mutant is a candidate |
+
 ## Python
 
 | Contract | Python |

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,6 +32,9 @@ use crate::workspace::canonicalize_simplified;
 /// The turns of loops a test may take beyond 20 times what it takes without
 /// a mutant.
 const TURNS: u64 = 1_000_000;
+
+/// How much longer than a job may take its process is waited for.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
 struct Plan {
@@ -86,6 +89,7 @@ struct Pass<'p> {
     files: PhpFiles,
     durations: HashMap<String, f64>,
     limits: Limits,
+    patience: Duration,
     mutated: Vec<Mutated>,
     mutants: Vec<Mutant>,
     /// What the suites so far say of each.
@@ -122,6 +126,22 @@ fn jobs(variable: impl Fn(&str) -> Option<String>) -> usize {
 
 /// Runs the plan's PHP mutants, and writes a verdict for each beside it.
 pub fn run_strong_php(request: &StrongPass, diagnostics: &mut dyn Write) -> Result<i32, String> {
+    let workers = jobs(|name| std::env::var(name).ok());
+    let turns = std::env::var(MUTANT_HIT_LIMIT).ok();
+    let limits = Limits {
+        workers,
+        turns: turns.and_then(|turns| turns.parse().ok()).unwrap_or(TURNS),
+        seconds: 600,
+    };
+    run_within(request, limits, PATIENCE, diagnostics)
+}
+
+fn run_within(
+    request: &StrongPass,
+    mut limits: Limits,
+    patience: Duration,
+    diagnostics: &mut dyn Write,
+) -> Result<i32, String> {
     let started = Instant::now();
     if request.command.is_empty() {
         return Err("test command must not be empty".into());
@@ -142,19 +162,14 @@ pub fn run_strong_php(request: &StrongPass, diagnostics: &mut dyn Write) -> Resu
     // fault-site: php-strong.root
     let root = canonicalize_simplified(asked).map_err(failed(asked))?;
     let files = crate::php_run::files_of_a_pass(&root, &request.command)?;
-    let jobs = jobs(|name| std::env::var(name).ok());
     let planned = plan.tests.iter().filter_map(|test| test.duration_ms);
-    let seconds = planned.sum::<f64>() / 1000.0;
-    let turns = std::env::var(MUTANT_HIT_LIMIT).ok();
+    limits.seconds += (planned.sum::<f64>() / 50.0) as u64;
     let mut pass = Pass {
         request,
         files,
         durations: HashMap::new(),
-        limits: Limits {
-            workers: jobs,
-            turns: turns.and_then(|turns| turns.parse().ok()).unwrap_or(TURNS),
-            seconds: 600 + 20 * seconds as u64,
-        },
+        limits,
+        patience,
         mutated: Vec::new(),
         mutants: Vec::new(),
         judged: Mutex::default(),
@@ -199,8 +214,10 @@ impl Pass<'_> {
         let places = places.collect::<HashMap<_, _>>();
         for mutant in undecided {
             let there = places.get(mutant.file.as_str());
-            let there =
-                there.and_then(|(at, file)| Some((*at, file, file.numbers.get(&mutant.index)?)));
+            let there = there.and_then(|(at, file)| {
+                let number = file.numbers.get(&mutant.index);
+                number.map(|number| (*at, file, number))
+            });
             let Some((file, mutated, number)) = there else {
                 let why = "the file changed since the run: measure it again";
                 self.write(&mutant.id, "error", None, (0, 0), Some(why));

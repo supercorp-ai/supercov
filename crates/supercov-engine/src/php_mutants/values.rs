@@ -189,12 +189,12 @@ fn other_patterns(pattern: &[u8]) -> Vec<(&'static str, Text)> {
 /// A string as PHP code.
 pub(super) fn quoted(value: &[u8]) -> Text {
     let mut text = b"'".to_vec();
-    for &byte in value {
+    value.iter().for_each(|byte| {
         if matches!(byte, b'\'' | b'\\') {
             text.push(b'\\');
         }
-        text.push(byte);
-    }
+        text.push(*byte);
+    });
     text.push(b'\'');
     text
 }
@@ -408,16 +408,14 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
                 }
             }
             b"bcpowmod" => {
-                if let [base, exponent, ..] = arguments
-                    && let Some(modulus) = given(2)
-                {
+                if let [base, exponent, modulus, ..] = arguments {
                     let text = [
                         b"(string) (\\pow(",
                         self.source_of(base),
                         b", ",
                         self.source_of(exponent),
                         b") % ",
-                        &self.piece(modulus, tight::PRODUCT + 1),
+                        &self.piece(modulus.value(), tight::PRODUCT + 1),
                         b")",
                     ]
                     .concat();
@@ -593,11 +591,8 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
     /// apart, not of an array.
     fn is_taken_apart(&self) -> bool {
         let mut around = self.around.parents();
-        match around.next() {
-            Some(Node::List(_)) => true,
-            Some(array) => is_pattern(range(&array), around),
-            None => false,
-        }
+        let array = around.next().expect("an element is of an array");
+        matches!(array, Node::List(_)) || is_pattern(range(&array), around)
     }
 
     /// `...$x` in an array: its first value alone, and it itself as a value.
@@ -694,7 +689,7 @@ fn called_by(expression: &Expression) -> Option<Text> {
 /// The function that does for bytes what `mb_convert_case` does in a mode.
 fn case_of(mode: &Expression) -> Option<&'static str> {
     let mode = match unparenthesized(mode) {
-        Expression::Literal(Literal::Integer(integer)) => integer.value?,
+        Expression::Literal(Literal::Integer(integer)) => integer.value.unwrap_or(u64::MAX),
         Expression::ConstantAccess(constant) => {
             let written = constant.name.value();
             match written.strip_prefix(b"\\").unwrap_or(written) {

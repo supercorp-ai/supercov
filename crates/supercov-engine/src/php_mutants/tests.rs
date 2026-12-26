@@ -231,6 +231,126 @@ fn the_switched_files_of_named_projects() {
     }
 }
 
+/// The mutators' names for a statement in a function, by what each makes.
+fn of_statement(statement: &str) -> Vec<String> {
+    let source = format!("<?php function a($b) {{ {statement} }}");
+    let made = made(&source);
+    let made = made.iter().map(|made| {
+        let made = made.replacen("<?php function a($b) { ", "", 1);
+        made.strip_suffix(" }").unwrap_or(&made).to_owned()
+    });
+    made.collect()
+}
+
+/// What is made of each statement of `statements.txt`: how a mutant is written
+/// where the operators around it hold tighter or the words beside it would
+/// run into it, and which of a rule's cases it leaves out.
+#[test]
+fn what_is_made_of_a_statement() {
+    let expected = include_str!("../../test-assets/php-mutants/statements.txt");
+    let statements = expected.lines().filter(|line| !line.starts_with("    "));
+    let made = statements.map(|statement| {
+        let made = of_statement(statement).into_iter();
+        let made = made.map(|made| format!("    {made}\n"));
+        format!("{statement}\n{}", made.collect::<String>())
+    });
+    assert_eq!(made.collect::<String>(), expected);
+}
+
+/// What a project has beside its sources: Composer's maps say where a class
+/// is, and the class says who may call a method of what is below it.
+#[test]
+fn composer_s_maps_lead_to_the_classes_above() {
+    let project = tempfile::tempdir().unwrap();
+    let write = |file: &str, text: &str| {
+        let file = project.path().join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("composer.json", r#"{"config": {"vendor-dir": "libs"}}"#);
+    write(
+        "libs/composer/autoload_classmap.php",
+        "<?php $vendorDir = dirname(__DIR__); $baseDir = dirname($vendorDir);
+        return array('Mapped' => $vendorDir . '/mapped.php', 'Gone' => $baseDir . '/gone.php', 1 => 2, f() . 'a', $a . f());",
+    );
+    write(
+        "libs/composer/autoload_psr4.php",
+        "<?php return array('Lib\\\\' => array($vendorDir . '/lib/src', $baseDir . '/more'));",
+    );
+    write(
+        "libs/composer/autoload_namespaces.php",
+        "<?php return array('Old_' => array($vendorDir . '/old'), 'Older\\\\' => array($vendorDir . '/older'));",
+    );
+    let class = |name: &str, method: &str| {
+        format!("<?php {name} {{ abstract public function {method}(); }}")
+    };
+    write("libs/mapped.php", &class("abstract class Mapped", "mapped"));
+    write(
+        "libs/lib/src/Of/It.php",
+        &class("namespace Lib\\Of; interface It", "lib"),
+    );
+    write(
+        "more/More.php",
+        &class("namespace Lib; interface More", "more"),
+    );
+    write("libs/old/Old/One.php", &class("interface Old_One", "old"));
+    write(
+        "libs/older/Older/A/B_C.php",
+        "<?php // not the one: an underscore leads on",
+    );
+    write(
+        "libs/older/Older/A/B/C.php",
+        &class("namespace Older\\A; interface B_C", "older"),
+    );
+    // A file that another one loads, which no map leads to.
+    write("loaded.php", &class("namespace Its; interface Own", "own"));
+    write("other.php", "<?php // Of nobody's.");
+    write(
+        "src/a.php",
+        "<?php
+namespace App;
+use Lib\\{Of\\It, More, function f, const G};
+use Older\\A\\B_C as C;
+trait T { protected function theirs() {} private function none() {} abstract protected function __construct(); }
+class Above implements namespace\\Nobody\\Knows {}
+class A extends \\Mapped implements It, More, \\Old_One, C, \\Its\\Own {
+    use T { theirs as public ours; theirs as protected; T::theirs insteadof S; theirs as again; theirs as private own; }
+    use U;
+}
+final class B extends A {
+    public function mapped() {}
+    public function lib() {}
+    public function more() {}
+    public function old() {}
+    public function older() {}
+    public function own() {}
+    public function mine() {}
+    protected function mine_too() {}
+}
+",
+    );
+    let files = ["src/a.php".to_owned()];
+    let classes = Classes::of(project.path(), &files);
+    let above = |class: &str, method: &str| {
+        let above = classes.above(&[class.to_owned()], method);
+        above.map(|found| found.map(|found| format!("{found:?}")))
+    };
+    let (public, protected) = (Some("Public".to_owned()), Some("Protected".to_owned()));
+    assert_eq!(above("\\Gone", "a"), Err(()));
+    assert_eq!(above("App\\Above", "a"), Err(()));
+    assert_eq!(above("App\\A", "ours"), Err(()), "nobody has U");
+    assert_eq!(above("mapped", "mapped"), Ok(public.clone()));
+    assert_eq!(above("Lib\\of\\It", "lib"), Ok(public.clone()));
+    assert_eq!(above("Lib\\More", "more"), Ok(public.clone()));
+    assert_eq!(above("Old_One", "old"), Ok(public.clone()));
+    assert_eq!(above("Older\\A\\B_C", "older"), Ok(public.clone()));
+    assert_eq!(above("Its\\Own", "own"), Ok(public));
+    assert_eq!(above("App\\T", "theirs"), Ok(protected.clone()));
+    assert_eq!(above("App\\T", "__construct"), Ok(protected));
+    assert_eq!(above("App\\T", "none"), Ok(None));
+    assert!(classes.is_a_class("app\\b") && !classes.is_a_class("App\\T"));
+}
+
 /// `SUPERCOV_INFECTION_PARITY=<project>:<directory>=<list>[,...]`: writes the
 /// mutants of the PHP files in a project's directory, one to a line, for
 /// `scripts/infection-parity.php` to compare with Infection's own.
@@ -343,7 +463,7 @@ impl Shape<'_> {
     }
 
     fn read(&mut self, node: Node) {
-        use mago_syntax::ast::{IfBody, Statement};
+        use mago_syntax::ast::{Call, IfBody, Statement};
         match node {
             Node::Conditional(conditional) => {
                 if let Some(on) = self.is_on(conditional.condition) {
@@ -370,9 +490,14 @@ impl Shape<'_> {
                     return;
                 }
             }
-            Node::StaticMethodCall(call) if self.text(call).starts_with("\\PHPUnit_Super") => {
+            Node::Call(Call::StaticMethod(call))
+                if self.text(call).starts_with("\\PHPUnit_Super") =>
+            {
                 let arguments = call.argument_list.arguments.as_slice();
-                return self.read(Node::Expression(arguments[0].value()));
+                let Expression::Call(call) = arguments[0].value() else {
+                    panic!("only calls are given to it");
+                };
+                return self.read(Node::Call(call));
             }
             Node::Literal(Literal::String(string)) => {
                 self.written.push_str(&format!("{:?}", string.value));
@@ -455,13 +580,31 @@ fn check_switches(root: &Path, file: &str, classes: &Classes) -> (usize, usize) 
     (mutants.len(), mutants.len() - switched.numbers.len())
 }
 
+/// The places of an array too long to be written for each of its mutants.
+fn long(items: usize) -> String {
+    let items = (0..items).map(|item| format!("'a{item}' => $a->item{item}"));
+    let items = items.collect::<Vec<_>>().join(", ");
+    format!("<?php function a($a) {{ return [{items}]; }}")
+}
+
+/// Every mutant of what the two directories have, one for each construct the
+/// list has a rule for, the other for each place that a switch may not take.
 #[test]
 fn a_switch_does_what_its_mutant_would() {
     let (root, _) = fixture();
-    let files = php_files(&root, &root.join("src"));
-    let classes = Classes::of(&root, &files);
-    let own = crate::threads::parallel_map(&files, |file| check_switches(&root, file, &classes));
-    let own = own.into_iter();
-    let own = own.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
-    assert_eq!(own, (1815, 101));
+    let switches = root.with_file_name("switches");
+    let written = tempfile::tempdir().unwrap();
+    std::fs::write(written.path().join("long.php"), long(400)).unwrap();
+    for (root, expected) in [
+        (root.as_path(), (1819, 108)),
+        (switches.as_path(), (228, 24)),
+        (written.path(), (402, 401)),
+    ] {
+        let files = php_files(root, root);
+        let classes = Classes::of(root, &files);
+        let own = crate::threads::parallel_map(&files, |file| check_switches(root, file, &classes));
+        let own = own.into_iter();
+        let own = own.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+        assert_eq!(own, expected, "{}", root.display());
+    }
 }

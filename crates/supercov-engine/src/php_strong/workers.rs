@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::Pass;
@@ -24,9 +25,6 @@ use crate::process_supervision::CommandSpec;
 
 /// How often something waited for is looked at again.
 const OFTEN: Duration = Duration::from_millis(20);
-
-/// How much longer than a job may take its process is waited for.
-const PATIENCE: Duration = Duration::from_secs(60);
 
 /// One copy of the project and what runs there.
 pub(super) struct Worker {
@@ -90,7 +88,7 @@ fn classes<'de, D: serde::Deserializer<'de>>(from: D) -> Result<BTreeMap<String,
         Map(BTreeMap<String, bool>),
         List([bool; 0]),
     }
-    Ok(match Classes::deserialize(from)? {
+    Classes::deserialize(from).map(|classes| match classes {
         Classes::Map(classes) => classes,
         Classes::List([]) => BTreeMap::new(),
     })
@@ -117,11 +115,9 @@ impl Worker {
         let _registered = register_group(&running.child);
         let mut since = Instant::now();
         while let Some(stream) = running.asked(pass) {
-            if let Some(mut line) = Line::open(stream, pass) {
-                // Another process of this machine's may ask.
-                if let Some(hello) = line.hello(&running.token) {
-                    let _ = self.serve(pass, sessions, &mut line, hello, since.elapsed());
-                }
+            // Another process of this machine's may ask.
+            if let Some((mut line, hello)) = Line::open(stream, pass, &running.token) {
+                let _ = self.serve(pass, sessions, &mut line, hello, since.elapsed());
             }
             since = Instant::now();
         }
@@ -132,9 +128,12 @@ impl Worker {
         let said = |error: std::io::Error| format!("could not run the tests: {error}");
         // fault-site: php-strong.listen
         let listener = crate::fault::io("php-strong-listen", std::io::ErrorKind::Other, || {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-            listener.set_nonblocking(true)?;
-            Ok((listener.local_addr()?.port(), listener))
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+            listener.and_then(|listener| {
+                let ready = listener.set_nonblocking(true);
+                let address = ready.and_then(|()| listener.local_addr());
+                address.map(|address| (address.port(), listener))
+            })
         });
         let (port, listener) = listener.map_err(said)?;
         let seed = format!("{:?}{:?}", Instant::now(), std::thread::current().id());
@@ -232,7 +231,8 @@ impl Worker {
                 return None;
             }
         }
-        talk.line.say(&json!({ "end": true }))
+        talk.line.say(&json!({ "end": true }));
+        Some(())
     }
 
     /// What the run calls a test that a process calls by `name`, or by
@@ -244,11 +244,11 @@ impl Worker {
     }
 }
 
-/// Where each of `keys` is in `others`.
-fn matching(keys: &[String], others: &[String]) -> Vec<Option<usize>> {
+/// Where each of `keys` is in `others`, which are the same in another order.
+fn matching(keys: &[String], others: &[String]) -> Vec<usize> {
     let places = others.iter().enumerate();
     let places = places.map(|(at, key)| (key, at)).collect::<HashMap<_, _>>();
-    keys.iter().map(|key| places.get(key).copied()).collect()
+    keys.iter().map(|key| places[key]).collect()
 }
 
 impl Running {
@@ -333,8 +333,8 @@ struct Talk<'t, 'p> {
     line: &'t mut Line<'p>,
     session: &'t Session,
     /// The process's number for each of the suite's tests, and back.
-    to_theirs: Vec<Option<usize>>,
-    from_theirs: Vec<Option<usize>>,
+    to_theirs: Vec<usize>,
+    from_theirs: Vec<usize>,
     /// The lists of tests it knows.
     told: HashSet<usize>,
     /// The files that a fork of it has already.
@@ -353,9 +353,9 @@ impl Talk<'_, '_> {
     /// has by then.
     fn load(&mut self, classes: Vec<String>) -> Option<HashSet<String>> {
         let files = self.pass.with_own_files();
-        self.line.say(&json!({ "load": classes, "files": files }))?;
-        let answer: Loaded = serde_json::from_slice(&self.line.hear(PATIENCE * 10)?).ok()?;
-        Some(answer.loaded)
+        self.line.say(&json!({ "load": classes, "files": files }));
+        let answer = self.line.hear::<Loaded>(self.pass.patience * 10);
+        answer.map(|answer| answer.loaded)
     }
 
     fn does(&mut self, job: &Job) -> Option<Answer> {
@@ -389,15 +389,16 @@ impl Talk<'_, '_> {
         }
         let list = job.list * 2 + usize::from(begun);
         if self.told.insert(list) {
-            self.tell(list, &turns)?;
+            self.tell(list, &turns);
         }
         let Some((file, text)) = own else {
             return self.ask(job, list, strict, None);
         };
         let place = self.worker.workspace.join(file);
-        let there = std::fs::read(&place).ok()?;
+        let there = std::fs::read(&place);
         // fault-site: php-strong.own-file.write
-        fs::write(&place, text).ok()?;
+        let there = there.and_then(|there| fs::write(&place, text).map(|()| there));
+        let there = there.ok()?;
         let answer = self.ask(job, list, strict, Some(file));
         // fault-site: php-strong.own-file.restore
         fs::write(&place, there).ok()?;
@@ -405,12 +406,12 @@ impl Talk<'_, '_> {
     }
 
     /// Tells of a list of tests, with the turns of loops each takes.
-    fn tell(&mut self, list: usize, tests: &[(usize, u64)]) -> Option<()> {
+    fn tell(&mut self, list: usize, tests: &[(usize, u64)]) {
         let theirs = tests.iter();
-        let theirs = theirs.filter_map(|(test, turns)| Some((self.to_theirs[*test]?, *turns)));
+        let theirs = theirs.map(|(test, turns)| (self.to_theirs[*test], *turns));
         let (tests, turns): (Vec<_>, Vec<_>) = theirs.unzip();
         self.line
-            .say(&json!({ "list": list, "tests": tests, "turns": turns }))
+            .say(&json!({ "list": list, "tests": tests, "turns": turns }));
     }
 
     fn ask(&mut self, job: &Job, list: usize, strict: bool, own: Option<&str>) -> Option<Answer> {
@@ -421,7 +422,7 @@ impl Talk<'_, '_> {
             "job": true,
             "mutant": job.mutant.map_or(0, |mutant| self.pass.number(mutant)),
             "tests": list,
-            "until": job.until.and_then(|test| self.to_theirs[test]),
+            "until": job.until.map(|test| self.to_theirs[test]),
             "baseline": job.baseline,
             "strict": strict,
             "limit": self.pass.limits.turns,
@@ -429,9 +430,9 @@ impl Talk<'_, '_> {
             "memory": job.memory,
             "cold": cold,
             "files": own.into_iter().collect::<Vec<_>>(),
-        }))?;
-        let said = self.line.hear(Duration::from_secs(seconds) + PATIENCE)?;
-        let said: Said = serde_json::from_slice(&said).ok()?;
+        }));
+        let most = Duration::from_secs(seconds) + self.pass.patience;
+        let said = self.line.hear::<Said>(most)?;
         let on = match (job.mutant, own, cold) {
             (None, ..) => "withoutMutants",
             (_, _, true) => "started",
@@ -443,7 +444,11 @@ impl Talk<'_, '_> {
     }
 
     fn understood(&self, said: Said, cold: bool) -> Answer {
-        let known = |test: &i64| *self.from_theirs.get(usize::try_from(*test).ok()?)?;
+        // One it has no number for is one the suite did not have before.
+        let known = |test: &i64| {
+            let test = usize::try_from(*test).unwrap_or(usize::MAX);
+            self.from_theirs.get(test).copied()
+        };
         let outcome = match said.outcome.as_str() {
             "passed" => Outcome::Passed,
             "failed" => Outcome::Failed,
@@ -478,36 +483,38 @@ struct Line<'p> {
 }
 
 impl<'p> Line<'p> {
-    fn open(stream: TcpStream, pass: &'p Pass<'p>) -> Option<Self> {
-        stream.set_nonblocking(false).ok()?;
-        stream.set_nodelay(true).ok()?;
-        stream.set_read_timeout(Some(OFTEN * 10)).ok()?;
-        let to = stream.try_clone().ok()?;
-        Some(Self {
+    /// The connection and what is said first on it, if that is by a process
+    /// with the token.
+    fn open(stream: TcpStream, pass: &'p Pass<'p>, token: &str) -> Option<(Self, Hello)> {
+        // fault-site: php-strong.line
+        let to = crate::fault::io("php-strong-line", std::io::ErrorKind::Other, || {
+            let ready = stream.set_nonblocking(false);
+            let ready = ready.and_then(|()| stream.set_nodelay(true));
+            let ready = ready.and_then(|()| stream.set_read_timeout(Some(OFTEN * 10)));
+            ready.and_then(|()| stream.try_clone())
+        });
+        let mut line = Self {
+            to: to.ok()?,
             from: BufReader::new(stream),
-            to,
             pass,
-        })
+        };
+        let hello = line.hear::<Hello>(pass.patience)?;
+        (hello.token == token).then_some((line, hello))
     }
 
-    fn hello(&mut self, token: &str) -> Option<Hello> {
-        let hello: Hello = serde_json::from_slice(&self.hear(PATIENCE)?).ok()?;
-        (hello.token == token).then_some(hello)
+    /// Whoever is gone does not hear it, and says nothing after it.
+    fn say(&mut self, message: &Value) {
+        let _ = self.to.write_all(format!("{message}\n").as_bytes());
     }
 
-    fn say(&mut self, message: &Value) -> Option<()> {
-        self.to.write_all(format!("{message}\n").as_bytes()).ok()
-    }
-
-    /// The next line, unless the process is gone, takes longer than `most`,
-    /// or the pass is stopped.
-    fn hear(&mut self, most: Duration) -> Option<Vec<u8>> {
+    /// What the next line says, unless the process is gone, takes longer than
+    /// `most`, or the pass is stopped.
+    fn hear<T: DeserializeOwned>(&mut self, most: Duration) -> Option<T> {
         let since = Instant::now();
         let mut line = Vec::new();
         loop {
             match self.from.read_until(b'\n', &mut line) {
-                Ok(0) => return None,
-                Ok(_) => return Some(line),
+                Ok(_) => return serde_json::from_slice(&line).ok(),
                 Err(error) if waits(&error) => {}
                 Err(_) => return None,
             }
@@ -523,3 +530,6 @@ fn waits(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
     matches!(error.kind(), Interrupted | TimedOut | WouldBlock)
 }
+
+#[cfg(all(test, unix))]
+mod tests;

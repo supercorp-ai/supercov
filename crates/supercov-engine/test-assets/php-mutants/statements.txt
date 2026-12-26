@@ -1,0 +1,198 @@
+$c = $b or f($b < 1);
+    LogicalLowerOr $c = $b and f($b < 1);
+    LessThan $c = $b or f($b <= 1);
+    LessThanNegotiation $c = $b or f($b >= 1);
+$c = $b xor f();
+$c = $b |> f(...);
+$c = 1 + 1 |> f(...);
+    Plus $c = 1 - 1 |> f(...);
+    DecrementInteger $c = 0 + 1 |> f(...);
+    IncrementInteger $c = 2 + 1 |> f(...);
+    DecrementInteger $c = 1 + 0 |> f(...);
+    IncrementInteger $c = 1 + 2 |> f(...);
+$c = clone $b->d;
+    CloneRemoval $c = $b->d;
+$c = clone ($b)->d(1);
+    CloneRemoval $c = $b->d(1);
+    DecrementInteger $c = clone ($b)->d(0);
+    IncrementInteger $c = clone ($b)->d(2);
+$c = -$b->d;
+$c = $b && $c || !$d;
+    LogicalOr $c = $b && $c && !$d;
+    LogicalOrNegation $c = !($b && $c || !$d);
+    LogicalOrAllSubExprNegation $c = !($b && $c) || $d;
+    LogicalAnd $c = $b || $c || !$d;
+    LogicalAndNegation $c = !($b && $c) || !$d;
+    LogicalAndAllSubExprNegation $c = !$b && !$c || !$d;
+    LogicalAndSingleSubExprNegation $c = !$b && $c || !$d;
+    LogicalAndSingleSubExprNegation $c = $b && !$c || !$d;
+    LogicalNot $c = $b && $c || $d;
+$c = $b && ($c . $d);
+    LogicalAnd $c = $b || ($c . $d);
+    LogicalAndNegation $c = !($b && ($c . $d));
+    LogicalAndAllSubExprNegation $c = !$b && !($c . $d);
+    LogicalAndSingleSubExprNegation $c = !$b && ($c . $d);
+    Concat $c = $b && ($d . $c);
+    ConcatOperandRemoval $c = $b && ($d);
+    ConcatOperandRemoval $c = $b && ($c);
+$c = $b ?? $c ?? $d;
+    Coalesce $c = $c ?? $b ?? $d;
+    Coalesce $c = $b ?? $d ?? $c;
+$c = ($b + 1) . $c . 'a';
+    Concat $c = $c . ($b + 1) . 'a';
+    ConcatOperandRemoval $c = $c . 'a';
+    Plus $c = ($b - 1) . $c . 'a';
+    DecrementInteger $c = ($b + 0) . $c . 'a';
+    IncrementInteger $c = ($b + 2) . $c . 'a';
+    Concat $c = ($b + 1) . 'a' . $c;
+    ConcatOperandRemoval $c = ($b + 1) . 'a';
+    ConcatOperandRemoval $c = ($b + 1) . $c;
+$c = $b * 2 . 'a';
+    Concat $c = 'a' . $b * 2;
+    ConcatOperandRemoval $c = 'a';
+    Multiplication $c = $b / 2 . 'a';
+    DecrementInteger $c = $b * 1 . 'a';
+    IncrementInteger $c = $b * 3 . 'a';
+    ConcatOperandRemoval $c = $b * 2;
+$c = f(!$b instanceof C);
+    InstanceOf_ $c = f($b instanceof C);
+$c = -($b instanceof C);
+    InstanceOf_ $c = -(!$b instanceof C);
+$c = f((int) $b, (string) $c);
+    CastInt $c = f($b, (string) $c);
+    CastString $c = f((int) $b, $c);
+return(int)$b;
+    ReturnRemoval ;
+    CastInt return$b;
+if($b)return 1;else return+$b;
+    IfNegation if(!$b)return 1;else return+$b;
+    ReturnRemoval if($b);else return+$b;
+    IntegerNegation if($b)return -1;else return+$b;
+    DecrementInteger if($b)return 0;else return+$b;
+    IncrementInteger if($b)return 2;else return+$b;
+    ReturnRemoval if($b)return 1;else ;
+$c = $b?-1:- 1;
+    Ternary $c = $b ? - 1 : -1;
+    DecrementInteger $c = $b?-2:- 1;
+    IncrementInteger $c = $b?-0:- 1;
+    DecrementInteger $c = $b?-1:- 2;
+    IncrementInteger $c = $b?-1:- 0;
+switch ($b) {}
+switch ($b) { case 1: case 2: f(); }
+    SharedCaseRemoval switch ($b) {  case 2: f(); }
+    DecrementInteger switch ($b) { case 0: case 2: f(); }
+    IncrementInteger switch ($b) { case 2: case 2: f(); }
+    SharedCaseRemoval switch ($b) { case 1:  f(); }
+    DecrementInteger switch ($b) { case 1: case 1: f(); }
+    IncrementInteger switch ($b) { case 1: case 3: f(); }
+    FunctionCallRemoval switch ($b) { case 1: case 2: ; }
+$c = match($b) {};
+$c = match($b) { 1, 2 => 3, default => 4 };
+    MatchArmRemoval $c = match($b) { 2 => 3, default => 4 };
+    DecrementInteger $c = match($b) { 0, 2 => 3, default => 4 };
+    IncrementInteger $c = match($b) { 2, 2 => 3, default => 4 };
+    MatchArmRemoval $c = match($b) { 1 => 3, default => 4 };
+    DecrementInteger $c = match($b) { 1, 1 => 3, default => 4 };
+    IncrementInteger $c = match($b) { 1, 3 => 3, default => 4 };
+    DecrementInteger $c = match($b) { 1, 2 => 2, default => 4 };
+    IncrementInteger $c = match($b) { 1, 2 => 4, default => 4 };
+    MatchArmRemoval $c = match($b) { 1, 2 => 3 };
+    DecrementInteger $c = match($b) { 1, 2 => 3, default => 3 };
+    IncrementInteger $c = match($b) { 1, 2 => 3, default => 5 };
+try { f(); } catch (A | B $e) { f(); } finally { g(); }
+    FunctionCallRemoval try { ; } catch (A | B $e) { f(); } finally { g(); }
+    Catch_ try { f(); } catch (B $e) { f(); } finally { g(); }
+    Catch_ try { f(); } catch (A $e) { f(); } finally { g(); }
+    FunctionCallRemoval try { f(); } catch (A | B $e) { ; } finally { g(); }
+    Finally_ try { f(); } catch (A | B $e) { f(); } 
+    UnwrapFinally try { f(); } catch (A | B $e) { f(); }  { g(); }
+    FunctionCallRemoval try { f(); } catch (A | B $e) { f(); } finally { ; }
+list($c, , $d) = $b;
+[$c, [$d]] = $b;
+[$c] += $b;
+    PlusEqual [$c] -= $b;
+    Assignment [$c] = $b;
+list([$c->d => $e]) = $b;
+foreach ($b as [$c->d, [$e->f]]) { g(); }
+    Foreach_ foreach ([] as [$c->d, [$e->f]]) { g(); }
+    FunctionCallRemoval foreach ($b as [$c->d, [$e->f]]) { ; }
+$c = array($b->c => 1, $b->d());
+    ArrayItemRemoval $c = array($b->d());
+    ArrayItem $c = array($b->c > 1, $b->d());
+    DecrementInteger $c = array($b->c => 0, $b->d());
+    IncrementInteger $c = array($b->c => 2, $b->d());
+$c = [[$b->c => $b->d]];
+    ArrayItemRemoval $c = [];
+    ArrayItemRemoval $c = [[]];
+    ArrayItem $c = [[$b->c > $b->d]];
+f([$b->c => 1]);
+    FunctionCallRemoval ;
+    ArrayItemRemoval f([]);
+    ArrayItem f([$b->c > 1]);
+    DecrementInteger f([$b->c => 0]);
+    IncrementInteger f([$b->c => 2]);
+$c = $b ? true : false;
+    Ternary $c = $b ? false : true;
+    TrueValue $c = $b ? false : false;
+    FalseValue $c = $b ? true : true;
+$c = $b == true;
+    AssignmentEqual $c = $b = true;
+    Equal $c = $b != true;
+$c = $b < true;
+    LessThan $c = $b <= true;
+    LessThanNegotiation $c = $b >= true;
+    TrueValue $c = $b < false;
+$c = floor();
+$c = bcpowmod($b, $c);
+$c = bcpowmod($b, $c, $d + 1);
+    BCMath $c = (string) (\pow($b, $c) % ($d + 1));
+    Plus $c = bcpowmod($b, $c, $d - 1);
+    DecrementInteger $c = bcpowmod($b, $c, $d + 0);
+    IncrementInteger $c = bcpowmod($b, $c, $d + 2);
+$c = bcpowmod(...$b);
+$c = preg_match(' a', $b);
+$c = preg_match('/^a$/i', $b);
+    PregMatchRemoveCaret $c = preg_match('/a$/i', $b);
+    PregMatchRemoveDollar $c = preg_match('/^a/i', $b);
+    PregMatchRemoveFlags $c = preg_match('/^a$/', $b);
+$c = preg_match('/', $b);
+$c = preg_match('a_', $b);
+$c = preg_match('', $b);
+$c = preg_match('/a\'\\/x', $b);
+    PregMatchRemoveFlags $c = preg_match('/a\'\\/', $b);
+$c = mb_convert_case($b, MB_CASE_FOLD_SIMPLE);
+    MBString $c = strtolower($b);
+$c = mb_convert_case($b, \MB_CASE_TITLE);
+    MBString $c = ucwords($b);
+$c = mb_convert_case($b, 9);
+    DecrementInteger $c = mb_convert_case($b, 8);
+    IncrementInteger $c = mb_convert_case($b, 10);
+$c = mb_convert_case($b, OTHER);
+$c = mb_convert_case($b, $c);
+$c = mb_convert_case($b, 99999999999999999999999);
+$c = [&$b, &$b->c];
+    ArrayItemRemoval $c = [&$b->c];
+$c = [...$b, &$c];
+    ArrayItemRemoval $c = [&$c];
+    SpreadOneItem $c = [[...$b][0], &$c];
+    SpreadRemoval $c = [$b, &$c];
+$c += 5;
+    PlusEqual $c -= 5;
+    Assignment $c = 5;
+    DecrementInteger $c += 4;
+    IncrementInteger $c += 6;
+/* @infection-ignore Plus */ $c = 1 + 2;
+    DecrementInteger /* @infection-ignore Plus */ $c = 0 + 2;
+    IncrementInteger /* @infection-ignore Plus */ $c = 2 + 2;
+    DecrementInteger /* @infection-ignore Plus */ $c = 1 + 1;
+    IncrementInteger /* @infection-ignore Plus */ $c = 1 + 3;
+/* @infection-ignore*/ $c = 1 + 2;
+    Plus /* @infection-ignore*/ $c = 1 - 2;
+    DecrementInteger /* @infection-ignore*/ $c = 0 + 2;
+    IncrementInteger /* @infection-ignore*/ $c = 2 + 2;
+    DecrementInteger /* @infection-ignore*/ $c = 1 + 1;
+    IncrementInteger /* @infection-ignore*/ $c = 1 + 3;
+/* @infection-ignored */ $c = $b + $c;
+    Plus /* @infection-ignored */ $c = $b - $c;
+/* @infection-ignore */ $c = $b + $c;
+    Plus /* @infection-ignore */ $c = $b - $c;

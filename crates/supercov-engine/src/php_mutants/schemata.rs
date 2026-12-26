@@ -25,7 +25,7 @@ use mago_syntax::ast::{
 };
 use mago_syntax::lexer::Lexer;
 use mago_syntax::settings::LexerSettings;
-use mago_syntax::token::TokenKind;
+use mago_syntax::token::{Token, TokenKind};
 use mago_syntax_core::input::Input;
 
 use super::tree::Text;
@@ -180,7 +180,10 @@ fn is(expression: &Expression, child: &Node) -> bool {
 impl Sites {
     fn read<'ast, 'arena>(&mut self, program: &'ast Program<'arena>) {
         let mut steps = vec![Step::Into(Node::Program(program), Place::Free)];
-        while let Some(step) = steps.pop() {
+        loop {
+            let Some(step) = steps.pop() else {
+                return;
+            };
             match step {
                 Step::LeaveSite => {
                     self.open.pop();
@@ -581,8 +584,16 @@ fn on_one_line(code: &[u8]) -> Option<Text> {
     };
     let mut lexer = Lexer::scripting(Input::new(FileId::zero(), code), settings);
     let mut written = Text::with_capacity(code.len());
-    while let Some(token) = lexer.advance() {
-        let token = token.ok()?;
+    let mut tokens = std::iter::from_fn(|| lexer.advance());
+    tokens.try_for_each(|token| {
+        let token = token.ok();
+        token.and_then(|token| put_on_the_line(&token, &mut written))
+    })?;
+    Some(written)
+}
+
+fn put_on_the_line(token: &Token, written: &mut Text) -> Option<()> {
+    {
         match token.kind {
             TokenKind::Whitespace
             | TokenKind::SingleLineComment
@@ -603,19 +614,22 @@ fn on_one_line(code: &[u8]) -> Option<Text> {
                 written.extend_from_slice(token.value);
             }
             _ => match token.value {
-                [b'\'', text @ .., b'\''] => doubly_quoted(text, &mut written),
-                text => unbroken(text, &mut written)?,
+                [b'\'', text @ .., b'\''] => doubly_quoted(text, written),
+                text => return unbroken(text, written),
             },
         }
     }
-    Some(written)
+    Some(())
 }
 
 /// What is between single quotes, between double ones.
 fn doubly_quoted(text: &[u8], written: &mut Text) {
     written.push(b'"');
     let mut bytes = text.iter().copied().peekable();
-    while let Some(byte) = bytes.next() {
+    loop {
+        let Some(byte) = bytes.next() else {
+            return written.push(b'"');
+        };
         let byte = match (byte, bytes.peek()) {
             (b'\\', Some(b'\\' | b'\'')) => bytes.next().unwrap_or(byte),
             _ => byte,
@@ -627,14 +641,13 @@ fn doubly_quoted(text: &[u8], written: &mut Text) {
             byte => written.push(byte),
         }
     }
-    written.push(b'"');
 }
 
 /// What is between double quotes, without its line breaks. None where one
 /// follows a `\`, which stands for itself there.
 fn unbroken(text: &[u8], written: &mut Text) -> Option<()> {
     let mut escaped = false;
-    for byte in text {
+    text.iter().try_for_each(|byte| {
         match byte {
             b'\n' | b'\r' if escaped => return None,
             b'\n' => written.extend_from_slice(b"\\n"),
@@ -642,8 +655,8 @@ fn unbroken(text: &[u8], written: &mut Text) -> Option<()> {
             byte => written.push(*byte),
         }
         escaped = *byte == b'\\' && !escaped;
-    }
-    Some(())
+        Some(())
+    })
 }
 
 /// The mutants of a file by their place in its list.
@@ -731,10 +744,9 @@ impl FileMutants {
             let active = if site.body.is_some() { LOCAL } else { ACTIVE };
             bodies.extend(site.body);
             written.push((site.range, site.switch(active, next, &copies)));
-            for (index, _) in copies {
-                numbers.insert(index, next);
-                next += 1;
-            }
+            let count = copies.len() as u32;
+            numbers.extend(copies.into_iter().map(|(index, _)| index).zip(next..));
+            next += count;
         }
         bodies.sort_unstable();
         bodies.dedup();
@@ -804,7 +816,7 @@ impl Site {
             (false, false) => String::new(),
         }
         .into_bytes();
-        for (number, (_, code)) in (first..).zip(copies) {
+        (first..).zip(copies).for_each(|(number, (_, code))| {
             let (before, after) = match self.statement {
                 true => (format!("if({active}==={number}){{"), "}else "),
                 false => (format!("({active}==={number}?("), "):"),
@@ -812,7 +824,7 @@ impl Site {
             open.extend_from_slice(before.as_bytes());
             open.extend_from_slice(code);
             open.extend_from_slice(after.as_bytes());
-        }
+        });
         let ends = ")".repeat(copies.len());
         let (between, close) = match (self.statement, several) {
             (true, true) => ("{}}else{".to_owned(), "}}".to_owned()),

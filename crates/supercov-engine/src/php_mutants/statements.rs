@@ -47,14 +47,13 @@ const MAGIC: &[&str] = &[
     "__unserialize",
 ];
 
-/// What one thing of a list takes with it when it is left out: up to the next
-/// one, or for the last from the one before.
+/// What one of several things takes with it when it is left out: up to the
+/// next one, or for the last from the one before.
 fn without(all: &[(usize, usize)], index: usize) -> (usize, usize) {
     let (start, end) = all[index];
-    match (all.get(index + 1), index.checked_sub(1)) {
-        (Some(next), _) => (start, next.0),
-        (None, Some(before)) => (all[before].1, end),
-        (None, None) => (start, end),
+    match all.get(index + 1) {
+        Some(next) => (start, next.0),
+        None => (all[index - 1].1, end),
     }
 }
 
@@ -263,21 +262,21 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
             return;
         }
         let ranges = arms.iter().map(range).collect::<Vec<_>>();
-        for (index, arm) in arms.iter().enumerate() {
+        arms.iter().enumerate().for_each(|(index, arm)| {
             let conditions = match arm {
                 MatchArm::Expression(arm) => arm.conditions.as_slice(),
                 MatchArm::Default(_) => &[],
             };
             if conditions.len() < 2 {
                 self.removed("MatchArmRemoval", ranges[index], without(&ranges, index));
-                continue;
+                return;
             }
             let conditions = conditions.iter().map(|each| range(*each));
             let conditions = conditions.collect::<Vec<_>>();
-            for (at, condition) in conditions.iter().enumerate() {
+            conditions.iter().enumerate().for_each(|(at, condition)| {
                 self.removed("MatchArmRemoval", *condition, without(&conditions, at));
-            }
-        }
+            });
+        });
     }
 
     pub(super) fn attempt(&mut self, statement: &'ast Try<'arena>) {
@@ -285,9 +284,9 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
         for clause in clauses {
             let types = caught(&clause.hint);
             if types.len() > 1 {
-                for index in 0..types.len() {
+                (0..types.len()).for_each(|index| {
                     self.removed("Catch_", types[index], without(&types, index));
-                }
+                });
             }
             if clauses.len() > 1 && does_something(clause.block.statements.as_slice()) {
                 self.removed("CatchBlockRemoval", range(clause), range(clause));

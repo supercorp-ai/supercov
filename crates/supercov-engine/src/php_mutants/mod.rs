@@ -280,7 +280,7 @@ fn comments(source: &[u8], program: &Program) -> HashMap<usize, Ignored> {
     let mut found = HashMap::<usize, Ignored>::new();
     // From the last: what stands before a token ends where it begins.
     let (mut token, mut from) = (source.len(), source.len());
-    for trivia in program.trivia.iter().rev() {
+    program.trivia.iter().rev().for_each(|trivia| {
         let (start, end) = range(trivia);
         if end != from {
             token = end;
@@ -289,7 +289,7 @@ fn comments(source: &[u8], program: &Program) -> HashMap<usize, Ignored> {
         if trivia.kind != TriviaKind::WhiteSpace {
             ignored(&source[start..end], found.entry(token).or_default());
         }
-    }
+    });
     found
 }
 
@@ -364,11 +364,11 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
         }
         let function = match node {
             Node::Declare(declare) => {
-                for item in &declare.items {
-                    if item.name.value == b"strict_types" {
-                        self.strict = matches!(item.value, Expression::Literal(Literal::Integer(integer)) if integer.value == Some(1));
-                    }
-                }
+                let mut strict = declare
+                    .items
+                    .iter()
+                    .filter(|item| item.name.value == b"strict_types");
+                self.strict |= strict.any(|item| self.source_of(item.value) == b"1");
                 None
             }
             Node::Class(class) => {
@@ -432,16 +432,16 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
             }),
             Node::PropertyHook(hook) => {
                 // What `get` gives back is what the property holds.
-                let property = self.around.parents().find_map(|node| match node {
-                    Node::HookedProperty(property) => Some(property.hint.as_ref()),
+                let property = match self.around.grandparent() {
+                    Some(Node::HookedProperty(property)) => property.hint.as_ref(),
                     _ => None,
-                });
+                };
                 let gets = hook.name.value.eq_ignore_ascii_case(b"get");
                 Some(Function {
                     named: true,
                     method: false,
                     arrow: false,
-                    returns: property.flatten().filter(|_| gets),
+                    returns: property.filter(|_| gets),
                 })
             }
             _ => None,
@@ -465,9 +465,7 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
                 self.waiting.pop();
                 // Infection takes what is declared in a function for the end
                 // of what it does.
-                if let Some(outer) = self.waiting.last_mut() {
-                    *outer = None;
-                }
+                self.waiting.last_mut().map(Option::take);
             }
             Node::Closure(_) | Node::ArrowFunction(_) | Node::PropertyHook(_) => {
                 self.functions.pop();
@@ -630,9 +628,7 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
         edit: (usize, usize),
     ) {
         let made = self.made(mutator, whole, Kind::Removed, edit, Text::new());
-        if let Some(waiting) = self.waiting.last_mut() {
-            *waiting = made;
-        }
+        *self.waiting.last_mut().expect("it is in a function") = made;
     }
 }
 
@@ -641,12 +637,8 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
 fn joined(left: Option<&u8>, right: Option<&u8>) -> bool {
     let word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte >= 0x80;
     let operator = |byte: &u8| b"+-*/%.<>=&|!?:^~@".contains(byte);
-    match (left, right) {
-        (Some(left), Some(right)) => {
-            (word(left) && word(right)) || (operator(left) && operator(right))
-        }
-        _ => false,
-    }
+    let both = |is: &dyn Fn(&u8) -> bool| left.is_some_and(is) && right.is_some_and(is);
+    both(&word) || both(&operator)
 }
 
 impl Mutant {
@@ -879,6 +871,13 @@ fn candidates(
         .collect()
 }
 
+/// A file as it is now, and what a run would measure in it, if PHP takes it.
+fn measured_as(root: &Path, file: &str) -> Option<(Vec<u8>, PhpFileObligations)> {
+    let source = std::fs::read(root.join(file)).unwrap_or_default();
+    let obligations = build_php_obligations(file, &source).ok();
+    obligations.map(|obligations| (source, obligations))
+}
+
 /// The mutants of the PHP files in `recorded` (each file's points, as the
 /// run's manifest names them), read from under `root`. A file whose points
 /// are others now has changed since the run.
@@ -889,8 +888,7 @@ pub(crate) fn list_mutants(
     let files = recorded.keys().cloned().collect::<Vec<_>>();
     let classes = Classes::of(root, &files);
     let listed = crate::threads::parallel_map(&files, |file| {
-        let source = std::fs::read(root.join(file)).ok()?;
-        let obligations = build_php_obligations(file, &source).ok()?;
+        let (source, obligations) = measured_as(root, file)?;
         let points = obligations.manifest.points.iter();
         let points = points
             .map(|point| point.id.clone())
@@ -900,19 +898,28 @@ pub(crate) fn list_mutants(
     });
     let mut changed = Vec::new();
     let mut mutants = BTreeMap::new();
-    for (file, listed) in files.into_iter().zip(listed) {
-        match listed {
+    files
+        .into_iter()
+        .zip(listed)
+        .for_each(|(file, listed)| match listed {
             Some(listed) if listed.is_empty() => {}
             Some(listed) => {
                 mutants.insert(file, listed);
             }
             None => changed.push(file),
-        }
-    }
+        });
     ListedMutants {
         mutants: MutantsFile::listed(PHP, MUTANT_SET, mutants),
         changed,
     }
+}
+
+/// The ids of the mutants of one file, for a plan made by hand.
+#[cfg(all(test, unix))]
+pub(crate) fn ids_of(root: &Path, file: &str) -> Vec<String> {
+    let source = std::fs::read(root.join(file)).unwrap();
+    let classes = Classes::of(root, &[file.to_owned()]);
+    schemata::FileMutants::of(file, &source, &classes).ids
 }
 
 /// A file with the mutants a pass runs in it.
@@ -966,8 +973,7 @@ pub(crate) fn mutated(
     });
     let wanted = wanted.collect::<Vec<_>>();
     let read = crate::threads::parallel_map(&wanted, |(file, named, first)| {
-        let source = std::fs::read(root.join(file)).ok()?;
-        let obligations = build_php_obligations(file, &source).ok()?;
+        let (source, obligations) = measured_as(root, file)?;
         let mutants = schemata::FileMutants::of(file, &source, &classes);
         let same = named
             .iter()

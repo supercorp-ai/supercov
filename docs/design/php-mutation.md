@@ -67,9 +67,13 @@ which takes the original's place on disk while its mutant runs: who may call a
 method, a parameter's default, what is assigned to, and code that a
 function can have only once (a `static` declaration, a named function).
 
-One test of the fixture's 1,815 mutants turns on each switch and compares the
-tree that is left with the tree of the mutant's own text, and the copy with
-nothing on with the source. 101 of them have a file of their own.
+A test turns on the switch of each of the fixture's 1,819 mutants, and of 228
+more in `switches`, a file of the places that no switch may take. It compares
+the tree that is left with the tree of the mutant's own text, and the copy with
+nothing on with the source. PHP has to take each such copy too, or every
+mutant in it is lost: `php -l` took those of 46,106 files of 15 projects,
+Symfony, Laravel, WordPress and Drupal among them, with 2.5 million mutants
+(`the_switched_files_of_named_projects` writes them).
 
 ## The pass
 
