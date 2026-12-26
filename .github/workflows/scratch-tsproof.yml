@@ -1,0 +1,41 @@
+name: scratch TypeScript hook gives the same code and errors
+on:
+  push:
+    branches: [scratch/tsproof]
+jobs:
+  same:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: { typescript: ["5.5.4", "5.6.3", "5.7.3", "5.8.3", "5.9.3", "6.0.3"] }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - run: |
+          git clone -q --depth 1 --branch v10.4.15 https://github.com/nestjs/nest $RUNNER_TEMP/nest
+          cd $RUNNER_TEMP/nest && npm ci --no-audit --no-fund --silent
+          npm install --no-save --no-audit --no-fund --silent --legacy-peer-deps typescript@${{ matrix.typescript }} ts-jest@29.4.16 jest@29.7.0
+          npx tsc --version
+          find packages -name '*.ts' -not -name '*.d.ts' -not -path '*/node_modules/*' | sort | awk 'NR % 3 == 0' > $RUNNER_TEMP/files
+          wc -l $RUNNER_TEMP/files
+      - env: { NODE_OPTIONS: "--no-experimental-strip-types --max-old-space-size=6000" }
+        run: |
+          status=0; n=0
+          same() { # <tool> <options>
+            n=$((n + 1))
+            node st/proof.cjs $RUNNER_TEMP/nest $1 plain $PWD/runtime/javascript/frameworks.cjs "$2" $RUNNER_TEMP/files $RUNNER_TEMP/plain-$n > $RUNNER_TEMP/log-plain-$n 2>&1 &
+            node st/proof.cjs $RUNNER_TEMP/nest $1 hooked $PWD/runtime/javascript/frameworks.cjs "$2" $RUNNER_TEMP/files $RUNNER_TEMP/hooked-$n > $RUNNER_TEMP/log-hooked-$n 2>&1 &
+            wait
+            tail -c 1500 $RUNNER_TEMP/log-plain-$n; tail -c 1500 $RUNNER_TEMP/log-hooked-$n
+            python3 st/same.py $RUNNER_TEMP/plain-$n $RUNNER_TEMP/hooked-$n || status=1
+          }
+          same node '{}'
+          same node '{"strict": true, "noUncheckedIndexedAccess": true, "exactOptionalPropertyTypes": true, "noUnusedLocals": true}'
+          same node '{"strict": true, "module": "nodenext", "moduleResolution": "nodenext", "ignoreDeprecations": null}'
+          same host '{"strict": true}'
+          same jest '{}'
+          same jest '{"strict": true, "exactOptionalPropertyTypes": true, "noUnusedLocals": true}'
+          exit $status
