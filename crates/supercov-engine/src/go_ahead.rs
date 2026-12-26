@@ -13,9 +13,11 @@
 //! Nothing is guessed. An output answers only the same tool, arguments,
 //! environment and files, byte for byte: all that Go asks for is read again
 //! when it does, and anything else runs the tool. A package that was made in
-//! the same build is known by what its importers read of it, its export data.
-//! A tool that failed or printed something is run again too, so what it says
-//! is said once, by the one Go started.
+//! the same build is known by what its importers read of it, its export data:
+//! where an edit leaves that as it was, what was made of it last time is still
+//! right, and only the id Go gives the build is another. A tool that failed or
+//! printed something is run again too, so what it says is said once, by the
+//! one Go started.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -116,6 +118,11 @@ struct Step {
     beside: String,
     /// The id Go gave the build.
     build: String,
+    /// Go's build cache.
+    cache: Option<PathBuf>,
+    /// What it was made of the last time, where its tool passed and printed
+    /// nothing.
+    identity: String,
 }
 
 /// What of a step decides whether it is needed, and when.
@@ -131,8 +138,6 @@ struct Asked {
 struct Ask {
     step: Step,
     outputs: Vec<PathBuf>,
-    /// The digest of each of its `reads`.
-    digests: Vec<String>,
 }
 
 fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
@@ -189,13 +194,42 @@ fn beside(source: &Path) -> String {
     digest(names.iter().map(|name| name.as_encoded_bytes()))
 }
 
+/// The packages of Go's build cache that were made while their importers were
+/// known, by their contents: the digest of their export data.
+#[derive(Default)]
+struct Exports(BTreeMap<String, String>);
+
+const EXPORTS: &str = "exports";
+
+impl Exports {
+    fn read(kept: &Path) -> Self {
+        let text = fs::read_to_string(kept.join(EXPORTS)).unwrap_or_default();
+        Self(
+            text.lines()
+                .filter_map(|line| line.split_once(' '))
+                .map(|(contents, exports)| (contents.to_owned(), exports.to_owned()))
+                .collect(),
+        )
+    }
+
+    /// What a tool reads of the file at `path`, by a digest.
+    fn digest(&self, path: &Path) -> Option<String> {
+        match cached_contents(path) {
+            Some(contents) => Some(
+                self.0
+                    .get(contents)
+                    .map_or(contents, String::as_str)
+                    .to_owned(),
+            ),
+            None => read_digest(path),
+        }
+    }
+}
+
 /// What a tool reads of the file at `path`: of an archive its export data and
 /// which compiler wrote it, not the build id that lies between them.
 fn read_digest(path: &Path) -> Option<String> {
     use std::io::Read as _;
-    if let Some(digest) = cached_contents(path) {
-        return Some(digest.to_owned());
-    }
     let mut file = fs::open(path).ok()?;
     let mut bytes = Vec::new();
     (&mut file).take(68).read_to_end(&mut bytes).ok()?;
@@ -213,8 +247,9 @@ fn read_digest(path: &Path) -> Option<String> {
 }
 
 impl Step {
-    /// What an output of this step is made of.
-    fn identity(&self, digests: &[String]) -> String {
+    /// What an output of this step is made of, each of its reads with the
+    /// digest of what is there now.
+    fn made_of(&self, digests: &[String]) -> String {
         let variables = self
             .variables
             .iter()
@@ -255,8 +290,15 @@ impl Step {
     }
 
     /// The build id written where Go's is not known yet, as long as Go's.
-    fn placeholder(&self, identity: &str) -> String {
-        identity.chars().cycle().take(self.build.len()).collect()
+    fn placeholder(&self) -> String {
+        let letters = self.identity.chars().cycle();
+        letters.take(self.build.len()).collect()
+    }
+
+    /// What `kept` has of the step of this name.
+    fn last(kept: &Path, name: &str) -> Option<Self> {
+        let file = kept.join(format!("{}.json", named(name)));
+        serde_json::from_slice(&fs::read(file).ok()?).ok()
     }
 
     fn is_vet(&self) -> bool {
@@ -333,6 +375,7 @@ impl Ask {
     /// assembly, C, coverage of Go's own.
     fn of(
         directory: &Path,
+        exports: &Exports,
         tool: &OsStr,
         arguments: &[OsString],
         environment: &[(OsString, OsString)],
@@ -369,6 +412,8 @@ impl Ask {
             sources: Vec::new(),
             beside: String::new(),
             build: String::new(),
+            cache: variable("GOCACHE").map(PathBuf::from),
+            identity: String::new(),
         };
         let mut reads = Reads {
             directory,
@@ -384,7 +429,7 @@ impl Ask {
         let digests = reads
             .paths
             .iter()
-            .map(|path| read_digest(Path::new(path)))
+            .map(|path| exports.digest(Path::new(path)))
             .collect::<Option<Vec<_>>>()?;
         let at = Path::new(&step.directory);
         step.sources = sources
@@ -395,11 +440,8 @@ impl Ask {
             })
             .collect::<Option<_>>()?;
         step.beside = beside(Path::new(&step.sources.first()?.0));
-        Some(Self {
-            step,
-            outputs,
-            digests,
-        })
+        step.identity = step.made_of(&digests);
+        Some(Self { step, outputs })
     }
 }
 
@@ -613,6 +655,58 @@ impl Place {
     fn made(&self) -> Option<PathBuf> {
         fs::read_to_string(&self.ready).ok().map(PathBuf::from)
     }
+
+    /// Says that all of the output is at `made`.
+    fn ready(&self, made: &Path) -> Option<()> {
+        fs::write(&self.ready, made.to_str()?).ok()
+    }
+
+    /// Makes the output of `step` what `last` made of the same, if it did.
+    fn fill(&self, step: &Step, last: &Step, kept: &Path) -> Option<()> {
+        if last.identity != step.identity {
+            return None;
+        }
+        if step.is_vet() {
+            for (from, to) in kept_outputs(kept, &step.name).iter().zip(&self.outputs) {
+                if from.exists() {
+                    fs::copy(from, to).ok()?;
+                }
+            }
+        } else {
+            let archive = cached_output(last.cache.as_ref()?, &last.build)?;
+            let bytes = fs::read(archive).ok()?;
+            let build = build_id(&bytes)?.to_owned();
+            let placeholder = step.placeholder();
+            if build.len() != placeholder.len() {
+                return None;
+            }
+            fs::write(&self.outputs[0], renamed(bytes, &build, &placeholder)).ok()?;
+        }
+        self.ready(&self.outputs[0])
+    }
+}
+
+/// Where vet's outputs are kept.
+fn kept_outputs(kept: &Path, name: &str) -> [PathBuf; 2] {
+    let name = named(name);
+    ["facts", "stdout"].map(|kind| kept.join(format!("{name}.{kind}")))
+}
+
+/// `archive` with the build id `from` as `to`, of the same length.
+fn renamed(mut archive: Vec<u8>, from: &str, to: &str) -> Vec<u8> {
+    let places = memchr::memmem::find_iter(&archive, from.as_bytes()).collect::<Vec<_>>();
+    places
+        .into_iter()
+        .for_each(|at| archive[at..at + to.len()].copy_from_slice(to.as_bytes()));
+    archive
+}
+
+/// An archive's build id: which action made it, and what is in it.
+fn build_id(archive: &[u8]) -> Option<&str> {
+    let head = &archive[..archive.len().min(1024)];
+    let at = memchr::memmem::find(head, b"\nbuild id \"")? + 11;
+    let end = at + memchr::memchr(b'"', &head[at..])?;
+    std::str::from_utf8(&head[at..end]).ok()
 }
 
 /// Runs the tool `arguments` names (the run's directory, what is kept for the
@@ -629,18 +723,24 @@ pub fn run_ahead(arguments: &[OsString]) -> i32 {
     };
     let (directory, kept) = (Path::new(directory), Path::new(kept));
     let environment = std::env::vars_os().collect::<Vec<_>>();
-    if arguments == ["-V=full"] {
-        trace(&format!("version {}", tool.display()));
-        return version(kept, tool, arguments, &environment);
-    }
     let imported = std::env::var("TOOLEXEC_IMPORTPATH").unwrap_or_default();
     let short = Path::new(tool)
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    if arguments == ["-V=full"] {
+        trace(&format!("version {short}"));
+        return version(kept, tool, arguments, &environment);
+    }
     trace(&format!("ask {short} {imported}"));
-    let ask = Ask::of(directory, tool, arguments, &environment);
+    let ask = Ask::of(
+        directory,
+        &Exports::read(kept),
+        tool,
+        arguments,
+        &environment,
+    );
     let Some(ask) = ask else {
         trace(&format!("unknown {short} {imported}"));
         let code = passed_on(tool, arguments);
@@ -648,33 +748,57 @@ pub fn run_ahead(arguments: &[OsString]) -> i32 {
         return code;
     };
     ask.write_down(directory);
-    let place = Place::of(directory, &ask.step.identity(&ask.digests));
+    let place = Place::of(directory, &ask.step.identity);
     trace(&format!("known {short} {imported}"));
-    let claimed = place.claim();
+    let held = match place.claim() {
+        // Not begun yet: made here, for Go and for what is ahead of it.
+        Some(Claim::Own(held)) => {
+            if let Some(last) = Step::last(kept, &ask.step.name) {
+                trace(&format!("last {short} {imported}"));
+                place.fill(&ask.step, &last, kept);
+            }
+            Some(held)
+        }
+        Some(Claim::Other) => None,
+        None => return passed_on(tool, arguments),
+    };
     trace(&format!(
         "{} {short} {imported}",
-        match &claimed {
-            Some(Claim::Own(_)) => "own",
-            Some(Claim::Other) => "waited",
-            None => "unlocked",
-        }
+        if held.is_some() { "own" } else { "waited" }
     ));
-    match claimed {
-        Some(Claim::Other) if ask.given(&place).is_some() => {
-            trace(&format!("given {short} {imported}"));
-            0
-        }
-        // Not begun yet: made here, for Go and for what is ahead of it.
-        Some(Claim::Own(_held)) => {
+    if ask.given(&place).is_some() {
+        trace(&format!("given {short} {imported}"));
+        // TRACE: does Go's own tool make the same, byte for byte?
+        if std::env::var_os("SUPERCOV_GO_AHEAD_VERIFY").is_some() {
+            let now = || {
+                let outputs = ask.outputs.iter();
+                outputs
+                    .map(|path| std::fs::read(path).ok())
+                    .collect::<Vec<_>>()
+            };
+            let given = now();
+            ask.outputs.iter().for_each(|path| {
+                let _ = std::fs::remove_file(path);
+            });
             let code = passed_on(tool, arguments);
-            trace(&format!("ran {short} {imported}"));
-            if code == 0 {
-                let _ = fs::write(&place.ready, ask.outputs[0].to_string_lossy().as_bytes());
-            }
-            code
+            let same = code == 0 && given == now();
+            let said = if same { "SAME" } else { "DIFFERENT" };
+            trace(&format!("{said} {short} {imported}"));
+            return code;
         }
-        _ => passed_on(tool, arguments),
+        return 0;
     }
+    let ran = match Command::new(tool).args(arguments).launch_output() {
+        Ok(ran) => ran,
+        Err(error) => return could_not_start(tool, &error),
+    };
+    trace(&format!("ran {short} {imported}"));
+    let _ = std::io::stdout().write_all(&ran.stdout);
+    let _ = std::io::stderr().write_all(&ran.stderr);
+    if held.is_some() && ran.status.success() && ran.stdout.is_empty() && ran.stderr.is_empty() {
+        let _ = ask.hand_on(&place);
+    }
+    ran.status.code().unwrap_or(1)
 }
 
 /// What the tool says it is, which Go asks each tool on every start.
@@ -719,22 +843,30 @@ impl Ask {
         }
         for (made, wanted) in place.outputs.iter().zip(&self.outputs) {
             // Vet makes no file where it has nothing to say.
-            let Ok(mut bytes) = fs::read(made) else {
+            let Ok(bytes) = fs::read(made) else {
                 continue;
             };
-            let build = self.step.build.as_bytes();
-            if !build.is_empty() {
-                let identity = self.step.identity(&self.digests);
-                let placeholder = self.step.placeholder(&identity);
-                let places =
-                    memchr::memmem::find_iter(&bytes, placeholder.as_bytes()).collect::<Vec<_>>();
-                places
-                    .into_iter()
-                    .for_each(|at| bytes[at..at + build.len()].copy_from_slice(build));
-            }
+            let bytes = if self.step.is_vet() {
+                bytes
+            } else {
+                renamed(bytes, &self.step.placeholder(), &self.step.build)
+            };
             fs::write(wanted, bytes).ok()?;
         }
         Some(())
+    }
+
+    /// The outputs the tool Go started made, for the steps ahead of it: vet's
+    /// are kept from here, a package from Go's cache.
+    fn hand_on(&self, place: &Place) -> Option<()> {
+        if self.step.is_vet() {
+            for (made, to) in self.outputs.iter().zip(&place.outputs) {
+                if made.exists() {
+                    fs::copy(made, to).ok()?;
+                }
+            }
+        }
+        place.ready(&self.outputs[0])
     }
 
     /// Notes what was asked for: which step makes each output, for the steps
@@ -744,8 +876,7 @@ impl Ask {
             let _ = fs::write(maker_of(directory, output), &self.step.name);
         }
         let step = serde_json::to_vec(&self.step).expect("plain data serializes");
-        let name = format!("{}.json", named(&self.step.name));
-        let _ = fs::write(directory.join("asked").join(name), step);
+        let _ = fs::write(directory.join("asked").join(named(&self.step.name)), step);
     }
 }
 
@@ -765,8 +896,9 @@ pub(crate) fn kept_for(
     environment: &[(OsString, OsString)],
 ) -> PathBuf {
     let variables = tool_variables(environment);
+    let kind = crate::go_kept::kind();
     let name = digest(
-        [env!("CARGO_PKG_VERSION")]
+        [kind.as_str()]
             .into_iter()
             .chain(command.iter().map(String::as_str))
             .chain(["environment"])
@@ -812,10 +944,12 @@ impl Ahead {
             crate::threads::spawn(move || {
                 Making {
                     directory,
+                    exports: Exports::read(&kept),
                     environment,
                     ended,
                     state: Mutex::new(Tasks::of(&kept)),
                     changed: Condvar::new(),
+                    kept,
                 }
                 .all();
             })
@@ -852,22 +986,53 @@ impl Ahead {
         self.stop();
         trace("stopped");
         let mut index = Index::read(&self.kept);
+        let mut exports = Exports::read(&self.kept);
         let asked = fs::read_dir(self.directory.join("asked"))
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|entry| {
-                let step = serde_json::from_slice::<Step>(&fs::read(entry.path()).ok()?).ok()?;
-                fs::rename(entry.path(), self.kept.join(entry.file_name())).ok()?;
-                Some((step.name.clone(), step.asked()))
-            })
+            .filter_map(|entry| self.keep(&entry.path(), &mut exports))
             .collect::<Vec<_>>();
-        if asked.is_empty() {
-            return;
+        if !asked.is_empty() {
+            index.steps.extend(asked);
+            let text = serde_json::to_vec(&index).expect("plain data serializes");
+            let _ = fs::write(self.kept.join(INDEX), text);
+            let lines = exports
+                .0
+                .iter()
+                .map(|(contents, exports)| format!("{contents} {exports}\n"))
+                .collect::<String>();
+            let _ = fs::write(self.kept.join(EXPORTS), lines);
         }
-        index.steps.extend(asked);
-        let text = serde_json::to_vec(&index).expect("plain data serializes");
-        let _ = fs::write(self.kept.join(INDEX), text);
+        trace("kept");
+    }
+
+    /// Keeps the step noted at `asked`, with what it made.
+    fn keep(&self, asked: &Path, exports: &mut Exports) -> Option<(String, Asked)> {
+        let mut step = serde_json::from_slice::<Step>(&fs::read(asked).ok()?).ok()?;
+        let place = Place::of(&self.directory, &step.identity);
+        if !place.ready.exists() {
+            step.identity.clear();
+        } else if step.is_vet() {
+            for (from, to) in place
+                .outputs
+                .iter()
+                .zip(kept_outputs(&self.kept, &step.name))
+            {
+                let _ = fs::remove_file(&to);
+                let _ = fs::rename(from, to);
+            }
+        } else if let Some(archive) = cached_output(step.cache.as_ref()?, &step.build)
+            && let Some(contents) = cached_contents(&archive)
+        {
+            exports
+                .0
+                .insert(contents.to_owned(), read_digest(&archive)?);
+        }
+        let file = self.kept.join(format!("{}.json", named(&step.name)));
+        let text = serde_json::to_vec(&step).expect("plain data serializes");
+        fs::write(file, text).ok()?;
+        Some((step.name.clone(), step.asked()))
     }
 
     fn stop(&mut self) {
@@ -919,10 +1084,7 @@ fn content_id(archive: &Path) -> Option<String> {
         .take(1024)
         .read_to_end(&mut head)
         .ok()?;
-    let at = memchr::memmem::find(&head, b"\nbuild id \"")? + 11;
-    let end = at + memchr::memchr(b'"', &head[at..])?;
-    let id = std::str::from_utf8(&head[at..end]).ok()?;
-    Some(id.rsplit_once('/')?.1.to_owned())
+    Some(build_id(&head)?.rsplit_once('/')?.1.to_owned())
 }
 
 /// The same, as Go will work it out: a digest of the archive with nothing
@@ -957,8 +1119,6 @@ struct Task {
 struct Tasks {
     tasks: Vec<Task>,
     under_way: usize,
-    /// Go's build cache.
-    cache: Option<PathBuf>,
 }
 
 /// A file now: its digest and its bytes.
@@ -1030,8 +1190,7 @@ impl Tasks {
         places: &BTreeMap<&str, Option<usize>>,
         now: &Now,
     ) -> Option<Task> {
-        let file = kept.join(format!("{}.json", named(name)));
-        let mut step = serde_json::from_slice::<Step>(&fs::read(file).ok()?).ok()?;
+        let mut step = Step::last(kept, name)?;
         let mut rank = 0;
         for (path, contents) in &mut step.sources {
             let (digest, bytes) = now.get(path.as_str())?.as_ref()?;
@@ -1041,12 +1200,6 @@ impl Tasks {
         if step.beside != beside(Path::new(&step.sources.first()?.0)) {
             return None;
         }
-        self.cache = self.cache.take().or_else(|| {
-            step.reads.iter().find_map(|read| match read {
-                Read::Cached(path) => Path::new(path).ancestors().nth(2).map(Path::to_owned),
-                Read::Made(_) => None,
-            })
-        });
         let mut waits_for = BTreeSet::new();
         let paths = step
             .reads
@@ -1059,7 +1212,11 @@ impl Tasks {
                         Some(None)
                     }
                     Some(None) => None,
-                    None => self.last_output(index.steps.get(maker)?).map(Some),
+                    None => {
+                        let build = &index.steps.get(maker)?.build;
+                        let path = cached_output(step.cache.as_ref()?, build)?;
+                        Some(Some(path.to_str()?.to_owned()))
+                    }
                 },
             })
             .collect::<Option<Vec<_>>>()?;
@@ -1073,11 +1230,6 @@ impl Tasks {
         })
     }
 
-    fn last_output(&self, asked: &Asked) -> Option<String> {
-        let path = cached_output(self.cache.as_ref()?, &asked.build)?;
-        path.to_str().map(str::to_owned)
-    }
-
     /// The step to begin next: of those that wait for nothing the one with
     /// most behind it.
     fn next(&mut self) -> Option<usize> {
@@ -1088,7 +1240,7 @@ impl Tasks {
             .position(|task| task.is_ready() && !task.needed)
         {
             self.tasks[at].begun = true;
-            let path = self.last_output(&self.tasks[at].step.asked());
+            let path = self.tasks[at].step.last_output();
             self.done(at, path, false);
         }
         let next = (0..self.tasks.len())
@@ -1131,6 +1283,14 @@ fn in_order<'a>(
     order.push(name);
 }
 
+impl Step {
+    /// Where Go's cache has the package this step made the last time.
+    fn last_output(&self) -> Option<String> {
+        let path = cached_output(self.cache.as_ref()?, &self.build)?;
+        path.to_str().map(str::to_owned)
+    }
+}
+
 impl Task {
     fn is_ready(&self) -> bool {
         !self.begun && self.waits_for.is_empty()
@@ -1140,6 +1300,8 @@ impl Task {
 /// The making of a run's tasks.
 struct Making {
     directory: PathBuf,
+    kept: PathBuf,
+    exports: Exports,
     environment: Vec<(OsString, OsString)>,
     ended: Arc<AtomicBool>,
     state: Mutex<Tasks>,
@@ -1177,10 +1339,9 @@ impl Making {
             };
             let step = state.tasks[at].step.clone();
             let paths = state.tasks[at].paths.clone();
-            let last = state.last_output(&step.asked());
             drop(state);
             trace(&format!("ahead-begins {}", step.name));
-            let made = self.make(&step, paths, last.as_deref());
+            let made = self.make(&step, paths);
             trace(&format!(
                 "ahead-ends {} {:?}",
                 step.name,
@@ -1196,38 +1357,42 @@ impl Making {
         self.changed.notify_all();
     }
 
-    /// Where the output of `step` is and whether it is another than `last`,
-    /// once its tool passed and printed nothing.
-    fn make(
-        &self,
-        step: &Step,
-        paths: Vec<Option<String>>,
-        last: Option<&str>,
-    ) -> Option<(String, bool)> {
+    /// Where the output of `last` is with the files as they are now, and
+    /// whether it is another, once its tool passed and printed nothing.
+    fn make(&self, last: &Step, paths: Vec<Option<String>>) -> Option<(String, bool)> {
         let paths = paths.into_iter().collect::<Option<Vec<_>>>()?;
         let digests = paths
             .iter()
-            .map(|path| read_digest(Path::new(path)))
+            .map(|path| self.exports.digest(Path::new(path)))
             .collect::<Option<Vec<_>>>()?;
-        let identity = step.identity(&digests);
-        let place = Place::of(&self.directory, &identity);
-        if let Claim::Own(_held) = place.claim()? {
-            self.run(step, &identity, &place, &paths)?;
-            fs::write(&place.ready, place.outputs[0].to_string_lossy().as_bytes()).ok()?;
+        let step = Step {
+            identity: last.made_of(&digests),
+            ..last.clone()
+        };
+        let place = Place::of(&self.directory, &step.identity);
+        let held = place.claim()?;
+        if matches!(held, Claim::Own(_)) {
+            if place.fill(&step, last, &self.kept).is_some() {
+                return Some((place.outputs[0].to_str()?.to_owned(), false));
+            }
+            self.run(&step, &place, &paths)?;
+            place.ready(&place.outputs[0])?;
         }
         let made = place.made()?;
-        // Go has worked it out for its own already, and says so in the file.
-        let now = if made == place.outputs[0] {
-            future_content_id(&made, &step.placeholder(&identity))
+        // One that Go's own tool made is as Go will find it in its cache.
+        let now = if made == place.outputs[0] && !step.is_vet() {
+            future_content_id(&made, &step.placeholder())
         } else {
             None
         };
-        let before = last.and_then(|last| content_id(Path::new(last)));
-        let same = !step.is_vet() && now.is_some() && now == before;
+        let before = last
+            .last_output()
+            .and_then(|last| content_id(Path::new(&last)));
+        let same = now.is_some() && now == before;
         Some((made.to_str()?.to_owned(), !same))
     }
 
-    fn run(&self, step: &Step, identity: &str, place: &Place, paths: &[String]) -> Option<()> {
+    fn run(&self, step: &Step, place: &Place, paths: &[String]) -> Option<()> {
         let outputs = place
             .outputs
             .iter()
@@ -1237,13 +1402,13 @@ impl Making {
         if let Some(embedded) = &step.embedded {
             fs::write(&place.embedded, embedded).ok()?;
         }
-        let own = self.directory.join(identity);
+        let own = self.directory.join(&step.identity);
         let arguments = step
             .arguments
             .iter()
             .map(|argument| match argument.as_str() {
                 OUTPUT => place.outputs[0].clone().into_os_string(),
-                BUILD => step.placeholder(identity).into(),
+                BUILD => step.placeholder().into(),
                 CONFIG => place.config.clone().into_os_string(),
                 EMBEDDED => place.embedded.clone().into_os_string(),
                 _ => argument.replace(DIRECTORY, &own.to_string_lossy()).into(),

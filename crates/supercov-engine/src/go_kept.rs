@@ -159,7 +159,7 @@ struct Header {
 }
 
 /// What decides how every file is instrumented, whatever it holds.
-fn kind() -> String {
+pub(crate) fn kind() -> String {
     format!(
         "{} {} {:?}",
         env!("CARGO_PKG_VERSION"),
