@@ -2261,16 +2261,22 @@ const JVM_REPORTS: &[&str] = &[
 ];
 
 /// Whether a file a JVM build wrote is the build's own state or what it
-/// compiled, rather than a report: anything in Gradle's own directory, and
-/// anything in a module's output directory outside the report directories.
-/// An output directory is `target` beside a `pom.xml` and `build` beside a
-/// Gradle build file, so a package named `build` is not one.
-fn jvm_build_state(workspace: &Path, relative: &Path) -> bool {
+/// compiled, rather than a report: anything in Gradle's own directory (each
+/// build of the project has one, `buildSrc` too), and anything in a module's
+/// output directory outside the report directories. An output directory is
+/// `target` beside a `pom.xml` and `build` in a project of a Gradle build,
+/// so a package named `build` is not one. `projects` says of each directory
+/// already asked about whether it is such a project.
+fn jvm_build_state(
+    workspace: &Path,
+    relative: &Path,
+    projects: &mut BTreeMap<PathBuf, bool>,
+) -> bool {
     let parts = relative
         .components()
         .map(|part| part.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
-    if parts.first().is_some_and(|first| first == ".gradle") {
+    if parts.iter().any(|part| part == ".gradle") {
         return true;
     }
     // The copy's build files carry what Supercov added to them.
@@ -2292,22 +2298,22 @@ fn jvm_build_state(workspace: &Path, relative: &Path) -> bool {
     {
         return true;
     }
-    let mut module = workspace.to_path_buf();
+    let mut module = PathBuf::new();
     // A file's path has a part at least.
     parts
         .iter()
         .enumerate()
         .find_map(|(index, part)| {
             let output = match part.as_str() {
-                "target" => module.join("pom.xml").is_file(),
-                "build" => [
-                    "build.gradle",
-                    "build.gradle.kts",
-                    "settings.gradle",
-                    "settings.gradle.kts",
-                ]
-                .iter()
-                .any(|file| module.join(file).is_file()),
+                "target" => workspace.join(&module).join("pom.xml").is_file(),
+                "build" => match projects.get(&module) {
+                    Some(project) => *project,
+                    None => {
+                        let project = crate::jvm_project::is_gradle_project(workspace, &module);
+                        projects.insert(module.clone(), project);
+                        project
+                    }
+                },
                 _ => false,
             };
             if output {
@@ -2363,6 +2369,7 @@ pub fn sync_outputs_of(
     let mut built = BTreeSet::new();
     let mut built_directories = BuiltDirectories::new(root);
     let mut cargo_targets = CargoTargets::new(workspace);
+    let mut gradle_projects = BTreeMap::new();
     for (relative, state) in &current {
         if baseline.entries.get(relative) == Some(state) || run_state(relative) {
             continue;
@@ -2403,7 +2410,7 @@ pub fn sync_outputs_of(
                     }
                 }
                 CommandOutputs::Jvm => {
-                    if jvm_build_state(workspace, relative) {
+                    if jvm_build_state(workspace, relative, &mut gradle_projects) {
                         built.insert(relative.clone());
                     }
                 }
@@ -4557,6 +4564,8 @@ mod tests {
             // The build files are the copy's before the command runs.
             write(&workspace, "pom.xml", b"<project/>");
             write(&workspace, "app/build.gradle.kts", b"plugins {}");
+            write(&workspace, "core/spring-core.gradle", b"plugins {}");
+            write(&workspace, "client/src/main/java/D.java", b"class D {}");
             let baseline = workspace_output_baseline(&workspace).unwrap();
             for (file, contents) in files {
                 write(&workspace, file, contents);
@@ -4607,7 +4616,10 @@ mod tests {
                     ),
                     ("app/build/classes/kotlin/main/A.class", b"\xca\xfe\xba\xbe"),
                     ("app/build/tmp/compileKotlin/cache.txt", b"state"),
+                    ("core/build/tmp/compileJava/previous.bin", b"state"),
+                    ("client/build/tmp/compileJava/previous.bin", b"state"),
                     (".gradle/8.10/fileHashes/fileHashes.lock", b"lock"),
+                    ("buildSrc/.gradle/8.10/fileHashes/fileHashes.lock", b"lock"),
                     ("pom.xml", b"<project><!-- changed --></project>"),
                     // A package named `build` is not a build's output.
                     ("src/build/notes.txt", b"kept"),

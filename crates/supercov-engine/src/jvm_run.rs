@@ -352,8 +352,9 @@ pub struct DirectJvmRunResult {
 
 /// What one copy keeps from its last run so the build compiles only what
 /// changed: each Maven module's `target` (or Gradle project's `build`, and
-/// Gradle's `.gradle`), and the digest of every Java and Kotlin source of
-/// those modules as that run left it.
+/// each Gradle build's `.gradle`, where it remembers what it ran), and the
+/// digest of every Java and Kotlin source of those modules as that run left
+/// it.
 ///
 /// A copy is refreshed from the project for every run, so every source in
 /// it, and every source the instrumentation rewrites, was newer than any
@@ -385,30 +386,35 @@ struct CarriedBuild {
 /// is left out: what is not carried is built again.
 fn carried_build(build: JvmBuild, previous: &Path) -> CarriedBuild {
     let mut carried = CarriedBuild::default();
-    // Each module's output, and what the build keeps at the root.
-    let (output, build_files, at_root): (&str, &[&str], &[&str]) = match build {
-        JvmBuild::Maven => ("target", &["pom.xml"], &[]),
-        JvmBuild::Gradle => ("build", &["build.gradle", "build.gradle.kts"], &[".gradle"]),
+    // Each module's output.
+    let output = match build {
+        JvmBuild::Maven => "target",
+        JvmBuild::Gradle => "build",
         JvmBuild::Ant | JvmBuild::Plain => return carried,
     };
-    carried.outputs.extend(
-        at_root
-            .iter()
-            .filter(|name| previous.join(name).is_dir())
-            .map(PathBuf::from),
-    );
     let mut pending = Vec::new();
     let mut sources = Vec::new();
+    let mut modules = BTreeSet::new();
     // The project's own directory first, then each below it the walk finds.
     let mut relative = PathBuf::new();
     loop {
         let directory = previous.join(&relative);
-        let has_build_file = build_files
-            .iter()
-            .any(|name| directory.join(name).is_file());
-        if has_build_file && directory.join(output).is_dir() {
+        let module = if build == JvmBuild::Maven {
+            directory.join("pom.xml").is_file()
+        } else {
+            crate::jvm_project::is_gradle_project(previous, &relative)
+        };
+        // Gradle keeps its own state beside each build's root script: the
+        // project's, an included build's, `buildSrc`'s.
+        if build == JvmBuild::Gradle && directory.join(".gradle").is_dir() {
+            carried.outputs.push(relative.join(".gradle"));
+        }
+        if module && directory.join(output).is_dir() {
             carried.outputs.push(relative.join(output));
             carried.modules.push(relative.clone());
+        }
+        if module {
+            modules.insert(relative.clone());
         }
         // A directory that cannot be read holds nothing carried.
         // fault-site: jvm-run.carried-build.read-dir
@@ -431,8 +437,11 @@ fn carried_build(build: JvmBuild, previous: &Path) -> CarriedBuild {
         relative = next;
     }
     for source in sources {
-        let carried_module = owning_module(&source, previous, build_files)
-            .is_some_and(|module| carried.modules.contains(&module));
+        let carried_module = source
+            .ancestors()
+            .skip(1)
+            .find(|directory| modules.contains(*directory))
+            .is_some_and(|module| carried.modules.iter().any(|carried| carried == module));
         if carried_module {
             // A source that cannot be read is not carried, and is compiled.
             let path = previous.join(&source);
@@ -447,20 +456,6 @@ fn carried_build(build: JvmBuild, previous: &Path) -> CarriedBuild {
         }
     }
     carried
-}
-
-/// The nearest directory above `source` that holds a build file: the module
-/// that compiles it.
-fn owning_module(source: &Path, copy: &Path, build_files: &[&str]) -> Option<PathBuf> {
-    source
-        .ancestors()
-        .skip(1)
-        .find(|directory| {
-            build_files
-                .iter()
-                .any(|name| copy.join(directory).join(name).is_file())
-        })
-        .map(Path::to_path_buf)
 }
 
 /// Gives each source the last run compiled from the same bytes the time it
@@ -1195,57 +1190,153 @@ fn without_error_prone(build_file: &str) -> String {
     updated
 }
 
-/// Make the build run its tests again rather than reporting a cached result.
+/// What makes a Gradle build run its tests each time it is started.
 ///
-/// A test that does not run records nothing, and a run that measured half a
-/// suite without saying so is worse than one that took longer.
-fn command_with_fresh_results(
-    build: JvmBuild,
-    command: &[String],
-) -> (Vec<String>, Option<String>) {
-    let mut updated = command.to_vec();
-    match build {
-        JvmBuild::Gradle => {
-            if updated
-                .iter()
-                .any(|argument| argument == "--rerun-tasks" || argument == "--rerun")
-            {
-                return (updated, None);
-            }
-            // A flag on the end of `make test` is make's, and make refuses
-            // it; Gradle has no setting in the environment that says the
-            // same.
-            if !starts_gradle(command) {
-                return (
-                    updated,
-                    Some(
-                        "did not add --rerun-tasks: the command does not start Gradle itself, so a test task Gradle considers up to date may not run and would record no coverage; add --rerun-tasks where your command starts Gradle"
-                            .into(),
-                    ),
-                );
-            }
-            updated.push("--rerun-tasks".into());
-            (
-                updated,
-                Some(
-                    "added --rerun-tasks: Gradle skips a test task it considers up to date, and a task that does not run records no coverage"
-                        .into(),
-                ),
-            )
-        }
-        // Maven's default lifecycle re-runs surefire every time, and Gradle's
-        // build cache has no Maven equivalent worth defeating here. Ant's
-        // `<junit>` runs whenever its target does.
-        JvmBuild::Maven | JvmBuild::Ant | JvmBuild::Plain => (updated, None),
+/// Gradle skips a test task it finds up to date, or takes its result from the
+/// build cache, and a test that does not run records nothing: a run that
+/// measured half a suite without saying so is worse than one that took
+/// longer. A program the build starts itself (`JavaExec`) may run tests as
+/// well: JUnit's own launcher, a tool that drives it. Every other task runs
+/// where something changed, as in the project's own build. Said in the
+/// build's script, it holds however the command starts Gradle, through
+/// `make` or a script too; `--rerun-tasks`, which the command was given
+/// before, compiled every source again on every run, 25.4 s for kotlinpoet's
+/// tests where its own build took 14.9.
+///
+/// Maven's lifecycle runs Surefire every time, and Ant's `<junit>` whenever
+/// its target runs: neither needs this.
+fn gradle_tests_always_run(kotlin: bool) -> String {
+    let tasks = |class: &str| {
+        let class = if kotlin {
+            format!("<{class}>()")
+        } else {
+            format!("({class})")
+        };
+        format!(
+            "    tasks.withType{class}.configureEach {{\n        outputs.upToDateWhen {{ false }}\n    }}\n"
+        )
+    };
+    format!(
+        "\n// Added by Supercov: a test task Gradle finds up to date runs no test, and a\n// test that does not run records no coverage.\nallprojects {{\n{}{}}}\n",
+        tasks("org.gradle.api.tasks.testing.Test"),
+        tasks("org.gradle.api.tasks.JavaExec"),
+    )
+}
+
+/// The Gradle builds a project's modules with tests belong to, by directory:
+/// the project's own, `.`, and each one below it, an included build or
+/// `buildSrc`. A build's root script reaches the projects of that build
+/// alone.
+fn gradle_builds(workspace: &Path, modules: &[JvmModule]) -> BTreeSet<String> {
+    let below = modules
+        .iter()
+        .filter(|module| module.has_tests)
+        .flat_map(|module| {
+            module
+                .directory
+                .match_indices('/')
+                .map(|(end, _)| &module.directory[..end])
+                .chain([module.directory.as_str()])
+        })
+        .filter(|directory| {
+            directory
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name == "buildSrc")
+                || ["settings.gradle", "settings.gradle.kts"]
+                    .iter()
+                    .any(|name| workspace.join(directory).join(name).is_file())
+        });
+    [".".to_owned()]
+        .into_iter()
+        .chain(below.map(str::to_owned))
+        .collect()
+}
+
+/// The root script of one of a project's Gradle builds, as the copy has it.
+struct GradleScript {
+    /// Where it is, relative to the copy.
+    name: String,
+    text: String,
+    /// Whether the launcher, or Vintage, was added to it.
+    launcher: bool,
+    vintage: bool,
+}
+
+/// The root script of `build`, one of [`gradle_builds`], with what the
+/// listeners of its modules need and its tests always run. `tested` are the
+/// project's modules whose tests a listener is compiled with.
+fn gradle_script(workspace: &Path, build: &str, tested: &[(&str, Frameworks)]) -> GradleScript {
+    let directory = workspace.join(build);
+    let own = tested
+        .iter()
+        .filter_map(|(module, frameworks)| {
+            within_build(build, module).map(|inside| (inside, *frameworks))
+        })
+        .collect::<Vec<_>>();
+    // A module on TestNG as well keeps Gradle's TestNG framework: its own
+    // listener attributes it.
+    let junit4 = own
+        .iter()
+        .filter(|(_, frameworks)| frameworks.junit4 && !frameworks.testng)
+        .map(|(inside, _)| inside.clone())
+        .collect::<Vec<_>>();
+    // A build whose root holds only its settings, each project with a build
+    // file of its own, gets a root build file in the copy: Gradle reads one
+    // there as well, and the `allprojects` block reaches every project from
+    // it.
+    let name = ["build.gradle.kts", "build.gradle"]
+        .into_iter()
+        .find(|name| directory.join(name).is_file())
+        .unwrap_or(if directory.join("settings.gradle.kts").is_file() {
+            "build.gradle.kts"
+        } else {
+            "build.gradle"
+        });
+    let kotlin = name.ends_with(".kts");
+    let existing = fs::read_to_string(directory.join(name)).unwrap_or_default();
+    // The build's own version catalog, or the one it shares with the project.
+    let catalog = [directory.as_path(), workspace]
+        .iter()
+        .find_map(|root| fs::read_to_string(root.join("gradle/libs.versions.toml")).ok())
+        .unwrap_or_default();
+    let with_launcher = own
+        .iter()
+        .any(|(_, frameworks)| frameworks.platform || frameworks.junit4)
+        .then(|| gradle_with_launcher(&existing, kotlin, &catalog, &junit4))
+        .flatten();
+    let launcher = with_launcher.is_some();
+    let mut text = with_launcher.unwrap_or_else(|| existing.clone());
+    text.push_str(&gradle_tests_always_run(kotlin));
+    // A directory below the root with settings of its own may be a project of
+    // the build around it, whose script says this already.
+    if build != "." {
+        let added = text.split_off(existing.len());
+        text.push_str(&format!("\nif (project == rootProject) {{{added}}}\n"));
+    }
+    GradleScript {
+        name: if build == "." {
+            name.to_owned()
+        } else {
+            format!("{build}/{name}")
+        },
+        text,
+        launcher,
+        vintage: launcher && !junit4.is_empty(),
     }
 }
 
-/// Whether the command starts Gradle itself, rather than through a wrapper
-/// of its own (`make test`, a script) that Gradle's flags would not reach.
-fn starts_gradle(command: &[String]) -> bool {
-    command
-        .iter()
-        .any(|token| token == "gradle" || token.ends_with("gradlew"))
+/// `module`'s directory relative to `build`, one of [`gradle_builds`], when
+/// the build holds it.
+fn within_build(build: &str, module: &str) -> Option<String> {
+    if build == "." {
+        return Some(module.to_owned());
+    }
+    let inside = module.strip_prefix(build)?;
+    if inside.is_empty() {
+        return Some(".".to_owned());
+    }
+    inside.strip_prefix('/').map(str::to_owned)
 }
 
 /// Whether the command starts Maven itself.
@@ -1280,8 +1371,10 @@ struct InstrumentedWorkspace {
     modules: Vec<JvmModule>,
     /// Which file declared each test class, so a result can point at a source.
     declared_in: BTreeMap<String, String>,
-    /// The build file the launcher dependency was added to, if it was.
-    added_launcher: Option<&'static str>,
+    /// The build files the launcher dependency was added to.
+    added_launcher: Vec<String>,
+    /// The Gradle scripts told to run every test task again.
+    reruns_tests: Vec<String>,
     /// Modules whose own configuration asked for parallel execution and had it
     /// turned off in the copy, so the user hears that their suite ran a
     /// different way rather than discovering it from a test that now hangs.
@@ -1580,7 +1673,8 @@ fn instrument_workspace(
     // so the launcher API it implements has to be on the compile classpath. A
     // TestNG-only project needs none of that: it already depends on the
     // framework its own listener implements.
-    let mut added_launcher = None;
+    let mut added_launcher = Vec::new();
+    let mut reruns_tests = Vec::new();
     let mut serialised: BTreeSet<String> = BTreeSet::new();
     let mut concurrent: BTreeSet<String> = BTreeSet::new();
     let mut added_vintage = false;
@@ -1618,53 +1712,30 @@ fn instrument_workspace(
                 };
                 if let Some(updated) = updated {
                     write(&pom, &updated)?;
-                    added_launcher = Some("pom.xml");
+                    added_launcher = vec!["pom.xml".to_owned()];
                 }
             }
         }
-        JvmBuild::Gradle
-            if !modules.iter().any(|module| {
-                let frameworks = frameworks_of(&module.directory);
-                module.has_tests && (frameworks.platform || frameworks.junit4)
-            }) => {}
         JvmBuild::Gradle => {
-            // A module on TestNG as well keeps Gradle's TestNG framework: its
-            // own listener attributes it.
-            let junit4 = modules
+            // Read before any script is rewritten: once the root's names the
+            // launcher, every module reads as one on the platform. A module
+            // whose tests take no listener needs nothing to compile one.
+            let tested = modules
                 .iter()
-                .filter(|module| {
-                    let frameworks = frameworks_of(&module.directory);
-                    module.has_tests
-                        && frameworks.junit4
-                        && !frameworks.testng
-                        && !modular.contains(&module.directory)
-                })
-                .map(|module| module.directory.clone())
+                .filter(|module| module.has_tests && !modular.contains(&module.directory))
+                .map(|module| (module.directory.as_str(), frameworks_of(&module.directory)))
                 .collect::<Vec<_>>();
-            // A build whose root holds only its settings, each project with
-            // a build file of its own, gets a root build file in the copy:
-            // Gradle reads one there as well, and the `allprojects` block
-            // reaches every project from it.
-            let name = ["build.gradle.kts", "build.gradle"]
-                .into_iter()
-                .find(|name| workspace.join(name).is_file())
-                .unwrap_or(if workspace.join("settings.gradle.kts").is_file() {
-                    "build.gradle.kts"
-                } else {
-                    "build.gradle"
-                });
-            let path = workspace.join(name);
-            let existing = fs::read_to_string(&path).unwrap_or_default();
-            let catalog =
-                fs::read_to_string(workspace.join("gradle/libs.versions.toml")).unwrap_or_default();
-            if let Some(updated) =
-                gradle_with_launcher(&existing, name.ends_with(".kts"), &catalog, &junit4)
-            {
-                added_vintage |= !junit4.is_empty();
-                // fault-site: jvm-run.instrument-workspace.write-3
-                write(&path, &updated)?;
-                added_launcher = Some(name);
-            }
+            gradle_builds(workspace, &modules).iter().try_for_each(
+                |build| -> Result<(), String> {
+                    let script = gradle_script(workspace, build, &tested);
+                    // fault-site: jvm-run.instrument-workspace.write-3
+                    write(&workspace.join(&script.name), &script.text)?;
+                    added_vintage |= script.vintage;
+                    added_launcher.extend(script.launcher.then(|| script.name.clone()));
+                    reruns_tests.push(script.name);
+                    Ok(())
+                },
+            )?;
         }
         // Nothing resolves dependencies for a plain tree; whoever compiles it
         // supplies the classpath. An Ant build returned above.
@@ -1764,6 +1835,7 @@ fn instrument_workspace(
         modules,
         declared_in,
         added_launcher,
+        reruns_tests,
         serialised,
         concurrent,
         added_vintage,
@@ -2273,7 +2345,8 @@ fn instrument_ant(
         build: JvmBuild::Ant,
         modules: vec![module],
         declared_in,
-        added_launcher: None,
+        added_launcher: Vec::new(),
+        reruns_tests: Vec::new(),
         serialised: BTreeSet::new(),
         // `threads` on a `<junit>` forks a JVM per thread, each its own.
         concurrent: BTreeSet::new(),
@@ -2543,10 +2616,18 @@ pub fn run_direct_jvm(
             instrumented.project.instrumented.len(),
             workspace.display()
         );
-        if let Some(build_file) = instrumented.added_launcher {
+        if !instrumented.added_launcher.is_empty() {
+            let build_file = instrumented.added_launcher.join(", ");
             let _ = writeln!(
                 diagnostics,
                 "[supercov] added a test-scoped {LAUNCHER_ARTIFACT} to the workspace's {build_file}: per-test attribution comes from a JUnit Platform listener, and the API it implements is on the test runtime classpath but not the compile one. Your own {build_file} is untouched."
+            );
+        }
+        if !instrumented.reruns_tests.is_empty() {
+            let _ = writeln!(
+                diagnostics,
+                "[supercov] the workspace's {} runs every test task again: Gradle skips one it considers up to date, and a test that does not run records no coverage. What did not change is not compiled again.",
+                instrumented.reruns_tests.join(", ")
             );
         }
         if !instrumented.serialised.is_empty() {
@@ -2622,7 +2703,7 @@ pub fn run_direct_jvm(
             );
         }
 
-        let (mut command, note) = command_with_fresh_results(instrumented.build, &request.command);
+        let mut command = request.command.clone();
         // Apache RAT fails the build on a file without a license header, and
         // Supercov's runtime and listeners in the copy are such files: every
         // Apache Commons project stopped before its first test.
@@ -2661,9 +2742,6 @@ pub fn run_direct_jvm(
                 diagnostics,
                 "[supercov] added {added}: {names} check every source file in the build, and the workspace copy holds instrumented sources and Supercov's own runtime and listeners, written to no project's license headers or style. Your own build still runs the checks."
             );
-        }
-        if let Some(note) = note {
-            let _ = writeln!(diagnostics, "[supercov] {note}");
         }
         let test_started = Instant::now();
         let plan = ExecutionPlan {
@@ -3472,12 +3550,47 @@ mod tests {
         file(&gradle, "build/classes/G.class", "class");
         file(&gradle, ".gradle/state", "");
         file(&gradle, "src/main/java/G.java", "class G {}");
+        // A build of its own below it keeps its state beside its own script,
+        // and its scripts among the sources make no project of them.
+        file(&gradle, "buildSrc/build.gradle.kts", "");
+        file(&gradle, "buildSrc/build/classes/P.class", "class");
+        file(&gradle, "buildSrc/.gradle/state", "");
+        file(&gradle, "buildSrc/src/main/kotlin/P.kt", "class P");
+        file(&gradle, "buildSrc/src/main/kotlin/ours.gradle.kts", "");
+        // Named after its directory, as each of Spring Framework's is.
+        file(&gradle, "core/core.gradle", "");
+        file(&gradle, "core/build/classes/C.class", "class");
+        file(&gradle, "core/src/main/java/C.java", "class C {}");
+        // Built by the root's script alone, as each of Apache Kafka's is.
+        file(&gradle, "client/build/tmp/state", "");
+        file(&gradle, "client/src/main/java/D.java", "class D {}");
+        // A package of the name of an output is source.
+        file(&gradle, "core/src/main/java/build/E.java", "class E {}");
         let carried_gradle = carried_build(JvmBuild::Gradle, &gradle);
         assert_eq!(
-            carried_gradle.outputs,
-            [PathBuf::from(".gradle"), PathBuf::from("build")]
+            carried_gradle.outputs.iter().collect::<BTreeSet<_>>(),
+            [
+                ".gradle",
+                "build",
+                "buildSrc/.gradle",
+                "buildSrc/build",
+                "client/build",
+                "core/build"
+            ]
+            .map(PathBuf::from)
+            .iter()
+            .collect()
         );
-        assert_eq!(carried_gradle.digests.len(), 1);
+        assert_eq!(
+            carried_gradle.digests.keys().cloned().collect::<Vec<_>>(),
+            [
+                "buildSrc/src/main/kotlin/P.kt",
+                "client/src/main/java/D.java",
+                "core/src/main/java/C.java",
+                "src/main/java/G.java",
+            ]
+            .map(PathBuf::from)
+        );
 
         let workspace = base.join("workspace");
         file(&workspace, "src/main/java/A.java", "class A {}");
@@ -3893,44 +4006,116 @@ mod tests {
     }
 
     #[test]
-    fn gradle_is_told_to_run_the_tests_again() {
-        // Gradle skips a test task it considers up to date, and a task that
-        // does not run records nothing.
-        let (command, note) = command_with_fresh_results(
-            JvmBuild::Gradle,
-            &["./gradlew".to_owned(), "test".to_owned()],
-        );
-        assert_eq!(command, ["./gradlew", "test", "--rerun-tasks"]);
-        assert!(note.is_some());
-
-        // An author who already said so means it.
-        let (command, note) = command_with_fresh_results(
-            JvmBuild::Gradle,
-            &[
-                "./gradlew".to_owned(),
-                "test".to_owned(),
-                "--rerun".to_owned(),
-            ],
-        );
-        assert_eq!(command, ["./gradlew", "test", "--rerun"]);
-        assert!(note.is_none());
-
-        // Behind a wrapper the flag would be the wrapper's; it is left out
-        // and the run says so.
-        let (command, note) =
-            command_with_fresh_results(JvmBuild::Gradle, &["make".to_owned(), "test".to_owned()]);
-        assert_eq!(command, ["make", "test"]);
-        assert!(note.is_some_and(|note| note.starts_with("did not add --rerun-tasks")));
-        assert!(starts_gradle(&["gradle".to_owned(), "test".to_owned()]));
+    fn a_command_that_starts_maven_itself_is_told_from_one_that_does_not() {
         assert!(starts_maven(&["./mvnw".to_owned(), "verify".to_owned()]));
         assert!(starts_maven(&["mvn".to_owned()]));
         assert!(!starts_maven(&["make".to_owned(), "test".to_owned()]));
+    }
 
-        // Maven's lifecycle re-runs surefire every time; nothing to defeat.
-        let (command, note) =
-            command_with_fresh_results(JvmBuild::Maven, &["mvn".to_owned(), "test".to_owned()]);
-        assert_eq!(command, ["mvn", "test"]);
-        assert!(note.is_none());
+    /// Only what may run tests is kept from being up to date, in the
+    /// dialect of each script.
+    #[test]
+    fn gradle_is_told_to_run_the_tests_again() {
+        let groovy = gradle_tests_always_run(false);
+        assert!(
+            groovy.contains(
+                "    tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {\n        outputs.upToDateWhen { false }\n    }\n"
+            ),
+            "{groovy}"
+        );
+        assert!(
+            groovy.contains("tasks.withType(org.gradle.api.tasks.JavaExec).configureEach {"),
+            "{groovy}"
+        );
+        let kotlin = gradle_tests_always_run(true);
+        assert!(
+            kotlin.contains(
+                "    tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {\n        outputs.upToDateWhen { false }\n    }\n"
+            ),
+            "{kotlin}"
+        );
+        assert!(kotlin.contains("\nallprojects {\n"), "{kotlin}");
+    }
+
+    /// `buildSrc` and an included build are builds of their own: the root's
+    /// script reaches none of their projects.
+    #[test]
+    fn a_build_inside_a_gradle_project_gets_what_the_root_s_script_cannot_give_it() {
+        let root = temporary_root("gradle-builds");
+        write(&root.join("build.gradle"), "plugins { id 'java' }\n").unwrap();
+        write(&root.join("settings.gradle"), "includeBuild 'logic'\n").unwrap();
+        java_module(&root, "app", true);
+        java_module(&root, "buildSrc", true);
+        write(
+            &root.join("buildSrc/build.gradle.kts"),
+            "plugins { java }\ndependencies { testImplementation(\"junit:junit:4.13.2\") }\n",
+        )
+        .unwrap();
+        write(
+            &root.join("logic/settings.gradle.kts"),
+            "include(\"rules\")\n",
+        )
+        .unwrap();
+        write(
+            &root.join("logic/gradle/libs.versions.toml"),
+            "[versions]\njunit = \"5.12.1\"\n[libraries]\njupiter = { module = \"org.junit.jupiter:junit-jupiter\", version.ref = \"junit\" }\n",
+        )
+        .unwrap();
+        java_module(&root, "logic/rules", true);
+        write(
+            &root.join("logic/rules/build.gradle.kts"),
+            "plugins { java }\ndependencies { testImplementation(\"org.testng:testng:7.10.2\") }\n",
+        )
+        .unwrap();
+        // A build of its own with nothing to test is left as it is.
+        write(&root.join("tools/settings.gradle"), "").unwrap();
+        write(&root.join("tools/build.gradle"), "plugins { id 'java' }\n").unwrap();
+        java_module(&root, "tools", false);
+
+        let instrumented = instrument_workspace(&root, &root.join("evidence"), false, None, None)
+            .expect("instrument");
+        assert_eq!(
+            instrumented.added_launcher,
+            ["build.gradle", "buildSrc/build.gradle.kts"]
+        );
+        assert_eq!(
+            instrumented.reruns_tests,
+            [
+                "build.gradle",
+                "buildSrc/build.gradle.kts",
+                "logic/build.gradle.kts"
+            ]
+        );
+        let script = |build: &str| fs::read_to_string(root.join(build)).unwrap();
+        // The root's own holds for its build whatever holds its directory.
+        assert!(
+            !script("build.gradle").contains("rootProject"),
+            "{}",
+            script("build.gradle")
+        );
+        let source = script("buildSrc/build.gradle.kts");
+        assert!(
+            source.contains("\nif (project == rootProject) {\n"),
+            "{source}"
+        );
+        assert!(source.contains("in listOf(\"\")"), "{source}");
+        assert!(
+            source.contains("tasks.withType<org.gradle.api.tasks.testing.Test>()"),
+            "{source}"
+        );
+        let logic = script("logic/build.gradle.kts");
+        assert!(!logic.contains(LAUNCHER_ARTIFACT), "{logic}");
+        assert!(logic.contains("outputs.upToDateWhen { false }"), "{logic}");
+        assert_eq!(script("tools/build.gradle"), "plugins { id 'java' }\n");
+        fs::remove_dir_all(&root).ok();
+
+        assert_eq!(within_build("logic", "logic").as_deref(), Some("."));
+        assert_eq!(
+            within_build("logic", "logic/rules").as_deref(),
+            Some("rules")
+        );
+        assert_eq!(within_build("logic", "logical"), None);
+        assert_eq!(within_build("logic", "app"), None);
     }
 
     #[test]
@@ -4731,12 +4916,6 @@ mod tests {
         // A file whose name merely ends in the class's does not declare it.
         let only = BTreeMap::from([("Baz".to_owned(), "src/MyBar.java".to_owned())]);
         assert_eq!(declaring_file(&only, "Bar"), None);
-        // An author who asked for every task to rerun is left as written.
-        let command = ["./gradlew".to_owned(), "--rerun-tasks".to_owned()];
-        assert_eq!(
-            command_with_fresh_results(JvmBuild::Gradle, &command),
-            (command.to_vec(), None)
-        );
     }
 
     #[test]
@@ -5197,7 +5376,7 @@ mod tests {
         let instrumented = instrument_workspace(&root, &root.join("evidence"), false, None, None)
             .expect("instrument");
         assert!(instrumented.added_vintage);
-        assert_eq!(instrumented.added_launcher, Some("build.gradle"));
+        assert_eq!(instrumented.added_launcher, ["build.gradle"]);
         let build = fs::read_to_string(root.join("build.gradle")).unwrap();
         assert!(build.contains("in [\"plain\"]"), "{build}");
         let resources = |module: &str, file: &str| {
@@ -5231,7 +5410,7 @@ mod tests {
             let instrumented =
                 instrument_workspace(&root, &root.join("evidence"), false, None, None)
                     .expect("instrument");
-            assert_eq!(instrumented.added_launcher, Some(build));
+            assert_eq!(instrumented.added_launcher, [build]);
             let made = fs::read_to_string(root.join(build)).unwrap();
             assert!(made.contains(LAUNCHER_ARTIFACT), "{made}");
             assert!(made.contains("allprojects"), "{made}");
@@ -5245,7 +5424,7 @@ mod tests {
     }
 
     #[test]
-    fn gradle_adds_nothing_where_no_module_needs_the_launcher_or_it_is_there() {
+    fn gradle_adds_no_launcher_where_no_module_needs_it_or_it_is_there() {
         let root = temporary_root("gradle-testng");
         write(&root.join("build.gradle"), "plugins { id 'java' }\n").unwrap();
         java_module(&root, "core", false);
@@ -5257,10 +5436,13 @@ mod tests {
         .unwrap();
         let instrumented = instrument_workspace(&root, &root.join("evidence"), false, None, None)
             .expect("instrument");
-        assert_eq!(instrumented.added_launcher, None);
+        assert!(instrumented.added_launcher.is_empty());
         assert_eq!(
             fs::read_to_string(root.join("build.gradle")).unwrap(),
-            "plugins { id 'java' }\n"
+            format!(
+                "plugins {{ id 'java' }}\n{}",
+                gradle_tests_always_run(false)
+            )
         );
         assert!(
             root.join("suite/src/test/resources")
@@ -5275,10 +5457,10 @@ mod tests {
         java_module(&root, ".", true);
         let instrumented = instrument_workspace(&root, &root.join("evidence"), false, None, None)
             .expect("instrument");
-        assert_eq!(instrumented.added_launcher, None);
+        assert!(instrumented.added_launcher.is_empty());
         assert_eq!(
             fs::read_to_string(root.join("build.gradle")).unwrap(),
-            declared
+            format!("{declared}{}", gradle_tests_always_run(false))
         );
         fs::remove_dir_all(&root).ok();
     }
@@ -5299,7 +5481,8 @@ mod tests {
         let instrumented = instrument_workspace(&root, &root.join("evidence"), false, None, None)
             .expect("instrument");
         assert!(!root.join("loose/pom.xml").exists());
-        assert_eq!(instrumented.added_launcher, Some("pom.xml"));
+        assert_eq!(instrumented.added_launcher, ["pom.xml"]);
+        assert!(instrumented.reruns_tests.is_empty());
         assert!(
             fs::read_to_string(root.join("app/pom.xml"))
                 .unwrap()
@@ -6983,7 +7166,7 @@ fn run_strong_jvm_with(
             instrumented.project.instrumented.len(),
             mutants.len()
         );
-        let (mut command, _) = command_with_fresh_results(instrumented.build, &request.command);
+        let mut command = request.command.clone();
         let mut maven_opts = None;
         let mut properties = instrumented
             .source_checks
