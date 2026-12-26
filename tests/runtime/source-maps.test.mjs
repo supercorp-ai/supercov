@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { basename, dirname, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { SourceMap } from "node:module";
 import hooks from "../../runtime/javascript/moduleHooks.cjs";
+import sourceMaps from "../../runtime/javascript/sourceMaps.cjs";
 
 // Where the module hooks see every module of a process, a file runs without
 // its source map and Supercov writes the stacks (moduleHooks.cjs).
@@ -158,6 +160,44 @@ console.log("maps", process.sourceMapsEnabled);
   assert.ok(lines.some((line) => /^at eval \(eval at <anonymous> \(file:\/copy\/main\.js:\d+:\d+\), <anonymous>:1:1\)$/.test(line)), lines.join("\n"));
   assert.match(result.out, /^maps false$/m);
   assert.deepEqual(stateOf(result), { ours: true, holding: true, needed: false, others: false, files: { "lib.js": false, "shelf.cjs": false } });
+});
+
+test("a map that is read line by line says what Node's own says", () => {
+  // The same each time: maps of a few lines, with lines that have no place,
+  // code of nobody's, names, more than one source, and columns far apart.
+  let seed = 7;
+  const random = (limit) => (seed = (seed * 48271) % 2147483647) % limit;
+  for (let round = 0; round < 300; round += 1) {
+    const lines = [];
+    const last = [0, 0, 0, 0];
+    for (let line = random(6); line >= 0; line -= 1) {
+      const places = [];
+      for (let place = random(5); place > 0; place -= 1) {
+        const moved = random(4) === 0 ? random(5000) : random(6);
+        const kind = random(4);
+        if (kind === 0) {
+          places.push(encoded(moved));
+          continue;
+        }
+        const next = [random(3), random(40), random(200), random(4)];
+        const fields = kind === 1 ? 4 : 3;
+        places.push([moved, ...next.slice(0, fields).map((value, field) => value - last[field])].map(encoded).join(""));
+        next.slice(0, fields).forEach((value, field) => { last[field] = value; });
+      }
+      lines.push(places.join(","));
+    }
+    const map = { version: 3, sources: ["a.js", "b.js", "c.js"], names: ["d", "e", "f", "g"], mappings: lines.join(";") };
+    const node = new SourceMap(map);
+    const own = new sourceMaps.LineMap(map);
+    // In any order: what is asked for later can be before what was read.
+    for (let ask = 0; ask < 40; ask += 1) {
+      const line = random(lines.length + 2);
+      const column = random(3) === 0 ? random(6000) : random(20);
+      const { originalSource, originalLine, originalColumn } = node.findEntry(line, column);
+      const expected = originalSource === undefined ? {} : { originalSource, originalLine, originalColumn };
+      assert.deepEqual(own.findEntry(line, column), expected, `${map.mappings} at ${line}:${column}`);
+    }
+  }
 });
 
 test("a file's map is read where it is when something asks for it", { skip }, t => {
