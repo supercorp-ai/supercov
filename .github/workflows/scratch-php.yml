@@ -18,8 +18,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: psr7, rounds: 5, skip: "", tools: "" }
-          - { project: php-parser, rounds: 5, skip: "", tools: "" }
+          - { project: diff, rounds: 3, skip: "xdebug-lines,xdebug-branches,xdebug-paths", tools: "" }
+          - { project: math, rounds: 2, skip: "xdebug-lines,xdebug-paths", tools: "" }
+          - { project: math13, rounds: 2, skip: "pcov,xdebug-lines,xdebug-branches,xdebug-paths", tools: "" }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -115,5 +116,36 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: vectors-${{ matrix.project }}
+          path: out
+          retention-days: 7
+
+  trial:
+    name: trial ${{ matrix.project }}
+    if: contains(github.event.head_commit.message, '[trial]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [math, diff]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+          tools: composer, pie
+          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/tools.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/project.sh ${{ matrix.project }}
+      - run: php/trial.sh ${{ matrix.project }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: trial-${{ matrix.project }}
           path: out
           retention-days: 7

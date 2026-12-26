@@ -12,6 +12,12 @@ case $name in math*) export CALCULATOR=Native ;; esac
 major=$(python3 -c "import sys; sys.path.insert(0, '$here'); import projects; print(projects.PROJECTS['$name']['phpunit'])")
 extension=$([ "$major" = 9 ] && echo "--extensions SupercovExtension" || echo "--extension SupercovExtension")
 php "$here/proto/bench.php" | tee "$out/bench.txt"
+# Xdebug needs hours for these two suites, so it is compared on the classes whose tests are quick.
+case $name in
+  diff) sed -i 's#<directory>tests</directory>#<directory>tests</directory><exclude>tests/Output/Integration</exclude>#' "$work/phpunit.xml" ;;
+  math) sed -i 's#<directory>tests</directory>#<directory>tests</directory><exclude>tests/BigDecimalTest.php</exclude><exclude>tests/BigIntegerTest.php</exclude>#' "$work/phpunit.xml" ;;
+esac
+grep -n "exclude\|<directory" "$work/phpunit.xml" || true
 
 rm -rf "$HOME/copy/$name" && mkdir -p "$HOME/copy" && cp -al "$work" "$HOME/copy/$name"
 php "$here/proto/instrument.php" "$HOME/copy/$name" "$source" "$out/manifest.json"
@@ -29,10 +35,8 @@ run() { # directory, label, environment...
 }
 ( cd "$work" && /usr/bin/time -f "%e s wall" php vendor/bin/phpunit | tail -4 )
 run "$HOME/copy/$name" ours PHP_INI_SCAN_DIR=":$HOME/ini/ours"
-if [ "$name" != math ]; then
   run "$work" xdebug-lines PHP_INI_SCAN_DIR=":$HOME/ini/theirs" SUPERCOV_XDEBUG=lines SUPERCOV_SOURCE="$work/$source"
   run "$work" xdebug-branches PHP_INI_SCAN_DIR=":$HOME/ini/theirs" SUPERCOV_XDEBUG=branches SUPERCOV_SOURCE="$work/$source"
-fi
 # The opcodes Xdebug's branches are numbered by.
 php -d zend_extension=xdebug.so -d xdebug.mode=coverage -d opcache.enable_cli=1 -d opcache.optimization_level=0 \
   -d opcache.opt_debug_level=0x10000 -d opcache.file_update_protection=0 -r '
