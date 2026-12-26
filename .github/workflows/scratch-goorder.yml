@@ -1,0 +1,58 @@
+name: scratch go ahead
+on:
+  push:
+    branches: [scratch/goorder]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      matrix:
+        include:
+          - { name: before, ref: b6e91d91803dda79db47ef1bc4b1c0968ec60a9f }
+          - { name: ahead, ref: "" }
+    name: build ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, ref: "${{ matrix.ref }}" }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: coverage-competitors, save-if: false }
+      - run: cargo build --locked --profile measure --bin supercov && mkdir -p out && cp target/measure/supercov out/${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "bin-${{ matrix.name }}", path: out, retention-days: 3 }
+  measure:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.27"]
+        project: [cobra, urfave-cli, testify, gin, zap, viper, prometheus-client, echo]
+        include:
+          - { project: cobra, repo: spf13/cobra, ref: v1.8.1, edit: command.go, rounds: 12 }
+          - { project: urfave-cli, repo: urfave/cli, ref: v2.27.5, edit: flag.go, rounds: 10 }
+          - { project: testify, repo: stretchr/testify, ref: v1.10.0, edit: assert/assertions.go, rounds: 6 }
+          - { project: gin, repo: gin-gonic/gin, ref: v1.10.0, edit: binding/binding.go, rounds: 9 }
+          - { project: zap, repo: uber-go/zap, ref: v1.27.0, edit: field.go, rounds: 8 }
+          - { project: viper, repo: spf13/viper, ref: v1.19.0, edit: util.go, rounds: 9 }
+          - { project: prometheus-client, repo: prometheus/client_golang, ref: v1.20.5, edit: prometheus/desc.go, rounds: 6 }
+          - { project: echo, repo: labstack/echo, ref: v4.12.0, edit: context.go, rounds: 9 }
+          - { go: "1.23", project: cobra-1-23, repo: spf13/cobra, ref: v1.8.1, edit: command.go, rounds: 12 }
+          - { go: "1.23", project: testify-1-23, repo: stretchr/testify, ref: v1.10.0, edit: assert/assertions.go, rounds: 6 }
+    name: ${{ matrix.project }} ${{ matrix.go }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: { actions: read, contents: read }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v6
+        with: { repository: "${{ matrix.repo }}", ref: "${{ matrix.ref }}", path: work/project, persist-credentials: false }
+      - uses: actions/setup-go@v6
+        with: { go-version: "${{ matrix.go }}", cache: false }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "bin-*", merge-multiple: true, path: bin }
+      - run: chmod +x bin/*; lscpu | grep 'Model name'; nproc; go version; cd work/project && go mod download
+      - run: |
+          python3 st/ahead.py work/project "${{ matrix.edit }}" ${{ matrix.rounds }} before=$PWD/bin/before ahead=$PWD/bin/ahead \
+            "nice=$PWD/bin/ahead;SUPERCOV_GO_AHEAD_MODE=nice" "niceall=$PWD/bin/ahead;SUPERCOV_GO_AHEAD_MODE=niceall" "wrap=$PWD/bin/ahead;SUPERCOV_GO_AHEAD_MODE=wrap"
