@@ -180,7 +180,7 @@ fn project(label: &str, files: &[(&str, &str)]) -> Project {
 
 /// Each mutant's verdict, without its file's name.
 fn verdicts(project: &Project) -> BTreeMap<String, String> {
-    let mutants = project.supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"]);
+    let mutants = project.supercov(&["runs", "latest", "mutants", "--json", "--limit", "100"]);
     let mutants = mutants.json();
     let mutants = mutants["data"]["mutants"].as_array().unwrap();
     let verdicts = mutants.iter().map(|mutant| {

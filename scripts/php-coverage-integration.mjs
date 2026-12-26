@@ -186,7 +186,7 @@ function assertMutants(project, name) {
     pass.stderr += `\n${file}:\n${readFileSync(resolve(project, file), 'utf8').slice(-3000)}`;
   }
   assert.equal(pass.status, 0, `${name}\n${pass.stdout}\n${pass.stderr}`);
-  const { mutants } = query(project, ['mutants', '--limit', '0']);
+  const { mutants } = query(project, ['mutants', '--limit', '100']);
   const verdicts = { 'no-coverage': [], timeout: [], survived: [], killed: [] };
   for (const { id, status, strong } of mutants) (verdicts[strong?.status ?? status] ??= []).push(id);
   const { killed, ...others } = verdicts;

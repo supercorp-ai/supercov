@@ -196,6 +196,41 @@ fn a_run_s_files_are_listed_with_what_is_around_each_mutant() {
     );
 }
 
+/// Every PHP file of a project's directory with all its mutants behind their
+/// switches, for `php -l`: one that PHP refuses costs every mutant of a file
+/// its verdict.
+#[test]
+#[ignore = "writes the switched files of the projects SUPERCOV_PHP_SWITCHED names"]
+fn the_switched_files_of_named_projects() {
+    let Ok(named) = std::env::var("SUPERCOV_PHP_SWITCHED") else {
+        return;
+    };
+    for each in named.split(',') {
+        let (project, written) = each.split_once('=').unwrap();
+        let project = Path::new(project);
+        let files = php_files(project, project);
+        let classes = Classes::of(project, &files);
+        let counts = crate::threads::parallel_map(&files, |file| {
+            let source = std::fs::read(project.join(file)).unwrap();
+            if build_php_obligations(file, &source).is_err()
+                || std::str::from_utf8(&source).is_err()
+            {
+                return (0, 0);
+            }
+            let listed = FileMutants::of(file, &source, &classes);
+            let all = (0..listed.ids.len()).collect::<Vec<_>>();
+            let switched = listed.switched(&all, 1);
+            let to = Path::new(written).join(file);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(to, &switched.code).unwrap();
+            (all.len(), switched.numbers.len())
+        });
+        let counts = counts.into_iter();
+        let (all, behind) = counts.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+        eprintln!("{each}: {all} mutants, {behind} behind a switch");
+    }
+}
+
 /// `SUPERCOV_INFECTION_PARITY=<project>:<directory>=<list>[,...]`: writes the
 /// mutants of the PHP files in a project's directory, one to a line, for
 /// `scripts/infection-parity.php` to compare with Infection's own.
@@ -220,6 +255,35 @@ fn the_mutants_of_named_projects() {
         let lines = listed.iter().map(|mutant| format!("{mutant}\n"));
         std::fs::write(list, lines.collect::<String>()).unwrap();
     }
+}
+
+/// What PHP counts or warns of as it reads a file is no switch's: how many
+/// loops a `break` leaves, and a `continue` in a `switch`.
+#[test]
+fn a_file_with_its_switches_is_one_that_php_takes() {
+    let source = "<?php function a($b) {
+        foreach ($b as $c) {
+            foreach ($c as $d) { if ($d) { break 2; } if (!$d) { continue 2; } break; }
+            switch ($c) { case 1: if ($c) { break; } b(); break; default: b(); }
+        }
+    }";
+    let nowhere = tempfile::tempdir().unwrap();
+    let classes = Classes::of(nowhere.path(), &[]);
+    let listed = FileMutants::of("a.php", source.as_bytes(), &classes);
+    let all = (0..listed.ids.len()).collect::<Vec<_>>();
+    let switched = listed.switched(&all, 1);
+    let alone = all.iter().filter(|index| switched.alone(**index).is_some());
+    let alone = alone.map(|index| listed.ids[*index].as_str());
+    assert_eq!(
+        alone.collect::<Vec<_>>(),
+        [
+            "a.php:3:50-3:51:DecrementInteger:1",
+            "a.php:3:50-3:51:IncrementInteger:3",
+            "a.php:3:75-3:76:DecrementInteger:1",
+            "a.php:3:75-3:76:IncrementInteger:3",
+            "a.php:4:45-4:51:Break_:continue;",
+        ]
+    );
 }
 
 /// What a program does, as its tree says it: without parentheses, braces and

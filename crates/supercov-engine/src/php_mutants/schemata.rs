@@ -99,8 +99,10 @@ struct Sites {
     source: Text,
     sites: Vec<Site>,
     fixed: Vec<Fixed>,
-    /// Each `break` whose `continue` PHP warns of as it reads the file.
-    in_switch: HashSet<usize>,
+    /// Where PHP refuses or warns of a mutant as it reads the file: each
+    /// `break` in a `switch`, whose `continue` it warns of, and how
+    /// many loops a `break` or `continue` leaves, which it counts.
+    refused: HashSet<usize>,
     /// The sites, functions, and loops (`true` for a `switch`) around.
     open: Vec<usize>,
     functions: Vec<Function>,
@@ -321,8 +323,14 @@ impl Sites {
             Node::Break(statement) => {
                 let from = self.functions.last().map_or(0, |function| function.loops);
                 if self.loops[from..].last() == Some(&true) {
-                    self.in_switch.insert(range(*statement).0);
+                    self.refused.insert(range(*statement).0);
                 }
+                self.refused
+                    .extend(statement.level.map(|level| range(level).0));
+            }
+            Node::Continue(statement) => {
+                self.refused
+                    .extend(statement.level.map(|level| range(level).0));
             }
             Node::FunctionCall(call) if calls(call.function, b"get_defined_vars") => {
                 self.fixed.push(Fixed {
@@ -683,7 +691,7 @@ impl FileMutants {
         let Sites {
             sites,
             fixed,
-            in_switch,
+            refused,
             ..
         } = found;
         let nested = Nested::of(&sites);
@@ -695,7 +703,7 @@ impl FileMutants {
             let edit = mutant.edited();
             let copy = nested
                 .around(&sites, &edit)
-                .filter(|_| mutant.can_be_switched(&self.text, &in_switch))
+                .filter(|_| mutant.can_be_switched(&self.text, &refused))
                 .and_then(|place| {
                     let within = sites[nested.order[place]].range;
                     let pieces = kept(&fixed, within, &edit);
@@ -770,15 +778,14 @@ impl Mutant {
     }
 
     /// Whether PHP takes it beside the code it replaces.
-    fn can_be_switched(&self, text: &[u8], in_switch: &HashSet<usize>) -> bool {
+    fn can_be_switched(&self, text: &[u8], refused: &HashSet<usize>) -> bool {
         let gone = &text[self.read.0..self.read.1];
         let yields = |code: &[u8]| {
             code.windows(5)
                 .any(|word| word.eq_ignore_ascii_case(b"yield"))
         };
         // A function that has a `yield` anywhere is a generator.
-        (!yields(gone) || yields(&self.text))
-            && !(self.mutator == "Break_" && in_switch.contains(&self.read.0))
+        (!yields(gone) || yields(&self.text)) && !refused.contains(&self.read.0)
     }
 }
 

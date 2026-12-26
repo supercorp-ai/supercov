@@ -211,7 +211,8 @@ impl Worker {
             from_theirs: matching(&theirs, &session.keys),
             told: HashSet::new(),
             loaded: HashSet::new(),
-            preloaded: false,
+            has_dependencies: false,
+            has_all: false,
             forks: hello.forks,
             took,
         };
@@ -338,8 +339,10 @@ struct Talk<'t, 'p> {
     told: HashSet<usize>,
     /// The files that a fork of it has already.
     loaded: HashSet<String>,
-    /// Whether it has loaded what the tests need.
-    preloaded: bool,
+    /// Whether it has loaded the classes the tests need, the dependencies'
+    /// first and then all.
+    has_dependencies: bool,
+    has_all: bool,
     forks: bool,
     /// How long the command takes to get to its tests.
     took: Duration,
@@ -363,14 +366,26 @@ impl Talk<'_, '_> {
             let tests = round.lists.tests(job.list).to_vec();
             let turns = tests.into_iter().map(|test| (test, round.turns(test)));
             let begun = round.has_begun();
-            let classes =
-                (begun && own.is_none() && !self.preloaded).then(|| round.classes.clone());
+            // Where a mutant has a file of its own, nobody may have loaded
+            // the original before it.
+            let missing = begun
+                && if own.is_some() {
+                    !self.has_dependencies
+                } else {
+                    !self.has_all
+                };
+            let classes = missing.then(|| {
+                let classes = round.classes.iter();
+                let wanted = classes.filter(|(_, theirs)| own.is_none() || **theirs);
+                wanted.map(|(class, _)| class.clone()).collect()
+            });
             (turns.collect::<Vec<_>>(), begun, round.strict, classes)
         };
         if let Some(classes) = classes {
             // Each fork has them then, and no longer loads its own.
-            self.loaded = self.load(classes.into_keys().collect())?;
-            self.preloaded = true;
+            self.loaded = self.load(classes)?;
+            self.has_dependencies = true;
+            self.has_all = own.is_none();
         }
         let list = job.list * 2 + usize::from(begun);
         if self.told.insert(list) {
@@ -417,6 +432,13 @@ impl Talk<'_, '_> {
         }))?;
         let said = self.line.hear(Duration::from_secs(seconds) + PATIENCE)?;
         let said: Said = serde_json::from_slice(&said).ok()?;
+        let on = match (job.mutant, own, cold) {
+            (None, ..) => "withoutMutants",
+            (_, _, true) => "started",
+            (_, Some(_), _) => "forkedWithFiles",
+            _ => "forked",
+        };
+        self.pass.spent(on, said.ms);
         Some(self.understood(said, cold))
     }
 

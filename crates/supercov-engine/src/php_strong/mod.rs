@@ -91,6 +91,8 @@ struct Pass<'p> {
     /// What the suites so far say of each.
     judged: Mutex<BTreeMap<usize, Judged>>,
     results: Mutex<std::fs::File>,
+    /// How many jobs of each kind there were, and how long they took.
+    spent: Mutex<BTreeMap<&'static str, (u64, u64)>>,
 }
 
 /// What the suites so far say of a mutant.
@@ -157,6 +159,7 @@ pub fn run_strong_php(request: &StrongPass, diagnostics: &mut dyn Write) -> Resu
         mutants: Vec::new(),
         judged: Mutex::default(),
         results: Mutex::new(results),
+        spent: Mutex::default(),
     };
     for test in &plan.tests {
         let duration = test.duration_ms.unwrap_or_default();
@@ -389,6 +392,13 @@ impl Pass<'_> {
         }
     }
 
+    fn spent(&self, on: &'static str, ms: u64) {
+        let mut spent = self.spent.lock().expect("spent");
+        let (jobs, all) = spent.entry(on).or_default();
+        *jobs += 1;
+        *all += ms;
+    }
+
     fn write(
         &self,
         id: &str,
@@ -433,6 +443,8 @@ impl Pass<'_> {
             "driver": "php",
             "durationMs": started.elapsed().as_millis() as u64,
             "mutants": self.mutants.len(),
+            // How many jobs of each kind there were, and their milliseconds.
+            "spent": *self.spent.lock().expect("spent"),
         });
         let mut results = self.results.lock().expect("results");
         let _ = fs::write_all(&mut results, format!("{summary}\n").as_bytes());
