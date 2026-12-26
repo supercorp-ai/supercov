@@ -654,13 +654,11 @@ impl Service {
     /// waits until there is something to answer it.
     pub(crate) fn start(root: &Path, copy: &Path, run: &Path) -> Result<Self, String> {
         let mut token = [0; 16];
-        let (listener, address) = getrandom::fill(&mut token)
-            .map_err(|error| error.to_string())
-            .and_then(|()| crate::rust_worker::local_listener())
-            .and_then(|listener| {
-                let address = listener.local_addr().map_err(|error| error.to_string());
-                address.map(|address| (listener, address))
-            })?;
+        getrandom::fill(&mut token).expect("a system has random numbers");
+        let (listener, address) = crate::rust_worker::local_listener().and_then(|listener| {
+            let address = listener.local_addr().map_err(|error| error.to_string());
+            address.map(|address| (listener, address))
+        })?;
         let shared = Arc::new(Shared {
             root: root.to_owned(),
             home: home(root)?,
@@ -1112,6 +1110,14 @@ mod tests {
         assert_eq!(answer, (NOT_MEASURED, String::new()));
         let why = "it is not measured, and was compiled as it is: no memory";
         assert_eq!(service.trouble()["Shop.csproj"], why);
+        // One that cannot be compiled is not started.
+        sdk(
+            &root.join("refuses"),
+            "echo 'error CS1: no'; exit 1",
+            "exit",
+        );
+        let (code, why) = shared.library(&targets("refuses"), "");
+        assert!(code == 1 && why.ends_with("error CS1: no"), "{why}");
         // One that starts as the run ends goes with it.
         shared.over.store(true, Ordering::SeqCst);
         let late = shared.start(&answers).unwrap();

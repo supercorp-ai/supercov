@@ -155,8 +155,8 @@ function solution(projects) {
 }
 
 function run(program, args, cwd, extra = {}) {
-  const result = spawnSync(program, args, { cwd, encoding: 'utf8', env: { ...environment, ...extra }, maxBuffer: 1 << 28 });
-  assert.equal(result.error, undefined, `${program} did not start: ${result.error}`);
+  const result = spawnSync(program, args, { cwd, encoding: 'utf8', env: { ...environment, ...extra }, maxBuffer: 1 << 28, timeout: 600_000 });
+  assert.equal(result.error, undefined, `${program} ${args.join(' ')}: ${result.error}\n${result.stdout}\n${result.stderr}`);
   return result;
 }
 
