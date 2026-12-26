@@ -34,7 +34,7 @@ use crate::{
     go_project::{
         PreparedGoProject, build_constraint, go_integrity_inputs, module_path, package_clause,
     },
-    go_test_harness::{GoTestFile, Harness, HarnessedFile, probe_size_file},
+    go_test_harness::{GENERATED_TEST_FILE, Harness, HarnessedFile, probe_size_file},
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
@@ -497,6 +497,13 @@ fn instrument_workspace(
         let mut declared_in = BTreeMap::new();
         let mut unattributed = BTreeSet::new();
         let mut harnessed = Vec::new();
+        let harness = Harness {
+            alias: RUNTIME_ALIAS,
+            import: import_for(&format!("{directory}/x.go")),
+            probe_count,
+            decision_widths: &project.decision_widths,
+            evidence_path: &evidence_literal,
+        };
         // Grouped from the tests, so a directory has one at least.
         tests
             .into_iter()
@@ -525,7 +532,6 @@ fn instrument_workspace(
                 harnessed.push(HarnessedFile {
                     external,
                     constraint: build_constraint(relative, source),
-                    names_the_harness: file.as_ref().is_ok_and(GoTestFile::names_the_harness),
                     declares_test_main: file.as_ref().map_or_else(
                         |_| declares_test_main_textually(source),
                         |file| file.declares_test_main,
@@ -559,7 +565,7 @@ fn instrument_workspace(
                     &named_for_the_project(
                         project_root,
                         relative,
-                        &rewrite(source, &file.edits).replace(RUNTIME_IMPORT, import_for(relative)),
+                        &harness.completed(&rewrite(source, &file.edits)),
                     ),
                 )?;
                 Ok(())
@@ -567,19 +573,11 @@ fn instrument_workspace(
         if harnessed.is_empty() {
             continue;
         }
-        Harness {
-            alias: RUNTIME_ALIAS,
-            import: import_for(&format!("{directory}/x.go")),
-            probe_count,
-            decision_widths: &project.decision_widths,
-            evidence_path: &evidence_literal,
-        }
-        .files(&package_of[&directory], &harnessed)
-        .into_iter()
-        .try_for_each(|(name, text)| {
+        if let Some(text) = harness.test_main(&package_of[&directory], &harnessed) {
+            let path = workspace.join(&directory).join(GENERATED_TEST_FILE);
             // fault-site: go-run.instrument-workspace
-            write(&workspace.join(&directory).join(name), &text)
-        })?;
+            write(&path, &text)?;
+        }
         packages.push(GoTestPackage {
             directory,
             evidence,
@@ -1759,8 +1757,8 @@ mod tests {
             names.sort();
             names
         };
-        assert_eq!(generated("."), ["supercov_generated_external_test.go"]);
-        let harness = root.join("supercov_generated_external_test.go");
+        assert_eq!(generated("."), [GENERATED_TEST_FILE]);
+        let harness = root.join(GENERATED_TEST_FILE);
         let harness = fs::read_to_string(harness).unwrap();
         assert!(harness.contains("package m_test\n"), "{harness}");
         assert!(generated("none").is_empty());

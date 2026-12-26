@@ -2444,6 +2444,22 @@ function currentPhaseId(context) {
 function requestHeaders(value) {
   if (!value || typeof value !== "object")
     return void 0;
+  // Node makes `headers` of a request as it is first read, and a framework
+  // may leave them unread, as Fastify does and tests that it does. A request
+  // a test made up has no others.
+  const raw = value.rawHeaders;
+  if (Array.isArray(raw) && typeof raw[0] === "string")
+    return {
+      get(name) {
+        let found;
+        for (let at = 0; at < raw.length; at += 2) {
+          // One sent more than once is joined as Node joins it.
+          if (raw[at].length === name.length && raw[at].toLowerCase() === name)
+            found = found === void 0 ? raw[at + 1] : found + (name === "cookie" ? "; " : ", ") + raw[at + 1];
+        }
+        return found;
+      }
+    };
   const directHeaders = value.headers;
   const request = directHeaders && typeof directHeaders === "object" ? value : value.request;
   if (!request || typeof request !== "object")

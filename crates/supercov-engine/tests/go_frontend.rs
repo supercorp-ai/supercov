@@ -11,7 +11,7 @@ use std::process::Command;
 
 use supercov_engine::go_instrumenter::{RUNTIME_IMPORT, build_go_obligations, rewrite};
 use supercov_engine::go_test_harness::{
-    Harness, HarnessedFile, instrument_test_file, probe_size_file,
+    GENERATED_TEST_FILE, Harness, HarnessedFile, instrument_test_file, probe_size_file,
 };
 use supercov_engine::owned_evidence::{
     OwnedRunInputs, OwnedTestOutcome, build_frontend_run, go_coverage_model, go_declaration,
@@ -69,13 +69,12 @@ fn write_harness(
         decision_widths,
         evidence_path: "evidence.bin",
     };
-    let tests = [HarnessedFile {
-        names_the_harness: true,
-        ..HarnessedFile::default()
-    }];
-    for (name, text) in harness.files(package, &tests) {
-        write(root, name, &text);
-    }
+    let text = harness.test_main(package, &[HarnessedFile::default()]);
+    write(
+        root,
+        GENERATED_TEST_FILE,
+        &text.expect("the author wrote none"),
+    );
 }
 
 const SOURCE: &str = r#"package main

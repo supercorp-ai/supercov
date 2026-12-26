@@ -1400,6 +1400,89 @@ fn every_layout_of_a_directory_s_tests_is_measured_as_go_builds_it() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// zap checks what it does as a vendored library: a test links its own file
+/// into a GOPATH, zap beside it, and runs `go test` there. The file has to
+/// compile where nothing else of its directory is.
+#[cfg(unix)]
+#[test]
+fn a_test_file_built_away_from_its_directory_still_compiles() {
+    let Some(go) = go_binary() else {
+        common::skip("go", "no Go toolchain found");
+        return;
+    };
+    let root = temporary("alone");
+    write(&root, "go.mod", "module example.com/app\n\ngo 1.22\n");
+    write(
+        &root,
+        "lib.go",
+        "package app\n\nfunc Classify(n int) string {\n\tif n > 0 && n < 9 {\n\t\treturn \"positive\"\n\t}\n\treturn \"other\"\n}\n",
+    );
+    let test = r#"package app_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"example.com/app"
+)
+
+func TestClassify(t *testing.T) {
+	if app.Classify(1) != "positive" {
+		t.Fatal("no")
+	}
+}
+
+func TestVendored(t *testing.T) {
+	here, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gopath := filepath.Join(t.TempDir(), "gopath")
+	alone := filepath.Join(gopath, "src/example.com/alone")
+	vendored := filepath.Join(alone, "vendor/example.com/app")
+	if err := os.MkdirAll(filepath.Dir(vendored), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	for from, to := range map[string]string{here: vendored, filepath.Join(here, "lib_test.go"): filepath.Join(alone, "lib_test.go")} {
+		if err := os.Symlink(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := exec.Command("GO", "test", "-v", "-run", "TestClassify")
+	run.Dir = alone
+	run.Env = append(os.Environ(), "GO111MODULE=off", "GOPATH="+gopath)
+	if out, err := run.CombinedOutput(); err != nil || !strings.Contains(string(out), "--- PASS: TestClassify") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+"#;
+    write(
+        &root,
+        "lib_test.go",
+        &test.replace("\"GO\"", &format!("{:?}", go.display().to_string())),
+    );
+    let request = DirectGoRunRequest {
+        root: root.to_path_buf(),
+        command: vec![go.display().to_string(), "test".into(), "./...".into()],
+        run_id: "run-go-alone".into(),
+        started_at: "2026-01-01T00:00:00.000Z".into(),
+        exact_attribution: false,
+        program: None,
+    };
+    let mut diagnostics = Vec::new();
+    let result = run_direct_go(&request, &mut diagnostics).expect("the run");
+    assert_eq!(
+        (result.exit_code, result.tests),
+        (0, 2),
+        "{}",
+        String::from_utf8_lossy(&diagnostics)
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// A `TestMain` in a file Supercov could not parse is still a `TestMain`.
 ///
 /// Go permits exactly one per package. Skipping an unreadable test file means

@@ -326,17 +326,45 @@ func Ran(name, status string) {
 	mu.Unlock()
 }
 
-// Outcome records how the running test ended.
-//
-// Called from generated test code rather than from the runtime itself, which
-// is why it takes a string: reading *testing.T here would link the testing
-// package into every product binary that imports this one.
-func Outcome(status string) {
-	mu.Lock()
-	if current >= 0 && current < len(records) {
-		records[current].status = status
+// Testing is what a *testing.T, or a *testing.F, says of how its test went.
+// An interface, because naming either here would link the testing package into
+// every product binary that imports this one.
+type Testing interface {
+	Failed() bool
+	Skipped() bool
+}
+
+func status(t Testing) string {
+	switch {
+	case t.Skipped():
+		return "skipped"
+	case t.Failed():
+		return "failed"
 	}
-	mu.Unlock()
+	return "passed"
+}
+
+// Test is EnterTest for a test with a *testing.T to read its outcome from.
+func Test(t Testing, name string) func() {
+	done := EnterTest(name)
+	return func() {
+		ended := status(t)
+		mu.Lock()
+		if current >= 0 && current < len(records) {
+			records[current].status = ended
+		}
+		mu.Unlock()
+		done()
+	}
+}
+
+// Unattributed is Ran for a test with a *testing.T, or a *testing.F, to read
+// its outcome from, once it has ended.
+func Unattributed(t Testing, name string) func() {
+	return func() {
+		Ran(name, status(t))
+		Checkpoint()
+	}
 }
 
 // overlap gives up on per-test attribution, once, for the whole run.

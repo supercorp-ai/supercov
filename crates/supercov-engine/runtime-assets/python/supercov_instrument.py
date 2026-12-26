@@ -760,6 +760,14 @@ def _import_aliases(tree: ast.Module, names: dict[str, str]) -> int:
         position += 1
     anchor = tree.body[position] if position < len(tree.body) else None
     line, column = (anchor.lineno, anchor.col_offset) if anchor is not None else (1, 0)
+    fallback = ast.parse(_bindings(names)).body
+    for statement in fallback:
+        _at(statement, line, column)
+    tree.body[position:position] = fallback
+    return position + len(fallback)
+
+
+def _bindings(names: dict[str, str]) -> str:
     # Fail-safe: probed bytecode can outlive the run in a cache Supercov does
     # not own -- pytest's rewriter caches what it compiles -- and a plain run
     # loading it must still import. Without the runtime the name is not in
@@ -789,13 +797,25 @@ def _import_aliases(tree: ast.Module, names: dict[str, str]) -> int:
         f"    {alias} = {fallbacks.get(attribute, '_scv_sink')}"
         for attribute, alias in names.items()
     )
-    fallback = ast.parse(
+    return (
         f"try:\n    {targets}, = {values},\nexcept NameError:\n"
         f"    class _scv_sink:\n        def __setitem__(self, key, value):\n            pass\n"
         f"        def __call__(self, *arguments):\n            return arguments[-1] if arguments else self\n"
         f"    _scv_sink = _scv_sink()\n{sinks}\n"
-    ).body
-    for statement in fallback:
-        _at(statement, line, column)
-    tree.body[position:position] = fallback
-    return position + len(fallback)
+    )
+
+
+def pickled(attribute: str) -> tuple:
+    """What the object `attribute` is a method of is pickled as: the one that
+    has it in the process that loads the pickle, or one with its sink.
+
+    cloudpickle, and with it joblib, Ray and Dask, sends a function that
+    another process cannot import as its code and the globals that names, the
+    probes among them.
+    """
+    bindings = _bindings({name: name for name in PROBE_NAMES})
+    methods = {"get": "hits_get", **{f"_{name}": name for name in PROBE_NAMES}}
+    return eval, (
+        f"(lambda space: (exec({bindings!r}, space), getattr(space[{attribute!r}], '__self__', None)"
+        f" or type('probes', (), {{name: staticmethod(space[probe]) for name, probe in {methods!r}.items()}}))[1])({{}})",
+    )

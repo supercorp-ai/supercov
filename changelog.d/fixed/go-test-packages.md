@@ -1,1 +1,2 @@
 - Go: tests in an external package (`package cart_test`) with a `TestMain`, test files behind a build tag or for one system, and directories where only those exist are measured as `go test` builds them. Such a package failed to build under Supercov, or ran without evidence. The number of tests a run prints counts tests of the same name in two packages apart.
+- Go: a test that builds its own file somewhere else, as zap does to try itself as a vendored library, passes. The file called a function that only its package under Supercov had.

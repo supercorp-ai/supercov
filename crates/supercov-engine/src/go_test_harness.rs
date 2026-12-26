@@ -32,19 +32,6 @@ pub struct GoTestFile {
     pub edits: Vec<GoEdit>,
 }
 
-impl GoTestFile {
-    /// Whether what goes into the file names something its package's
-    /// generated file declares. A file that only calls the runtime does not:
-    /// its own import is enough for it.
-    pub fn names_the_harness(&self) -> bool {
-        self.edits.iter().any(|edit| {
-            [HARNESS_ENTER, HARNESS_UNATTRIBUTED, HARNESS_PROBE_COUNT]
-                .iter()
-                .any(|name| edit.text.contains(name))
-        })
-    }
-}
-
 /// A function declaration's name: a tree with no error gives every one its
 /// name.
 fn function_name(node: Node, source: &str) -> String {
@@ -142,10 +129,6 @@ pub fn instrument_test_file(
         edits: Vec::new(),
     };
     let root = tree.root_node();
-    // Only the edits that name the runtime directly need its import. The
-    // per-test announcement goes through a package-local helper instead, so a
-    // file of ordinary tests must not gain an import it never mentions.
-    let mut needs_runtime = false;
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         if child.kind() != "function_declaration" {
@@ -157,7 +140,6 @@ pub fn instrument_test_file(
         };
         if name == "TestMain" {
             file.declares_test_main = true;
-            needs_runtime = true;
             // Whether there will be an end-of-run write decides how eagerly
             // the runtime has to persist, so the wrapping is decided first and
             // the destination written with the answer.
@@ -169,7 +151,7 @@ pub fn instrument_test_file(
                 // On the brace's line, as every insertion into a test file
                 // is: lines of its own would move the lines below it.
                 text: format!(
-                    "{alias}.Arm(__supercovProbeCount, __supercovDecisionWidths); {alias}.Destination(\"{evidence_path}\", {});",
+                    "{alias}.Arm({SIZES}); {alias}.Destination(\"{evidence_path}\", {});",
                     !wrapped
                 ),
             });
@@ -188,17 +170,12 @@ pub fn instrument_test_file(
                 // only a `*testing.F` makes it one.
                 let record = match parameter_name(child, source) {
                     Some(parameter) => {
-                        format!("defer {HARNESS_UNATTRIBUTED_FUZZ}({parameter}, \"{name}\")();")
+                        format!("defer {alias}.Unattributed({parameter}, \"{name}\")();")
                     }
                     None => format!(
                         "defer func() {{ {alias}.Ran(\"{name}\", \"unknown\"); {alias}.Checkpoint() }}();"
                     ),
                 };
-                // Only a file that names the runtime needs its import, and
-                // the Fuzz form names nothing but the generated helper: an
-                // import it never mentions does not fail to measure, it fails
-                // to compile, and Supercov breaks the suite it was measuring.
-                needs_runtime |= record.contains(&format!("{alias}."));
                 file.edits.push(GoEdit {
                     at: body.start_byte() + 1,
                     rank: 100,
@@ -241,7 +218,7 @@ pub fn instrument_test_file(
             // tests exercised.
             let record = match parameter_name(child, source) {
                 Some(parameter) => {
-                    format!("defer {HARNESS_UNATTRIBUTED}({parameter}, \"{name}\")();")
+                    format!("defer {alias}.Unattributed({parameter}, \"{name}\")();")
                 }
                 // `func TestX(*testing.T)` names nothing to read an outcome
                 // from, and is reported as having passed unless the run says
@@ -250,7 +227,6 @@ pub fn instrument_test_file(
                     "defer func() {{ {alias}.Ran(\"{name}\", \"passed\"); {alias}.Checkpoint() }}();"
                 ),
             };
-            needs_runtime |= record.contains(&format!("{alias}."));
             file.edits.push(GoEdit {
                 at: body.start_byte() + 1,
                 rank: 100,
@@ -258,9 +234,9 @@ pub fn instrument_test_file(
             });
             continue;
         }
-        // Through the generated helper rather than the runtime directly, so
-        // the announcement can read the outcome off the test's own *testing.T
-        // without the runtime ever importing `testing`.
+        // Straight to the runtime, with nothing of the package's own between
+        // them: zap builds one of its test files alone in a directory of its
+        // own, where no generated file is beside it.
         // On the line it follows, and ended with a semicolon. Lines of its own
         // moved every line below them: a failure in the third test of a file
         // read `crypto_test.go:26` for line 21. The semicolon matters: a body
@@ -274,22 +250,21 @@ pub fn instrument_test_file(
         };
         let announcement = match parameter_name(child, source) {
             Some(parameter) => {
-                format!("{after}defer {HARNESS_ENTER}({parameter}, \"{name}\")();")
+                format!("{after}defer {alias}.Test({parameter}, \"{name}\")();")
             }
             None => format!("{after}defer {alias}.EnterTest(\"{name}\")();"),
         };
-        if announcement.contains(&format!("{alias}.")) {
-            needs_runtime = true;
-        }
         file.edits.push(GoEdit {
             at: announce_at,
             rank: 100,
             text: announcement,
         });
     }
-    // A file that names the runtime needs the import that makes it resolve;
-    // one that only calls the generated helper must not get an unused import.
-    if needs_runtime && let Some(import) = import_edit_in(&tree, alias, RUNTIME_IMPORT) {
+    // Every edit names the runtime, and an import nothing names does not
+    // compile.
+    if !file.edits.is_empty()
+        && let Some(import) = import_edit_in(&tree, alias, RUNTIME_IMPORT)
+    {
         file.edits.push(import);
     }
     Ok(file)
@@ -407,21 +382,14 @@ pub fn probe_size_file(probe_count: usize) -> String {
     )
 }
 
-/// The package-local count of the run's probes, for a `TestMain` of the
-/// package's own.
-const HARNESS_PROBE_COUNT: &str = "__supercovProbeCount";
+/// What a `TestMain` of the author's arms the runtime with, where the counts
+/// go once the project's probes are counted: [`Harness::completed`].
+const SIZES: &str = "__supercovSizes";
 
-/// The package-local function every instrumented test defers to.
-pub const HARNESS_ENTER: &str = "__supercovTest";
+/// A directory's generated test file.
+pub const GENERATED_TEST_FILE: &str = "supercov_generated_test.go";
 
-/// The package-local function a test that cannot be attributed defers to.
-pub const HARNESS_UNATTRIBUTED: &str = "__supercovUnattributed";
-
-/// The same for a Fuzz target, which reports its outcome through a
-/// `*testing.F` rather than a `*testing.T`.
-pub const HARNESS_UNATTRIBUTED_FUZZ: &str = "__supercovUnattributedFuzz";
-
-/// A test file, as the files generated beside it see it.
+/// A test file, as the file generated beside it sees it.
 #[derive(Debug, Clone, Default)]
 pub struct HarnessedFile {
     /// It is one of the directory's external tests, `foo_test` beside `foo`.
@@ -429,12 +397,10 @@ pub struct HarnessedFile {
     /// What must hold for the build to take it, as a `//go:build` line says
     /// it; nothing where every build does.
     pub constraint: Option<String>,
-    /// See [`GoTestFile::names_the_harness`].
-    pub names_the_harness: bool,
     pub declares_test_main: bool,
 }
 
-/// What a directory's generated files say about the run.
+/// What a directory's tests are told of the run.
 pub struct Harness<'a> {
     pub alias: &'a str,
     pub import: &'a str,
@@ -443,11 +409,9 @@ pub struct Harness<'a> {
     pub evidence_path: &'a str,
 }
 
-/// When the build takes a file: always, or where an expression holds.
-type Condition = Option<String>;
-
-/// When the build takes any of `files`: never where there is none.
-fn any_built<'a>(files: impl Iterator<Item = &'a HarnessedFile>) -> Option<Condition> {
+/// When the build takes any of `files`, always being an expression that says
+/// nothing: never where there is none.
+fn any_built<'a>(files: impl Iterator<Item = &'a HarnessedFile>) -> Option<Option<String>> {
     let conditions = files
         .map(|file| file.constraint.as_deref())
         .collect::<BTreeSet<_>>();
@@ -458,135 +422,72 @@ fn any_built<'a>(files: impl Iterator<Item = &'a HarnessedFile>) -> Option<Condi
 }
 
 impl Harness<'_> {
-    /// The files that arm the runtime and bind each test, by name, for the
-    /// tests of one directory, whose own package is `package`.
-    ///
-    /// Go builds them into one program from two packages at most, `foo` and
-    /// the external `foo_test`, with one `TestMain` between them. Each package
-    /// has the helpers where a file of it names them, and one has the
-    /// `TestMain`, unless the author wrote it. Which of the author's files are
-    /// in the build is the build's to say, by its tags and the system it is
-    /// for, so a generated file repeats what the files it is there for are
-    /// constrained by: a `TestMain` behind `//go:build integration` leaves
-    /// room for a generated one in every other build, and a directory of
-    /// nothing but such tests has no test file, as it has without Supercov.
-    pub fn files(&self, package: &str, tests: &[HarnessedFile]) -> Vec<(&'static str, String)> {
-        let of = |external: bool| tests.iter().filter(move |file| file.external == external);
-        let helpers =
-            |external: bool| any_built(of(external).filter(|file| file.names_the_harness));
-        let any = any_built(tests.iter());
-        let test_main = match any_built(tests.iter().filter(|file| file.declares_test_main)) {
-            None => any,
-            Some(None) => None,
-            Some(Some(own)) => any.map(|any| {
-                let any = any.map_or_else(String::new, |any| format!("({any}) && "));
-                Some(format!("{any}!({own})"))
-            }),
-        };
-        // Beside helpers every build has, or else in a package every build
-        // tests: a file added to one the build does not test compiles it for
-        // nothing.
-        let host = [false, true]
-            .into_iter()
-            .filter(|external| of(*external).next().is_some())
-            .min_by_key(|external| {
-                [helpers(*external), any_built(of(*external))].map(|built| built != Some(None))
-            });
-        let mut out = Vec::new();
-        for (external, name, package) in [
-            (false, "supercov_generated_test.go", package.to_owned()),
-            (
-                true,
-                "supercov_generated_external_test.go",
-                format!("{package}_test"),
-            ),
-        ] {
-            let helpers = helpers(external);
-            let test_main = test_main.clone().filter(|_| host == Some(external));
-            let text = |condition: Condition, helpers: bool, test_main: bool| {
-                let named = of(external).any(|file| file.declares_test_main);
-                self.text(&package, condition, helpers.then_some(named), test_main)
-            };
-            if helpers == test_main {
-                out.extend(helpers.map(|condition| (name, text(condition, true, true))));
-            } else {
-                out.extend(helpers.map(|condition| (name, text(condition, true, false))));
-                out.extend(test_main.map(|condition| {
-                    (
-                        "supercov_generated_main_test.go",
-                        text(condition, false, true),
-                    )
-                }));
-            }
-        }
-        out
-    }
-
-    /// One generated file. `helpers` has the functions the edits inside the
-    /// author's tests call and says whether a `TestMain` of the author's is
-    /// beside them, which names what it arms the runtime with.
-    fn text(
-        &self,
-        package: &str,
-        condition: Condition,
-        helpers: Option<bool>,
-        test_main: bool,
-    ) -> String {
-        let Self {
-            alias,
-            import,
-            probe_count,
-            decision_widths,
-            evidence_path,
-        } = self;
-        // The runtime sizes each decision's vector from this, so a width the
-        // harness got wrong would record vectors of the wrong shape.
-        let widths = decision_widths
+    /// The number of probes, and each decision's conditions. The runtime
+    /// sizes a decision's vector from this, so a width that is wrong would
+    /// record vectors of the wrong shape.
+    fn sizes(&self) -> String {
+        let widths = self
+            .decision_widths
             .iter()
             .map(u8::to_string)
             .collect::<Vec<_>>()
             .join(", ");
+        format!("{}, []uint8{{{widths}}}", self.probe_count)
+    }
+
+    /// An instrumented test file with what was not known as it was
+    /// instrumented: where the runtime is imported from, and its sizes.
+    pub fn completed(&self, text: &str) -> String {
+        text.replace(RUNTIME_IMPORT, self.import)
+            .replace(SIZES, &self.sizes())
+    }
+
+    /// The file that gives one directory's tests the `TestMain` that arms the
+    /// runtime and writes what it recorded, where the author wrote none. The
+    /// directory's own package is `package`.
+    ///
+    /// Go builds the tests into one program from two packages at most, `foo`
+    /// and the external `foo_test`, with one `TestMain` between them. Which of
+    /// the author's files are in the build is the build's to say, by its tags
+    /// and the system it is for, so the generated file repeats what the files
+    /// it is there for are constrained by: a `TestMain` behind `//go:build
+    /// integration` leaves room for a generated one in every other build, and
+    /// a directory of nothing but such tests has no test file, as it has
+    /// without Supercov.
+    pub fn test_main(&self, package: &str, tests: &[HarnessedFile]) -> Option<String> {
+        let any = any_built(tests.iter())?;
+        let condition = match any_built(tests.iter().filter(|file| file.declares_test_main)) {
+            None => any,
+            Some(own) => {
+                let any = any.map_or_else(String::new, |any| format!("({any}) && "));
+                Some(format!("{any}!({})", own?))
+            }
+        };
+        // In a package every build tests: a file added to one the build does
+        // not test compiles it for nothing.
+        let suffix = [("", false), ("_test", true)]
+            .into_iter()
+            .map(|(suffix, external)| {
+                let of = tests.iter().filter(|file| file.external == external);
+                (suffix, any_built(of))
+            })
+            .filter(|(_, built)| built.is_some())
+            .min_by_key(|(_, built)| *built != Some(None))
+            .map(|(suffix, _)| suffix)
+            .expect("a test is of one package or the other");
+        let Self {
+            alias,
+            import,
+            evidence_path,
+            ..
+        } = self;
+        let sizes = self.sizes();
         let constraint = condition.map_or_else(String::new, |expression| {
             format!("//go:build {expression}\n\n")
         });
-        let os = if test_main { "\t\"os\"\n" } else { "" };
-        // `testing` always, because the helpers take a *testing.T and
-        // `TestMain` a *testing.M. The file is a `_test.go`, so importing it
-        // here reaches only the test binary and never a build of the product.
-        let mut out = format!(
-            "// Code generated by Supercov. DO NOT EDIT.\n\n{constraint}package {package}\n\nimport (\n{os}\t\"testing\"\n\n\t{alias} \"{import}\"\n)\n\n"
-        );
-        if helpers == Some(true) {
-            out.push_str(&format!(
-                "const {HARNESS_PROBE_COUNT} = {probe_count}\n\nvar __supercovDecisionWidths = []uint8{{{widths}}}\n\n"
-            ));
-        }
-        if helpers.is_some() {
-            // Binding and outcome in one place, so the edit inside the author's
-            // test is a single deferred call. Reading *testing.T here rather
-            // than in the runtime is what keeps `testing` out of every product
-            // binary that imports the runtime.
-            out.push_str(&format!(
-                "func {HARNESS_ENTER}(t *testing.T, name string) func() {{\n\tdone := {alias}.EnterTest(name)\n\treturn func() {{\n\t\tif t.Skipped() {{\n\t\t\t{alias}.Outcome(\"skipped\")\n\t\t}} else if t.Failed() {{\n\t\t\t{alias}.Outcome(\"failed\")\n\t\t}}\n\t\tdone()\n\t}}\n}}\n\n"
-            ));
-            // Named and credited with nothing. The outcome is read here for the
-            // same reason the announced path reads it here: so the runtime
-            // never imports `testing` and never reaches a product binary.
-            for (helper, parameter, kind) in [
-                (HARNESS_UNATTRIBUTED, "t", "T"),
-                (HARNESS_UNATTRIBUTED_FUZZ, "f", "F"),
-            ] {
-                out.push_str(&format!(
-                    "func {helper}({parameter} *testing.{kind}, name string) func() {{\n\treturn func() {{\n\t\tstatus := \"passed\"\n\t\tif {parameter}.Skipped() {{\n\t\t\tstatus = \"skipped\"\n\t\t}} else if {parameter}.Failed() {{\n\t\t\tstatus = \"failed\"\n\t\t}}\n\t\t{alias}.Ran(name, status)\n\t\t{alias}.Checkpoint()\n\t}}\n}}\n\n"
-                ));
-            }
-        }
-        if test_main {
-            out.push_str(&format!(
-                "func TestMain(m *testing.M) {{\n\t{alias}.Arm({probe_count}, []uint8{{{widths}}})\n\t{alias}.Destination(\"{evidence_path}\", false)\n\tos.Exit({alias}.Finish(m.Run(), \"{evidence_path}\"))\n}}\n"
-            ));
-        }
-        out
+        Some(format!(
+            "// Code generated by Supercov. DO NOT EDIT.\n\n{constraint}package {package}{suffix}\n\nimport (\n\t\"os\"\n\t\"testing\"\n\n\t{alias} \"{import}\"\n)\n\nfunc TestMain(m *testing.M) {{\n\t{alias}.Arm({sizes})\n\t{alias}.Destination(\"{evidence_path}\", false)\n\tos.Exit({alias}.Finish(m.Run(), \"{evidence_path}\"))\n}}\n"
+        ))
     }
 }
 
@@ -643,9 +544,11 @@ mod tests {
             out.contains("__supercov.Finish(m.Run(), \"evidence.bin\")"),
             "{out}"
         );
+        let completed = harness().completed(&out);
         assert!(
-            out.contains("__supercov.Arm(__supercovProbeCount, __supercovDecisionWidths)"),
-            "{out}"
+            completed.contains("__supercov.Arm(42, []uint8{2, 3}); __supercov.Destination(")
+                && completed.contains("import __supercov \"example.com/rt\""),
+            "{completed}"
         );
         assert!(
             !out.contains("defer __supercov.Write"),
@@ -655,11 +558,9 @@ mod tests {
 
     #[test]
     fn a_package_without_test_main_gets_one_and_never_two() {
-        // Go allows a package exactly one TestMain, so the generated file must
-        // declare it only when the package has none.
-        let [(_, generated)] = &generated_for(&[named("")])[..] else {
-            panic!("one file")
-        };
+        // Go allows a package exactly one TestMain, so it is generated only
+        // where the package has none.
+        let generated = harness().test_main("p", &[file("")]).expect("one file");
         assert!(
             generated.contains("__supercov.Arm(42, []uint8{2, 3})"),
             "the runtime sizes its vectors from this:\n{generated}"
@@ -672,65 +573,10 @@ mod tests {
             generated.contains("os.Exit"),
             "the generated harness preserves the exit code"
         );
-        assert!(
-            !generated.contains("__supercovProbeCount"),
-            "only a TestMain of the author's names it:\n{generated}"
-        );
-
-        let [(_, alongside)] = &generated_for(&[main("")])[..] else {
-            panic!("one file")
-        };
-        assert!(!alongside.contains("func TestMain"), "{alongside}");
-        assert!(
-            alongside.contains("const __supercovProbeCount = 42")
-                && alongside.contains("var __supercovDecisionWidths = []uint8{2, 3}"),
-            "{alongside}"
-        );
-        assert!(
-            alongside.contains("func __supercovTest(t *testing.T"),
-            "every package gets the announcement helper, TestMain or not:\n{alongside}"
-        );
+        assert_eq!(harness().test_main("p", &[main("")]), None);
     }
 
-    /// What `p`'s generated files hold, by name: what they are constrained
-    /// by, their package, and which of the helpers, what an author's TestMain
-    /// arms the runtime with, and a TestMain of their own.
-    fn shapes(tests: &[HarnessedFile]) -> Vec<String> {
-        generated_for(tests)
-            .into_iter()
-            .map(|(name, text)| {
-                parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
-                let mut lines = text.lines().skip(2);
-                let first = lines.next().unwrap();
-                let (constraint, package) = match first.strip_prefix("//go:build ") {
-                    Some(constraint) => (constraint, lines.nth(1).unwrap()),
-                    None => ("always", first),
-                };
-                let holds = [
-                    ("func __supercovTest(", "helpers"),
-                    ("const __supercovProbeCount", "count"),
-                    ("func TestMain(", "main"),
-                ]
-                .into_iter()
-                .filter(|(declared, _)| text.contains(declared))
-                .map(|(_, what)| what)
-                .collect::<Vec<_>>()
-                .join("+");
-                assert_eq!(
-                    text.contains("\t\"os\"\n"),
-                    holds.contains("main"),
-                    "an import nothing uses does not compile:\n{text}"
-                );
-                let name = name
-                    .strip_prefix("supercov_generated")
-                    .and_then(|name| name.strip_suffix("_test.go"))
-                    .unwrap();
-                format!("{name}|{package}|{constraint}|{holds}")
-            })
-            .collect()
-    }
-
-    fn generated_for(tests: &[HarnessedFile]) -> Vec<(&'static str, String)> {
+    fn harness() -> Harness<'static> {
         Harness {
             alias: "__supercov",
             import: "example.com/rt",
@@ -738,15 +584,12 @@ mod tests {
             decision_widths: &[2, 3],
             evidence_path: "e.bin",
         }
-        .files("p", tests)
     }
 
-    /// A test file that names the helpers, constrained by `constraint` where
-    /// that says anything.
-    fn named(constraint: &str) -> HarnessedFile {
+    /// A test file, constrained by `constraint` where that says anything.
+    fn file(constraint: &str) -> HarnessedFile {
         HarnessedFile {
             constraint: (!constraint.is_empty()).then(|| constraint.to_owned()),
-            names_the_harness: true,
             ..HarnessedFile::default()
         }
     }
@@ -754,7 +597,7 @@ mod tests {
     fn main(constraint: &str) -> HarnessedFile {
         HarnessedFile {
             declares_test_main: true,
-            ..named(constraint)
+            ..file(constraint)
         }
     }
 
@@ -766,104 +609,51 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_s_tests_get_one_test_main_and_each_package_its_helpers() {
-        let silent = HarnessedFile::default;
-        for (tests, files) in [
+    fn a_directory_s_tests_get_one_test_main_in_every_build_that_has_them() {
+        for (tests, expected) in [
             // Tests of one package, its own or an external one.
-            (vec![named("")], vec!["|package p|always|helpers+main"]),
-            (
-                vec![external(named(""))],
-                vec!["_external|package p_test|always|helpers+main"],
-            ),
-            // Two packages are one program: one TestMain, helpers in each.
-            (
-                vec![named(""), external(named(""))],
-                vec![
-                    "|package p|always|helpers+main",
-                    "_external|package p_test|always|helpers",
-                ],
-            ),
-            // `export_test.go` names no helper, so it gets no file beside it.
-            (
-                vec![silent(), external(named(""))],
-                vec!["_external|package p_test|always|helpers+main"],
-            ),
+            (vec![file("")], Some("package p|always")),
+            (vec![external(file(""))], Some("package p_test|always")),
+            // Two packages are one program.
+            (vec![file(""), external(file(""))], Some("package p|always")),
             // The author's TestMain stands for the program's, in either.
-            (vec![main("")], vec!["|package p|always|helpers+count"]),
-            (
-                vec![named(""), external(main(""))],
-                vec![
-                    "|package p|always|helpers",
-                    "_external|package p_test|always|helpers+count",
-                ],
-            ),
+            (vec![main("")], None),
+            (vec![file(""), external(main(""))], None),
             // One the build may leave out leaves room for a generated one.
             (
-                vec![named(""), main("(integration)")],
-                vec![
-                    "|package p|always|helpers+count",
-                    "_main|package p|!((integration))|main",
-                ],
+                vec![file(""), main("(integration)")],
+                Some("package p|!((integration))"),
             ),
             // A directory with no test file in this build has none for ours.
             (
-                vec![external(named("(integration)"))],
-                vec!["_external|package p_test|(integration)|helpers+main"],
+                vec![external(file("(integration)"))],
+                Some("package p_test|(integration)"),
             ),
             (
-                vec![named("(unix)"), named("(windows)"), main("(windows)")],
-                vec![
-                    "|package p|(unix) || (windows)|helpers+count",
-                    "_main|package p|((unix) || (windows)) && !((windows))|main",
-                ],
+                vec![file("(unix)"), file("(windows)"), main("(windows)")],
+                Some("package p|((unix) || (windows)) && !((windows))"),
             ),
-            // A TestMain nobody could read is still one, and a file that
-            // names nothing needs no helpers.
-            (vec![silent()], vec!["_main|package p|always|main"]),
+            // It goes where the build always has a test.
             (
-                vec![HarnessedFile {
-                    declares_test_main: true,
-                    ..silent()
-                }],
-                vec![],
-            ),
-            // The TestMain goes where helpers always are, or else where the
-            // build always has a test.
-            (
-                vec![named("(linux)"), external(named(""))],
-                vec![
-                    "|package p|(linux)|helpers",
-                    "_external|package p_test|always|helpers+main",
-                ],
+                vec![file("(linux)"), external(file(""))],
+                Some("package p_test|always"),
             ),
             (
-                vec![named("(linux)"), external(silent())],
-                vec![
-                    "|package p|(linux)|helpers",
-                    "_main|package p_test|always|main",
-                ],
+                vec![file(""), external(file("(linux)"))],
+                Some("package p|always"),
             ),
+            (vec![], None),
         ] {
-            assert_eq!(shapes(&tests), files, "{tests:?}");
-        }
-        assert!(generated_for(&[]).is_empty());
-    }
-
-    #[test]
-    fn a_file_that_only_calls_the_runtime_names_no_helper() {
-        for (body, names) in [
-            ("func TestA(t *testing.T) {\n\tdoWork()\n}\n", true),
-            ("func FuzzA(f *testing.F) {\n\tdoWork()\n}\n", true),
-            (
-                "func TestMain(m *testing.M) {\n\tos.Exit(m.Run())\n}\n",
-                true,
-            ),
-            ("func ExampleA() {\n\tdoWork()\n\t// Output: 1\n}\n", false),
-            ("var Hidden = hidden\n", false),
-        ] {
-            let source = format!("package p\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n{body}");
-            let (file, out) = instrumented(&source);
-            assert_eq!(file.names_the_harness(), names, "{out}");
+            let generated = harness().test_main("p", &tests).map(|text| {
+                parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+                let mut lines = text.lines().skip(2);
+                let first = lines.next().unwrap();
+                match first.strip_prefix("//go:build ") {
+                    Some(constraint) => format!("{}|{constraint}", lines.nth(1).unwrap()),
+                    None => format!("{first}|always"),
+                }
+            });
+            assert_eq!(generated.as_deref(), expected, "{tests:?}");
         }
     }
 
@@ -889,7 +679,7 @@ mod tests {
         assert!(file.unattributed.is_empty(), "{file:?}");
         let parallel = out.find("t.Parallel()").expect("the call");
         let announced = out
-            .find("__supercovTest(t, \"TestParallel\")")
+            .find("__supercov.Test(t, \"TestParallel\")")
             .expect("announced");
         assert!(
             parallel < announced,
@@ -909,9 +699,7 @@ mod tests {
         let out = rewrite(source, &file.edits);
         parse(&out).unwrap_or_else(|error| panic!("{error}\n{out}"));
         assert!(
-            out.contains(&format!(
-                "defer {HARNESS_UNATTRIBUTED}(t, \"TestNamed\")();"
-            )),
+            out.contains("defer __supercov.Unattributed(t, \"TestNamed\")();"),
             "{out}"
         );
         assert!(
@@ -938,7 +726,7 @@ mod tests {
         parse(&out).unwrap_or_else(|error| panic!("{error}\n{out}"));
         assert!(file.unattributed.is_empty(), "{file:?}");
         let announced = out
-            .find("__supercovTest(t, \"TestSerial\")")
+            .find("__supercov.Test(t, \"TestSerial\")")
             .expect("announced");
         let work = out.find("doWork()").expect("body");
         assert!(
@@ -959,7 +747,7 @@ mod tests {
             "func TestOne(t *testing.T) {\n\tdoWork()\n}\n",
         ));
         assert_eq!(file.tests, ["TestOne"]);
-        assert!(out.contains("__supercovTest(t, \"TestOne\")"), "{out}");
+        assert!(out.contains("__supercov.Test(t, \"TestOne\")"), "{out}");
     }
 
     #[test]
@@ -986,7 +774,7 @@ mod tests {
         assert!(file.unattributed.is_empty(), "{file:?}");
         let parallel = out.find("t.Parallel()").expect("the call");
         let announced = out
-            .find("__supercovTest(t, \"TestLater\")")
+            .find("__supercov.Test(t, \"TestLater\")")
             .expect("announced");
         assert!(
             parallel < announced,
@@ -1010,7 +798,7 @@ mod tests {
             "func TestOne(t *testing.T) {\n\tdoWork()\n}\n",
         ));
         assert_eq!(file.tests, ["TestOne"]);
-        assert!(out.contains("__supercovTest(t, \"TestOne\")"), "{out}");
+        assert!(out.contains("__supercov.Test(t, \"TestOne\")"), "{out}");
     }
 
     /// Serialised, a test that pauses itself only inside an `if` makes no
@@ -1022,7 +810,7 @@ mod tests {
             instrument_test_file(source, "__supercov", "evidence.bin", true).expect("instrument");
         let out = rewrite(source, &file.edits);
         let announced = out
-            .find("__supercovTest(t, \"TestMaybe\")")
+            .find("__supercov.Test(t, \"TestMaybe\")")
             .expect("announced");
         assert!(announced < out.find("doWork()").unwrap(), "{out}");
         // A file of nothing at all has no declaration to walk.
@@ -1050,7 +838,7 @@ mod tests {
         );
         assert_eq!(file.tests, ["TestSerial", "TestParallel"]);
         assert_eq!(file.unattributed, ["TestParallel"]);
-        assert!(out.contains("__supercovTest(t, \"TestSerial\")"), "{out}");
+        assert!(out.contains("__supercov.Test(t, \"TestSerial\")"), "{out}");
         // It is named, and it claims nothing. Those are different edits: the
         // announcement binds whatever runs next to the test, and what runs
         // next includes the other parallel tests. This one records that the
@@ -1061,40 +849,42 @@ mod tests {
         // parallel tests published zero tests, so asking for one by name
         // answered "Test not found" for a test that had just passed.
         assert!(
-            out.contains("__supercovUnattributed(t, \"TestParallel\")"),
+            out.contains("__supercov.Unattributed(t, \"TestParallel\")"),
             "{out}"
         );
         assert!(
-            !out.contains("__supercovTest(t, \"TestParallel\")"),
+            !out.contains("__supercov.Test(t, \"TestParallel\")"),
             "a parallel test must not claim what ran beside it:\n{out}"
         );
     }
 
     #[test]
-    fn a_file_that_names_only_the_generated_helper_gains_no_import() {
-        // Go rejects an import nothing mentions, so an import added for a file
-        // that reaches the runtime only through a package-local helper does
-        // not fail to measure -- it fails to compile, and Supercov breaks the
-        // suite it was asked to measure. A Fuzz target is exactly that shape.
-        let (file, out) = instrumented(
-            "package p\n\nimport \"testing\"\n\nfunc FuzzWork(f *testing.F) {\n\tf.Add(1)\n\tf.Fuzz(func(t *testing.T, n int) {\n\t\tdoWork(n)\n\t})\n}\n",
-        );
-        assert_eq!(file.unattributed, ["FuzzWork"]);
-        assert!(
-            out.contains("__supercovUnattributedFuzz(f, \"FuzzWork\")"),
-            "{out}"
-        );
-        assert!(
-            !out.contains(RUNTIME_IMPORT),
-            "the file names only the generated helper:\n{out}"
-        );
-
-        // An Example has no receiver to read an outcome from, so it names the
-        // runtime directly and does need the import.
-        let (_, out) =
-            instrumented("package p\n\nfunc ExampleWork() {\n\tdoWork()\n\t// Output: 1\n}\n");
-        assert!(out.contains("__supercov.Ran(\"ExampleWork\""), "{out}");
-        assert!(out.contains(RUNTIME_IMPORT), "{out}");
+    fn a_file_gains_the_runtime_s_import_only_where_it_names_the_runtime() {
+        // Go rejects an import nothing mentions, so one in a file nothing was
+        // put into does not fail to measure -- it fails to compile, and
+        // Supercov breaks the suite it was asked to measure.
+        for (body, names) in [
+            (
+                "import \"testing\"\n\nfunc TestWork(t *testing.T) {\n\tdoWork()\n}\n",
+                true,
+            ),
+            (
+                "import \"testing\"\n\nfunc FuzzWork(f *testing.F) {\n\tdoWork()\n}\n",
+                true,
+            ),
+            (
+                "func ExampleWork() {\n\tdoWork()\n\t// Output: 1\n}\n",
+                true,
+            ),
+            // `export_test.go`, which shows the external tests what is not
+            // exported.
+            ("var Hidden = hidden\n", false),
+        ] {
+            let (file, out) = instrumented(&format!("package p\n\n{body}"));
+            assert_eq!(out.contains(RUNTIME_IMPORT), names, "{out}");
+            assert_eq!(out.contains("__supercov."), names, "{out}");
+            assert_eq!(file.edits.is_empty(), !names, "{file:?}");
+        }
     }
 
     #[test]
@@ -1115,11 +905,11 @@ mod tests {
         assert_eq!(file.tests, ["TestGroup"]);
         assert_eq!(file.unattributed, ["TestGroup"]);
         assert!(
-            !out.contains("__supercovTest(t, \"TestGroup\")"),
+            !out.contains("__supercov.Test(t, \"TestGroup\")"),
             "a parent cannot claim what its parallel subtests reached:\n{out}"
         );
         assert!(
-            out.contains("__supercovUnattributed(t, \"TestGroup\")"),
+            out.contains("__supercov.Unattributed(t, \"TestGroup\")"),
             "{out}"
         );
 
@@ -1129,7 +919,7 @@ mod tests {
             "package p\n\nimport \"testing\"\n\nfunc TestGroup(t *testing.T) {\n\tt.Run(\"one\", func(t *testing.T) {\n\t\tdoWork()\n\t})\n}\n",
         );
         assert!(file.unattributed.is_empty(), "{file:?}");
-        assert!(out.contains("__supercovTest(t, \"TestGroup\")"), "{out}");
+        assert!(out.contains("__supercov.Test(t, \"TestGroup\")"), "{out}");
     }
 
     #[test]
@@ -1147,24 +937,16 @@ mod tests {
             "package p\n\nimport \"testing\"\n\nfunc ExampleWork() {\n\tdoWork()\n\t// Output: 1\n}\n\nfunc FuzzWork(f *testing.F) {\n\tdoWork()\n}\n\nfunc Examples(t *testing.T) {\n\tdoWork()\n}\n\nfunc ExampleHelper(x int) {\n\tdoWork()\n}\n\nfunc FuzzNothing() {\n\tdoWork()\n}\n",
         );
         // Both are swept before they return, and both are named for having
-        // run. The Example sweeps inline because it has no receiver to read an
-        // outcome from; the Fuzz target goes through the generated helper,
-        // which sweeps in turn -- so counting the word here would count one.
+        // run. The Example sweeps by name because it has no receiver to read
+        // an outcome from.
         assert!(
             out.contains("Ran(\"ExampleWork\", \"unknown\"); __supercov.Checkpoint()"),
             "{out}"
         );
-        let [(_, generated)] = &generated_for(&[main("")])[..] else {
-            panic!("one file")
-        };
-        assert!(
-            generated.matches("__supercov.Checkpoint()").count() == 2,
-            "both generated helpers sweep before returning:\n{generated}"
-        );
         // A Fuzz target takes a *testing.F, which reports an outcome the same
         // way a *testing.T does, so its status is read rather than guessed.
         assert!(
-            out.contains("__supercovUnattributedFuzz(f, \"FuzzWork\")"),
+            out.contains("__supercov.Unattributed(f, \"FuzzWork\")"),
             "{out}"
         );
         assert!(
@@ -1188,16 +970,11 @@ mod tests {
     #[test]
     fn the_announcement_uses_whatever_the_test_called_its_t() {
         // `t` is the convention, not a rule. A harness that assumed it would
-        // fail to compile on the files that chose otherwise, and a file of
-        // ordinary tests must not gain a runtime import it never names.
+        // fail to compile on the files that chose otherwise.
         let (_, out) = instrumented(
             "package p\n\nimport \"testing\"\n\nfunc TestOne(tt *testing.T) {\n\tdoWork()\n}\n",
         );
-        assert!(out.contains("__supercovTest(tt, \"TestOne\")"), "{out}");
-        assert!(
-            !out.contains(RUNTIME_IMPORT),
-            "an ordinary test file names only the generated helper:\n{out}"
-        );
+        assert!(out.contains("__supercov.Test(tt, \"TestOne\")"), "{out}");
     }
 
     #[test]
@@ -1210,10 +987,6 @@ mod tests {
         );
         assert_eq!(file.tests, ["TestOne"]);
         assert!(out.contains("__supercov.EnterTest(\"TestOne\")"), "{out}");
-        assert!(
-            out.contains(RUNTIME_IMPORT),
-            "naming the runtime directly requires its import:\n{out}"
-        );
     }
 
     #[test]
@@ -1226,7 +999,7 @@ mod tests {
             "package p\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {\n\twant := new(\"hello\")\n\tif *greet() != *want {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n",
         );
         assert_eq!(file.tests, ["TestOne"]);
-        assert!(out.contains("__supercovTest(t, \"TestOne\")"), "{out}");
+        assert!(out.contains("__supercov.Test(t, \"TestOne\")"), "{out}");
         // And what is written back is the author's own file, not the stand-in
         // the parse read.
         assert!(out.contains("new(\"hello\")"), "{out}");
@@ -1240,7 +1013,7 @@ mod tests {
         );
         let body = out.find("TestOne").unwrap();
         let enter = out
-            .find("__supercovTest(t, \"TestOne\")")
+            .find("__supercov.Test(t, \"TestOne\")")
             .expect("announcement");
         let work = out.find("doWork()").unwrap();
         assert!(body < enter && enter < work, "{out}");
@@ -1259,7 +1032,7 @@ mod tests {
         // `instrumented` parses the result, so reaching here is most of the
         // claim; this says the announcement ends before the statement begins.
         assert!(
-            out.contains("{defer __supercovTest(t, \"TestOne\")(); if work() != 1"),
+            out.contains("{defer __supercov.Test(t, \"TestOne\")(); if work() != 1"),
             "{out}"
         );
 
@@ -1267,7 +1040,7 @@ mod tests {
         let (_, out) = instrumented(
             "package p\n\nimport \"testing\"\n\nfunc TestMain(m *testing.M) { os.Exit(m.Run()) }\n",
         );
-        assert!(out.contains("__supercovDecisionWidths); "), "{out}");
+        assert!(out.contains("Arm(__supercovSizes); "), "{out}");
     }
 
     #[test]

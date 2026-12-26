@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use supercov_engine::go_instrumenter::{RUNTIME_IMPORT, build_go_obligations, rewrite};
-use supercov_engine::go_test_harness::{Harness, HarnessedFile, probe_size_file};
+use supercov_engine::go_test_harness::{
+    GENERATED_TEST_FILE, Harness, HarnessedFile, probe_size_file,
+};
 
 mod common;
 
@@ -66,13 +68,12 @@ fn write_harness(
         decision_widths,
         evidence_path: "evidence.bin",
     };
-    let tests = [HarnessedFile {
-        names_the_harness: true,
-        ..HarnessedFile::default()
-    }];
-    for (name, text) in harness.files(package, &tests) {
-        write(root, name, &text);
-    }
+    let text = harness.test_main(package, &[HarnessedFile::default()]);
+    write(
+        root,
+        GENERATED_TEST_FILE,
+        &text.expect("the author wrote none"),
+    );
 }
 
 /// Nanoseconds per operation, from `go test -bench`.

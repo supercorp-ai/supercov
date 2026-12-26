@@ -8978,7 +8978,6 @@ fn rewritten_test_file(project: &Project, file: &str) -> String {
 
 /// The command's own run, without Supercov: the fixture is right before
 /// Supercov is asked to keep it so.
-#[cfg(unix)]
 fn passes_plainly(project: &Project, command: &[&str]) {
     let ran = std::process::Command::new(command[0])
         .args(&command[1..])
@@ -26860,22 +26859,39 @@ fn a_python_test_s_stand_ins_are_not_what_supercov_calls() {
     project.write("pkg/__init__.py", "");
     project.write(
         "pkg/w.py",
-        "def double(n):\n    return n * 2 if n else 0\n\n\ndef down(n):\n    while n > 0:\n        n -= 1\n    return n\n\n\ndef first(path):\n    return open(path)[0]\n",
+        "def double(n):\n    return n * 2 if n else 0\n\n\ndef down(n):\n    while n > 0:\n        n -= 1\n    return n\n\n\ndef first(path):\n    return open(path)[0]\n\n\ndef sent(n):\n    return n + 1 if n > 2 and n < 9 else 0\n",
     );
     project.write("tests/__init__.py", "");
     project.write(
         "tests/test_w.py",
         r#"import builtins
 import importlib
+import marshal
 import os
+import pickle
+import subprocess
 import sys
 import time
 import unittest
 
-from pkg.w import double, down, first
+from pkg.w import double, down, first, sent
+
+# What cloudpickle, and so joblib, Ray and Dask, do with a function that
+# another process cannot import: its code goes, with the globals that names.
+RECEIVER = """import marshal, pickle, sys, types
+code, space = pickle.load(sys.stdin.buffer)
+print(types.FunctionType(marshal.loads(code), space)(3))
+"""
 
 
 class W(unittest.TestCase):
+    def test_a_function_sent_to_another_process(self):
+        names = [name for name in sent.__code__.co_names if name in sent.__globals__]
+        space = {name: sent.__globals__[name] for name in names}
+        message = pickle.dumps((marshal.dumps(sent.__code__), space))
+        ran = subprocess.run([sys.executable, "-c", RECEIVER], input=message, capture_output=True)
+        self.assertEqual((ran.stdout.split(), ran.stderr), ([b"4"], b""))
+
     def without(self, *functions):
         for module, name in functions:
             if hasattr(module, name):
@@ -26959,6 +26975,17 @@ for module, names in [
             ],
         );
     }
+    // What the function ran where it was sent is this test's: that process
+    // records too, and what the function came with is its own.
+    let sent = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "test",
+            "tests.test_w.W.test_a_function_sent_to_another_process",
+        ])
+        .succeeds();
+    contains_all(&sent, &["outcome passed", "line: pkg/w.py:16"]);
     #[cfg(unix)]
     {
         let reply = project

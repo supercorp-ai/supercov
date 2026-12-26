@@ -1568,6 +1568,20 @@ class Runtime:
                 )
         return _monitoring.DISABLE
 
+    def __reduce__(self):
+        # As a probe of a function that is pickled; see `pickled`.
+        import supercov_instrument
+
+        return supercov_instrument.pickled("value_probe")
+
+    def _reduce_variable(self, variable):
+        if variable is not self.hits_var:
+            # Refused, as without Supercov.
+            return variable.__reduce_ex__(2)
+        import supercov_instrument
+
+        return supercov_instrument.pickled("hits_get")
+
     def _install_probes(self) -> None:
         import supercov_probes
 
@@ -1671,6 +1685,11 @@ class Runtime:
                 self.limitation("python-unittest-adapter-unavailable", f"unittest adapter failed to install: {error!r}")
 
         self.probing.after_import("unittest", install_unittest)
+
+        def install_pickling(module):
+            module.pickle(contextvars.ContextVar, self._reduce_variable)
+
+        self.probing.after_import("copyreg", install_pickling)
 
     def _stop_observing(self) -> None:
         # The detector's global event off and its callback withdrawn: nothing

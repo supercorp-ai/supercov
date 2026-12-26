@@ -197,12 +197,12 @@ const projects = {
   // compilers and sizes.
   'js-hono': {
     edit: 'src/utils/url.ts',
-    native: 'npx vitest --run --coverage.enabled --coverage.reporter=text --exclude src/utils/body.test.ts',
-    repo: 'https://github.com/honojs/hono', ref: 'v4.6.14',
-    setup: 'npx --yes bun@1.1.39 install --frozen-lockfile',
-    // Its configuration turns V8's coverage on for every run, and one of its
-    // tests compares two `File`s, which Node 24 never finds equal.
-    test: 'npx vitest --run --coverage.enabled=false --exclude src/utils/body.test.ts',
+    // Its configuration turns V8's coverage on for every run, and has more
+    // projects: those of other runtimes, which need a build.
+    native: 'npx vitest --run --project main --coverage.reporter=text',
+    repo: 'https://github.com/honojs/hono', ref: 'v4.12.10',
+    setup: 'npx --yes bun@1.2.20 install --frozen-lockfile',
+    test: 'npx vitest --run --project main --coverage.enabled=false',
   },
   'js-vue': {
     edit: 'packages/shared/src/general.ts',
@@ -230,21 +230,23 @@ const projects = {
   // Mocha with ES modules, and with ts-node.
   'js-markdown-it': {
     edit: 'lib/common/utils.mjs',
-    // Its pathological inputs are tests of how long the parser takes.
-    native: 'npx c8 --exclude dist --exclude test --reporter=text mocha --ignore test/pathological.mjs',
+    // Its pathological inputs are tests of how long the parser takes, and
+    // `test/cjs.js` is one of the built bundle.
+    native: 'npx c8 --exclude dist --exclude test --reporter=text mocha --ignore test/pathological.mjs --ignore test/cjs.js',
     repo: 'https://github.com/markdown-it/markdown-it', ref: '14.1.0',
-    setup: 'npm install --no-audit --no-fund && CJS_ONLY=1 npm run build',
-    test: 'npx mocha --ignore test/pathological.mjs',
+    setup: 'npm install --no-audit --no-fund',
+    test: 'npx mocha --ignore test/pathological.mjs --ignore test/cjs.js',
   },
   'js-nest': {
     edit: 'packages/common/utils/shared.utils.ts',
     // Node 24 takes the types out of TypeScript itself, and refuses the
     // decorators and parameter properties that ts-node compiles.
     env: { NODE_OPTIONS: '--no-experimental-strip-types' },
-    native: 'npx nyc --reporter=text mocha "packages/**/*.spec.ts"',
+    // The ignored tests expect the words of an older V8's JSON errors.
+    native: 'npx nyc --reporter=text mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts',
     repo: 'https://github.com/nestjs/nest', ref: 'v10.4.15',
     setup: 'npm ci --no-audit --no-fund',
-    test: 'npx mocha "packages/**/*.spec.ts"',
+    test: 'npx mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts',
   },
   'js-p-queue': {
     edit: 'source/lower-bound.ts',
