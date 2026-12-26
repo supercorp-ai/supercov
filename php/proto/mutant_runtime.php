@@ -1,7 +1,9 @@
 <?php
 // Loaded before PHPUnit in the mutation run, and in every process an isolated
-// test starts. One PHPUnit process loads the suite; every mutant then runs in a
-// fork of it, against only the tests that reach it.
+// test starts. Each worker is a PHPUnit process that loads the suite in a copy
+// of the project of its own, as tests can write to fixed files; every mutant it
+// takes from the common list runs in a fork of it, against only the tests that
+// reach it.
 declare(strict_types=1);
 
 final class SupercovProbe
@@ -47,6 +49,12 @@ final class SupercovMutants
     private static string $until = '';
     private static bool $arrived = false;
     private static int $control = 0;
+    private static string $slot = '0';
+    /** The worker's own copy of the project, and the one the coverage run saw. */
+    private static string $here = '';
+    private static string $root = '';
+    /** @var resource */
+    private static $counter;
 
     /** In a process that is started with a mutant already on. */
     public static function prepare(): void
@@ -89,6 +97,7 @@ final class SupercovMutants
         if (self::$arrived) {
             self::control(null);
         }
+        $name = str_replace(self::$here, self::$root, $name);
         self::$current = $name;
         self::$trail = hash('xxh3', self::$trail . "\0" . $name);
         if (self::$role === 'baseline' || self::$role === 'control') {
@@ -104,7 +113,7 @@ final class SupercovMutants
     /** At its end. */
     public static function tested(int $number, string $name): void
     {
-        self::$arrived = self::$role === 'control' && $name === self::$until;
+        self::$arrived = self::$role === 'control' && str_replace(self::$here, self::$root, $name) === self::$until;
         if (self::$role === 'baseline') {
             self::$times[$number] = hrtime(true) - self::$watched;
             self::$turns[$number] = PHP_INT_MAX - SupercovProbe::$n;
@@ -121,6 +130,11 @@ final class SupercovMutants
     public static function drive(array $names, array $groups, Closure $execute): never
     {
         self::$out = getenv('SUPERCOV_OUT');
+        self::$slot = getenv('SUPERCOV_SLOT');
+        // A data set can be named after a file.
+        self::$here = getcwd() . '/';
+        self::$root = getenv('SUPERCOV_ROOT') . '/';
+        $names = str_replace(self::$here, self::$root, $names);
         self::$records = fopen(self::$out . '/records.jsonl', 'ab');
         try {
             $plan = json_decode(file_get_contents(self::$out . '/plan.json'), true, flags: JSON_THROW_ON_ERROR);
@@ -128,7 +142,7 @@ final class SupercovMutants
                 throw new RuntimeException('not the suite the coverage run saw: ' . count($names) . ' tests, not ' . count($plan['names']));
             }
             if (self::$role === 'cold') {
-                $state = unserialize(file_get_contents(self::$out . '/baseline.bin'));
+                $state = unserialize(file_get_contents(self::$out . '/state-' . self::$slot . '.bin'));
                 self::$turns = $state['turns'];
                 $mutant = $plan['mutants'][array_search(SupercovProbe::$m, array_column($plan['mutants'], 'n'), true)];
                 self::$mutant = $mutant;
@@ -173,7 +187,7 @@ final class SupercovMutants
 
     private static function master(array $plan, array $groups, Closure $execute): void
     {
-        $slots = (int) (getenv('SUPERCOV_THREADS') ?: 4);
+        $slots = (int) getenv('SUPERCOV_THREADS');
         $clock = ['suite' => (hrtime(true) - SUPERCOV_STARTED) / 1e6];
         $started = hrtime(true);
         $source = [];
@@ -183,14 +197,16 @@ final class SupercovMutants
             }
         }
 
-        // 1. The tests that reach a mutant, unmutated, a share in each process.
+        // 1. The tests that reach a mutant, unmutated, a share in each worker.
         $needed = array_keys(array_flip(array_merge(...array_map(
             static fn (int $reach): array => $plan['reach'][$reach], array_unique(array_column($plan['mutants'], 'reach')),
         ))));
         sort($needed);
         // A class that takes long by itself is shared out too, unless its tests need one another.
         $most = max(50_000_000, array_sum(array_intersect_key($plan['times'], array_flip($needed))) / (4 * $slots));
+        $round = 0;
         shares:
+        ++$round;
         $size = $parts = $spent = [];
         foreach ($needed as $test) {
             $part = $groups[$test] . '#' . (int) (($spent[$groups[$test]] ?? 0) / $most);
@@ -207,26 +223,26 @@ final class SupercovMutants
             $load[$least] += $time;
             array_push($share[$least], ...$parts[$group]);
         }
-        foreach ($share as $slot => $tests) {
-            if (pcntl_fork() === 0) {
-                self::$role = 'baseline';
-                $known = count(get_declared_classes());
-                $failed = $execute($tests);
-                file_put_contents(self::$out . "/baseline-{$slot}.bin", serialize([
-                    'times' => self::$times, 'turns' => self::$turns, 'failed' => $failed, 'classes' => self::learnt($known),
-                    'trails' => self::$trails, 'memory' => memory_get_peak_usage(),
-                ]));
-                self::leave();
-            }
+        if (pcntl_fork() === 0) {
+            self::$role = 'baseline';
+            $known = count(get_declared_classes());
+            $failed = $execute($share[(int) self::$slot]);
+            self::write("share-{$round}-" . self::$slot, [
+                'times' => self::$times, 'turns' => self::$turns, 'failed' => $failed, 'classes' => self::learnt($known),
+                'trails' => self::$trails, 'memory' => memory_get_peak_usage(),
+            ]);
+            self::leave();
         }
-        while (pcntl_wait($status) > 0) {
+        pcntl_wait($status);
+        if (!is_file(self::$out . "/share-{$round}-" . self::$slot . '.bin')) {
+            self::write("share-{$round}-" . self::$slot, ['times' => [], 'turns' => [], 'failed' => [true, 'it crashed'], 'classes' => [], 'trails' => [], 'memory' => 0]);
         }
         $state = ['times' => [], 'turns' => [], 'groups' => $groups, 'whole' => []];
         $passed = [];
         $later = [];
         $memory = 0;
         foreach (array_keys($share) as $slot) {
-            $part = unserialize(file_get_contents(self::$out . "/baseline-{$slot}.bin"));
+            $part = self::read("share-{$round}-{$slot}");
             $state['times'] += $part['times'];
             $state['turns'] += $part['turns'];
             $memory = max($memory, $part['memory']);
@@ -244,37 +260,37 @@ final class SupercovMutants
         self::save($state);
         $clock['baseline'] = (hrtime(true) - $started) / 1e6;
 
-        // 2. The mutants: files of their own while the classes are not loaded
-        // yet, then every switch, then what needs a process of its own.
-        $warm = new SplQueue();
-        $switch = new SplQueue();
-        $cold = new SplQueue();
+        // 2. The mutants, in one list all workers take from: files of their own
+        // while the classes are not loaded yet, then every switch, then what
+        // needs a process of its own.
         // The one with the most to run first, so that none is left alone at the end.
         $length = array_map(static fn (array $tests): int => array_sum(array_intersect_key($state['times'], array_flip($tests))), $plan['reach']);
         usort($plan['mutants'], static fn (array $a, array $b): int => [$length[$b['reach']], $a['n']] <=> [$length[$a['reach']], $b['n']]);
+        $warm = $switch = $cold = [];
         foreach ($plan['mutants'] as $mutant) {
             if (getenv('SUPERCOV_NO_FORK') !== false) {
                 // As it has to be where PHP cannot fork: Windows, and Docker's own PHP images.
-                $cold[] = $mutant;
-                continue;
-            }
-            if ($mutant['kind'] === 'switch') {
+                $cold[] = $mutant + ['cold' => true];
+            } elseif ($mutant['kind'] === 'switch') {
                 $switch[] = $mutant;
-                continue;
+            } elseif (array_filter($plan['files'][$mutant['file']], self::isLoaded(...)) === []) {
+                $warm[] = $mutant;
+            } else {
+                $cold[] = $mutant + ['cold' => true];
             }
-            $loaded = array_filter($plan['files'][$mutant['file']], self::isLoaded(...));
-            $loaded === [] ? $warm[] = $mutant : $cold[] = $mutant;
         }
-        $clock['warm'] = count($warm);
-        $clock['switch'] = count($switch);
-        $clock['cold'] = count($cold);
+        $list = [...$warm, ...$switch, ...$cold];
+        $clock['warm'] = $clock['switch'] = $clock['cold'] = 0;
+        self::$counter = fopen(self::$out . '/next', 'c+');
+        // What this worker has to run once more.
+        $mine = new SplQueue();
         $orders = $limits = [];
         // A kill counts where the same tests, in the same order, pass without the mutant.
         $controls = new SplQueue();
         $waiting = $failing = $answers = [];
         $numbers = array_flip($plan['names']);
         $clock['controls'] = $clock['overturned'] = 0;
-        $again = static function (array $mutant, string $test) use (&$state, &$orders, &$limits, &$clock, $numbers, $warm, $switch, $cold): void {
+        $again = static function (array $mutant, string $test) use (&$state, &$orders, &$limits, &$clock, $numbers, $mine): void {
             $reach = $mutant['reach'];
             if (count($state['whole'][$reach] ?? []) + (int) isset($state['whole'][$reach]) === $mutant['round']) {
                 // First the whole classes in the suite's order, then without each test that fails even so.
@@ -284,7 +300,7 @@ final class SupercovMutants
             }
             unset(self::$results[$mutant['n']]);
             ++$clock['overturned'];
-            (isset($mutant['cold']) ? $cold : ($mutant['kind'] === 'switch' ? $switch : $warm))->enqueue($mutant);
+            $mine[] = $mutant;
         };
         $preloaded = false;
         $running = [];
@@ -292,7 +308,7 @@ final class SupercovMutants
         $unread = '';
         $limit = (string) max(256 << 20, 2 * $memory);
         while (true) {
-            while (count($running) < $slots) {
+            while ($running === []) {
                 if (!$controls->isEmpty()) {
                     $control = $controls->dequeue();
                     $pid = pcntl_fork();
@@ -308,28 +324,22 @@ final class SupercovMutants
                     $running[$pid] = [$control, hrtime(true)];
                     continue;
                 }
-                if (!$warm->isEmpty()) {
-                    $mutant = $warm->dequeue();
-                    if (array_filter($plan['files'][$mutant['file']], self::isLoaded(...)) !== []) {
-                        // Something loaded since then brought them in.
-                        $cold[] = $mutant;
-                        continue;
-                    }
-                } elseif (!$preloaded) {
+                $mutant = $mine->isEmpty() ? $list[self::next()] ?? null : $mine->dequeue();
+                if ($mutant === null) {
+                    break;
+                }
+                if (!isset($mutant['cold']) && $mutant['kind'] === 'switch' && !$preloaded) {
                     foreach (array_keys($source) as $class) {
                         class_exists($class);
                     }
                     self::learn($later, $source, true);
                     gc_collect_cycles();
                     $preloaded = true;
-                    continue;
-                } elseif (!$switch->isEmpty()) {
-                    $mutant = $switch->dequeue();
-                } elseif (!$cold->isEmpty()) {
-                    $mutant = $cold->dequeue() + ['cold' => true];
-                } else {
-                    break;
+                } elseif (!isset($mutant['cold']) && $mutant['kind'] !== 'switch' && array_filter($plan['files'][$mutant['file']], self::isLoaded(...)) !== []) {
+                    // Something loaded since then brought them in.
+                    $mutant['cold'] = true;
                 }
+                ++$clock[isset($mutant['cold']) ? 'cold' : ($mutant['kind'] === 'switch' ? 'switch' : 'warm')];
                 $mutant['round'] = count($state['whole'][$mutant['reach']] ?? []) + (int) isset($state['whole'][$mutant['reach']]);
                 $tests = $orders[$mutant['reach']] ??= self::selection($plan, $state, $mutant['reach']);
                 if ($tests === [] || $mutant['round'] > 20) {
@@ -353,17 +363,23 @@ final class SupercovMutants
             [$mutant, $since] = $running[$pid];
             unset($running[$pid]);
             $record = null;
-            // Every child adds one line before it ends, so what is new is all from children.
+            // Every worker's children add a line each before they end.
             $unread .= stream_get_contents($reader);
             while (($end = strpos($unread, "\n")) !== false) {
                 $read = json_decode(substr($unread, 0, $end), true, flags: JSON_THROW_ON_ERROR);
                 $unread = substr($unread, $end + 1);
                 if (isset($read['control'])) {
-                    $answers[$read['control']] = $read;
+                    if ($read['slot'] === self::$slot) {
+                        $answers[$read['control']] = $read;
+                    } elseif ($read['fails'] === null) {
+                        $passed += array_fill_keys($read['trails'], true);
+                    }
                     continue;
                 }
                 $later += self::learn($read['classes'], $source, $preloaded);
-                self::$results[$read['n']] = $read;
+                if ($read['slot'] === self::$slot) {
+                    self::$results[$read['n']] = $read;
+                }
             }
             if (isset($mutant['id'])) {
                 $answer = $answers[$mutant['id']] ?? null;
@@ -410,19 +426,50 @@ final class SupercovMutants
             if ($record['v'] === 'escaped' && $record['how'] === 'warm' && $mutant['built']) {
                 // The suite was built without the mutant, which it also runs.
                 unset(self::$results[$mutant['n']]);
-                $cold[] = $mutant;
+                $mine[] = $mutant + ['cold' => true];
                 $clock['again'] = ($clock['again'] ?? 0) + 1;
             }
         }
         $clock['mutants'] = (hrtime(true) - $started) / 1e6 - $clock['baseline'];
-        file_put_contents(self::$out . '/results.json', json_encode(['clock' => $clock, 'results' => array_values(self::$results)], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE));
+        file_put_contents(self::$out . '/results-' . self::$slot . '.json', json_encode(['clock' => $clock, 'results' => array_values(self::$results)], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE));
     }
 
-    /** For the processes that start later, which may be reading it now. */
+    /** For this worker's processes that start later. */
     private static function save(array $state): void
     {
-        file_put_contents(self::$out . '/baseline.new', serialize($state));
-        rename(self::$out . '/baseline.new', self::$out . '/baseline.bin');
+        self::write('state-' . self::$slot, $state);
+    }
+
+    private static function write(string $name, array $data): void
+    {
+        file_put_contents(self::$out . "/{$name}.new", serialize($data));
+        rename(self::$out . "/{$name}.new", self::$out . "/{$name}.bin");
+    }
+
+    /** What a worker writes, once it is there. */
+    private static function read(string $name): array
+    {
+        while (!is_file(self::$out . "/{$name}.bin")) {
+            if (is_file(self::$out . '/crash.txt')) {
+                throw new RuntimeException('another worker crashed');
+            }
+            usleep(500);
+            clearstatcache();
+        }
+        return unserialize(file_get_contents(self::$out . "/{$name}.bin"));
+    }
+
+    /** The place of the next mutant in the list. */
+    private static function next(): int
+    {
+        flock(self::$counter, LOCK_EX);
+        rewind(self::$counter);
+        $next = (int) stream_get_contents(self::$counter);
+        rewind(self::$counter);
+        fwrite(self::$counter, (string) ($next + 1));
+        fflush(self::$counter);
+        flock(self::$counter, LOCK_UN);
+        return $next;
     }
 
     /** @var array<int, array> */
@@ -474,7 +521,7 @@ final class SupercovMutants
     private static function control(?array $outcome): never
     {
         fwrite(self::$records, json_encode([
-            'control' => self::$control, 'fails' => $outcome !== null && $outcome[0] ? self::$current : null, 'trails' => count(self::$trails) > 2000 ? [] : self::$trails,
+            'control' => self::$control, 'slot' => self::$slot, 'fails' => $outcome !== null && $outcome[0] ? self::$current : null, 'trails' => count(self::$trails) > 2000 ? [] : self::$trails,
         ], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE) . "\n");
         self::leave();
     }
@@ -482,8 +529,8 @@ final class SupercovMutants
     private static function record(string $verdict, string $test, array $classes): never
     {
         fwrite(self::$records, json_encode([
-            'n' => SupercovProbe::$m, 'v' => $verdict, 't' => $test, 'ms' => (hrtime(true) - self::$started) / 1e6,
-            'test' => self::$current, 'trail' => self::$trail,
+            'n' => SupercovProbe::$m, 'v' => $verdict, 't' => str_replace(self::$here, self::$root, $test), 'ms' => (hrtime(true) - self::$started) / 1e6,
+            'test' => self::$current, 'trail' => self::$trail, 'slot' => self::$slot,
             'how' => self::$role, 'classes' => $classes,
         ], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE) . "\n");
         self::leave();

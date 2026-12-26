@@ -28,10 +28,11 @@ tail -5 "$out/coverage.log"
 fresh
 timed compile php "$here/proto/mutate.php" "$work" "$source" "$copy" "$out/mutants.json" "$filter"
 timed plan python3 "$here/proto/plan.py" "$out/ours" "$out/mutants.json" "$out/judge"
+timed workers "$here/workers.sh" copy "$copy" "$(nproc)"
 # The project's order and history options are set aside: tests are chosen by number.
 flags="--order-by default --stop-on-defect --fail-on-risky --fail-on-warning $([ "$major" = 13 ] && echo --do-not-record-test-run-history || echo --do-not-cache-result)"
-( cd "$copy" && PHP_INI_SCAN_DIR=":$HOME/ini/mutants" SUPERCOV_OUT="$out/judge" SUPERCOV_THREADS=$(nproc) \
-    timed judge php $runner $(extension SupercovMutantExtension) $flags ) > "$out/judge.log" 2>&1 || echo "judge failed" >> "$out/judge.log"
-tail -c 600 "$out/judge.log"
+PHP_INI_SCAN_DIR=":$HOME/ini/mutants" SUPERCOV_OUT="$out/judge" SUPERCOV_THREADS=$(nproc) \
+  timed judge "$here/workers.sh" run "$copy" "$(nproc)" "$out/judge" php $runner $(extension SupercovMutantExtension) $flags || echo "judge failed"
+tail -c 600 "$out/judge/worker-0.log"
 head -40 "$out/judge/crash.txt" 2>/dev/null || true
 python3 "$here/show.py" "$out" || true

@@ -132,6 +132,13 @@ if __name__ == "__main__":
             if label == "Xdebug" and line in beside_case[file]:
                 reasons["`case` on the same line, whose comparison ran and its statement did not"] += 1
                 continue
+            made = all(  # the statement around it ran in every such test, the function itself did not
+                any(first < line <= s["end"] and any(k in hits for k in s["keys"]) for first, ss in starts[file].items() for s in ss)
+                for test, hits in mine.items()
+                if line in xdebug.get(test, {}).get(file, ()) and not any(k in hits for s in statements for k in s["keys"]))
+            if label == "Xdebug" and kinds == {"ArrowBody"} and made:
+                reasons["arrow function that was made there and not called"] += 1
+                continue
             if label == "Xdebug" and line in closing[file]:
                 reasons["jump that closes a block, which carries the line of the last statement inside"] += 1
                 continue
