@@ -1,0 +1,82 @@
+name: scratch TypeScript programs, before and after
+on:
+  push:
+    branches: [scratch/tsn2]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - { name: both, back: 0 }
+          - { name: adapter, back: 1 }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, fetch-depth: 5 }
+      - run: git checkout -q $(git rev-parse HEAD~$((1 + ${{ matrix.back }})))
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: scratch-measure }
+      - run: git log --oneline -2; npm run -s sync:rust-assets; cargo build --locked --profile measure --bin supercov; mkdir out; cp target/measure/supercov out/${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "bin-${{ matrix.name }}", path: out, retention-days: 3 }
+  nest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: { actions: read, contents: read }
+    strategy:
+      fail-fast: false
+      matrix: { typescript: ["", "5.9.3"] }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: supercov, path: bin, run-id: 51944233916, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "bin-*", path: bin, merge-multiple: true }
+      - run: |
+          chmod +x bin/*; ls -l bin
+          git clone -q --depth 1 --branch v10.4.15 https://github.com/nestjs/nest $RUNNER_TEMP/nest
+          cd $RUNNER_TEMP/nest && npm ci --no-audit --no-fund --silent
+          if [ -n "${{ matrix.typescript }}" ]; then npm install --no-save --no-audit --no-fund --silent typescript@${{ matrix.typescript }}; fi
+          npx tsc --version
+      - env: { NODE_OPTIONS: "--no-experimental-strip-types", SUPERCOV_PHASE_TIMING: "1" }
+        run: |
+          T='npx mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts --reporter dot'
+          N=$RUNNER_TEMP/nest; B=$GITHUB_WORKSPACE/bin
+          python3 st/rounds.py 6 "plain=$N==$T" "nyc=$N==${T/mocha/nyc --reporter=text mocha}" "before=$N==$B/supercov -- $T" "adapter=$N==$B/adapter -- $T" "both=$N==$B/both -- $T"
+  jest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: { actions: read, contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: class-validator, repo: typestack/class-validator, ref: v0.14.1, install: "npm ci --no-audit --no-fund --silent" }
+          - { name: ts-pattern, repo: gvergnaud/ts-pattern, ref: v5.6.0, install: "npm ci --no-audit --no-fund --silent" }
+          - { name: swagger, repo: nestjs/swagger, ref: 8.1.0, install: "npm ci --no-audit --no-fund --silent --legacy-peer-deps" }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: supercov, path: bin, run-id: 51944233916, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "bin-*", path: bin, merge-multiple: true }
+      - run: |
+          chmod +x bin/*
+          git clone -q --depth 1 --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }} $RUNNER_TEMP/p 2>/dev/null
+          cd $RUNNER_TEMP/p && ${{ matrix.install }} || true
+      - env: { SUPERCOV_PHASE_TIMING: "1" }
+        run: |
+          P=$RUNNER_TEMP/p; B=$GITHUB_WORKSPACE/bin; T='npx jest --no-cache'
+          python3 st/rounds.py 7 "plain=$P==$T" "coverage=$P==$T --coverage --coverageReporters=text" "before=$P==$B/supercov -- $T" "adapter=$P==$B/adapter -- $T" "both=$P==$B/both -- $T"
