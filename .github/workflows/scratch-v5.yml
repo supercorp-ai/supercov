@@ -1,0 +1,75 @@
+name: scratch vitest 5
+on:
+  push:
+    branches: [scratch/v5]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-v5
+  cancel-in-progress: true
+jobs:
+  real:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: zustand, repo: pmndrs/zustand, ref: v5.1.1, setup: "corepack enable && pnpm install --frozen-lockfile", test: "npx vitest run" }
+          - { name: jotai, repo: pmndrs/jotai, ref: v3.1.1, setup: "corepack enable && pnpm install --frozen-lockfile", test: "npx vitest run" }
+          - { name: h3, repo: h3js/h3, ref: v2.1.2, setup: "corepack enable && pnpm install --frozen-lockfile", test: "npx vitest --run" }
+          - { name: axios, repo: axios/axios, ref: v1.23.0, setup: "npm ci --no-audit --no-fund", test: "npx vitest run --project unit" }
+          - { name: hono, repo: honojs/hono, ref: v5.0.6, setup: "corepack enable && pnpm install --frozen-lockfile", test: "npx vp test --run" }
+          - { name: preact, repo: preactjs/preact, ref: 11.3.0, setup: "corepack enable && pnpm install --frozen-lockfile && npx playwright install --with-deps chromium", test: "npx vitest run" }
+          - { name: query, repo: TanStack/query, ref: main, setup: "corepack enable && pnpm install --frozen-lockfile", test: "sh -c 'cd packages/query-core && npx vitest run'" }
+          - { name: vite, repo: vitejs/vite, ref: v8.4.6, setup: "corepack enable && pnpm install --frozen-lockfile && pnpm run build", test: "npx vitest run" }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - name: Clone and set up
+        run: |
+          git clone -q --depth 1 --branch "${{ matrix.ref }}" "https://github.com/${{ matrix.repo }}" project
+          cd project && ${{ matrix.setup }}
+      - name: Plain
+        continue-on-error: true
+        working-directory: project
+        env: { TEST: "${{ matrix.test }}" }
+        run: |
+          set +e
+          bash -c "$TEST" > ../plain.log 2>&1; echo "PLAIN EXIT $?"
+          sed 's/\x1b\[[0-9;]*m//g' ../plain.log | tail -25
+      - name: Supercov
+        working-directory: project
+        env: { TEST: "${{ matrix.test }}" }
+        run: |
+          set +e
+          eval "npx --yes supercov@5.2.13 -- $TEST" > ../supercov.log 2>&1; echo "SUPERCOV EXIT $?"
+          sed 's/\x1b\[[0-9;]*m//g' ../supercov.log | tail -60
+          npx --yes supercov@5.2.13 runs latest 2>&1 | head -40
+  repo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with: { node-version: 24, cache: npm }
+      - uses: ./.github/actions/npm-ci
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: scratch-v5 }
+      - run: npm install --no-save vitest@5.1.2 @vitest/browser-playwright@5.1.2 @vitest/coverage-v8@5.1.2 @vitest/coverage-istanbul@5.1.2 vite@8.4.6
+      - run: npx playwright install --with-deps chromium
+      - run: cargo build -q -p supercov && cargo test -q -p supercov --test cli --no-run
+      - name: Everything that runs Vitest
+        run: |
+          set +e
+          failed=0
+          run() { echo "::group::$*"; timeout 900 "$@" > step.log 2>&1; code=$?; sed 's/\x1b\[[0-9;]*m//g' step.log | tail -80; echo "::endgroup::"; echo "RESULT $code $*"; [ $code = 0 ] || failed=1; }
+          run node scripts/rust-direct-vitest-integration.mjs
+          run node scripts/rust-nested-vitest-integration.mjs
+          run node scripts/rust-vitest-projects-integration.mjs
+          run node scripts/rust-fixture-matrix.mjs
+          run node --test --test-reporter=tap tests/runtime/*itest*.test.mjs
+          run cargo test -q -p supercov --test cli -- vitest
+          exit $failed
