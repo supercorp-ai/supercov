@@ -99,6 +99,38 @@ fn a_script_s_run_counts_as_a_whole() {
     assessed.exits(2);
 }
 
+/// Two runs become one of what either reached, which is up to date for as
+/// long as the code is.
+#[test]
+fn runs_of_two_php_commands_add_up() {
+    let Some(php) = php() else {
+        return;
+    };
+    let project = project(
+        "php-merged",
+        &[(
+            "tests/zero.php",
+            "<?php\n\nrequire __DIR__ . '/../src/w.php';\n\nexit(double(0) === 0 ? 0 : 1);\n",
+        )],
+    );
+    let runs = ["tests/run.php", "tests/zero.php"].map(|script| {
+        project.supercov(&["--", &php, script]).succeeds();
+        let summary = project.supercov(&["runs", "latest"]).succeeds();
+        contains_all(&summary, &["Branches   50.00% (1/2)"]);
+        project.latest()
+    });
+    project.supercov(&["merge", &runs[0], &runs[1]]).succeeds();
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    contains_all(
+        &summary,
+        &["command: supercov merge", "Branches   100.00% (2/2)"],
+    );
+    assert!(!summary.contains("STALE"), "{summary}");
+    project.edit("src/w.php", "$n * 2", "2 * $n");
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    contains_all(&summary, &["[STALE: instrumented source changed]"]);
+}
+
 /// The command's exit code is the run's, and what ran in one that failed is
 /// no evidence that anything works.
 #[test]
