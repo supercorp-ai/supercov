@@ -4082,7 +4082,7 @@ fn has_mutants(output: &PublicQueryOutput) -> bool {
         return false;
     };
     let scope = summary.source_scope.as_ref();
-    scope.is_none_or(|scope| !matches!(scope.language.as_str(), "dart" | "php"))
+    scope.is_none_or(|scope| scope.language != "php")
 }
 
 /// Whether `mutants --stryker` found a mutant this run says no test infects

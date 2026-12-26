@@ -31,12 +31,16 @@ pub mod coverage_index;
 pub mod coverage_query;
 pub mod coverage_report;
 mod dart_command;
+mod dart_compiler;
 pub mod dart_evidence;
 pub mod dart_instrumenter;
+mod dart_judge;
 pub mod dart_mutants;
 mod dart_outline;
 pub mod dart_project;
 pub mod dart_run;
+mod dart_runners;
+pub mod dart_strong;
 pub mod dart_workspace;
 pub mod decision_shape;
 #[cfg(unix)]

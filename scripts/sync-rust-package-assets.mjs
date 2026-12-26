@@ -160,8 +160,11 @@ const mappings = [
   ]),
   ...runtimeFiles("dart", [
     "attach.dart",
+    "engines.dart",
+    "mutants.dart",
     "record.dart",
     "record_none.dart",
+    "runner.dart",
     "supercov.dart",
   ]),
   ...runtimeFiles("php", [

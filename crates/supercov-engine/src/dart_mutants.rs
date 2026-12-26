@@ -15,8 +15,8 @@ use std::rc::Rc;
 use tree_sitter::Node;
 
 use crate::dart_instrumenter::{
-    build_dart_obligations, child, children, connective, field, import_place, negated,
-    parse, range, unparenthesized,
+    build_dart_obligations, child, children, connective, field, import_place, negated, parse,
+    range, unparenthesized,
 };
 use crate::mutant_list::{CandidateMutant, ListedMutants, MutantOperator, MutantsFile};
 
@@ -179,8 +179,8 @@ fn returned_by(written: &str, inside: bool) -> Returns {
 
 /// The signature of a function, out of a method's.
 fn signature_of(declaration: Node) -> Option<Node> {
-    let signature = field(declaration, "signature")
-        .or_else(|| child(declaration, "function_signature"))?;
+    let signature =
+        field(declaration, "signature").or_else(|| child(declaration, "function_signature"))?;
     Some(if signature.kind() == "method_signature" {
         children(signature).first().copied()?
     } else {
@@ -242,8 +242,11 @@ impl<'s> Finder<'s> {
             | "part_directive" | "part_of_directive" | "library_name" | "formal_parameter"
             | "type" | "enum_entry" => return Vec::new(),
             kind if kind.ends_with("_pattern") => return Vec::new(),
-            "function_declaration" | "getter_declaration" | "setter_declaration"
-            | "method_declaration" | "local_function_declaration" => {
+            "function_declaration"
+            | "getter_declaration"
+            | "setter_declaration"
+            | "method_declaration"
+            | "local_function_declaration" => {
                 let signature = signature_of(node);
                 let name = signature.and_then(|signature| field(signature, "name"));
                 let inner = around.body.is_some();
@@ -277,7 +280,13 @@ impl<'s> Finder<'s> {
                 if !block {
                     self.returned(inner, &around);
                     if around.returns == Returns::Nothing && self.removable(inner) {
-                        self.replace(inner, "CallExpression", "removed", vec!["null".into()], &around);
+                        self.replace(
+                            inner,
+                            "CallExpression",
+                            "removed",
+                            vec!["null".into()],
+                            &around,
+                        );
                     }
                 }
                 self.note_collected(inner, block);
@@ -334,12 +343,10 @@ impl<'s> Finder<'s> {
         }
         if has_const(node) {
             let keyword = child(node, "const").expect("it was just found");
-            let (mut drops, outer) = around
-                .constant
-                .take()
-                .map_or_else(|| (Vec::new(), range(node)), |(drops, outer)| {
-                    (drops.to_vec(), outer)
-                });
+            let (mut drops, outer) = around.constant.take().map_or_else(
+                || (Vec::new(), range(node)),
+                |(drops, outer)| (drops.to_vec(), outer),
+            );
             drops.push(range(keyword));
             around.constant = Some((Rc::new(drops), outer));
         }
@@ -442,7 +449,13 @@ impl<'s> Finder<'s> {
                 let text = format!("{counted}{other}");
                 self.replace(node, "UpdateOperator", other, vec![text], around);
             }
-            "true" => self.replace(node, "BooleanLiteral", "false", vec!["false".into()], around),
+            "true" => self.replace(
+                node,
+                "BooleanLiteral",
+                "false",
+                vec!["false".into()],
+                around,
+            ),
             "false" => self.replace(node, "BooleanLiteral", "true", vec!["true".into()], around),
             "if_statement" | "if_element" => {
                 if child(node, "case").is_none() {
@@ -619,7 +632,15 @@ impl<'s> Finder<'s> {
         } else {
             return;
         };
-        self.add(node, mutator, "removed", vec![String::new()], None, true, around);
+        self.add(
+            node,
+            mutator,
+            "removed",
+            vec![String::new()],
+            None,
+            true,
+            around,
+        );
     }
 
     /// Whether what is assigned to is no variable of the function.
@@ -703,10 +724,7 @@ impl<'s> Finder<'s> {
         statement: bool,
         around: &Around<'s>,
     ) {
-        if !self
-            .seen
-            .insert((range(node), statement, texts[0].clone()))
-        {
+        if !self.seen.insert((range(node), statement, texts[0].clone())) {
             return;
         }
         // One in a build of its own can stay a constant.
@@ -1013,9 +1031,7 @@ impl Writer<'_> {
             format!("({})", mutant.texts[*text])
         };
         let drops = mutant.drops.iter().map(|drop| (*drop, String::new()));
-        let mut edits = drops
-            .chain([(mutant.range, text)])
-            .collect::<Vec<_>>();
+        let mut edits = drops.chain([(mutant.range, text)]).collect::<Vec<_>>();
         edits.sort();
         let changed = self.slice(placed.site(), &edits, false);
         format!("{OPEN}{}{NAMED}{changed}{CLOSE}", placed.number)
@@ -1131,12 +1147,20 @@ mod tests {
             .iter()
             .map(|mutant| {
                 let own = if mutant.own { " (own)" } else { "" };
-                let drops = if mutant.drops.is_empty() { "" } else { " (const)" };
+                let drops = if mutant.drops.is_empty() {
+                    ""
+                } else {
+                    " (const)"
+                };
                 format!(
                     "{} `{}` > {}{own}{drops}",
                     mutant.mutator,
                     &source[mutant.range.0..mutant.range.1],
-                    if mutant.statement { "removed".into() } else { mutant.texts.join(" or ") },
+                    if mutant.statement {
+                        "removed".into()
+                    } else {
+                        mutant.texts.join(" or ")
+                    },
                 )
             })
             .collect()
@@ -1145,10 +1169,23 @@ mod tests {
     #[test]
     fn show() {
         for file in ["m1", "m2"] {
-            let source = std::fs::read_to_string(format!("/private/tmp/claude-501/s/629807090909/scratchpad/build/{file}.dart")).unwrap();
+            let source = std::fs::read_to_string(format!(
+                "/private/tmp/claude-501/s/629807090909/scratchpad/build/{file}.dart"
+            ))
+            .unwrap();
             println!("{}", mutants(&source).join("\n"));
             let found = find(&source).unwrap();
-            let placed = found.mutants.iter().enumerate().map(|(at, mutant)| Placed { number: at + 1, mutant, place: if mutant.own { Place::Own } else { Place::Here }, text: 0 }).collect::<Vec<_>>();
+            let placed = found
+                .mutants
+                .iter()
+                .enumerate()
+                .map(|(at, mutant)| Placed {
+                    number: at + 1,
+                    mutant,
+                    place: if mutant.own { Place::Own } else { Place::Here },
+                    text: 0,
+                })
+                .collect::<Vec<_>>();
             let written = write(&source, &found, &placed, None, "'r'");
             println!("{}", written.text);
             parse(&written.text).unwrap();
