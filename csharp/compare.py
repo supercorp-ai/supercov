@@ -17,7 +17,6 @@ def coverage(out, coverlet, repo):
     map_ = json.loads((out / "coverage" / "map.json").read_text())
     hits = {int(k): v for k, v in json.loads((out / "summary-coverage.json").read_text())["hits"].items()}
     m, files = map_["map"], map_["files"]
-    short = lambda p: p.split("/supercov/")[-1].split("/coverlet/")[-1].split("/work/")[-1]
 
     # Our lines: every line of a statement's own text (its head, for a compound statement).
     lines = defaultdict(lambda: defaultdict(list))
@@ -48,7 +47,7 @@ def coverage(out, coverlet, repo):
     theirs_lines, theirs_branches, members = defaultdict(dict), defaultdict(lambda: defaultdict(list)), defaultdict(dict)
     for path in coverlet if isinstance(coverlet, list) else [coverlet]:
         for module, documents in json.loads(Path(path).read_text()).items():
-            if not module.startswith(map_["assembly"] + "."):
+            if module != map_["assembly"] + ".dll":
                 continue
             for document, classes in documents.items():
                 for class_, methods in classes.items():
@@ -58,13 +57,17 @@ def coverage(out, coverlet, repo):
                             members[document][int(line)] = method
                         for b in data["Branches"]:
                             theirs_branches[document][b["Line"]].append((b["Offset"], b["Path"], b["Hits"] > 0))
-    ours_by, theirs_by = {short(f): f for f in lines}, {short(f): f for f in theirs_lines}
     strip = lambda p: re.sub(r"^.*?/(coverlet|supercov)/", "", p)
     ours_by, theirs_by = {strip(f): f for f in lines}, {strip(f): f for f in theirs_lines}
 
     total, reasons, shown = Counter(), Counter(), defaultdict(list)
     for name in sorted(set(ours_by) | set(theirs_by)):
-        text = Path(ours_by.get(name) or theirs_by[name]).read_text(encoding="utf-8-sig", errors="replace").split("\n") if Path(ours_by.get(name) or theirs_by[name]).exists() else (Path(repo) / name).read_text(encoding="utf-8-sig", errors="replace").split("\n")
+        # Code a generator wrote is on nobody's disk: coverlet counts it, we leave it out.
+        source = Path(repo) / name
+        if not source.exists():
+            total["lines coverlet, generated code"] += len(theirs_lines.get(theirs_by.get(name), {}))
+            continue
+        text = source.read_text(encoding="utf-8-sig", errors="replace").split("\n")
         mine, other = lines.get(ours_by.get(name), {}), theirs_lines.get(theirs_by.get(name), {})
         for line in sorted(set(mine) | set(other)):
             code = text[line - 1].strip() if line <= len(text) else ""

@@ -3,23 +3,30 @@
  "prototypes": [
   {
    "project": "guardclauses",
-   "steps": "coverage mutate"
+   "script": "final.py",
+   "steps": "coverage",
+   "tag": "final-coverage"
+  },
+  {
+   "project": "guardclauses",
+   "script": "final.py",
+   "steps": "mutation",
+   "tag": "final-mutation"
+  },
+  {
+   "project": "guardclauses",
+   "steps": "coverage rust",
+   "tag": "rust"
   },
   {
    "project": "fluentvalidation",
-   "steps": "coverage mutate"
+   "steps": "coverage rust",
+   "tag": "rust"
   },
   {
    "project": "serilog",
-   "steps": "coverage mutate"
-  },
-  {
-   "project": "mediatr",
-   "steps": "coverage mutate"
-  },
-  {
-   "project": "polly",
-   "steps": "coverage mutate"
+   "steps": "coverage rust",
+   "tag": "rust"
   }
  ]
 }

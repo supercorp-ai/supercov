@@ -41,6 +41,7 @@ def test(extra="", settings=""):
 
 
 def coverage():
+    """Three situations: nothing to build, one library file edited, and everything built from nothing."""
     rounds = int(os.environ.get("ROUNDS", "5"))
     p.prepare()
     at = {label: clone(label) for label in ("plain", "coverlet", "microsoft")}
@@ -50,22 +51,27 @@ def coverage():
     p.run("install-dotnet-coverage", f"dotnet tool install dotnet-coverage --version {DOTNET_COVERAGE} --tool-path {tools}", work)
     for label in at:
         p.run(f"build-{label}", f"dotnet build {project['test']} -f {project['framework']}", at[label])
+    # Once in two steps, to learn which build of a library for several frameworks the tests load.
     p.build()
-    map_ = p.helper("coverage")
-    results = '-- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=json,cobertura'
+    files = p.helper("coverage")["files"]
+    framework = Path(p.source).name.removeprefix(Path(project["source"]).stem + ".")
+    built_in = p.capture / f"coverage.{framework}"
+    settings = '-- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=json,cobertura'
+    # The same build with the rewrite inside.
+    inside = (f"-p:CustomAfterMicrosoftCommonTargets={p.tools}/supercov.targets -p:SupercovOut={p.capture} -p:SupercovTools={p.tools} -p:SupercovTests={p.at / project['test']} "
+              f"-p:SupercovMode=coverage -p:SupercovSource={p.at / project['source']}")
+    edited = [f for f in sorted(files) if f.startswith(str(p.at)) and "/obj/" not in f][0]
+    (p.at / Path(edited).relative_to(p.at)).open("a").write("\n// ready\n")
+    p.run("build-ours", f"dotnet build {project['test']} -f {project['framework']} {inside}")
 
-    def ours(label, build, rewrite):
+    def ours(label, command):
         started = time.monotonic()
-        if build:
-            p.build(f"{label}-build")
-        if rewrite:
-            p.helper("coverage", f"{label}-helper")
         evidence = out / "evidence" / label
-        next_ = json.loads((out / "coverage" / "map.json").read_text())
-        p.run(f"{label}-tests", p.test_command(), env={"SUPERCOV_EVIDENCE": str(evidence), "SUPERCOV_PROBES": str(next_["map"]["next"])}, check=False)
-        summary = merge(next_, evidence)
+        # Numbers are given again on every build, so the count is only a first size.
+        p.run(f"{label}-tests", command, env={"SUPERCOV_EVIDENCE": str(evidence), "SUPERCOV_PROBES": str(json.loads((built_in / "map.json").read_text())["map"]["next"] + 1000) if (built_in / "map.json").exists() else "100000"}, check=False)
+        summary = merge(json.loads((built_in / "map.json").read_text()), evidence)
         (out / "summary-coverage.json").write_text(json.dumps(summary))
-        p.note(label, round(time.monotonic() - started, 2), tests=summary["totals"]["tests"], failed=summary["totals"]["failed"])
+        p.note(label, round(time.monotonic() - started, 2), tests=summary["totals"]["tests"], failed=summary["totals"]["failed"], statements=summary["totals"]["statements"])
 
     def one(tool, mark, build):
         extra = "" if build else "--no-build"
@@ -73,30 +79,39 @@ def coverage():
         if tool == "plain":
             p.run(label, test(extra), at["plain"], check=False)
         elif tool == "coverlet" and not mtp:
-            p.run(label, test(extra, f'--collect "XPlat Code Coverage" --results-directory {out}/coverlet/{mark} {results}'), at["coverlet"], check=False)
+            p.run(label, test(extra, f'--collect "XPlat Code Coverage" --results-directory {out}/coverlet/{mark} {settings}'), at["coverlet"], check=False)
         elif tool == "microsoft":
             p.run(label, f'{tools}/dotnet-coverage collect -f cobertura -o {out}/microsoft/{mark}.xml "{test(extra)}"', at["microsoft"], check=False)
         elif tool == "ours":
-            ours(label, build, build)
+            ours(label, test(f"{extra} {inside}" if build else extra))
         elif tool == "ours+rewrite":
-            ours(label, False, True)
+            # The worst case: nothing to build, and no rewritten library kept from before.
+            started = time.monotonic()
+            p.run(f"{label}-helper", f"dotnet exec {p.tools}/helper/supercov-csharp.dll coverage {p.source} {p.tools}/Supercov.Runtime.dll {out}/again")
+            ours(f"{label}-rest", test("--no-build"))
+            p.note(label, round(time.monotonic() - started, 2))
 
     order = ["plain", "coverlet", "microsoft", "ours", "ours+rewrite"]
     for index in range(rounds + 1):
         mark = f"r{index}" if index else "cold"
         for tool in order if index % 2 else order[::-1]:
             one(tool, mark, False)
-    # The same again with one library file changed before every run: build, measure, report.
     if project.get("direct"):
         return
-    file = sorted(Path(f) for f in map_["files"] if "/obj/" not in f and ".generated/" not in f)[0]
-    inside = file.relative_to(p.at)
+    place = {**at, "ours": p.at}
+    file = Path(edited).relative_to(p.at)
     for index in range(4):
         for tool in order[:4] if index % 2 else order[:4][::-1]:
-            where = p.at if tool == "ours" else at[tool]
-            with (where / inside).open("a") as stream:
+            with (place[tool] / file).open("a") as stream:
                 stream.write(f"\n// edit {index}\n")
             one(tool, f"edit{index}", True)
+    for index in range(3):
+        for tool in order[:4] if index % 2 else order[:4][::-1]:
+            if tool == "coverlet" and mtp:
+                continue
+            p.run(f"clean-{tool}-{index}", "git clean -xdfq", place[tool])
+            p.run(f"restore-{tool}-{index}", f"dotnet restore {project['test']}", place[tool])
+            one(tool, f"clean{index}", True)
 
 
 def mutation(options):
