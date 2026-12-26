@@ -4,8 +4,8 @@ name: JVM plugins
 # on: their own tests, then public projects measured through the plugin and by
 # the command itself, `supercov -- ./gradlew test` or `supercov -- mvn test`,
 # which must say the same (scripts/jvm-plugins-proof.mjs). For a pull request
-# that changes them; what else could break them is a change to the CLI, and
-# main runs their own tests beside its own (compatibility.yml, the JVM jobs).
+# that changes them; what else could break them is a change to the CLI, for
+# which Compatibility's Linux job with JDK 17 runs their own tests.
 
 on:
   workflow_dispatch:
