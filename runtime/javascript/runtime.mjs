@@ -703,7 +703,8 @@ function installProbeV2AsyncHook() {
 //
 // - Node's test runner has an async hook from its first test on, and with it
 //   every callback begun since is one that a hook made later is told of. A
-//   promise says that there is such a hook, as Node numbers it.
+//   promise says that there is such a hook, as Node numbers it. The runner of
+//   24.23 and 26.14 and later has none, and there a hook of ours is made.
 // - Within a call the context changes only through a scope of Node's (the
 //   function every one of them is run by is seen here as it is read), or where
 //   Node itself calls the program back, which takes a module the program has

@@ -1,7 +1,7 @@
 // Whose a probe is, where contexts change (runtime.mjs, "The clock"). A process
 // makes no async hook of Supercov's before it enters a context, and a file of
-// node:test none at all until its program can be called back in the middle of
-// a call of its own.
+// node:test, where Node's test runner has a hook itself, none at all until its
+// program can be called back in the middle of a call of its own.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -17,6 +17,12 @@ const preload = fileURLToPath(new URL("v8CoverageHook.cjs", runtime));
 const fixture = fileURLToPath(new URL("fixtures/contexts.mjs", import.meta.url));
 // Where Node tells of each `import`, Supercov knows what a program can do.
 const told = typeof Module.registerHooks === "function";
+const { NODE_TEST_CONTEXT, NODE_OPTIONS, SUPERCOV_CONTEXT, ...env } = process.env;
+// Until 24.23 and 26.14 the runner had a hook, with which Node numbers promises.
+const hooked = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+  import { test } from "node:test";
+  test("a promise", () => { process.exitCode = Object.getOwnPropertySymbols((async () => {})()).length; });
+`], { env }).status !== 0;
 
 const listed = (directory) => {
   try {
@@ -29,7 +35,6 @@ const listed = (directory) => {
 function contexts(t, scenario, options = []) {
   const root = mkdtempSync(join(tmpdir(), "supercov-contexts-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const { NODE_TEST_CONTEXT, NODE_OPTIONS, SUPERCOV_CONTEXT, ...env } = process.env;
   const { status, stdout, stderr } = spawnSync(process.execPath, ["--require", preload, "--import", new URL("register.mjs", runtime).href, ...options, "--test-reporter=tap", fixture, scenario, join(root, "told")], {
     env: { ...env, SUPERCOV_RUN_ID: "contexts", SUPERCOV_EVIDENCE_DIR: join(root, "evidence"), SUPERCOV_SERVER_EVIDENCE_ROOT: join(root, "server") },
     encoding: "utf8",
@@ -65,10 +70,10 @@ for (const [scenario, hooks] of Object.entries({
     const { made, told: expected, recorded } = contexts(t, scenario);
     assert.ok(expected.length > 2);
     assert.deepEqual(recorded, expected);
-    assert.equal(made, told ? hooks : 1);
+    assert.equal(made, told && hooked ? hooks : 1);
     // So it is with a hook from the first test on.
-    const hooked = contexts(t, scenario, ["--import", 'data:text/javascript,import "node:async_hooks"']);
-    assert.equal(hooked.made, 1);
-    assert.equal(hooked.recorded.length, expected.length);
-    assert.deepEqual(hooked.recorded, hooked.told);
+    const always = contexts(t, scenario, ["--import", 'data:text/javascript,import "node:async_hooks"']);
+    assert.equal(always.made, 1);
+    assert.equal(always.recorded.length, expected.length);
+    assert.deepEqual(always.recorded, always.told);
   });

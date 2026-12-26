@@ -2987,6 +2987,7 @@ mod tests {
             [
                 ".supercov/node_modules/.authored/src/example.mjs",
                 ".supercov/node_modules/.layout/src/example.mjs.json",
+                ".supercov/node_modules/authored-sizes.json",
                 "src/example.mjs",
             ]
         );
