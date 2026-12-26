@@ -3263,10 +3263,10 @@ pub fn run_direct_jvm(
                 .map_err(|error| error.to_string())?;
             let test_command_ms = elapsed_ms(test_started);
             let errors = compile_errors(&heard.text(), &workspace);
-            let again = execution.exit_code != 0
-                && builds < STRONG_STARTS
-                && refuse(&errors, &instrumented.project, &mut refused);
-            if !again {
+            let first = (execution.exit_code != 0 && builds < STRONG_STARTS)
+                .then(|| refuse(&errors, &instrumented.project, &mut refused))
+                .flatten();
+            let Some(first) = first else {
                 // Whatever is still refused is the project's own error, and
                 // the build has said so.
                 if errors.is_empty() {
@@ -3281,8 +3281,7 @@ pub fn run_direct_jvm(
                     adapter_setup_ms,
                     test_command_ms,
                 );
-            }
-            let first = &errors[0];
+            };
             let _ = writeln!(
                 diagnostics,
                 "[supercov] the build failed at {}:{} ({}), in a file that holds Supercov's probes. It runs again without them there, to tell whether they are why.",
@@ -6745,23 +6744,26 @@ mod tests {
             message: "no".into(),
         };
         let mut refused = Refused::new();
-        assert!(!refuse(&[], &project, &mut refused));
-        assert!(!refuse(&[at("Other.java")], &project, &mut refused));
+        assert!(refuse(&[], &project, &mut refused).is_none());
+        assert!(refuse(&[at("Other.java")], &project, &mut refused).is_none());
         assert!(refused.is_empty());
         project.mutants = Some(BTreeMap::from([(file.clone(), Vec::new())]));
-        assert!(refuse(&[at(&file), at(&file)], &project, &mut refused));
+        // An error in a file of Supercov's own comes with no blame.
+        let errors = [at("Supercov.java"), at(&file), at(&file)];
+        let first = refuse(&errors, &project, &mut refused).expect("a measured file");
+        assert_eq!(first.file, file);
         assert!(!refused[&file].whole);
         let mut said = Vec::new();
         say_refused(&refused, &mut said);
         assert!(String::from_utf8_lossy(&said).contains("left out its mutants' value probes"));
-        assert!(refuse(&[at(&file)], &project, &mut refused));
+        assert!(refuse(&[at(&file)], &project, &mut refused).is_some());
         assert!(refused[&file].whole);
-        assert!(!refuse(&[at(&file)], &project, &mut refused));
+        assert!(refuse(&[at(&file)], &project, &mut refused).is_none());
         // A run that lists none, and a file of one that does without any.
         for mutants in [None, Some(BTreeMap::new())] {
             project.mutants = mutants;
             let mut refused = Refused::new();
-            assert!(refuse(&[at(&file)], &project, &mut refused));
+            assert!(refuse(&[at(&file)], &project, &mut refused).is_some());
             assert!(refused[&file].whole);
         }
         fs::remove_dir_all(&root).ok();
@@ -9070,14 +9072,19 @@ fn says_an_error(line: &str) -> bool {
             .any(|word| line.contains(word))
 }
 
-/// Adds to `refused` the measured files a build's `errors` are in, and says
-/// whether it is worth building again: some file goes with fewer probes now,
-/// and none was refused as written, which is an error of the project's own.
+/// Adds to `refused` the measured files a build's `errors` are in, and gives
+/// the first error in one where it is worth building again: some file goes
+/// with fewer probes now, and none was refused as written, which is an error
+/// of the project's own.
 /// A file that lists mutants loses their value probes first.
-fn refuse(errors: &[CompileError], project: &PreparedJvmProject, refused: &mut Refused) -> bool {
+fn refuse<'e>(
+    errors: &'e [CompileError],
+    project: &PreparedJvmProject,
+    refused: &mut Refused,
+) -> Option<&'e CompileError> {
     let whole = |file: &String| refused.get(file).is_some_and(|refusal| refusal.whole);
     if errors.iter().any(|error| whole(&error.file)) {
-        return false;
+        return None;
     }
     let mut found = Refused::new();
     for error in errors {
@@ -9097,9 +9104,9 @@ fn refuse(errors: &[CompileError], project: &PreparedJvmProject, refused: &mut R
             said: format!("line {}: {}", error.line, error.message),
         });
     }
-    let some = !found.is_empty();
+    let first = errors.iter().find(|error| found.contains_key(&error.file));
     refused.extend(found);
-    some
+    first
 }
 
 /// Names the files a run went on without, or without their value probes.
