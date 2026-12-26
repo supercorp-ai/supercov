@@ -1731,8 +1731,8 @@ impl Swapped {
 }
 
 /// Whether a move was made. One that is refused is no failure: Windows moves
-/// no directory a process has open, or has a file open in, and a Gradle
-/// daemon can keep a test's output open from one build to the next.
+/// no directory a process has open, or has a file open in, and a daemon of
+/// Gradle 9.3 to 9.7 keeps a test's output open after its build.
 fn was_moved(step: Result<(), WorkspaceError>) -> Result<bool, WorkspaceError> {
     // Windows's answer where the directory itself is open, as the one a shell
     // is in.
@@ -5829,8 +5829,7 @@ mod tests {
         (root, lock, copy)
     }
 
-    /// A process can have a file of the last copy open, as a Gradle daemon
-    /// keeps a test's output open after its build, or the copy itself.
+    /// A process can have a file of the last copy open, or the copy itself.
     /// Windows then moves nothing it is in, and the run ended with "Access is
     /// denied". The copy is as one that was moved aside and made again, and
     /// has what it carries over.
