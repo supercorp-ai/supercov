@@ -99,6 +99,10 @@ jobs:
     name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      # As whoever edits and tests again has it: the toolchain action turns
+      # it off where nothing is said.
+      CARGO_INCREMENTAL: "1"
     strategy:
       fail-fast: false
       matrix:

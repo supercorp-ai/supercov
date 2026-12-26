@@ -99,6 +99,9 @@ Where the time goes:
 | A probe's "seen" byte compared in place, as a plain read of a static, with the call made only the first time | after an edit: bytes 1-12% slower on eight machines, ripgrep, semver and serde-json 4-8% slower: more to compile, and the test no faster | Dropped |
 | Probes called directly, not through the linker's table | bytes' hottest test 0-6% faster, nothing on the EPYC 7763; needs an unstable compiler flag | Dropped |
 | Which processors bytes is behind on (plain, `cargo llvm-cov`, Supercov; hottest test) | EPYC 9V45 0.78, 1.39, 1.14 s; Xeon 6975P-C 0.82, 1.42, 1.22; EPYC 9V74 1.02, 1.11, 1.42; EPYC 7763 1.36, 1.42, 1.90. Supercov adds 40-50% on all; `cargo llvm-cov` 5-9% on the last two | Measured |
+| Tests built with the debug information a backtrace reads (`debug = 1`), where nobody says how much | after an edit, without incremental compilation: indexmap 2,245 → 1,928 ms (`cargo llvm-cov` 2,016), url 1,454 → 1,367 (969), semver 840 → 807 (796); with it: indexmap 1,096 → 1,052 (2,471), url 952 → 929 (1,269), semver 627 → 633 (1,005); indexmap unchanged 503 → 459 | Kept |
+| Line tables alone (`debug = "line-tables-only"`) | no faster than `debug = 1`, and a backtrace names functions without their paths: `inner`, not `traces::inner` | Dropped |
+| Incremental compilation in the comparison with `cargo llvm-cov` | the toolchain action of the workflow turned it off, as nobody has it who edits and tests again. With it on, Supercov is ahead of `cargo llvm-cov` after an edit on url, indexmap, semver, serde-json and bytes; the comparison now has it on | Measured |
 
 **Remaining on bytes:**
 - About 30% is one test running instrumented code in a hot loop. Probes are about a fifth of its time. To profile a test binary outside a run, set `SUPERCOV_RUST_EVIDENCE_DIR`: without it every probe tries to open its record again, and the test looks three times slower than plain.
