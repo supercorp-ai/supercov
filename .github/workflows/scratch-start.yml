@@ -1,0 +1,47 @@
+name: scratch start
+on:
+  push:
+    branches: [scratch/start]
+jobs:
+  start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: { actions: read, contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: cobra, repo: spf13/cobra, ref: v1.8.1, edit: command.go }
+          - { project: prometheus-client, repo: prometheus/client_golang, ref: v1.20.5, edit: prometheus/desc.go }
+    name: ${{ matrix.project }}
+    env: { CARGO_PROFILE_MEASURE_DEBUG: "1", CARGO_PROFILE_MEASURE_STRIP: "none" }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v6
+        with: { repository: "${{ matrix.repo }}", ref: "${{ matrix.ref }}", path: work/project, persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: coverage-competitors, save-if: false }
+      - uses: actions/setup-go@v6
+        with: { go-version: "1.27", cache: false }
+      - run: mkdir -p out/pie out/static; cargo build --locked --profile measure --bin supercov && cp target/measure/supercov out/pie/supercov
+        env: { RUSTFLAGS: "-C force-frame-pointers=yes" }
+      - run: cargo build --locked --profile measure --bin supercov --target x86_64-unknown-linux-gnu --target-dir static && cp static/x86_64-unknown-linux-gnu/measure/supercov out/static/supercov
+        env: { RUSTFLAGS: "-C force-frame-pointers=yes -C relocation-model=static" }
+      - run: |
+          sudo apt-get update -q >/dev/null; sudo apt-get install -yq linux-tools-$(uname -r) strace >/dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_max_sample_rate=50000
+          lscpu | grep 'Model name'; nproc; (cd work/project && go mod download)
+          printf '#include <stdio.h>\nint main(){return 0;}\n' > c.c && mkdir -p out/c out/cstatic && cc -O2 c.c -o out/c/supercov && cc -O2 -static c.c -o out/cstatic/supercov
+          strip -o out/pie/stripped out/pie/supercov; strip -o out/static/stripped out/static/supercov; cp out/c/supercov out/c/stripped; cp out/cstatic/supercov out/cstatic/stripped
+          for b in pie static; do echo "== $b"; ls -l out/$b; file out/$b/supercov | cut -c1-200; ldd out/$b/supercov || true; echo "relative relocations: $(readelf -rW out/$b/supercov | grep -c RELATIVE)"; size -A out/$b/stripped | grep -E "rel|text|data|got|bss|eh_frame|rodata"; done
+          for round in 1 2 3; do for b in c cstatic pie static; do for how in --version __go-ahead; do echo "== $b $how"; perf stat -r 400 out/$b/stripped $how 2>&1 >/dev/null | grep -E "task-clock|page-faults|elapsed|instructions" | sed 's/ \+/ /g'; done; done; done
+          for b in pie static; do echo "== $b"; strace -r out/$b/stripped __go-ahead 2>&1 | tail -70 | cut -c1-150; done
+      - run: |
+          python3 st/wrapcost.py work/project "${{ matrix.edit }}" 8 "wrap=$PWD/out/pie/supercov;SUPERCOV_GO_AHEAD_MODE=wrap" "static=$PWD/out/static/supercov;SUPERCOV_GO_AHEAD_MODE=wrap"
+      - uses: actions/download-artifact@v4
+        with: { pattern: "bin-*", merge-multiple: true, path: bin, run-id: 51937601264, github-token: "${{ github.token }}" }
+      - run: |
+          chmod +x bin/*; mkdir -p work2; cp -a work/project work2/project
+          python3 st/ahead.py work2/project "${{ matrix.edit }}" 8 before=$PWD/bin/before ahead=$PWD/out/pie/stripped "wrap=$PWD/out/pie/stripped;SUPERCOV_GO_AHEAD_MODE=wrap" static=$PWD/out/static/stripped "wrapstatic=$PWD/out/static/stripped;SUPERCOV_GO_AHEAD_MODE=wrap" 2>&1 | grep -v " ms  "
