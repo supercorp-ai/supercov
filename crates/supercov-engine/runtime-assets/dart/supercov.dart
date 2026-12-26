@@ -78,7 +78,8 @@ T z<T>(int _, T a, int given, int skipped) {
   return a;
 }
 
-/// [z] where the type is to stay as it is, as with [L].
+/// [z] where the type is to stay as it is, as with [L]: a variable that may be
+/// null and is given `a ??= b` is known not to be null after it.
 class U {
   U(this.given, this.skipped) {
     given.m = 0;
