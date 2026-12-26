@@ -20,9 +20,11 @@ at = work / "truth"
 os.environ.update(DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1")
 subprocess.run(f"git clone -q {project['repo']} {at} && git -C {at} checkout -q {project['sha']}", shell=True, check=True)
 target = f"--project {project['test']}" if project["platform"] == "mtp" else project["test"]
-command = f"dotnet test {target} -f {project['framework']}"
+# Some projects stop on a warning; a mutant that only causes one still has to be tried.
+quiet = "-p:TreatWarningsAsErrors=false -p:WarningsAsErrors= -p:CodeAnalysisTreatWarningsAsErrors=false"
+command = f"dotnet test {target} -f {project['framework']} {quiet}"
 if project.get("direct"):
-    command = f"dotnet build {project['test']} -f {project['framework']} && {project['direct']}"
+    command = f"dotnet build {project['test']} -f {project['framework']} {quiet} && {project['direct']}"
 
 
 def test(label):

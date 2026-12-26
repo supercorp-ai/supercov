@@ -4,6 +4,7 @@
   proto.py <project> <out> coverage     rewrite, compile, run the project's own `dotnet test`, merge the evidence
   proto.py <project> <out> mutate       every mutant in one build, switched at run time
 """
+import itertools
 import json
 import os
 import queue
@@ -141,6 +142,27 @@ class Prototype:
 
     # ---- the other way: rewriting from Rust, then the project's own compiler
 
+    def places(self, files):
+        """Statements, conditions and the sides of && and ||, as the Rust parser and as the compiler see them."""
+        self.run("roslyn-places", f"dotnet exec {self.tools}/helper/supercov-csharp.dll places {self.source} {self.out}/sources.txt {self.out}/places-roslyn.txt")
+        seen = []
+        for who in ("rust", "roslyn"):
+            by = defaultdict(set)
+            for line in (self.out / f"places-{who}.txt").read_text().splitlines():
+                file, kind, start, end = line.split()
+                by[kind].add((int(file), int(start), int(end)))
+            seen.append(by)
+        texts = [Path(f).read_bytes() for f in files]
+        # The Rust parser reads both sides of an #if, the compiler one.
+        plain = {i for i, t in enumerate(texts) if b"#if" not in t}
+        print(f"places in {len(plain)} files without #if ({len(texts) - len(plain)} files have one)", flush=True)
+        for kind in sorted(seen[1]):
+            rust, roslyn = ({p for p in s[kind] if p[0] in plain} for s in seen)
+            print(f"  {kind}: compiler {len(roslyn)}, both {len(rust & roslyn)}, only compiler {len(roslyn - rust)}, only Rust parser {len(rust - roslyn)}", flush=True)
+            for label, some in (("only compiler", roslyn - rust), ("only Rust", rust - roslyn)):
+                for file, start, end in sorted(some)[:4]:
+                    print(f"    {label}: {Path(files[file]).name} {texts[file][start:end].decode(errors='replace')[:110]!r}", flush=True)
+
     def rust(self):
         """What a Rust rewriter would have to work with: its parser on the same files, and one more compile by csc."""
         crate = self.work / "supercov-sources" / "parse"
@@ -148,8 +170,9 @@ class Prototype:
         map_ = json.loads((self.out / "coverage" / "map.json").read_text())
         listed = self.out / "sources.txt"
         listed.write_text("\n".join(map_["files"]))
-        self.run("rust-parse", f"{crate}/target/release/csharp-parse < {listed}")
+        self.run("rust-parse", f"{crate}/target/release/csharp-parse {self.out}/places-rust.txt < {listed}")
         print((self.logs / "rust-parse.log").read_text(), flush=True)
+        self.places(map_["files"])
         # The Roslyn helper doing the same work ten times over in one process: a helper that stays running.
         self.run("helper-repeat", f"SUPERCOV_REPEAT=10 dotnet exec {self.tools}/helper/supercov-csharp.dll coverage {self.source} {self.tools}/Supercov.Runtime.dll {self.out}/repeat")
         print((self.logs / "helper-repeat.log").read_text(), flush=True)
@@ -175,7 +198,7 @@ class Prototype:
         env = {**os.environ, "SUPERCOV_PROBES": str(self.map["map"]["next"]), "DOTNET_TieredPGO": "0", "DOTNET_gcServer": "0", "DOTNET_GCHeapHardLimit": hex(1 << 31)}
         return Worker(["dotnet", "exec", "--depsfile", str(deps), "--runtimeconfig", str(config), str(self.tests.parent / "supercov-worker.dll"), str(self.tests), self.assembly], self.tests.parent, env, self.logs)
 
-    def mutate(self, workers=None, label="mutate"):
+    def mutate(self, workers=None, label="mutate", grow=True):
         workers = workers or os.cpu_count()
         whole = time.monotonic()
         self.map = json.loads((self.out / "mutate" / "map.json").read_text())
@@ -284,12 +307,23 @@ class Prototype:
             if process is not None:
                 process.stop()
 
-        threads = [threading.Thread(target=work) for _ in range(workers)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        self.note(f"mutants-{label}", round(time.monotonic() - started, 2), workers=workers, ran=sum(r["status"] != "NoCoverage" for r in results.values()), of=waiting)
+        threads, most, idle, before = [], workers, 0, processor()
+        for _ in range(workers):
+            threads.append(threading.Thread(target=work))
+            threads[-1].start()
+        while any(t.is_alive() for t in threads):
+            next(t for t in threads if t.is_alive()).join(2)
+            # Tests that wait for a timer leave the machine idle: one more worker for as long as a core is free.
+            now = processor()
+            free = os.cpu_count() * (now[0] - before[0]) / max(now[1] - before[1], 1)
+            before = now
+            idle = idle + 1 if free > 1.2 else 0
+            alive = sum(t.is_alive() for t in threads)
+            if idle >= 2 and grow and alive < 4 * workers and jobs.qsize() > alive:
+                threads.append(threading.Thread(target=work))
+                threads[-1].start()
+                most, idle = max(most, alive + 1), 1
+        self.note(f"mutants-{label}", round(time.monotonic() - started, 2), workers=workers, most=most, ran=sum(r["status"] != "NoCoverage" for r in results.values()), of=waiting)
         self.note(f"all-{label}", round(time.monotonic() - whole, 2))
         counts = Counter(r["status"] for r in results.values())
         print(dict(counts), "confirmed:", dict(Counter(r.get("confirmed") for r in results.values() if r.get("killer"))), flush=True)
@@ -306,12 +340,20 @@ class Prototype:
         return results
 
 
+def processor():
+    """Idle and all processor time of the machine so far."""
+    try:
+        parts = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
+    except OSError:
+        return 0, 0
+    return parts[3] + parts[4], sum(parts)
+
+
 class Worker:
-    count = 0
+    numbers = itertools.count(1)
 
     def __init__(self, command, cwd, env, logs):
-        Worker.count += 1
-        self.log = logs / f"worker-{Worker.count}.log"
+        self.log = logs / f"worker-{next(Worker.numbers)}.log"
         self.process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log.open("w"), text=True, bufsize=1)
 
     def ask(self, command, limit):

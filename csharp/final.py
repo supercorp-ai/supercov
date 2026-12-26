@@ -141,11 +141,11 @@ def mutation(options):
     p.run("build-cold", p.build_command)
     rounds = int(os.environ.get("ROUNDS", "3"))
 
-    def ours(mark, workers):
+    def ours(mark, workers, grow=True):
         started = time.monotonic()
         p.build(f"build-{mark}")
         p.helper("mutate", f"helper-{mark}")
-        p.mutate(workers, mark)
+        p.mutate(workers, mark, grow)
         p.note(f"ours-{mark}", round(time.monotonic() - started, 2), workers=workers)
 
     ours("r1", 4)
@@ -154,7 +154,7 @@ def mutation(options):
     subprocess.run([sys.executable, str(HERE / "bench.py"), name, str(out), "stryker", settings["runner"], *settings["options"], *options], env=environment)
     for index in range(2, rounds + 1):
         ours(f"r{index}", 4)
-    ours("half", 2)
+    ours("half", 2, grow=False)
 
 
 coverage() if mode == "coverage" else mutation(sys.argv[4:])

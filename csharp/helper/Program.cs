@@ -38,10 +38,42 @@ static class Program
     static int Main(string[] argv)
     {
         if (argv[0] == "serve") return Serve(argv[1], argv[2]);
+        if (argv[0] == "places") return Places(argv[1], argv[2], argv[3]);
         var code = Once(argv);
         for (var i = 1; i < (int.TryParse(Environment.GetEnvironmentVariable("SUPERCOV_REPEAT"), out var n) ? n : 1); i++) Again(argv);
         Console.WriteLine($"process: {(DateTime.Now - Process.GetCurrentProcess().StartTime).TotalSeconds:0.00} s since it started, {Clock.Elapsed.TotalSeconds:0.00} s since Main");
         return code;
+    }
+
+    /// <summary>places &lt;captured compile&gt; &lt;list of files&gt; &lt;output&gt; : the same list as the Rust parser writes, to compare the two.</summary>
+    static int Places(string captured, string list, string output)
+    {
+        var options = CSharpCommandLineParser.Default.Parse(File.ReadAllLines(captured + ".rsp"), File.ReadAllLines(captured + ".target")[1], null).ParseOptions;
+        var o = new StringBuilder();
+        foreach (var (path, file) in File.ReadAllLines(list).Select((p, i) => (p, i)))
+        {
+            var bytes = File.ReadAllBytes(path);
+            var bom = bytes is [0xEF, 0xBB, 0xBF, ..] ? 3 : 0;
+            var text = Encoding.UTF8.GetString(bytes, bom, bytes.Length - bom);
+            var at = new int[text.Length + 1];
+            at[0] = bom;
+            // The second half of a surrogate pair adds nothing: the pair is four bytes together.
+            for (var i = 0; i < text.Length; i++) at[i + 1] = at[i] + (char.IsLowSurrogate(text[i]) ? 0 : char.IsHighSurrogate(text[i]) ? 4 : text[i] < 0x80 ? 1 : text[i] < 0x800 ? 2 : 3);
+            void Say(string name, SyntaxNode n) => o.Append(file).Append(' ').Append(name).Append(' ').Append(at[n.SpanStart]).Append(' ').Append(at[n.Span.End]).Append('\n');
+            foreach (var n in CSharpSyntaxTree.ParseText(text, options).GetRoot().DescendantNodes())
+            {
+                switch (n)
+                {
+                    case BlockSyntax: Say("block", n); break;
+                    case SwitchSectionSyntax or SwitchExpressionArmSyntax: Say("case", n); break;
+                    case BinaryExpressionSyntax b when b.Kind() is SyntaxKind.LogicalAndExpression or SyntaxKind.LogicalOrExpression: Say("left", b.Left); Say("right", b.Right); break;
+                    case StatementSyntax: Say("statement", n); break;
+                }
+                if (n switch { IfStatementSyntax x => x.Condition, WhileStatementSyntax x => x.Condition, DoStatementSyntax x => x.Condition, ForStatementSyntax x => x.Condition, ConditionalExpressionSyntax x => x.Condition, _ => null } is { } c) Say("condition", c);
+            }
+        }
+        File.WriteAllText(output, o.ToString());
+        return 0;
     }
 
     static int Again(string[] argv)
