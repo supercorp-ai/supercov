@@ -3804,13 +3804,32 @@ impl<'a> VisitMut<'a> for AssertedTargetTransformer<'a> {
 /// The frontend replaces it with the path to the runtime beside the file.
 pub const RUNTIME_TYPES_MODULE: &str = "virtual:supercov-helper-types";
 
+/// The helpers that hand back no value of the author's: `any` to TypeScript.
+///
+/// A file binds two of them or more, and `typeof import("…")` is a name that
+/// TypeScript looks up in each program a file is part of. ts-node and ts-jest
+/// make a program for each test file, so in NestJS's own suite these were four
+/// in five of the names Supercov had added.
+pub const UNTYPED_HELPERS: &[&str] = &[
+    "coverageHit",
+    "defaultEnteredV2",
+    "mcdcBegin",
+    "registerProbeV2",
+    "coverageHitV2",
+    "mcdcEndV2",
+    "selectNextV2",
+];
+
 /// `typeof import("…").helper`, as the annotation of the variable a helper is
-/// bound to.
+/// bound to, or `any` where it hands back nothing of the author's.
 fn runtime_helper_type<'a>(
     allocator: &'a Allocator,
     source_type: SourceType,
     helper: &str,
 ) -> Option<oxc_allocator::Box<'a, oxc_ast::ast::TSTypeAnnotation<'a>>> {
+    if UNTYPED_HELPERS.contains(&helper) {
+        return Some(any_type(AstBuilder::new(allocator)));
+    }
     let text = allocator.alloc_str(&format!(
         "var helper: typeof import(\"{RUNTIME_TYPES_MODULE}\").{helper};"
     ));
@@ -3821,6 +3840,11 @@ fn runtime_helper_type<'a>(
         }
         _ => None,
     }
+}
+
+/// `: any`.
+fn any_type<'a>(ast: AstBuilder<'a>) -> oxc_allocator::Box<'a, oxc_ast::ast::TSTypeAnnotation<'a>> {
+    ast.alloc_ts_type_annotation(Span::default(), ast.ts_type_any_keyword(Span::default()))
 }
 
 // Not `#[cfg(test)]`, nor the statements that read them: a statement under
@@ -7499,9 +7523,7 @@ fn probe_temporaries<'a>(
     typescript: bool,
 ) -> Statement<'a> {
     let declarations = ast.vec_from_iter(names.into_iter().map(|name| {
-        let annotation = typescript.then(|| {
-            ast.alloc_ts_type_annotation(Span::default(), ast.ts_type_any_keyword(Span::default()))
-        });
+        let annotation = typescript.then(|| any_type(ast));
         ast.variable_declarator(
             Span::default(),
             VariableDeclarationKind::Let,
