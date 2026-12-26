@@ -35,7 +35,11 @@ composer show | grep -E "phpunit/phpunit|php-code-coverage|turbocov" || true
 case $name in
   psr7 | php-parser) sed 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml.dist > phpunit.xml ;;
   math | math-part | math13) sed -i 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml ;;
-  termwind) cp phpunit.xml.dist phpunit.xml ;;
+  termwind) # Its settings are in an old form, which PHPUnit stops accepting once something new is added.
+    python3 -c "
+import re, pathlib
+text = pathlib.Path('phpunit.xml.dist').read_text()
+pathlib.Path('phpunit.xml').write_text(re.sub(r'(?s)<filter>.*</filter>', '<source><include><directory suffix=\".php\">./src</directory></include></source>', text))" ;;
 esac
 grep -n -A3 "<phpunit" phpunit.xml
 # The same configuration with turbocov's driver named in it.

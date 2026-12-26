@@ -25,7 +25,7 @@ one() { # label command...
   ( cd "$work" && timed "plain-$label" "$@" ) > "$out/plain-$label.log" 2>&1 || echo "exit $?" >> "$out/plain-$label.log"
   mkdir -p "$out/$label"
   ( cd "$copy" && PHP_INI_SCAN_DIR=":$HOME/ini/ours" SUPERCOV_EVIDENCE="$out/$label" timed "$label" "$@" ) > "$out/$label.log" 2>&1 || echo "exit $?" >> "$out/$label.log"
-  tail -5 "$out/plain-$label.log" "$out/$label.log"
+  for log in "plain-$label" "$label"; do tail -n 6 "$out/$log.log"; done
   ls "$out/$label" | head -12
 }
 if [ "$name" = termwind ]; then
