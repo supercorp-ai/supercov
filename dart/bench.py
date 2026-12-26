@@ -1,18 +1,36 @@
-"""Baselines: usage bench.py <project> <out> <step>...
+"""Every tool on one project and one machine: usage bench.py <project> <out> <step>...
 
-Steps: coverage:<rounds>  mutant-dry  mutant:<seconds>[:<glob>]  dm:<seconds>:<file,...>
-       mt-dry  mt:<seconds>:<file,...>
+Steps: coverage:<rounds>                      plain, --coverage, branch coverage and the prototype
+       mutant-dry   mt-dry                    mutants each would make
+       ours|mutant|dm|mt:<seconds>[:<files>]  mutation runs from a clean checkout, then
+                                              after an edit on the edited file alone
 """
 
 import json
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
+import common
 from common import Bench
 
 MUTANT = 'https://github.com/dmkasperski/mutant'
 MUTANT_COMMIT = 'bcd0234b1a1f21318011e2da87cc589fcf64035f'
+
+
+HERE = Path(__file__).resolve().parent
+COPIES = Path('/tmp/supercov-dart')
+
+
+def prototype(bench):
+    """Builds the prototype once per job."""
+    tool = common.WORK / 'supercov_dart'
+    if not tool.exists():
+        shutil.copytree(HERE / 'proto', common.WORK / 'proto', dirs_exist_ok=True)
+        for args in (['pub', 'get'], ['compile', 'exe', 'bin/supercov_dart.dart', '-o', tool]):
+            subprocess.run(['dart', *map(str, args)], cwd=common.WORK / 'proto', check=True, stdout=subprocess.DEVNULL)
+    return tool
 
 
 def lib_files(package):
@@ -20,13 +38,22 @@ def lib_files(package):
 
 
 def coverage(bench, rounds):
-    kinds = ['plain', 'coverage', 'branch']
+    kinds = ['plain', 'coverage', 'branch', 'ours']
+    tool = prototype(bench)
     for number in range(1, rounds + 1):
-        for kind in kinds if number % 2 else reversed(kinds):
+        # Each kind stands at each place once in four rounds.
+        turn = (number - 1) % len(kinds)
+        for kind in kinds[turn:] + kinds[:turn]:
             root, package = bench.checkout(f'{kind}-{number}')
-            bench.run(f'{kind}/clean/{number}', bench.test_command(kind), package)
+            ours = [tool, 'coverage', '--out', bench.out / 'ours', '--', *bench.test_command('plain')]
+            command = ours if kind == 'ours' else bench.test_command(kind)
+            bench.run(f'{kind}/clean/{number}', command, package)
             bench.edit(package, number)
-            bench.run(f'{kind}/edit/{number}', bench.test_command(kind), package)
+            bench.run(f'{kind}/edit/{number}', command, package)
+            if kind == 'ours':
+                bench.discard(root)
+                shutil.rmtree(COPIES, ignore_errors=True)
+                continue
             lcov = package / 'coverage' / 'lcov.info'
             if kind != 'plain' and number == 1:
                 if lcov.exists():
@@ -58,15 +85,33 @@ def mutant_dry(bench):
     bench.discard(root)
 
 
+def ours(bench, seconds, files=''):
+    """The prototype's mutation testing, then again on one edited file."""
+    tool = prototype(bench)
+    root, package = bench.checkout('ours')
+    scope = ['--files', files] if files else []
+    command = bench.test_command('plain')
+    bench.run('ours/mutate/clean', [tool, 'mutate', '--out', bench.out / 'ours-mutate', *scope, '--', *command],
+              package, timeout=int(seconds), tail=25)
+    bench.edit(package, 1)
+    bench.run('ours/mutate/edit', [tool, 'mutate', '--out', bench.out / 'ours-mutate-edit',
+                                   '--files', bench.project['edit'], '--', *command],
+              package, timeout=int(seconds), tail=12)
+    bench.discard(root)
+    shutil.rmtree(COPIES, ignore_errors=True)
+
+
 def mutant(bench, seconds, files=''):
     activate(bench, 'mutant')
     root, package = bench.checkout('mutant')
     scope = []
     for name in filter(None, files.split(',')):
         scope += ['--files', name]
-    reports = bench.out / 'mutant'
-    bench.run('mutant/clean', ['mutant', 'run', *(scope or ['--all']), '--report-dir', reports], package,
+    bench.run('mutant/clean', ['mutant', 'run', *(scope or ['--all']), '--report-dir', bench.out / 'mutant'], package,
               timeout=int(seconds), tail=40)
+    bench.edit(package, 1)
+    bench.run('mutant/edit', ['mutant', 'run', '--files', bench.project['edit'], '--report-dir', bench.out / 'mutant-edit'],
+              package, timeout=int(seconds), tail=12)
     bench.discard(root)
 
 
@@ -120,6 +165,8 @@ def main():
             mutant_dry(bench)
         elif kind == 'mutant':
             mutant(bench, *options)
+        elif kind == 'ours':
+            ours(bench, *options)
         elif kind == 'dm':
             dart_mutant(bench, *options)
         elif kind == 'mt-dry':

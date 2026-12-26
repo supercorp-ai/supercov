@@ -73,8 +73,9 @@ final _wraps = <Function?>[${[
     ].join(', ')}];
 const _paths = [${tests.map((test) => "'$test'").join(', ')}];
 
-/// Runs the tests of one job and reports how they came out.
-void _work(Map<String, Object?> job, void Function(Map<String, Object?>) done) {
+/// Runs the tests of one job and reports how they came out. [checked] gets the
+/// port that asks whether they still do anything.
+void _work(Map<String, Object?> job, void Function(SendPort) checked, void Function(Map<String, Object?>) done) {
   final clock = Stopwatch()..start();
   c.off = true;
   s.m = job['mutant'] as int;
@@ -84,17 +85,42 @@ void _work(Map<String, Object?> job, void Function(Map<String, Object?>) done) {
   final numbers = (job['tests'] as List?)?.cast<int>().toSet();
   final ran = <Object?>[];
   String? failed, message;
+  // How often the tests' code ran, and when each of their real timers is due.
+  var turns = 0;
+  final timers = <Timer, int>{};
+  var quiet = 0;
   void finish(String outcome) => done({
         'id': job['id'],
         'outcome': outcome,
         'reached': s.reached,
         'loops': s.loops,
         'micros': clock.elapsedMicroseconds,
+        'quiet': quiet,
         'failed': failed,
         'message': message,
         'ran': ran,
       });
   s.stop = () => finish('loop');
+  // Tests that wait with no timer due in time can only be woken from outside.
+  // After much more silence than without a mutant they are given up on. This
+  // does not depend on how busy the machine is, unlike a limit on their time.
+  final wall = (job['wall'] as int) * 1000, patience = job['patience'] as int;
+  var seen = 0, since = 0;
+  final asked = RawReceivePort();
+  asked
+    ..keepIsolateAlive = false
+    ..handler = (Object? _) {
+      final now = clock.elapsedMicroseconds;
+      timers.removeWhere((timer, _) => !timer.isActive);
+      if (turns != seen || timers.values.any((due) => due < wall)) {
+        seen = turns;
+        since = now;
+        return;
+      }
+      if (now - since > quiet) quiet = now - since;
+      if (now - since > patience) finish('stuck');
+    };
+  checked(asked.sendPort);
   runZonedGuarded(() async {
     final declarer = Declarer();
     final main = _mains[file]();
@@ -177,7 +203,31 @@ void _work(Map<String, Object?> job, void Function(Map<String, Object?>) done) {
     failed ??= '(outside the tests)';
     message ??= '\$error';
     finish('failed');
-  }, zoneSpecification: ZoneSpecification(print: (_, _, _, _) {}));
+  }, zoneSpecification: ZoneSpecification(
+    print: (_, _, _, _) {},
+    run: <R>(Zone _, ZoneDelegate parent, Zone zone, R Function() body) {
+      turns++;
+      return parent.run(zone, body);
+    },
+    runUnary: <R, A>(Zone _, ZoneDelegate parent, Zone zone, R Function(A) body, A a) {
+      turns++;
+      return parent.runUnary(zone, body, a);
+    },
+    runBinary: <R, A, B>(Zone _, ZoneDelegate parent, Zone zone, R Function(A, B) body, A a, B b) {
+      turns++;
+      return parent.runBinary(zone, body, a, b);
+    },
+    createTimer: (_, parent, zone, after, body) {
+      final timer = parent.createTimer(zone, after, body);
+      timers[timer] = clock.elapsedMicroseconds + after.inMicroseconds;
+      return timer;
+    },
+    createPeriodicTimer: (_, parent, zone, every, body) {
+      final timer = parent.createPeriodicTimer(zone, every, body);
+      timers[timer] = clock.elapsedMicroseconds + every.inMicroseconds;
+      return timer;
+    },
+  ));
 }
 
 late final Socket _socket;
@@ -195,9 +245,20 @@ Future<void> _connect(void Function(Map<String, Object?>) start) async {
 /// Waits for a job's isolate. When it ends without an answer, its tests wait
 /// for something that can no longer happen.
 class _Watch {
+  static final _all = <_Watch>{};
+  static Timer? _ask;
+
   _Watch(this.job) {
+    _all.add(this);
+    _ask ??= Timer.periodic(const Duration(milliseconds: 100), (_) {
+      for (final watch in _all) {
+        watch.check?.send(null);
+      }
+    });
     port.handler = (Object? message) {
-      if (message is String) {
+      if (message is SendPort) {
+        check = message;
+      } else if (message is String) {
         end(jsonDecode(message) as Map<String, Object?>);
       } else if (message is List && message.length == 2 && message[0] is String) {
         end({'id': job['id'], 'outcome': 'failed', 'failed': '(isolate)', 'message': message[0]});
@@ -213,11 +274,13 @@ class _Watch {
   final Map<String, Object?> job;
   final port = RawReceivePort();
   late final Timer timer;
+  SendPort? check;
   void Function()? stop;
   bool over = false;
   void end(Map<String, Object?> result) {
     if (over) return;
     over = true;
+    _all.remove(this);
     timer.cancel();
     port.close();
     _answer(result);
@@ -230,7 +293,8 @@ ${flutter ? _engines : _isolates}
 const _isolates = '''
 void _child(List<Object?> message) {
   final port = message[0] as SendPort;
-  _work(jsonDecode(message[1] as String) as Map<String, Object?>, (result) => Isolate.exit(port, jsonEncode(result)));
+  _work(jsonDecode(message[1] as String) as Map<String, Object?>, port.send,
+      (result) => Isolate.exit(port, jsonEncode(result)));
 }
 
 Future<void> main() => _connect((job) async {
@@ -264,7 +328,7 @@ void child() {
   Isolate.current.addOnExitListener(port);
   goldenFileComparator = LocalFileComparator(Uri.parse(_paths[job['file'] as int]));
   autoUpdateGoldenFiles = false;
-  _work(job, (result) {
+  _work(job, port.send, (result) {
     _allowExit();
     Isolate.exit(port, jsonEncode(result));
   });

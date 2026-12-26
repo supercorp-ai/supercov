@@ -4,6 +4,7 @@ import 'package:fixture/fixture.dart';
 import 'package:test/test.dart';
 
 void main() {
+  final seven = whileLoading();
   setUpAll(() => loops(3));
 
   test('constants', () {
@@ -99,6 +100,7 @@ void main() {
       expect(await sum(ticks(4)), 6);
       expect(await both(Future.value(true), Future.value(false)), isTrue);
     });
+    test('loaded', () => expect(seven, 7));
     test('isolate', () async => expect(await heavy(4), 14));
     final late = <int>[];
     test('leaves a timer', () => detached(late));

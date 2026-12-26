@@ -30,6 +30,28 @@ class _TestFile {
   final micros = <int, int>{};
   int whole = 0;
   int loops = 0;
+
+  /// The longest silence with no timer due, in microseconds.
+  int quiet = 0;
+}
+
+/// Lets only so many through at a time.
+class _Gate {
+  _Gate(this.free);
+  int free;
+  final _waiting = <Completer<void>>[];
+
+  Future<void> enter() async {
+    if (free > 0) {
+      free--;
+    } else {
+      final turn = Completer<void>();
+      _waiting.add(turn);
+      await turn.future;
+    }
+  }
+
+  void leave() => _waiting.isEmpty ? free++ : _waiting.removeAt(0).complete();
 }
 
 class Mutation {
@@ -166,8 +188,10 @@ class Mutation {
   /// Moves the mutants behind [errors] to a place where they may compile.
   Set<String> _settle(List<Diagnostic> errors) {
     final touched = <String>{};
+    final alone = <Mutant>{};
     void move(Mutant mutant) {
       mutant.place = switch (mutant.place) {
+        _ when alone.contains(mutant) => Place.own,
         Place.here => mutant.body == null ? Place.own : Place.body,
         _ => Place.nowhere,
       };
@@ -206,6 +230,17 @@ class Mutation {
         if (lineOf(mutant.body!.$1) <= at && at <= lineOf(mutant.body!.$2)) {
           moved.add(mutant);
           found = true;
+        }
+      }
+      // Still broken with whole bodies: one of them ends differently, such as
+      // by leaving a loop that never ended. Each is built by itself.
+      if (!found) {
+        for (final mutant in files[name]!.mutants) {
+          if (mutant.place == Place.body && lineOf(mutant.body!.$1) <= at && at <= lineOf(mutant.body!.$2)) {
+            moved.add(mutant);
+            alone.add(mutant);
+            found = true;
+          }
         }
       }
       if (!found) {
@@ -270,6 +305,14 @@ class Mutation {
     _compiler.stop();
   }
 
+  /// The font configuration `flutter test` gives its own processes.
+  late final String _fonts = () {
+    final file = File(p.join(root, 'fonts.conf'));
+    file.writeAsStringSync('<fontconfig>\n  <dir>${p.normalize(p.join(sdk.engine, '..', '..'))}</dir>\n'
+        '  <cachedir>/var/cache/fontconfig</cachedir>\n</fontconfig>\n');
+    return file.path;
+  }();
+
   Launch _launch(String program, {int mutant = 0}) => (environment) {
         final assets = p.join(workspace.packageCopy, 'build', 'unit_test_assets');
         return Process.start(
@@ -286,7 +329,7 @@ class Mutation {
                   '--use-test-fonts',
                   '--disable-asset-fonts',
                   '--packages=$_config',
-                  '--flutter-assets-dir=$assets',
+                  if (Directory(assets).existsSync()) '--flutter-assets-dir=$assets',
                   program,
                 ]
               : ['--enable-asserts', '--packages=$_config', program],
@@ -294,7 +337,12 @@ class Mutation {
           environment: {
             ...environment,
             if (mutant != 0) 'SUPERCOV_MUTANT': '$mutant',
-            if (flutter) ...{'FLUTTER_TEST': 'true', 'UNIT_TEST_ASSETS': assets},
+            if (flutter) ...{
+              'FLUTTER_TEST': 'true',
+              'APP_NAME': _package(),
+              'FONTCONFIG_FILE': _fonts,
+              if (Directory(assets).existsSync()) 'UNIT_TEST_ASSETS': assets,
+            },
           },
         );
       };
@@ -313,7 +361,8 @@ class Mutation {
     final phases = Phases();
     await compileRunner([for (final test in tests) test.path]);
     phases.done('compile runner');
-    final runners = await Runners.start(_launch(_output['main']!), processes: processes, width: width);
+    final runners = await Runners.start(_launch(_output['main']!),
+        processes: processes, width: width, most: 64, cores: flutter ? 1 : Platform.numberOfProcessors.toDouble());
 
     Map<String, Object?> job(int file, int mutant, List<int>? numbers, {List<String>? names}) => {
           'file': file,
@@ -322,6 +371,7 @@ class Mutation {
           'names': ?names,
           'loops': mutant == 0 ? 0x7fffffffffffff : tests[file].loops * 10 + 1000000,
           'wall': mutant == 0 ? 120000 : math.max(5000, tests[file].whole ~/ 1000 * 5 + 5000),
+          'patience': mutant == 0 ? 60000000 : math.max(1000000, tests[file].quiet * 10),
         };
 
     // Every test has to pass here without a mutant.
@@ -342,6 +392,7 @@ class Mutation {
           }
           test.whole = (result['micros'] ?? 0) as int;
           test.loops = (result['loops'] ?? 0) as int;
+          test.quiet = (result['quiet'] ?? 0) as int;
         }()
     ]);
     phases.done('check without mutants');
@@ -385,6 +436,7 @@ class Mutation {
     }
 
     var unknown = 0, elsewhere = 0;
+    final processesOfTheirOwn = _Gate(math.max(1, Platform.numberOfProcessors ~/ 2));
     Future<void> decide(Mutant mutant) async {
       final map = coverage.maps[mutant.file]!;
       final point = map.pointAt(mutant.start);
@@ -398,14 +450,18 @@ class Mutation {
       var pool = runners;
       var number = mutant.id;
       if (_output['${mutant.id}'] case final program?) {
+        await processesOfTheirOwn.enter();
         pool = await Runners.start(_launch(program), processes: 1, width: 1);
       } else if (point != null && evidence.alone.contains(id)) {
         elsewhere++;
+        await processesOfTheirOwn.enter();
         pool = await Runners.start(_launch(_output['main']!, mutant: mutant.id), processes: 1, width: 1);
       }
       var reached = _output.containsKey('${mutant.id}') || pool != runners;
       Future<bool> kills(int file, List<int>? numbers) async {
         final result = await pool.run(job(file, number, numbers ?? tests[file].numbers));
+        mutant.runs++;
+        mutant.micros += (result['micros'] ?? 0) as int;
         if (result['reached'] == true) reached = true;
         final outcome = result['outcome'];
         if (outcome == 'passed' || !await passes(file, numbers)) return false;
@@ -435,7 +491,10 @@ class Mutation {
         ]);
         if (!whole.contains(true)) mutant.status = reached ? 'survived' : 'no coverage';
       } finally {
-        if (pool != runners) await pool.close();
+        if (pool != runners) {
+          await pool.close();
+          processesOfTheirOwn.leave();
+        }
       }
     }
 
@@ -449,7 +508,7 @@ class Mutation {
     }
     var next = 0;
     await Future.wait([
-      for (var i = 0; i < processes * width * 2; i++)
+      for (var i = 0; i < math.max(64, processes * width * 2); i++)
         () async {
           while (next < todo.length) {
             await decide(todo[next++]);
@@ -462,6 +521,8 @@ class Mutation {
       'jobs': runners.jobs,
       'checks of a list of tests': valid.length,
       'runner processes': runners.started,
+      'most jobs at once in a process': runners.widest,
+      'files': {for (final test in tests) test.path: [test.numbers.length, test.whole, test.quiet, test.loops]},
       'reach unknown': unknown,
       'run in a process of their own': elsewhere,
       'places': {for (final place in Place.values) place.name: all.where((mutant) => mutant.place == place).length},

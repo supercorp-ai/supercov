@@ -45,8 +45,12 @@ class _Scope {
 }
 
 String? _file;
-var _scope = _Scope('', 'load');
-final _scopes = <_Scope>[_scope];
+
+// Dart sets top-level variables on first use, so the first scope needs a name
+// of its own: by the time the list is made, [_scope] may be a test already.
+final _load = _Scope('', 'load');
+var _scope = _load;
+final _scopes = <_Scope>[_load];
 final _finished = Expando<_Scope>();
 
 /// The invoker of the running test. `null` before, between and after tests.

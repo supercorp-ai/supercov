@@ -15,21 +15,34 @@ class _Job {
 }
 
 class _Runner {
-  _Runner(this.process);
+  _Runner(this.process, this.limit);
   final Process process;
+
+  /// How many jobs it may run at once.
+  int limit;
+
+  /// Its processor time so far, and how many cores it kept busy lately.
+  int used = 0;
+  double load = 0;
   Socket? socket;
   final flying = <int, _Job>{};
   bool stopped = false;
 }
 
 /// Runner processes that stay up, and the jobs that wait for a place in one.
+///
+/// Each process starts with [width] jobs at once. While they leave the
+/// processor idle, because their tests wait, it gets more, up to [most].
 class Runners {
-  Runners._(this._server, this._launch, this.processes, this.width) {
+  Runners._(this._server, this._launch, this.processes, this.width, this.most, this.cores) {
     _server.listen(_connected);
+    if (most > width) _meter = Timer.periodic(const Duration(milliseconds: 100), (_) => _measure());
   }
 
-  static Future<Runners> start(Launch launch, {required int processes, required int width}) async {
-    final runners = Runners._(await ServerSocket.bind(InternetAddress.loopbackIPv4, 0), launch, processes, width);
+  static Future<Runners> start(Launch launch,
+      {required int processes, required int width, int most = 1, double cores = 1}) async {
+    final runners =
+        Runners._(await ServerSocket.bind(InternetAddress.loopbackIPv4, 0), launch, processes, width, most, cores);
     for (var i = 0; i < processes; i++) {
       await runners._open();
     }
@@ -40,6 +53,13 @@ class Runners {
   final Launch _launch;
   final int processes;
   final int width;
+  final int most;
+
+  /// How many cores one process can keep busy.
+  final double cores;
+  Timer? _meter;
+  final _measured = Stopwatch()..start();
+  int widest = 0;
   final _runners = <int, _Runner>{};
   final _waiting = Queue<_Job>();
   var _numbers = 0;
@@ -54,7 +74,7 @@ class Runners {
     final number = _numbers++;
     started++;
     final process = await _launch({'SUPERCOV_PORT': '${_server.port}', 'SUPERCOV_RUNNER': '$number'});
-    final runner = _runners[number] = _Runner(process);
+    final runner = _runners[number] = _Runner(process, width);
     void keep(String text) {
       if (output.length < 20000) output.write(text);
     }
@@ -99,11 +119,41 @@ class Runners {
     socket.done.catchError((Object _) {});
   }
 
+  /// Lets processes that are not busy take more jobs.
+  void _measure() {
+    final seconds = _measured.elapsedMicroseconds / 1e6;
+    _measured.reset();
+    var all = 0.0;
+    for (final runner in _runners.values) {
+      final stat = File('/proc/${runner.process.pid}/stat');
+      if (!stat.existsSync()) continue;
+      final text = stat.readAsStringSync();
+      final fields = text.substring(text.lastIndexOf(')') + 2).split(' ');
+      final used = int.parse(fields[11]) + int.parse(fields[12]);
+      runner.load = (used - runner.used) / 100 / seconds;
+      runner.used = used;
+      all += runner.load;
+    }
+    final free = Platform.numberOfProcessors * 0.85 - all;
+    for (final runner in _runners.values) {
+      if (runner.load > cores * 0.95) {
+        runner.limit = runner.limit > width ? runner.limit - 1 : width;
+      } else if (_waiting.isNotEmpty &&
+          free > 0 &&
+          runner.load < cores * 0.75 &&
+          runner.flying.length >= runner.limit &&
+          runner.limit < most) {
+        runner.limit += 1 + runner.limit ~/ 4;
+      }
+    }
+    _next();
+  }
+
   void _next() {
     while (_waiting.isNotEmpty) {
       _Runner? best;
       for (final runner in _runners.values) {
-        if (runner.socket == null || runner.stopped || runner.flying.length >= width) continue;
+        if (runner.socket == null || runner.stopped || runner.flying.length >= runner.limit) continue;
         if (best == null || runner.flying.length < best.flying.length) best = runner;
       }
       if (best == null) return;
@@ -111,6 +161,7 @@ class Runners {
       final id = job.data['id'] as int;
       final runner = best;
       runner.flying[id] = job;
+      if (runner.flying.length > widest) widest = runner.flying.length;
       // The runner stops a job that takes too long by itself, unless the job
       // keeps its only thread busy.
       job.limit = Timer(Duration(milliseconds: (job.data['wall'] as int) + 3000), () {
@@ -131,6 +182,7 @@ class Runners {
 
   Future<void> close() async {
     _closing = true;
+    _meter?.cancel();
     for (final runner in _runners.values) {
       runner.process.kill(ProcessSignal.sigkill);
     }

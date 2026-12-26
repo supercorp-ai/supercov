@@ -46,3 +46,8 @@ void detached(List<int> into) {
 int never() {
   return 5;
 }
+
+/// Called while the test file declares its tests, before any of them runs.
+int whileLoading() {
+  return 7;
+}

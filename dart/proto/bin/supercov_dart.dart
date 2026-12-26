@@ -8,7 +8,7 @@ import 'package:supercov_dart/evidence.dart';
 import 'package:supercov_dart/mutate.dart';
 import 'package:supercov_dart/workspace.dart';
 
-/// supercov_dart coverage [--out dir] [-- test command]
+/// supercov_dart coverage [--out dir] [--per-test] [-- test command]
 /// supercov_dart mutate [--files a,b] [--out dir] [--processes n] [--width n] [-- test command]
 Future<void> main(List<String> arguments) async {
   final phases = Phases();
@@ -31,7 +31,7 @@ Future<void> main(List<String> arguments) async {
       phases.done('rewrite');
       final code = await coverage.run(command);
       phases.done('tests');
-      final totals = coverage.report(out);
+      final totals = coverage.report(out, perTest: options.contains('--per-test'));
       phases.done('report');
       stdout
         ..writeln('supercov: ${jsonEncode(totals)}')

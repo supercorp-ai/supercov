@@ -70,6 +70,10 @@ class Mutant {
   String? killer;
   String? message;
 
+  /// How many jobs it took, and their time together.
+  int runs = 0;
+  int micros = 0;
+
   (int, int) get site => switch (place) {
         Place.body => (body!.$1, body!.$2),
         _ => outer ?? (start, end),
@@ -87,6 +91,8 @@ class Mutant {
         'description': description,
         'place': place.name,
         'status': status,
+        'runs': runs,
+        'micros': micros,
         'killer': ?killer,
         'message': ?message,
       };

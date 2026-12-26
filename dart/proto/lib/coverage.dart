@@ -145,7 +145,7 @@ class Coverage {
   }
 
   /// Writes `report.json` and `lcov.info` to [out] and prints the totals.
-  Map<String, Object?> report(String out) {
+  Map<String, Object?> report(String out, {bool perTest = false}) {
     final evidence = Evidence.read(workspace.evidence);
     Directory(out).createSync(recursive: true);
     var lines = 0, linesRan = 0, arms = 0, armsRan = 0, atoms = 0, atomsShown = 0, outcomes = 0, outcomesRan = 0;
@@ -267,9 +267,20 @@ class Coverage {
             'passed': scope.passed,
             'micros': scope.micros,
             'points': scope.points.length,
+            if (perTest) 'lines': _linesOf(scope),
           }
       ],
     }));
     return totals;
   }
+
+  /// The lines one test reached, by file.
+  Map<String, List<int>> _linesOf(Scope scope) => {
+        for (final MapEntry(key: name, value: map) in maps.entries)
+          if (scope.points.any((id) => id >> 16 == map.index))
+            name: [
+              for (final MapEntry(key: line, value: points) in map.lines.entries)
+                if (points.any((point) => scope.points.contains(map.index << 16 | point))) line,
+            ]..sort(),
+      };
 }

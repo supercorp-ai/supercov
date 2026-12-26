@@ -65,7 +65,7 @@ def try_package(name, package, out, command, vm_command, env=None):
     else:
         show(out / 'logs' / f'{name}-vm.log')
     report = out / f'{name}-report'
-    code = run('ours', [TOOL, 'coverage', '--out', report, '--', *command])
+    code = run('ours', [TOOL, 'coverage', '--out', report, *(['--per-test'] if name == 'fixture' else []), '--', *command])
     show(out / 'logs' / f'{name}-ours.log', 90 if code else 8)
     if (report / 'lcov.info').exists() and lcov.exists():
         subprocess.run([sys.executable, HERE / 'compare.py', out / f'{name}-vm.info', report / 'lcov.info', package,
@@ -97,6 +97,7 @@ def main():
             shutil.copytree(HERE / 'fixture', package, dirs_exist_ok=True)
             subprocess.run(['dart', 'pub', 'get'], cwd=package, check=True, stdout=subprocess.DEVNULL)
             try_package('fixture', package, out, ['dart', 'test'], ['dart', 'test', '--coverage-path=coverage/lcov.info', '--branch-coverage'])
+            subprocess.run([sys.executable, HERE / 'credit.py', out / 'fixture-report' / 'report.json', package, '17'])
             mutate('fixture', package, out, ['dart', 'test'])
         elif kind in ('cov', 'mut'):
             name = options[0]
