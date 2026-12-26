@@ -436,7 +436,12 @@ fn main() -> ExitCode {
         Some("__supervise") => supervise(),
         Some("__run-js-direct") => run_js_direct(),
         Some("__sweep-trash") => sweep_trash(),
-        Some(supercov_engine::source_tools::SOURCE_TOOL_COMMAND) => source_tool(),
+        Some(supercov_engine::source_tools::SOURCE_TOOL_COMMAND) => {
+            stand_in(supercov_engine::source_tools::run_source_tool)
+        }
+        Some(supercov_engine::native_typescript::NATIVE_TYPESCRIPT_COMMAND) => {
+            stand_in(supercov_engine::native_typescript::run_native_typescript)
+        }
         Some("__benchmark-js-transform") => benchmark_js_transform(),
         Some(supercov_engine::rust_owned_doctests::RUNTOOL_MODE_ARGUMENT) => ExitCode::from(
             supercov_engine::rust_owned_doctests::doctest_runtool(arguments.collect()).clamp(0, 255)
@@ -4348,15 +4353,15 @@ fn wait_until(mut child: std::process::Child, deadline: Instant) -> Option<std::
     }
 }
 
-/// `__source-tool <tool> <arguments>`: what a launcher in an instrumented
-/// workspace's `.bin` runs in place of a tool that judges source as text.
-fn source_tool() -> ExitCode {
+/// `__source-tool <tool> <arguments>` and `__typescript <compiler>
+/// <arguments>`: what is started in an instrumented workspace in place of a
+/// program that must read the project's source as it was written.
+fn stand_in(run: fn(&Path, &[std::ffi::OsString]) -> i32) -> ExitCode {
     let mut arguments = std::env::args_os().skip(2);
-    let Some(tool) = arguments.next().map(PathBuf::from) else {
+    let Some(program) = arguments.next().map(PathBuf::from) else {
         return ExitCode::from(2);
     };
-    let code =
-        supercov_engine::source_tools::run_source_tool(&tool, &arguments.collect::<Vec<_>>());
+    let code = run(&program, &arguments.collect::<Vec<_>>());
     ExitCode::from(code.clamp(0, 255) as u8)
 }
 

@@ -725,7 +725,7 @@ fn read_owner(path: &Path) -> Option<LockOwner> {
 /// closed, and a process started at that moment holds a copy until it has
 /// loaded its program. A run that released its copy and one that asked for
 /// it in the same instant found it still held.
-struct Held(File);
+pub(crate) struct Held(File);
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -737,7 +737,7 @@ impl Drop for Held {
 ///
 /// Where the file system keeps no locks, `alive` decides: the owner written
 /// beside the lock, if its process is still there.
-fn take_lock(
+pub(crate) fn take_lock(
     path: &Path,
     shared: bool,
     alive: impl Fn() -> bool,
