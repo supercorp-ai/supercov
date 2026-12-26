@@ -462,7 +462,13 @@ fn playwright_config_name(name: &str) -> bool {
             })
 }
 
+/// `command` with the script of `package.json` it runs, and those of
+/// `composer.json`, after it.
 pub fn expanded_command(root: &Path, command: &[String]) -> String {
+    crate::php_command::with_composer_scripts(root, with_package_script(root, command))
+}
+
+fn with_package_script(root: &Path, command: &[String]) -> String {
     let manifest = package_json(root);
     let executable = command
         .first()

@@ -229,6 +229,12 @@ and its lines are not shown as uncovered because nothing can say whether they
 ran. Stop the process with `SIGTERM` instead, or wait for it to exit, and the
 limit does not appear.
 
+`php-process-did-not-report` is the same for PHP: a PHP process a signal
+killed, or one that became another program with `pcntl_exec` in code Supercov
+does not measure. The limit names the tests it ended during. PHP cannot run
+code when a signal ends it, `SIGTERM` included, unless the program handles the
+signal (`pcntl_signal`) and exits by itself: do that, or let the process end.
+
 ## Coverage is aggregate instead of per test
 
 Aggregate coverage still shows which source ran, but Supercov cannot truthfully

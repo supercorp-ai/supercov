@@ -1,0 +1,2 @@
+- Go, Java and Kotlin: a skipped test is no longer listed among the tests that Supercov received no coverage evidence for.
+- Every language: a run whose command writes a large report, such as a JUnit file of thousands of tests, ends sooner. Putting your project's paths in it took longer the more of them there were.
