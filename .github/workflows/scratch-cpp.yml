@@ -64,6 +64,8 @@ jobs:
           "gcc-$GCCV" --version | head -1; "clang-$LLVM" --version | head -1; cmake --version | head -1
           ninja --version; mull-runner --version; gcovr --version | head -1; ls /usr/lib/mull* /usr/bin/mull*
           dpkg -s catch2 | grep Version
+      - name: Build the prototype
+        run: cargo build --release --manifest-path cpp/trial/Cargo.toml
       - name: Run
         run: python3 -u cpp/bench.py ${{ matrix.job.project }} out ${{ matrix.job.args }}
       - uses: actions/upload-artifact@v4

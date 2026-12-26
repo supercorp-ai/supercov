@@ -2,7 +2,7 @@
 """Times C and C++ coverage and mutation tools on one project, all on one machine.
 
 usage: bench.py <project> <outdir> [steps]
-steps, comma separated: cov, mull-dry, mull, rewriter
+steps, comma separated: cov, mull-dry, mull, rewriter, mutants (the prototype's)
 """
 
 import json
@@ -33,7 +33,10 @@ VARIANTS = {
     "clang": (CLANG, "", None),
     "llvm": (CLANG, PROFILE, "llvm-cov"),
     "llvm-mcdc": (CLANG, PROFILE + " -fcoverage-mcdc", "llvm-cov"),
+    "supercov": (CLANG, None, None),
+    "supercov-gcc": (GCC, None, None),
 }
+TRIAL = pathlib.Path(__file__).resolve().parent / "trial/target/release/cpp-trial"
 
 
 def timed(cmd, *, cwd=None, env=None, log=None, check=True):
@@ -206,6 +209,31 @@ def report(kind, project, source, build, out, tag, log):
     return cost
 
 
+def trial(mode, project, source, compilers, out, tag, log, extra=()):
+    """The prototype, one command from the checkout to its report."""
+    target = WORK / "trial" / tag
+    shutil.rmtree(target, ignore_errors=True)
+    command = [TRIAL, mode, "--source", source, "--out", target, "--cc", compilers["CC"], "--cxx", compilers["CXX"], "--jobs", JOBS]
+    command += [a for p in project["product"] for a in ("--product", p)]
+    command += [a for p in project.get("not_product", []) for a in ("--exclude", p)]
+    command += [a for p in ctest_args(project) for a in ("--ctest", p)]
+    command += [*extra, "--", *[a.format(work=WORK) for a in project["configure"]]]
+    with open(out / f"{tag}.json", "wb") as sink, open(log, "ab") as errors:
+        started = time.monotonic()
+        child = subprocess.Popen(list(map(str, command)), stdout=sink, stderr=errors)
+        _, status, usage = os.wait4(child.pid, 0)
+        child.returncode = os.waitstatus_to_exitcode(status)
+    row = {"wall": round(time.monotonic() - started, 3), "cpu": round(usage.ru_utime + usage.ru_stime, 3), "exit": child.returncode, **sizes(target)}
+    if child.returncode == 0:
+        row.update(json.loads((out / f"{tag}.json").read_text()))
+    for file in ("coverage.json", "tests.json", "verdicts.json", "state/repairs.log", "state/failed.log", "build.log", "build/ctest.log", "state/dropped.json"):
+        if (target / file).exists():
+            shutil.copy(target / file, out / f"{tag}-{pathlib.Path(file).name}")
+    shutil.rmtree(target, ignore_errors=True)
+    print(tag, json.dumps(row), flush=True)
+    return row
+
+
 def coverage(name, project, source, out, rounds, only=None):
     results = {}
     names = [v for v in VARIANTS if not only or v in only]
@@ -213,6 +241,11 @@ def coverage(name, project, source, out, rounds, only=None):
         order = names[turn % len(names):] + names[: turn % len(names)]
         for variant in order:
             env, flags, kind = VARIANTS[variant]
+            if flags is None:
+                row = trial("coverage", project, source, env, out, variant, out / f"{variant}-{turn}.log")
+                results.setdefault(variant, []).append({"round": turn, **row})
+                save(out, name, {"coverage": results})
+                continue
             build = WORK / "build" / variant
             shutil.rmtree(build, ignore_errors=True)
             log = out / f"{variant}-{turn}.log"
@@ -369,6 +402,12 @@ def main():
     if "cov" in steps:
         only = options["variants"].split("+") if "variants" in options else None
         coverage(name, project, source, out, int(options.get("rounds", project["rounds"])), only)
+    if "mutants" in steps:
+        rows = {}
+        for compilers in options.get("compilers", "clang").split("+"):
+            tag = f"mutants-{compilers}"
+            rows[compilers] = trial("mutants", project, source, GCC if compilers == "gcc" else CLANG, out, tag, out / f"{tag}.log")
+            save(out, name, {"mutants": rows})
     if any(s.startswith("mull") or s == "rewriter" for s in steps):
         build, env, row = mull_build(project, source, out)
         save(out, name, {"mull_build": row})
