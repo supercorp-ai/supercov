@@ -36,8 +36,8 @@ use crate::{
     frontend_protocol::validate_frontend_report_request,
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     jvm_project::{
-        JvmBuild, PreparedJvmProject, detect_build, gradle_tasks, jvm_integrity_inputs, module_of,
-        prepare_jvm_project, source_set_of,
+        JvmBuild, PreparedJvmProject, Refusal, Refused, detect_build, gradle_tasks,
+        jvm_integrity_inputs, module_of, prepare_jvm_project, source_set_of,
     },
     lifecycle::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
@@ -1733,7 +1733,26 @@ fn instrument_workspace(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     strong: Option<&StrongWorkspace>,
 ) -> Result<InstrumentedWorkspace, String> {
-    let mut project = prepare_jvm_project(workspace, command, roots)?;
+    let project = prepare_jvm_project(workspace, command, roots)?;
+    instrument_prepared(
+        workspace,
+        evidence_directory,
+        command,
+        exact_attribution,
+        project,
+        strong,
+    )
+}
+
+/// [`instrument_workspace`] of a project already prepared.
+fn instrument_prepared(
+    workspace: &Path,
+    evidence_directory: &Path,
+    command: &[String],
+    exact_attribution: bool,
+    mut project: PreparedJvmProject,
+    strong: Option<&StrongWorkspace>,
+) -> Result<InstrumentedWorkspace, String> {
     let build = detect_build(workspace, command);
 
     // A strong copy holds no probe: each file with a mutant the pass runs
@@ -2911,203 +2930,269 @@ pub fn run_direct_jvm(
 
         let workspace_started = Instant::now();
         recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
-        let carried = carried_build(
-            detect_build(&root, &request.command),
-            &crate::workspace::cached_workspace_path(&root, &lock),
-        );
-        let workspace = prepare_cached_workspace(&root, &lock, &carried.outputs)
+        // A build that refuses a file for Supercov's probes runs again
+        // without them, for as long as it refuses another.
+        let mut refused = Refused::new();
+        let mut captured = Some(source_inputs);
+        let mut beside_tests = None;
+        let mut builds = 0;
+        let (
+            workspace,
+            instrumented,
+            before,
+            execution,
+            workspace_preparation_ms,
+            adapter_setup_ms,
+            test_command_ms,
+        ) = loop {
+            builds += 1;
+            let carried = carried_build(
+                detect_build(&root, &request.command),
+                &crate::workspace::cached_workspace_path(&root, &lock),
+            );
+            let workspace = prepare_cached_workspace(&root, &lock, &carried.outputs)
+                .map_err(|error| error.to_string())?;
+            let evidence_directory = stable_evidence_directory(&root, &workspace);
+            evidence_path.replace(Some(evidence_directory.clone()));
+            fresh_evidence_directory(&root, &evidence_directory)?;
+            let ambient = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
+            let roots = crate::source_discovery::ExplicitSourceRoots::from_environment_in(
+                &root, &workspace, &ambient,
+            )
             .map_err(|error| error.to_string())?;
-        let evidence_directory = stable_evidence_directory(&root, &workspace);
-        evidence_path.replace(Some(evidence_directory.clone()));
-        fresh_evidence_directory(&root, &evidence_directory)?;
-        let ambient = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
-        let roots = crate::source_discovery::ExplicitSourceRoots::from_environment_in(
-            &root, &workspace, &ambient,
-        )
-        .map_err(|error| error.to_string())?;
-        let instrumented = instrument_workspace(
-            &workspace,
-            &evidence_directory,
-            &request.command,
-            request.exact_attribution,
-            roots.as_ref(),
-            None,
-        )?;
-        restore_source_times(&workspace, &carried);
-        let workspace_preparation_ms = elapsed_ms(workspace_started);
-        let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
-        let _ = writeln!(
-            diagnostics,
-            "[supercov] detected {}; instrumenting {} source file(s) in isolated workspace {}",
-            match instrumented.build {
-                JvmBuild::Maven => "a Maven project",
-                JvmBuild::Gradle => "a Gradle project",
-                JvmBuild::Ant => "an Ant project",
-                JvmBuild::Plain => "Java/Kotlin sources",
-            },
-            instrumented.project.instrumented.len(),
-            workspace.display()
-        );
-        if !instrumented.added_launcher.is_empty() {
-            let build_file = instrumented.added_launcher.join(", ");
-            let _ = writeln!(
-                diagnostics,
-                "[supercov] added a test-scoped {LAUNCHER_ARTIFACT} to the workspace's {build_file}: per-test attribution comes from a JUnit Platform listener, and the API it implements is on the test runtime classpath but not the compile one. Your own {build_file} is untouched."
-            );
-        }
-        if !instrumented.reruns_tests.is_empty() {
-            let _ = writeln!(
-                diagnostics,
-                "[supercov] the workspace's {} runs every test task again: Gradle skips one it considers up to date, and a test that does not run records no coverage. What did not change is not compiled again.",
-                instrumented.reruns_tests.join(", ")
-            );
-        }
-        if !instrumented.serialised.is_empty() {
-            let _ = writeln!(
-                diagnostics,
-                "[supercov] turned JUnit's parallel execution off in the workspace copy ({}): attribution is a sweep of one shared probe array at each test boundary, so two tests running at once cannot both be credited with what they reached. Your suite runs in order here and your own configuration is untouched.",
-                // A module is the directory `module_of` names: `.` for the
-                // root, never empty.
-                instrumented
-                    .serialised
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-        if !instrumented.concurrent.is_empty() {
-            let _ = writeln!(
-                diagnostics,
-                "[supercov] JUnit runs this suite's tests at once ({}), so what they reach while they overlap is recorded against the run rather than against a test. `--exact-attribution` credits each of them instead, by running the suite in order.",
-                instrumented
-                    .concurrent
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-        if !instrumented.relaxed.is_empty() {
-            let _ = writeln!(
-                diagnostics,
-                "[supercov] in the workspace copy only: {}. The copy holds instrumented code your project never wrote a policy for, and a rule about the shape of a method is one no instrumentation can satisfy. Warnings are still reported, your build file is untouched, and your own build still runs every check in full.",
-                instrumented.relaxed.join("; ")
-            );
-        }
-        if instrumented.added_vintage {
-            let _ = writeln!(
-                diagnostics,
-                "[supercov] added junit-vintage-engine to the workspace copy: JUnit 4 is not a JUnit Platform engine, and Vintage is the platform's own way of running exactly these tests through the lifecycle Supercov listens to. Your own build still runs JUnit 4 as it did."
-            );
-        }
-        if !instrumented.modular.is_empty() {
-            let _ = writeln!(
-                diagnostics,
-                "[supercov] {} module(s) declare their tests as a Java module and are not attributed: {}. A named module names every package it holds and every dependency it may use, in its own module-info.java, so a listener added to it would not compile -- and neither would the module. Supercov leaves those tests to run exactly as they did.",
-                instrumented.modular.len(),
-                instrumented.modular.join(", ")
-            );
-        }
-        if !instrumented.unmeasurable.is_empty() {
-            let (why, remedy) = if instrumented.build == JvmBuild::Ant {
-                (
-                    "hold tests their build runs through no <junit>, <junitlauncher> or <testng> task Supercov can find, so they are not attributed",
-                    "Supercov listens through those tasks; tests the build runs another way, such as a <java> task starting a runner itself, run exactly as they did.",
-                )
+            let project = crate::jvm_project::prepare_jvm_project_without(
+                &workspace,
+                &request.command,
+                roots.as_ref(),
+                &refused,
+            )?;
+            let instrumented = instrument_prepared(
+                &workspace,
+                &evidence_directory,
+                &request.command,
+                request.exact_attribution,
+                project,
+                None,
+            )?;
+            restore_source_times(&workspace, &carried);
+            let workspace_preparation_ms = elapsed_ms(workspace_started);
+            let adapter_setup_ms =
+                (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
+            // Said of the first build alone: a second one of the same copy has
+            // nothing new to say.
+            let mut unsaid = std::io::sink();
+            let notes: &mut dyn Write = if refused.is_empty() {
+                &mut *diagnostics
             } else {
-                (
-                    "run JUnit 4, which is not a JUnit Platform engine, so they are not attributed",
-                    "Supercov listens through the platform's own lifecycle, and putting the platform on a JUnit 4 classpath makes the build choose a provider that finds no engine -- so it leaves those modules alone rather than break them. Adding junit-vintage-engine runs the same tests on the platform, and Supercov measures them.",
-                )
+                &mut unsaid
             };
             let _ = writeln!(
-                diagnostics,
-                "[supercov] {} module(s) {why}: {}. {remedy}",
-                instrumented.unmeasurable.len(),
-                instrumented.unmeasurable.join(", ")
+                notes,
+                "[supercov] detected {}; instrumenting {} source file(s) in isolated workspace {}",
+                match instrumented.build {
+                    JvmBuild::Maven => "a Maven project",
+                    JvmBuild::Gradle => "a Gradle project",
+                    JvmBuild::Ant => "an Ant project",
+                    JvmBuild::Plain => "Java/Kotlin sources",
+                },
+                instrumented.project.instrumented.len(),
+                workspace.display()
             );
-        }
-        for (file, reason) in &instrumented.project.unparseable {
-            let _ = writeln!(
-                diagnostics,
-                "[supercov] could not parse {file}: {reason}; it carries no obligations"
-            );
-        }
-
-        let mut command = request.command.clone();
-        // Apache RAT fails the build on a file without a license header, and
-        // Supercov's runtime and listeners in the copy are such files: every
-        // Apache Commons project stopped before its first test.
-        // Through a wrapper, the property reaches Maven in MAVEN_OPTS, which
-        // it reads as system properties.
-        let mut maven_opts = None;
-        let properties = instrumented
-            .source_checks
-            .iter()
-            .flat_map(|(_, properties)| properties.iter().copied())
-            .collect::<Vec<_>>();
-        if let Some(skip) = rat_skip(&command, std::env::var("MAVEN_OPTS").ok(), &properties) {
-            let added = match skip {
-                RatSkip::Arguments(arguments) => {
-                    let added = arguments.join(" ");
-                    command.extend(arguments);
-                    added
-                }
-                RatSkip::MavenOpts(opts) => {
-                    let added = opts
-                        .split_whitespace()
-                        .filter(|word| properties.iter().any(|p| word.contains(p)))
+            if !instrumented.added_launcher.is_empty() {
+                let build_file = instrumented.added_launcher.join(", ");
+                let _ = writeln!(
+                    notes,
+                    "[supercov] added a test-scoped {LAUNCHER_ARTIFACT} to the workspace's {build_file}: per-test attribution comes from a JUnit Platform listener, and the API it implements is on the test runtime classpath but not the compile one. Your own {build_file} is untouched."
+                );
+            }
+            if !instrumented.reruns_tests.is_empty() {
+                let _ = writeln!(
+                    notes,
+                    "[supercov] the workspace's {} runs every test task again: Gradle skips one it considers up to date, and a test that does not run records no coverage. What did not change is not compiled again.",
+                    instrumented.reruns_tests.join(", ")
+                );
+            }
+            if !instrumented.serialised.is_empty() {
+                let _ = writeln!(
+                    notes,
+                    "[supercov] turned JUnit's parallel execution off in the workspace copy ({}): attribution is a sweep of one shared probe array at each test boundary, so two tests running at once cannot both be credited with what they reached. Your suite runs in order here and your own configuration is untouched.",
+                    // A module is the directory `module_of` names: `.` for the
+                    // root, never empty.
+                    instrumented
+                        .serialised
+                        .iter()
+                        .map(String::as_str)
                         .collect::<Vec<_>>()
-                        .join(" ");
-                    maven_opts = Some(opts);
-                    added
-                }
-            };
-            let names = instrumented
+                        .join(", ")
+                );
+            }
+            if !instrumented.concurrent.is_empty() {
+                let _ = writeln!(
+                    notes,
+                    "[supercov] JUnit runs this suite's tests at once ({}), so what they reach while they overlap is recorded against the run rather than against a test. `--exact-attribution` credits each of them instead, by running the suite in order.",
+                    instrumented
+                        .concurrent
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if !instrumented.relaxed.is_empty() {
+                let _ = writeln!(
+                    notes,
+                    "[supercov] in the workspace copy only: {}. The copy holds instrumented code your project never wrote a policy for, and a rule about the shape of a method is one no instrumentation can satisfy. Warnings are still reported, your build file is untouched, and your own build still runs every check in full.",
+                    instrumented.relaxed.join("; ")
+                );
+            }
+            if instrumented.added_vintage {
+                let _ = writeln!(
+                    notes,
+                    "[supercov] added junit-vintage-engine to the workspace copy: JUnit 4 is not a JUnit Platform engine, and Vintage is the platform's own way of running exactly these tests through the lifecycle Supercov listens to. Your own build still runs JUnit 4 as it did."
+                );
+            }
+            if !instrumented.modular.is_empty() {
+                let _ = writeln!(
+                    notes,
+                    "[supercov] {} module(s) declare their tests as a Java module and are not attributed: {}. A named module names every package it holds and every dependency it may use, in its own module-info.java, so a listener added to it would not compile -- and neither would the module. Supercov leaves those tests to run exactly as they did.",
+                    instrumented.modular.len(),
+                    instrumented.modular.join(", ")
+                );
+            }
+            if !instrumented.unmeasurable.is_empty() {
+                let (why, remedy) = if instrumented.build == JvmBuild::Ant {
+                    (
+                        "hold tests their build runs through no <junit>, <junitlauncher> or <testng> task Supercov can find, so they are not attributed",
+                        "Supercov listens through those tasks; tests the build runs another way, such as a <java> task starting a runner itself, run exactly as they did.",
+                    )
+                } else {
+                    (
+                        "run JUnit 4, which is not a JUnit Platform engine, so they are not attributed",
+                        "Supercov listens through the platform's own lifecycle, and putting the platform on a JUnit 4 classpath makes the build choose a provider that finds no engine -- so it leaves those modules alone rather than break them. Adding junit-vintage-engine runs the same tests on the platform, and Supercov measures them.",
+                    )
+                };
+                let _ = writeln!(
+                    notes,
+                    "[supercov] {} module(s) {why}: {}. {remedy}",
+                    instrumented.unmeasurable.len(),
+                    instrumented.unmeasurable.join(", ")
+                );
+            }
+            for (file, reason) in &instrumented.project.unparseable {
+                let _ = writeln!(
+                    notes,
+                    "[supercov] could not parse {file}: {reason}; it carries no obligations"
+                );
+            }
+
+            let mut command = request.command.clone();
+            // Apache RAT fails the build on a file without a license header, and
+            // Supercov's runtime and listeners in the copy are such files: every
+            // Apache Commons project stopped before its first test.
+            // Through a wrapper, the property reaches Maven in MAVEN_OPTS, which
+            // it reads as system properties.
+            let mut maven_opts = None;
+            let properties = instrumented
                 .source_checks
                 .iter()
-                .map(|(name, _)| *name)
-                .collect::<Vec<_>>()
-                .join(", ");
+                .flat_map(|(_, properties)| properties.iter().copied())
+                .collect::<Vec<_>>();
+            if let Some(skip) = rat_skip(&command, std::env::var("MAVEN_OPTS").ok(), &properties) {
+                let added = match skip {
+                    RatSkip::Arguments(arguments) => {
+                        let added = arguments.join(" ");
+                        command.extend(arguments);
+                        added
+                    }
+                    RatSkip::MavenOpts(opts) => {
+                        let added = opts
+                            .split_whitespace()
+                            .filter(|word| properties.iter().any(|p| word.contains(p)))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        maven_opts = Some(opts);
+                        added
+                    }
+                };
+                let names = instrumented
+                    .source_checks
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(
+                    notes,
+                    "[supercov] added {added}: {names} check the build's sources or classes, and the workspace copy holds instrumented ones and Supercov's own runtime and listeners, written to no project's license headers, style or API rules. Your own build still runs the checks."
+                );
+            }
+            let test_started = Instant::now();
+            let heard = crate::process_supervision::HeardLines::new(says_an_error);
+            let plan = ExecutionPlan {
+                preparation: Vec::new(),
+                test: ExecutionPhase {
+                    name: "test".into(),
+                    kind: PhaseKind::Test,
+                    command: CommandSpec {
+                        program: command[0].clone().into(),
+                        arguments: command[1..].iter().map(OsString::from).collect(),
+                        cwd: workspace.clone(),
+                        // The run's id, for a test that wants to know it is
+                        // measured; and Maven's options where Supercov added any.
+                        environment: Some(crate::rust_runtime::measured_environment(
+                            std::env::vars_os(),
+                            maven_opts.map(|value| ("MAVEN_OPTS", value)),
+                            &request.run_id,
+                        )),
+                        captured_output: None,
+                        keep_failed_output: false,
+                        console: Some(crate::process_supervision::ConsoleNames {
+                            heard: Some(heard.clone()),
+                            ..crate::workspace::console_names(&root, &workspace)
+                        }),
+                    },
+                },
+            };
+            let options =
+                SupervisionOptions::from_environment().map_err(|error| error.to_string())?;
+            // What is in the copy now is Supercov's; what the command adds to
+            // it or changes is the command's, and belongs in the project.
+            let before = crate::workspace::workspace_output_baseline(&workspace)
+                .map_err(|error| error.to_string())?;
+            if let Some(inputs) = captured.take() {
+                beside_tests = Some(inputs.manifest_beside_tests(&root));
+                crate::lifecycle::sweep_replaced_beside_tests(&root);
+            }
+            let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
+                .map_err(|error| error.to_string())?;
+            let test_command_ms = elapsed_ms(test_started);
+            let errors = compile_errors(&heard.text(), &workspace);
+            let again = execution.exit_code != 0
+                && builds < STRONG_STARTS
+                && refuse(&errors, &instrumented.project, &mut refused);
+            if !again {
+                // Whatever is still refused is the project's own error, and
+                // the build has said so.
+                if errors.is_empty() {
+                    say_refused(&refused, diagnostics);
+                }
+                break (
+                    workspace,
+                    instrumented,
+                    before,
+                    execution,
+                    workspace_preparation_ms,
+                    adapter_setup_ms,
+                    test_command_ms,
+                );
+            }
+            let first = &errors[0];
             let _ = writeln!(
                 diagnostics,
-                "[supercov] added {added}: {names} check the build's sources or classes, and the workspace copy holds instrumented ones and Supercov's own runtime and listeners, written to no project's license headers, style or API rules. Your own build still runs the checks."
+                "[supercov] the build failed at {}:{} ({}), in a file that holds Supercov's probes. It runs again without them there, to tell whether they are why.",
+                first.file, first.line, first.message
             );
-        }
-        let test_started = Instant::now();
-        let plan = ExecutionPlan {
-            preparation: Vec::new(),
-            test: ExecutionPhase {
-                name: "test".into(),
-                kind: PhaseKind::Test,
-                command: CommandSpec {
-                    program: command[0].clone().into(),
-                    arguments: command[1..].iter().map(OsString::from).collect(),
-                    cwd: workspace.clone(),
-                    // The run's id, for a test that wants to know it is
-                    // measured; and Maven's options where Supercov added any.
-                    environment: Some(crate::rust_runtime::measured_environment(
-                        std::env::vars_os(),
-                        maven_opts.map(|value| ("MAVEN_OPTS", value)),
-                        &request.run_id,
-                    )),
-                    captured_output: None,
-                    keep_failed_output: false,
-                    console: Some(crate::workspace::console_names(&root, &workspace)),
-                },
-            },
         };
-        let options = SupervisionOptions::from_environment().map_err(|error| error.to_string())?;
-        // What is in the copy now is Supercov's; what the command adds to
-        // it or changes is the command's, and belongs in the project.
-        let before = crate::workspace::workspace_output_baseline(&workspace)
-            .map_err(|error| error.to_string())?;
-        let source_inputs = source_inputs.manifest_beside_tests(&root);
-        crate::lifecycle::sweep_replaced_beside_tests(&root);
-        let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
-            .map_err(|error| error.to_string())?;
-        let test_command_ms = elapsed_ms(test_started);
+        let source_inputs = beside_tests.expect("the command ran");
         // `mvn test` left no `target/surefire-reports` in the project and
         // Gradle no `build/test-results`: a step after the tests that
         // publishes them found none. The reports flow back; what the build
@@ -6405,6 +6490,132 @@ mod tests {
         bytes
     }
 
+    /// A build that refuses a file with probes in it runs again with that
+    /// file as written, and the run says which it left out.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_refused_with_probes_is_measured_without_them() {
+        let root = temporary_root("jvm-refused");
+        java_module(&root, ".", true);
+        let source = crate::jvm_project::prepare_jvm_project(&root, &[], None)
+            .unwrap()
+            .instrumented[0]
+            .0
+            .clone();
+        let prepared = root.with_extension("bin");
+        fs::write(&prepared, evidence_of_one_test(0)).unwrap();
+        let canonical = canonicalize_simplified(&root).unwrap();
+        let copy = crate::workspace::copy_path(&canonical, 1).unwrap();
+        let module = stable_evidence_directory(&canonical, &copy).join("_");
+        let refusing = format!(
+            "if grep -q upercov {source}; then echo \"[ERROR] $PWD/{source}:[2,5] no such symbol\"; exit 1; fi; "
+        );
+        let command = format!(
+            "{refusing}mkdir -p {module} && cp {} {module}/1.bin",
+            prepared.display(),
+            module = module.display(),
+        );
+        let mut diagnostics = Vec::new();
+        let result = run_direct_jvm(
+            &jvm_request(&root, &["sh", "-c", &command]),
+            &mut diagnostics,
+        );
+        let said = String::from_utf8_lossy(&diagnostics).into_owned();
+        let result = result.unwrap_or_else(|error| panic!("{error}\n{said}"));
+        assert_eq!((result.exit_code, result.tests), (0, 1), "{said}");
+        assert_eq!(result.source_files, 0, "{said}");
+        for expected in [
+            format!("the build failed at {source}:2 (no such symbol)"),
+            format!("{source} does not compile with Supercov's probes (line 2: no such symbol)"),
+        ] {
+            assert!(said.contains(&expected), "{expected}\n{said}");
+        }
+        assert_eq!(said.matches("detected ").count(), 1, "{said}");
+        let entries =
+            crate::evidence_archive::read_archive(&result.run_directory.join("evidence.raw.gz"))
+                .unwrap();
+        let manifest = entries
+            .iter()
+            .find(|entry| entry.path == "manifest.json")
+            .map(|entry| String::from_utf8_lossy(&entry.contents).into_owned())
+            .unwrap();
+        for expected in [
+            "file-does-not-compile-instrumented",
+            "did not compile with Supercov's probes",
+        ] {
+            assert!(manifest.contains(expected), "{expected}\n{manifest}");
+        }
+
+        // An error the project has by itself is there without the probes
+        // too: one build more, and the run fails as the build did.
+        let command = format!("echo \"[ERROR] $PWD/{source}:[2,5] no such symbol\"; exit 1");
+        let mut diagnostics = Vec::new();
+        let error = run_direct_jvm(
+            &jvm_request(&root, &["sh", "-c", &command]),
+            &mut diagnostics,
+        )
+        .unwrap_err();
+        let said = String::from_utf8_lossy(&diagnostics);
+        assert!(error.contains("before any test reported"), "{error}");
+        assert_eq!(said.matches("the build failed at").count(), 1, "{said}");
+        assert!(!said.contains("does not compile with"), "{said}");
+        fs::remove_file(&prepared).ok();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A file that lists mutants loses their value probes first, then every
+    /// probe; an error elsewhere, or in a file as written, ends it.
+    #[test]
+    fn a_refused_file_loses_its_value_probes_first() {
+        let root = temporary_root("jvm-refuse");
+        java_module(&root, ".", true);
+        let mut project = crate::jvm_project::prepare_jvm_project(&root, &[], None).unwrap();
+        let file = project.instrumented[0].0.clone();
+        let at = |file: &str| CompileError {
+            file: file.into(),
+            line: 3,
+            column: 1,
+            message: "no".into(),
+        };
+        let mut refused = Refused::new();
+        assert!(!refuse(&[], &project, &mut refused));
+        assert!(!refuse(&[at("Other.java")], &project, &mut refused));
+        assert!(refused.is_empty());
+        project.mutants = Some(BTreeMap::from([(file.clone(), Vec::new())]));
+        assert!(refuse(&[at(&file), at(&file)], &project, &mut refused));
+        assert!(!refused[&file].whole);
+        let mut said = Vec::new();
+        say_refused(&refused, &mut said);
+        assert!(String::from_utf8_lossy(&said).contains("left out its mutants' value probes"));
+        assert!(refuse(&[at(&file)], &project, &mut refused));
+        assert!(refused[&file].whole);
+        assert!(!refuse(&[at(&file)], &project, &mut refused));
+        // A run that lists none, and a file of one that does without any.
+        for mutants in [None, Some(BTreeMap::new())] {
+            project.mutants = mutants;
+            let mut refused = Refused::new();
+            assert!(refuse(&[at(&file)], &project, &mut refused));
+            assert!(refused[&file].whole);
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_line_that_may_be_a_compiler_s_error_is_told() {
+        for (line, wanted) in [
+            ("/x/A.java:12: error: no", true),
+            ("e: file:///x/A.kt:1:2 no", true),
+            ("[\u{1b}[1;31mERROR\u{1b}[m] /x/A.java:[1,2] no", true),
+            ("\tat shop.A.f(A.java:12)", false),
+            ("/x/A.java:12: warning", false),
+            ("error: no file", false),
+        ] {
+            assert_eq!(says_an_error(line), wanted, "{line}");
+        }
+        let coloured = "[\u{1b}[1;31mERROR\u{1b}[m] /x/A.java:[1,2] no";
+        assert_eq!(compile_errors(coloured, Path::new("/x"))[0].file, "A.java");
+    }
+
     // Driven by a shell command.
     #[cfg(unix)]
     #[test]
@@ -8643,6 +8854,62 @@ struct CompileError {
     message: String,
 }
 
+/// A line of a build's output that may be a compiler's error at a source.
+fn says_an_error(line: &str) -> bool {
+    [".java:", ".kt:"].iter().any(|name| line.contains(name))
+        && ["error:", "ERROR", "e: "]
+            .iter()
+            .any(|word| line.contains(word))
+}
+
+/// Adds to `refused` the measured files a build's `errors` are in, and says
+/// whether it is worth building again: some file goes with fewer probes now,
+/// and none was refused as written, which is an error of the project's own.
+/// A file that lists mutants loses their value probes first.
+fn refuse(errors: &[CompileError], project: &PreparedJvmProject, refused: &mut Refused) -> bool {
+    let whole = |file: &String| refused.get(file).is_some_and(|refusal| refusal.whole);
+    if errors.iter().any(|error| whole(&error.file)) {
+        return false;
+    }
+    let mut found = Refused::new();
+    for error in errors {
+        let measured = project
+            .instrumented
+            .iter()
+            .any(|(file, _)| *file == error.file);
+        if !measured {
+            continue;
+        }
+        let lists = project
+            .mutants
+            .as_ref()
+            .is_some_and(|mutants| mutants.contains_key(&error.file));
+        found.entry(error.file.clone()).or_insert_with(|| Refusal {
+            whole: !lists || refused.contains_key(&error.file),
+            said: format!("line {}: {}", error.line, error.message),
+        });
+    }
+    let some = !found.is_empty();
+    refused.extend(found);
+    some
+}
+
+/// Names the files a run went on without, or without their value probes.
+fn say_refused(refused: &Refused, diagnostics: &mut dyn Write) {
+    for (file, refusal) in refused {
+        let outcome = if refusal.whole {
+            "the run used it as written, and it carries no obligations"
+        } else {
+            "the run left out its mutants' value probes, and measured the rest"
+        };
+        let _ = writeln!(
+            diagnostics,
+            "[supercov] {file} does not compile with Supercov's probes ({}): {outcome}. That is a fault in Supercov: https://github.com/supercorp-ai/supercov/issues",
+            refusal.said
+        );
+    }
+}
+
 /// The compiler errors a build printed, at files of the copy:
 ///
 /// | Compiler | Run by | Prints |
@@ -8655,6 +8922,8 @@ struct CompileError {
 /// | kotlinc 1.x | Gradle | `e: /x/A.kt: (12, 34): message` |
 /// | kotlinc 1.x | Maven | `[ERROR] /x/A.kt: (12, 34) message` |
 fn compile_errors(output: &str, workspace: &Path) -> Vec<CompileError> {
+    // On a terminal, a build writes `ERROR` in colour.
+    let output = crate::rust_libtest_report::plain(output);
     let slashed = |path: &Path| path.to_string_lossy().replace('\\', "/");
     let base = slashed(workspace).trim_end_matches('/').to_owned();
     let relative = |path: &str| -> Option<String> {

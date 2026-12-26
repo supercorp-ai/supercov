@@ -2169,6 +2169,7 @@ pub fn console_names(root: &Path, workspace: &Path) -> crate::process_supervisio
     crate::process_supervision::ConsoleNames {
         places: copy_and_project(root, workspace),
         up_to_the_project: up,
+        heard: None,
     }
 }
 
