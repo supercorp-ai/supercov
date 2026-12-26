@@ -1,0 +1,34 @@
+name: scratch ts-node programs
+on:
+  push:
+    branches: [scratch/tsn]
+jobs:
+  nest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: { actions: read, contents: read }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: supercov, path: bin, run-id: 51944233916, github-token: "${{ github.token }}" }
+      - run: |
+          chmod +x bin/*
+          git clone -q --depth 1 --branch v10.4.15 https://github.com/nestjs/nest $RUNNER_TEMP/nest
+          cd $RUNNER_TEMP/nest && npm ci --no-audit --no-fund --silent
+          node $GITHUB_WORKSPACE/st/patch.cjs .
+          mkdir -p $RUNNER_TEMP/deep/nest/.supercov/workspaces/workspace && cp -al $RUNNER_TEMP/nest $RUNNER_TEMP/deep/nest/.supercov/workspaces/workspace/nest
+      - env: { NODE_OPTIONS: "--no-experimental-strip-types", SUPERCOV_PHASE_TIMING: "1" }
+        run: |
+          T='npx mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts --reporter dot'
+          N=$RUNNER_TEMP/nest; D=$RUNNER_TEMP/deep/nest/.supercov/workspaces/workspace/nest; B=$GITHUB_WORKSPACE/bin/supercov
+          python3 st/rounds.py 3 "plain=$N==$T" "plain deep=$D==$T" "plain cache=$N=cache=$T" "plain cache types=$N=cache,types=$T" "nyc=$N==${T/mocha/nyc --reporter=text mocha}" "supercov=$N==$B -- $T" "supercov cache=$N=cache=$B -- $T" "supercov cache types=$N=cache,types=$B -- $T" "supercov cache types outer=$N=cache,types,outer=$B -- $T"
+      - env: { NODE_OPTIONS: "--no-experimental-strip-types", TSN: "cache,types,outer" }
+        run: |
+          T='npx mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts --reporter dot'
+          python3 st/jsprof.py out 1 "plain=$RUNNER_TEMP/nest=$T" "supercov=$RUNNER_TEMP/nest=$PWD/bin/supercov -- $T"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: tsn, path: out, retention-days: 3 }
