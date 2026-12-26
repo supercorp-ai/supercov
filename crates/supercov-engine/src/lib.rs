@@ -30,9 +30,15 @@ pub mod coverage_html;
 pub mod coverage_index;
 pub mod coverage_query;
 pub mod coverage_report;
+mod cpp_build;
+pub mod cpp_compiler;
+pub mod cpp_evidence;
 mod cpp_instrumenter;
 mod cpp_lex;
 mod cpp_macros;
+mod cpp_manifest;
+pub mod cpp_project;
+pub mod cpp_run;
 mod cpp_writer;
 pub mod decision_shape;
 #[cfg(unix)]

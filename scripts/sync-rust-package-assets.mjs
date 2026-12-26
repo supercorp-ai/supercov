@@ -158,6 +158,7 @@ const mappings = [
     "com/supercorp/supercov/SupercovStrongTestNGListener.java",
     "com/supercorp/supercov/SupercovSwitch.kt",
   ]),
+  ...runtimeFiles("cpp", ["scv_hook.h", "scv_rt.h"]),
   ...runtimeFiles("php", [
     "supercov_runtime.php",
     "supercov_phpunit.php",

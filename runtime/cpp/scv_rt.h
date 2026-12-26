@@ -57,7 +57,7 @@ __extension__ typedef unsigned long long __scv_wide;
 __attribute__((weak, visibility("default"), aligned(__SCV_PAGE))) unsigned char __scv_h[__SCV_N];
 
 /* 0 whether it is set up, 1 the log, 2 the process it belongs to, 3 whether a
-   test framework reports to it, 4 which. */
+   test framework reports to it, 4 which, 5 one more than its exit status. */
 __SCV_SHARED int __scv_s[8];
 /* When the last record was written. */
 __SCV_SHARED __scv_wide __scv_t;
@@ -178,6 +178,14 @@ __SCV_SHARED void __scv_ancestors(void) {
 }
 #endif
 
+#ifdef __linux__
+extern __attribute__((weak)) int __scv_on_exit(void (*)(int, void *), void *) __SCV_NAMED("on_exit");
+__SCV_SHARED void __scv_exits(int status, void *nothing) {
+    (void)nothing;
+    __scv_s[5] = (status & 255) + 1;
+}
+#endif
+
 /* Runs before anything of the program does, once for each file of it: the first
    one counts. */
 __attribute__((weak, visibility("default"), __SCV_FIRST(constructor))) void __scv_start(int argc, char **argv) {
@@ -226,13 +234,16 @@ __attribute__((weak, visibility("default"), __SCV_FIRST(constructor))) void __sc
     for (i = 0; i < argc; i++) __scv_flush(1, argv[i], __scv_length(argv[i]));
 #ifdef __linux__
     __scv_ancestors();
+    if (__scv_on_exit) __scv_on_exit(__scv_exits, 0);
 #endif
 }
 
 __attribute__((weak, visibility("default"), __SCV_FIRST(destructor))) void __scv_finish(void) {
+    char text[24];
     if (__scv_s[0] != 1) return;
     __scv_s[0] = 2;
-    __scv_flush(6, "", 0);
+    /* The status it ends with, where the C library says. */
+    __scv_flush(6, text, __scv_s[5] ? __scv_digits(text, 0, (__scv_wide)(unsigned)(__scv_s[5] - 1)) : 0);
 }
 
 /* What the hooks of the test frameworks call. */
@@ -245,9 +256,17 @@ __SCV_SHARED int __scv_reports(int framework) {
 /* What ran until now ran outside of the test that begins, for the suite named
    first if any. */
 __SCV_SHARED void __scv_outside(const char *suite) { __scv_flush(3, suite, __scv_length(suite)); }
-__SCV_SHARED void __scv_begins(const char *test) { __scv_flush(4, test, __scv_length(test)); }
-/* `passed`, `failed` or `skipped` by its first letter, then the test's name. */
-__SCV_SHARED void __scv_ends(const char *test) { __scv_flush(5, test, __scv_length(test)); }
+/* The file a test is in, on a line of its own, and what it is called. */
+__SCV_SHARED void __scv_begins(const char *file, const char *test) {
+    char text[4096];
+    unsigned at = 0;
+    while (file && *file && at < 2048) text[at++] = *file++;
+    text[at++] = '\n';
+    while (test && *test && at < sizeof text) text[at++] = *test++;
+    __scv_flush(4, text, at);
+}
+/* `p` for one that passed, `f` that failed, `s` that was skipped. */
+__SCV_SHARED void __scv_ends(char how) { __scv_flush(5, &how, 1); }
 
 #ifdef __cplusplus
 }

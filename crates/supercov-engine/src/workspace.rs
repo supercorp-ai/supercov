@@ -1704,6 +1704,22 @@ pub(crate) fn replace_cached_workspace(
     .map(|copy| (copy.workspace, copy.replaced))
 }
 
+/// [`replace_cached_workspace`] for a build that goes on from the last one's
+/// files: `reuse_paths` are moved out of the last copy, and `left` is not
+/// copied from the project, by its paths with `/` between the parts.
+pub(crate) fn replace_workspace_as_asked(
+    root: &Path,
+    lock: &ProjectLock,
+    reuse_paths: &[PathBuf],
+    left: &BTreeSet<String>,
+    asked: Asked<'_>,
+) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
+    let mut operations = SystemWorkspaceOperations;
+    swap_in_copy(root, lock, reuse_paths, left, asked, None, &mut operations)
+        .inspect(|copy| let_copy_be_scanned(&copy.workspace))
+        .map(|copy| (copy.workspace, copy.replaced))
+}
+
 /// Gives what a copy holds unchanged from the one it replaced the time it had
 /// there, as an edit in place would have left it: each file with the same
 /// bytes, and each directory with the same entries. A file that cannot be
@@ -2328,6 +2344,7 @@ pub fn sync_command_outputs(
 /// nothing into the tree, but a tool may pack the sources there are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandOutputs {
+    Cpp,
     JavaScript,
     Go,
     Jvm,
@@ -2532,6 +2549,11 @@ pub fn sync_outputs_of(
                         // module that records coverage.
                         built.insert(relative.clone());
                         built_directories.add(relative);
+                    }
+                }
+                CommandOutputs::Cpp => {
+                    if crate::cpp_build::is_of_the_copy(workspace, relative) {
+                        built.insert(relative.clone());
                     }
                 }
                 CommandOutputs::Go => {
