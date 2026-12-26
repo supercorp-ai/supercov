@@ -451,7 +451,7 @@ pub fn sweep_trash(project_root: &Path) -> Result<usize, LifecycleError> {
             if metadata.file_type().is_dir() {
                 remove_tree(&path)
             } else {
-                fs::remove_file(&path)
+                remove_entry(&path, metadata.file_type())
             }
         });
         match removal {
@@ -1755,6 +1755,20 @@ pub(crate) fn test_run_metadata(id: &str, bytes: u64) -> RunMetadata {
     }
 }
 
+/// Remove an entry that is no directory: a file, or a link and never what it
+/// leads to. Windows removes a link to a directory as a directory, and
+/// refuses `remove_file` on one: a junction for each package in a copy's
+/// `node_modules` kept the trash from ever being emptied.
+#[track_caller]
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn remove_entry(path: &Path, kind: fs::FileType) -> io::Result<()> {
+    #[cfg(windows)]
+    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind) {
+        return fs::remove_dir(path);
+    }
+    fs::remove_file(path)
+}
+
 /// `fs::remove_dir_all`, the tree split into parts removed side by side. A
 /// run's workspace copy, a project's build output and all, is hundreds of
 /// thousands of files: one thread unlinking them was most of the ten
@@ -1775,7 +1789,8 @@ fn remove_tree_on(root: &Path, threads: usize) -> io::Result<()> {
         other => other,
     };
     // Breadth first, a few levels down, until there are parts enough.
-    let mut parts = Vec::<(PathBuf, bool)>::new();
+    // A part that is no directory comes with its kind.
+    let mut parts = Vec::<(PathBuf, Option<fs::FileType>)>::new();
     let mut directories = vec![root.to_owned()];
     for _ in 0..4 {
         if threads <= 1 || directories.len() >= threads * 4 {
@@ -1793,16 +1808,17 @@ fn remove_tree_on(root: &Path, threads: usize) -> io::Result<()> {
                 let entry = entry?;
                 // Not followed: a link is removed, not what it names.
                 // fault-site: lifecycle.remove-tree-on.file-type
-                if fs::file_type(&entry)?.is_dir() {
+                let kind = fs::file_type(&entry)?;
+                if kind.is_dir() {
                     below.push(entry.path());
                 } else {
-                    parts.push((entry.path(), false));
+                    parts.push((entry.path(), Some(kind)));
                 }
             }
         }
         directories = below;
     }
-    parts.extend(directories.into_iter().map(|directory| (directory, true)));
+    parts.extend(directories.into_iter().map(|directory| (directory, None)));
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let workers = (0..threads.min(parts.len()).max(1))
@@ -1810,14 +1826,15 @@ fn remove_tree_on(root: &Path, threads: usize) -> io::Result<()> {
                 crate::threads::spawn_scoped(scope, || -> io::Result<()> {
                     loop {
                         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((path, directory)) = parts.get(index) else {
+                        let Some((path, kind)) = parts.get(index) else {
                             return Ok(());
                         };
-                        gone(if *directory {
-                            fs::remove_dir_all(path)
-                        } else {
-                            // fault-site: lifecycle.remove-tree-on.remove-file
-                            fs::remove_file(path)
+                        gone(match kind {
+                            None => fs::remove_dir_all(path),
+                            Some(kind) => {
+                                // fault-site: lifecycle.remove-tree-on.remove-file
+                                remove_entry(path, *kind)
+                            }
                         })?;
                     }
                 })
@@ -2007,6 +2024,50 @@ mod tests {
         );
         fs::remove_dir_all(&outside).unwrap();
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A run's copy links each package of `node_modules`, which on Windows
+    /// is a junction: the sweep stopped at the first and the trash was never
+    /// emptied. The links go, at every depth and where they are the trash's
+    /// own entries, and what they lead to stays.
+    #[test]
+    fn a_trash_with_links_to_directories_is_emptied_and_what_they_lead_to_stays() {
+        let root = project();
+        let packages = root.join("node_modules");
+        for package in ["one", "two", "gone"] {
+            fs::create_dir_all(packages.join(package).join("lib")).unwrap();
+            fs::write(packages.join(package).join("lib/index.js"), package).unwrap();
+        }
+        let trash = root.join(TRASH);
+        let copy = trash.join("work-1");
+        for (package, link) in [
+            ("one", copy.join("one")),
+            ("one", copy.join("node_modules/one")),
+            ("two", copy.join("node_modules/@scope/two")),
+            ("gone", copy.join("node_modules/gone")),
+            // Below where the tree is split into parts.
+            ("two", copy.join("a/b/c/d/e/node_modules/two")),
+            // Left by another run, and a link itself.
+            ("one", trash.join("work-2/node_modules/one")),
+            ("two", trash.join("work-3")),
+        ] {
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            crate::workspace::create_link(&packages.join(package), &link, true).unwrap();
+            assert!(link.join("lib/index.js").is_file(), "{}", link.display());
+        }
+        fs::write(copy.join("index.js"), "the copy").unwrap();
+        // One leads nowhere by now.
+        fs::remove_dir_all(packages.join("gone")).unwrap();
+
+        assert_eq!(sweep_trash(&root).unwrap(), 3);
+        assert!(trash_is_empty(&root));
+        for package in ["one", "two"] {
+            assert_eq!(
+                fs::read_to_string(packages.join(package).join("lib/index.js")).unwrap(),
+                package
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn kept_evidence(root: &Path, id: &str) -> PathBuf {
