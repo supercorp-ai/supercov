@@ -299,8 +299,7 @@ if (PHP_VERSION_ID < 80000) {{
     // It prints the first line of a program it includes.
     exit((static function (array $argv): int {{
         $php = [PHP_BINARY, '-d', 'memory_limit=' . ini_get('memory_limit')];
-        $command = implode(' ', array_map('escapeshellarg', array_merge($php, $argv)));
-        return proc_close(proc_open($command, [STDIN, STDOUT, STDERR], $pipes));
+        return proc_close(proc_open(array_merge($php, $argv), [STDIN, STDOUT, STDERR], $pipes));
     }})($argv));
 }}
 
