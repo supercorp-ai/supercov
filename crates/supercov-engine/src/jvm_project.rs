@@ -1456,7 +1456,7 @@ mod tests {
             (JS, "commonMain", "gradle", false),
             (JS, "commonMain", "make test", false),
             (
-                "kotlin { jvm(); wasmJs { } }",
+                "kotlin { jvm(); wasmJs { } }\nmy_task { }",
                 "commonMain",
                 "gradle build",
                 false,

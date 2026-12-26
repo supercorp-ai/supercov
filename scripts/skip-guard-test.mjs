@@ -1,12 +1,12 @@
 // Every job that claims a language must fail when that language is missing.
 //
-// The Go and JVM suites skip on a machine without the toolchain, so a
-// contributor without either can still run the suite. That is exactly what
+// The Go, JVM and PHP suites skip on a machine without the toolchain, so a
+// contributor without one can still run the suite. That is exactly what
 // makes them worthless in CI unless something checks: a job whose toolchain
 // setup quietly failed skips every test in the language and reports success,
 // and the language looks verified while nothing ran.
 //
-// `SUPERCOV_REQUIRE_GO` and `SUPERCOV_REQUIRE_JVM` turn the skip into the
+// `SUPERCOV_REQUIRE_GO` and its siblings turn the skip into the
 // failure it should be there -- and `npm run test:go` shipped without one for
 // as long as the step existed, so the check that it is present cannot be
 // review. It is this.
@@ -26,6 +26,7 @@ const required = {
   'test:go': ['SUPERCOV_REQUIRE_GO'],
   'test:launcher': ['SUPERCOV_REQUIRE_GO'],
   'test:jvm': ['SUPERCOV_REQUIRE_JVM'],
+  'test:php': ['SUPERCOV_REQUIRE_PHP'],
 };
 
 // A step is its `- run:` line and everything indented under it up to the next
