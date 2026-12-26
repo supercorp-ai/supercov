@@ -79,6 +79,8 @@ jobs:
         env:
           WORK: /work
           ROUNDS: ${{ matrix.job.rounds || 1 }}
+          REPEATS: ${{ matrix.job.repeats || 5 }}
+          MUTER_LIMIT: ${{ matrix.job.limit || 5400 }}
           LEGS: ${{ matrix.job.legs }}
           PACKAGE: ${{ matrix.job.package }}
         run: |

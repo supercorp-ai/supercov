@@ -196,7 +196,7 @@ class Project:
   target.dependencies += ["SupercovProbes", "SupercovRuntime"]
 }}
 package.targets += [
-  .target(name: "SupercovRuntime", path: "supercov-trial/Runtime", publicHeadersPath: "include"),
+  .target(name: "SupercovRuntime", path: "supercov-trial/Runtime", publicHeadersPath: "include", cSettings: [.unsafeFlags(["-O2"])]),
   .target(name: "SupercovProbes", dependencies: ["SupercovRuntime"], path: "supercov-trial/Probes"),
 ]
 """
@@ -216,6 +216,8 @@ package.targets += [
         """Builds the copy, taking out what the compiler rejects until it builds."""
         self.rounds = []
         scratch = os.path.join(self.copy, ".build")
+        if not os.path.exists(os.path.join(scratch, "workspace-state.json")):
+            self.timed("resolve", lambda: capture(["swift", "package", "--scratch-path", scratch, "resolve"], self.copy))
         for attempt in range(40):
             log = os.path.join(self.out, f"build-{attempt}.log")
             start = time.monotonic()
@@ -245,6 +247,14 @@ package.targets += [
                 return False
         return False
 
+    def relative(self, path):
+        """A path of the copy, however a tool spells the folder; macOS has two names for `/tmp`."""
+        real = os.path.realpath(self.copy)
+        for root in (real, self.copy, real.removeprefix("/private")):
+            if path.startswith(root + "/"):
+                return os.path.relpath(path, root)
+        return None
+
     def check(self, text):
         """Compiles every rewritten file of the modules that failed, all at once and without output.
 
@@ -256,8 +266,7 @@ package.targets += [
         for match in re.finditer(r"Failed frontend command:\n([^\n]+)", text):
             words = shlex.split(match[1])
             commands[words[words.index("-module-name") + 1]] = words
-        roots = [os.path.realpath(self.copy), self.copy]
-        rel = lambda path: next((os.path.relpath(path, r) for r in roots if path.startswith(r + "/")), None)
+        rel = self.relative
         for words in commands.values():
             base, sources, at = [], [], 1
             while at < len(words):
@@ -306,13 +315,12 @@ package.targets += [
     def blame(self, text):
         """The edits that compiler errors point into, innermost first."""
         dropped, lost, seen = [], [], set()
-        roots = {os.path.realpath(self.copy), self.copy}
         for match in re.finditer(r"^(/[^\n:]+\.swift):(\d+):(\d+): (?:fatal )?error: ([^\n]*)", text, re.M):
             path, line, column, message = match[1], int(match[2]), int(match[3]), match[4]
             if (path, line, column) in seen:
                 continue
             seen.add((path, line, column))
-            rel = next((os.path.relpath(path, r) for r in roots if path.startswith(r + "/")), None)
+            rel = self.relative(path)
             entry = self.state["files"].get(rel)
             if not entry:
                 lost.append(f"{path}:{line}:{column}: {message}")
@@ -462,10 +470,7 @@ def lines_of(records, local, lines, count):
             inside = [r for r in records if (r[1], r[2]) >= (a, b) and (r[3], r[4]) <= (c, d) and r[5][0] not in ("*", "?")]
             numbers = set()
             for r in inside:
-                numbers.update(int(n) for n in re.findall(r"\d+", r[5][0] if r[0] in "SRDN" else r[5][1]) if r[0] in "SRNB")
-                if r[0] == "D":
-                    for n in re.findall(r"\d+", r[5][0]):
-                        numbers.update((int(n), int(n) + 1))
+                numbers.update(int(n) for n in re.findall(r"\d+", r[5][1] if r[0] == "B" else r[5][0]))
             return bool(numbers & local) if numbers else None
         return any(int(n) in local for n in slots.split(","))
     painted = []
@@ -483,9 +488,9 @@ def lines_of(records, local, lines, count):
             else:
                 count("branches-unknown", False)
         elif kind == "D":
-            for n in re.findall(r"\d+", rest[0]):
-                count("conditions", int(n) in local)
-                count("conditions", int(n) + 1 in local)
+            for sides in re.findall(r"([\d,]+)/([\d,]+)", rest[0]):
+                for side in sides:
+                    count("conditions", known(side, span))
         elif kind == "N":
             count("functions", known(rest[0], span))
     painted.sort(key=lambda p: (p[0][0], p[0][1], -p[0][2], -p[0][3]))

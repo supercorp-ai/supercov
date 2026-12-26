@@ -28,6 +28,10 @@ SC_INLINE uint8_t *__sc_here(void) {
 SC_INLINE void __sc_h(uint32_t at) { __sc_here()[at] = 1; }
 /// A condition came out as `value`.
 SC_INLINE bool __sc_c(uint32_t at, bool value) { __sc_here()[at + value] = 1; return value; }
+/// The same with the test's bytes at hand: a body looks for them once.
+SC_INLINE uintptr_t __sc_run(void) { return (uintptr_t)__sc_here(); }
+SC_INLINE void __sc_hr(uintptr_t run, uint32_t at) { ((uint8_t *)run)[at] = 1; }
+SC_INLINE bool __sc_cr(uintptr_t run, uint32_t at, bool value) { ((uint8_t *)run)[at + value] = 1; return value; }
 /// A mutant was reached; whether it is on.
 SC_INLINE bool __sc_m(uint32_t at) { __sc_here()[at] = 1; return __builtin_expect(__sc_active == at, 0); }
 /// The same for `count` mutants of one piece of code.

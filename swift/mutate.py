@@ -63,8 +63,10 @@ def run(project, prepare):
         developer = subprocess.run(["xcode-select", "-p"], stdout=subprocess.PIPE).stdout.decode().strip()
         platform = os.path.join(developer, "Platforms/MacOSX.platform/Developer")
         env |= {"DYLD_FRAMEWORK_PATH": f"{platform}/Library/Frameworks", "DYLD_LIBRARY_PATH": f"{platform}/usr/lib"}
-    base, found = bundles(project)
+    base, found = project.bundles() if hasattr(project, "bundles") else bundles(project)
     say("bundles", json.dumps(found))
+    env |= project.launch_env(base) if hasattr(project, "launch_env") else {}
+    whole = project.whole if hasattr(project, "whole") else lambda more: (["swift", "test", "--skip-build", "--scratch-path", os.path.join(project.copy, ".build")], {**os.environ, **more})
     # The baseline, which also says which test reaches which mutant.
     hits = os.path.join(project.out, "hits")
     shutil.rmtree(hits, ignore_errors=True)
@@ -72,7 +74,8 @@ def run(project, prepare):
     start = time.monotonic()
     log = os.path.join(project.out, "baseline.log")
     with open(log, "wb") as out:
-        code = subprocess.run(["swift", "test", "--skip-build", "--scratch-path", os.path.join(project.copy, ".build")], cwd=project.copy, env={**os.environ, "SUPERCOV_OUT": hits}, stdout=out, stderr=subprocess.STDOUT).returncode
+        cmd, with_ = whole({"SUPERCOV_OUT": hits})
+        code = subprocess.run(cmd, cwd=project.copy, env=with_, stdout=out, stderr=subprocess.STDOUT).returncode
     project.times["baseline"] = baseline = round(time.monotonic() - start, 2)
     if code != 0:
         say("the tests fail without mutants:", open(log, errors="replace").read()[-1500:])
@@ -114,15 +117,17 @@ def run(project, prepare):
         for (module, kind), names in sorted(by.items(), key=lambda kv: sum(s for s, _ in kv[1])):
             bundle = next((b for b in found if b["name"] == module), found[0] if len(found) == 1 else None)
             if bundle is None:
-                bundle = next((b for b in found if b["name"].replace("-", "_") == module), None)
+                bundle = next((b for b in found if re.sub(r"\W", "_", b["name"]) == module), None)
             names = [n for _, n in sorted(names)]
-            todo += commands(bundle, names if kind == "x" else [], names if kind == "t" else [])
+            todo += [(cmd, len(names)) for cmd in commands(bundle, names if kind == "x" else [], names if kind == "t" else [])]
+        on = {"SUPERCOV_MUTANT": "4294967295" if control else str(mutant["id"])}
+        todo = [(cmd, {**env, **on}, count) for cmd, count in todo]
         if outside and not tests:
-            todo = [["swift", "test", "--skip-build", "--scratch-path", os.path.join(project.copy, ".build")]]
-        for cmd in todo:
-            result = one(cmd, project.copy, {**env, "SUPERCOV_MUTANT": "4294967295" if control else str(mutant["id"])}, limit)
+            todo = [(*whole(on), 1)]
+        for cmd, with_, count in todo:
+            result = one(cmd, project.copy, with_, limit, count)
             if result != 0:
-                status = "timeout" if result == "timeout" else "killed"
+                status = result if isinstance(result, str) else "killed"
                 break
         with lock:
             done[0] += 1
@@ -139,7 +144,7 @@ def run(project, prepare):
     if project.options.get("control"):
         start = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-            wrong = [r for r in pool.map(lambda m: judge(dict(m), True), mutants) if r["status"] in ("killed", "timeout")]
+            wrong = [r for r in pool.map(lambda m: judge(dict(m), True), mutants) if r["status"] not in ("survived", "not reached")]
         project.times["control"] = round(time.monotonic() - start, 2)
         for r in wrong[:20]:
             say("control failed:", json.dumps(r))
@@ -159,14 +164,23 @@ def run(project, prepare):
 FAILED = re.compile(rb"(: error: |recorded an issue at|\xe2\x9c\x98 Test |Fatal error)")
 
 
-def one(cmd, cwd, env, limit):
-    """Runs one test process and stops it at the first failure it reports."""
+RAN = re.compile(rb"Executed (\d+) tests?, with|Test run with (\d+) tests?")
+
+
+def one(cmd, cwd, env, limit, expected):
+    """Runs one test process and stops it at the first failure it reports.
+
+    A pass counts only when the process says that it ran all the tests that it was given.
+    """
     process = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     late = threading.Timer(limit, lambda: end(process))
     late.start()
-    failed = False
+    failed, ran = False, 0
     try:
         for line in process.stdout:
+            count = RAN.search(line)
+            if count:
+                ran = max(ran, int(count[1] or count[2]))
             if FAILED.search(line):
                 failed = True
                 end(process)
@@ -178,7 +192,9 @@ def one(cmd, cwd, env, limit):
         late.cancel()
     if failed:
         return 1
-    return "timeout" if fired else code
+    if fired:
+        return "timeout"
+    return "not run" if code == 0 and ran < expected else code
 
 
 def end(process):

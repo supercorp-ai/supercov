@@ -97,23 +97,65 @@ def coverage():
 
 
 def llvm_cov(s):
-    subprocess.run("find .build-cov -name '*.profdata' -o -name '*.profraw' -o -name '*.xctest' -o -name 'codecov' "
-                   "| grep -v checkouts | head -50 > " + os.path.join(OUT, "cov-layout.txt"), shell=True, cwd=SRC)
-    subprocess.run("swift build --show-bin-path --enable-code-coverage --scratch-path .build-cov >> "
-                   + os.path.join(OUT, "cov-layout.txt"), shell=True, cwd=SRC)
-    layout = open(os.path.join(OUT, "cov-layout.txt")).read().split("\n")
-    print("\n".join(layout), flush=True)
-    data = [p for p in layout if p.endswith(".profdata")]
-    bins = [p for p in layout if p.endswith(".xctest")]
-    files = [p for b in bins for p in ([os.path.join(SRC, b)] if os.path.isfile(os.path.join(SRC, b)) else [])]
-    if data and files:
-        objects = [files[0]] + [x for f in files[1:] for x in ("-object", f)]
-        ignore = ["-ignore-filename-regex", r"\.build-cov|/Tests/|\.derived|DerivedSources"]
-        run("llvm-cov-lcov", ["sh", "-c", 'llvm-cov export -format=lcov "$@" > ' + os.path.join(OUT, "llvm-cov.lcov"), "x",
-                              *objects, "-instr-profile", os.path.join(SRC, data[0]), *ignore])
-        run("llvm-cov-report", ["llvm-cov", "report", *objects, "-instr-profile", os.path.join(SRC, data[0]), *ignore])
-        run("llvm-cov-json", ["sh", "-c", 'llvm-cov export -format=text "$@" | gzip > ' + os.path.join(OUT, "llvm-cov.json.gz"), "x",
-                              *objects, "-instr-profile", os.path.join(SRC, data[0]), *ignore])
+    """llvm-cov's own lines, from the profile and the test binaries that `swift test` left."""
+    base = os.path.realpath(subprocess.check_output(["swift", "build", "--show-bin-path", *s], cwd=SRC).decode().strip())
+    objects = []
+    for name in sorted(os.listdir(base)):
+        path = os.path.join(base, name)
+        if os.path.isfile(path) and not name.endswith((".json", ".o", ".a")) and os.path.getsize(path) > 20000:
+            data = open(path, "rb").read()
+            if data[:4] == b"\x7fELF" and b"__llvm_covmap" in data:
+                objects.append(path)
+    print("coverage objects", [(os.path.basename(o), os.path.getsize(o)) for o in objects], flush=True)
+    data = os.path.join(base, "codecov/default.profdata")
+    if not objects or not os.path.exists(data):
+        return
+    objects = [objects[0]] + [x for f in objects[1:] for x in ("-object", f)]
+    ignore = ["-ignore-filename-regex", r"\.build|/Tests/|DerivedSources"]
+    run("llvm-cov-lcov", ["sh", "-c", 'llvm-cov export -format=lcov "$@" > ' + os.path.join(OUT, "llvm-cov.lcov"), "x", *objects, "-instr-profile", data, *ignore])
+    run("llvm-cov-report", ["llvm-cov", "report", *objects, "-instr-profile", data, *ignore])
+
+
+SWIFT = ["swift", "build", "--build-tests"]
+
+
+def trio():
+    """Plain, the compiler's coverage and the prototype's, on one machine: clean builds, test runs that take turns, a rebuild after an edit."""
+    flags = {"plain": [], "cov": ["--enable-code-coverage"]}
+    out = os.path.join(OUT, "sc-coverage")
+    copy = os.path.join(WORK, "sc", NAME, "coverage", NAME)
+    for round_ in range(int(os.environ.get("ROUNDS", "1"))):
+        for name, extra in flags.items():
+            s = ["--scratch-path", f".build-{name}"]
+            shutil.rmtree(os.path.join(SRC, s[1]), ignore_errors=True)
+            run(f"{name}-resolve-{round_}", ["swift", "package", *s, "resolve"])
+            run(f"{name}-build-{round_}", [*SWIFT, *extra, *s])
+        shutil.rmtree(os.path.join(WORK, "sc", NAME), ignore_errors=True)
+        proto("coverage", f"sc-build-{round_}", "--build-only", timeout=5400)
+        for i in range(int(os.environ.get("REPEATS", "5"))):
+            for name, extra in flags.items():
+                run(f"{name}-test-{round_}-{i}", ["swift", "test", "--skip-build", *extra, "--scratch-path", f".build-{name}"])
+            hits = os.path.join(out, "again")
+            shutil.rmtree(hits, ignore_errors=True)
+            os.makedirs(hits)
+            run(f"sc-test-{round_}-{i}", ["swift", "test", "--skip-build", "--scratch-path", ".build"], cwd=copy, env={"SUPERCOV_OUT": hits})
+            shutil.rmtree(hits)
+        if round_ == 0:
+            llvm_cov(["--scratch-path", ".build-cov"])
+            proto("coverage", "sc-whole", timeout=5400)
+            for name in ("supercov.lcov", "summary.json", "tests.json", "outside.json"):
+                if os.path.exists(os.path.join(out, name)):
+                    shutil.copy(os.path.join(out, name), os.path.join(OUT, "sc-" + name.replace("supercov", "cov")))
+            lcov = [os.path.join(OUT, n) for n in ("llvm-cov.lcov", "sc-cov.lcov")]
+            if all(os.path.exists(p) for p in lcov):
+                run("compare", [sys.executable, os.path.join(HERE, "compare.py"), *lcov, SRC, os.path.join(OUT, "compare.json")])
+                show("compare")
+            shutil.rmtree(os.path.join(out, "hits"), ignore_errors=True)
+        edit(round_ + 1)
+        for name, extra in flags.items():
+            run(f"{name}-edit-{round_}", [*SWIFT, *extra, "--scratch-path", f".build-{name}"])
+        proto("coverage", f"sc-edit-{round_}", "--build-only", timeout=5400)
+        restore()
 
 
 def muter_plan():
@@ -209,89 +251,167 @@ def sc_mutate():
 
 
 def mutated_files():
-    """The files of the comparison: the sources that match `mutate`, or all of them."""
-    import fnmatch
-    entry = json.load(open(os.path.join(OUT, "sc-mutate-mutants.json")))
-    return sorted({m["path"] for m in entry})
+    """The files of the comparison: those with a mutant of the prototype's."""
+    return sorted({m["path"] for m in json.load(open(os.path.join(OUT, "sc-mutate-mutants.json")))})
 
 
-def muter_run():
-    """Muter on the same files and operators.
-
-    A mutant that does not compile stops Muter, so those that the compiler
-    rejected in the prototype's build get Muter's own `disable` comment first:
-    work that a developer would have to do by hand.
-    """
-    workers = [int(w) for w in os.environ.get("MUTER_WORKERS", "1").split(",")]
-    root = os.path.join(WORK, "muter")
-    shutil.rmtree(root, ignore_errors=True)
-    os.makedirs(root)
-    for count in workers:
-        copy = os.path.join(root, f"w{count}", NAME)
-        shutil.copytree(SRC, copy, symlinks=True, ignore=lambda d, names: [n for n in names if n.startswith(".build")])
-        shifts = disable(copy)
-        run(f"muter-init-{count}", [os.environ["MUTER"], "init"], cwd=copy)
-        conf = os.path.join(copy, "muter.conf.yml")
-        text = open(conf).read()
-        extra = SPEC.get("tests", [])
-        if extra:
-            text = text.replace("arguments:\n- test\n", "arguments:\n- test\n" + "".join(f"- {w}\n" for w in extra))
-        open(conf, "w").write(text + f"mutationTestWorkers: {count}\n")
-        files = [w for f in mutated_files() for w in ("--files-to-mutate", f)]
-        report = os.path.join(OUT, f"muter-{count}.json")
-        run(f"muter-run-{count}", [os.environ["MUTER"], "run", *files, "--operators", *OPERATORS.split(","), "--format", "stryker", "--output", report,
-                                  "--skip-coverage", "--skip-update-check", "-c", conf], cwd=copy, timeout=int(os.environ.get("MUTER_LIMIT", "9000")))
-        show(f"muter-run-{count}")
-        json.dump(shifts, open(os.path.join(OUT, f"muter-{count}-shifts.json"), "w"))
-        logs = [os.path.join(root, f"w{count}", d) for d in os.listdir(os.path.join(root, f"w{count}")) if d.endswith("_logs")]
-        for folder in logs:
-            subprocess.run(["tar", "czf", os.path.join(OUT, f"muter-{count}-logs.tgz"), "-C", os.path.dirname(folder), os.path.basename(folder)])
-        if os.path.exists(report):
-            run(f"verdicts-{count}", [sys.executable, os.path.join(HERE, "verdicts.py"), report, os.path.join(OUT, "sc-mutate-mutants.json"),
-                                      os.path.join(OUT, f"muter-{count}-shifts.json"), os.path.join(OUT, f"verdicts-{count}.json")])
-            show(f"verdicts-{count}")
-        shutil.rmtree(os.path.join(root, f"w{count}"), ignore_errors=True)
+MUTANT = re.compile(r"activeMutant == (\d+)\s*\{")
 
 
-def disable(copy):
-    """Puts Muter's comment above each rejected mutant; returns the lines that were added, by file."""
-    path = os.path.join(OUT, "sc-mutate-rejected.json")
-    rejected = json.load(open(path)) if os.path.exists(path) else {}
+def enclosing(text, at):
+    """The innermost of Muter's branches around a place in its mutated file."""
+    for match in reversed(list(MUTANT.finditer(text, 0, at))):
+        depth = 1
+        for c in text[match.end():at]:
+            depth += (c == "{") - (c == "}")
+            if depth == 0:
+                break
+        if depth > 0:
+            return int(match[1])
+    return None
+
+
+def commented(copy, pristine, wanted):
+    """Writes the files with Muter's comments; returns the lines that were added, by file."""
     shifts = {}
-    for name, keys in rejected.items():
-        file = os.path.join(copy, name)
-        data = open(file, "rb").read()
-        lines = data.split(b"\n")
-        starts, at = [], 0
-        for line in lines:
-            starts.append(at)
-            at += len(line) + 1
-        wanted = {}
-        for key in keys:
-            kind, *rest = key.split(":")
-            if kind == "m":
-                offset, operator = int(rest[0]), rest[2]
-                wanted.setdefault(max(i for i, s in enumerate(starts) if s <= offset), set()).add(operator)
+    for name, data in pristine.items():
         out, added = [], []
-        for i, line in enumerate(lines):
-            if i in wanted:
-                out.append(b"// muter:disable next-line " + ", ".join(sorted(wanted[i])).encode())
-                added.append(i + 1)
+        for i, line in enumerate(data.split(b"\n"), 1):
+            if i in wanted.get(name, {}):
+                out.append(b"// muter:disable next-line " + ", ".join(sorted(wanted[name][i])).encode())
+                added.append(i)
             out.append(line)
-        open(file, "wb").write(b"\n".join(out))
+        open(os.path.join(copy, name), "wb").write(b"\n".join(out))
         shifts[name] = added
-    print("comments added for Muter:", sum(len(v) for v in shifts.values()), flush=True)
     return shifts
 
 
+def original(added, line):
+    """A line of the commented file as a line of the original."""
+    for i, a in enumerate(added):
+        if a + i >= line:
+            return line - i
+    return line - len(added)
+
+
+def muter_prepare(copy, files):
+    """What a developer has to do before Muter can run: find the mutants that do not compile, and disable each by hand.
+
+    The prototype's build knows most of them already, which saves rounds here, not to Muter's user.
+    """
+    pristine = {f: open(os.path.join(copy, f), "rb").read() for f in files}
+    wanted = {}
+    path = os.path.join(OUT, "sc-mutate-rejected.json")
+    for name, keys in (json.load(open(path)) if os.path.exists(path) else {}).items():
+        for key in keys:
+            kind, *rest = key.split(":")
+            if kind == "m" and name in pristine:
+                wanted.setdefault(name, {}).setdefault(pristine[name][:int(rest[0])].count(b"\n") + 1, set()).add(rest[2])
+    predicted = sum(len(v) for v in wanted.values())
+    run("muter-init", [os.environ["MUTER"], "init"], cwd=copy)
+    conf = os.path.join(copy, "muter.conf.yml")
+    base = open(conf).read()
+    others = [os.path.relpath(os.path.join(f, n), copy) for f, _, names in os.walk(copy) for n in names if n.endswith(".swift") and "/.build" not in f]
+    others = ["/" + p for p in others if p not in pristine]
+    listed = "exclude:\n" + "".join(f"- {json.dumps(p)}\n" for p in others)
+    ok, rounds = False, 0
+    for attempt in range(12):
+        rounds += 1
+        shifts = commented(copy, pristine, wanted)
+        # A plan makes every operator's mutants, so the one that is not compared goes off for whole files.
+        for name in pristine:
+            whole = os.path.join(copy, name)
+            text = open(whole, "rb").read()
+            open(whole, "wb").write(b"// muter:disable SwapRangeOperator\n" + text)
+        open(conf, "w").write(re.sub(r"exclude:\n(- .*\n)+", lambda _: listed, base))
+        shutil.rmtree(copy + "_mutated", ignore_errors=True)
+        run(f"muter-prepare-{attempt}-plan", [os.environ["MUTER"], "mutate-without-running", "--skip-coverage", "--skip-update-check"], cwd=copy, timeout=1800)
+        found = [os.path.join(f, n) for f, _, names in os.walk(os.path.dirname(copy)) for n in names if n == "muter-mappings.json" and "/.build" not in f]
+        if not found:
+            break
+        mutants = {m["id"]: (os.path.relpath(m["filePath"], copy + "_mutated"), m["range"]["start"]["line"], m["mutationOperatorId"]) for g in json.load(open(found[0]))["mappings"] for m in g["mappings"]}
+        os.remove(found[0])
+        code = run(f"muter-prepare-{attempt}-build", ["swift", "build", "--build-tests", "--scratch-path", os.path.join(os.path.dirname(copy), "build-m")], cwd=copy + "_mutated", timeout=2400)
+        if code == 0:
+            ok = True
+            break
+        text = re.sub(r"\x1b\[[0-9;]*m", "", open(os.path.join(OUT, f"muter-prepare-{attempt}-build.log"), errors="replace").read())
+        new = 0
+        for file, line, column in {(m[1], int(m[2]), int(m[3])) for m in re.finditer(r"^(/[^\n:]+\.swift):(\d+):(\d+): error: ", text, re.M)}:
+            if "_mutated/" not in file:
+                continue
+            body = open(file, encoding="utf8", errors="replace").read()
+            lines = body.split("\n")
+            number = enclosing(body, sum(len(x) + 1 for x in lines[:line - 1]) + column)
+            if number is None or number not in mutants:
+                print("no mutant at", file, line, column, flush=True)
+                continue
+            name, at, operator = mutants[number]
+            ops = wanted.setdefault(name, {}).setdefault(original(shifts[name], at - 1), set())
+            new += operator not in ops
+            ops.add(operator)
+        if not new:
+            break
+    shifts = commented(copy, pristine, wanted)
+    open(conf, "w").write(base)
+    shutil.rmtree(copy + "_mutated", ignore_errors=True)
+    shutil.rmtree(os.path.join(os.path.dirname(copy), "build-m"), ignore_errors=True)
+    count = sum(len(v) for v in wanted.values())
+    print(json.dumps({"muter builds": ok, "rounds": rounds, "comments": count, "of them known from the prototype": predicted, "files": len(wanted)}), flush=True)
+    json.dump({"builds": ok, "rounds": rounds, "comments": count, "predicted": predicted, "lines": {n: {l: sorted(o) for l, o in v.items()} for n, v in wanted.items()}}, open(os.path.join(OUT, "muter-prepare.json"), "w"), indent=0)
+    return shifts
+
+
+def muter_run():
+    """Muter on the same files and operators, first with its own default of one worker, then with as many as the prototype."""
+    root, files = os.path.join(WORK, "muter"), mutated_files()
+    shutil.rmtree(root, ignore_errors=True)
+    for count in [int(w) for w in os.environ.get("MUTER_WORKERS", "2,1").split(",")]:
+        folder = os.path.join(root, f"w{count}")
+        copy = os.path.join(folder, NAME)
+        shutil.copytree(SRC, copy, symlinks=True, ignore=lambda d, names: [n for n in names if n.startswith(".build")])
+        if not os.path.exists(os.path.join(OUT, "muter-shifts.json")):
+            json.dump(muter_prepare(copy, files), open(os.path.join(OUT, "muter-shifts.json"), "w"))
+            shutil.copytree(copy, os.path.join(root, "ready"), symlinks=True, ignore=lambda d, names: [n for n in names if n.startswith(".build")])
+        else:
+            shutil.rmtree(copy)
+            shutil.copytree(os.path.join(root, "ready"), copy, symlinks=True)
+        conf = os.path.join(copy, "muter.conf.yml")
+        text = open(conf).read()
+        extra = SPEC.get("tests", [])
+        text = text.replace("arguments:\n- test\n", "arguments:\n- test\n" + "".join(f"- {w}\n" for w in extra))
+        open(conf, "w").write(text + f"mutationTestWorkers: {count}\n")
+        report = os.path.join(OUT, f"muter-{count}.json")
+        run(f"muter-run-{count}", [os.environ["MUTER"], "run", *[w for f in files for w in ("--files-to-mutate", f)], "--operators", *OPERATORS.split(","), "--format", "stryker", "--output", report,
+                                  "--skip-update-check", "-c", conf], cwd=copy, timeout=int(os.environ.get("MUTER_LIMIT", "9000")))
+        show(f"muter-run-{count}")
+        for name in os.listdir(folder):
+            if name.endswith("_logs"):
+                subprocess.run(["tar", "czf", os.path.join(OUT, f"muter-{count}-logs.tgz"), "-C", folder, name])
+        if os.path.exists(report):
+            run(f"verdicts-{count}", [sys.executable, os.path.join(HERE, "verdicts.py"), report, os.path.join(OUT, "sc-mutate-mutants.json"),
+                                      os.path.join(OUT, "muter-shifts.json"), os.path.join(OUT, f"verdicts-{count}.json")])
+            show(f"verdicts-{count}")
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+XCMUTATE = {"equality-flip", "logical-connector", "boolean-literal", "ternary-swap", "side-effect-removal"}
+
+
 def xcmutate_run():
-    """xcmutate on the same files, as its documentation says for Linux."""
-    run("xcmutate-help", [os.environ["XCMUTATE"], "run", "--help"])
-    subprocess.run("git config user.email bench@example.com; git config user.name bench; git add -A; git commit -qm base", shell=True, cwd=SRC)
-    run("xcmutate-run", [os.environ["XCMUTATE"], "run", "--package", ".", "--runner", "swiftpm", "--reporter", "text", "--reporter", "json", *mutated_files()],
-        timeout=int(os.environ.get("MUTER_LIMIT", "9000")))
+    """xcmutate as its documentation runs it on Linux, on the same files, with its operators that match."""
+    copy = os.path.join(WORK, "xcmutate", NAME)
+    shutil.rmtree(os.path.dirname(copy), ignore_errors=True)
+    shutil.copytree(SRC, copy, symlinks=True, ignore=lambda d, names: [n for n in names if n.startswith(".build")])
+    subprocess.run("git config user.email bench@example.com; git config user.name bench; git config --global --add safe.directory '*'; git add -A; git commit -qm base --allow-empty", shell=True, cwd=copy)
+    tool = os.environ["XCMUTATE"]
+    run("xcmutate-help", [tool, "run", "--help"], cwd=copy)
+    known = set(re.findall(r"`([a-z-]+)`", open(os.path.join(HERE, "xcmutate-operators.txt")).read()))
+    off = [w for name in sorted(known - XCMUTATE) for w in ("--disable-operator", name)]
+    only = [w for t in SPEC.get("only", []) for w in ("--only-testing", t)]
+    run("xcmutate-run", [tool, "run", "--package", ".", "--runner", "swiftpm", "--workers", str(max(1, (os.cpu_count() or 2) // 2)), "--destination", "platform=Linux", *off, *only,
+                         "--json-output", os.path.join(OUT, "xcmutate.json"), *mutated_files()], cwd=copy, timeout=int(os.environ.get("MUTER_LIMIT", "9000")))
     show("xcmutate-run")
-    subprocess.run(f"find . -maxdepth 3 -name '*.json' -newer Package.swift -path '*xcmutate*' | head; cp -r xcmutate-report* {OUT}/ 2>/dev/null; true", shell=True, cwd=SRC)
 
 
 clone()

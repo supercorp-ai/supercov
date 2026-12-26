@@ -16,14 +16,16 @@ def back(name, line):
     return line - sum(1 for i, a in enumerate(shifts.get(name, [])) if a + i < line)
 
 
-theirs = {}
+theirs, ignored = {}, 0
 for name, file in report["files"].items():
     for m in file["mutants"]:
         if m["status"] == "Ignored":
+            ignored += 1
             continue
-        start = m["location"]["start"]
-        theirs[(name, back(name, start["line"]), start["column"], m["mutatorName"])] = m
-mine = {(m["path"], m["line"], m["column"], m["operator"]): m for m in ours}
+        # Muter's range of a ternary starts where the whole expression does, so only its end can match.
+        place = m["location"]["end" if m["mutatorName"] == "SwapTernary" else "start"]
+        theirs[(name, back(name, place["line"]), place["column"], m["mutatorName"])] = m
+mine = {(m["path"], *((m["endLine"], m["endColumn"]) if m["operator"] == "SwapTernary" else (m["line"], m["column"])), m["operator"]): m for m in ours}
 both = sorted(set(theirs) & set(mine))
 table, differ = collections.Counter(), []
 for key in both:
@@ -31,7 +33,7 @@ for key in both:
     table[(a, b)] += 1
     if a != b:
         differ.append({"at": key, "muter": theirs[key]["status"], "supercov": mine[key]["status"], "before": mine[key]["before"], "after": mine[key]["after"], "replacement": theirs[key]["replacement"][:80], "tests": mine[key]["tests"]})
-result = {"muter": len(theirs), "supercov": len(mine), "both": len(both), "same": sum(n for (a, b), n in table.items() if a == b), "differ": differ,
+result = {"muter": len(theirs), "muter ignored": ignored, "supercov": len(mine), "both": len(both), "same": sum(n for (a, b), n in table.items() if a == b), "differ": differ,
           "table": {f"muter {a}, supercov {b}": n for (a, b), n in table.items()},
           "only muter": [[*k, theirs[k]["status"]] for k in sorted(set(theirs) - set(mine))],
           "only supercov": [[*k, mine[k]["status"]] for k in sorted(set(mine) - set(theirs))]}

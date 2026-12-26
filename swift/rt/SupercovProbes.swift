@@ -12,3 +12,8 @@ public func __sc_o<T>(_ at: UInt32, _ value: T?) -> T? {
   if value == nil { __sc_h(at) } else { __sc_h(at &+ 1) }
   return value
 }
+@_transparent
+public func __sc_or<T>(_ run: UInt, _ at: UInt32, _ value: T?) -> T? {
+  if value == nil { __sc_hr(run, at) } else { __sc_hr(run, at &+ 1) }
+  return value
+}

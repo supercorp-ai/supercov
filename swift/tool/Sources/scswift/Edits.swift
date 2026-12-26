@@ -108,10 +108,36 @@ extension ExprSyntax {
   var isDelegation: Bool {
     if let inner = self.as(TryExprSyntax.self) { return inner.expression.isDelegation }
     if let inner = self.as(AwaitExprSyntax.self) { return inner.expression.isDelegation }
+    if let inner = self.as(ForceUnwrapExprSyntax.self) { return inner.expression.isDelegation }
     guard let member = self.as(FunctionCallExprSyntax.self)?.calledExpression.as(MemberAccessExprSyntax.self), member.declName.baseName.text == "init" else { return false }
-    return ["self", "super"].contains(member.base?.trimmedDescription ?? "")
+    guard ["self", "super"].contains(member.base?.trimmedDescription ?? "") else { return false }
+    // In a static method or getter `self.init(…)` is a value like any other.
+    var around = parent
+    while let node = around, !node.is(MemberBlockSyntax.self) {
+      if node.is(InitializerDeclSyntax.self) { return true }
+      if node.is(FunctionDeclSyntax.self) || node.is(AccessorBlockSyntax.self) || node.is(ClosureExprSyntax.self) { return false }
+      around = node.parent
+    }
+    return true
   }
   var isBranching: Bool { self.is(IfExprSyntax.self) || self.is(SwitchExprSyntax.self) }
+}
+
+extension ExprSyntax {
+  /// Whether an `if` or `switch` is the value of what is around it, so that its branches are values too.
+  var isGiven: Bool {
+    let place = parent?.as(ExpressionStmtSyntax.self)?.parent ?? parent
+    guard let list = place?.as(CodeBlockItemSyntax.self)?.parent?.as(CodeBlockItemListSyntax.self) else { return true }
+    guard list.count == 1, let owner = list.parent else { return false }
+    let holder = owner.is(CodeBlockSyntax.self) ? owner.parent ?? owner : owner
+    if let function = holder.as(FunctionDeclSyntax.self) { return !["Void", "()", nil].contains(function.signature.returnClause?.type.trimmedDescription) && !Returns.check(list) }
+    if let accessor = holder.as(AccessorDeclSyntax.self) { return accessor.accessorSpecifier.text == "get" && !Returns.check(list) }
+    if holder.is(AccessorBlockSyntax.self) || holder.is(ClosureExprSyntax.self) { return !Returns.check(list) }
+    if holder.is(IfConfigClauseSyntax.self) { return true }
+    if let branch = holder.as(IfExprSyntax.self) { return ExprSyntax(branch).isGiven }
+    if holder.is(SwitchCaseSyntax.self), let choice = holder.parent?.parent?.as(SwitchExprSyntax.self) { return ExprSyntax(choice).isGiven }
+    return false
+  }
 }
 
 /// Whether running a statement can end anywhere but after it.

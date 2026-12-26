@@ -69,7 +69,18 @@ uint8_t *__sc_find(void) {
 }
 
 #ifdef __APPLE__
-static void install(void) { void (*with)(void) = (void (*)(void))dlsym(RTLD_SELF, "__sc_install"); if (with) with(); }
+#include <mach-o/dyld.h>
+static void install(void) {
+  void (*with)(void) = (void (*)(void))dlsym(RTLD_SELF, "__sc_install");
+  // Xcode's test bundle is there already, but came before this library.
+  for (uint32_t i = _dyld_image_count(); !with && i-- > 0;) {
+    const char *name = _dyld_get_image_name(i);
+    if (!name || !strstr(name, ".xctest/")) continue;
+    void *image = dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
+    if (image) { with = (void (*)(void))dlsym(image, "__sc_install"); dlclose(image); }
+  }
+  if (with) with();
+}
 #else
 extern void __sc_install(void) __attribute__((weak));
 static void install(void) { if (__sc_install) __sc_install(); }

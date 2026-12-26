@@ -54,7 +54,7 @@ class Xcode(Project):
                 sys.exit(done.stdout.decode())
         hook = os.path.join(self.copy, self.options["hook"])
         original = open(os.path.join(self.package, self.options["hook"])).read()
-        put(hook, original + "\n" + open(os.path.join(rt, "SupercovTests.swift")).read())
+        put(hook, original + "\n" + open(os.path.join(rt, "SupercovTests.swift")).read() + open(os.path.join(rt, "XcodeMain.swift")).read())
 
     def xcodebuild(self, *actions):
         o = self.options
@@ -89,6 +89,22 @@ class Xcode(Project):
         return False
 
 
+    # What the mutant runner asks for.
+    def bundles(self):
+        base = os.path.join(self.work, self.mode, "DerivedData/Build/Products/Debug")
+        return base, [{"name": n[:-7], "bundle": os.path.join(base, n), "binary": os.path.join(base, n, "Contents/MacOS", n[:-7])} for n in sorted(os.listdir(base)) if n.endswith(".xctest")]
+
+    def launch_env(self, base):
+        developer = subprocess.run(["xcode-select", "-p"], stdout=subprocess.PIPE).stdout.decode().strip()
+        platform = os.path.join(developer, "Platforms/MacOSX.platform/Developer")
+        return {"DYLD_FRAMEWORK_PATH": f"{base}:{platform}/Library/Frameworks", "DYLD_LIBRARY_PATH": f"{base}:{platform}/usr/lib"}
+
+    def whole(self, more):
+        """All the chosen tests, as xcodebuild runs them. It passes on what starts with TEST_RUNNER_."""
+        chosen = [f"-only-testing:{t}" for t in self.options.get("only-testing", [])]
+        return self.xcodebuild("test-without-building", *chosen), {**os.environ, **{"TEST_RUNNER_" + k: v for k, v in more.items()}}
+
+
 def options_of(words):
     options, at = {}, 0
     while at < len(words):
@@ -97,31 +113,40 @@ def options_of(words):
             options.setdefault(name, []).append(words[at + 1])
         elif name == "operators":
             options[name] = words[at + 1].split(",")
+        elif name in ("control", "build-only"):
+            options[name] = True
+            at -= 1
         else:
             options[name] = words[at + 1]
         at += 2
     return options
 
 
-def main():
-    mode, folder, out, *words = sys.argv[1:]
-    project = Xcode(folder, out, mode, options_of(words))
+def prepare(project):
     project.timed("copy", project.mirror)
     project.describe()
     project.timed("rewrite", project.rewrite)
     project.timed("scaffold", project.scaffold)
     ok = project.timed("build", project.build)
     say(json.dumps({"ok": ok, "times": project.times, "rounds": [{k: r[k] for k in ("seconds", "errors")} for r in project.rounds], "slots": project.state["next"]}))
-    if not ok:
+    return ok
+
+
+def main():
+    mode, folder, out, *words = sys.argv[1:]
+    project = Xcode(folder, out, mode, options_of(words))
+    if mode == "mutate":
+        import mutate
+        return mutate.run(project, prepare)
+    if not prepare(project):
         return 1
     hits = os.path.join(project.out, "hits")
     shutil.rmtree(hits, ignore_errors=True)
     os.makedirs(hits)
-    chosen = [f"-only-testing:{t}" for t in project.options.get("only-testing", [])]
     start = time.monotonic()
     with open(os.path.join(project.out, "test.log"), "wb") as log:
-        # xcodebuild passes on what starts with TEST_RUNNER_, without the prefix.
-        code = subprocess.run(project.xcodebuild("test-without-building", *chosen), cwd=project.copy, env={**os.environ, "TEST_RUNNER_SUPERCOV_OUT": hits}, stdout=log, stderr=subprocess.STDOUT).returncode
+        cmd, env = project.whole({"SUPERCOV_OUT": hits})
+        code = subprocess.run(cmd, cwd=project.copy, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     project.times["test"] = round(time.monotonic() - start, 2)
     if mode == "coverage":
         report = summarize(project, hits)

@@ -154,6 +154,7 @@ final class Mutants: SyntaxVisitor {
     guard names.contains("RemoveSideEffects"), let owner = node.parent else { return .visitChildren }
     let holder = owner.is(CodeBlockSyntax.self) ? owner.parent ?? owner : owner
     let removable: Bool
+    if let around = holder.as(IfExprSyntax.self).map(ExprSyntax.init) ?? holder.parent?.parent?.as(SwitchExprSyntax.self).map(ExprSyntax.init), around.isGiven { return .visitChildren }
     if let function = holder.as(FunctionDeclSyntax.self) { removable = !(node.count == 1 && function.signature.returnClause != nil) }
     else if holder.is(ClosureExprSyntax.self) { removable = node.count > 1 }
     else { removable = holder.is(ForStmtSyntax.self) || holder.is(GuardStmtSyntax.self) || holder.is(WhileStmtSyntax.self) || holder.is(RepeatStmtSyntax.self) || holder.is(DoStmtSyntax.self) || holder.is(IfExprSyntax.self) || holder.is(InitializerDeclSyntax.self) || holder.is(DeferStmtSyntax.self) || holder.is(SwitchCaseSyntax.self) || holder.is(CatchClauseSyntax.self) || holder.is(DeinitializerDeclSyntax.self) || (holder.as(AccessorDeclSyntax.self).map { $0.accessorSpecifier.text != "get" } ?? false) }

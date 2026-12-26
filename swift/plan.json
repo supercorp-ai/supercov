@@ -1,8 +1,13 @@
 {"tools": true,
  "bench": [
-  {"package": "SwiftyJSON", "tag": "proto", "legs": "layout coverage sc-coverage sc-mutate", "minutes": 60},
-  {"package": "swift-algorithms", "tag": "proto", "legs": "coverage sc-coverage sc-mutate", "minutes": 60},
-  {"package": "swift-argument-parser", "tag": "proto", "legs": "layout coverage sc-coverage sc-mutate", "minutes": 60},
-  {"package": "swift-collections", "tag": "proto", "legs": "coverage sc-coverage", "minutes": 90},
-  {"package": "vapor", "tag": "proto", "legs": "coverage sc-coverage", "minutes": 90}
+  {"package": "swift-algorithms", "tag": "coverage", "legs": "trio", "rounds": 2, "minutes": 60},
+  {"package": "swift-log", "tag": "coverage", "legs": "trio", "rounds": 2, "minutes": 60},
+  {"package": "swift-argument-parser", "tag": "coverage", "legs": "trio", "rounds": 2, "minutes": 60},
+  {"package": "vapor", "tag": "coverage", "legs": "trio", "rounds": 1, "minutes": 90},
+  {"package": "swift-collections", "tag": "coverage", "legs": "trio", "rounds": 1, "repeats": 3, "minutes": 150},
+  {"package": "swift-algorithms", "tag": "mutants", "legs": "sc-mutate muter-run xcmutate-run", "minutes": 340},
+  {"package": "swift-log", "tag": "mutants", "legs": "sc-mutate muter-run xcmutate-run", "minutes": 340},
+  {"package": "swift-argument-parser", "tag": "mutants", "legs": "sc-mutate muter-run xcmutate-run", "minutes": 340},
+  {"package": "vapor", "tag": "mutants", "legs": "sc-mutate muter-run xcmutate-run", "minutes": 340},
+  {"package": "swift-collections", "tag": "mutants", "legs": "sc-mutate muter-run xcmutate-run", "minutes": 340}
  ]}

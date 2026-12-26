@@ -94,6 +94,7 @@ let outs: [Out] = inParallel(sources.count) { at in
   if job.mode == "coverage" {
     let visitor = Coverage(lines: lines, config: config, skip: skip)
     visitor.walk(folded)
+    visitor.finish()
     return Out(edits: visitor.edits, slots: visitor.slots, records: visitor.records)
   }
   let visitor = Mutants(source: source, lines: lines, config: config, names: operators, skip: skip)
