@@ -41,7 +41,7 @@ def test(extra="", settings=""):
 
 
 def coverage():
-    """Three situations: nothing to build, one library file edited, and everything built from nothing."""
+    """Three situations: nothing to build, one library file edited, and a CI job: everything built from nothing, no build server running."""
     rounds = int(os.environ.get("ROUNDS", "5"))
     p.prepare()
     at = {label: clone(label) for label in ("plain", "coverlet", "microsoft")}
@@ -59,13 +59,28 @@ def coverage():
     settings = '-- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=json,cobertura'
     # The same build with the rewrite inside.
     inside = (f"-p:CustomAfterMicrosoftCommonTargets={p.tools}/supercov.targets -p:SupercovOut={p.capture} -p:SupercovTools={p.tools} -p:SupercovTests={p.at / project['test']} "
-              f"-p:SupercovMode=coverage -p:SupercovSource={p.at / project['source']}")
+              f"-p:SupercovMode=coverage -p:SupercovSource={p.at / project['source']} -p:SupercovServer={work}/helper.port")
+    running = []
+
+    def serve():
+        """The rewriter that stays running, as the SDK's own compiler server does."""
+        (work / "helper.port").unlink(missing_ok=True)
+        running.append(subprocess.Popen(["dotnet", "exec", f"{p.tools}/helper/supercov-csharp.dll", "serve", f"{work}/helper.port", f"{p.tools}/Supercov.Runtime.dll"], stdout=(p.logs / f"server-{len(running)}.log").open("w"), stderr=subprocess.STDOUT))
+
+    def stop():
+        while running and running[-1].poll() is None:
+            running[-1].kill()
+            running[-1].wait()
+
+    serve()
     edited = [f for f in sorted(files) if f.startswith(str(p.at)) and "/obj/" not in f][0]
     (p.at / Path(edited).relative_to(p.at)).open("a").write("\n// ready\n")
     p.run("build-ours", f"dotnet build {project['test']} -f {project['framework']} {inside}")
 
-    def ours(label, command):
+    def ours(label, command, cold=False):
         started = time.monotonic()
+        if cold:
+            serve()
         evidence = out / "evidence" / label
         # Numbers are given again on every build, so the count is only a first size.
         p.run(f"{label}-tests", command, env={"SUPERCOV_EVIDENCE": str(evidence), "SUPERCOV_PROBES": str(json.loads((built_in / "map.json").read_text())["map"]["next"] + 1000) if (built_in / "map.json").exists() else "100000"}, check=False)
@@ -73,7 +88,7 @@ def coverage():
         (out / "summary-coverage.json").write_text(json.dumps(summary))
         p.note(label, round(time.monotonic() - started, 2), tests=summary["totals"]["tests"], failed=summary["totals"]["failed"], statements=summary["totals"]["statements"])
 
-    def one(tool, mark, build):
+    def one(tool, mark, build, cold=False):
         extra = "" if build else "--no-build"
         label = f"{tool}-{mark}"
         if tool == "plain":
@@ -83,7 +98,7 @@ def coverage():
         elif tool == "microsoft":
             p.run(label, f'{tools}/dotnet-coverage collect -f cobertura -o {out}/microsoft/{mark}.xml "{test(extra)}"', at["microsoft"], check=False)
         elif tool == "ours":
-            ours(label, test(f"{extra} {inside}" if build else extra))
+            ours(label, test(f"{extra} {inside}" if build else extra), cold)
         elif tool == "ours+rewrite":
             # The worst case: nothing to build, and no rewritten library kept from before.
             started = time.monotonic()
@@ -100,18 +115,21 @@ def coverage():
         return
     place = {**at, "ours": p.at}
     file = Path(edited).relative_to(p.at)
-    for index in range(4):
+    for index in range(5):
         for tool in order[:4] if index % 2 else order[:4][::-1]:
             with (place[tool] / file).open("a") as stream:
                 stream.write(f"\n// edit {index}\n")
             one(tool, f"edit{index}", True)
-    for index in range(3):
+    for index in range(4):
         for tool in order[:4] if index % 2 else order[:4][::-1]:
             if tool == "coverlet" and mtp:
                 continue
             p.run(f"clean-{tool}-{index}", "git clean -xdfq", place[tool])
             p.run(f"restore-{tool}-{index}", f"dotnet restore {project['test']}", place[tool])
-            one(tool, f"clean{index}", True)
+            stop()
+            p.run(f"shutdown-{tool}-{index}", "dotnet build-server shutdown", place[tool])
+            one(tool, f"ci{index}", True, cold=True)
+    stop()
 
 
 def mutation(options):

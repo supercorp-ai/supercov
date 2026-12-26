@@ -4,20 +4,29 @@
   {
    "project": "guardclauses",
    "script": "final.py",
-   "steps": "mutation",
-   "tag": "final-mutation"
+   "steps": "coverage",
+   "tag": "final-coverage"
   },
   {
-   "project": "guardclauses",
+   "project": "fluentvalidation",
    "script": "final.py",
-   "steps": "mutation -c 4",
-   "tag": "final-mutation-c4"
+   "steps": "coverage",
+   "tag": "final-coverage"
+  },
+  {
+   "project": "fluentvalidation",
+   "script": "truth.py",
+   "tag": "truth"
   },
   {
    "project": "serilog",
-   "script": "final.py",
-   "steps": "mutation -c 4",
-   "tag": "final-mutation-c4"
+   "script": "truth.py",
+   "tag": "truth"
+  },
+  {
+   "project": "mediatr",
+   "script": "truth.py",
+   "tag": "truth"
   }
  ]
 }

@@ -36,7 +36,8 @@
   </Target>
   <!-- One command for everything: the rewritten library takes the place of the one just compiled, and the build copies it on. -->
   <Target Name="SupercovRewrite" AfterTargets="SupercovCapture" Condition="'$(SupercovMode)' != '' and '$(MSBuildProjectFullPath)' == '$(SupercovSource)' and '@(CscCommandLineArgs)' != ''">
-    <Exec Command="dotnet exec &quot;$(SupercovTools)/helper/supercov-csharp.dll&quot; $(SupercovMode) &quot;$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework)&quot; &quot;$(SupercovTools)/Supercov.Runtime.dll&quot; &quot;$(SupercovOut)/$(SupercovMode).$(TargetFramework)&quot;" />
+    <Exec Condition="'$(SupercovServer)' != ''" Command="bash &quot;$(SupercovTools)/ask.sh&quot; &quot;$(SupercovServer)&quot; $(SupercovMode) &quot;$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework)&quot; &quot;$(SupercovTools)/Supercov.Runtime.dll&quot; &quot;$(SupercovOut)/$(SupercovMode).$(TargetFramework)&quot;" />
+    <Exec Condition="'$(SupercovServer)' == ''" Command="dotnet exec &quot;$(SupercovTools)/helper/supercov-csharp.dll&quot; $(SupercovMode) &quot;$(SupercovOut)/$(MSBuildProjectName).$(TargetFramework)&quot; &quot;$(SupercovTools)/Supercov.Runtime.dll&quot; &quot;$(SupercovOut)/$(SupercovMode).$(TargetFramework)&quot;" />
     <Copy SourceFiles="$(SupercovOut)/$(SupercovMode).$(TargetFramework)/$(AssemblyName).dll" DestinationFiles="@(IntermediateAssembly->'%(FullPath)')" />
     <Copy SourceFiles="$(SupercovOut)/$(SupercovMode).$(TargetFramework)/$(AssemblyName).pdb" DestinationFiles="@(_DebugSymbolsIntermediatePath->'%(FullPath)')" Condition="'@(_DebugSymbolsIntermediatePath)' != ''" />
   </Target>

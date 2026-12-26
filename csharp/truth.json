@@ -1,0 +1,476 @@
+{
+ "fluentvalidation": [
+  {
+   "file": "src/FluentValidation/DefaultValidatorOptions.cs",
+   "at": [
+    425,
+    3,
+    425,
+    51
+   ],
+   "text": ";",
+   "name": "Statement mutation",
+   "expect": "Survived",
+   "id": 334
+  },
+  {
+   "file": "src/FluentValidation/Internal/ExtensionsInternal.cs",
+   "at": [
+    69,
+    7,
+    71,
+    37
+   ],
+   "text": "! char . Equals ( '.' , currentChar ) || i + 1 == input . Length && ! char . IsUpper ( input [ i + 1 ] )",
+   "name": "Logical mutation",
+   "expect": "Survived",
+   "id": 652
+  },
+  {
+   "file": "src/FluentValidation/Validators/StringEnumValidator.cs",
+   "at": [
+    28,
+    33,
+    28,
+    54
+   ],
+   "text": "\"\"",
+   "name": "String mutation",
+   "expect": "Survived",
+   "id": 5381
+  }
+ ],
+ "serilog": [
+  {
+   "file": "src/Serilog/Core/Logger.cs",
+   "at": [
+    421,
+    30,
+    421,
+    100
+   ],
+   "text": "(false ? Span < object ? > . Empty : propertyValues . AsSpan ( ))",
+   "name": "Conditional (false) mutation",
+   "expect": "Survived",
+   "id": 668
+  },
+  {
+   "file": "src/Serilog/Events/MessageTemplate.cs",
+   "at": [
+    149,
+    9,
+    149,
+    39
+   ],
+   "text": ";",
+   "name": "Statement mutation",
+   "expect": "Survived",
+   "id": 1452
+  },
+  {
+   "file": "src/Serilog/Events/MessageTemplate.cs",
+   "at": [
+    150,
+    9,
+    150,
+    35
+   ],
+   "text": ";",
+   "name": "Statement mutation",
+   "expect": "Survived",
+   "id": 1453
+  },
+  {
+   "file": "src/Serilog/Formatting/Display/MessageTemplateTextFormatter.cs",
+   "at": [
+    42,
+    9,
+    42,
+    43
+   ],
+   "text": ";",
+   "name": "Statement mutation",
+   "expect": "Survived",
+   "id": 1734
+  },
+  {
+   "file": "src/Serilog/Formatting/Display/MessageTemplateTextFormatter.cs",
+   "at": [
+    57,
+    9,
+    57,
+    37
+   ],
+   "text": ";",
+   "name": "Statement mutation",
+   "expect": "Survived",
+   "id": 1736
+  },
+  {
+   "file": "src/Serilog/Formatting/Display/LevelOutputFormat.cs",
+   "at": [
+    37,
+    10,
+    37,
+    13
+   ],
+   "text": "\"\"",
+   "name": "String mutation",
+   "expect": "Survived",
+   "id": 1625
+  },
+  {
+   "file": "src/Serilog/Formatting/Display/LevelOutputFormat.cs",
+   "at": [
+    39,
+    105,
+    39,
+    118
+   ],
+   "text": "\"\"",
+   "name": "String mutation",
+   "expect": "Survived",
+   "id": 1647
+  },
+  {
+   "file": "src/Serilog/Formatting/Display/LevelOutputFormat.cs",
+   "at": [
+    47,
+    15,
+    47,
+    19
+   ],
+   "text": "\"\"",
+   "name": "String mutation",
+   "expect": "Survived",
+   "id": 1666
+  },
+  {
+   "file": "src/Serilog/Debugging/SelfMetrics.cs",
+   "at": [
+    20,
+    9,
+    20,
+    35
+   ],
+   "text": "\"\"",
+   "name": "String mutation",
+   "expect": "Survived",
+   "id": 1312
+  },
+  {
+   "file": "src/Serilog/Debugging/SelfMetrics.cs",
+   "at": [
+    52,
+    9,
+    52,
+    72
+   ],
+   "text": "\"\"",
+   "name": "String mutation",
+   "expect": "Survived",
+   "id": 1330
+  },
+  {
+   "file": "src/Serilog/Capturing/PropertyValueConverter.cs",
+   "at": [
+    51,
+    9,
+    51,
+    50
+   ],
+   "text": ";",
+   "name": "Statement mutation",
+   "expect": "Survived",
+   "id": 79
+  },
+  {
+   "file": "src/Serilog/Capturing/PropertyValueConverter.cs",
+   "at": [
+    53,
+    13,
+    53,
+    42
+   ],
+   "text": "maximumDestructuringDepth <= 0",
+   "name": "Equality mutation",
+   "expect": "Survived",
+   "id": 82
+  },
+  {
+   "file": "src/Serilog/Core/Sinks/SafeAggregateSink.cs",
+   "at": [
+    23,
+    9,
+    23,
+    34
+   ],
+   "text": ";",
+   "name": "Statement mutation",
+   "expect": "Survived",
+   "id": 1214
+  }
+ ],
+ "mediatr": [
+  {
+   "file": "src/MediatR/Licensing/LicenseAccessor.cs",
+   "at": [
+    75,
+    13,
+    75,
+    43
+   ],
+   "text": "!(string . IsNullOrWhiteSpace ( key ))",
+   "name": "Negate expression mutation",
+   "expect": "Killed",
+   "id": 181
+  },
+  {
+   "file": "src/MediatR/Licensing/LicenseAccessor.cs",
+   "at": [
+    108,
+    9,
+    108,
+    39
+   ],
+   "text": "(key != null)",
+   "name": "String mutation",
+   "expect": "Killed",
+   "id": 199
+  },
+  {
+   "file": "src/MediatR/Licensing/LicenseAccessor.cs",
+   "at": [
+    174,
+    20,
+    174,
+    73
+   ],
+   "text": "validateResult . ClaimsIdentity ? . Claims . ToArray ( )",
+   "name": "Null coalescing mutation (remove right) mutation",
+   "expect": "Killed",
+   "id": 229
+  },
+  {
+   "file": "src/MediatR/Licensing/LicenseAccessor.cs",
+   "at": [
+    195,
+    60,
+    195,
+    77
+   ],
+   "text": ">= '0' or <= '9'",
+   "name": "Logical mutation",
+   "expect": "Killed",
+   "id": 257
+  },
+  {
+   "file": "src/MediatR/Licensing/LicenseValidator.cs",
+   "at": [
+    112,
+    17,
+    112,
+    39
+   ],
+   "text": ";",
+   "name": "Statement mutation",
+   "expect": "Killed",
+   "id": 369
+  },
+  {
+   "file": "src/MediatR/MicrosoftExtensionsDI/MediatrServiceConfiguration.cs",
+   "at": [
+    439,
+    13,
+    439,
+    57
+   ],
+   "text": "implementedOpenBehaviorInterfaces . Count != 0",
+   "name": "Equality mutation",
+   "expect": "Killed",
+   "id": 534
+  },
+  {
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
+   "at": [
+    274,
+    21,
+    274,
+    52
+   ],
+   "text": "MaxGenericTypeRegistrations < 0",
+   "name": "Equality mutation",
+   "expect": "Killed",
+   "id": 768
+  },
+  {
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
+   "at": [
+    447,
+    13,
+    447,
+    60
+   ],
+   "text": "pattern . IsGenericType || concrete . IsGenericType",
+   "name": "Logical mutation",
+   "expect": "Killed",
+   "id": 856
+  },
+  {
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
+   "at": [
+    528,
+    34,
+    528,
+    49
+   ],
+   "text": "current == null",
+   "name": "Equality mutation",
+   "expect": "Killed",
+   "id": 906
+  },
+  {
+   "file": "src/MediatR/Wrappers/StreamRequestHandlerWrapper.cs",
+   "at": [
+    45,
+    21,
+    47,
+    21
+   ],
+   "text": "serviceProvider . GetServices < IStreamPipelineBehavior < TRequest , TResponse > > ( ).AsEnumerable",
+   "name": "Linq method mutation (Reverse() to AsEnumerable()) mutation",
+   "expect": "Killed",
+   "id": 1114
+  },
+  {
+   "file": "src/MediatR/Internal/HandlersOrderer.cs",
+   "at": [
+    32,
+    21,
+    32,
+    81
+   ],
+   "text": "handlersData [ i ] . IsOverridden && handlersData [ j ] . IsOverridden",
+   "name": "Logical mutation",
+   "expect": "Survived",
+   "id": 33
+  },
+  {
+   "file": "src/MediatR/Internal/ObjectDetails.cs",
+   "at": [
+    43,
+    43,
+    43,
+    94
+   ],
+   "text": "CompareByLocation ( x , y )",
+   "name": "Null coalescing mutation (remove left) mutation",
+   "expect": "Survived",
+   "id": 54
+  },
+  {
+   "file": "src/MediatR/Internal/ObjectDetails.cs",
+   "at": [
+    58,
+    13,
+    58,
+    77
+   ],
+   "text": "!(x . AssemblyName == AssemblyName && y . AssemblyName != AssemblyName)",
+   "name": "Negate expression mutation",
+   "expect": "Survived",
+   "id": 57
+  },
+  {
+   "file": "src/MediatR/Internal/ObjectDetails.cs",
+   "at": [
+    63,
+    13,
+    63,
+    43
+   ],
+   "text": "x . AssemblyName == AssemblyName",
+   "name": "Equality mutation",
+   "expect": "Survived",
+   "id": 64
+  },
+  {
+   "file": "src/MediatR/Internal/ObjectDetails.cs",
+   "at": [
+    67,
+    13,
+    67,
+    77
+   ],
+   "text": "x . AssemblyName != AssemblyName || y . AssemblyName != AssemblyName",
+   "name": "Logical mutation",
+   "expect": "Survived",
+   "id": 67
+  },
+  {
+   "file": "src/MediatR/Licensing/LicenseAccessor.cs",
+   "at": [
+    145,
+    17,
+    145,
+    60
+   ],
+   "text": ";",
+   "name": "Statement mutation",
+   "expect": "Survived",
+   "id": 218
+  },
+  {
+   "file": "src/MediatR/MicrosoftExtensionsDI/MediatRServiceCollectionExtensions.cs",
+   "at": [
+    107,
+    34,
+    107,
+    89
+   ],
+   "text": "\"\"",
+   "name": "String mutation",
+   "expect": "Survived",
+   "id": 460
+  },
+  {
+   "file": "src/MediatR/MicrosoftExtensionsDI/MediatRServiceCollectionExtensions.cs",
+   "at": [
+    116,
+    52,
+    116,
+    65
+   ],
+   "text": "(false ? 1 : 0)",
+   "name": "Conditional (false) mutation",
+   "expect": "Survived",
+   "id": 463
+  },
+  {
+   "file": "src/MediatR/MicrosoftExtensionsDI/MediatrServiceConfiguration.cs",
+   "at": [
+    239,
+    49,
+    239,
+    130
+   ],
+   "text": "$\"\"",
+   "name": "String mutation",
+   "expect": "Survived",
+   "id": 489
+  },
+  {
+   "file": "src/MediatR/Registration/ServiceRegistrar.cs",
+   "at": [
+    260,
+    49,
+    260,
+    87
+   ],
+   "text": "lists . Count >= MaxGenericTypeParameters",
+   "name": "Equality mutation",
+   "expect": "Survived",
+   "id": 752
+  }
+ ]
+}

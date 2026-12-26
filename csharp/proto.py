@@ -19,7 +19,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PROJECTS = json.loads((HERE / "projects.json").read_text())
-os.environ.update(DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1", DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1", DOTNET_ROLL_FORWARD="LatestMajor", DOTNET_ROLL_FORWARD_TO_PRERELEASE="1")
+os.environ.update(DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1", DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1")
 
 
 class Prototype:
@@ -81,6 +81,7 @@ class Prototype:
         for file in ("Xunit2.cs", "Xunit3.cs"):
             shutil.copy(sources / "hook" / file, self.tools)
         shutil.copy(sources / "supercov.targets", self.tools)
+        shutil.copy(sources / "ask.sh", self.tools)
 
     @property
     def build_command(self):

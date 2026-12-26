@@ -37,14 +37,43 @@ static class Program
     /// <summary>SUPERCOV_REPEAT does the same work several times in one process: what it would cost in a helper that stays running.</summary>
     static int Main(string[] argv)
     {
+        if (argv[0] == "serve") return Serve(argv[1], argv[2]);
         var code = Once(argv);
-        for (var i = 1; i < (int.TryParse(Environment.GetEnvironmentVariable("SUPERCOV_REPEAT"), out var n) ? n : 1); i++)
-        {
-            Phases.Clear(); Files.Clear(); Trees.Clear(); Rewritten.Clear();
-            started = last = Clock.Elapsed.TotalSeconds;
-            Once(argv);
-        }
+        for (var i = 1; i < (int.TryParse(Environment.GetEnvironmentVariable("SUPERCOV_REPEAT"), out var n) ? n : 1); i++) Again(argv);
+        Console.WriteLine($"process: {(DateTime.Now - Process.GetCurrentProcess().StartTime).TotalSeconds:0.00} s since it started, {Clock.Elapsed.TotalSeconds:0.00} s since Main");
         return code;
+    }
+
+    static int Again(string[] argv)
+    {
+        Phases.Clear(); Files.Clear(); Trees.Clear(); Rewritten.Clear();
+        started = last = Clock.Elapsed.TotalSeconds;
+        return Once(argv);
+    }
+
+    /// <summary>
+    /// serve &lt;port file&gt; &lt;Supercov.Runtime.dll&gt; : stays running, as the SDK's compiler server does. It is started together
+    /// with the build and gets ready on a sample while the build is still finding out what to compile.
+    /// </summary>
+    static int Serve(string file, string runtime)
+    {
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        File.WriteAllText(file + ".new", ((System.Net.IPEndPoint)listener.LocalEndpoint).Port.ToString());
+        File.Move(file + ".new", file, true);
+        Sample.Run(Path.GetDirectoryName(Path.GetFullPath(file))!, runtime, Again);
+        while (true)
+        {
+            using var client = listener.AcceptTcpClient();
+            using var stream = client.GetStream();
+            var asked = new StreamReader(stream).ReadLine();
+            if (asked == null || asked == "stop") return 0;
+            var code = 1;
+            string said;
+            try { code = Again(asked.Split('\t')); said = string.Join(", ", Phases.Select(p => $"{p.Item1} {p.Item2:0.000}")); }
+            catch (Exception e) { said = e.ToString(); }
+            stream.Write(Encoding.UTF8.GetBytes($"{(code == 0 ? "ok" : "FAILED")} {said}\n"));
+        }
     }
 
     static int Once(string[] argv)
