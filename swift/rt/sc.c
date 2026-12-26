@@ -27,6 +27,7 @@ static uint8_t *runs = 0;
 static int names = -1;
 static atomic_int tests = 0;
 static int32_t (*resolver)(void) = 0;
+static char *labels[SC_TESTS + 1];
 
 struct header { uint32_t magic, slots, tests, pid; };
 
@@ -35,6 +36,7 @@ static uint8_t *run(int32_t test) { return runs + (size_t)test * SC_SLOTS; }
 int32_t __sc_test_index(const char *name) {
   int32_t test = atomic_fetch_add(&tests, 1) + 1;
   if (test > SC_TESTS || names < 0) return 0;
+  labels[test] = strdup(name);
   char line[4096];
   int length = snprintf(line, sizeof line, "%d\t%s\n", test, name);
   if (length > 0) { ssize_t done = write(names, line, (size_t)length < sizeof line ? (size_t)length : sizeof line - 1); (void)done; }
@@ -112,3 +114,36 @@ __attribute__((constructor)) static void start(void) {
   if (parent && *parent) { __sc_region = run(__sc_test_index(parent)); return; }
   install();
 }
+
+#ifdef __linux__
+// A program that a test starts gets the test's name, and what it needs to report.
+typedef int spawner(pid_t *, const char *, const posix_spawn_file_actions_t *, const posix_spawnattr_t *, char *const *, char *const *);
+
+static int spawn(const char *which, pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *how, char *const *words, char *const *given) {
+  spawner *real = (spawner *)dlsym(RTLD_NEXT, which);
+  if (!runs || !given) return real(pid, path, actions, how, words, given);
+  size_t test = (size_t)(__sc_here() - runs) / SC_SLOTS, count = 0;
+  while (given[count]) count++;
+  char **all = calloc(count + 4, sizeof *all), text[3][4200];
+  if (!all) return real(pid, path, actions, how, words, given);
+  size_t used = 0, extra = 0;
+  static const char *const wanted[3] = {"SUPERCOV_TEST", "SUPERCOV_OUT", "SUPERCOV_MUTANT"};
+  for (size_t i = 0; i < count; i++) if (strncmp(given[i], "SUPERCOV_", 9) != 0) all[used++] = given[i];
+  for (size_t i = 0; i < 3; i++) {
+    const char *value = i ? getenv(wanted[i]) : test > 0 && test <= SC_TESTS ? labels[test] : getenv(wanted[i]);
+    if (!value) continue;
+    snprintf(text[extra], sizeof text[extra], "%s=%s", wanted[i], value);
+    all[used++] = text[extra++];
+  }
+  int answer = real(pid, path, actions, how, words, all);
+  free(all);
+  return answer;
+}
+
+__attribute__((visibility("default"))) int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *how, char *const words[], char *const given[]) {
+  return spawn("posix_spawn", pid, path, actions, how, words, given);
+}
+__attribute__((visibility("default"))) int posix_spawnp(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *how, char *const words[], char *const given[]) {
+  return spawn("posix_spawnp", pid, path, actions, how, words, given);
+}
+#endif

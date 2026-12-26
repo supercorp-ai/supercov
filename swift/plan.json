@@ -1,4 +1,4 @@
-{"tools": true,
+{"tools": true, "mac": "coverage mutate muter xcmutate smt simulator",
  "bench": [
   {"package": "swift-algorithms", "tag": "coverage", "legs": "trio", "rounds": 2, "minutes": 60},
   {"package": "swift-log", "tag": "coverage", "legs": "trio", "rounds": 2, "minutes": 60},

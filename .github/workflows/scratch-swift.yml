@@ -15,6 +15,7 @@ jobs:
     outputs:
       bench: ${{ steps.plan.outputs.bench }}
       tools: ${{ steps.plan.outputs.tools }}
+      mac: ${{ steps.plan.outputs.mac }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -23,9 +24,11 @@ jobs:
         run: |
           echo "bench=$(jq -c '.bench // []' swift/plan.json)" >> "$GITHUB_OUTPUT"
           echo "tools=$(jq -c '.tools // false' swift/plan.json)" >> "$GITHUB_OUTPUT"
+          echo "mac=$(jq -r '.mac // ""' swift/plan.json)" >> "$GITHUB_OUTPUT"
 
   tools:
     needs: plan
+    if: ${{ needs.plan.outputs.tools == 'true' }}
     runs-on: ubuntu-24.04
     container: swift:6.4
     timeout-minutes: 60
@@ -91,4 +94,54 @@ jobs:
         with:
           name: ${{ matrix.job.package }}-${{ matrix.job.tag || 'base' }}
           path: out
+          retention-days: 7
+
+  # One Mac, one Xcode project, every tool.
+  mac:
+    needs: plan
+    if: ${{ needs.plan.outputs.mac != '' }}
+    name: Alamofire
+    runs-on: xcode-27
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          ls -d /Applications/Xcode*.app
+          sudo xcode-select -s /Applications/Xcode_27.3.app || true
+          xcodebuild -version
+      - uses: actions/cache@v5
+        with:
+          path: swift/tool/.build
+          key: scswift-mac-${{ hashFiles('swift/tool/Package.*', 'swift/tool/Sources/**') }}
+          restore-keys: scswift-mac-
+      - run: cd swift/tool && time swift build -c release --product scswift
+      - name: The three tools' own macOS releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p mac-tools && cd mac-tools
+          gh release download 17 -R muter-mutation-testing/muter -p 'muter-17-macos-universal.tar.gz*'
+          gh release download v0.22.0 -R RyoHirota68/xcmutate -p 'xcmutate-0.22.0-macos-universal.tar.gz*'
+          gh release download v1.7.1 -R ericodx/swift-mutation-testing -p '*.tar.gz'
+          for sum in *.sha256; do shasum -a 256 -c "$sum"; done
+          for archive in *.tar.gz; do mkdir -p "${archive%.tar.gz}" && tar -xzf "$archive" -C "${archive%.tar.gz}"; done
+          find . -type f -perm +111 | head -20
+      - name: Measure
+        env:
+          WORK: ${{ runner.temp }}/trial
+        run: |
+          export SCSWIFT="$PWD/swift/tool/.build/release/scswift"
+          export MUTER="$(find "$PWD/mac-tools" -type f -name muter -perm +111 | head -1)"
+          export XCMUTATE="$(find "$PWD/mac-tools" -type f -name xcmutate -perm +111 | head -1)"
+          export SMT="$(find "$PWD/mac-tools" -type f -name swift-mutation-testing -perm +111 | head -1)"
+          python3 swift/mac.py out ${{ needs.plan.outputs.mac }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: Alamofire-mac
+          path: |
+            out
+            !out/**/work/**
           retention-days: 7

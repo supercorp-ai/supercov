@@ -44,9 +44,17 @@ class Xcode(Project):
         put(os.path.join(self.runtime, "sc_config.h"), f"#define SC_SLOTS {slots}\n#define SC_TESTS {TESTS}\n")
         put(os.path.join(self.runtime, "SupercovProbes.swift"), open(os.path.join(rt, "SupercovProbes.swift")).read())
         library = os.path.join(self.runtime, "libSupercovProbes.dylib")
-        target = f"{os.uname().machine}-apple-macosx10.15"
-        steps = [["xcrun", "clang", "-target", target, "-O1", "-c", "sc.c", "-o", "sc.o"],
-                 ["xcrun", "swiftc", "-target", target, "-emit-library", "-emit-module", "-enable-library-evolution", "-module-name", "SupercovProbes", "-parse-as-library", "-I", "include", "SupercovProbes.swift", "sc.o",
+        kit = self.options.get("sdk", "macosx")
+        target = f"{os.uname().machine}-apple-" + ("macosx10.15" if kit == "macosx" else "ios13.0-simulator")
+        xcrun = ["xcrun", "--sdk", kit]
+        root = subprocess.check_output([*xcrun, "--show-sdk-path"]).decode().strip()
+        if kit != "macosx":
+            # What SwiftPM's test helper does on the Mac: load the bundle and call its `main`.
+            put(os.path.join(self.runtime, "helper.c"), '#include <dlfcn.h>\n#include <stdio.h>\nint main(int n, char **v) { void *h = dlopen(v[1], RTLD_NOW); if (!h) { fprintf(stderr, "error: %s\\n", dlerror()); return 9; }\n'
+                '  int (*go)(int, char **) = dlsym(h, "main"); return go ? go(n, v) : 8; }\n')
+        steps = [[*xcrun, "clang", "-target", target, "-isysroot", root, "-O1", "-c", "sc.c", "-o", "sc.o"],
+                 *([[*xcrun, "clang", "-target", target, "-isysroot", root, "helper.c", "-o", "helper"]] if kit != "macosx" else []),
+                 [*xcrun, "swiftc", "-target", target, "-sdk", root, "-emit-library", "-emit-module", "-enable-library-evolution", "-module-name", "SupercovProbes", "-parse-as-library", "-I", "include", "SupercovProbes.swift", "sc.o",
                   "-o", library, "-emit-module-path", "SupercovProbes.swiftmodule", "-Xlinker", "-install_name", "-Xlinker", library]]
         for step in steps:
             done = subprocess.run(step, cwd=self.runtime, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -91,12 +99,24 @@ class Xcode(Project):
 
     # What the mutant runner asks for.
     def bundles(self):
-        base = os.path.join(self.work, self.mode, "DerivedData/Build/Products/Debug")
-        return base, [{"name": n[:-7], "bundle": os.path.join(base, n), "binary": os.path.join(base, n, "Contents/MacOS", n[:-7])} for n in sorted(os.listdir(base)) if n.endswith(".xctest")]
+        phone = self.options.get("sdk")
+        base = os.path.join(self.work, self.mode, "DerivedData/Build/Products/Debug" + (f"-{phone}" if phone else ""))
+        inside = "" if phone else "Contents/MacOS"
+        return base, [{"name": n[:-7], "bundle": os.path.join(base, n), "binary": os.path.join(base, n, inside, n[:-7])} for n in sorted(os.listdir(base)) if n.endswith(".xctest")]
+
+    def commands(self, bundle, xctests, tests):
+        """Starts the tests without xcodebuild; in a simulator through simctl."""
+        import mutate
+        if not self.options.get("sdk"):
+            return mutate.commands(bundle, xctests, tests)
+        return [["xcrun", "simctl", "spawn", self.options["device"], os.path.join(self.runtime, "helper"), bundle["binary"], "--testing-library", "swift-testing", *mutate.filters(tests)]]
 
     def launch_env(self, base):
         developer = subprocess.run(["xcode-select", "-p"], stdout=subprocess.PIPE).stdout.decode().strip()
         platform = os.path.join(developer, "Platforms/MacOSX.platform/Developer")
+        if self.options.get("sdk"):
+            platform = os.path.join(developer, "Platforms/iPhoneSimulator.platform/Developer")
+            return {"SIMCTL_CHILD_DYLD_FRAMEWORK_PATH": f"{base}:{platform}/Library/Frameworks", "SIMCTL_CHILD_DYLD_LIBRARY_PATH": f"{base}:{platform}/usr/lib"}
         return {"DYLD_FRAMEWORK_PATH": f"{base}:{platform}/Library/Frameworks", "DYLD_LIBRARY_PATH": f"{base}:{platform}/usr/lib"}
 
     def whole(self, more):
@@ -138,8 +158,9 @@ def main():
     if mode == "mutate":
         import mutate
         return mutate.run(project, prepare)
-    if not prepare(project):
-        return 1
+    ok = prepare(project)
+    if not ok or project.options.get("build-only"):
+        return 0 if ok else 1
     hits = os.path.join(project.out, "hits")
     shutil.rmtree(hits, ignore_errors=True)
     os.makedirs(hits)

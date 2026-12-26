@@ -402,8 +402,9 @@ def options_of(words):
 
 
 def coverage(project):
-    if not prepare(project) or project.options.get("build-only"):
-        return 1
+    ok = prepare(project)
+    if not ok or project.options.get("build-only"):
+        return 0 if ok else 1
     hits = os.path.join(project.out, "hits")
     shutil.rmtree(hits, ignore_errors=True)
     os.makedirs(hits)
