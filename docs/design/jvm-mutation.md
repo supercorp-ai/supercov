@@ -151,10 +151,19 @@ the test framework.
 **Unviable mutants.** A switch the compiler refuses (a `+` that was a
 string's after all, an operator a Kotlin type does not have) is reported by
 the build at a position inside its region. The pass maps the compiler's
-errors (Maven's and Gradle's javac, kotlinc's old and new formats) to the
+errors (javac's and kotlinc's, as Maven, Gradle and Ant print them) to the
 innermost switch there, drops those mutants as `unviable`, writes the files
-again and builds again. An error outside every switch stops the pass. A
-pass builds once where nothing is refused, twice where something is.
+again and builds again. A pass builds once where nothing is refused, twice
+where something is.
+
+**An error beside a switch.** A switch can also change what the code around
+it means to the compiler (`find(<switch>)` whose `find` it no longer knows),
+which is reported where no switch is. Where no switch was refused, the
+mutants of the innermost code around the error that holds one get the
+verdict `error`, with the place in the file as written and the compiler's
+message, and the pass builds again without them; a file with such an error
+in a third build loses all of its. Only errors in files with no switch left
+stop the pass.
 
 ## The driver
 
