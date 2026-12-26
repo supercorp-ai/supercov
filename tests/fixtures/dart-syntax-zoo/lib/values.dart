@@ -103,7 +103,7 @@ int arithmetic(int? a, double? b) {
 
 /// A variable that may be null is known not to be, once it is given something
 /// that is not.
-int settled(List<int>? kept, List<int>? other) {
+int keptAnyway(List<int>? kept, List<int>? other) {
   List<int>? one;
   one = kept ??= [1];
   one.add(2);
