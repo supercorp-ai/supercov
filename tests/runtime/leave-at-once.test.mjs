@@ -117,7 +117,7 @@ test("Node ends a process that listens for its end, or had something of its own 
 test("Node ends a process with something open that it takes down itself", () => {
     for (const asks of ['import net from "node:net";', 'const { default: net } = await import("net");', 'import { createRequire } from "node:module"; const net = createRequire(import.meta.url)("net");',
         ...(process.getBuiltinModule ? ['const net = process.getBuiltinModule("net");'] : [])]) {
-        const socket = process.platform === "win32" ? "\\\\\\\\.\\\\pipe\\\\supercov-leave" : "open.sock";
+        const socket = process.platform === "win32" ? "\\\\.\\pipe\\supercov-leave" : "open.sock";
         assert.deepEqual(run(`${asks} net.createServer().listen(${JSON.stringify(socket)}, () => console.log("listens")).unref(); await new Promise((done) => setTimeout(done, 50));`),
             byNode("listens\n"), asks);
         assert.ok(!existsSync(join(root, "open.sock")), asks);

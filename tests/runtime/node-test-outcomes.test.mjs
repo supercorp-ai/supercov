@@ -67,3 +67,19 @@ test("tests are recorded in the order they end, and before their process does", 
     test("first", () => {});
     test("does not end", async () => { await null; process.kill(process.pid, "SIGKILL"); });`), ["first"]);
 });
+
+// Node's `fs.appendFileSync` writes by whatever `fs.writeFileSync` is then: a
+// test whose stand-in for that was still there as it ended lost its record,
+// or failed for the call it had not made.
+test("a test that has a stand-in for each function of fs that writes is recorded, and sees no call of Supercov's", (t) => {
+  const url = JSON.stringify(new URL("../../runtime/javascript/nodeTest.mjs", import.meta.url).href);
+  const { records, stdout } = recordsOf(t, ["--input-type=module", "--test-reporter=tap", "--eval", `
+    import fs from "node:fs";
+    import { mock, test } from ${url};
+    const names = ["appendFileSync", "writeFileSync", "openSync", "writeSync", "closeSync", "mkdirSync"];
+    let stands;
+    test("stands in", () => { stands = names.map((name) => mock.method(fs, name, () => {})); });
+    test("counts", (t) => { t.diagnostic("calls " + stands.map(({ mock }) => mock.callCount()).join()); mock.restoreAll(); });`]);
+  assert.deepEqual(records.map(({ test }) => test), ["stands in", "counts"]);
+  assert.match(stdout, /# calls 0,0,0,0,0,0\n/);
+});

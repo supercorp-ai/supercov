@@ -175,7 +175,7 @@ function authoredPlace(name, line, column, callsOwn = false) {
         return undefined;
     const { sources, sourcesContent } = map.payload;
     const { originalSource } = entry;
-    const file = sourcePath(originalSource, name);
+    const file = held === undefined ? sourcePath(originalSource, name) : heldSource(held, originalSource, name);
     const text = sourcesContent?.[sources.indexOf(originalSource)];
     let at = entry.originalColumn;
     if (callsOwn) {
@@ -192,20 +192,46 @@ function sourcePath(source, name) {
     const { href } = new URL(source, name.startsWith("file:") ? name : pathToFileURL(name).href);
     return href.startsWith("file:") ? fileURLToPath(href) : href;
 }
+/** The same of a held file, asked for each of its places: most have one source. */
+function heldSource(held, source, name) {
+    const paths = held.sources ??= new Map();
+    if (!paths.has(source))
+        paths.set(source, sourcePath(source, name));
+    return paths.get(source);
+}
 const lineOf = (text, line) => text?.split(/\r?\n/, line)[line - 1];
+const OWN_DIRECTORY = __dirname + sep;
+let ownName;
 /** Whether a stack's name for a file is that of one of Supercov's. */
-const isOwn = (name) => typeof name === "string" && pathOf(name)?.startsWith(__dirname + sep) === true;
+function isOwn(name) {
+    if (typeof name !== "string")
+        return false;
+    // Most of them are of one script.
+    if (name === ownName)
+        return true;
+    if (pathOf(name)?.startsWith(OWN_DIRECTORY) !== true)
+        return false;
+    ownName = name;
+    return true;
+}
 
 /** A stack as Node writes it, with each frame of a held file where the author has it. */
 function stackOf(error, trace) {
+    const frames = [];
+    let above;
+    for (const site of trace) {
+        const name = site?.getFileName?.();
+        frames.push(authoredFrame(site, name, above));
+        above = name;
+    }
     // Node's own formatter makes each frame a string, as these are.
-    const stack = maps.nodeStack(error, trace.map(authoredFrame));
+    const stack = maps.nodeStack(error, frames);
     if (trace[0]?.getFileName?.() === LINKING)
         correctImport(error, stack);
     return stack;
 }
-function authoredFrame(site, index, trace) {
-    const name = site?.getFileName?.();
+/** A frame in the file `name`, under one in the file `above`. */
+function authoredFrame(site, name, above) {
     const origin = typeof name === "string" ? undefined : site?.getEvalOrigin?.();
     if (origin !== undefined)
         return authoredOrigin(String(site));
@@ -213,19 +239,23 @@ function authoredFrame(site, index, trace) {
     const [line, column] = file === undefined ? [] : [site.getLineNumber(), site.getColumnNumber()];
     if (!line || !column)
         return site;
-    const callsOwn = index > 0 && isOwn(trace[index - 1]?.getFileName?.());
-    const written = `${name}:${line}:${column}`;
-    // The stacks of a program name the same few places over and over.
-    const names = file.names ??= new Map();
-    const key = callsOwn ? `${written} calls` : written;
-    let place = names.get(key);
-    if (place === undefined)
-        names.set(key, place = authoredName(name, line, column, callsOwn) ?? "");
-    if (place === "")
+    const callsOwn = isOwn(above);
+    // The stacks of a program name the same few places over and over, each
+    // file by one name, but for one that is both imported and required.
+    if (file.seenAs !== name) {
+        file.seenAs = name;
+        file.seen = new Map();
+    }
+    const key = (line * 0x1000000 + column) * 2 + Number(callsOwn);
+    let seen = file.seen.get(key);
+    if (seen === undefined)
+        file.seen.set(key, seen = { written: `${name}:${line}:${column}`, authored: authoredName(name, line, column, callsOwn) });
+    const { written, authored } = seen;
+    if (authored === undefined)
         return site;
     const text = String(site);
     const at = text.lastIndexOf(written);
-    return at < 0 ? text : text.slice(0, at) + place + text.slice(at + written.length);
+    return at < 0 ? text : text.slice(0, at) + authored + text.slice(at + written.length);
 }
 /** A frame of code that was evaluated: `eval (eval at run (/app/a.js:3:5), <anonymous>:1:7)`. */
 function authoredOrigin(text) {
@@ -435,4 +465,4 @@ function encoded(column) {
     return text;
 }
 
-module.exports = { LineMap, assertionText, authoredPlace, correctFatal, giveNode, mappedCallSites, release, stackOf };
+module.exports = { __proto__: null, LineMap, assertionText, authoredPlace, correctFatal, giveNode, mappedCallSites, release, stackOf };

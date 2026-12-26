@@ -7409,10 +7409,9 @@ fn insert_runtime_bindings<'a>(
 /// a comparison, not a call (six, before the two were bound: each read them
 /// through the file, in every probe of every render of a page): in
 /// minimatch's backtracking matcher the call per statement was most of a
-/// tenfold slowdown, and its guard test failed. It checked `clock.fast` first,
-/// a load and a branch in every probe; the runtime instead keeps the epoch
-/// NaN, which nothing equals, wherever the clock is not fast (no async hook
-/// keeps it current), so the call decides there, as before.
+/// tenfold slowdown, and its guard test failed. It checks nothing else: where
+/// the runtime does not know whose the running code is (runtime.mjs, "The
+/// clock"), the epoch is NaN, which nothing equals, and the call decides.
 fn probe_v2_hit<'a>(
     ast: AstBuilder<'a>,
     hit: &str,

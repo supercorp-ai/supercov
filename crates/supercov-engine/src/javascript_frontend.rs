@@ -586,6 +586,12 @@ fn inline_instrumentation_map(
 /// V8 gives and takes back (`v8CoverageHook.cjs`): an object of functions by
 /// name, each what Node makes of a CommonJS file.
 const OWN_SCRIPT: &str = "own.cjs";
+/// The global names those files read most, which are parameters of the script:
+/// V8 looks a global name up anew wherever one is read, until the function
+/// that reads it has run some times, and most of theirs run a few times in a
+/// process.
+const OWN_SCRIPT_GLOBALS: &str = "Array, Boolean, Buffer, Error, JSON, Map, Math, Number, Object, \
+     Proxy, Reflect, Set, String, Symbol, WeakMap, globalThis, process";
 /// CommonJS files that are loaded some other way: by Node, by an instrumented
 /// file, by Jest in its own module system, on their own for V8's coverage, or
 /// as a program.
@@ -602,7 +608,7 @@ const NOT_IN_OWN_SCRIPT: &[&str] = &[
 fn own_script(collector_id: &str) -> String {
     // One build of Supercov has one such text: its own digest stands for it.
     format!(
-        "/*{} {collector_id}*/ ({{\n{}}})\n",
+        "/*{} {collector_id}*/ (({OWN_SCRIPT_GLOBALS}) => ({{\n{}}}))({OWN_SCRIPT_GLOBALS})\n",
         env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
         without_comments(&own_functions())
     )
@@ -619,8 +625,8 @@ fn own_functions() -> String {
             // `part` (processStart.cjs) makes of it, but for its collector,
             // which differs between runs of one text.
             let body = match text.rsplit_once("\nexport {") {
-                Some((body, exports)) => Cow::Owned(format!(
-                    "\"use strict\";{}\nmodule.exports = {{{exports}",
+                Some((body, _)) => Cow::Owned(format!(
+                    "\"use strict\";{}\nmodule.exports = directRuntimeApi;",
                     body.replacen(
                         &format!("\"{RUNTIME_INSTANCE_MARKER}\""),
                         "module.instance",

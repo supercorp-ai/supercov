@@ -9,20 +9,14 @@
 // computes no coverage.
 import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join, relative, resolve, sep } from "node:path";
+import { join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 // Supercov's own files as this process has them, past Node's loader.
 const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
-const { appendEvidenceRecord } = part("./atomic.cjs");
-const { inferTestProvenance, testTags } = part("./provenance.cjs");
-const { registrationOf, runnerExecutionScope, runnerTestId } = part("./runnerEvidence.cjs");
+const { runnerExecutionScope, runnerTestId, writeRunnerEvidence } = part("./runnerEvidence.cjs");
 const { strongJob } = part("./strongJob.cjs");
 
 const SETUP_HOOK = /^"(?:before|after) all" hook/;
-
-function localFile(path) {
-    return path ? relative(process.cwd(), path).split(sep).join("/") : undefined;
-}
 
 // The installed mocha package the entrypoint belongs to.
 function mochaRoot(entrypoint) {
@@ -61,12 +55,12 @@ export async function adaptMocha(entrypoint) {
     runtime.enableRuntimeSnapshotEvidence();
     // Read as each record is written: a resident Mocha (strongMochaHost.mjs)
     // writes each job's into the job's own directory.
-    const write = (payload) => appendEvidenceRecord(resolve(process.cwd(), process.env.SUPERCOV_EVIDENCE_DIR ?? evidenceDirectory), "mocha", payload);
+    const directory = () => process.env.SUPERCOV_EVIDENCE_DIR ?? evidenceDirectory;
     // A --parallel parent overrides run() and never reaches this: its workers
     // run the tests, each with a Runner of its own.
     Runner.prototype.run = function supercovMochaRun(...args) {
         const job = strongJob();
-        observe(this, runtime, write);
+        observe(this, runtime, directory);
         if (job) {
             keepJobTests(this.suite, job);
             // A failure settles the job's mutant: the rest need not run.
@@ -183,7 +177,7 @@ function asWritten() {
     };
 }
 
-function observe(runner, runtime, write) {
+function observe(runner, runtime, directory) {
     // Tests that share a file and a full title are told apart by the order in
     // which their first attempts ran; a retry keeps its test's identity.
     const firstAttempts = new Map();
@@ -215,31 +209,10 @@ function observe(runner, runtime, write) {
         identities.set(test, value);
         return value;
     }
+    // `durationMs` is how long the test took: a strong pass runs a mutant's
+    // cheapest test files first, and gives each its limit.
     function record(id, status, scope, snapshot, durationMs) {
-        const testFile = localFile(id.file);
-        write({
-            registration: registrationOf(id),
-            ...(scope ? { scope: { ...scope } } : {}),
-            test: id.name,
-            ...(testFile ? { testFile } : {}),
-            title: id.name.split(" > ").at(-1) ?? id.name,
-            retry: id.retry ?? 0,
-            status,
-            // How long the test took: a strong pass runs a mutant's cheapest
-            // test files first, and gives each its limit.
-            ...(typeof durationMs === "number" ? { durationMs: Math.round(durationMs) } : {}),
-            ...(id.role ? { role: id.role } : {}),
-            provenance: inferTestProvenance({
-                runner: "mocha",
-                file: testFile,
-                explicitKind: process.env.SUPERCOV_TEST_KIND,
-                tags: id.role ? [] : testTags(undefined, [id.name]),
-            }),
-            ...(scope ? { phases: runtime.takeNodeAssertionPhases(scope) } : {}),
-            runtime: snapshot ? [snapshot] : [],
-            browser: [],
-            server: [],
-        });
+        writeRunnerEvidence(id, status, scope, directory(), scope && runtime.takeNodeAssertionPhases(scope), [], false, durationMs, snapshot && [snapshot]);
     }
     // What ran since the last test or setup ended, outside any test.
     function flushSetup(name) {
@@ -248,7 +221,7 @@ function observe(runner, runtime, write) {
         if (!snapshot.log.ids.length)
             return;
         setups += 1;
-        const id = { runner: "mocha", name, role: "setup", registrationOrdinal: setups };
+        const id = { runner: "mocha", name: name(), role: "setup", registrationOrdinal: setups };
         record(id, "passed", runnerExecutionScope(id), snapshot);
     }
     function flushActive() {
@@ -260,10 +233,13 @@ function observe(runner, runtime, write) {
         runtime.resetCoverage();
         runtime.activateCoverageScope();
     }
-    runner.on("start", () => flushSetup("module setup"));
+    runner.on("start", () => flushSetup(() => "module setup"));
     runner.on("test", (test) => {
-        flushActive();
-        flushSetup(`${test.parent?.fullTitle() || "root suite"} > hooks`);
+        // A test is active until the next begins: its hooks after each are its own.
+        if (active)
+            flushActive();
+        else
+            flushSetup(() => `${test.parent?.fullTitle() || "root suite"} > hooks`);
         const id = identity(test);
         const scope = runnerExecutionScope(id);
         active = { test, id, scope, status: "unknown" };
@@ -299,6 +275,6 @@ function observe(runner, runtime, write) {
     runner.on("suite end", flushActive);
     runner.on("end", () => {
         flushActive();
-        flushSetup("hooks");
+        flushSetup(() => "hooks");
     });
 }

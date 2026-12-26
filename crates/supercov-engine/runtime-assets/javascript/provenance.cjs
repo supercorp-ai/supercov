@@ -47,7 +47,7 @@ function classifiedKind(value) {
 function directoryKind(file) {
     if (!file)
         return undefined;
-    const segments = file.split(/[/\\]/).slice(0, -1);
+    const segments = file.replaceAll("\\", "/").split("/").slice(0, -1);
     for (let index = segments.length - 1; index >= 0; index -= 1) {
         const kind = segmentKind(segments[index]);
         if (kind)
@@ -58,7 +58,7 @@ function directoryKind(file) {
 function basenameKind(file) {
     if (!file)
         return undefined;
-    return segmentKind(file.split(/[/\\]/).pop());
+    return segmentKind(file.replaceAll("\\", "/").split("/").pop());
 }
 // A tag naming a test level says what the test is, as an explicit kind does.
 const KIND_TAGS = new Set(["unit", "component", "integration", "e2e"]);

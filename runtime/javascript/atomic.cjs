@@ -1,7 +1,7 @@
 "use strict";
 const { Buffer } = require("node:buffer");
 const { dirname, resolve } = require("node:path");
-const { appendJsonLineSync, fileMode, files, instanceToken, makeDirectory, openToAll, ownCrypto, sharesFiles } = require("./processStart.cjs");
+const { FILE_MODE, SHARES_FILES, SYNCS_EACH_TEST, appendJsonLineSync, files, instanceToken, makeDirectory, openToAll, ownCrypto } = require("./processStart.cjs");
 const { appendFileSync, closeSync, existsSync, fsyncSync, openSync, renameSync, rmSync, statSync, writeFileSync } = files;
 
 const { random } = Math;
@@ -90,7 +90,7 @@ function atomicWriteFileSync(path, data, options) {
     const temporary = `${path}.${process.pid}.${uniqueName()}.tmp`;
     let descriptor;
     try {
-        descriptor = openSync(temporary, "wx", fileMode());
+        descriptor = openSync(temporary, "wx", FILE_MODE);
         openToAll(temporary);
         writeFileSync(descriptor, data, options);
         fsyncSync(descriptor);
@@ -116,7 +116,7 @@ function writeFileWhole(path, data) {
     makeDirectory(dirname(path));
     const partial = `${path}.${process.pid}.${uniqueName()}.tmp`;
     try {
-        writeFileSync(partial, data, { mode: fileMode() });
+        writeFileSync(partial, data, { mode: FILE_MODE });
         openToAll(partial);
         renameSync(partial, path);
     }
@@ -128,7 +128,7 @@ function writeFileWhole(path, data) {
 function appendJsonLineDurableSync(path, data) {
     makeDirectory(dirname(path));
     const existed = existsSync(path);
-    const descriptor = openSync(path, "a", fileMode());
+    const descriptor = openSync(path, "a", FILE_MODE);
     try {
         writeFileSync(descriptor, data.endsWith("\n") ? data : `${data}\n`);
         fsyncSync(descriptor);
@@ -165,7 +165,7 @@ function journalOf(directory, prefix) {
     const journalKey = `${directory}\0${prefix}`;
     let journal = journals.get(journalKey);
     const met = journal !== undefined;
-    if (journal && !sharesFiles()) {
+    if (journal && !SHARES_FILES) {
         let size = -1;
         try {
             size = statSync(journal.path).size;
@@ -177,8 +177,7 @@ function journalOf(directory, prefix) {
             journal = undefined;
     }
     if (!journal) {
-        const writer = (process.env.SUPERCOV_EXECUTION_LOG_SHARD ?? `pid-${process.pid}`)
-            .replace(/[^A-Za-z0-9_-]/g, "_");
+        const writer = process.env.SUPERCOV_EXECUTION_LOG_SHARD?.replace(/[^A-Za-z0-9_-]/g, "_") ?? `pid-${process.pid}`;
         journal = { path: resolve(directory, `${prefix}-${writer}-${uniqueName(met)}.mcdc.jsonl`), size: 0 };
         journals.set(journalKey, journal);
     }
@@ -186,11 +185,13 @@ function journalOf(directory, prefix) {
 }
 function appendTo(journal, lines) {
     // A journal just looked at is there, and so is its directory.
-    const append = process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1"
+    const append = SYNCS_EACH_TEST
         ? appendJsonLineDurableSync
-        : journal.size > 0 && !sharesFiles() ? appendFileSync : appendJsonLineSync;
+        : journal.size > 0 && !SHARES_FILES ? appendFileSync : appendJsonLineSync;
     append(journal.path, lines);
-    journal.size += Buffer.byteLength(lines);
+    // Told apart by it from one that a clone of this process adds to as well.
+    if (!SHARES_FILES)
+        journal.size += Buffer.byteLength(lines);
 }
 function appendEvidenceRecord(directory, prefix, payload) {
     const journal = journalOf(directory, prefix);
@@ -207,7 +208,7 @@ function appendEvidenceRecord(directory, prefix, payload) {
         const [before, after] = JSON.stringify(payload).split(numbers);
         log.ids = ids;
         makeDirectory(directory);
-        const descriptor = openSync(journal.path, "a", fileMode());
+        const descriptor = openSync(journal.path, "a", FILE_MODE);
         const write = text => {
             writeFileSync(descriptor, text);
             journal.size += Buffer.byteLength(text);
@@ -235,6 +236,7 @@ function appendEvidenceRecords(directory, prefix, payloads) {
 }
 
 module.exports = {
+    __proto__: null,
     appendEvidenceRecord,
     appendEvidenceRecords,
     appendJsonLineDurableSync,

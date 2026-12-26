@@ -3,7 +3,7 @@ const { findSourceMap } = require("node:module");
 const { dirname, isAbsolute, resolve, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const { appendEvidenceRecord, atomicWriteFileSync, sha256Hex } = require("./atomic.cjs");
-const { callSites, files, heldFile, isMeasured, localFile, maps, part, pathOf, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
+const { SYNCS_EACH_TEST, callSites, files, heldFile, isMeasured, localFile, maps, part, pathOf, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
 const { inferTestProvenance, testTags } = require("./provenance.cjs");
 const { closeSync, fsyncSync, openSync, readFileSync } = files;
 const [major, minor] = process.versions.node.split(".").map(Number);
@@ -27,8 +27,11 @@ function recordedFile(runner, file, kind) {
         };
     return lastRecorded;
 }
+const IN_FILE_NAMES = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-";
 function inFileName(file) {
-    const name = file.replace(/[^\w.-]/g, (unit) => `%${unit.charCodeAt(0).toString(16)}`);
+    let name = "";
+    for (let at = 0; at < file.length; at += 1)
+        name += IN_FILE_NAMES.includes(file[at]) ? file[at] : `%${file.charCodeAt(at).toString(16)}`;
     return name.length <= 120 ? name : `${name.slice(0, 120)}-${shortHash(file)}`;
 }
 // FNV-1a: a few digits that are the same for a text in every run.
@@ -156,12 +159,14 @@ function framesAbove(boundary, limit) {
 // Whether the author's column is the copy's too. What Supercov adds to a line
 // of a test file before a place in it has one of Supercov's names or closes a
 // wrapper; of a measured file only the map knows what is where.
+const ADDED = ["__", "/*", ")", "]", "}"];
 function asAuthored(file, site) {
     const at = site.getPosition();
     const start = at - site.getColumnNumber() + 1;
     if (isMeasured(file) || (start > 0 && file.code[start - 1] !== "\n"))
         return false;
-    return !/[)\]}]|__|\/\*/.test(file.code.slice(start, at));
+    const before = file.code.slice(start, at);
+    return !ADDED.some((added) => before.includes(added));
 }
 /** Where the author has the call a frame is at, as a stack names it; undefined for a frame in no file. */
 function placeOf(site) {
@@ -216,7 +221,7 @@ function projectFile(file) {
     catch {
         return false;
     }
-    return !/[\\/]node_modules[\\/]/.test(path) && !path.startsWith(OWN_DIRECTORY);
+    return !(path.includes("node_modules") && /[\\/]node_modules[\\/]/.test(path)) && !path.startsWith(OWN_DIRECTORY);
 }
 // The project's file a frame is in: undefined for one of a package's, of
 // Supercov's or in no file.
@@ -329,8 +334,10 @@ function syncAttemptJournal(scope) {
     }
 }
 // `server` is the log of what the test reached in this process
-// (flushBufferedServerEvidence). What its journal has, the report joins.
-function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride, phases = [], server = [], snapshot = false, durationMs = undefined) {
+// (flushBufferedServerEvidence). What its journal has, the report joins. Where
+// a process runs one test at a time, `runtime` is what ran since the one before
+// (runtimeSnapshot). A test that was never begun has no scope.
+function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride, phases = [], server = [], snapshot = false, durationMs = undefined, runtime = []) {
     const given = evidenceDirectoryOverride ?? process.env["SUPERCOV_EVIDENCE_DIR"];
     if (!given)
         return;
@@ -338,10 +345,10 @@ function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride,
     const testFile = localFile(identity.file);
     const kind = process.env["SUPERCOV_TEST_KIND"];
     const recorded = recordedFile(identity.runner, testFile, kind);
-    const tags = identity.role ? [] : testTags(identity.tags, [identity.name]);
+    const tags = identity.role || (identity.tags === undefined && !identity.name.includes("@")) ? [] : testTags(identity.tags, [identity.name]);
     const payload = {
         ...(identity.testId ? { testId: identity.testId } : { registration: registrationOf(identity) }),
-        scope: { ...scope },
+        ...(scope ? { scope: { ...scope } } : {}),
         test: identity.name,
         ...(testFile ? { testFile } : {}),
         title: identity.name.split(" > ").at(-1) ?? identity.name,
@@ -353,11 +360,11 @@ function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride,
             ? recorded.provenance
             : inferTestProvenance({ runner: identity.runner, file: testFile, explicitKind: kind, tags }),
         ...(phases.length > 0 ? { phases } : {}),
-        runtime: [],
+        runtime,
         browser: [],
         server,
     };
-    if (process.env.SUPERCOV_DURABLE_EVIDENCE_EACH_TEST === "1")
+    if (SYNCS_EACH_TEST && scope)
         syncAttemptJournal(scope);
     if (snapshot) {
         atomicWriteFileSync(resolve(evidenceDirectory, `attempt-${scope.attemptId}`, "mcdc.json"), JSON.stringify(payload));
@@ -442,6 +449,7 @@ function stackAsWritten(stack, whereItRan = false) {
 }
 
 module.exports = {
+    __proto__: null,
     framesAbove,
     placeOf,
     recordedTestId,

@@ -4,7 +4,7 @@
 const Module = require("node:module");
 const { resolve } = require("node:path");
 const vm = require("node:vm");
-const { fileMode, files, makeDirectory, own, ownCrypto, part } = require("./processStart.cjs");
+const { FILE_MODE, files, makeDirectory, own, ownCrypto, part } = require("./processStart.cjs");
 const { existsSync, readFileSync, renameSync, writeFileSync } = files;
 
 // Compiled code for instrumented modules, kept for the rest of the run.
@@ -81,7 +81,7 @@ function installCompileCache(directory, strong = false) {
  * is written with them.
  */
 function saveCompileCache() {
-    own?.keep();
+    own?.keep?.();
     const state = vm.runInThisContext[STATE];
     if (!state || state.unsaved.length === 0)
         return;
@@ -90,7 +90,7 @@ function saveCompileCache() {
         makeDirectory(state.directory);
         for (const [file, script] of scripts) {
             const partial = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}`;
-            writeFileSync(partial, script.createCachedData(), { mode: fileMode() });
+            writeFileSync(partial, script.createCachedData(), { mode: FILE_MODE });
             renameSync(partial, file);
         }
     }

@@ -7,9 +7,11 @@ const { AsyncLocalStorage } = require("node:async_hooks");
 const native = require("node:test");
 const { pathToFileURL } = require("node:url");
 const vm = require("node:vm");
-const { beginBufferedServerEvidence, coverageCarrier, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier, withStackRoom, } = require("./runtime.mjs");
+const { beginBufferedServerEvidence, coverageCarrier, flushBufferedServerEvidence, followNodeTests, takeNodeAssertionPhases, withCoverageCarrier, withStackRoom, } = require("./runtime.mjs");
 const { registeredAs, registrationLocation, runnerExecutionScope, stackAsWritten, writeRunnerEvidence, } = require("./runnerEvidence.cjs");
 const { strongJob } = require("./strongJob.cjs");
+
+followNodeTests();
 
 // Milliseconds, by a clock taken before a test can replace it. Reading the
 // global `performance` would load all of `node:perf_hooks` in every process.

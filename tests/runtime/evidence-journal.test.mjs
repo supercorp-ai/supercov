@@ -358,6 +358,7 @@ test("a module's probes are numbers of the process", async t => {
   assert.deepEqual(other.events.map(({ id, phaseId }) => [id, phaseId]), [[`~p${two}.0`, 'phase']]);
 });
 
+// What a test records in a row, in one context, is of the time it began at.
 test('a probe two tests take turns in is once in each, at its first time', async t => {
   const [a, b] = await recorded(t, 'turns', (runtime, within, how) => {
     const file = runtime.registerProbeV2({ key: `turns-${how}`, points: 3, pointAliases: [], decisionWidths: [1] });
@@ -379,8 +380,8 @@ test('a probe two tests take turns in is once in each, at its first time', async
     assert.deepEqual(events.map(({ type, id }) => `${type} ${id}`), ['hit ~pturns-result.0', 'hit ~pturns-result.1', 'decision ~dturns-result.0', 'hit ~pturns-result.2'].slice(0, flushed.log.ids.length));
     assert.ok(events.every((event) => event.phaseId === phase));
   }
-  assert.deepEqual(a.events.map(({ timestampMs }) => timestampMs), [100, 101, 102, 106]);
-  assert.deepEqual(b.events.map(({ timestampMs }) => timestampMs), [103, 104, 105]);
+  assert.deepEqual(a.events.map(({ timestampMs }) => timestampMs), [100, 100, 100, 102]);
+  assert.deepEqual(b.events.map(({ timestampMs }) => timestampMs), [101, 101, 101]);
 });
 
 test('a module evaluated again has the numbers it had, and its probes are recorded once', async t => {
@@ -437,8 +438,105 @@ test('a probe recorded again once the epochs start over is still once in its tes
   });
   assert.deepEqual(flushed.log.modules.map(([key]) => key), ['over-result']);
   assert.deepEqual(events.map(({ id, timestampMs }) => [id, timestampMs]), [
-    ['~pover-result.0', 100], ['~dover-result.0', 101], ['~pover-result.1', 102], ['named-result.', 103], ['wide-result.', 104], ['compared-result.', 105],
+    ['~pover-result.0', 100], ['~dover-result.0', 100], ['~pover-result.1', 100], ['named-result.', 101], ['wide-result.', 102], ['compared-result.', 103],
   ]);
+});
+
+// A test's records in a row take a short way (openLog). The same work is done
+// here a second time with that way shut, and has to say the same but for when:
+// the last phase that had started by then is the same.
+test('what a test records in a row is what each record alone would be', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-lanes-'));
+  const env = process.env;
+  const now = Date.now;
+  process.env = { ...env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' };
+  t.after(() => {
+    Date.now = now;
+    process.env = env;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const runtime = await import('../../runtime/javascript/runtime.mjs');
+  const { runnerExecutionScope } = await import('../../runtime/javascript/runnerEvidence.cjs');
+  const [{ open }] = globalThis.__SUPERCOV_MCDC_STATES__.values();
+  let ways = 0;
+  const work = (name, seed, shut) => {
+    const scopes = ['a', 'b'].map((test) => runnerExecutionScope({ runner: 'node:test', name: `${name} ${test}` }));
+    for (const scope of scopes) runtime.beginBufferedServerEvidence(scope);
+    const random = (below) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return Math.floor(seed / 65536) % below;
+    };
+    const files = ['one', 'two'].map((key) => runtime.registerProbeV2({
+      key: `lanes-${key}`, points: 400, pointAliases: [3, 1, 7, 1], decisionWidths: [1, 2, 6, 7], decisionAliases: [1, 0], selectionPoints: [5, 1],
+    }));
+    let time = 1000;
+    // The clock moves on by itself, and often stands still.
+    Date.now = () => time;
+    const step = (scope, depth) => {
+      for (let steps = 1 + random(20); steps > 0; steps--) {
+        if (random(4) === 0) time += 1;
+        const file = files[random(2)];
+        if (open.lane === open.lane) ways += 1;
+        switch (random(depth > 2 ? 7 : 10)) {
+          // A place the module does not have, a vector its decision cannot
+          // have and what is no number are no record.
+          case 0: file.end(random(4), [-1, 1.5, 3 ** 8, Number.NaN][random(4)], 1); break;
+          case 1: file.hit(400 + random(3)); break;
+          case 2: file.hit(random(12)); break;
+          case 3: case 4: file.hit(random(400)); break;
+          case 5: { const decision = random(4); file.end(decision, random(3 ** [1, 2, 6, 7][decision]), random(2)); break; }
+          case 6: runtime.coverageHit(`lanes-named-${random(5)}`); break;
+          case 7: runtime.withNodeAssertionPhase('assert.ok', `t.js:${random(9)}:1`, () => step(scope, depth + 1)); break;
+          // One that opens beside the code that goes on.
+          case 8: runtime.openNodeAssertionPhase('assert.ok', `t.js:${random(9)}:2`).close(); break;
+          default: { const other = scopes[random(2)]; runtime.withCoverageCarrier({ version: 1, scope: other, phaseId: [undefined, 'p'][random(2)] }, () => step(other, depth + 1)); }
+        }
+      }
+    };
+    if (shut) Object.defineProperty(open, 'lane', { configurable: true, get: () => Number.NaN, set() {} });
+    try {
+      for (let turns = 0; turns < 6; turns++)
+        for (const scope of scopes) runtime.withCoverageCarrier({ version: 1, scope }, () => step(scope, 0));
+    } finally {
+      if (shut) Object.defineProperty(open, 'lane', { configurable: true, enumerable: true, writable: true, value: Number.NaN });
+      Date.now = now;
+    }
+    return scopes.map((scope) => {
+      const phases = runtime.takeNodeAssertionPhases(scope);
+      const flushed = runtime.flushBufferedServerEvidence(scope, true);
+      const numbered = (id) => id.replace(scope.attemptId, '');
+      return {
+        phases: phases.map((phase) => ({ ...phase, id: numbered(phase.id) })),
+        events: (flushed ? attemptEvents(flushed, scope) : []).map(({ scope: _scope, phaseId, ...event }) => ({ ...event, ...(phaseId && { phaseId: numbered(phaseId) }) })),
+        ids: flushed?.log.ids,
+      };
+    });
+  };
+  for (let seed = 1; seed <= 200; seed++) {
+    const [short, long] = [false, true].map((shut) => work(`walk ${seed} ${shut}`, seed, shut));
+    for (const test of [0, 1]) {
+      assert.deepEqual(short[test].ids, long[test].ids);
+      assert.deepEqual(short[test].phases, long[test].phases);
+      const { phases } = long[test];
+      // As the report reads it (coverage_report.rs, phase_at), of the phases
+      // that had started when the record was made: one that starts in the same
+      // millisecond after it is not its own.
+      const phaseAt = (at) => {
+        const started = phases.filter(({ startedAtMs }) => startedAtMs <= at);
+        const [before, last] = [started.at(-2), started.at(-1)];
+        return last && last.startedAtMs === at && before?.endedAtMs === at && before.startedAtMs < at ? before.id : last?.id;
+      };
+      const starts = new Set(phases.map(({ startedAtMs }) => startedAtMs));
+      short[test].events.forEach(({ timestampMs, ...event }, index) => {
+        const { timestampMs: alone, ...same } = long[test].events[index];
+        assert.deepEqual(event, same);
+        assert.ok(timestampMs <= alone);
+        if (event.phaseId === undefined && !starts.has(alone)) assert.equal(phaseAt(timestampMs), phaseAt(alone), `seed ${seed}, record ${index}`);
+      });
+    }
+  }
+  // The short way was there to be taken.
+  assert.ok(ways > 1000, String(ways));
 });
 
 test('whichever test is active, a line is of the test whose code reached it', async t => {

@@ -1,0 +1,1 @@
+- **JavaScript: a process of `node --test` costs less to measure, and so does a test under Mocha.** A test process leaves as soon as what it recorded is written, runs a measured file without reading the source map after it, and has an async hook only where its program can switch contexts by itself.
