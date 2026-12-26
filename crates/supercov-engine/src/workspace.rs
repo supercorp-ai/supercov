@@ -696,10 +696,24 @@ fn linked_directory(source: &Path, destination: &Path) -> bool {
     clone_directory(source, destination) || hard_link_tree(source, destination)
 }
 
-/// Linux has no directory reflink, so a tree is only ever hard-linked.
-#[cfg(all(unix, not(target_os = "macos")))]
+/// Elsewhere no file system in common use clones a directory, so a tree is
+/// only ever hard-linked.
+#[cfg(not(target_os = "macos"))]
 fn linked_directory(source: &Path, destination: &Path) -> bool {
     hard_link_tree(source, destination)
+}
+
+/// Makes at `to` the link there is at `from`, in another tree.
+#[cfg(unix)]
+fn same_link(from: &Path, to: &Path) -> io::Result<()> {
+    fs::symlink(fs::read_link(from)?, to)
+}
+
+/// Windows names a directory's place in a link to it, and it is in another
+/// place in another tree.
+#[cfg(windows)]
+fn same_link(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Materialise `source` at `destination` without copying bytes: real
@@ -713,7 +727,6 @@ fn linked_directory(source: &Path, destination: &Path) -> bool {
 /// could not be linked (another volume, protected files, an entry that is
 /// neither file, directory nor symlink) and the caller falls back to entry
 /// links after the partial destination is removed.
-#[cfg(unix)]
 fn hard_link_tree(source: &Path, destination: &Path) -> bool {
     fn link(source: &Path, destination: &Path) -> io::Result<()> {
         // fault-site: workspace.link.create-dir
@@ -727,7 +740,7 @@ fn hard_link_tree(source: &Path, destination: &Path) -> bool {
             if file_type.is_dir() {
                 link(&from, &to)?;
             } else if file_type.is_symlink() {
-                fs::symlink(fs::read_link(&from)?, &to)?;
+                same_link(&from, &to)?;
             } else if file_type.is_file() {
                 fs::hard_link(&from, &to)?;
             } else {
@@ -764,6 +777,9 @@ struct CopyRoots<'a> {
 /// What a language's copy has otherwise than another's.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Asked<'a> {
+    /// Directories of dependencies, by their paths in the project: linked
+    /// where the file system can, and copied like the rest where it cannot.
+    pub(crate) linked: &'a [String],
     /// Of [`ROOT_EXCLUSIONS`], the directories the copy has all the same.
     pub(crate) kept: &'a [&'a str],
 }
@@ -890,16 +906,23 @@ impl Walk<'_> {
                 continue;
             }
             let to = destination.join(name);
-            let kind = fs::file_type(&entry).map_err(|error| io_error(&from, error))?;
-            if kind.is_symlink() {
-                self.link(&from, &to)?;
-                continue;
-            }
             let path = if root_level {
                 name.to_owned()
             } else {
                 format!("{local}/{name}")
             };
+            if self.roots.asked.linked.contains(&path) {
+                // One that is a link itself is a directory in the copy.
+                if !linked_directory(&from, &to) {
+                    self.directory(&from, &to, &path)?;
+                }
+                continue;
+            }
+            let kind = fs::file_type(&entry).map_err(|error| io_error(&from, error))?;
+            if kind.is_symlink() {
+                self.link(&from, &to)?;
+                continue;
+            }
             if self.roots.left.contains(&path) {
                 // One that has gone since it was listed is not there.
                 let metadata = fs::symlink_metadata(&from).ok();
@@ -1648,6 +1671,20 @@ fn prepare_cached_workspace_with_operations<Operations: WorkspaceOperations>(
         .map(|(workspace, _)| workspace)
 }
 
+/// [`prepare_cached_workspace`] with what a language's copy has otherwise.
+pub(crate) fn prepare_workspace_as_asked(
+    root: &Path,
+    lock: &ProjectLock,
+    asked: Asked<'_>,
+) -> Result<PathBuf, WorkspaceError> {
+    let mut operations = SystemWorkspaceOperations;
+    let left = BTreeSet::new();
+    swap_in_copy(root, lock, &[], &left, asked, None, &mut operations)?
+        .without_the_last(root)
+        .map(|(workspace, _)| workspace)
+        .inspect(|workspace| let_copy_be_scanned(workspace))
+}
+
 /// [`prepare_cached_workspace`], leaving the copy it replaces to the caller,
 /// who reads it and removes it.
 pub(crate) fn replace_cached_workspace(
@@ -1899,6 +1936,13 @@ fn walk_output_files(
         .map_err(|error| io_error(directory, error))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| io_error(directory, error))?;
+    // What Composer installs is a dependency as much as what npm does.
+    let loads = listed
+        .iter()
+        .any(|entry| entry.file_name() == "autoload.php");
+    if loads && crate::php_project::installed_by_composer(directory) {
+        return Ok(());
+    }
     // By name, so a walk meets what it cannot read in the same order on
     // every platform.
     listed.sort_by_key(fs::DirEntry::file_name);
@@ -2143,12 +2187,13 @@ const NAMED_FILE_LIMIT: u64 = 16 << 20;
 
 /// The spellings of the copy's directory a file can hold, each with the
 /// project's directory spelled the same way: as the path is, as JSON writes
-/// a Windows path (`C:\\project`), and as a URL writes one (`C:/project`).
+/// a Windows path (`C:\\project`), as a URL writes one (`C:/project`), and
+/// as PHP writes any path in JSON (`\/home\/project`).
 fn copy_and_project(root: &Path, workspace: &Path) -> Vec<(String, String)> {
     let mut places = Vec::new();
     let mut add = |copy: &Path, project: &Path| {
         let (copy, project) = (copy.to_string_lossy(), project.to_string_lossy());
-        for (from, to) in [("\\", "\\"), ("\\", "\\\\"), ("\\", "/")] {
+        for (from, to) in [("\\", "\\"), ("\\", "\\\\"), ("\\", "/"), ("/", "\\/")] {
             let pair = (copy.replace(from, to), project.replace(from, to));
             if !pair.0.is_empty() && pair.0 != pair.1 && !places.contains(&pair) {
                 places.push(pair);
@@ -2162,6 +2207,14 @@ fn copy_and_project(root: &Path, workspace: &Path) -> Vec<(String, String)> {
     ) {
         add(&copy, &project);
     }
+    // A name made of a path can leave out what it begins with: PHP-Parser
+    // calls its data sets `home/me/project/test/…`.
+    let bare = |path: &str| path.strip_prefix('/').map(str::to_owned);
+    let without = places
+        .iter()
+        .filter_map(|(copy, project)| bare(copy).zip(bare(project)))
+        .collect::<Vec<_>>();
+    places.extend(without);
     // The longest first, so one spelling inside another is not cut short.
     places.sort_by_key(|(copy, _)| std::cmp::Reverse(copy.len()));
     places
@@ -2229,33 +2282,46 @@ pub fn console_names(root: &Path, workspace: &Path) -> crate::process_supervisio
 /// `text` with each spelling of the copy's directory replaced by the
 /// project's, when it holds one.
 pub(crate) fn project_named(text: &str, places: &[(String, String)]) -> Option<String> {
+    let next = |copy: &str, from: usize| Some(from + text[from..].find(copy)?);
+    // Where each spelling comes next. It is looked for again only when the
+    // text was read past that: a report names a file for each of thousands of
+    // tests, and a spelling it never uses is a search through all of it.
+    let mut found = places
+        .iter()
+        .map(|(copy, _)| next(copy, 0))
+        .collect::<Vec<_>>();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    let mut read = 0;
     // The next place the copy is named, the longest spelling where two start
     // together (`places` is sorted so).
-    while let Some((at, copy, project)) = places
+    while let Some((at, place)) = found
         .iter()
-        .filter_map(|(copy, project)| Some((rest.find(copy.as_str())?, copy, project)))
-        .min_by_key(|(at, _, _)| *at)
+        .enumerate()
+        .filter_map(|(place, at)| Some(((*at)?, place)))
+        .min()
     {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + copy.len()..];
+        let (copy, project) = &places[place];
+        out.push_str(&text[read..at]);
         // The directory itself, not a neighbour whose name begins with it
         // (`app` beside `app-old`).
-        let continues = after
+        read = at + copy.len();
+        let continues = text[read..]
             .chars()
             .next()
             .is_some_and(|next| next.is_alphanumeric() || matches!(next, '-' | '_'));
         if continues {
-            let first = rest[at..].chars().next().expect("a match is not empty");
+            let first = text[at..].chars().next().expect("a match is not empty");
             out.push(first);
-            rest = &rest[at + first.len_utf8()..];
+            read = at + first.len_utf8();
         } else {
             out.push_str(project);
-            rest = after;
         }
+        let passed = found.iter_mut().zip(places);
+        passed
+            .filter(|(at, _)| at.is_some_and(|at| at < read))
+            .for_each(|(at, (copy, _))| *at = next(copy, read));
     }
-    out.push_str(rest);
+    out.push_str(&text[read..]);
     (out != text).then_some(out)
 }
 
@@ -2287,15 +2353,41 @@ pub fn sync_command_outputs(
 /// unless asked, and what it is asked to build holds the runtime's package.
 /// Maven and Gradle compile into the tree, `target/` and `build/`, and what
 /// they compile there is the copy's: only the reports they write beside it
-/// are the command's own. Cargo builds outside the copy. .NET builds into the
-/// tree too, and what it builds holds the runtime's library.
+/// are the command's own. Cargo builds outside the copy. PHP compiles
+/// nothing into the tree, but a tool may pack the sources there are. .NET
+/// builds into the tree too, and what it builds holds the runtime's library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandOutputs {
     CSharp,
     JavaScript,
     Go,
     Jvm,
+    Php,
     Rust,
+}
+
+/// Whether a file a PHP command wrote is of the copy: made from sources with
+/// probes in them, or naming the copy where the project's name cannot stand
+/// instead. That is code a framework compiled for the place it is in, a
+/// template or a container, and what `serialize()` wrote, which has the
+/// length of a string before it.
+fn of_the_php_copy(path: &Path, places: &[(String, String)]) -> Result<bool, WorkspaceError> {
+    // fault-site: workspace.of-the-php-copy
+    let bytes = fs::read(path).map_err(|error| io_error(path, error))?;
+    let holds = |text: &str| memchr::memmem::find(&bytes, text.as_bytes()).is_some();
+    let code = path.extension().is_some_and(|extension| extension == "php");
+    let named = places.iter().any(|(copy, _)| holds(copy));
+    Ok(holds("PHPUnit_Supercov") || named && (code || serialized(&bytes)))
+}
+
+/// Whether a string of `serialize()`'s is in `bytes`: `s:3:"php";`.
+fn serialized(bytes: &[u8]) -> bool {
+    memchr::memmem::find_iter(bytes, "s:").any(|at| {
+        let length = &bytes[at + 2..];
+        let digits = length.iter().take_while(|byte| byte.is_ascii_digit());
+        let digits = digits.count();
+        digits > 0 && length[digits..].starts_with(b":\"")
+    })
 }
 
 /// A Go binary built in the copy: it links the runtime, whose package path
@@ -2489,6 +2581,11 @@ pub fn sync_outputs_of(
                 }
                 CommandOutputs::Jvm => {
                     if jvm_build_state(workspace, relative, &mut gradle_projects) {
+                        built.insert(relative.clone());
+                    }
+                }
+                CommandOutputs::Php => {
+                    if of_the_php_copy(&workspace.join(relative), &places)? {
                         built.insert(relative.clone());
                     }
                 }
@@ -4734,6 +4831,149 @@ mod tests {
         );
     }
 
+    /// What a PHP command wrote flows back, but for what is of the copy: a
+    /// package of its sources, and what names it where the project's name
+    /// cannot stand instead.
+    #[test]
+    fn what_a_php_command_writes_flows_back_and_what_is_of_the_copy_stays() {
+        let (root, workspace) = writeback_fixture("php");
+        let baseline = workspace_output_baseline(&workspace).unwrap();
+        let copy = workspace.display().to_string();
+        let json = |path: &str| path.replace('\\', "\\\\").replace('/', "\\/");
+        let written = [
+            (
+                "app.phar",
+                "<?php \\PHPUnit_Supercov::$h[1]=1;".to_owned(),
+                false,
+            ),
+            (
+                "cache/container.php",
+                format!("<?php return '{copy}/src';"),
+                false,
+            ),
+            ("cache/state.php", "<?php return 1;".to_owned(), true),
+            (
+                "cache/data.ser",
+                format!("a:1:{{i:0;s:{}:\"{copy}\";}}", copy.len()),
+                false,
+            ),
+            ("cache/plain.ser", "a:1:{i:0;s:1:\"a\";}".to_owned(), true),
+            (
+                "junit.xml",
+                format!("<file name=\"{copy}/tests/A.php\"/>"),
+                true,
+            ),
+            ("log.txt", format!("args: {copy} s:x s:3 s:4;"), true),
+            ("result.json", format!("[\"{}\"]", json(&copy)), true),
+            ("lib/autoload.php", "<?php".to_owned(), true),
+            // Composer's packages are installed for the copy.
+            ("vendor/autoload.php", "<?php".to_owned(), false),
+            (
+                "vendor/composer/autoload_real.php",
+                "<?php".to_owned(),
+                false,
+            ),
+            ("vendor/a/A.php", "<?php".to_owned(), false),
+        ];
+        for (file, text, _) in &written {
+            let path = workspace.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let sync = sync_outputs_of(
+            CommandOutputs::Php,
+            &root,
+            &workspace,
+            &baseline,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        for (file, _, flows) in &written {
+            assert_eq!(root.join(file).is_file(), *flows, "{file}");
+        }
+        assert_eq!(
+            sync.skipped_instrumented,
+            ["app.phar", "cache/container.php", "cache/data.ser"].map(PathBuf::from)
+        );
+        let text = |file: &str| fs::read_to_string(root.join(file)).unwrap();
+        let project = root.display().to_string();
+        assert_eq!(
+            text("junit.xml"),
+            format!("<file name=\"{project}/tests/A.php\"/>")
+        );
+        assert_eq!(text("log.txt"), format!("args: {project} s:x s:3 s:4;"));
+        assert_eq!(text("result.json"), format!("[\"{}\"]", json(&project)));
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// A language's copy has its installed packages by links, a real
+    /// directory of them even where the project has a link to one, and those
+    /// directories of another language's output that it asks for. Where a
+    /// tree cannot be linked it is copied.
+    #[test]
+    fn a_copy_has_what_its_language_asks_for() {
+        for fault in [
+            "",
+            "directory-clone,fs.create_dir#workspace.link.create-dir",
+        ] {
+            let root = project();
+            let store = root.with_extension("store");
+            for (directory, file) in [
+                (&store, "b/B.php"),
+                (&root, "vendor/a/A.php"),
+                (&root, "nested/vendor/c/C.php"),
+                (&root, "build/tool.php"),
+                (&root, "dist/made.js"),
+                (&root, "nested/.supercov/of/an/earlier.run"),
+            ] {
+                let path = directory.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "written").unwrap();
+            }
+            create_link(&store, &root.join("packages"), true).unwrap();
+            let linked = ["nested/vendor", "packages", "vendor"].map(str::to_owned);
+            let asked = Asked {
+                linked: &linked,
+                kept: &["build"],
+            };
+            let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+            let copy = crate::fault::during(fault, || {
+                prepare_workspace_as_asked(&root, &lock, asked).unwrap()
+            });
+            assert!(!copy.join("dist").exists());
+            assert!(!copy.join("nested/.supercov").exists());
+            assert!(copy.join("build/tool.php").is_file());
+            for (file, own) in [
+                ("vendor/a/A.php", root.join("vendor/a/A.php")),
+                ("nested/vendor/c/C.php", root.join("nested/vendor/c/C.php")),
+                ("packages/b/B.php", store.join("b/B.php")),
+            ] {
+                assert_eq!(fs::read_to_string(copy.join(file)).unwrap(), "written");
+                // The copy's may be put aside for another, and the project's
+                // stays.
+                fs::rename(copy.join(file), copy.join("aside")).unwrap();
+                fs::write(copy.join(file), "replaced").unwrap();
+                assert_eq!(
+                    fs::read_to_string(own).unwrap(),
+                    "written",
+                    "{fault} {file}"
+                );
+            }
+            let packages = fs::symlink_metadata(copy.join("packages")).unwrap();
+            assert!(packages.is_dir());
+            // The fourth directory made is in `nested/vendor`, where that is
+            // copied.
+            let unmade = format!("{fault},fs.create_dir_all#workspace.walk.create-dir-all@4");
+            let failed = crate::fault::during(unmade.trim_start_matches(','), || {
+                prepare_workspace_as_asked(&root, &lock, asked)
+            });
+            assert!(failed.is_err(), "{fault}");
+            lock.release().unwrap();
+            fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(store).unwrap();
+        }
+    }
+
     #[test]
     fn dependency_trees_never_flow_back() {
         // Nested node_modules may be materialised clones, and any node_modules
@@ -6552,8 +6792,18 @@ mod tests {
             root.join("other").display().to_string(),
         );
         assert!(pairs.contains(&native), "{pairs:?}");
-        // Windows names the same paths in JSON's and in forward slashes too.
-        assert_eq!(pairs.len(), if cfg!(windows) { 3 } else { 1 }, "{pairs:?}");
+        // Windows names the same paths in JSON's and in forward slashes too,
+        // and elsewhere PHP's JSON has `\/` and a name no `/` before it.
+        assert_eq!(pairs.len(), 3, "{pairs:?}");
+        let slashed = |path: &Path| path.to_string_lossy().replace('/', "\\/");
+        if !cfg!(windows) {
+            assert!(pairs.contains(&(slashed(&missing), slashed(&root.join("other")))));
+            let bare = |path: &str| path.strip_prefix('/').unwrap().to_owned();
+            assert!(
+                pairs.contains(&(bare(&native.0), bare(&native.1))),
+                "{pairs:?}"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -7235,6 +7485,7 @@ mod tests {
                 "fs.read#workspace.naming-the-project.read",
             ),
             (CommandOutputs::Go, "fs.read#workspace.links-the-go-runtime"),
+            (CommandOutputs::Php, "fs.read#workspace.of-the-php-copy"),
             (
                 CommandOutputs::JavaScript,
                 "fs.read#workspace.built-from-instrumented-source",
@@ -7273,6 +7524,26 @@ mod tests {
         let places = [("/tmp/copy".to_owned(), "/home/project".to_owned())];
         assert_eq!(project_named("nothing here", &places), None);
         assert_eq!(project_named("/tmp/copy-old", &places), None);
+    }
+
+    /// Each spelling is renamed wherever it comes, and the longest one where
+    /// one is part of another.
+    #[test]
+    fn every_spelling_of_the_copy_is_renamed_wherever_it_is() {
+        let places = [
+            ("\\/tmp\\/copy", "\\/home\\/me"),
+            ("/tmp/copy", "/home/me"),
+            ("tmp/copy", "home/me"),
+        ]
+        .map(|(copy, project)| (copy.to_owned(), project.to_owned()));
+        assert_eq!(
+            project_named(
+                "/tmp/copy/a tmp/copy-b \\/tmp\\/copy /tmp/copy_c /tmp/copy tmp/copy:3",
+                &places,
+            )
+            .as_deref(),
+            Some("/home/me/a tmp/copy-b \\/home\\/me /tmp/copy_c /home/me home/me:3")
+        );
     }
 
     /// The workspace repository is best effort: a git that cannot start

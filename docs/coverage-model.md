@@ -66,7 +66,8 @@ A decision is not only the condition of an `if` or a loop. `&&` and `||` used
 as a value are decisions too:
 
 - In Java, Kotlin, C#, Go and Rust every operand is a boolean, so `ok = a && b`
-  is a decision over `a` and `b`.
+  is a decision over `a` and `b`. In PHP the two give a boolean whatever their
+  operands are, so it is one there too.
 - In JavaScript, TypeScript, Python and Ruby, `&&` and `||` (`and`/`or`)
   return an operand. The left operand is always tested, and the right one is
   returned, so a compound left operand is the decision: `name = (a && b) ||
@@ -227,9 +228,11 @@ whose name begins with `_` or `.`, which `go build ./...` walks past. The
 programs under a top-level `examples/` are left out too. A Rust run measures
 what the build compiled, so a bench or an example `cargo test` does not build
 is listed as not compiled. A Maven or Gradle project is measured by its source
-sets: `src/main` is source, `src/test` is tests. In a C# project the source is
-what the test command's build compiles, in every project that has no tests of
-its own; samples, benchmarks and code a tool wrote are left out.
+sets: `src/main` is source, `src/test` is tests. In a PHP project the source
+is what `phpunit.xml` includes as source, or else what `composer.json`
+autoloads. In a C# project it is what the test command's build compiles, in
+every project that has no tests of its own; samples, benchmarks and code a tool
+wrote are left out.
 
 Inside the roots, tests, fixtures, tool scripts and configuration files are
 still recognised by their path and left out. A root you name settles what it

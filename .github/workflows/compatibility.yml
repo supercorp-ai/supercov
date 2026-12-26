@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, rust, go, jvm, csharp, released). Empty runs every job except released."
+        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, php, rust, go, jvm, csharp, released). Empty runs every job except released."
         default: ""
         type: string
       os:
@@ -412,6 +412,46 @@ jobs:
           ruby-version: ${{ matrix.ruby }}
       - run: npm run test:ruby-coverage
         timeout-minutes: 10
+      # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  php:
+    needs: plan
+    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',php,')) && fromJSON(needs.plan.outputs.jobs)['php'].run }}
+    name: PHP ${{ matrix.php }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).php.os }}
+        # The oldest PHP measured, with PHPUnit 9 and Pest 1; one that every
+        # PHPUnit from 9 to 13 runs on; and the newest.
+        php: ["7.4", "8.4", "8.6"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/stable-rust
+      # The Compatibility jobs' Rust cache, kept by main; restored only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compatibility
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/npm-ci
+      - run: cargo build -p supercov
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          tools: composer:v2
+      - run: npm run test:php
+        timeout-minutes: 15
+        env:
+          SUPERCOV_REQUIRE_PHP: "1"
       # A failure here ends this commit's other runs too: no waiting on them.
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure

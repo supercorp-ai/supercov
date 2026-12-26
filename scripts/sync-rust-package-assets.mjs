@@ -179,6 +179,11 @@ const mappings = [
     "com/supercorp/supercov/SupercovStrongTestNGListener.java",
     "com/supercorp/supercov/SupercovSwitch.kt",
   ]),
+  ...runtimeFiles("php", [
+    "supercov_runtime.php",
+    "supercov_phpunit.php",
+    "supercov_phpunit9.php",
+  ]),
   ...runtimeFiles("ruby", [
     "supercov_cucumber.rb",
     "supercov_minitest.rb",

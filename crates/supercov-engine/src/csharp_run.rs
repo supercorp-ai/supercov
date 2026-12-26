@@ -111,6 +111,7 @@ fn copied(root: &Path, lock: &ProjectLock, files: &CSharpFiles) -> Result<(), St
     let kept = kept.map(|(directory, _)| directory);
     let kept = kept.chain(["build", "dist"]).collect::<BTreeSet<_>>();
     let asked = Asked {
+        linked: &[],
         kept: &kept.into_iter().collect::<Vec<_>>(),
     };
     let (workspace, replaced) = replace_workspace_as_asked(root, lock, &files.outputs, asked)

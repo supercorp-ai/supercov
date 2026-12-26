@@ -19,6 +19,7 @@ pub enum FrontendLanguage {
     Go,
     Jvm,
     JavaScript,
+    Php,
     Python,
     Ruby,
     Rust,
@@ -180,6 +181,13 @@ fn supported_by_command(
         ));
     }
 
+    if crate::php_command::runs_tests(command_tokens) {
+        launched.push((
+            FrontendLanguage::Php,
+            "the expanded test command launches a PHP test runner",
+        ));
+    }
+
     let javascript_command = command_tokens.iter().any(|token| {
         matches!(
             token.as_str(),
@@ -207,8 +215,7 @@ fn supported_by_command(
 
 /// Whether a script of `package.json` launches a JavaScript test.
 fn package_runs_tests(root: &Path) -> bool {
-    let text = fs::read_to_string(root.join("package.json")).unwrap_or_default();
-    let manifest = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+    let manifest = crate::php_project::json_of(&root.join("package.json"));
     let scripts = manifest["scripts"].as_object().into_iter().flatten();
     scripts
         .filter_map(|(_, script)| script.as_str())
@@ -238,6 +245,7 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
     // project frontend in that case; the eventual launch observer validates
     // which prepared frontend actually ran.
     if selected.is_empty() {
+        let php = crate::php_command::has_tests(root);
         let dotnet = crate::csharp_project::is_here(root);
         let candidates = [
             (
@@ -286,9 +294,16 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
                 "Python project/test metadata exists and the test command is opaque",
             ),
             (
+                FrontendLanguage::Php,
+                php,
+                "a PHP test runner is configured and the test command is opaque",
+            ),
+            (
                 FrontendLanguage::JavaScript,
-                // A .NET application has one for what it builds its pages with.
-                regular_file(&root.join("package.json")) && (!dotnet || package_runs_tests(root)),
+                // An application of either has one for what it builds its
+                // pages with.
+                regular_file(&root.join("package.json"))
+                    && (!(dotnet || php) || package_runs_tests(root)),
                 "package.json exists and the test command is opaque",
             ),
         ];
@@ -302,6 +317,13 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
                     reason: reason.into(),
                 });
             });
+    }
+    if selected.is_empty() && regular_file(&root.join("composer.json")) {
+        selected.insert(FrontendLanguage::Php);
+        evidence.push(FrontendEvidence {
+            language: FrontendLanguage::Php,
+            reason: "composer.json exists and the test command is opaque".into(),
+        });
     }
 
     FrontendDetection {
@@ -344,7 +366,6 @@ pub fn detect_unsupported_ecosystem(
     let expanded = expanded_command(root, command);
     let command_tokens = tokens(&expanded);
     let by_command: &[(&str, &[&str])] = &[
-        ("PHP", &["phpunit", "pest"]),
         ("Elixir", &["mix"]),
         ("Swift", &["swift"]),
         ("Dart/Flutter", &["flutter", "dart"]),
@@ -370,7 +391,6 @@ pub fn detect_unsupported_ecosystem(
         });
     }
     let by_manifest: &[(&str, &[&str])] = &[
-        ("PHP", &["composer.json"]),
         ("Elixir", &["mix.exs"]),
         ("Swift", &["Package.swift"]),
         ("Dart/Flutter", &["pubspec.yaml"]),
@@ -622,6 +642,55 @@ mod tests {
         }
         assert!(detect_unsupported_ecosystem(&root, &["make".into(), "test".into()]).is_none());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A PHP application often has a `package.json` too, for what its pages
+    /// are built with: an opaque command runs JavaScript tests only where a
+    /// script of it does.
+    #[test]
+    fn php_runners_and_manifests_select_the_php_frontend() {
+        use FrontendLanguage::{JavaScript, Php};
+        let opaque = ["make", "test"];
+        for (files, command, expected) in [
+            (vec![], vec!["vendor/bin/phpunit"], vec![Php]),
+            (vec![("composer.json", "{}")], opaque.to_vec(), vec![Php]),
+            (vec![("phpunit.xml", "")], opaque.to_vec(), vec![Php]),
+            (
+                vec![("composer.json", "{}"), ("package.json", "{}")],
+                opaque.to_vec(),
+                vec![JavaScript],
+            ),
+            (
+                vec![
+                    ("phpunit.xml", ""),
+                    (
+                        "package.json",
+                        r#"{"scripts":{"build":"vite build","odd":1}}"#,
+                    ),
+                ],
+                opaque.to_vec(),
+                vec![Php],
+            ),
+            (
+                vec![
+                    ("phpunit.xml", ""),
+                    ("package.json", r#"{"scripts":{"test":"vitest run"}}"#),
+                ],
+                opaque.to_vec(),
+                vec![JavaScript, Php],
+            ),
+        ] {
+            let root = fixture("php");
+            for (file, text) in &files {
+                fs::write(root.join(file), text).unwrap();
+            }
+            let command = command.iter().map(|word| (*word).to_owned());
+            let detected = detect_frontends(&root, &command.collect::<Vec<_>>());
+            let mut found = detected.frontends;
+            found.sort_by_key(|language| *language == Php);
+            assert_eq!(found, expected, "{files:?}");
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     /// A .NET application has a `package.json` for what it builds its pages
