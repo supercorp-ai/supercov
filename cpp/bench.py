@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""Times C and C++ coverage and mutation tools on one project, all on one machine.
+
+usage: bench.py <project> <outdir> [steps]
+steps, comma separated: cov, mull-dry, mull, rewriter
+"""
+
+import json
+import os
+import pathlib
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+from projects import PROJECTS  # noqa: E402
+
+LLVM = os.environ.get("LLVM", "22")
+GCCV = os.environ.get("GCCV", "15")
+JOBS = os.cpu_count()
+WORK = pathlib.Path(os.environ["WORK"]).resolve()
+
+GCC = {"CC": f"gcc-{GCCV}", "CXX": f"g++-{GCCV}"}
+CLANG = {"CC": f"clang-{LLVM}", "CXX": f"clang++-{LLVM}"}
+PROFILE = "-fprofile-instr-generate -fcoverage-mapping"
+VARIANTS = {
+    "gcc": (GCC, "", None),
+    "gcov": (GCC, "--coverage", "gcovr"),
+    "gcov-mcdc": (GCC, "--coverage -fcondition-coverage", "gcovr"),
+    "clang": (CLANG, "", None),
+    "llvm": (CLANG, PROFILE, "llvm-cov"),
+    "llvm-mcdc": (CLANG, PROFILE + " -fcoverage-mcdc", "llvm-cov"),
+}
+
+
+def timed(cmd, *, cwd=None, env=None, log=None, check=True):
+    """Runs a command, returns its wall and CPU seconds, output to a log."""
+    started = time.monotonic()
+    with open(log or os.devnull, "ab") as sink:
+        sink.write(("$ " + " ".join(map(str, cmd)) + "\n").encode())
+        sink.flush()
+        child = subprocess.Popen(
+            list(map(str, cmd)), cwd=cwd, env={**os.environ, **(env or {})}, stdout=sink, stderr=subprocess.STDOUT
+        )
+        _, status, usage = os.wait4(child.pid, 0)
+        child.returncode = os.waitstatus_to_exitcode(status)
+    result = {
+        "wall": round(time.monotonic() - started, 3),
+        "cpu": round(usage.ru_utime + usage.ru_stime, 3),
+        "exit": child.returncode,
+    }
+    if check and child.returncode != 0:
+        tail = pathlib.Path(log).read_text(errors="replace")[-6000:] if log else ""
+        raise SystemExit(f"failed ({child.returncode}): {' '.join(map(str, cmd))}\n{tail}")
+    return result
+
+
+def sh(*cmd, cwd=None):
+    subprocess.run(list(map(str, cmd)), cwd=cwd, check=True)
+
+
+def fetch(repo, ref, target):
+    if target.exists():
+        return
+    target.mkdir(parents=True)
+    sh("git", "init", "-q", cwd=target)
+    sh("git", "remote", "add", "origin", f"https://github.com/{repo}.git", cwd=target)
+    sh("git", "fetch", "-q", "--depth", "1", "origin", ref, cwd=target)
+    sh("git", "checkout", "-q", "FETCH_HEAD", cwd=target)
+
+
+def prepare(name, project):
+    source = WORK / "src" / name
+    fetch(project["repo"], project["commit"], source)
+    for path in project.get("submodules", []):
+        sh("git", "submodule", "update", "-q", "--init", "--depth", "1", path, cwd=source)
+    if "data" in project:
+        repo, ref, directory = project["data"]
+        fetch(repo, ref, WORK / directory)
+    return source
+
+
+def configure(project, source, build, env, flags, log, extra=()):
+    args = [a.format(work=WORK) for a in project["configure"]]
+    return timed(
+        [
+            "cmake", "-G", "Ninja", "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Debug",
+            f"-DCMAKE_C_FLAGS={flags}", f"-DCMAKE_CXX_FLAGS={flags}", *args, *extra,
+        ],
+        env=env,
+        log=log,
+    )
+
+
+def ctest_args(project):
+    args = []
+    if "exclude" in project:
+        args += ["-E", project["exclude"]]
+    if "exclude_labels" in project:
+        args += ["-LE", project["exclude_labels"]]
+    # Fixtures only set up data that is already here
+    return args + ["-FA", ".*"]
+
+
+def ctests(project, build):
+    """The project's tests as ctest runs them: name, command, directory, environment."""
+    out = subprocess.run(
+        ["ctest", "--test-dir", build, "--show-only=json-v1", *ctest_args(project)],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    tests = []
+    for test in json.loads(out)["tests"]:
+        properties = {p["name"]: p["value"] for p in test.get("properties", [])}
+        if properties.get("DISABLED") or not test.get("command"):
+            continue
+        environment = dict(e.split("=", 1) for e in properties.get("ENVIRONMENT", []))
+        tests.append(
+            {
+                "name": test["name"],
+                "command": test["command"],
+                "cwd": properties.get("WORKING_DIRECTORY", str(build)),
+                "env": environment,
+            }
+        )
+    return tests
+
+
+def sizes(build):
+    objects = sum(p.stat().st_size for p in build.rglob("*.o"))
+    return {"objects_mb": round(objects / 1e6, 1)}
+
+
+def product_filter(project, source):
+    keep = [re.compile("^" + re.escape(str(source)) + "/" + p) for p in project["product"]]
+    drop = [re.compile(p) for p in project.get("not_product", [])]
+    return lambda path: any(k.search(path) for k in keep) and not any(d.search(path) for d in drop)
+
+
+def coverage_objects(project, build):
+    objects = []
+    for test in ctests(project, build):
+        exe = pathlib.Path(test["command"][0])
+        exe = exe if exe.is_absolute() else pathlib.Path(test["cwd"]) / exe
+        if exe.resolve() not in objects:
+            objects.append(exe.resolve())
+    objects += [p.resolve() for p in build.rglob("*.so") if p.resolve() not in objects]
+    return objects
+
+
+def summarize_llvm(path, is_product):
+    data = json.loads(path.read_text())["data"][0]
+    total = {}
+    for entry in data["files"]:
+        if not is_product(entry["filename"]):
+            continue
+        for metric, value in entry["summary"].items():
+            into = total.setdefault(metric, {"count": 0, "covered": 0})
+            into["count"] += value["count"]
+            into["covered"] += value["covered"]
+    return total
+
+
+def report(kind, project, source, build, out, tag, log):
+    is_product = product_filter(project, source)
+    if kind == "gcovr":
+        target = out / f"{tag}.gcovr.json"
+        filters = [a for p in project["product"] for a in ("--filter", re.escape(str(source)) + "/" + p)]
+        excludes = [a for p in project.get("not_product", []) for a in ("--exclude", ".*" + p)]
+        cost = timed(
+            [
+                "gcovr", "-r", source, "--gcov-executable", f"gcov-{GCCV}", "-j", JOBS, *filters, *excludes,
+                "--merge-mode-functions=separate", "--gcov-ignore-parse-errors=all",
+                "--json-summary", out / f"{tag}.gcovr-summary.json", "--json", target, build,
+            ],
+            cwd=build, log=log, check=False,
+        )
+        if cost["exit"] == 0:
+            summary = json.loads((out / f"{tag}.gcovr-summary.json").read_text())
+            cost["summary"] = {k: v for k, v in summary.items() if k != "files"}
+        return cost
+    profiles = list((build / "prof").glob("*.profraw"))
+    merged = build / "cov.profdata"
+    merge = timed([f"llvm-profdata-{LLVM}", "merge", "-sparse", *profiles, "-o", merged], log=log)
+    first, *rest = coverage_objects(project, build)
+    target = out / f"{tag}.llvm.json"
+    started = time.monotonic()
+    with open(target, "wb") as sink:
+        child = subprocess.Popen(
+            [f"llvm-cov-{LLVM}", "export", "-format=text", "-num-threads", str(JOBS), f"-instr-profile={merged}", str(first)]
+            + [a for o in rest for a in ("-object", str(o))],
+            stdout=sink,
+        )
+        _, status, usage = os.wait4(child.pid, 0)
+        child.returncode = os.waitstatus_to_exitcode(status)
+    cost = {
+        "wall": round(merge["wall"] + time.monotonic() - started, 3),
+        "cpu": round(merge["cpu"] + usage.ru_utime + usage.ru_stime, 3),
+        "exit": child.returncode,
+        "profiles": len(profiles),
+    }
+    if child.returncode == 0:
+        cost["summary"] = summarize_llvm(target, is_product)
+    return cost
+
+
+def coverage(name, project, source, out, rounds, only=None):
+    results = {}
+    names = [v for v in VARIANTS if not only or v in only]
+    for turn in range(rounds):
+        order = names[turn % len(names):] + names[: turn % len(names)]
+        for variant in order:
+            env, flags, kind = VARIANTS[variant]
+            build = WORK / "build" / variant
+            shutil.rmtree(build, ignore_errors=True)
+            log = out / f"{variant}-{turn}.log"
+            row = {"round": turn}
+            row["configure"] = configure(project, source, build, env, flags, log)
+            row["build"] = timed(["cmake", "--build", build, "-j", JOBS], log=log)
+            row.update(sizes(build))
+            test_env = {"LLVM_PROFILE_FILE": f"{build}/prof/%p-%m.profraw"} if kind == "llvm-cov" else {}
+            row["test"] = timed(
+                ["ctest", "--test-dir", build, "-j", JOBS, "--output-junit", out / f"{variant}-{turn}.xml", *ctest_args(project)],
+                env=test_env, log=log, check=False,
+            )
+            junit = (out / f"{variant}-{turn}.xml").read_text(errors="replace")
+            row["tests"] = {
+                "run": len(re.findall(r'<testcase [^>]*status="run"', junit)),
+                "failed": len(re.findall(r'<testcase [^>]*status="fail"', junit)),
+            }
+            if kind:
+                row["report"] = report(kind, project, source, build, out, variant, log)
+            results.setdefault(variant, []).append(row)
+            print(variant, json.dumps(row), flush=True)
+            save(out, name, {"coverage": results})
+            shutil.rmtree(build, ignore_errors=True)
+    return results
+
+
+def mull_build(project, source, out):
+    """Builds with Mull's plugin, coverage on so that it can skip what no test reaches."""
+    build = WORK / "build" / "mull"
+    shutil.rmtree(build, ignore_errors=True)
+    config = WORK / "mull.yml"
+    lines = ["mutators:", "  - cxx_default", "includePaths:"]
+    lines += [f"  - '^{re.escape(str(source))}/{p}'" for p in project["product"]]
+    if project.get("not_product"):
+        lines += ["excludePaths:"] + [f"  - '{p}'" for p in project["not_product"]]
+    config.write_text("\n".join(lines) + "\n")
+    log = out / "mull-build.log"
+    flags = f"-O0 -fpass-plugin=/usr/lib/mull-ir-frontend-{LLVM} -g -grecord-command-line {PROFILE}"
+    env = {**CLANG, "MULL_CONFIG": str(config)}
+    row = {
+        "configure": configure(project, source, build, env, flags, log, ["-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]),
+        "build": timed(["cmake", "--build", build, "-j", JOBS], env=env, log=log),
+        **sizes(build),
+        "config": config.read_text(),
+        "flags": flags,
+    }
+    print("mull build", json.dumps(row), flush=True)
+    return build, env, row
+
+
+STATUS = {0: "invalid", 1: "killed", 2: "survived", 3: "timeout", 4: "crashed", 5: "abnormal", 6: "dry", 7: "failfast", 8: "uncovered"}
+
+
+def mull_run(project, build, env, out, name, *, dry, cache, budget):
+    """mull-runner once per test program, as its CTest tutorial does, sharing one result cache."""
+    reports = WORK / name
+    shutil.rmtree(reports, ignore_errors=True)
+    reports.mkdir(parents=True)
+    rows, started = [], time.monotonic()
+    for test in ctests(project, build):
+        if time.monotonic() - started > budget:
+            rows.append({"test": test["name"], "skipped": "out of budget"})
+            continue
+        exe, *args = test["command"]
+        cmd = ["mull-runner", "--allow-surviving", "--no-output", "--workers", JOBS, "--reporters", "SQLite",
+               "--report-dir", reports, "--report-name", test["name"].replace(":", "_").replace("/", "_")]
+        cmd += ["--include-not-covered"]
+        cmd += ["--cache-path", cache] if cache else ["--no-cache"]
+        cmd += ["--dry-run"] if dry else []
+        log = out / f"{name}.log"
+        cost = timed([*cmd, exe, *args], cwd=test["cwd"], env={**env, **test["env"]}, log=log, check=False)
+        report_file = reports / (test["name"].replace(":", "_").replace("/", "_") + ".sqlite")
+        counts = {}
+        if report_file.exists():
+            with sqlite3.connect(report_file) as db:
+                for status, count in db.execute("select execution_status, count(*) from mutant group by 1"):
+                    counts[STATUS.get(status, str(status))] = count
+        rows.append({"test": test["name"], **cost, "counts": counts})
+        print(name, json.dumps(rows[-1]), flush=True)
+    return {"wall": round(time.monotonic() - started, 3), "tests": rows}, reports
+
+
+def mull_verdicts(reports, out, source):
+    """One verdict per mutant: killed by any test program, else timed out, else survived, else uncovered."""
+    rank = {"killed": 0, "crashed": 0, "abnormal": 0, "failfast": 0, "timeout": 1, "survived": 2, "uncovered": 3, "dry": 4, "invalid": 5}
+    best = {}
+    for path in sorted(reports.glob("*.sqlite")):
+        with sqlite3.connect(path) as db:
+            rows = db.execute(
+                "select mutator, directory, filename, line_number, column_number, end_line_number, end_column_number,"
+                " mutation_replacement, execution_status, duration, mutant_id from mutant"
+            )
+            for mutator, _, _, line, column, end_line, end_column, text, status, duration, identifier in rows:
+                file = identifier.split(":")[1]
+                key = (mutator, os.path.relpath(file, source), line, column, end_line, end_column)
+                status = STATUS.get(status, str(status))
+                if key not in best or rank[status] < rank[best[key][0]]:
+                    best[key] = (status, path.stem, duration, text)
+    rows = [
+        {"mutator": k[0], "file": k[1], "line": k[2], "column": k[3], "end_line": k[4], "end_column": k[5],
+         "status": v[0], "by": v[1], "ms": v[2], "text": v[3]}
+        for k, v in sorted(best.items())
+    ]
+    counts = {}
+    for row in rows:
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+    (out / "mull-verdicts.json").write_text(json.dumps(rows))
+    return counts
+
+
+def rewriter(project, source, build, reports, out):
+    """What Mull's own source rewriter can and cannot write as source."""
+    merged = WORK / "merged.sqlite"
+    merged.unlink(missing_ok=True)
+    paths = sorted(reports.glob("*.sqlite"))
+    shutil.copy(paths[0], merged)
+    with sqlite3.connect(merged) as db:
+        columns = ",".join(r[1] for r in db.execute("pragma table_info(mutant)"))
+        for path in paths[1:]:
+            db.execute("attach ? as other", (str(path),))
+            db.execute(f"insert into mutant ({columns}) select {columns} from other.mutant")
+            db.commit()
+            db.execute("detach other")
+        db.execute("delete from mutant where rowid not in (select min(rowid) from mutant group by mutant_id, mutation_replacement)")
+        db.commit()
+    log = out / "mull-rewriter.log"
+    cost = timed(
+        [f"mull-rewriter-{LLVM}", "--report", merged, "-p", build, "--root", source, "--output-dir", WORK / "rewritten"],
+        log=log, check=False,
+    )
+    text = log.read_text(errors="replace")
+    reasons = {}
+    for reason in re.findall(r"^Not rewritten \((.*?)\):", text, re.M):
+        reasons[reason] = reasons.get(reason, 0) + 1
+    summary = re.findall(r"^Rewrote .*", text, re.M)
+    return {**cost, "not_rewritten": reasons, "summary": summary}
+
+
+def save(out, name, update):
+    path = out / "result.json"
+    data = json.loads(path.read_text()) if path.exists() else {"project": name}
+    data.update(update)
+    path.write_text(json.dumps(data, indent=1))
+
+
+def main():
+    name, out = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
+    steps = (sys.argv[3] if len(sys.argv) > 3 else "cov").split(",")
+    options = dict(a.split("=", 1) for a in sys.argv[4:])
+    out.mkdir(parents=True, exist_ok=True)
+    project = PROJECTS[name]
+    source = prepare(name, project)
+    save(out, name, {"cpus": JOBS, "commit": project["commit"]})
+    if "cov" in steps:
+        only = options["variants"].split("+") if "variants" in options else None
+        coverage(name, project, source, out, int(options.get("rounds", project["rounds"])), only)
+    if any(s.startswith("mull") or s == "rewriter" for s in steps):
+        build, env, row = mull_build(project, source, out)
+        save(out, name, {"mull_build": row})
+        budget = float(options.get("budget", 3600))
+        if "mull-dry" in steps or "rewriter" in steps:
+            dry, reports = mull_run(project, build, env, out, "mull-dry", dry=True, cache=None, budget=budget)
+            dry["counts"] = mull_verdicts(reports, out, source)
+            save(out, name, {"mull_dry": dry})
+            if "rewriter" in steps:
+                save(out, name, {"rewriter": rewriter(project, source, build, reports, out)})
+        if "mull" in steps:
+            cache = WORK / "mull-cache.sqlite"
+            cache.unlink(missing_ok=True)
+            run, reports = mull_run(project, build, env, out, "mull-run", dry=False, cache=cache, budget=budget)
+            run["counts"] = mull_verdicts(reports, out, source)
+            save(out, name, {"mull": run})
+    print((out / "result.json").read_text())
+
+
+main()

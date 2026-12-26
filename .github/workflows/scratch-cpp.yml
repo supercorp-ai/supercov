@@ -1,0 +1,74 @@
+name: scratch cpp
+
+# The C and C++ trial's baselines and prototype. Lives on scratch/cpp only.
+on:
+  push:
+    branches: [scratch/cpp]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-cpp-${{ github.sha }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: cpp
+      - id: plan
+        run: echo "jobs=$(jq -c .jobs cpp/plan.json)" >> "$GITHUB_OUTPUT"
+
+  bench:
+    needs: plan
+    if: ${{ needs.plan.outputs.jobs != '[]' }}
+    name: ${{ matrix.job.project }} ${{ matrix.job.args }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      WORK: /home/runner/work/_temp/work
+      MULL: "0.40.0"
+      LLVM: "22"
+      GCCV: "15"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: cpp
+      - name: Install Mull, gcovr and Catch2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$WORK/debs" && cd "$WORK/debs"
+          gh release download "$MULL" --repo mull-project/mull \
+            --pattern "Mull-$MULL-ubuntu-amd64-26.04.deb" \
+            --pattern "Mull-$LLVM-*-ubuntu-amd64-26.04.deb" \
+            --pattern "Mull-Extras-$LLVM-*-ubuntu-amd64-26.04.deb"
+          sudo apt-get update -q
+          sudo apt-get install -y -q ./*.deb catch2 "llvm-$LLVM" "clang-$LLVM" ninja-build
+          python3 -m venv "$WORK/venv" && "$WORK/venv/bin/pip" install -q gcovr==8.9
+          echo "$WORK/venv/bin" >> "$GITHUB_PATH"
+      - name: Show versions
+        run: |
+          nproc; lscpu | grep 'Model name'; free -g | head -2
+          "gcc-$GCCV" --version | head -1; "clang-$LLVM" --version | head -1; cmake --version | head -1
+          ninja --version; mull-runner --version; gcovr --version | head -1; ls /usr/lib/mull* /usr/bin/mull*
+          dpkg -s catch2 | grep Version
+      - name: Run
+        run: python3 -u cpp/bench.py ${{ matrix.job.project }} out ${{ matrix.job.args }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.job.project }}
+          path: out
+          retention-days: 7

@@ -1,0 +1,10 @@
+{
+  "jobs": [
+    {"project": "cJSON", "args": "cov,rewriter,mull rounds=1"},
+    {"project": "yaml-cpp", "args": "cov,rewriter,mull rounds=1 budget=3600"},
+    {"project": "fmt", "args": "cov,rewriter,mull rounds=1 budget=3600"},
+    {"project": "leveldb", "args": "cov,rewriter rounds=1"},
+    {"project": "CLI11", "args": "cov,rewriter,mull rounds=1 budget=3600"},
+    {"project": "json", "args": "cov,rewriter rounds=1"}
+  ]
+}
