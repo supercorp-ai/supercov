@@ -99,7 +99,35 @@ def run(project, prepare):
         mutants = [m for m in mutants if (m["path"], m["line"], m["column"], m["operator"]) in chosen]
     workers = int(project.options.get("jobs") or max(1, (os.cpu_count() or 2) // 2))
     limit = max(10.0, 3 * baseline)
-    done, lock = [0], threading.Lock()
+    done, lock, proved = [0], threading.Lock(), {}
+
+    def sound(cmd, count):
+        """Whether the same tests pass with no mutant on. Asked once per set of tests, and only after a failure.
+
+        Tests that share state across suites can fail in a subset although the whole run passes.
+        """
+        with lock:
+            answer, mine = proved.get(tuple(cmd)), False
+            if answer is None:
+                answer, mine = proved.setdefault(tuple(cmd), concurrent.futures.Future()), True
+        if mine:
+            answer.set_result(one(cmd, project.copy, {**env, "SUPERCOV_MUTANT": "4294967295"}, limit, count) == 0)
+        return answer.result()
+
+    def split_up(by, alone):
+        """One command per library, or one per suite."""
+        todo = []
+        for (module, kind), names in sorted(by.items(), key=lambda kv: sum(s for s, _ in kv[1])):
+            bundle = next((b for b in found if b["name"] == module), found[0] if len(found) == 1 else None)
+            if bundle is None:
+                bundle = next((b for b in found if re.sub(r"\W", "_", b["name"]) == module), None)
+            names = [n for _, n in sorted(names)]
+            suites = {}
+            for name in names:
+                suites.setdefault(name.rpartition("/")[0] or name if alone else "", []).append(name)
+            for part in suites.values():
+                todo += [(cmd, len(part)) for cmd in commands(bundle, part if kind == "x" else [], part if kind == "t" else [])]
+        return todo
 
     def judge(mutant, control=False):
         tests = {t for t in reached.get(mutant["reach"], ()) if t}
@@ -112,23 +140,30 @@ def run(project, prepare):
             kind, name = split(test)
             by.setdefault((name.split(".")[0], kind), []).append((seconds.get(name.split(".")[-1], 0.0), name))
         start = time.monotonic()
-        status, killer = "survived", None
-        todo = []
-        for (module, kind), names in sorted(by.items(), key=lambda kv: sum(s for s, _ in kv[1])):
-            bundle = next((b for b in found if b["name"] == module), found[0] if len(found) == 1 else None)
-            if bundle is None:
-                bundle = next((b for b in found if re.sub(r"\W", "_", b["name"]) == module), None)
-            names = [n for _, n in sorted(names)]
-            todo += [(cmd, len(names)) for cmd in commands(bundle, names if kind == "x" else [], names if kind == "t" else [])]
         on = {"SUPERCOV_MUTANT": "4294967295" if control else str(mutant["id"])}
-        todo = [(cmd, {**env, **on}, count) for cmd, count in todo]
+
+        def verdict(alone):
+            """The verdict, and whether some failure there says nothing because the tests fail without a mutant too."""
+            shaky = False
+            for cmd, count in split_up(by, alone):
+                result = one(cmd, project.copy, {**env, **on}, limit, count)
+                if result != 0:
+                    if sound(cmd, count):
+                        return result if isinstance(result, str) else "killed", shaky
+                    shaky = True
+            return "survived", shaky
+
         if outside and not tests:
-            todo = [(*whole(on), 1)]
-        for cmd, with_, count in todo:
-            result = one(cmd, project.copy, with_, limit, count)
-            if result != 0:
-                status = result if isinstance(result, str) else "killed"
-                break
+            cmd, with_ = whole(on)
+            result = one(cmd, project.copy, with_, limit, 1)
+            status = "survived" if result == 0 else result if isinstance(result, str) else "killed"
+        else:
+            status, shaky = verdict(False)
+            if shaky and status == "survived":
+                mutant["alone"] = True
+                status, shaky = verdict(True)
+                if shaky and status == "survived":
+                    status = "unstable"
         with lock:
             done[0] += 1
             if done[0] % 100 == 0:
@@ -153,7 +188,8 @@ def run(project, prepare):
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     rejected = {p: k for p, k in project.state["skip"].items() if k}
     summary = {"mutants": len(results), "status": counts, "workers": workers, "times": project.times, "rounds": [{k: r.get(k, 0) for k in ("seconds", "check", "errors")} for r in project.rounds],
-               "rejected": sum(len(k) for k in rejected.values()), "slots": project.state["next"], "limit": limit, "control failures": len(wrong)}
+               "rejected": sum(len(k) for k in rejected.values()), "slots": project.state["next"], "limit": limit, "control failures": len(wrong),
+               "suites alone": sum(1 for r in results if r.get("alone")), "sets proved": len(proved), "sets that fail by themselves": sum(1 for f in proved.values() if not f.result())}
     json.dump(results, open(os.path.join(project.out, "mutants.json"), "w"), indent=0)
     json.dump(rejected, open(os.path.join(project.out, "rejected.json"), "w"), indent=0)
     json.dump(summary, open(os.path.join(project.out, "summary.json"), "w"), indent=1)
