@@ -1148,7 +1148,7 @@ fn walk(collector: &mut Collector, node: Node) {
         "call_expression" if is_opening_contract(node, collector.source, language) => return,
         // Its kind first: finding a node's parent searches from the root.
         _ if is_statement(node, collector.source, language)
-            && in_statement_position(node, language) =>
+            && in_statement_position(node, collector.source, language) =>
         {
             collector.add_point(node, PointKind::Statement, None);
         }
@@ -1265,17 +1265,10 @@ fn assigns(node: Node) -> bool {
 fn is_statement(node: Node, source: &str, language: JvmLanguage) -> bool {
     match language {
         JvmLanguage::Java => is_java_statement(node.kind()),
-        JvmLanguage::Kotlin => is_kotlin_statement(node, source),
+        JvmLanguage::Kotlin => is_kotlin_statement(node, source) || is_lambda_value(node),
     }
 }
 
-/// Whether a probe may be placed before this node.
-///
-/// Both languages have slots that hold a statement but are not statement
-/// positions — a `for` loop's initialiser and update, a resource in
-/// `try-with-resources`. A probe there does not compile. Everything that is
-/// genuinely a statement is a child of a block or a switch group, so that is
-/// the rule rather than a list of exceptions to remember.
 /// A Java `&&` or `||`.
 fn is_logical(node: Node, source: &str) -> bool {
     node.kind() == "binary_expression"
@@ -1377,7 +1370,7 @@ fn record_loop_ran(collector: &mut Collector, node: Node, language: JvmLanguage)
         .parent()
         .filter(|parent| parent.kind() == "labeled_statement")
         .unwrap_or(node);
-    if !in_statement_position(statement, language) {
+    if !in_statement_position(statement, collector.source, language) {
         return false;
     }
     let java = language == JvmLanguage::Java;
@@ -1490,13 +1483,55 @@ pub(crate) fn annotated_start(statement: Node, language: JvmLanguage) -> usize {
     start.start_byte()
 }
 
-fn in_statement_position(node: Node, _language: JvmLanguage) -> bool {
-    with_annotations(node).parent().is_some_and(|parent| {
-        matches!(
-            parent.kind(),
-            "block" | "statements" | "switch_block_statement_group" | "constructor_body"
+/// Whether a probe may be placed before this node.
+///
+/// Both languages have slots that hold a statement but are not statement
+/// positions — a `for` loop's initialiser and update, a resource in
+/// `try-with-resources`. A probe there does not compile. Everything that is
+/// genuinely a statement is a child of a block or a switch group, so that is
+/// the rule rather than a list of exceptions to remember.
+///
+/// A Kotlin lambda's statements are its own children. One that begins a line
+/// is a statement; the rest of a lambda on one line (`{ it + 1 }`) is part
+/// of the line it stands in, as Java's expression lambdas are.
+fn in_statement_position(node: Node, source: &str, language: JvmLanguage) -> bool {
+    with_annotations(node)
+        .parent()
+        .is_some_and(|parent| match parent.kind() {
+            "block" | "statements" | "switch_block_statement_group" | "constructor_body" => true,
+            "lambda_literal" => {
+                let before = &source[..annotated_start(node, language)];
+                let line = before.rsplit('\n').next().unwrap_or(before);
+                line.trim().is_empty()
+            }
+            _ => false,
+        })
+}
+
+/// Whether `node` is the last expression of a Kotlin lambda, its value: a
+/// line of code there, whatever kind of expression it is.
+fn is_lambda_value(node: Node) -> bool {
+    let Some(lambda) = node
+        .parent()
+        .filter(|parent| parent.kind() == "lambda_literal")
+    else {
+        return false;
+    };
+    // Not a comment, a declaration of a function, or the parameters of an
+    // empty lambda.
+    let mut cursor = lambda.walk();
+    let last = lambda
+        .named_children(&mut cursor)
+        .filter(|child| !child.is_extra())
+        .last();
+    last == Some(node)
+        && !matches!(
+            node.kind(),
+            "lambda_parameters"
+                | "function_declaration"
+                | "class_declaration"
+                | "annotated_expression"
         )
-    })
 }
 
 /// Whether `text` written after `before` would run into its last word:
@@ -2645,6 +2680,30 @@ class Outer {
     }
 
     /// A `for` loop on one line, body and all.
+    /// A Kotlin lambda's statements are counted where each begins a line, its
+    /// value included; a lambda on one line is part of the line it stands in.
+    #[test]
+    fn the_lines_of_a_kotlin_lambda_are_counted() {
+        let source = "fun f(xs: List<Int>) = xs.map { x ->\n    // why\n    val a = x * 2\n    @Suppress(\"X\")\n    g(a)\n    a\n    for (y in xs) {\n        g(y)\n    }\n    a + x\n    // last\n}\nfun h(xs: List<Int>) = xs.map { it + 1 }.also { g(it) }\nval none = { x: Int ->\n}\nval local = {\n    fun inner() = 1\n}\nval noted = {\n    @Suppress(\"X\") a.b\n}\n";
+        let (obligations, rewritten) = kotlin(source);
+        let mut lines = obligations
+            .manifest
+            .points
+            .iter()
+            .filter(|point| point.kind == PointKind::Statement)
+            .map(|point| point.line)
+            .collect::<Vec<_>>();
+        lines.sort_unstable();
+        // Not the bare `a` of line 6, which does nothing where it stands.
+        assert_eq!(lines, [3, 5, 8, 10], "{rewritten}");
+        assert!(
+            parse(&rewritten, JvmLanguage::Kotlin).is_ok(),
+            "{rewritten}"
+        );
+        // The loop has its two outcomes, as in a function.
+        assert_eq!(obligations.manifest.branches.len(), 1, "{rewritten}");
+    }
+
     #[test]
     fn a_kotlin_loop_on_one_line_records_whether_it_ran() {
         let source =

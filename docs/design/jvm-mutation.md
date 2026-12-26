@@ -331,8 +331,7 @@ Kotlin probe is not placed around an expression that ends in one.
 ## Reach that is not where the code is
 
 A lambda's body runs when the lambda is called. An expression lambda (and a
-Kotlin lambda a function that is not `inline` keeps) has no statement point
-of its own, so the statement around it records only that the lambda was
+Kotlin lambda on one line) has no statement point of its own, so the statement around it records only that the lambda was
 made: `map.put(Character.class, s -> …)` runs once, as the class loads, and
 the tests that convert a character later run the body. A mutant in such a
 body is linked to no point: every test is its candidate, unless its value
