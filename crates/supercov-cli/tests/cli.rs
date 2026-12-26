@@ -10743,6 +10743,161 @@ fn typescript_tests_compiled_into_another_directory_run_and_are_measured() {
     assert!(line.contains("small orders pay ["), "{line}");
 }
 
+/// The repository's TypeScript, whose `tsc` starts a native program, as a
+/// command names it.
+fn native_tsc() -> String {
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    let tsc = repository.join("node_modules/typescript/bin/tsc");
+    format!("node {}", tsc.to_str().unwrap().replace('\\', "/"))
+}
+
+/// What `npm test` says of types in `project`, how it ends and how many tests
+/// it ran: alone, and under Supercov.
+fn types_alone_and_measured(project: &Project) -> [(i32, Vec<String>, String); 2] {
+    let told = |code: i32, said: &str| {
+        let errors = said.lines().filter(|line| line.contains("error TS"));
+        let tests = said.lines().find_map(|line| line.split_once(" tests "));
+        (
+            code,
+            errors.map(str::to_owned).collect(),
+            tests.map_or(String::new(), |(_, tests)| tests.to_owned()),
+        )
+    };
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let alone = std::process::Command::new(npm)
+        .arg("test")
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&alone.stdout);
+    let alone = told(alone.status.code().unwrap(), &said);
+    let measured = project.supercov(&["--", "npm", "test"]);
+    // The view the compiler had is gone: a runner started in the project
+    // would find each of its tests in there once more.
+    let views = project.root.join(".supercov/workspaces/types");
+    assert!(!views.exists(), "{}", measured.stderr());
+    [alone, told(measured.code(), &measured.stdout())]
+}
+
+/// TypeScript's compiler from 7 on reads the files itself. It says of them
+/// what it says without Supercov, and what it builds is measured.
+#[test]
+fn a_native_typescript_compiler_checks_what_the_author_wrote() {
+    let project = Project::empty("native-tsc");
+    project.write(".gitignore", "dist\n.supercov\n*.tsbuildinfo\n");
+    project.write(
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "module": "commonjs", "target": "es2022", "outDir": "dist", "rootDir": "src", "strict": true, "declaration": true, "types": [] }, "include": ["src"] }"#,
+    );
+    let right = "export function fee(sum: number): number {\n  return sum > 100 ? 0 : 5;\n}\n";
+    project.write(
+        "test/fee.test.js",
+        "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { fee } = require('../dist/fee.js');\ntest('small orders pay', () => equal(fee(1), 5));\n",
+    );
+    project.write("src/fee.ts", right);
+    project.write("package.json", "{}");
+    project.git(&["init", "-q"]);
+    project.commit("native-tsc");
+    let tsc = native_tsc();
+    for build in [
+        format!("{tsc} -p . --noEmit && {tsc} -p ."),
+        format!("{tsc} -b"),
+        format!("{tsc} -p ."),
+    ] {
+        let test = format!("{build} && node --test test/fee.test.js");
+        project.write(
+            "package.json",
+            &serde_json::json!({ "name": "native-tsc", "scripts": { "test": test } }).to_string(),
+        );
+        // A type error stops the command before a test runs.
+        project.edit("src/fee.ts", "0 : 5", "\"0\" : 5");
+        let [alone, measured] = types_alone_and_measured(&project);
+        assert_eq!((alone.1.len(), &*alone.2), (1, ""), "{build}: {alone:?}");
+        assert_ne!(alone.0, 0, "{build}");
+        assert_eq!(measured, alone, "{build}");
+        project.edit("src/fee.ts", "\"0\" : 5", "0 : 5");
+        let [alone, measured] = types_alone_and_measured(&project);
+        assert_eq!(measured, alone, "{build}");
+        assert_eq!((alone.0, &*alone.2), (0, "1"), "{build}: {alone:?}");
+    }
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/fee.ts:2"])
+        .succeeds();
+    assert!(line.contains("small orders pay"), "{line}");
+}
+
+/// Projects that refer to each other, with their notes among the packages, as
+/// Vite's template has them. What one declares to the other is what its author
+/// wrote: by the types of the instrumented files the second had errors it has
+/// not. The notes stay the project's own.
+#[test]
+fn projects_that_refer_to_each_other_are_built_by_a_native_typescript_compiler() {
+    let project = Project::empty("native-references");
+    project.write(".gitignore", "dist\nnode_modules\n.supercov\n");
+    project.write(
+        "package.json",
+        &serde_json::json!({
+            "name": "native-references",
+            "scripts": { "test": format!("{} -b && node --test test/fee.test.js", native_tsc()) },
+        })
+        .to_string(),
+    );
+    let config = |name: &str, more: &str| {
+        format!(
+            r#"{{ "compilerOptions": {{ "composite": true, "module": "commonjs", "target": "es2022", "strict": true, "types": [], "rootDir": ".", "outDir": "../dist/{name}", "tsBuildInfoFile": "../node_modules/.tmp/{name}.tsbuildinfo" }}, "include": ["*.ts"]{more} }}"#
+        )
+    };
+    project.write(
+        "tsconfig.json",
+        r#"{ "files": [], "references": [{ "path": "app" }] }"#,
+    );
+    project.write("core/tsconfig.json", &config("core", ""));
+    project.write(
+        "app/tsconfig.json",
+        &config("app", r#", "references": [{ "path": "../core" }]"#),
+    );
+    project.write(
+        "core/rate.ts",
+        "export function rate(sum: number) {\n  return sum > 100 ? { free: true as const } : { free: false as const, fee: 5 };\n}\n",
+    );
+    project.write(
+        "app/fee.ts",
+        "import { rate } from \"../core/rate\";\nexport function fee(sum: number): number {\n  const rated = rate(sum);\n  return rated.free ? 0 : rated.fee;\n}\n",
+    );
+    project.write(
+        "test/fee.test.js",
+        "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { fee } = require('../dist/app/fee.js');\ntest('small orders pay', () => equal(fee(1), 5));\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("native-references");
+    let notes = || {
+        ["core", "app"].map(|name| project.read(&format!("node_modules/.tmp/{name}.tsbuildinfo")))
+    };
+    // The first run has the notes of a build alone beside it, and the second
+    // those of its own.
+    for _ in 0..2 {
+        let [alone, measured] = types_alone_and_measured(&project);
+        assert_eq!(measured, alone);
+        assert_eq!((alone.0, &*alone.2), (0, "1"), "{alone:?}");
+        let built = notes();
+        project.supercov(&["--", "npm", "test"]).succeeds();
+        assert_eq!(notes(), built);
+    }
+    for line in ["core/rate.ts:2", "app/fee.ts:4"] {
+        let line = project
+            .supercov(&["runs", "latest", "line", line])
+            .succeeds();
+        assert!(line.contains("small orders pay"), "{line}");
+    }
+    project.edit("core/rate.ts", "fee: 5", "fee: \"5\"");
+    let [alone, measured] = types_alone_and_measured(&project);
+    assert_eq!(measured, alone);
+    assert_eq!((alone.1.len(), &*alone.2), (1, ""), "{alone:?}");
+}
+
 /// A command that builds its TypeScript with `tsc` and then tests the
 /// build, end to end: the strong pass builds the switched copy once, and
 /// every job runs the tests against that build. The switches keep the types
@@ -11210,6 +11365,10 @@ fn a_tool_that_judges_source_reads_it_as_it_was_written() {
         .supercov(&["runs", "latest", "line", "src/fee.js:2"])
         .succeeds();
     assert!(line.contains("small orders pay"), "{line}");
+    // What it read is gone. Left in the project, Vitest and Jest found each
+    // test in it once more when they ran without Supercov.
+    let views = project.root.join(".supercov/workspaces/source");
+    assert!(!views.exists());
 
     // The same tool installed for the whole machine, and started without a
     // package manager, is found through PATH.
@@ -11761,6 +11920,27 @@ fn a_workspace_packages_own_tool_reads_source_as_it_was_written() {
             .read("packages/app/node_modules/.bin/oxlint")
             .starts_with("#!/bin/sh\nif grep"),
     );
+}
+
+/// A run in one package of a repository has the rest of that around its copy,
+/// and a tool that judges the package finds it there too: the configuration
+/// they share.
+#[cfg(unix)]
+#[test]
+fn a_tool_that_judges_a_package_of_a_repository_reads_it_as_it_was_written() {
+    let (repository, project) = Project::cart_below("judged-below", "packages/cart");
+    repository.write("lint.json", "{}");
+    project.write(
+        "package.json",
+        r#"{ "name": "cart", "type": "module", "scripts": { "test": "oxlint && node --test" } }"#,
+    );
+    project.write_script(
+        "node_modules/.bin/oxlint",
+        "#!/bin/sh\nif grep -rl supercov src; then exit 3; fi\ntest -f ../../lint.json || exit 4\ngrep -c '' src/cart.js > lint-report.txt\n",
+    );
+    project.supercov(&["--", "npm", "test"]).succeeds();
+    let lines = project.read("src/cart.js").lines().count();
+    assert_eq!(project.read("lint-report.txt"), format!("{lines}\n"));
 }
 
 #[cfg(windows)]
@@ -19788,7 +19968,7 @@ fn a_tools_change_to_a_file_edited_while_the_command_ran_is_kept_back() {
     let project = Project::empty("kept-back");
     project.write(
         "package.json",
-        r#"{ "name": "kept-back", "scripts": { "test": "oxlint --fix src && node edit.cjs && node --test test/fee.test.js" } }"#,
+        r#"{ "name": "kept-back", "scripts": { "test": "oxlint --fix src && oxlint --fix src && node edit.cjs && node --test test/fee.test.js" } }"#,
     );
     project.write(".gitignore", "node_modules\n.supercov\n");
     project.write(
@@ -19854,11 +20034,11 @@ fn a_tools_change_to_a_file_edited_while_the_command_ran_is_kept_back() {
             "the source changes the command's tools made could not be applied",
         ),
         (
-            "fs.read_dir entry#source-tools.refresh-directory.sorted-entries-1",
+            "fs.read_dir entry#source-view.mirror.of",
             "reads the instrumented files",
         ),
         (
-            "fs.read_dir entry#source-tools.refresh-directory.sorted-entries-2",
+            "fs.read_dir entry#source-view.mirror.beyond",
             "reads the instrumented files",
         ),
         (
