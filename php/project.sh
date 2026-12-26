@@ -24,8 +24,16 @@ case $name in
     composer require -q --dev phpunit/phpunit:^13.5 shipmonk/turbocov-phpunit:^0.2 --no-update
     ;;
 esac
-composer update --no-progress --prefer-dist --no-interaction
+# turbocov is loaded by the commands that name it, so composer must not ask for it.
+composer update --no-progress --prefer-dist --no-interaction --ignore-platform-req=ext-turbocov
 composer show | grep -E "phpunit/phpunit|php-code-coverage|turbocov" || true
+# Infection shuffles the tests of its first run unless the order is written down.
+# PHP-Parser's suite fails when shuffled, and verdicts must be repeatable.
+case $name in
+  psr7 | php-parser) sed 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml.dist > phpunit.xml ;;
+  math | math13) sed -i 's/<phpunit /<phpunit executionOrder="default" /' phpunit.xml ;;
+esac
+grep -n -A3 "<phpunit" phpunit.xml
 # The same configuration with turbocov's driver named in it.
 if [ -d vendor/shipmonk/turbocov-phpunit ]; then
   python3 - <<'PY'

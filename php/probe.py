@@ -51,13 +51,15 @@ def run(label, argv, extra, report, limit):
         print(text[-3000:], flush=True)
 
 
-for label, (argv, extra, report) in projects.coverage_commands(name).items():
-    if label == "xdebug-paths":
-        continue
+commands = projects.coverage_commands(name)
+paths = commands.pop("xdebug-paths")
+for label, (argv, extra, report) in commands.items():
     run(label, argv, extra, report, 600)
 projects.infection_config(name)
-run("infection-dry", projects.infection_command(name, "--dry-run", f"--logger-summary-json={out}/infection-dry.json"),
-    {}, None, 900)
+argv, extra = projects.infection_command(name, "--dry-run", f"--logger-summary-json={out}/infection-dry.json")
+run("infection-dry", argv, extra, None, 900)
 summary = out / "infection-dry.json"
 print(summary.read_text() if summary.exists() else "no Infection summary")
+argv, extra, report = paths
+run("xdebug-paths", argv, extra, report, 900)
 (out / "probe.json").write_text(json.dumps(rows, indent=1))
