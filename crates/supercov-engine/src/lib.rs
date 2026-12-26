@@ -73,6 +73,7 @@ pub mod jvm_project;
 pub mod jvm_run;
 pub mod jvm_schemata;
 pub mod jvm_strong;
+mod kotlin_conditions;
 mod kotlin_grammar;
 pub mod lifecycle;
 pub mod metric_selection;

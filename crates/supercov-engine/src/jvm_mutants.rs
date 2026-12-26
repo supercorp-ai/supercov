@@ -42,7 +42,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use tree_sitter::Node;
 
-use crate::jvm_instrumenter::JvmLanguage;
+use crate::jvm_instrumenter::{JvmLanguage, annotated_start};
+use crate::kotlin_conditions::{self, Names, NotNull};
 
 /// The mutant set every JVM report names: PIT's version and its group.
 pub const MUTANT_SET: &str = "pitest@1.17.1";
@@ -119,8 +120,12 @@ pub enum Form {
     /// `bound` for a Java `instanceof` that binds a name (`o instanceof
     /// String s`). The compiler reads the name's scope from the condition as
     /// written, so the switch is on the value it tests, against this class:
-    /// holes `[value, the rest]`.
-    Negate { bound: Option<String> },
+    /// holes `[value, the rest]`. `known` for a Kotlin equality that leaves
+    /// something not null.
+    Negate {
+        bound: Option<String>,
+        known: Option<NotNull>,
+    },
     /// A relational comparison with its boundary moved: holes `[left, right]`.
     Compare(&'static str),
     /// A binary arithmetic or bitwise operator replaced: holes `[left,
@@ -130,14 +135,14 @@ pub enum Form {
     Compound {
         from: &'static str,
         to: &'static str,
-        statement: bool,
+        stands: Stands,
     },
     /// `x++` and the like written twice: holes `[target]`.
     Step {
         from: &'static str,
         to: &'static str,
         prefix: bool,
-        statement: bool,
+        stands: Stands,
     },
     /// `i += 5` on a local `int`: holes `[target, constant]`.
     StepBy { operator: &'static str },
@@ -149,13 +154,38 @@ pub enum Form {
     /// A returned value replaced: holes `[value]`, and the method's declared
     /// return type, where it is written, as the helper's type argument: the
     /// value's own type would add a cast the bytecode mutant does not have.
-    /// `cast`: Java 7 cannot type the value as an argument, so it is cast to
-    /// the declared type (`java_7_untyped`).
+    /// `cast`: what the value is cast to for a helper to take it, where it
+    /// fits a return and not a parameter.
     Return {
         value: ReturnValue,
         witness: Option<String>,
-        cast: bool,
+        cast: Option<String>,
     },
+}
+
+/// Where an assignment or a step stands, which says what may take its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stands {
+    AsValue,
+    AsStatement,
+    /// A Java lambda's body: a value or a statement, as the type the lambda
+    /// is given to says.
+    AsLambda,
+}
+
+impl Stands {
+    fn of(node: Node, context: Context) -> Stands {
+        if context == Context::Statement {
+            Stands::AsStatement
+        } else if node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "lambda_expression")
+        {
+            Stands::AsLambda
+        } else {
+            Stands::AsValue
+        }
+    }
 }
 
 /// What a return is replaced with.
@@ -367,6 +397,21 @@ impl Prim {
         .find(|prim| prim.boxed() == name)
     }
 
+    /// Its letter in a JVM descriptor, which ends the name of a helper that
+    /// takes this type alone (`wrJ`).
+    pub fn letter(self) -> char {
+        match self {
+            Prim::Boolean => 'Z',
+            Prim::Byte => 'B',
+            Prim::Short => 'S',
+            Prim::Char => 'C',
+            Prim::Int => 'I',
+            Prim::Long => 'J',
+            Prim::Float => 'F',
+            Prim::Double => 'D',
+        }
+    }
+
     fn from_kotlin(name: &str) -> Option<Prim> {
         Some(match name {
             "Boolean" => Prim::Boolean,
@@ -421,6 +466,9 @@ pub enum Ty {
     Object(String),
     Null,
     Void,
+    /// Kotlin's `Nothing`, the type of what never ends with a value: a
+    /// `throw`, a jump, a call of a function that always throws.
+    Nothing,
     Unknown,
 }
 
@@ -486,7 +534,10 @@ fn kotlin_type(text: &str) -> Ty {
         };
     }
     match simple {
-        "Unit" | "Nothing" => Ty::Void,
+        "Unit" => Ty::Void,
+        // `Nothing?` is `null` alone, which the JVM returns as a `Void`.
+        "Nothing" if nullable => Ty::Object("Void".into()),
+        "Nothing" => Ty::Nothing,
         "String" => Ty::Str,
         _ => Ty::Object(simple.to_owned()),
     }
@@ -617,7 +668,7 @@ struct Properties {
 struct Declared {
     class: String,
     arity: Option<usize>,
-    void: bool,
+    returns: Ty,
     parameters: Vec<String>,
     /// A Kotlin `inline` function: its call is its body, not a call.
     inline: bool,
@@ -739,7 +790,13 @@ impl ProjectIndex {
                             .unwrap_or_default()
                     })
                     .collect();
-                let ty = kotlin_declared_return(node, source);
+                // `fun fail(why: String) = throw Failure(why)`.
+                let ty = match kotlin_expression_body(node, source) {
+                    Some(body) if kotlin_never_returns(body, source, "", &Self::default()) => {
+                        Ty::Nothing
+                    }
+                    _ => kotlin_declared_return(node, source),
+                };
                 name.map(|name| (name, arity, ty, types))
             }
             _ => None,
@@ -760,7 +817,7 @@ impl ProjectIndex {
                 .push(Declared {
                     class: class.to_owned(),
                     arity,
-                    void: ty == Ty::Void,
+                    returns: ty.clone(),
                     parameters,
                     inline,
                 });
@@ -854,30 +911,66 @@ impl ProjectIndex {
         if receiver.is_some_and(jdk_receiver) {
             return known_void(name, arguments);
         }
-        if let Some(declarations) = self.methods.get(name) {
-            let fitting = declarations
-                .iter()
-                .filter(|declared| declared.arity.is_none_or(|arity| arity == arguments))
-                .collect::<Vec<_>>();
-            // The receiver's own class's declarations, where it declares the
-            // method; any class's otherwise (an inherited method).
-            let own = fitting
-                .iter()
-                .copied()
-                .filter(|declared| receiver.is_some_and(|receiver| declared.class == receiver))
-                .collect::<Vec<_>>();
-            let matching = if own.is_empty() { fitting } else { own };
-            if !matching.is_empty() {
-                if matching.iter().all(|declared| declared.void) {
-                    return Some(true);
-                }
-                if matching.iter().all(|declared| !declared.void) {
-                    return Some(false);
-                }
-                return None;
-            }
+        let (matching, _) = self.called(name, arguments, receiver);
+        if matching.is_empty() {
+            return known_void(name, arguments);
         }
-        known_void(name, arguments)
+        let void = |declared: &&Declared| declared.returns == Ty::Void;
+        if matching.iter().all(void) {
+            return Some(true);
+        }
+        if !matching.iter().any(void) {
+            return Some(false);
+        }
+        None
+    }
+
+    /// The project's functions a call of `name` with `arguments` arguments
+    /// may be one of, and whether they are the receiver's own class's: those,
+    /// where it declares the method; any class's otherwise (an inherited
+    /// method).
+    fn called(
+        &self,
+        name: &str,
+        arguments: usize,
+        receiver: Option<&str>,
+    ) -> (Vec<&Declared>, bool) {
+        let fitting = self
+            .methods
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|declared| declared.arity.is_none_or(|arity| arity == arguments))
+            .collect::<Vec<_>>();
+        let own = fitting
+            .iter()
+            .copied()
+            .filter(|declared| receiver.is_some_and(|receiver| declared.class == receiver))
+            .collect::<Vec<_>>();
+        if own.is_empty() {
+            (fitting, false)
+        } else {
+            (own, true)
+        }
+    }
+
+    /// Whether a Kotlin call may be one of a function that never returns: a
+    /// function of the project's declared so, or, where the call names no
+    /// receiver and its class has no function of the name, the standard
+    /// library's. A call that only may be counts: its return goes without a
+    /// mutant, where a probe around it would not compile.
+    fn never_returns(&self, call: &KotlinCall, class: &str) -> bool {
+        let standard = matches!(call.name, "error" | "TODO" | "exitProcess");
+        let receiver = match call.receiver {
+            Some("kotlin" | "kotlin.system") => return standard,
+            None | Some("this") => Some(class),
+            Some(_) => None,
+        };
+        let (matching, own) = self.called(call.name, call.arguments, receiver);
+        matching
+            .iter()
+            .any(|declared| declared.returns == Ty::Nothing)
+            || (standard && call.receiver.is_none() && !own)
     }
 
     /// The type a project method of this name declares for its parameter at
@@ -965,6 +1058,103 @@ fn java_arity(parameters: Node) -> Option<usize> {
         }
     }
     Some(count)
+}
+
+/// A Kotlin call as written: the function it names, the text of what it calls
+/// it on, and how many arguments it gives it, a trailing lambda among them.
+struct KotlinCall<'s> {
+    name: &'s str,
+    receiver: Option<&'s str>,
+    arguments: usize,
+}
+
+impl<'s> KotlinCall<'s> {
+    /// None for a call of a value (`handlers[0](x)`).
+    fn of(call: Node, source: &'s str) -> Option<KotlinCall<'s>> {
+        let mut arguments = kotlin_arguments(call);
+        let mut callee = kotlin_callee(call);
+        // `f(x) { … }` parses as a call of the call `f(x)`.
+        if callee.kind() == "call_expression" {
+            arguments += kotlin_arguments(callee);
+            callee = kotlin_callee(callee);
+        }
+        let (name, receiver) = match callee.kind() {
+            "identifier" => (callee, None),
+            "navigation_expression" => (
+                named_children(callee)
+                    .last()
+                    .expect("the grammar ends a navigation with a name"),
+                named_children(callee).next(),
+            ),
+            _ => return None,
+        };
+        Some(KotlinCall {
+            name: text(name, source),
+            receiver: receiver.map(|receiver| text(receiver, source)),
+            arguments,
+        })
+    }
+}
+
+fn kotlin_callee(call: Node) -> Node {
+    named_children(call)
+        .next()
+        .expect("the grammar gives a call its callee")
+}
+
+fn kotlin_arguments(call: Node) -> usize {
+    named_children(call)
+        .map(|child| match child.kind() {
+            "value_arguments" => named_children(child).count(),
+            "annotated_lambda" => 1,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The expression a Kotlin function's `= expression` body is.
+fn kotlin_expression_body<'t>(node: Node<'t>, source: &str) -> Option<Node<'t>> {
+    named_children(node)
+        .find(|child| child.kind() == "function_body")
+        .filter(|body| text(*body, source).trim_start().starts_with('='))
+        .and_then(|body| named_children(body).last())
+}
+
+/// Whether a Kotlin expression, in the class named `class`, has the type
+/// `Nothing`, as far as `index` and the standard library show it. The
+/// compiler writes no return for one, so PIT has none to mutate; and as
+/// `Nothing` is a subtype of every type, a probe around it would fit each of
+/// `Supercov.wr`'s overloads, which the compiler refuses.
+fn kotlin_never_returns(node: Node, source: &str, class: &str, index: &ProjectIndex) -> bool {
+    let node = strip_parens(node);
+    let never = |node: Node| kotlin_never_returns(node, source, class, index);
+    let ends_so = |node: Node| named_children(node).last().is_some_and(never);
+    match node.kind() {
+        "throw_expression" | "return_expression" => true,
+        "call_expression" => {
+            KotlinCall::of(node, source).is_some_and(|call| index.never_returns(&call, class))
+        }
+        "block" | "annotated_expression" => ends_so(node),
+        // One branch alone is a statement, whose value is `Unit`.
+        "if_expression" => {
+            let condition = node.child_by_field_name("condition");
+            let branches = named_children(node)
+                .filter(|child| Some(*child) != condition)
+                .collect::<Vec<_>>();
+            branches.len() == 2 && branches.into_iter().all(never)
+        }
+        "when_expression" => {
+            let entries = named_children(node)
+                .filter(|child| child.kind() == "when_entry")
+                .collect::<Vec<_>>();
+            !entries.is_empty() && entries.into_iter().all(ends_so)
+        }
+        // What `finally` ends with is not the value.
+        "try_expression" => named_children(node)
+            .filter(|child| matches!(child.kind(), "block" | "catch_block"))
+            .all(ends_so),
+        _ => false,
+    }
 }
 
 fn kotlin_declared_return(node: Node, source: &str) -> Ty {
@@ -1200,12 +1390,16 @@ fn text<'s>(node: Node, source: &'s str) -> &'s str {
     &source[node.byte_range()]
 }
 
+/// What a node is made of. A comment is a child too, wherever it stands, and
+/// no part of the code: `return // why` and the value on the next line.
 fn children<'t>(node: Node<'t>) -> impl Iterator<Item = Node<'t>> {
-    (0..node.child_count()).filter_map(move |index| node.child(index))
+    (0..node.child_count())
+        .filter_map(move |index| node.child(index))
+        .filter(|child| !child.is_extra())
 }
 
 fn named_children<'t>(node: Node<'t>) -> impl Iterator<Item = Node<'t>> {
-    (0..node.named_child_count()).filter_map(move |index| node.named_child(index))
+    children(node).filter(Node::is_named)
 }
 
 fn one_line(code: &str) -> String {
@@ -1335,7 +1529,7 @@ pub fn kotlin_statement_around(tree: &tree_sitter::Tree, range: Range) -> Option
         }
         let parent = node.parent()?;
         if matches!(parent.kind(), "block" | "lambda_literal") {
-            return Some((node.start_byte(), node.end_byte()));
+            return Some((annotated_start(node, JvmLanguage::Kotlin), node.end_byte()));
         }
         node = parent;
     }
@@ -1361,6 +1555,10 @@ pub fn enumerate(
         package: String::new(),
         deferred: Vec::new(),
         root: tree.root_node(),
+        names: match language {
+            JvmLanguage::Java => Names::default(),
+            JvmLanguage::Kotlin => Names::of(tree.root_node(), source),
+        },
         java_7: index.java_7
             && !holds(tree.root_node(), &["lambda_expression", "method_reference"]),
     };
@@ -1426,6 +1624,8 @@ struct Enumerator<'a> {
     deferred: Vec<Range>,
     /// The file's tree, for the statement around a mutant.
     root: Node<'a>,
+    /// A Kotlin file's names, for what its equalities leave not null.
+    names: Names,
     /// Built for Java 7 or older (`ProjectIndex::java_7`): a build may name
     /// more than one level, and a file with a lambda is a newer one's.
     java_7: bool,
@@ -1835,7 +2035,7 @@ impl Enumerator<'_> {
                         .children_by_field_name("update", &mut node.walk())
                         .any(|update| update == child)
                     {
-                        self.java_step(child, true);
+                        self.java_step(child, Context::Statement);
                         self.java_children(child, Context::Value);
                     } else {
                         self.java_node(child, context);
@@ -1888,7 +2088,7 @@ impl Enumerator<'_> {
             "binary_expression" => self.java_binary(node, context),
             "unary_expression" => self.java_unary(node),
             "update_expression" => {
-                self.java_step(node, context == Context::Statement);
+                self.java_step(node, context);
                 self.java_children(node, Context::Value);
             }
             "assignment_expression" => {
@@ -2571,18 +2771,26 @@ impl Enumerator<'_> {
         }
         let witness = method.written_returns.clone();
         let method_name = method.name.clone();
-        let (cast, untyped) = match (&returns, &witness) {
-            (Ty::Prim(prim @ (Prim::Byte | Prim::Short | Prim::Char)), _) => {
-                (Some(prim.java()), None)
-            }
-            (Ty::Prim(_), _) => (None, None),
-            (_, Some(written)) if self.java_7 && java_7_untyped(value, self.source) => {
-                (None, Some(written.as_str()))
-            }
-            _ => (None, None),
+        let result = match &returns {
+            Ty::Prim(prim @ (Prim::Byte | Prim::Short | Prim::Char)) => Some(prim.java()),
+            _ => None,
         };
-        let probe = return_probe(value, cast, untyped);
-        let untyped = untyped.is_some();
+        let cast = match (&returns, &witness) {
+            // `Byte f() { return 5; }`: a constant is narrowed where it is
+            // returned, and not where a method takes it.
+            (Ty::Boxed(prim @ (Prim::Byte | Prim::Short | Prim::Char)), _)
+                if matches!(self.java_type_of(value), Ty::Prim(_)) =>
+            {
+                Some(format!("({})", prim.java()))
+            }
+            (Ty::Prim(_), _) => None,
+            (_, Some(written)) if self.java_7 && java_7_untyped(value, self.source) => {
+                Some(format!("({written}) (Object)"))
+            }
+            _ => None,
+        };
+        let helper = named_helper("wr", &returns, witness.as_deref(), self.language);
+        let probe = return_probe(value, &helper, result, cast.as_deref());
         let before = self.mutants.len();
         for value_replacement in replacements {
             self.push(
@@ -2597,7 +2805,7 @@ impl Enumerator<'_> {
                     form: Form::Return {
                         value: value_replacement,
                         witness: witness.clone(),
-                        cast: untyped,
+                        cast: cast.clone(),
                     },
                     layer: 0,
                 },
@@ -2836,7 +3044,7 @@ impl Enumerator<'_> {
                         Form::Compound {
                             from: if base == "+" { "+=" } else { "-=" },
                             to,
-                            statement: false,
+                            stands: Stands::of(node, context),
                         }
                     },
                     layer: 2,
@@ -2882,7 +3090,7 @@ impl Enumerator<'_> {
                 form: Form::Compound {
                     from: from_operator,
                     to: to_operator,
-                    statement: context == Context::Statement,
+                    stands: Stands::of(node, context),
                 },
                 layer: 2,
             },
@@ -2901,8 +3109,8 @@ impl Enumerator<'_> {
     }
 
     /// `x++`, `--x` and the like: Increments on a local `int`, Math anywhere
-    /// else. `in_update` for a `for` loop's update, a statement.
-    fn java_step(&mut self, node: Node, in_update: bool) {
+    /// else. A `for` loop's update is a statement.
+    fn java_step(&mut self, node: Node, context: Context) {
         if node.kind() != "update_expression" {
             // Only a `for` update is walked here as anything else.
             if node.kind() == "assignment_expression" {
@@ -2927,10 +3135,10 @@ impl Enumerator<'_> {
         let target = named_children(node)
             .next()
             .expect("an update's target: the grammar requires it");
-        self.step(node, target, prefix, increment, in_update);
+        self.step(node, target, prefix, increment, context);
     }
 
-    fn step(&mut self, node: Node, target: Node, prefix: bool, increment: bool, statement: bool) {
+    fn step(&mut self, node: Node, target: Node, prefix: bool, increment: bool, context: Context) {
         let range = (node.start_byte(), node.end_byte());
         let local_int = self.local_int(target);
         let (from, to): (&'static str, &'static str) = if increment {
@@ -2973,7 +3181,7 @@ impl Enumerator<'_> {
                     from,
                     to,
                     prefix,
-                    statement,
+                    stands: Stands::of(node, context),
                 },
                 layer: 2,
             },
@@ -2999,14 +3207,11 @@ impl Enumerator<'_> {
         } else {
             node.child_by_field_name("body").and_then(|body| {
                 if body.kind() == "block" {
-                    named_children(body)
-                        .filter(|child| !child.kind().ends_with("comment"))
-                        .last()
-                        .and_then(|statement| {
-                            (statement.kind() == "expression_statement")
-                                .then(|| named_children(statement).next())
-                                .flatten()
-                        })
+                    named_children(body).last().and_then(|statement| {
+                        (statement.kind() == "expression_statement")
+                            .then(|| named_children(statement).next())
+                            .flatten()
+                    })
                 } else if body.kind() == "expression_statement" {
                     named_children(body).next()
                 } else {
@@ -3037,6 +3242,10 @@ impl Enumerator<'_> {
         let lines = (self.line(range.0), self.line(range.1));
         let replacement = format!("!({})", &self.source[range.0..range.1]);
         let (value_end, bound) = java_binding(node, self.source).unzip();
+        let known = match self.language {
+            JvmLanguage::Java => None,
+            JvmLanguage::Kotlin => kotlin_conditions::not_null(node, self.source, &self.names),
+        };
         let holes = match value_end {
             Some(end) => vec![(range.0, end), (end, range.1)],
             None => vec![range],
@@ -3050,7 +3259,7 @@ impl Enumerator<'_> {
             Placement {
                 span: range,
                 holes,
-                form: Form::Negate { bound },
+                form: Form::Negate { bound, known },
                 layer: 1,
             },
             String::new(),
@@ -3230,10 +3439,10 @@ impl Enumerator<'_> {
                 (
                     minus.0,
                     opening_rank(range),
-                    format!("{PROBES}.wneg(\u{2}, /*"),
+                    format!("{PROBES}.wneg(\u{2}, /* "),
                 ),
-                (minus.1, 10, "*/".to_owned()),
-                (operand.end_byte(), closing_rank_of(node), ")".to_owned()),
+                (minus.1, 10, " */".to_owned()),
+                (operand.end_byte(), 10, ")".to_owned()),
             ],
         });
         self.push(
@@ -3344,9 +3553,10 @@ fn kotlin_written_return(node: Node, source: &str) -> Option<String> {
         .flatten()
 }
 
-/// A probe in place of a binary operator: `helper(slot, left /*op*/, right)`,
-/// the operator kept in a comment so that nothing is taken out of the
-/// source and the probe composes with the coverage probes' insertions.
+/// A probe in place of a binary operator: `helper(slot, left /* op */,
+/// right)`, the operator kept in a comment so that nothing is taken out of the
+/// source and the probe composes with the coverage probes' insertions. Kotlin
+/// nests comments, and reads `/*/` as the start of two.
 fn binary_probe(
     kind: ProbeKind,
     helper: &str,
@@ -3364,24 +3574,52 @@ fn binary_probe(
                 opening_rank(range),
                 format!("{PROBES}.{helper}(\u{2}, "),
             ),
-            (operator.0, opening_rank(range), "/*".to_owned()),
-            (operator.1, 10, "*/,".to_owned()),
+            (operator.0, opening_rank(range), "/* ".to_owned()),
+            (operator.1, 10, " */,".to_owned()),
             (right.end_byte(), 10, ")".to_owned()),
         ],
     }
 }
 
+/// The helper that takes a returned value: the one named for the type, where
+/// the source writes it (`wrJ` for a `Long`). A value may have its type from
+/// where it goes (`5` of a `Long`, `Json.decodeFromString(text)`), and one
+/// helper's parameter gives it that type where overloads leave it open. Where
+/// no type is written the value has its own, and the overload of it is the
+/// helper. So has Java's of a `byte`, `short` or `char`, which takes no `int`
+/// constant as an argument, and of a reference.
+pub fn named_helper(
+    helper: &str,
+    returns: &Ty,
+    written: Option<&str>,
+    language: JvmLanguage,
+) -> String {
+    let name = match (written, returns, language) {
+        (None, ..) | (_, Ty::Prim(Prim::Byte | Prim::Short | Prim::Char), JvmLanguage::Java) => {
+            None
+        }
+        (_, Ty::Prim(prim), _) => Some(prim.letter()),
+        (_, _, JvmLanguage::Kotlin) => Some('L'),
+        (_, _, JvmLanguage::Java) => None,
+    };
+    helper.chars().chain(name).collect()
+}
+
 /// A probe around a returned value: outside every coverage wrapper of it.
-/// `untyped` is the declared type of a value Java 7 cannot type as an argument.
-fn return_probe(value: Node, cast: Option<&str>, untyped: Option<&str>) -> ValueProbe {
+/// `result` is the type the helper's result is cast to, `cast` what the
+/// value is cast to for the helper to take it.
+fn return_probe(value: Node, helper: &str, result: Option<&str>, cast: Option<&str>) -> ValueProbe {
     let range = (value.start_byte(), value.end_byte());
-    let (open, close) = match (cast, untyped) {
-        (Some(cast), _) => (format!("(({cast}) {PROBES}.wr(\u{2}, "), "))".to_owned()),
-        (None, Some(written)) => (
-            format!("{PROBES}.wr(\u{2}, ({written}) (Object) ("),
+    let (open, close) = match (result, cast) {
+        (Some(result), _) => (
+            format!("(({result}) {PROBES}.{helper}(\u{2}, "),
             "))".to_owned(),
         ),
-        (None, None) => (format!("{PROBES}.wr(\u{2}, "), ")".to_owned()),
+        (None, Some(cast)) => (
+            format!("{PROBES}.{helper}(\u{2}, {cast} ("),
+            "))".to_owned(),
+        ),
+        (None, None) => (format!("{PROBES}.{helper}(\u{2}, "), ")".to_owned()),
     };
     ValueProbe {
         kind: ProbeKind::Return,
@@ -4217,7 +4455,7 @@ impl Enumerator<'_> {
                             child,
                             name.as_deref().unwrap_or_default(),
                             &ty,
-                            nullable_property(node, self.source),
+                            kotlin_written_property_type(node, self.source),
                         );
                         self.methods.push(Method {
                             name: "<init>".to_owned(),
@@ -4367,13 +4605,8 @@ impl Enumerator<'_> {
     }
 
     fn kotlin_property_type(&self, node: Node) -> Ty {
-        let declared = named_children(node)
-            .find(|child| child.kind() == "variable_declaration")
-            .and_then(|variable| {
-                named_children(variable).find(|child| child.kind().ends_with("type"))
-            });
-        if let Some(declared) = declared {
-            return kotlin_type(text(declared, self.source));
+        if let Some(declared) = kotlin_written_property_type(node, self.source) {
+            return kotlin_type(declared);
         }
         named_children(node)
             .filter(|child| {
@@ -4392,7 +4625,7 @@ impl Enumerator<'_> {
 
     /// A property's `get()` or `set(value)`: the getter returns the
     /// property's type, as the method kotlinc writes for it does.
-    fn kotlin_accessor(&mut self, accessor: Node, property: &str, ty: &Ty, nullable: bool) {
+    fn kotlin_accessor(&mut self, accessor: Node, property: &str, ty: &Ty, written: Option<&str>) {
         let getter = accessor.kind() == "getter";
         // The JVM name kotlinc gives it: `getName`, `setName`, and `isOpen`
         // and `setOpen` for a property named `isOpen`, where what follows
@@ -4430,10 +4663,10 @@ impl Enumerator<'_> {
         self.methods.push(Method {
             name: jvm_name,
             returns,
-            not_null: !nullable,
+            not_null: !written.is_some_and(|written| written.ends_with('?')),
             static_init: self.suppressed_context(),
             functional_field: false,
-            written_returns: None,
+            written_returns: written.map(str::to_owned),
         });
         self.scopes.push(HashMap::new());
         // `get() = value`: the value is what it returns.
@@ -4463,13 +4696,7 @@ impl Enumerator<'_> {
             .unwrap_or_default();
         let declared = kotlin_declared_return(node, self.source);
         let body = named_children(node).find(|child| child.kind() == "function_body");
-        let expression_body = body.and_then(|body| {
-            text(body, self.source)
-                .trim_start()
-                .starts_with('=')
-                .then(|| named_children(body).last())
-                .flatten()
-        });
+        let expression_body = kotlin_expression_body(node, self.source);
         let arity = named_children(node)
             .find(|child| child.kind() == "function_value_parameters")
             .map_or(Some(0), |parameters| {
@@ -4611,13 +4838,7 @@ impl Enumerator<'_> {
         if name.chars().next().is_some_and(char::is_uppercase) {
             return;
         }
-        let arguments = named_children(call)
-            .filter(|child| child.kind() == "value_arguments")
-            .map(|arguments| named_children(arguments).count())
-            .sum::<usize>()
-            + named_children(call)
-                .filter(|child| child.kind() == "annotated_lambda")
-                .count();
+        let arguments = kotlin_arguments(call);
         let receiver = match callee.kind() {
             "navigation_expression" => named_children(callee).next().and_then(|object| match self
                 .kotlin_type_of(object)
@@ -5196,16 +5417,16 @@ impl Enumerator<'_> {
 
     fn kotlin_infix(&mut self, node: Node, context: Context) {
         // The grammar's infix call is an expression, the function's name and
-        // an expression, with any comment among them.
-        let parts = named_children(node)
-            .filter(|part| !part.kind().ends_with("comment"))
-            .collect::<Vec<_>>();
+        // an expression.
+        let parts = named_children(node).collect::<Vec<_>>();
         let (left, name, right) = (parts[0], parts[1], parts[2]);
         let operator = text(name, self.source).to_owned();
         // `and`, `or`, `xor`, `shl`, `shr` and `ushr` are the operators.
-        // The constants read here never include an infix call, so even
-        // `1 shl 3` (which kotlinc folds) is listed.
-        if let Some((to, helper)) = math_of(&operator) {
+        // kotlinc folds one of constants (`1 shl 3`), and leaves nothing to
+        // mutate.
+        if let Some((to, helper)) = math_of(&operator)
+            && self.kotlin_constant_value(node).is_none()
+        {
             let left_ty = self.kotlin_type_of(left);
             if !matches!(left_ty, Ty::Object(_) | Ty::Str) {
                 self.arith(node, left, right, &operator, to, helper);
@@ -5269,13 +5490,7 @@ impl Enumerator<'_> {
                 let prefix = text(node, self.source).starts_with(&operator);
                 let ty = self.kotlin_type_of(operand);
                 if ty.prim().is_some_and(Prim::numeric) || ty == Ty::Unknown {
-                    self.step(
-                        node,
-                        operand,
-                        prefix,
-                        operator == "++",
-                        context == Context::Statement,
-                    );
+                    self.step(node, operand, prefix, operator == "++", context);
                 }
                 self.kotlin_node(operand, Context::Value);
             }
@@ -5338,9 +5553,7 @@ impl Enumerator<'_> {
             .last()
             .filter(|body| *body != condition);
         let last = match body {
-            Some(body) if body.kind() == "block" => named_children(body)
-                .filter(|child| !child.kind().ends_with("comment"))
-                .last(),
+            Some(body) if body.kind() == "block" => named_children(body).last(),
             other => other,
         };
         let Some(last) = last else {
@@ -5365,13 +5578,13 @@ impl Enumerator<'_> {
         let Some(returns) = method.returns.clone() else {
             return;
         };
+        // `get() = throw E()` returns nothing: the throw is all there is.
+        if self.kotlin_type_of(value) == Ty::Nothing {
+            return;
+        }
         let not_null = method.not_null;
         let tail = self.kotlin_tail(value);
         let value = strip_parens(value);
-        // `get() = throw E()` returns nothing: the throw is all there is.
-        if text(value, self.source).starts_with("throw ") {
-            return;
-        }
         let range = (value.start_byte(), value.end_byte());
         // The compiler puts a function's return on the line its value ends.
         let lines = (
@@ -5380,7 +5593,7 @@ impl Enumerator<'_> {
         );
         let mut replacements = Vec::new();
         match &returns {
-            Ty::Void | Ty::Unknown => {}
+            Ty::Void | Ty::Nothing | Ty::Unknown => {}
             Ty::Prim(Prim::Boolean) => {
                 if tail != Tail::One {
                     replacements.push(ReturnValue::True);
@@ -5416,7 +5629,8 @@ impl Enumerator<'_> {
         }
         let witness = method.written_returns.clone();
         let method_name = method.name.clone();
-        let probe = return_probe(value, None, None);
+        let helper = named_helper("wr", &returns, witness.as_deref(), self.language);
+        let probe = return_probe(value, &helper, None, None);
         let before = self.mutants.len();
         for replacement in replacements {
             self.push(
@@ -5431,7 +5645,7 @@ impl Enumerator<'_> {
                     form: Form::Return {
                         value: replacement,
                         witness: witness.clone(),
-                        cast: false,
+                        cast: None,
                     },
                     layer: 0,
                 },
@@ -5585,12 +5799,43 @@ impl Enumerator<'_> {
                     _ => return None,
                 })
             }
+            // `1 shl 4`, `READ or WRITE`: the operators Kotlin spells.
+            "infix_expression" => {
+                let parts = named_children(node).collect::<Vec<_>>();
+                let [left, operator, right] = parts.as_slice() else {
+                    return None;
+                };
+                let left = self.kotlin_constant_value(*left)?;
+                let right = self.kotlin_constant_value(*right)?;
+                Some(match (left, text(*operator, self.source), right) {
+                    (Constant::Number(a), operator, Constant::Number(b)) => {
+                        let (a, b) = (a as i64, b as i64);
+                        let value = match operator {
+                            "and" => a & b,
+                            "or" => a | b,
+                            "xor" => a ^ b,
+                            "shl" => a.wrapping_shl(b as u32),
+                            "shr" | "ushr" => a.wrapping_shr(b as u32),
+                            _ => return None,
+                        };
+                        Constant::Number(value as f64)
+                    }
+                    (Constant::Bool(a), "and", Constant::Bool(b)) => Constant::Bool(a && b),
+                    (Constant::Bool(a), "or", Constant::Bool(b)) => Constant::Bool(a || b),
+                    (Constant::Bool(a), "xor", Constant::Bool(b)) => Constant::Bool(a != b),
+                    _ => return None,
+                })
+            }
             _ => None,
         }
     }
 
     fn kotlin_type_of(&self, node: Node) -> Ty {
         let node = strip_parens(node);
+        let class = self.classes.last().map_or("", |class| class.name.as_str());
+        if kotlin_never_returns(node, self.source, class, self.index) {
+            return Ty::Nothing;
+        }
         match node.kind() {
             "number_literal" | "float_literal" => {
                 let literal = text(node, self.source);
@@ -5625,6 +5870,7 @@ impl Enumerator<'_> {
                 match branches.as_slice() {
                     [a, b] if a == b => a.clone(),
                     [Ty::Prim(a), Ty::Prim(b)] if a.numeric() && b.numeric() => Ty::Unknown,
+                    [a, Ty::Nothing] | [Ty::Nothing, a] => a.clone(),
                     [a, Ty::Null] | [Ty::Null, a] => match a {
                         Ty::Prim(prim) => Ty::Boxed(*prim),
                         other => other.clone(),
@@ -5641,7 +5887,7 @@ impl Enumerator<'_> {
                     .collect::<Vec<_>>();
                 let mut known = types
                     .into_iter()
-                    .filter(|ty| *ty != Ty::Unknown)
+                    .filter(|ty| !matches!(ty, Ty::Unknown | Ty::Nothing))
                     .collect::<Vec<_>>();
                 known.dedup();
                 if known.len() == 1 {
@@ -5668,10 +5914,12 @@ impl Enumerator<'_> {
                     .child_by_field_name("right")
                     .map_or(Ty::Unknown, |n| self.kotlin_type_of(n));
                 if operator == "?:" {
-                    return match left {
-                        Ty::Boxed(prim) => Ty::Prim(prim),
-                        other if other != Ty::Unknown => other,
-                        _ => right,
+                    return match (left, right) {
+                        (Ty::Boxed(prim), _) => Ty::Prim(prim),
+                        // `x ?: error("no x")` is an `x`, of whatever type.
+                        (Ty::Unknown, Ty::Nothing) => Ty::Unknown,
+                        (Ty::Unknown, right) => right,
+                        (left, _) => left,
                     };
                 }
                 if operator == "+" && left == Ty::Str {
@@ -5924,12 +6172,12 @@ fn kotlin_collection_inline(name: &str) -> bool {
     )
 }
 
-/// Whether a property declares a nullable type (`val name: String?`).
-fn nullable_property(property: Node, source: &str) -> bool {
+/// A Kotlin property's type as written, where it is.
+fn kotlin_written_property_type<'s>(property: Node, source: &'s str) -> Option<&'s str> {
     named_children(property)
         .find(|child| child.kind() == "variable_declaration")
         .and_then(|variable| named_children(variable).find(|child| child.kind().ends_with("type")))
-        .is_some_and(|ty| text(ty, source).trim_end().ends_with('?'))
+        .map(|ty| text(ty, source))
 }
 
 /// Whether a function declares a nullable return type: the type between
@@ -6214,6 +6462,7 @@ class K(var count: Int) {
                 package: String::new(),
                 deferred: Vec::new(),
                 root: tree.root_node(),
+                names: Names::default(),
                 java_7: false,
             };
             let var = |ty: Ty, constant: Option<Constant>| Var {
@@ -7710,7 +7959,8 @@ fun ranges(n: Int, a: List<Int>, b: List<Int>, g: () -> Int, x: Int, xs: List<In
         );
         assert_eq!(kotlin_type("(String)"), Ty::Str);
         assert_eq!(kotlin_type("Unit"), Ty::Void);
-        assert_eq!(kotlin_type("Nothing"), Ty::Void);
+        assert_eq!(kotlin_type("Nothing"), Ty::Nothing);
+        assert_eq!(kotlin_type("Nothing?"), Ty::Object("Void".into()));
         assert_eq!(
             kotlin_type("kotlin.collections.List<Int>"),
             Ty::Object("List".into())
@@ -8217,12 +8467,12 @@ class D {
                 Form::Compound {
                     from: "+=",
                     to: "-=",
-                    statement: false
+                    stands: Stands::AsValue
                 },
                 Form::Compound {
                     from: "-=",
                     to: "+=",
-                    statement: false
+                    stands: Stands::AsValue
                 }
             ]
         );

@@ -812,6 +812,39 @@ public final class Supercov {
 
   public static void v(Object value) {}
 
+  /** Evaluates a choice that is a lambda's body, which may have to be a value or a statement. */
+  public static boolean body(boolean value) {
+    return value;
+  }
+
+  public static char body(char value) {
+    return value;
+  }
+
+  public static byte body(byte value) {
+    return value;
+  }
+
+  public static short body(short value) {
+    return value;
+  }
+
+  public static int body(int value) {
+    return value;
+  }
+
+  public static long body(long value) {
+    return value;
+  }
+
+  public static float body(float value) {
+    return value;
+  }
+
+  public static double body(double value) {
+    return value;
+  }
+
   public static boolean lt(int file, int index, int a, int b) {
     return on(file, index) ? a <= b : a < b;
   }
@@ -1082,6 +1115,39 @@ public final class Supercov {
 
   public static char rZ(int file, int index, char value) {
     return on(file, index) ? (char) 0 : value;
+  }
+
+  // Each by its own name, for Kotlin, where the source writes the type
+  // returned: a literal (5 of a Long) and a call typed by where it goes
+  // (Json.decodeFromString(text)) take theirs from the parameter, which
+  // overloads leave open.
+
+  public static byte rZB(int file, int index, byte value) {
+    return rZ(file, index, value);
+  }
+
+  public static short rZS(int file, int index, short value) {
+    return rZ(file, index, value);
+  }
+
+  public static char rZC(int file, int index, char value) {
+    return rZ(file, index, value);
+  }
+
+  public static int rZI(int file, int index, int value) {
+    return rZ(file, index, value);
+  }
+
+  public static long rZJ(int file, int index, long value) {
+    return rZ(file, index, value);
+  }
+
+  public static float rZF(int file, int index, float value) {
+    return rZ(file, index, value);
+  }
+
+  public static double rZD(int file, int index, double value) {
+    return rZ(file, index, value);
   }
 
   public static boolean rT(int file, int index, boolean value) {
@@ -1708,6 +1774,44 @@ public final class Supercov {
   public static <T> T wr(int slot, T value) {
     value(slot, returned(value));
     return value;
+  }
+
+  // By name, as rZI and the rest.
+
+  public static boolean wrZ(int slot, boolean value) {
+    return wr(slot, value);
+  }
+
+  public static byte wrB(int slot, byte value) {
+    return wr(slot, value);
+  }
+
+  public static short wrS(int slot, short value) {
+    return wr(slot, value);
+  }
+
+  public static char wrC(int slot, char value) {
+    return wr(slot, value);
+  }
+
+  public static int wrI(int slot, int value) {
+    return wr(slot, value);
+  }
+
+  public static long wrJ(int slot, long value) {
+    return wr(slot, value);
+  }
+
+  public static float wrF(int slot, float value) {
+    return wr(slot, value);
+  }
+
+  public static double wrD(int slot, double value) {
+    return wr(slot, value);
+  }
+
+  public static <T> T wrL(int slot, T value) {
+    return wr(slot, value);
   }
 
   /**

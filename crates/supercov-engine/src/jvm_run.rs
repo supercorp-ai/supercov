@@ -36,7 +36,8 @@ use crate::{
     frontend_protocol::validate_frontend_report_request,
     integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
     jvm_project::{
-        JvmBuild, PreparedJvmProject, detect_build, jvm_integrity_inputs, prepare_jvm_project,
+        JvmBuild, PreparedJvmProject, detect_build, gradle_tasks, jvm_integrity_inputs, module_of,
+        prepare_jvm_project, source_set_of,
     },
     lifecycle::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
@@ -71,14 +72,17 @@ const SMALL_LINKED_ENTRY: u64 = 4 << 20;
 
 const PACKAGE_DIRECTORY: &str = "com/supercorp/supercov";
 
+/// What the copy's Kotlin calls around its conditions (`kotlin_conditions`).
+const KOTLIN_CONDITIONS_FILE: &str = "SupercovConditions.kt";
+const KOTLIN_CONDITIONS_SOURCE: &str =
+    include_str!("../runtime-assets/jvm/com/supercorp/supercov/SupercovConditions.kt");
+
 /// Where the JUnit Platform looks for listeners to register.
 const SERVICES_FILE: &str = "META-INF/services/org.junit.platform.launcher.TestExecutionListener";
 
 const LISTENER_CLASS: &str = "com.supercorp.supercov.SupercovListener";
 
-/// Where TestNG looks for listeners to register.
-/// The strong pass's driver (`SupercovStrong.java`) and the Kotlin helper
-/// its switches call.
+/// The strong pass's driver.
 const STRONG_SOURCE: &str =
     include_str!("../runtime-assets/jvm/com/supercorp/supercov/SupercovStrong.java");
 const STRONG_PASS_SOURCE: &str =
@@ -94,20 +98,17 @@ const STRONG_LISTENER_SOURCE: &str =
     include_str!("../runtime-assets/jvm/com/supercorp/supercov/SupercovStrongListener.java");
 const STRONG_TESTNG_LISTENER_SOURCE: &str =
     include_str!("../runtime-assets/jvm/com/supercorp/supercov/SupercovStrongTestNGListener.java");
-const KOTLIN_SWITCH_SOURCE: &str =
-    include_str!("../runtime-assets/jvm/com/supercorp/supercov/SupercovSwitch.kt");
 const STRONG_CLASS: &str = "com.supercorp.supercov.SupercovStrong";
 const FILTER_SERVICES_FILE: &str =
     "META-INF/services/org.junit.platform.launcher.PostDiscoveryFilter";
 
-/// What a strong copy holds in place of probes: each switched file's text,
-/// and the modules whose Kotlin needs the helper with the contract.
+/// What a strong copy holds in place of probes: each switched file's text.
 #[derive(Debug, Clone, Default)]
 pub struct StrongWorkspace {
     pub switched: BTreeMap<String, String>,
-    pub kotlin_modules: BTreeSet<String>,
 }
 
+/// Where TestNG looks for listeners to register.
 const TESTNG_SERVICES_FILE: &str = "META-INF/services/org.testng.ITestNGListener";
 
 const TESTNG_LISTENER_CLASS: &str = "com.supercorp.supercov.SupercovTestNGListener";
@@ -116,9 +117,9 @@ const TESTNG_LISTENER_CLASS: &str = "com.supercorp.supercov.SupercovTestNGListen
 ///
 /// This decides which listeners are written, and it has to: each is compiled
 /// from the project's own test sources, so one whose framework is absent would
-/// fail on imports the project never asked for. A project that names neither
-/// gets the platform listener, which is what nearly every JVM suite runs on
-/// and what Kotest and Spock report through.
+/// fail on imports the project never asked for. A project that neither names
+/// one nor imports one gets the platform listener, which is what nearly every
+/// JVM suite runs on and what Kotest and Spock report through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Frameworks {
     platform: bool,
@@ -126,6 +127,9 @@ struct Frameworks {
     /// JUnit 4 with no platform engine beside it. Supercov cannot attribute
     /// such a suite, and must not try: see `frameworks`.
     junit4: bool,
+    /// JUnit 4 tests written with Kotlin's own annotations and assertions
+    /// (`kotlin.test`), of which each framework has a variant.
+    kotlin_test: bool,
 }
 
 /// A Gradle version catalog, read as the accessors a build file writes.
@@ -211,7 +215,16 @@ fn with_catalog(text: &str, catalog: &BTreeMap<String, String>) -> String {
     out
 }
 
-fn frameworks(build_file: &str) -> Frameworks {
+/// What a module runs on where nothing says.
+const ON_THE_PLATFORM: Frameworks = Frameworks {
+    platform: true,
+    testng: false,
+    junit4: false,
+    kotlin_test: false,
+};
+
+/// The frameworks a build names; nothing where it names none.
+fn frameworks(build_file: &str) -> Option<Frameworks> {
     let testng = build_file.contains("testng");
     // The platform is what Jupiter, Vintage, Kotest and Spock all run on.
     let platform = [
@@ -237,18 +250,81 @@ fn frameworks(build_file: &str) -> Frameworks {
                 .match_indices(name)
                 .any(|(at, _)| !build_file[at + name.len()..].starts_with('5'))
         });
-    let junit4 = !platform
-        && (build_file.contains("<groupId>junit</groupId>")
-            || build_file.contains("'junit:junit")
-            || kotlin_junit4)
-        || build_file.contains("\"junit:junit");
-    Frameworks {
-        // A TestNG-only or JUnit-4-only project would fail on a platform
-        // listener, so the fallback applies only when nothing was recognised.
-        platform: platform || !(testng || junit4),
+    let junit4 = kotlin_junit4
+        || ["<groupId>junit</groupId>", "'junit:junit", "\"junit:junit"]
+            .iter()
+            .any(|name| build_file.contains(name));
+    (platform || testng || junit4).then_some(Frameworks {
+        platform,
         testng,
         junit4: junit4 && !platform,
+        kotlin_test: false,
+    })
+}
+
+/// The names a Java or Kotlin file imports.
+fn imports(source: &str) -> impl Iterator<Item = &str> {
+    source.lines().filter_map(|line| {
+        let name = line.trim_start().strip_prefix("import ")?.trim_start();
+        Some(name.strip_prefix("static ").unwrap_or(name).trim_start())
+    })
+}
+
+/// The frameworks a module's tests are written for, by the names they import.
+/// Asked where the build names none, because a plugin of its own or a parent
+/// that is not at hand brings it.
+///
+/// Kotlin's own annotations (`kotlin.test`) are those of the framework the
+/// test task runs on: JUnit 4, until the build asks for the platform, which
+/// `on_platform` says it does.
+fn imported_frameworks(
+    imported: &BTreeSet<String>,
+    on_platform: impl Fn() -> bool,
+) -> Option<Frameworks> {
+    let any = |packages: &[&str]| {
+        imported
+            .iter()
+            .any(|name| packages.iter().any(|package| name.starts_with(package)))
+    };
+    let platform = any(&[
+        "org.junit.jupiter.",
+        "org.junit.platform.",
+        "io.kotest.",
+        "spock.",
+    ]);
+    let testng = any(&["org.testng."]);
+    let junit4 = any(&["org.junit.", "junit.framework."]);
+    if platform || testng || junit4 {
+        return Some(Frameworks {
+            platform,
+            testng,
+            junit4: junit4 && !platform,
+            kotlin_test: false,
+        });
     }
+    any(&["kotlin.test."]).then(|| {
+        let platform = on_platform();
+        Frameworks {
+            platform,
+            testng: false,
+            junit4: !platform,
+            kotlin_test: false,
+        }
+    })
+}
+
+/// Whether a Gradle build runs tests on the JUnit Platform: a script of it
+/// says so, or a plugin of its own.
+fn asks_for_the_platform(workspace: &Path, files: &crate::jvm_project::JvmFiles) -> bool {
+    files
+        .dependency_files
+        .iter()
+        .cloned()
+        .chain(files.sources.iter().map(|(file, _)| PathBuf::from(file)))
+        .any(|file| {
+            fs::read_to_string(workspace.join(file))
+                .is_ok_and(|text| text.contains("useJUnitPlatform"))
+        })
 }
 
 /// The modules a test command names, by directory, when it names any:
@@ -256,36 +332,13 @@ fn frameworks(build_file: &str) -> Frameworks {
 /// Nothing when the command runs every module, as `gradle test` and
 /// `mvn test` do.
 fn named_modules(build: JvmBuild, command: &[String]) -> Option<BTreeSet<String>> {
-    let arguments = command.get(1..).unwrap_or_default();
     match build {
         JvmBuild::Gradle => {
             let mut named = BTreeSet::new();
-            let mut skip = false;
-            for argument in arguments {
-                if std::mem::take(&mut skip) {
-                    continue;
-                }
-                if argument.starts_with('-') {
-                    // Flags whose value is the next argument; `-x :a:test`
-                    // excludes a task rather than asking for it.
-                    skip = matches!(
-                        argument.as_str(),
-                        "-x" | "--exclude-task"
-                            | "--tests"
-                            | "-p"
-                            | "--project-dir"
-                            | "-c"
-                            | "--settings-file"
-                            | "-I"
-                            | "--init-script"
-                            | "-g"
-                            | "--gradle-user-home"
-                    );
-                    continue;
-                }
+            for task in gradle_tasks(command) {
                 // An unqualified task runs in every project; `:test` is the
                 // root project's own.
-                let qualified = argument.strip_prefix(':')?;
+                let qualified = task.strip_prefix(':')?;
                 let project = qualified.rsplit_once(':').map_or("", |(p, _)| p);
                 named.insert(if project.is_empty() {
                     ".".to_owned()
@@ -296,6 +349,7 @@ fn named_modules(build: JvmBuild, command: &[String]) -> Option<BTreeSet<String>
             (!named.is_empty()).then_some(named)
         }
         JvmBuild::Maven => {
+            let arguments = command.get(1..).unwrap_or_default();
             let at = arguments
                 .iter()
                 .position(|a| a == "-pl" || a == "--projects")?;
@@ -515,6 +569,35 @@ fn write(path: &Path, contents: &str) -> Result<(), String> {
     let parent = path.parent().unwrap_or(path);
     fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     fs::write(path, contents).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Where the copy holds the helpers its Kotlin calls (`kotlin_conditions`):
+/// beside a file that calls them, which its build compiles whatever its
+/// directories are called, once for each source set, and once where one
+/// source set is part of another: a Multiplatform module's `jvmMain` sees
+/// what `commonMain` declares.
+fn kotlin_helper_files<'a>(
+    instrumented: impl Iterator<Item = (&'a String, &'a String)>,
+) -> BTreeSet<String> {
+    let mut beside = BTreeMap::<(String, &str), &str>::new();
+    for (relative, text) in instrumented {
+        let set = source_set_of(relative).unwrap_or_default();
+        if relative.ends_with(".kt") && text.contains(crate::kotlin_conditions::CALLED) {
+            beside.entry((module_of(relative), set)).or_insert(relative);
+        }
+    }
+    beside
+        .iter()
+        .filter(|((module, set), _)| {
+            *set != "jvmMain" || !beside.contains_key(&(module.clone(), "commonMain"))
+        })
+        .map(|(_, file)| {
+            let directory = file.rsplit_once('/').map_or("", |(directory, _)| directory);
+            format!("{directory}/{KOTLIN_CONDITIONS_FILE}")
+                .trim_start_matches('/')
+                .to_owned()
+        })
+        .collect()
 }
 
 /// The source root Supercov's own Java lands in for a given source set.
@@ -741,7 +824,7 @@ fn maven_effective_in(directory: &Path, pom: &str, repository: Option<&Path>) ->
         }
         let local = fs::read_to_string(&on_disk)
             .ok()
-            .filter(|text| xml_block(text, "artifactId").is_some_and(|a| a.trim() == artifact));
+            .filter(|text| maven_artifact(text).is_some_and(|own| own == artifact));
         let (text, found) = match local {
             Some(text) => (text, on_disk),
             None => match repository.map(|repo| {
@@ -783,6 +866,13 @@ fn maven_effective_in(directory: &Path, pom: &str, repository: Option<&Path>) ->
         }
     }
     out
+}
+
+/// The artifact a pom is: the first it names outside its own `<parent>`.
+fn maven_artifact(pom: &str) -> Option<String> {
+    let parent = xml_block(pom, "parent").unwrap_or_default();
+    let own = xml_block(&pom.replacen(&parent, "", 1), "artifactId")?;
+    Some(own.trim().to_owned())
 }
 
 /// The text inside the first `<name>...</name>`.
@@ -956,11 +1046,12 @@ fn project_dependencies_end(pom: &str) -> Option<usize> {
 /// has the artifact and still cannot compile a listener, so the question is
 /// which configuration declares it, not whether one does.
 fn declares_launcher_for_compilation(build_file: &str) -> bool {
-    build_file.lines().any(|line| {
-        line.contains(LAUNCHER_ARTIFACT)
+    // A block may be written on one line, its declarations apart by `;`.
+    build_file.split(['\n', ';', '{', '}']).any(|declaration| {
+        declaration.contains(LAUNCHER_ARTIFACT)
             && ["testImplementation", "testCompileOnly", "testApi"]
                 .iter()
-                .any(|configuration| line.contains(configuration))
+                .any(|configuration| declaration.contains(configuration))
     })
 }
 
@@ -1018,32 +1109,15 @@ fn gradle_with_launcher(
         body.push_str("        }\n");
     }
     if !junit4.is_empty() {
-        // The root is `.` to Supercov and the empty path to Gradle.
-        let quote = |text: &str| {
-            let text = if text == "." { "" } else { text };
-            format!("\"{}\"", text.replace('\\', "/"))
-        };
-        let projects = junit4
-            .iter()
-            .map(|p| quote(p))
-            .collect::<Vec<_>>()
-            .join(", ");
-        // The project's directory relative to the root, with forward slashes
-        // on every OS: the same spelling `junit4` uses.
-        let relative =
-            "rootDir.toPath().relativize(projectDir.toPath()).toString().replace('\\\\', '/')";
-        let (list, test_tasks) = if kotlin {
-            (
-                format!("listOf({projects})"),
-                "tasks.withType<Test>().configureEach",
-            )
+        let test_tasks = if kotlin {
+            "tasks.withType<Test>().configureEach"
         } else {
-            (
-                format!("[{projects}]"),
-                "tasks.withType(Test).configureEach",
-            )
+            "tasks.withType(Test).configureEach"
         };
-        body.push_str(&format!("        if ({relative} in {list}) {{\n"));
+        body.push_str(&format!(
+            "        if ({GRADLE_DIRECTORY} in {}) {{\n",
+            gradle_list(junit4, kotlin)
+        ));
         body.push_str("            dependencies {\n");
         // Vintage is versioned with Jupiter, not with the platform.
         body.push_str(&dependency(
@@ -1069,6 +1143,174 @@ fn gradle_with_launcher(
         "{build_file}\n// Added by Supercov: the JUnit Platform listener that attributes coverage\n// to each test is compiled from each project's own test sources, and the\n// launcher API it implements is on the test runtime classpath but not the\n// compile one. JUnit 4 tests run on the platform through Vintage.\nallprojects {{\n    plugins.withId({plugin}) {{\n{body}    }}\n}}\n"
     ))
 }
+
+/// A project's directory relative to its build's root, in a Gradle script of
+/// either dialect: with forward slashes on every OS, as Supercov has it.
+const GRADLE_DIRECTORY: &str =
+    "rootDir.toPath().relativize(projectDir.toPath()).toString().replace('\\\\', '/')";
+
+/// Projects by their [`GRADLE_DIRECTORY`], as a list in a Gradle script.
+fn gradle_list(projects: &[String], kotlin: bool) -> String {
+    let quoted = projects
+        .iter()
+        // The root is `.` to Supercov and the empty path to Gradle.
+        .map(|project| if project == "." { "" } else { project })
+        .map(|project| format!("\"{project}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if kotlin {
+        format!("listOf<String>({quoted})")
+    } else {
+        format!("[{quoted}]")
+    }
+}
+
+/// Keeps Kotlin's own annotations and assertions (`kotlin.test`) on JUnit 4 in
+/// `projects`, whose JUnit 4 tests run on the platform in the copy. Kotlin's
+/// plugin gives a module the variant for what its test task runs on, which
+/// would be Jupiter's then: a class with JUnit 4's rules would run without
+/// them, and one that imports JUnit 4 would not compile.
+fn gradle_kotlin_test(kotlin: bool, projects: &[String]) -> String {
+    let template = if kotlin {
+        GRADLE_KOTLIN_TEST_KOTLIN
+    } else {
+        GRADLE_KOTLIN_TEST_GROOVY
+    };
+    template
+        .replace("DIRECTORY", GRADLE_DIRECTORY)
+        .replace("PROJECTS", &gradle_list(projects, kotlin))
+}
+
+const GRADLE_KOTLIN_TEST_KOTLIN: &str = r#"
+// Added by Supercov: Kotlin's own test annotations and assertions stay the
+// ones on JUnit 4, where Kotlin's plugin would pick the ones on Jupiter.
+allprojects {
+    if (DIRECTORY in PROJECTS) {
+        configurations.matching { it.name == "testImplementation" || it.name == "jvmTestImplementation" }.configureEach {
+            project.dependencies.add(name, "org.jetbrains.kotlin:kotlin-test-junit")
+        }
+        configurations.configureEach {
+            resolutionStrategy.capabilitiesResolution.withCapability("org.jetbrains.kotlin:kotlin-test-framework-impl") {
+                candidates.find { "kotlin-test-junit:" in it.id.displayName }?.let { select(it) }
+            }
+        }
+    }
+}
+"#;
+
+const GRADLE_KOTLIN_TEST_GROOVY: &str = r#"
+// Added by Supercov: Kotlin's own test annotations and assertions stay the
+// ones on JUnit 4, where Kotlin's plugin would pick the ones on Jupiter.
+allprojects {
+    if (DIRECTORY in PROJECTS) {
+        configurations.matching { it.name == 'testImplementation' || it.name == 'jvmTestImplementation' }.configureEach {
+            project.dependencies.add(it.name, 'org.jetbrains.kotlin:kotlin-test-junit')
+        }
+        configurations.configureEach {
+            resolutionStrategy.capabilitiesResolution.withCapability('org.jetbrains.kotlin:kotlin-test-framework-impl') {
+                def named = candidates.find { it.id.displayName.contains('kotlin-test-junit:') }
+                if (named != null) {
+                    select(named)
+                }
+            }
+        }
+    }
+}
+"#;
+
+/// What a Kotlin Multiplatform module needs for Supercov's Java beside its
+/// Kotlin for the JVM, in the build's script: what [`gradle_with_launcher`]
+/// adds, in the configurations such a module has instead. `junit4` names the
+/// modules whose tests are JUnit 4, by directory.
+///
+/// The configurations are added to as they are made: a module makes them when
+/// it declares its JVM target, after its plugin is applied. Kotlin before
+/// 2.1.20 compiles the Java of a target only where that is asked for, and an
+/// Android module refuses it.
+fn gradle_multiplatform(kotlin: bool, platform: Option<&str>, junit4: &[String]) -> String {
+    let coordinate = |group: &str, artifact: &str, version: Option<String>| {
+        let version = version.map_or(String::new(), |version| format!(":{version}"));
+        format!("{group}:{artifact}{version}")
+    };
+    let launcher = coordinate(
+        "org.junit.platform",
+        LAUNCHER_ARTIFACT,
+        platform.map(str::to_owned),
+    );
+    let vintage = coordinate(
+        "org.junit.vintage",
+        VINTAGE_ARTIFACT,
+        platform.map(engine_version_of_platform),
+    );
+    let template = if kotlin {
+        GRADLE_MULTIPLATFORM_KOTLIN
+    } else {
+        GRADLE_MULTIPLATFORM_GROOVY
+    };
+    template
+        .replace("LAUNCHER", &launcher)
+        .replace("VINTAGE", &vintage)
+        .replace("DIRECTORY", GRADLE_DIRECTORY)
+        .replace("JUNIT4", &gradle_list(junit4, kotlin))
+}
+
+const GRADLE_MULTIPLATFORM_KOTLIN: &str = r#"
+// Added by Supercov: the same for a Kotlin Multiplatform module's JVM target.
+allprojects {
+    plugins.withId("org.jetbrains.kotlin.multiplatform") {
+        configurations.matching { it.name == "jvmTestImplementation" }.configureEach {
+            project.dependencies.add(name, "LAUNCHER")
+        }
+        val plugin = plugins.getPlugin("org.jetbrains.kotlin.multiplatform")
+        val version = plugin.javaClass.getMethod("getPluginVersion").invoke(plugin).toString().substringBefore('-')
+        if (org.gradle.util.GradleVersion.version(version) < org.gradle.util.GradleVersion.version("2.1.20")) {
+            val extension = extensions.getByName("kotlin")
+            @Suppress("UNCHECKED_CAST")
+            val targets = extension.javaClass.getMethod("getTargets").invoke(extension) as DomainObjectCollection<Named>
+            targets.all {
+                if (name == "jvm" && !plugins.hasPlugin("com.android.base")) {
+                    javaClass.getMethod("withJava").invoke(this)
+                }
+            }
+        }
+        if (DIRECTORY in JUNIT4) {
+            configurations.matching { it.name == "jvmTestRuntimeOnly" }.configureEach {
+                project.dependencies.add(name, "VINTAGE")
+            }
+            tasks.withType<Test>().configureEach {
+                useJUnitPlatform()
+            }
+        }
+    }
+}
+"#;
+
+const GRADLE_MULTIPLATFORM_GROOVY: &str = r#"
+// Added by Supercov: the same for a Kotlin Multiplatform module's JVM target.
+allprojects {
+    plugins.withId('org.jetbrains.kotlin.multiplatform') {
+        configurations.matching { it.name == 'jvmTestImplementation' }.configureEach {
+            project.dependencies.add(it.name, 'LAUNCHER')
+        }
+        def version = plugins.getPlugin('org.jetbrains.kotlin.multiplatform').pluginVersion.toString().split('-')[0]
+        if (org.gradle.util.GradleVersion.version(version) < org.gradle.util.GradleVersion.version('2.1.20')) {
+            extensions.getByName('kotlin').targets.all { target ->
+                if (target.name == 'jvm' && !plugins.hasPlugin('com.android.base')) {
+                    target.withJava()
+                }
+            }
+        }
+        if (DIRECTORY in JUNIT4) {
+            configurations.matching { it.name == 'jvmTestRuntimeOnly' }.configureEach {
+                project.dependencies.add(it.name, 'VINTAGE')
+            }
+            tasks.withType(Test).configureEach {
+                useJUnitPlatform()
+            }
+        }
+    }
+}
+"#;
 
 /// A version catalog's JUnit entries in the form the build files use:
 /// `junit-bom` when it names the BOM, and
@@ -1266,21 +1508,31 @@ struct GradleScript {
 /// The root script of `build`, one of [`gradle_builds`], with what the
 /// listeners of its modules need and its tests always run. `tested` are the
 /// project's modules whose tests a listener is compiled with.
-fn gradle_script(workspace: &Path, build: &str, tested: &[(&str, Frameworks)]) -> GradleScript {
+fn gradle_script(workspace: &Path, build: &str, tested: &[&JvmModule]) -> GradleScript {
     let directory = workspace.join(build);
     let own = tested
         .iter()
-        .filter_map(|(module, frameworks)| {
-            within_build(build, module).map(|inside| (inside, *frameworks))
+        .filter_map(|module| {
+            within_build(build, &module.directory)
+                .map(|inside| (inside, module.multiplatform, module.frameworks))
         })
         .collect::<Vec<_>>();
     // A module on TestNG as well keeps Gradle's TestNG framework: its own
     // listener attributes it.
-    let junit4 = own
-        .iter()
-        .filter(|(_, frameworks)| frameworks.junit4 && !frameworks.testng)
-        .map(|(inside, _)| inside.clone())
-        .collect::<Vec<_>>();
+    let on_junit4 = |chosen: &dyn Fn(bool, Frameworks) -> bool| {
+        own.iter()
+            .filter(|(_, multiplatform, frameworks)| {
+                frameworks.junit4 && !frameworks.testng && chosen(*multiplatform, *frameworks)
+            })
+            .map(|(inside, ..)| inside.clone())
+            .collect::<Vec<_>>()
+    };
+    let junit4 = on_junit4(&|multiplatform, _| !multiplatform);
+    let listened = |of: bool| {
+        own.iter().any(|(_, multiplatform, frameworks)| {
+            *multiplatform == of && (frameworks.platform || frameworks.junit4)
+        })
+    };
     // A build whose root holds only its settings, each project with a build
     // file of its own, gets a root build file in the copy: Gradle reads one
     // there as well, and the `allprojects` block reaches every project from
@@ -1300,13 +1552,23 @@ fn gradle_script(workspace: &Path, build: &str, tested: &[(&str, Frameworks)]) -
         .iter()
         .find_map(|root| fs::read_to_string(root.join("gradle/libs.versions.toml")).ok())
         .unwrap_or_default();
-    let with_launcher = own
-        .iter()
-        .any(|(_, frameworks)| frameworks.platform || frameworks.junit4)
+    let with_launcher = listened(false)
         .then(|| gradle_with_launcher(&existing, kotlin, &catalog, &junit4))
         .flatten();
-    let launcher = with_launcher.is_some();
+    let mut launcher = with_launcher.is_some();
+    let mut vintage = launcher && !junit4.is_empty();
     let mut text = with_launcher.unwrap_or_else(|| existing.clone());
+    if listened(true) {
+        let junit4 = on_junit4(&|multiplatform, _| multiplatform);
+        let platform = launcher_version(&format!("{existing}\n{}", catalog_versions(&catalog)));
+        text.push_str(&gradle_multiplatform(kotlin, platform.as_deref(), &junit4));
+        launcher = true;
+        vintage |= !junit4.is_empty();
+    }
+    let kotlin_test = on_junit4(&|_, frameworks| frameworks.kotlin_test);
+    if !kotlin_test.is_empty() {
+        text.push_str(&gradle_kotlin_test(kotlin, &kotlin_test));
+    }
     text.push_str(&gradle_tests_always_run(kotlin));
     // A directory below the root with settings of its own may be a project of
     // the build around it, whose script says this already.
@@ -1322,7 +1584,7 @@ fn gradle_script(workspace: &Path, build: &str, tested: &[(&str, Frameworks)]) -
         },
         text,
         launcher,
-        vintage: launcher && !junit4.is_empty(),
+        vintage,
     }
 }
 
@@ -1363,6 +1625,28 @@ struct JvmModule {
     /// a name of its own so none overwrites another.
     evidence: PathBuf,
     has_tests: bool,
+    /// Kotlin Multiplatform: what is built for the JVM alone is in
+    /// `src/jvmMain` and `src/jvmTest`.
+    multiplatform: bool,
+    frameworks: Frameworks,
+}
+
+impl JvmModule {
+    fn main(&self) -> &'static str {
+        if self.multiplatform {
+            "jvmMain"
+        } else {
+            "main"
+        }
+    }
+
+    fn test(&self) -> &'static str {
+        if self.multiplatform {
+            "jvmTest"
+        } else {
+            "test"
+        }
+    }
 }
 
 struct InstrumentedWorkspace {
@@ -1399,20 +1683,6 @@ struct InstrumentedWorkspace {
     modular: Vec<String>,
 }
 
-/// The module a `src/main/...` or `src/test/...` path belongs to.
-///
-/// The build root for a single-project build, and the subdirectory holding
-/// that source set otherwise. Derived from the paths themselves rather than
-/// from the build file, because Maven's `<modules>` and Gradle's
-/// `settings.gradle` say the same thing in two languages and the layout says
-/// it in one.
-fn module_of(relative: &str) -> String {
-    match relative.find("src/") {
-        Some(0) | None => ".".to_owned(),
-        Some(at) => relative[..at].trim_end_matches('/').to_owned(),
-    }
-}
-
 /// The class a test's reported name belongs to, as JUnit names it:
 /// `CalculatorTest#zeroIsNamed()`, or a DSL framework's own wording.
 fn class_of(test_name: &str) -> Option<&str> {
@@ -1438,15 +1708,33 @@ fn declaring_file(declared_in: &BTreeMap<String, String>, class: &str) -> Option
     by_path.or_else(|| declared_in.get(simple)).cloned()
 }
 
+/// The Kotlin Multiplatform modules among a project's, by directory: their
+/// source sets are named for the targets that share them.
+fn multiplatform_modules(files: &crate::jvm_project::JvmFiles) -> BTreeSet<String> {
+    files
+        .sources
+        .iter()
+        .chain(&files.tests)
+        .filter(|(file, _)| {
+            matches!(
+                source_set_of(file),
+                Some("commonMain" | "jvmMain" | "commonTest" | "jvmTest")
+            )
+        })
+        .map(|(file, _)| module_of(file))
+        .collect()
+}
+
 fn instrument_workspace(
     workspace: &Path,
     evidence_directory: &Path,
+    command: &[String],
     exact_attribution: bool,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     strong: Option<&StrongWorkspace>,
 ) -> Result<InstrumentedWorkspace, String> {
-    let mut project = prepare_jvm_project(workspace, roots)?;
-    let build = detect_build(workspace);
+    let mut project = prepare_jvm_project(workspace, command, roots)?;
+    let build = detect_build(workspace, command);
 
     // A strong copy holds no probe: each file with a mutant the pass runs
     // holds its switches, and every other file is as written.
@@ -1464,6 +1752,10 @@ fn instrument_workspace(
     }
     for (relative, instrumented) in &project.instrumented {
         write(&workspace.join(relative), instrumented)?;
+    }
+    for file in kotlin_helper_files(project.instrumented.iter().map(|(file, text)| (file, text))) {
+        // fault-site: jvm-run.instrument-workspace.kotlin-conditions
+        write(&workspace.join(file), KOTLIN_CONDITIONS_SOURCE)?;
     }
 
     if strong.is_some() {
@@ -1491,6 +1783,9 @@ fn instrument_workspace(
     // the whole tree at once answers neither: the platform listener would go
     // into the JUnit 4 module, where it cannot work, and the launcher with it,
     // where it makes the build choose a provider that finds no engine.
+    //
+    // Asked before a build file is rewritten: once the root's names the
+    // launcher, every module reads as one on the platform.
     let catalog = version_catalog(workspace);
     let frameworks_of = |directory: &str| -> Frameworks {
         let names = ["pom.xml", "build.gradle.kts", "build.gradle"];
@@ -1505,7 +1800,34 @@ fn instrument_workspace(
             text.push('\n');
             text.push_str(&own);
         }
-        frameworks(&with_catalog(&text, &catalog))
+        let imported = std::cell::LazyCell::new(|| {
+            project
+                .files
+                .tests
+                .iter()
+                .filter(|(file, _)| module_of(file) == directory)
+                .filter_map(|(file, _)| fs::read_to_string(workspace.join(file)).ok())
+                .flat_map(|text| imports(&text).map(str::to_owned).collect::<Vec<_>>())
+                .collect::<BTreeSet<_>>()
+        });
+        let text = with_catalog(&text, &catalog);
+        let found = frameworks(&text)
+            .or_else(|| {
+                imported_frameworks(&imported, || {
+                    build != JvmBuild::Gradle || asks_for_the_platform(workspace, &project.files)
+                })
+            })
+            .unwrap_or(ON_THE_PLATFORM);
+        let kotlin_test = || {
+            ["kotlin-test", "kotlin(\"test"]
+                .iter()
+                .any(|name| text.contains(name))
+                || imported.iter().any(|name| name.starts_with("kotlin.test."))
+        };
+        Frameworks {
+            kotlin_test: found.junit4 && build == JvmBuild::Gradle && kotlin_test(),
+            ..found
+        }
     };
     let mut unmeasurable: Vec<String> = Vec::new();
     let mut modular: Vec<String> = Vec::new();
@@ -1533,10 +1855,13 @@ fn instrument_workspace(
             modules.insert(module, true);
         }
     });
+    let multiplatform = multiplatform_modules(&project.files);
 
     let modules = modules
         .into_iter()
         .map(|(directory, has_tests)| JvmModule {
+            multiplatform: multiplatform.contains(&directory),
+            frameworks: frameworks_of(&directory),
             evidence: evidence_directory.join(
                 directory
                     .chars()
@@ -1552,7 +1877,7 @@ fn instrument_workspace(
     modules
         .iter()
         .try_for_each(|module| -> Result<(), String> {
-            let frameworks = frameworks_of(&module.directory);
+            let frameworks = module.frameworks;
             let at = |source_set: &str| {
                 workspace
                     .join(&module.directory)
@@ -1564,7 +1889,7 @@ fn instrument_workspace(
             // own sources. The class is identical everywhere, and each module's
             // tests fork a JVM that loads exactly one of them.
             write(
-                &at("main").join("Supercov.java"),
+                &at(module.main()).join("Supercov.java"),
                 &runtime_source(probe_count),
             )?;
             if !module.has_tests {
@@ -1589,7 +1914,7 @@ fn instrument_workspace(
             // nothing it could have had.
             if workspace
                 .join(&module.directory)
-                .join(source_root("test"))
+                .join(source_root(module.test()))
                 .join("module-info.java")
                 .exists()
             {
@@ -1598,7 +1923,7 @@ fn instrument_workspace(
             }
             // The listeners and their configuration go in the test source set,
             // because only the test classpath has the frameworks to listen to.
-            let test = at("test");
+            let test = at(module.test());
             write(
                 &test.join("SupercovConfig.java"),
                 &configuration(&project.decision_widths, &module.evidence)
@@ -1624,19 +1949,6 @@ fn instrument_workspace(
                     // fault-site: jvm-run.instrument-workspace.strong-testng
                     write(&test.join("SupercovStrongTestNG.java"), STRONG_TESTNG_SOURCE)?;
                 }
-            }
-            if let Some(strong) = strong
-                && strong.kotlin_modules.contains(&module.directory)
-            {
-                // fault-site: jvm-run.instrument-workspace.kotlin-switch
-                write(
-                    &workspace
-                        .join(&module.directory)
-                        .join("src/main/kotlin")
-                        .join(PACKAGE_DIRECTORY)
-                        .join("SupercovSwitch.kt"),
-                    KOTLIN_SWITCH_SOURCE,
-                )?;
             }
             if frameworks.testng {
                 // fault-site: jvm-run.instrument-workspace.write-1
@@ -1690,10 +2002,7 @@ fn instrument_workspace(
                 // A TestNG module needs none of this: it already depends on
                 // the framework its own listener implements, and the launcher
                 // would only change which provider the build chooses.
-                .filter(|module| {
-                    let frameworks = frameworks_of(&module.directory);
-                    frameworks.platform || frameworks.junit4
-                })
+                .filter(|module| module.frameworks.platform || module.frameworks.junit4)
             {
                 let pom = workspace.join(&module.directory).join("pom.xml");
                 let Ok(existing) = fs::read_to_string(&pom) else {
@@ -1704,7 +2013,7 @@ fn instrument_workspace(
                 // engine at all.
                 let platform =
                     maven_launcher_version(&workspace.join(&module.directory), &existing);
-                let updated = if frameworks_of(&module.directory).junit4 {
+                let updated = if module.frameworks.junit4 {
                     added_vintage = true;
                     maven_with_vintage(&existing, platform)
                 } else {
@@ -1717,13 +2026,11 @@ fn instrument_workspace(
             }
         }
         JvmBuild::Gradle => {
-            // Read before any script is rewritten: once the root's names the
-            // launcher, every module reads as one on the platform. A module
-            // whose tests take no listener needs nothing to compile one.
+            // A module whose tests take no listener needs nothing to compile
+            // one.
             let tested = modules
                 .iter()
                 .filter(|module| module.has_tests && !modular.contains(&module.directory))
-                .map(|module| (module.directory.as_str(), frameworks_of(&module.directory)))
                 .collect::<Vec<_>>();
             gradle_builds(workspace, &modules).iter().try_for_each(
                 |build| -> Result<(), String> {
@@ -1747,11 +2054,15 @@ fn instrument_workspace(
             && !unmeasurable.contains(&module.directory)
             && !modular.contains(&module.directory)
     }) {
-        let frameworks = frameworks_of(&module.directory);
-        let resources = workspace.join(&module.directory).join("src/test/resources");
         // A JUnit 4 module runs on the platform by now, through the Vintage
-        // engine added above, and reads as a platform module.
-        if frameworks.platform && strong.is_some() {
+        // engine added above.
+        let on_platform = module.frameworks.platform || module.frameworks.junit4;
+        let resources = workspace
+            .join(&module.directory)
+            .join("src")
+            .join(module.test())
+            .join("resources");
+        if on_platform && strong.is_some() {
             // A strong pass's driver in place of the listener: it measures
             // nothing, and its filter leaves the build's own run empty.
             // fault-site: jvm-run.instrument-workspace.strong-services
@@ -1761,7 +2072,7 @@ fn instrument_workspace(
                 &resources.join(FILTER_SERVICES_FILE),
                 &format!("{STRONG_CLASS}\n"),
             )?;
-        } else if frameworks.platform {
+        } else if on_platform {
             // The build output carried over from a strong pass still names its
             // filter, whose class this copy lacks: Maven copies resources and
             // removes none, and the platform starts no test without a class
@@ -1801,7 +2112,7 @@ fn instrument_workspace(
                 concurrent.insert(module.directory.clone());
             }
         }
-        if frameworks.testng {
+        if module.frameworks.testng {
             // fault-site: jvm-run.instrument-workspace.write-5
             write(
                 &resources.join(TESTNG_SERVICES_FILE),
@@ -2136,6 +2447,9 @@ fn instrument_ant(
         directory: ".".into(),
         evidence: evidence_directory.join("ant"),
         has_tests: !project.files.tests.is_empty(),
+        multiplatform: false,
+        // Its own formatter attributes every JUnit; nothing is added to it.
+        frameworks: ON_THE_PLATFORM,
     };
     // The formatter's sources and classes live beside the evidence, in the
     // run's own directory: nothing of the project's, copied or synced.
@@ -2528,7 +2842,7 @@ pub fn current_jvm_integrity(
 ) -> Result<crate::run_store::RunIntegrity, String> {
     // fault-site: jvm-run.current-jvm-integrity
     let root = canonicalize_simplified(root).map_err(|error| error.to_string())?;
-    let files = crate::jvm_project::discover_jvm_files(&root)?;
+    let files = crate::jvm_project::discover_jvm_files(&root, command)?;
     let mut inputs = jvm_integrity_inputs(&files, command);
     crate::source_discovery::fold_roots_into_configuration(
         &mut inputs.execution_configuration,
@@ -2577,7 +2891,7 @@ pub fn run_direct_jvm(
         }
 
         let adapter_started = Instant::now();
-        let files = crate::jvm_project::discover_jvm_files(&root)?;
+        let files = crate::jvm_project::discover_jvm_files(&root, &request.command)?;
         let source_roots = crate::source_discovery::configured_source_roots(
             &std::env::vars().collect::<std::collections::BTreeMap<_, _>>(),
         );
@@ -2598,7 +2912,7 @@ pub fn run_direct_jvm(
         let workspace_started = Instant::now();
         recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
         let carried = carried_build(
-            detect_build(&root),
+            detect_build(&root, &request.command),
             &crate::workspace::cached_workspace_path(&root, &lock),
         );
         let workspace = prepare_cached_workspace(&root, &lock, &carried.outputs)
@@ -2614,6 +2928,7 @@ pub fn run_direct_jvm(
         let instrumented = instrument_workspace(
             &workspace,
             &evidence_directory,
+            &request.command,
             request.exact_attribution,
             roots.as_ref(),
             None,
@@ -3127,7 +3442,7 @@ impl JvmServer {
         run_id: &str,
         command: &[String],
     ) -> Result<Option<Self>, String> {
-        let files = crate::jvm_project::discover_jvm_files(root)?;
+        let files = crate::jvm_project::discover_jvm_files(root, command)?;
         if files.sources.is_empty() {
             return Ok(None);
         }
@@ -3158,7 +3473,7 @@ impl JvmServer {
             &FrontendIntegrityInputs::embedded_jvm(),
         )
         .map_err(|error| error.to_string())?;
-        let project = prepare_jvm_project(workspace, roots.as_ref())?;
+        let project = prepare_jvm_project(workspace, command, roots.as_ref())?;
         if project.instrumented.is_empty() {
             return Ok(None);
         }
@@ -3174,7 +3489,14 @@ impl JvmServer {
             .keys()
             .max()
             .map_or(0, |highest| *highest as usize + 1);
+        kotlin_helper_files(project.instrumented.iter().map(|(file, text)| (file, text)))
+            .iter()
+            .try_for_each(|file| {
+                // fault-site: jvm-run.prepare.kotlin-conditions
+                write(&workspace.join(file), KOTLIN_CONDITIONS_SOURCE)
+            })?;
         let runtime = server_runtime_source(probe_count, &project.decision_widths);
+        let multiplatform = multiplatform_modules(&project.files);
         let modules = project
             .files
             .sources
@@ -3183,11 +3505,16 @@ impl JvmServer {
             .collect::<BTreeSet<_>>();
         // A source instrumented above is in a module.
         modules.iter().try_for_each(|module| {
+            let main = if multiplatform.contains(module) {
+                "jvmMain"
+            } else {
+                "main"
+            };
             // fault-site: jvm-run.prepare.write-2
             write(
                 &workspace
                     .join(module)
-                    .join(source_root("main"))
+                    .join(source_root(main))
                     .join(PACKAGE_DIRECTORY)
                     .join("Supercov.java"),
                 &runtime,
@@ -3270,11 +3597,18 @@ mod strong_tests {
     #[test]
     fn kotlin_s_junit_4_assertions_bring_junit_4() {
         let catalog = "kotlin-junit = { module = \"org.jetbrains.kotlin:kotlin-test-junit\", version.ref = \"kotlin\" }";
-        assert!(frameworks(catalog).junit4);
-        assert!(frameworks("testImplementation(kotlin(\"test-junit\"))").junit4);
+        assert!(frameworks(catalog).unwrap().junit4);
+        assert!(
+            frameworks("testImplementation(kotlin(\"test-junit\"))")
+                .unwrap()
+                .junit4
+        );
         let jupiter = "testImplementation(\"org.jetbrains.kotlin:kotlin-test-junit5\")";
-        assert!(!frameworks(jupiter).junit4);
-        assert!(!frameworks("testImplementation(kotlin(\"test-junit5\"))").junit4);
+        assert_eq!(frameworks(jupiter), None);
+        assert_eq!(
+            frameworks("testImplementation(kotlin(\"test-junit5\"))"),
+            None
+        );
     }
 
     #[test]
@@ -4090,8 +4424,9 @@ mod tests {
         write(&root.join("tools/build.gradle"), "plugins { id 'java' }\n").unwrap();
         java_module(&root, "tools", false);
 
-        let instrumented = instrument_workspace(&root, &root.join("evidence"), false, None, None)
-            .expect("instrument");
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &[], false, None, None)
+                .expect("instrument");
         assert_eq!(
             instrumented.added_launcher,
             ["build.gradle", "buildSrc/build.gradle.kts"]
@@ -4116,7 +4451,7 @@ mod tests {
             source.contains("\nif (project == rootProject) {\n"),
             "{source}"
         );
-        assert!(source.contains("in listOf(\"\")"), "{source}");
+        assert!(source.contains("in listOf<String>(\"\")"), "{source}");
         assert!(
             source.contains("tasks.withType<org.gradle.api.tasks.testing.Test>()"),
             "{source}"
@@ -4567,7 +4902,10 @@ mod tests {
                 .contains("\"testRuntimeOnly\"(\"org.junit.vintage:junit-vintage-engine:5.10.2\")"),
             "{updated}"
         );
-        assert!(updated.contains("in listOf(\"\", \"moshi\")"), "{updated}");
+        assert!(
+            updated.contains("in listOf<String>(\"\", \"moshi\")"),
+            "{updated}"
+        );
         assert!(
             updated.contains("configureEach {\n                useJUnitPlatform()\n"),
             "the tasks are switched without reading their options (Gradle 8 finalizes them):\n{updated}"
@@ -4597,26 +4935,33 @@ mod tests {
         // Each listener is compiled from the project's own test sources, so
         // one whose framework is absent would fail on imports the project
         // never asked for.
-        let junit = frameworks("<artifactId>junit-jupiter</artifactId>");
+        let junit = frameworks("<artifactId>junit-jupiter</artifactId>").unwrap();
         assert!(junit.platform && !junit.testng);
 
-        let testng = frameworks("<artifactId>testng</artifactId>");
+        let testng = frameworks("<artifactId>testng</artifactId>").unwrap();
         assert!(testng.testng && !testng.platform);
 
         // A migration in progress runs both, and both listeners fire in one
         // JVM against one runtime.
-        let both = frameworks("testng ... junit-jupiter");
+        let both = frameworks("testng ... junit-jupiter").unwrap();
         assert!(both.platform && both.testng);
 
         // Kotest and Spock are platform engines, so the platform listener
         // reports their tests without either being named.
-        assert!(frameworks("io.kotest:kotest-runner-junit5").platform);
-        assert!(frameworks("org.spockframework:spock-core").platform);
+        assert!(
+            frameworks("io.kotest:kotest-runner-junit5")
+                .unwrap()
+                .platform
+        );
+        assert!(
+            frameworks("org.spockframework:spock-core")
+                .unwrap()
+                .platform
+        );
 
-        // And a project naming nothing recognisable gets the platform, which
-        // is what nearly every JVM suite runs on.
-        let unknown = frameworks("<artifactId>demo</artifactId>");
-        assert!(unknown.platform && !unknown.testng);
+        // A build that names nothing recognisable says nothing: its tests'
+        // imports do.
+        assert_eq!(frameworks("<artifactId>demo</artifactId>"), None);
     }
 
     #[test]
@@ -4626,23 +4971,36 @@ mod tests {
         // platform provider, find no engine there, and fail the suite --
         // Supercov breaking a build it was asked to measure. The word "junit"
         // appears in both, so the artifact is what tells them apart.
-        let four = frameworks("<groupId>junit</groupId><artifactId>junit</artifactId>");
+        let four = frameworks("<groupId>junit</groupId><artifactId>junit</artifactId>").unwrap();
         assert!(four.junit4 && !four.platform && !four.testng);
 
-        let five = frameworks("<artifactId>junit-jupiter</artifactId>");
+        let five = frameworks("<artifactId>junit-jupiter</artifactId>").unwrap();
         assert!(five.platform && !five.junit4);
 
         // Vintage runs JUnit 4 tests on the platform, so a project with both
         // is a platform project.
         let both = frameworks(
             "<artifactId>junit</artifactId><artifactId>junit-vintage-engine</artifactId>",
-        );
+        )
+        .unwrap();
         assert!(both.platform && !both.junit4);
 
         // Gradle spells its dependencies differently and means the same.
-        assert!(frameworks("testImplementation 'junit:junit:4.13.2'").junit4);
-        assert!(frameworks("testImplementation(\"junit:junit:4.13.2\")").junit4);
-        assert!(!frameworks("testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'").junit4);
+        assert!(
+            frameworks("testImplementation 'junit:junit:4.13.2'")
+                .unwrap()
+                .junit4
+        );
+        assert!(
+            frameworks("testImplementation(\"junit:junit:4.13.2\")")
+                .unwrap()
+                .junit4
+        );
+        assert!(
+            !frameworks("testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'")
+                .unwrap()
+                .junit4
+        );
     }
 
     #[test]
@@ -4683,7 +5041,7 @@ mod tests {
 
         let evidence = root.join("evidence");
         let instrumented =
-            instrument_workspace(&root, &evidence, false, None, None).expect("instrument");
+            instrument_workspace(&root, &evidence, &[], false, None, None).expect("instrument");
         assert_eq!(instrumented.modular, ["boundaries"]);
 
         // The listener goes into the ordinary module and not the named one.
@@ -4742,7 +5100,8 @@ mod tests {
         let junit4 = frameworks(&with_catalog(
             "dependencies { testImplementation(libs.junit) }",
             &catalog,
-        ));
+        ))
+        .unwrap();
         assert!(junit4.junit4 && !junit4.platform, "{junit4:?}");
 
         // An accessor is a prefix of a longer one, and must not answer for it.
@@ -4750,19 +5109,21 @@ mod tests {
             "dependencies { testImplementation(libs.kotlin.reflect) }",
             &catalog,
         ));
-        assert!(!reflect.junit4, "{reflect:?}");
+        assert_eq!(reflect, None);
 
         let jupiter = frameworks(&with_catalog(
             "dependencies { testImplementation(libs.jupiter) }",
             &catalog,
-        ));
+        ))
+        .unwrap();
         assert!(jupiter.platform && !jupiter.junit4, "{jupiter:?}");
 
         // A bundle stands for every library in it.
         let bundle = frameworks(&with_catalog(
             "dependencies { testImplementation(libs.bundles.unit) }",
             &catalog,
-        ));
+        ))
+        .unwrap();
         assert!(bundle.junit4 && !bundle.platform, "{bundle:?}");
 
         // A build that names no accessor is unchanged by a catalog.
@@ -5047,8 +5408,9 @@ mod tests {
     fn a_tree_without_tests_gets_no_listener() {
         let root = temporary_root("no-tests");
         java_module(&root, "docs", false);
-        let instrumented = instrument_workspace(&root, &root.join("evidence"), true, None, None)
-            .expect("instrument");
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &[], true, None, None)
+                .expect("instrument");
         assert!(instrumented.modules.iter().all(|module| !module.has_tests));
         assert!(!root.join("docs/src/test").exists());
         fs::remove_dir_all(&root).ok();
@@ -5072,8 +5434,9 @@ mod tests {
             "module app.boundaries {}\n",
         )
         .unwrap();
-        let instrumented = instrument_workspace(&root, &root.join("evidence"), true, None, None)
-            .expect("instrument");
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &[], true, None, None)
+                .expect("instrument");
         assert_eq!(instrumented.build, JvmBuild::Plain);
         assert_eq!(instrumented.unmeasurable, ["legacy"]);
         assert_eq!(instrumented.modular, ["boundaries"]);
@@ -5151,7 +5514,8 @@ mod tests {
             root
         };
         let root = make();
-        instrument_workspace(&root, &root.join("evidence"), true, None, None).expect("instrument");
+        instrument_workspace(&root, &root.join("evidence"), &[], true, None, None)
+            .expect("instrument");
         fs::remove_dir_all(&root).ok();
         for place in [
             "jvm-run.instrument-workspace.write-1",
@@ -5163,7 +5527,7 @@ mod tests {
             let root = make();
             let fault = format!("fs.write#{place}");
             let failed = crate::fault::during(&fault, || {
-                instrument_workspace(&root, &root.join("evidence"), true, None, None)
+                instrument_workspace(&root, &root.join("evidence"), &[], true, None, None)
             });
             assert!(failed.is_err(), "{fault}");
             fs::remove_dir_all(&root).ok();
@@ -5220,7 +5584,8 @@ mod tests {
                 .exists()
         };
         let root = make();
-        instrument_workspace(&root, &root.join("evidence"), true, None, None).expect("instrument");
+        instrument_workspace(&root, &root.join("evidence"), &[], true, None, None)
+            .expect("instrument");
         assert!(runtime_in(&root, "b/src") && !runtime_in(&root, "a/src"));
         fs::remove_dir_all(&root).ok();
         // A source that cannot be read counts for no root: with one of
@@ -5228,7 +5593,7 @@ mod tests {
         let root = make();
         crate::fault::during(
             "fs.read_to_string#jvm-run.instrument-ant.read-to-string-1@2",
-            || instrument_workspace(&root, &root.join("evidence"), true, None, None),
+            || instrument_workspace(&root, &root.join("evidence"), &[], true, None, None),
         )
         .expect("instrument");
         assert!(runtime_in(&root, "a/src") && !runtime_in(&root, "b/src"));
@@ -5246,7 +5611,7 @@ mod tests {
             let root = make();
             let fault = format!("fs.write#{place}");
             let failed = crate::fault::during(&fault, || {
-                instrument_workspace(&root, &root.join("evidence"), true, None, None)
+                instrument_workspace(&root, &root.join("evidence"), &[], true, None, None)
             });
             assert!(failed.is_err(), "{fault}");
             fs::remove_dir_all(&root).ok();
@@ -5318,7 +5683,7 @@ mod tests {
         };
         for wrapper in [false, true] {
             let (top, copy, workspace) = make(wrapper, &beside);
-            instrument_workspace(&workspace, &top.join("evidence"), true, None, None)
+            instrument_workspace(&workspace, &top.join("evidence"), &[], true, None, None)
                 .expect("instrument");
             assert!(changed(&copy), "{wrapper}");
             assert!(
@@ -5332,7 +5697,7 @@ mod tests {
         // Named by its absolute path, the harness is outside the copy.
         let absolute = |top: &Path| top.join("real/tools/common.xml").display().to_string();
         let (top, _, workspace) = make(false, &absolute);
-        let _ = instrument_workspace(&workspace, &top.join("evidence"), true, None, None);
+        let _ = instrument_workspace(&workspace, &top.join("evidence"), &[], true, None, None);
         assert!(
             !fs::read_to_string(top.join("real/tools/common.xml"))
                 .unwrap()
@@ -5344,7 +5709,7 @@ mod tests {
         let (top, copy, workspace) = make(false, &beside);
         let _ = crate::fault::during(
             "fs.read_to_string#jvm-run.instrument-ant.read-to-string-2",
-            || instrument_workspace(&workspace, &top.join("evidence"), true, None, None),
+            || instrument_workspace(&workspace, &top.join("evidence"), &[], true, None, None),
         );
         assert!(!changed(&copy));
         fs::remove_dir_all(top).ok();
@@ -5355,7 +5720,7 @@ mod tests {
         ] {
             let (top, _, workspace) = make(false, &beside);
             let failed = crate::fault::during(fault, || {
-                instrument_workspace(&workspace, &top.join("evidence"), true, None, None)
+                instrument_workspace(&workspace, &top.join("evidence"), &[], true, None, None)
             });
             assert!(failed.is_err(), "{fault}");
             fs::remove_dir_all(top).ok();
@@ -5373,8 +5738,9 @@ mod tests {
             "package app;\nclass ApiTest { void t() {} }\n",
         )
         .unwrap();
-        let instrumented = instrument_workspace(&root, &root.join("evidence"), false, None, None)
-            .expect("instrument");
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &[], false, None, None)
+                .expect("instrument");
         assert!(instrumented.project.instrumented.is_empty());
         assert!(instrumented.modules.iter().any(|module| module.has_tests));
         fs::remove_dir_all(&root).ok();
@@ -5402,8 +5768,9 @@ mod tests {
         java_module(&root, "only", false);
         java_module(&root, "plain", true);
         write(&root.join("plain/build.gradle"), junit4).unwrap();
-        let instrumented = instrument_workspace(&root, &root.join("evidence"), false, None, None)
-            .expect("instrument");
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &[], false, None, None)
+                .expect("instrument");
         assert!(instrumented.added_vintage);
         assert_eq!(instrumented.added_launcher, ["build.gradle"]);
         let build = fs::read_to_string(root.join("build.gradle")).unwrap();
@@ -5437,7 +5804,7 @@ mod tests {
             write(&root.join("app/build.gradle"), "plugins { id 'java' }\n").unwrap();
             java_module(&root, "app", true);
             let instrumented =
-                instrument_workspace(&root, &root.join("evidence"), false, None, None)
+                instrument_workspace(&root, &root.join("evidence"), &[], false, None, None)
                     .expect("instrument");
             assert_eq!(instrumented.added_launcher, [build]);
             let made = fs::read_to_string(root.join(build)).unwrap();
@@ -5463,8 +5830,9 @@ mod tests {
             "dependencies { testImplementation 'org.testng:testng:7.10.2' }\n",
         )
         .unwrap();
-        let instrumented = instrument_workspace(&root, &root.join("evidence"), false, None, None)
-            .expect("instrument");
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &[], false, None, None)
+                .expect("instrument");
         assert!(instrumented.added_launcher.is_empty());
         assert_eq!(
             fs::read_to_string(root.join("build.gradle")).unwrap(),
@@ -5484,8 +5852,9 @@ mod tests {
         let declared = "dependencies { testImplementation 'org.junit.platform:junit-platform-launcher:1.10.2' }\n";
         write(&root.join("build.gradle"), declared).unwrap();
         java_module(&root, ".", true);
-        let instrumented = instrument_workspace(&root, &root.join("evidence"), false, None, None)
-            .expect("instrument");
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &[], false, None, None)
+                .expect("instrument");
         assert!(instrumented.added_launcher.is_empty());
         assert_eq!(
             fs::read_to_string(root.join("build.gradle")).unwrap(),
@@ -5507,8 +5876,9 @@ mod tests {
         // A module of the tree with no build file of its own takes the
         // root's frameworks and has nothing to add the launcher to.
         java_module(&root, "loose", true);
-        let instrumented = instrument_workspace(&root, &root.join("evidence"), false, None, None)
-            .expect("instrument");
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &[], false, None, None)
+                .expect("instrument");
         assert!(!root.join("loose/pom.xml").exists());
         assert_eq!(instrumented.added_launcher, ["pom.xml"]);
         assert!(instrumented.reruns_tests.is_empty());
@@ -5645,7 +6015,7 @@ mod tests {
     fn evidence_measured_and_then_not_published_is_kept() {
         let root = temporary_root("jvm-kept");
         java_module(&root, ".", true);
-        let probes = crate::jvm_project::prepare_jvm_project(&root, None)
+        let probes = crate::jvm_project::prepare_jvm_project(&root, &[], None)
             .unwrap()
             .probes
             .len();
@@ -5740,8 +6110,15 @@ mod tests {
             )
             .unwrap();
             java_module(&root, ".", true);
-            instrument_workspace(&root, &root.join("evidence"), exact_attribution, None, None)
-                .expect("instrument");
+            instrument_workspace(
+                &root,
+                &root.join("evidence"),
+                &[],
+                exact_attribution,
+                None,
+                None,
+            )
+            .expect("instrument");
             let resources = root.join("src/test/resources");
             assert!(resources.join(SERVICES_FILE).exists());
             assert!(
@@ -6155,19 +6532,35 @@ e: /w/copy/src/A.kt: (x, 2): no line
             )
             .unwrap();
             java_module(&root, "kt", true);
+            for file in ["Asked", "Plain"] {
+                write(
+                    &root.join(format!("kt/src/main/kotlin/app/{file}.kt")),
+                    "package app\nfun asked(b: Boolean) = if (b) 1 else 2\n",
+                )
+                .unwrap();
+            }
             root
         };
+        let condition = format!("{}(0, 0, b)", crate::kotlin_conditions::NEGATE);
         let strong = StrongWorkspace {
-            switched: BTreeMap::from([(
-                "kt/src/main/java/app/Api.java".to_owned(),
-                switched.to_owned(),
-            )]),
-            kotlin_modules: BTreeSet::from(["kt".to_owned()]),
+            switched: BTreeMap::from([
+                (
+                    "kt/src/main/java/app/Api.java".to_owned(),
+                    switched.to_owned(),
+                ),
+                ("kt/src/main/kotlin/app/Asked.kt".to_owned(), condition),
+            ]),
         };
         let root = make();
-        let instrumented =
-            instrument_workspace(&root, &root.join("evidence"), true, None, Some(&strong))
-                .expect("instrument");
+        let instrumented = instrument_workspace(
+            &root,
+            &root.join("evidence"),
+            &[],
+            true,
+            None,
+            Some(&strong),
+        )
+        .expect("instrument");
         assert!(instrumented.project.probes.is_empty());
         assert_eq!(
             fs::read_to_string(root.join("kt/src/main/java/app/Api.java")).unwrap(),
@@ -6207,27 +6600,31 @@ e: /w/copy/src/A.kt: (x, 2): no line
             .unwrap(),
             format!("{STRONG_TESTNG_CLASS}\n")
         );
-        let helper = |module: &str| {
-            root.join(module)
-                .join("src/main/kotlin")
-                .join(PACKAGE_DIRECTORY)
-                .join("SupercovSwitch.kt")
+        assert!(
+            root.join("kt/src/main/kotlin/app")
+                .join(KOTLIN_CONDITIONS_FILE)
                 .exists()
-        };
-        assert!(helper("kt") && !helper("ng"));
+        );
         fs::remove_dir_all(&root).ok();
         for fault in [
             "fs.read_to_string#jvm-run.instrument-workspace.read-unswitched",
             "fs.write#jvm-run.instrument-workspace.strong-driver",
             "fs.write#jvm-run.instrument-workspace.strong-pass",
             "fs.write#jvm-run.instrument-workspace.strong-testng",
-            "fs.write#jvm-run.instrument-workspace.kotlin-switch",
+            "fs.write#jvm-run.instrument-workspace.kotlin-conditions",
             "fs.write#jvm-run.instrument-workspace.strong-services",
             "fs.write#jvm-run.instrument-workspace.strong-filter",
         ] {
             let root = make();
             let failed = crate::fault::during(fault, || {
-                instrument_workspace(&root, &root.join("evidence"), true, None, Some(&strong))
+                instrument_workspace(
+                    &root,
+                    &root.join("evidence"),
+                    &[],
+                    true,
+                    None,
+                    Some(&strong),
+                )
             });
             assert!(failed.is_err(), "{fault}");
             fs::remove_dir_all(&root).ok();
@@ -6242,6 +6639,7 @@ e: /w/copy/src/A.kt: (x, 2): no line
         let instrumented = instrument_workspace(
             &root,
             &root.join("evidence"),
+            &[],
             true,
             None,
             Some(&StrongWorkspace::default()),
@@ -6261,6 +6659,7 @@ e: /w/copy/src/A.kt: (x, 2): no line
         instrument_workspace(
             &root,
             &evidence,
+            &[],
             true,
             None,
             Some(&StrongWorkspace::default()),
@@ -6297,6 +6696,7 @@ e: /w/copy/src/A.kt: (x, 2): no line
                 instrument_workspace(
                     &root,
                     &root.join("evidence"),
+                    &[],
                     true,
                     None,
                     Some(&StrongWorkspace::default()),
@@ -6731,16 +7131,16 @@ e: /w/copy/src/A.kt: (x, 2): no line
         }
     }
 
-    /// A pass that switches Kotlin gives its module the helper the switches
-    /// call.
+    /// A pass that switches a Kotlin condition gives its module the helper
+    /// the switch calls.
     #[cfg(unix)]
     #[test]
-    fn a_strong_pass_over_kotlin_gives_its_module_the_switch_helper() {
+    fn a_strong_pass_over_kotlin_gives_its_module_the_condition_helper() {
         let root = temporary_root("strong-kotlin");
         let file = "src/main/kotlin/app/Calc.kt";
         write(
             &root.join(file),
-            "package app\n\nfun add(a: Int, b: Int): Int = a + b\n",
+            "package app\n\nfun over(a: Int, b: Int): Boolean = a == b\n",
         )
         .unwrap();
         write(
@@ -6750,7 +7150,11 @@ e: /w/copy/src/A.kt: (x, 2): no line
         .unwrap();
         let out = root.with_extension("out");
         let listed = listed_mutants(&root, file);
-        let id = crate::jvm_strong::mutant_id(file, &listed[0]);
+        let negated = listed
+            .iter()
+            .position(|mutant| mutant.mutator == crate::jvm_mutants::Mutator::NegateConditionals)
+            .expect("the comparison is a condition");
+        let id = crate::jvm_strong::mutant_id(file, &listed[negated]);
         let killed = verdicts_file(&out, &[&id], "killed");
         let command = format!(
             "pwd -P > {out}/workspace; cat {} >> \"$SUPERCOV_STRONG_RESULTS\"",
@@ -6761,7 +7165,7 @@ e: /w/copy/src/A.kt: (x, 2): no line
             &root,
             &out,
             &["sh", "-c", &command],
-            &strong_plan(&[(id.clone(), file, 0)]),
+            &strong_plan(&[(id.clone(), file, negated)]),
         );
         assert_eq!(run_strong_jvm(&request, &mut Vec::new()), Ok(0));
         assert_eq!(
@@ -6773,13 +7177,8 @@ e: /w/copy/src/A.kt: (x, 2): no line
                 .unwrap()
                 .trim_end(),
         );
-        assert!(
-            workspace
-                .join("src/main/kotlin")
-                .join(PACKAGE_DIRECTORY)
-                .join("SupercovSwitch.kt")
-                .exists()
-        );
+        let beside = workspace.join(file).with_file_name(KOTLIN_CONDITIONS_FILE);
+        assert!(beside.exists());
         fs::remove_dir_all(&root).ok();
         fs::remove_dir_all(&out).ok();
     }
@@ -7085,7 +7484,7 @@ fn run_strong_jvm_with(
         let mut results = Results::new(&request.results);
         // Each file the pass switches, enumerated again: its list must be
         // the one the plan addresses by index.
-        let files = crate::jvm_project::discover_jvm_files(&root)?;
+        let files = crate::jvm_project::discover_jvm_files(&root, &request.command)?;
         let sources = files
             .sources
             .iter()
@@ -7178,16 +7577,18 @@ fn run_strong_jvm_with(
                 .iter()
                 .map(|(file, switched)| (file.clone(), switched.source.clone()))
                 .collect(),
-            kotlin_modules: switched
-                .keys()
-                .filter(|file| file.ends_with(".kt"))
-                .map(|file| module_of(file))
-                .collect(),
         };
         let evidence = work.join("jvm");
         // fault-site: jvm-run.run-strong-jvm.evidence
         fs::create_dir_all(&evidence).map_err(|error| error.to_string())?;
-        let instrumented = instrument_workspace(&workspace, &evidence, true, None, Some(&strong))?;
+        let instrumented = instrument_workspace(
+            &workspace,
+            &evidence,
+            &request.command,
+            true,
+            None,
+            Some(&strong),
+        )?;
         let _ = writeln!(
             diagnostics,
             "[supercov] strong pass: switches in {} of {} source file(s), {} mutant(s) in one build",

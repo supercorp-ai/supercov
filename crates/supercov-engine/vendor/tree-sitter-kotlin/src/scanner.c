@@ -300,20 +300,13 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
             case '&':
             case '/':
                 return false;
-            // Insert a semicolon before `--` and `++`, but not before binary `+` or `-`.
-            // Insert before +/-{float}
+            // Kotlin never continues an expression with a line that starts with `+` or `-`: that is
+            // a statement of its own (`+"text"` in a builder, `-1`). An arrow is no `-`.
             case '+':
-                skip(lexer);
-                if (lexer->lookahead == '+') {
-                    return true;
-                }
-                return iswdigit(lexer->lookahead);
+                return true;
             case '-':
                 skip(lexer);
-                if (lexer->lookahead == '-') {
-                    return true;
-                }
-                return iswdigit(lexer->lookahead);
+                return lexer->lookahead != '>';
             // Don't insert a semicolon before `!=`, but do insert one before a unary `!`.
             case '!':
                 skip(lexer);
