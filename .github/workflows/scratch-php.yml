@@ -310,3 +310,32 @@ jobs:
           name: parser-${{ matrix.project }}
           path: out
           retention-days: 7
+
+  versions:
+    name: versions ${{ matrix.php }}
+    if: contains(github.event.head_commit.message, '[versions]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.3", "8.4", "8.6"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          tools: composer
+          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: php/versions.sh psr7
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: versions-${{ matrix.php }}
+          path: out
+          retention-days: 7
