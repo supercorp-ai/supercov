@@ -1,7 +1,3 @@
 [
-  {"project": "bloc", "tag": "first", "steps": "coverage:1 mutant-dry mt-dry mutant:900 dm:420:lib/src/bloc.dart,lib/src/cubit.dart", "minutes": 45},
-  {"project": "flutter_bloc", "tag": "first", "steps": "coverage:1 mutant-dry mt-dry mutant:900", "minutes": 45},
-  {"project": "dio", "tag": "first", "steps": "coverage:1 mutant-dry mt-dry", "minutes": 30},
-  {"project": "shelf", "tag": "first", "steps": "coverage:1 mutant-dry mt-dry mutant:900", "minutes": 45},
-  {"project": "fl_chart", "tag": "first", "steps": "coverage:1 mutant-dry mt-dry", "minutes": 40}
+  {"project": "dev", "tag": "coverage", "script": "dev.py", "steps": "fixture cov:bloc cov:shelf cov:flutter_bloc", "minutes": 20}
 ]

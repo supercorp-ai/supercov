@@ -8,10 +8,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: scratch-dart
-  cancel-in-progress: false
-
 jobs:
   plan:
     runs-on: ubuntu-24.04

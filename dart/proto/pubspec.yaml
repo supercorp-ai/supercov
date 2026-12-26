@@ -1,0 +1,11 @@
+name: supercov_dart
+description: Prototype for the Dart and Flutter trial. Not for release.
+publish_to: none
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  analyzer: 14.7.0
+  path: ^1.9.0
+  pub_semver: ^2.1.0
