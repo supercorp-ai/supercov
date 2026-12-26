@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 
 // What shows that a native tool measured the run: covered code, in a report
 // the run wrote (`file`, removed before it) or in what it printed. A project
@@ -37,6 +37,9 @@ const edits = {
   ruby: (round) => `\nmodule SupercovEdited\n  def self.value\n    ${round}\n  end\nend\n`,
   js: (round) => `\nfunction supercovEdited() {\n  return ${round};\n}\n`,
   jvm: (round) => `\n  static int supercovEdited() {\n    return ${round};\n  }\n`,
+  // Exported: a compiler told to refuse unused functions does.
+  typescript: (round) => `\nexport function supercovEdited(): number {\n  return ${round};\n}\n`,
+  kotlin: (round) => `\ninternal fun supercovEdited(): Int = ${round}\n`,
 };
 
 // No two runs of this script make the same edit: a build cache that outlives
@@ -44,10 +47,14 @@ const edits = {
 // run times an unchanged one.
 const firstEdit = (Math.floor(Date.now() / 1000) % 1_000_000) * 1000;
 
-const editedText = (language, text, round) => {
-  const at = language === 'jvm' ? text.lastIndexOf('}') : text.length;
-  return text.slice(0, at) + edits[language](firstEdit + round) + text.slice(at);
+const editedText = (language, file, text, round) => {
+  const kind = { '.kt': 'kotlin', '.ts': 'typescript' }[extname(file)] ?? language;
+  const at = kind === 'jvm' ? text.lastIndexOf('}') : text.length;
+  return text.slice(0, at) + edits[kind](firstEdit + round) + text.slice(at);
 };
+
+// SimpleCov around a whole command, with branches.
+const simplecov = '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "bundler/setup"\\nrequire "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb';
 
 const projects = {
   'rust-semver': {
@@ -111,7 +118,7 @@ const projects = {
   'ruby-rack': {
     edit: 'lib/rack/utils.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
-    nativeSetup: '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "bundler/setup"\\nrequire "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb',
+    nativeSetup: simplecov,
     repo: 'https://github.com/rack/rack', ref: 'v3.1.8',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rake test TESTOPTS=--seed=1',
@@ -127,7 +134,7 @@ const projects = {
   'ruby-liquid': {
     edit: 'lib/liquid/utils.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake base_test TESTOPTS=--seed=1',
-    nativeSetup: '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "bundler/setup"\\nrequire "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb',
+    nativeSetup: simplecov,
     repo: 'https://github.com/Shopify/liquid', ref: 'v5.5.0',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rake base_test TESTOPTS=--seed=1',
@@ -184,7 +191,236 @@ const projects = {
     setup: 'mvn -q -B -Drat.skip -Djapicmp.skip install',
     test: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Djacoco.skip test',
   },
+
+  // The projects above were chosen first and Supercov was made faster on
+  // them. Those below show whether that holds for others: other runners,
+  // compilers and sizes.
+  'js-hono': {
+    edit: 'src/utils/url.ts',
+    // Its configuration turns V8's coverage on for every run, and has more
+    // projects: those of other runtimes, which need a build.
+    native: 'npx vitest --run --project main --coverage.reporter=text',
+    repo: 'https://github.com/honojs/hono', ref: 'v4.12.10',
+    // One test of its logger waits a second and reads 999 ms now and then.
+    setup: 'rm src/middleware/logger/index.test.ts && npx --yes bun@1.2.20 install --frozen-lockfile',
+    test: 'npx vitest --run --project main --coverage.enabled=false',
+  },
+  'js-vue': {
+    edit: 'packages/shared/src/general.ts',
+    native: 'npx vitest run --project unit --coverage --coverage.reporter=text',
+    repo: 'https://github.com/vuejs/core', ref: 'v3.5.13',
+    setup: 'corepack enable && PUPPETEER_SKIP_DOWNLOAD=1 pnpm install --frozen-lockfile',
+    test: 'npx vitest run --project unit',
+  },
+  // Jest through ts-jest, and through SWC with jsdom.
+  'js-class-validator': {
+    edit: 'src/utils/convert-to-array.util.ts',
+    native: 'npx jest --coverage --coverageReporters=text',
+    repo: 'https://github.com/typestack/class-validator', ref: 'v0.14.1',
+    setup: 'npm ci --no-audit --no-fund',
+    test: 'npx jest',
+  },
+  'js-react-hook-form': {
+    edit: 'src/utils/isObject.ts',
+    native: 'npx jest --config ./scripts/jest/jest.config.js --coverage --coverageReporters=text',
+    repo: 'https://github.com/react-hook-form/react-hook-form', ref: 'v7.54.2',
+    // It names no version of pnpm, and its lockfile is one of pnpm 9's.
+    setup: 'CYPRESS_INSTALL_BINARY=0 npx --yes pnpm@9.15.4 install --frozen-lockfile',
+    test: 'npx jest --config ./scripts/jest/jest.config.js',
+  },
+  // Mocha with ES modules, and with ts-node.
+  'js-markdown-it': {
+    edit: 'lib/common/utils.mjs',
+    // Its pathological inputs are tests of how long the parser takes, and
+    // `test/cjs.js` is one of the built bundle.
+    native: 'npx c8 --exclude dist --exclude test --reporter=text mocha --ignore test/pathological.mjs --ignore test/cjs.js',
+    repo: 'https://github.com/markdown-it/markdown-it', ref: '14.1.0',
+    setup: 'npm install --no-audit --no-fund',
+    test: 'npx mocha --ignore test/pathological.mjs --ignore test/cjs.js',
+  },
+  'js-nest': {
+    edit: 'packages/common/utils/shared.utils.ts',
+    // Node 24 takes the types out of TypeScript itself, and refuses the
+    // decorators and parameter properties that ts-node compiles.
+    env: { NODE_OPTIONS: '--no-experimental-strip-types' },
+    // The ignored tests expect the words of an older V8's JSON errors.
+    native: 'npx nyc --reporter=text mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts',
+    repo: 'https://github.com/nestjs/nest', ref: 'v10.4.15',
+    setup: 'npm ci --no-audit --no-fund',
+    test: 'npx mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts',
+  },
+  'js-p-queue': {
+    edit: 'source/lower-bound.ts',
+    native: 'npx c8 --reporter=text ava',
+    nativeSetup: 'npm install --no-save --no-audit --no-fund c8@10.1.3',
+    repo: 'https://github.com/sindresorhus/p-queue', ref: 'v8.0.1',
+    setup: 'npm install --no-audit --no-fund',
+    test: 'npx ava',
+  },
+  'js-semver': {
+    edit: 'internal/parse-options.js',
+    native: 'npx tap',
+    repo: 'https://github.com/npm/node-semver', ref: 'v7.6.3',
+    setup: 'npm install --no-audit --no-fund',
+    // tap measures every run unless it is told not to.
+    test: 'npx tap --no-coverage',
+  },
+  // node:test through borp, a process for each of 184 files.
+  'js-fastify': {
+    edit: 'lib/noop-set.js',
+    // In a GitHub action its runner reports to GitHub.
+    env: { GITHUB_ACTION: '' },
+    native: 'npx borp --coverage',
+    repo: 'https://github.com/fastify/fastify', ref: 'v5.12.10',
+    setup: 'npm install --no-audit --no-fund --ignore-scripts',
+    test: 'npx borp',
+  },
+  'js-elysia': {
+    edit: 'src/utils.ts',
+    native: 'bun test --coverage ./test',
+    repo: 'https://github.com/elysiajs/elysia', ref: '1.4.34',
+    setup: 'npm install --global --no-audit --no-fund bun@1.4.4 && bun install --frozen-lockfile',
+    test: 'bun test ./test',
+  },
+  'python-flask': {
+    edit: 'src/flask/helpers.py',
+    native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=flask --cov-branch',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
+    repo: 'https://github.com/pallets/flask', ref: '3.1.0',
+    setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3 asgiref==3.8.1 blinker==1.9.0 click==8.1.8 itsdangerous==2.2.0 jinja2==3.1.5 python-dotenv==1.0.1 werkzeug==3.1.3',
+    test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
+  },
+  'python-rich': {
+    edit: 'rich/_ratio.py',
+    env: { TERM: 'unknown' },
+    native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=rich --cov-branch',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
+    repo: 'https://github.com/Textualize/rich', ref: 'v13.9.4',
+    setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3 attrs==24.3.0 pygments==2.18.0',
+    test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
+  },
+  'python-attrs': {
+    edit: 'src/attr/_cmp.py',
+    native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=attr --cov=attrs --cov-branch',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
+    repo: 'https://github.com/python-attrs/attrs', ref: '24.3.0',
+    setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3 hypothesis==6.122.3 cloudpickle==3.1.0 pympler==1.1',
+    test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
+  },
+  // unittest, without pytest.
+  'python-markdown': {
+    edit: 'markdown/util.py',
+    native: '.venv/bin/python -m coverage run --branch --source=markdown -m unittest discover tests && .venv/bin/python -m coverage report',
+    nativeSetup: '.venv/bin/pip install -q coverage==7.6.9',
+    repo: 'https://github.com/Python-Markdown/markdown', ref: '3.11.5',
+    setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pyyaml==6.0.2',
+    test: '.venv/bin/python -m unittest discover tests',
+  },
+  'go-chi': {
+    edit: 'mux.go',
+    native: 'go test -count=1 -coverprofile=cover.out ./...',
+    repo: 'https://github.com/go-chi/chi', ref: 'v5.1.0',
+    setup: 'go mod download',
+    test: 'go test -count=1 ./...',
+  },
+  'go-testify': {
+    edit: 'assert/assertions.go',
+    native: 'go test -count=1 -coverprofile=cover.out ./...',
+    repo: 'https://github.com/stretchr/testify', ref: 'v1.10.0',
+    setup: 'go mod download',
+    test: 'go test -count=1 ./...',
+  },
+  'go-zap': {
+    edit: 'field.go',
+    native: 'go test -count=1 -coverprofile=cover.out ./...',
+    repo: 'https://github.com/uber-go/zap', ref: 'v1.27.0',
+    setup: 'go mod download',
+    test: 'go test -count=1 ./...',
+  },
+  'go-urfave-cli': {
+    edit: 'flag.go',
+    native: 'go test -count=1 -coverprofile=cover.out ./...',
+    repo: 'https://github.com/urfave/cli', ref: 'v2.27.5',
+    setup: 'go mod download',
+    test: 'go test -count=1 ./...',
+  },
+  'rust-url': {
+    edit: 'url/src/parser.rs',
+    native: 'cargo llvm-cov --package url',
+    compared: 'cargo test --package url --tests',
+    repo: 'https://github.com/servo/rust-url', ref: 'v2.5.4',
+    test: 'cargo test --package url',
+  },
+  'rust-indexmap': {
+    edit: 'src/util.rs',
+    native: 'cargo llvm-cov',
+    compared: 'cargo test --tests',
+    repo: 'https://github.com/indexmap-rs/indexmap', ref: '2.7.0',
+    test: 'cargo test',
+  },
+  'rust-chrono': {
+    edit: 'src/weekday.rs',
+    native: 'cargo llvm-cov',
+    compared: 'cargo test --tests',
+    repo: 'https://github.com/chronotope/chrono', ref: 'v0.4.39',
+    test: 'cargo test',
+  },
+  // Most of its tests are QuickCheck's: hot loops.
+  'rust-itertools': {
+    edit: 'src/size_hint.rs',
+    native: 'cargo llvm-cov',
+    compared: 'cargo test --tests',
+    repo: 'https://github.com/rust-itertools/itertools', ref: 'v0.13.0',
+    test: 'cargo test',
+  },
+  'ruby-i18n': {
+    edit: 'lib/i18n/utils.rb',
+    native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
+    nativeSetup: simplecov,
+    repo: 'https://github.com/ruby-i18n/i18n', ref: 'v1.14.6',
+    setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
+    test: 'bundle exec rake test TESTOPTS=--seed=1',
+  },
+  'ruby-money': {
+    edit: 'lib/money/currency/loader.rb',
+    native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rspec --seed 1',
+    nativeSetup: simplecov,
+    repo: 'https://github.com/RubyMoney/money', ref: 'v6.19.0',
+    setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
+    test: 'bundle exec rspec --seed 1',
+  },
+  'jvm-jsoup': {
+    edit: 'src/main/java/org/jsoup/internal/Normalizer.java',
+    nativeSetup: "sed -i 's|<argLine>-Xss640k</argLine>|<argLine>@{argLine} -Xss640k</argLine>|' pom.xml && grep -q '@{argLine}' pom.xml",
+    native: 'mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.13:report',
+    repo: 'https://github.com/jhy/jsoup', ref: 'jsoup-1.18.3',
+    setup: 'mvn -q -B test',
+    test: 'mvn -q -B test',
+  },
+  'jvm-commons-csv': {
+    edit: 'src/main/java/org/apache/commons/csv/Constants.java',
+    native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip test org.jacoco:jacoco-maven-plugin:0.8.12:report',
+    repo: 'https://github.com/apache/commons-csv', ref: 'rel/commons-csv-1.12.0',
+    setup: 'mvn -q -B -Drat.skip -Djapicmp.skip -Dmaven.javadoc.skip install',
+    test: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Djacoco.skip test',
+  },
+  // Kotlin, built by Gradle, which runs no unchanged test unless its results
+  // are taken away.
+  'jvm-kotlinpoet': {
+    edit: 'kotlinpoet/src/main/java/com/squareup/kotlinpoet/Util.kt',
+    native: `./gradlew -q --init-script ${resolve(import.meta.dirname, 'jacoco-init.gradle')} :kotlinpoet:cleanTest :kotlinpoet:test :kotlinpoet:jacocoTestReport`,
+    nativeReport: 'kotlinpoet/build/reports/jacoco/test/jacocoTestReport.csv',
+    repo: 'https://github.com/square/kotlinpoet', ref: '1.14.2',
+    setup: './gradlew -q :kotlinpoet:test',
+    test: './gradlew -q :kotlinpoet:cleanTest :kotlinpoet:test',
+  },
 };
+
+// The workflow asks which projects there are.
+if (process.argv[2] === '--projects') {
+  console.log(Object.keys(projects).join('\n'));
+  process.exit();
+}
 
 const name = process.env.SPEED_PROJECT;
 const project = projects[name];
@@ -209,7 +445,10 @@ function shell(cwd, command, label, mayFail = false) {
   const started = process.hrtime.bigint();
   const result = spawnSync('bash', ['-c', command], {
     cwd, encoding: 'utf8', timeout: 3_600_000, maxBuffer: 1 << 30,
-    env: { ...process.env, CI: 'true', SUPERCOV_PHASE_TIMING: '1' },
+    // SUPERCOV_PHASE_TIMING=1 of the caller's says where a run's time goes
+    // in its log. It is no part of what is compared: with it on, each Node
+    // process says a line of its own as it ends.
+    env: { ...process.env, CI: 'true', ...project.env },
   });
   const seconds = Number(process.hrtime.bigint() - started) / 1e9;
   writeFileSync(join(output, 'logs', `${label}.log`), `$ ${command}\nexit ${result.status}\n${result.stdout}${result.stderr}`);
@@ -341,7 +580,7 @@ if (project.edit) {
   const language = name.split('-')[0];
   const originals = new Map([plainDir, native, ...Object.values(dirs)].filter(Boolean).map((dir) => [dir, readFileSync(join(dir, file), 'utf8')]));
   for (let round = 0; round < rounds; round += 1) {
-    for (const [dir, text] of originals) writeFileSync(join(dir, file), editedText(language, text, round));
+    for (const [dir, text] of originals) writeFileSync(join(dir, file), editedText(language, file, text, round));
     for (const variant of round % 2 === 0 ? variants : [...variants].reverse()) measure(variant, round, 'edited');
   }
   for (const [dir, text] of originals) writeFileSync(join(dir, file), text);
@@ -361,7 +600,7 @@ if (diagnose) {
     const commands = [['plain', plainDir, project.test], ['native', native, project.native], [diagnose.label, dir, `${diagnose.path} -- ${project.test}`]];
     for (const [label, at, command] of commands.filter(([, at]) => at)) {
       const text = readFileSync(join(at, file), 'utf8');
-      writeFileSync(join(at, file), editedText('go', text, 999));
+      writeFileSync(join(at, file), editedText('go', file, text, 999));
       shell(at, command.replace('go test', `go test -debug-actiongraph=${join(diag, `actions-${label}.json`)}`), `diag-go-actions-${label}`, true);
       writeFileSync(join(at, file), text);
     }

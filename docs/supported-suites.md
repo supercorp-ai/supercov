@@ -483,6 +483,11 @@ from later execution. These phase records alone do not prove which values the
 assertion checks; [assertion coverage](assertions.md) measures which executed
 statements the pytest and unittest tests would catch breaking.
 
+A test may put a stand-in for a function Supercov calls too, such as
+`os.getpid`, `time.time`, `sys._getframe` or `builtins.open`. The code under
+test gets the stand-in; Supercov keeps to the functions the interpreter
+started with.
+
 Interpreters launched with `-I`, `-E` or `-S` ignore the required startup hook
 and are not measured. Code compiled from strings at runtime has no source
 obligations. A measured module imported before Supercov starts, or compiled
@@ -680,6 +685,11 @@ your command or `GOFLAGS` already says otherwise, and tells you it did. Through
 `GOFLAGS` it reaches `go test` however your command starts it, `make test`
 included.
 
+A directory's test files can be of two packages, its own and an external one
+(`package cart_test`), some of them only for a build tag or a system. Go
+builds one program from those that apply, with one `TestMain` between them, and
+the copy keeps it that way: whichever of them your command builds are measured.
+
 A test that calls `t.Parallel()` runs alongside others. Probes are a store into
 one array shared by the process, so nothing can say which of two concurrent
 tests reached a line. That coverage is reported against the run rather than
@@ -875,7 +885,10 @@ compiled from the project's test sources and neither Maven nor Gradle puts that
 API on the compile classpath; it disables JUnit's parallel execution, keeping
 whatever else your `junit-platform.properties` set; and it stops the copy
 failing its build on warnings, because the copy holds instrumented code your
-project never wrote a style policy for. Warnings are still reported.
+project never wrote a style policy for. Warnings are still reported. For the
+same reason a Maven build's checks of its sources and classes are skipped in
+the copy, and the run names them: license headers, formatters, linters, and
+which APIs may be called. Your own build still runs them.
 
 If tests do run concurrently anyway, Supercov says so and stops attributing
 rather than reporting numbers nobody can trust: statements and branches still
@@ -903,10 +916,11 @@ Platform, and TestNG, with Maven and Gradle; an Ant build's `<junit>`,
 `<junitlauncher>` and `<testng>` tasks run them the same way. See
 `docs/design/jvm-mutation.md`.
 
-Every one of these is named in the run: ask for `npx supercov runs latest
-limitations` and each appears with its file, its line, and why it was left
-alone. A source file the parser cannot read is declared there too, so a hole in
-the denominator stays visible after the build log is gone.
+Every one of these is named in the run: `npx supercov runs latest gaps` marks
+the files that have any, and `npx supercov runs latest file <file>` shows each
+with its line and why it was left alone. A source file the parser cannot read
+is declared there too, so a hole in the denominator stays visible after the
+build log is gone.
 
 ```sh
 npx supercov -- mvn test

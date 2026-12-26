@@ -1647,6 +1647,35 @@ const ASSERTION_STATEMENT_MACROS: &[&str] = &[
     "debug_assert_ne",
 ];
 
+/// The macros of a file's own that have the name of a std one, each with where
+/// the name is its: from its definition to the end of the block or module that
+/// holds it, or of what holds a `#[macro_use]` module. Such a macro can do
+/// anything with its arguments: url's `assert!` takes a condition and nothing
+/// else, and returns that condition's text.
+fn own_macros(tree: &SourceFile) -> Vec<(String, TextRange)> {
+    const WHOLE: &str = "a tree parsed without errors has every part its syntax requires";
+    tree.syntax()
+        .descendants()
+        .filter_map(ast::MacroRules::cast)
+        .map(|definition| {
+            let name = definition.name().expect(WHOLE).text().to_string();
+            let holder = definition.syntax().ancestors().skip(1).find(|node| {
+                ast::StmtList::can_cast(node.kind())
+                    || ast::SourceFile::can_cast(node.kind())
+                    || ast::Module::cast(node.clone()).is_some_and(|module| {
+                        !module.attrs().any(|attribute| {
+                            attribute.simple_name().as_deref() == Some("macro_use")
+                        })
+                    })
+            });
+            let end = holder.expect("a file holds it").text_range().end();
+            let start = definition.syntax().text_range().end();
+            (name, TextRange::new(start, end))
+        })
+        .filter(|(name, _)| EXPRESSION_MACROS.contains(&name.as_str()))
+        .collect()
+}
+
 /// The source as the instrumenter reads it: every expression macro rewritten
 /// so its arguments parse as expressions, offsets intact. `assertions` holds
 /// the argument-list ranges of `assert!`-like calls.
@@ -1716,12 +1745,14 @@ fn expression_view(source: &str, mut tree: Parse<SourceFile>, edition: Edition) 
     let mut assertions = Vec::new();
     let mut assertion_calls = Vec::new();
     let mut matches = Vec::new();
+    let own = own_macros(&tree.tree());
     // A macro inside another macro's arguments is tokens until the outer one
     // reads as a call, so rewrite, re-parse, and repeat until nothing changes.
     for _ in 0..16 {
         let Some(next) = rewrite_expression_macros(
             &text,
             &tree.tree(),
+            &own,
             edition,
             &mut assertions,
             &mut assertion_calls,
@@ -1767,6 +1798,7 @@ fn first_top_level_comma_end(arguments: &ast::TokenTree) -> Option<usize> {
 fn rewrite_expression_macros(
     source: &str,
     tree: &SourceFile,
+    own: &[(String, TextRange)],
     edition: Edition,
     assertions: &mut Vec<TextRange>,
     assertion_calls: &mut Vec<TextRange>,
@@ -1775,16 +1807,22 @@ fn rewrite_expression_macros(
     let mut text = source.as_bytes().to_vec();
     let mut changed = false;
     for call in tree.syntax().descendants().filter_map(ast::MacroCall::cast) {
-        let name = call
-            .path()
-            .and_then(|path| path.segment())
+        const WHOLE: &str = "a tree parsed without errors has every part its syntax requires";
+        let path = call.path().expect(WHOLE);
+        let name = path
+            .segment()
             .and_then(|segment| segment.name_ref())
             .map(|name| name.text().to_string())
-            .expect("a tree parsed without errors has every part its syntax requires");
-        if !EXPRESSION_MACROS.contains(&name.as_str()) {
+            .expect(WHOLE);
+        let at = call.syntax().text_range();
+        if !EXPRESSION_MACROS.contains(&name.as_str())
+            || path.qualifier().is_none()
+                && own
+                    .iter()
+                    .any(|(own, scope)| *own == name && scope.contains_range(at))
+        {
             continue;
         }
-        const WHOLE: &str = "a tree parsed without errors has every part its syntax requires";
         let (bang, arguments) = (
             call.excl_token().expect(WHOLE),
             call.token_tree().expect(WHOLE),
@@ -5457,6 +5495,74 @@ fn main() {
         assert!(
             String::from_utf8_lossy(&instrumented.stdout).contains("assertion failed: was_seen")
         );
+    }
+
+    /// url checks its invariants with an `assert!` it defines in the
+    /// function that does: it takes a condition alone, and returns its text.
+    /// Given a message as std's is, the crate did not compile.
+    #[test]
+    fn a_macro_of_the_file_s_own_is_not_the_std_one_of_its_name() {
+        let source = r##"#[macro_use]
+mod shared {
+    macro_rules! debug_assert {
+        ($x:expr) => {
+            println!("{} {}", stringify!($x), $x)
+        };
+    }
+}
+
+mod closed {
+    macro_rules! matches {
+        ($pattern:pat, $value:expr) => {
+            if let $pattern = $value { "yes" } else { "no" }
+        };
+    }
+    pub fn says(value: Option<u8>) -> &'static str {
+        matches!(Some(1), value)
+    }
+}
+
+fn check(start: usize, end: usize) -> Result<(), String> {
+    std::assert!(start < 100, "far");
+    assert!(end < 100);
+    macro_rules! assert {
+        ($x:expr) => {
+            if !$x {
+                return Err(format!("!( {} )", stringify!($x)));
+            }
+        };
+    }
+    assert!(start <= end && end > 0);
+    std::assert!(end != 50, "half");
+    Ok(())
+}
+
+fn main() {
+    println!("{:?} {:?}", check(1, 2), check(3, 2));
+    println!("{} {}", closed::says(Some(1)), closed::says(None));
+    debug_assert!(1 + 1 == 2);
+    println!("{}", matches!(Some(3), Some(n) if n > 2));
+}
+"##;
+        let transformed =
+            instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
+        let original = compile_and_run(source, "original-own-macros");
+        let instrumented = compile_and_run(
+            &format!("{}\n{NOOP_RUNTIME}", transformed.code),
+            "instrumented-own-macros",
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&instrumented.stdout),
+            String::from_utf8_lossy(&original.stdout)
+        );
+        // Std's own are still decisions, whichever way they are named.
+        let decisions = transformed
+            .manifest
+            .decisions
+            .iter()
+            .map(|decision| decision.line)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(decisions, BTreeSet::from([22, 23, 32, 40]));
     }
 
     #[test]

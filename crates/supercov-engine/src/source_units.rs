@@ -951,6 +951,7 @@ fn build(source: &str, outline: Outline) -> Code {
         .map(|unit| {
             let mut text = String::new();
             let mut cursor = map[unit.start];
+            let last = map[unit.end];
             for child in unit.children.iter().map(|c| &built[*c]) {
                 let (start, end) = (map[child.start], map[child.end]);
                 if start < cursor {
@@ -960,13 +961,15 @@ fn build(source: &str, outline: Outline) -> Code {
                 // An inert declaration leaves no mark: adding a type alias next to
                 // a function does not change what the function's file does.
                 if child.inert {
-                    cursor = line_end_after(&stripped, end);
+                    // `namespace a.b {}` is two, which end at the same place:
+                    // the line's end is after both.
+                    cursor = line_end_after(&stripped, end).min(last);
                 } else {
                     text.push('\u{0}');
                     cursor = end;
                 }
             }
-            text.push_str(&stripped[cursor..map[unit.end]]);
+            text.push_str(&stripped[cursor..last]);
             let (line, column) = position(unit.start);
             let (end_line, end_column) = position(unit.end);
             Unit {
@@ -2498,6 +2501,30 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(g.iter().filter(|u| u.inert).count(), 2, "{:?}", paths(&o));
         assert_eq!(g.iter().filter(|u| !u.inert).count(), 1);
+    }
+
+    #[test]
+    fn a_dotted_namespace_ends_where_the_one_in_it_does() {
+        // preact's `test/ts/custom-elements.tsx`: its run was lost.
+        for (file, source) in [
+            (
+                "a.tsx",
+                "declare module '../../' {\n\tnamespace createElement.JSX {\n\t\tinterface A {\n\t\t\tb: 1;\n\t\t}\n\t}\n}\nexport const c = 1;\n",
+            ),
+            ("a.d.ts", "declare namespace a.b.c {\n  type D = 1;\n}\n"),
+            (
+                "b.ts",
+                "declare namespace a.b { type D = 1 }\nexport const e = 1;\n",
+            ),
+        ] {
+            let whole = code(file, source).unwrap();
+            let paths = whole
+                .units
+                .iter()
+                .map(|unit| unit.path.as_str())
+                .collect::<Vec<_>>();
+            assert!(paths.len() > 2, "{file}: {paths:?}");
+        }
     }
 
     #[test]

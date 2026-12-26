@@ -11,7 +11,7 @@ use std::process::Command;
 
 use supercov_engine::go_instrumenter::{RUNTIME_IMPORT, build_go_obligations, rewrite};
 use supercov_engine::go_test_harness::{
-    instrument_test_file, probe_size_file, synthesized_harness,
+    GENERATED_TEST_FILE, Harness, HarnessedFile, instrument_test_file, probe_size_file,
 };
 use supercov_engine::owned_evidence::{
     OwnedRunInputs, OwnedTestOutcome, build_frontend_run, go_coverage_model, go_declaration,
@@ -52,6 +52,29 @@ fn write(root: &Path, relative: &str, contents: &str) {
     let path = root.join(relative);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, contents).unwrap();
+}
+
+/// What a run generates beside `package`'s one test file.
+fn write_harness(
+    root: &Path,
+    package: &str,
+    import: &str,
+    probe_count: usize,
+    decision_widths: &[u8],
+) {
+    let harness = Harness {
+        alias: "__supercov",
+        import,
+        probe_count,
+        decision_widths,
+        evidence_path: "evidence.bin",
+    };
+    let text = harness.test_main(package, &[HarnessedFile::default()]);
+    write(
+        root,
+        GENERATED_TEST_FILE,
+        &text.expect("the author wrote none"),
+    );
 }
 
 const SOURCE: &str = r#"package main
@@ -225,19 +248,7 @@ fn instrumented_go_compiles_and_reports_what_actually_ran() {
         "main_test.go",
         &rewrite(TESTS, &harness.edits).replace(RUNTIME_IMPORT, local),
     );
-    write(
-        &root,
-        "supercov_generated_test.go",
-        &synthesized_harness(
-            "main",
-            "__supercov",
-            local,
-            256,
-            &obligations.decision_widths,
-            "evidence.bin",
-            false,
-        ),
-    );
+    write_harness(&root, "main", local, 256, &obligations.decision_widths);
 
     // `go vet` is stricter than the compiler and catches shapes that compile
     // but that no Go author would accept in their tree.
@@ -611,19 +622,7 @@ fn go_s_own_scoping_survives_instrumentation() {
         "shapes_test.go",
         &rewrite(SHAPE_TESTS, &harness.edits).replace(RUNTIME_IMPORT, local),
     );
-    write(
-        &root,
-        "supercov_generated_test.go",
-        &synthesized_harness(
-            "p",
-            "__supercov",
-            local,
-            512,
-            &obligations.decision_widths,
-            "evidence.bin",
-            false,
-        ),
-    );
+    write_harness(&root, "p", local, 512, &obligations.decision_widths);
 
     // `go vet` is stricter than the compiler and rejects shapes that compile
     // but that no Go author would accept.
