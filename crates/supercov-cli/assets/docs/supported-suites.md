@@ -1,6 +1,6 @@
 # Supported languages and test suites
 
-Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, and Dart today. Start with
+Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, and Dart today. Start with
 the same test command the repository already uses; Supercov detects supported
 runners inside that command.
 
@@ -12,6 +12,7 @@ npx supercov -- pytest
 npx supercov -- rspec
 npx supercov -- go test ./...
 npx supercov -- mvn test
+npx supercov -- vendor/bin/phpunit
 npx supercov -- flutter test
 ```
 
@@ -27,9 +28,9 @@ npx supercov -- flutter test
 | Go | Available | `npx supercov -- go test ./...` | Gremlins 0.6.0's mutants |
 | Java | Available | `npx supercov -- mvn test` | PIT 1.17.1's mutants |
 | Kotlin | Available | `npx supercov -- ./gradlew test` | PIT 1.17.1's mutants |
+| PHP | Available | `npx supercov -- vendor/bin/phpunit` | Not yet |
 | Dart and Flutter | Available | `npx supercov -- flutter test` | Not yet |
 | Zig | Coming soon | — | — |
-| PHP | Coming soon | — | — |
 | C | Coming soon | — | — |
 
 The npm-distributed CLI requires Node.js 22 or newer for every language.
@@ -1014,6 +1015,75 @@ sitemaps, scripts run by the JVM — is outside what the figure covers.
 ```sh
 npx supercov -- ant test
 npx supercov -- ../../../run-single-test.sh . ALL
+```
+
+## PHP
+
+| Runner | Attribution | Current requirement | Mutation testing |
+| --- | --- | --- | --- |
+| PHPUnit 8 to 13 | Exact per test, each case of a data provider its own | PHP 7.4 or newer, 64-bit | Not yet |
+| Pest 1 to 5 | Exact per test, under the names Pest gives them | — | Not yet |
+| ParaTest 6 and 7, `pest --parallel`, `php artisan test --parallel` | Exact per test, in every worker | — | Not yet |
+| PHPUnit 8 or 9 as a PHAR, and PHPUnit 10.0 | Aggregate: its coverage counts run-wide | — | Not yet |
+| Codeception, Behat, PHPSpec, Kahlan, Nette Tester, or a script of your own | Aggregate | — | Not yet |
+
+Supercov writes its probes into an isolated copy of the project and runs your
+own command there. It needs neither Xdebug nor PCOV and changes no setting of
+PHP's, of PHPUnit's or of Composer's.
+
+A test is credited with what it ran, its `setUp` and `tearDown` included, and
+with what the PHP processes it started ran: a script it runs, a test PHPUnit
+puts in a process of its own, a fork. `setUpBeforeClass` is a set-up of its
+own. What runs outside every test counts for the run and for no test: the
+bootstrap file, code at the top of a test file, and data providers, which
+PHPUnit calls before the first test. A PHPUnit group is a tag, so
+`--tag slow` picks the tests of `#[Group('slow')]`. A test PHPUnit tries again
+(`#[Retry]`, `--retry`) is its last attempt: what a failed one ran proves
+nothing and is left out.
+
+What counts as source is what the project says. The directories and files
+`phpunit.xml` includes as source come first (`<source>`; `<coverage>` and
+`<filter>` in older ones), less what it excludes. Without them it is what
+`composer.json` autoloads, `autoload-dev` left out, and without either every
+PHP file outside the tests. What Composer installed, Blade templates and
+compiled caches (`var/cache`, `storage/framework`, `bootstrap/cache`) are
+never source. `SUPERCOV_SOURCE_ROOTS` names it another way.
+
+Every statement, function, branch and decision is measured: `if` and loops,
+`?:`, `??`, `??=` and `?->`, each `case` and each arm of a `match`, each
+`catch`, and `&&`, `||`, `and` and `or`, whether they are a condition, give a
+value or guard a statement (`$file or die()`). A few places allow no probe.
+They are left as they are, and the run names each: whether a `try` completed
+in a function that returns by reference, an arrow function that does (`fn&`),
+and a `?->` inside a string.
+
+Composer's scripts are followed, so `composer test` works as it does for you.
+Static analysers and formatters in the same script (PHPStan, Psalm, Rector,
+PHP-CS-Fixer, Pint and others in `vendor/bin`) read and fix the project's own
+files, not the copy with probes. Name another one in `SUPERCOV_SOURCE_TOOLS`.
+
+A few things to know:
+
+- Run `composer install` before the measured command, not as part of it: it
+  writes the autoloader anew, and Supercov's runtime is loaded from there.
+  `simple-phpunit` installs its PHPUnit the first time it runs; let it do that
+  once before you measure.
+- In Docker, Laravel Sail or DDEV, run Supercov inside the container, where
+  PHP is.
+- Leave out Pest's `--tia`: a test it takes from its cache runs nothing, so
+  there is nothing to measure.
+- A test that compares the project's source as text sees the probes, unless a
+  Composer package it uses reads the file for it (Pest's architecture tests
+  do), which gets the text as written.
+- A process that a signal kills cannot say what it ran since the last test
+  ended. The run says how many there were and during which tests; see
+  [Troubleshooting](troubleshooting.md#gaps-shows-a-measurement-limit).
+
+```sh
+npx supercov -- vendor/bin/phpunit
+npx supercov -- vendor/bin/pest
+npx supercov -- php artisan test
+npx supercov -- composer test
 ```
 
 ## Dart and Flutter

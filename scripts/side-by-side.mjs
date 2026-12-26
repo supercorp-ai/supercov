@@ -1,7 +1,7 @@
 // Runs of one project started at the same moment each have a copy of the
 // project to themselves, and all of them are recorded.
 //
-//   node scripts/side-by-side.mjs python ruby go rust dart node jvm
+//   node scripts/side-by-side.mjs python ruby go rust php dart node jvm
 //
 // Each language gets one small project with a test that takes a moment, and
 // three measured runs of it are started together, twice: once with nothing
@@ -14,6 +14,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
+import { composerInstall } from './composer-install.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`);
@@ -131,6 +132,15 @@ const PROJECTS = {
       'test/price_test.dart': "import 'package:shop/price.dart';\nimport 'package:test/test.dart';\n\nvoid main() {\n  test('half', () async {\n    await Future<void>.delayed(const Duration(milliseconds: 500));\n    expect(half(10), 5);\n  });\n}\n",
     },
   },
+  php: {
+    command: [process.env.SUPERCOV_PHP ?? 'php', 'vendor/bin/phpunit', '--bootstrap', 'vendor/autoload.php', 'tests'],
+    install: (root) => composerInstall(root, { 'phpunit/phpunit': '*' }),
+    files: {
+      'composer.json': '{ "autoload": { "files": ["src/price.php"] } }\n',
+      'src/price.php': '<?php\n\nfunction half(int $price): float\n{\n    if ($price < 0) {\n        return 0;\n    }\n\n    return $price / 2;\n}\n',
+      'tests/PriceTest.php': "<?php\n\nuse PHPUnit\\Framework\\TestCase;\n\nfinal class PriceTest extends TestCase\n{\n    public function testHalf(): void\n    {\n        usleep(500000);\n        $this->assertSame(5.0, half(10));\n    }\n}\n",
+    },
+  },
   jvm: {
     command: ['mvn', '-q', 'test'],
     files: {
@@ -145,8 +155,9 @@ const asked = process.argv.slice(2);
 assert.ok(asked.length > 0 && asked.every((language) => language in PROJECTS), `usage: side-by-side.mjs ${Object.keys(PROJECTS).join(' ')}`);
 
 for (const language of asked) {
-  const { command, files } = PROJECTS[language];
+  const { command, files, install } = PROJECTS[language];
   const root = project(files);
+  install?.(root);
   // The run alone: what each of the runs at once has to read as.
   const alone = await measured(root, command);
   assert.equal(alone.status, 0, `${language}: the suite does not pass under Supercov alone:\n${alone.printed}`);

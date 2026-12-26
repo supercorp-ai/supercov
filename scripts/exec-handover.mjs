@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
+import { composerInstall } from './composer-install.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`);
@@ -60,6 +61,21 @@ const cases = [
       'tests/test_cli.py': 'import subprocess\nimport sys\n\n\ndef test_a_cached_key_is_a_hit():\n    out = subprocess.run([sys.executable, "-m", "app.cli", "v1-abc"], capture_output=True, text=True, check=True)\n    assert out.stdout.strip() == "hit"\n',
     },
   },
+  {
+    language: 'PHP',
+    // Only a PHP with pcntl can hand its process over.
+    available: available('php', ['-r', 'exit(function_exists("pcntl_exec") ? 0 : 1);']) && available('composer', ['--version']),
+    command: ['php', 'vendor/bin/phpunit', '--bootstrap', 'vendor/autoload.php', 'tests'],
+    install: (cwd) => composerInstall(cwd, { 'phpunit/phpunit': '*' }),
+    line: 'src/cache.php:6',
+    test: 'CliTest::testACachedKeyIsAHit',
+    files: {
+      'composer.json': '{ "autoload": { "files": ["src/cache.php"] } }\n',
+      'src/cache.php': "<?php\n\nfunction restore(string $key): string\n{\n    if (strncmp($key, 'v1-', 3) === 0) {\n        return 'hit';\n    }\n    return 'miss';\n}\n\nfunction hand_over(string $outcome): void\n{\n    pcntl_exec(PHP_BINARY, ['-r', \"echo '$outcome';\"]);\n}\n",
+      'bin/cli.php': "<?php\n\nrequire __DIR__ . '/../vendor/autoload.php';\n\nhand_over(restore($argv[1]));\n",
+      'tests/CliTest.php': "<?php\n\nuse PHPUnit\\Framework\\TestCase;\n\nfinal class CliTest extends TestCase\n{\n    public function testACachedKeyIsAHit(): void\n    {\n        $this->assertSame('hit', shell_exec(escapeshellarg(PHP_BINARY) . ' bin/cli.php v1-abc'));\n    }\n}\n",
+    },
+  },
 ];
 
 const measured = [];
@@ -74,6 +90,7 @@ try {
       mkdirSync(dirname(resolve(cwd, file)), { recursive: true });
       writeFileSync(resolve(cwd, file), text);
     }
+    entry.install?.(cwd);
     assert.equal(run(cwd, 'git', ['init', '-q']).status, 0);
     const result = run(cwd, binary, ['--', ...entry.command]);
     assert.equal(result.status, 0, `${entry.language}\n${result.stdout}${result.stderr}`);

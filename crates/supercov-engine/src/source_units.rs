@@ -762,6 +762,7 @@ pub fn code(path: &str, source: &str) -> Option<Code> {
         "go" => go(source),
         "java" => java(source),
         "kt" | "kts" => kotlin(source),
+        "php" => crate::php_outline::outline(source),
         "dart" => crate::dart_outline::outline(source),
         _ => return None,
     }?;
@@ -2042,6 +2043,7 @@ mod tests {
             ("a.go", "package a\nfunc {"),
             ("a.java", "class {"),
             ("a.kt", "fun {"),
+            ("a.php", "<?php function {"),
             ("a.dart", "int f( {"),
         ] {
             let empty = super::code(path, "").unwrap_or_else(|| panic!("{path}"));

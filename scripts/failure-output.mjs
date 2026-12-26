@@ -1,7 +1,7 @@
 // What a failing test prints is what it prints without Supercov: the same
 // file, line and column under every failure, and no frame of Supercov's.
 //
-//   node scripts/failure-output.mjs python ruby go rust dart node ava tap
+//   node scripts/failure-output.mjs python ruby go rust php dart node ava tap
 //
 // Each language gets the same small project: a function that refuses a short
 // key, a test that meets the refusal, and a test whose comparison fails. Its
@@ -26,6 +26,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from 'node:os';
 import { dirname, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { composerInstall } from './composer-install.mjs';
 import { babelCore, installFixture } from './install-fixture.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
@@ -296,6 +297,22 @@ languages.dart = () => {
     // A probe moves what follows it on its line, never to another line.
     tidy: (line) => line.replace(/^\d\d:\d\d /u, '').replace(/( \d+):\d+ *(?= |$)/u, '$1'),
     expects: [/^ *package:shop\/crypto\.dart 10 +seal$/u, /^ *test[\\/]crypto_test\.dart 7 +main\.<fn>$/u],
+  });
+};
+
+languages.php = () => {
+  const php = process.env.SUPERCOV_PHP ?? 'php';
+  const root = project({
+    'composer.json': '{ "autoload": { "files": ["src/crypto.php"] } }\n',
+    'phpunit.xml': '<phpunit bootstrap="vendor/autoload.php" colors="false" cacheResult="false" displayDetailsOnTestsThatTriggerWarnings="true">\n  <testsuites><testsuite name="all"><directory>tests</directory></testsuite></testsuites>\n</phpunit>\n',
+    // A `match` and a loop first, whose probes stand before the lines below.
+    'src/crypto.php': "<?php\n\nfunction kind(string $key): int\n{\n    foreach ([0, 4] as $at => $length) {\n        if (strlen($key) === $length || $at > 3) {\n            return $at;\n        }\n    }\n    return 2;\n}\n\nfunction seal(string $key, string $body): string\n{\n    if (strlen($key) < 4) {\n        throw new InvalidArgumentException('key too short');\n    }\n\n    return kind($key) === 1 ? strtoupper($body) : trigger_error('a long key', E_USER_WARNING);\n}\n",
+    'tests/CryptoTest.php': "<?php\n\nuse PHPUnit\\Framework\\TestCase;\n\nfinal class CryptoTest extends TestCase\n{\n    public function testRefusesAShortKey(): void\n    {\n        $sealed = seal('ab', 'x');\n        $this->assertSame('X', $sealed);\n    }\n\n    public function testCompares(): void\n    {\n        $this->assertSame('Z', seal('abcd', 'y'));\n    }\n\n    public function testWarns(): void\n    {\n        $this->assertTrue((bool) seal('abcdef', 'y'));\n    }\n}\n",
+  });
+  composerInstall(root, { 'phpunit/phpunit': '*' });
+  compare('PHPUnit', root, php, ['vendor/bin/phpunit'], {
+    tidy: (line) => (line.startsWith('Time: ') ? '' : line),
+    expects: [/[\\/]src[\\/]crypto\.php:16$/u, /[\\/]tests[\\/]CryptoTest\.php:15$/u, /[\\/]src[\\/]crypto\.php:19$/u],
   });
 };
 
