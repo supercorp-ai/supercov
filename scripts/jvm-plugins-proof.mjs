@@ -240,12 +240,18 @@ const server = createServer((request, response) => {
 });
 await new Promise((listening) => server.listen(0, "127.0.0.1", listening));
 const rows = [["Project", "Build", "Tests", "Lines", "Branches", "MC/DC", "Changed lines not run", "Mutants of the change", "Through the plugin", "By the command"]];
-try {
-  for (const name of names) rows.push(await prove(name, PROJECTS[name], `http://127.0.0.1:${server.address().port}`));
-} finally {
-  server.close();
+const failures = new Map();
+for (const name of names) {
+  try {
+    rows.push(await prove(name, PROJECTS[name], `http://127.0.0.1:${server.address().port}`));
+  } catch (error) {
+    failures.set(name, error);
+    console.error(`\n${name}: ${error.stack}`);
+  }
 }
+server.close();
 rows.splice(1, 0, rows[0].map(() => "---"));
 const table = `${rows.map((row) => `| ${row.join(" | ")} |`).join("\n")}\n`;
-console.log(`\nThe plugin and the command say the same of ${names.join(", ")}.\n\n${table}`);
+console.log(`\nThe plugin and the command say the same of:\n\n${table}`);
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, table);
+assert.equal(failures.size, 0, `not of ${[...failures.keys()].join(", ")}: the reasons are above`);
