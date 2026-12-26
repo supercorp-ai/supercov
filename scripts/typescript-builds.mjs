@@ -77,6 +77,9 @@ try {
   write('right.txt', RIGHT);
   write('make.js', 'require("node:fs").copyFileSync("right.txt", "src/fee.ts");\n');
   write('clean.js', 'for (const path of process.argv.slice(2)) require("node:fs").rmSync(path, { recursive: true, force: true });\n');
+  // What someone writes in the project while the command runs in its copy.
+  write('src/late.test.ts', 'export const late: number = 1;\n');
+  write('late.js', 'require("node:fs").writeFileSync(`${process.env.SUPERCOV_SOURCE_PROJECT_ROOT}/src/late.test.ts`, "export const late: string = 1;\\n");\n');
   write('tsconfig.types.json', '{ "extends": "./tsconfig.json", "compilerOptions": { "noEmit": true, "declaration": false, "incremental": true } }');
   // What a parameter is, and that it may be left out, its JSDoc says.
   write('lib/half.js', '/** @param {number | null} [n] */\nexports.half = (n) => n && n > 1 ? n / 2 : 0;\n');
@@ -195,6 +198,13 @@ try {
     run([[tsc, '-p', 'tsconfig.types.json']], true);
     assert.ok(existsSync(resolve(project, '.supercov/cache/typescript/workspace/tsconfig.types.tsbuildinfo')), `${version}: a check's notes`);
     assert.ok(!existsSync(resolve(project, 'tsconfig.types.tsbuildinfo')), `${version}: a check's notes in the project`);
+    // They are from before what was written while that run went, whenever it
+    // wrote them: the next one looks at it.
+    remove('.supercov/cache/typescript');
+    assert.equal(run([['late.js'], [tsc, '-b', 'tsconfig.types.json']], true).status, 0);
+    const { plain } = same(`${version}: an error from while the last run went`, [[tsc, '-b', 'tsconfig.types.json']]);
+    assert.ok(plain.status !== 0 && plain.errors.length === 1, plain.all);
+    write('src/late.test.ts', 'export const late: number = 1;\n');
   }
   console.log(`[typescript-builds] TypeScript ${VERSIONS.join(', ')}: builds and checks end as without Supercov, and what they build is measured`);
   rmSync(temporary, { recursive: true, force: true });

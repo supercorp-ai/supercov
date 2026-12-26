@@ -210,6 +210,14 @@ const identity = (file) => {
     return `${ino} ${birthtimeMs}`;
 };
 const keep = (file) => files.writeFileSync(records.get(file), identity(file));
+
+// Each file of notes this process checks by, from one run to the next. `tsc -b`
+// looks again at what is newer than they are, and a file someone writes while a
+// run goes is not in its copy: older than what the run wrote at its end, it was
+// passed over by the next. They have the time the run started instead, before
+// its copy was made.
+const checks = new Set();
+const started = new Date(Number(process.env.SUPERCOV_STARTED_AT));
 /** Whether a file lies in the copy, and where no link leads out of it. */
 const ofCopy = (file) => {
     if (inCopy(file) === undefined)
@@ -253,7 +261,11 @@ const ofCheck = (file) => {
     const kept = `${process.env.SUPERCOV_SOURCE_PROJECT_ROOT}/.supercov`.replaceAll("\\", "/");
     // Runs at the same time have a copy each, `workspace-2` the second.
     const [, name] = copy.slice(copy.lastIndexOf("/.supercov/") + "/.supercov/".length).split("/");
-    return files.existsSync(kept) ? `${kept}/cache/typescript/${name}/${local(file)}` : file;
+    if (!files.existsSync(kept))
+        return file;
+    const notes = `${kept}/cache/typescript/${name}/${local(file)}`;
+    checks.add(notes);
+    return notes;
 };
 
 // A program's outputs that run.
@@ -266,7 +278,7 @@ const CODE = /\.[cm]?jsx?(?:\.map)?$/;
  */
 function forCommand(ts) {
     const { createProgram, getParsedCommandLineOfConfigFile, getTsBuildInfoEmitOutputFilePath, sys } = ts;
-    const { readFile, writeFile } = sys;
+    const { readFile, setModifiedTime, writeFile } = sys;
     const authored = written(readFile);
     let bundled = false;
     sys.readFile = (name, ...rest) => (bundled ? undefined : authored(name)) ?? readFile(name, ...rest);
@@ -274,7 +286,10 @@ function forCommand(ts) {
         writeFile(name, ...rest);
         if (records.get(name))
             keep(name);
+        if (checks.has(name))
+            setModifiedTime(name, started);
     };
+    sys.setModifiedTime = (name, time) => setModifiedTime(name, checks.has(name) ? started : time);
     const withNotes = (...asked) => {
         const parsed = getParsedCommandLineOfConfigFile(...asked);
         // TypeScript has had this function since 3.6, and notes since 3.4.

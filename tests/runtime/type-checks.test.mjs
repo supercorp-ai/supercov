@@ -312,13 +312,14 @@ test("where a package of types is, is asked once of each directory", t => {
 // of a file what the author's or the copy's text of it is. Before TypeScript
 // 5.0 all of its code is on one object, `ts`.
 const COMMAND = `
-const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } = require('node:fs');
 const said = [];
 const file = (name) => process.cwd().replaceAll('\\\\', '/') + '/src/' + name;
 @var sys = {
   args: process.argv.slice(2),
   readFile(name) { try { return readFileSync(name, 'utf8'); } catch {} },
   writeFile(name, text) { mkdirSync(require('node:path').dirname(name), { recursive: true }); writeFileSync(name, text); },
+  setModifiedTime: (name, time) => utimesSync(name, time, time),
 };
 @function createSourceFile(fileName, text) { return { fileName, text }; }
 @function bindSourceFile(source) { source.bound = true; }
@@ -360,6 +361,12 @@ const file = (name) => process.cwd().replaceAll('\\\\', '/') + '/src/' + name;
   const options = parsed?.options ?? {};
   const host = { writeFile: (name, text, ...rest) => said.push([name, text, ...rest.filter(Boolean).map((value) => typeof value === 'object' ? 'sources' : value)].join(' ')) };
   const program = form === 'object' ? @createProgram({ rootNames: [], options, host }) : @createProgram([], options, host);
+  // A check writes its notes, and one that has nothing to do touches them.
+  const notes = options.noEmit && @getTsBuildInfoEmitOutputFilePath(options);
+  if (notes) {
+    const times = [() => @sys.writeFile(notes, 'notes'), () => @sys.setModifiedTime(notes, new Date(5000))];
+    said.push('notes of ' + times.map((write) => (write(), statSync(notes).mtimeMs === 5000 ? 'then' : statSync(notes).mtimeMs)));
+  }
   const emitted = options.noEmit ? program.getSourceFile(file('a.ts')).text : program.emit(undefined, undefined, undefined, undefined, 'transformers');
   console.log(JSON.stringify({ said, emitted, options }).replaceAll(process.cwd().replaceAll('\\\\', '/'), ''));
 }
@@ -485,6 +492,16 @@ test("a build goes by the notes of the builds before it in the copy, until the c
   assert.deepEqual(readdirSync(resolve(copy, "node_modules/.tmp")), []);
   // A mutation pass checks nothing: it builds.
   assert.equal(commands(t, { env: { SUPERCOV_STRONG: "1" } })({ incremental: true, noEmit: true }).notes, undefined);
+});
+
+test("the notes kept of a check are as old as its run", t => {
+  const env = { SUPERCOV_STARTED_AT: "1000000000000" };
+  const check = { incremental: true, noEmit: true };
+  // A build looks again at what is newer than its notes. What someone writes
+  // while a run goes is older than the end of it, and not in its copy.
+  assert.deepEqual(commands(t, { env })(check).said, ["notes of 1000000000000,1000000000000"]);
+  // Others have the time they are given.
+  assert.match(commands(t, { env, kept: false })(check).said[0], /^notes of \d+(?:\.\d+)?,then$/u);
 });
 
 test("tsc's notes on a check are kept for the next run's", t => {
