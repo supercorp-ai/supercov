@@ -1,0 +1,52 @@
+name: scratch go outside
+on:
+  push:
+    branches: [scratch/goout]
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: coverage-competitors, save-if: false }
+      - run: cargo build --locked --profile measure --bin supercov
+        env: { CARGO_PROFILE_MEASURE_DEBUG: "1", CARGO_PROFILE_MEASURE_STRIP: "none", RUSTFLAGS: "-C force-frame-pointers=yes" }
+      - uses: actions/setup-go@v6
+        with: { go-version: "1.27", cache: false }
+      - uses: actions/checkout@v6
+        with: { repository: spf13/cobra, ref: v1.8.1, path: work/cobra, persist-credentials: false }
+      - uses: actions/checkout@v6
+        with: { repository: gin-gonic/gin, ref: v1.10.0, path: work/gin, persist-credentials: false }
+      - run: |
+          sudo apt-get update -q >/dev/null; sudo apt-get install -yq linux-tools-$(uname -r) strace >/dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_max_sample_rate=50000
+          lscpu | grep 'Model name'; (cd work/cobra && go mod download); (cd work/gin && go mod download)
+      - run: python3 st/outside.py work/cobra command.go $PWD/target/measure/supercov out/cobra
+      - run: python3 st/outside.py work/gin binding/binding.go $PWD/target/measure/supercov out/gin
+      - uses: actions/upload-artifact@v4
+        with: { name: goout, path: out, retention-days: 3 }
+  start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: coverage-competitors, save-if: false }
+      - run: mkdir -p out; cargo build --locked --profile measure --bin supercov && cp target/measure/supercov out/pie
+      - run: cargo build --locked --profile measure --bin supercov --target-dir static && cp static/measure/supercov out/static
+        env: { RUSTFLAGS: "-C relocation-model=static" }
+      - run: |
+          sudo apt-get update -q >/dev/null; sudo apt-get install -yq linux-tools-$(uname -r) strace >/dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          lscpu | grep 'Model name'
+          printf '#include <stdio.h>\nint main(){return 0;}\n' > c.c && cc -O2 c.c -o out/c && cc -O2 -static c.c -o out/cstatic
+          for b in pie static; do echo "== $b"; ls -l out/$b; file out/$b | cut -c1-200; ldd out/$b; readelf -rW out/$b | grep -c RELATIVE || true; size out/$b; done
+          for round in 1 2 3; do for b in c cstatic pie static; do echo "== $b"; perf stat -r 400 out/$b --version 2>&1 >/dev/null | grep -E "task-clock|page-faults|elapsed|instructions"; done; done
+          for b in pie static; do echo "== $b"; strace -r out/$b --version 2>&1 | tail -70 | cut -c1-150; done
+      - uses: actions/upload-artifact@v4
+        with: { name: starts, path: out, retention-days: 3 }
