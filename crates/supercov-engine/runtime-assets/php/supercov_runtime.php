@@ -25,6 +25,17 @@ final class PHPUnit_Supercov
     /** @var array<int, 1> The same of the numbers a decision adds up. */
     public static $w = [];
 
+    /**
+     * The class to load once another is asked for. PHPUnit tells of its tests
+     * by the first, and version 12.5 loads that along with all its others
+     * before it begins, with nobody asked for it: only for the application.
+     */
+    private const TELLING = [
+        'PHPUnit\Event\Facade' => 'PHPUnit\Event\Facade',
+        'PHPUnit\TextUI\Application' => 'PHPUnit\Event\Facade',
+        'PHPUnit\Framework\TestResult' => 'PHPUnit\Framework\TestResult',
+    ];
+
     /** The owner of work that no test and no test class does. */
     private const NOBODY = 0xFFFFFFFF;
 
@@ -304,29 +315,45 @@ final class PHPUnit_Supercov
     }
 
     /** Loads the class PHPUnit tells of its tests by, and asks it to. */
-    public static function find(string $class): void
+    public static function find(string $asked): void
     {
-        $events = $class === 'PHPUnit\Event\Facade';
-        if (self::$finding || (!$events && $class !== 'PHPUnit\Framework\TestResult')) {
+        if (self::$finding || !isset(self::TELLING[$asked])) {
             return;
         }
+        $class = self::TELLING[$asked];
         // PHP asks nobody twice for a class it is looking for.
         self::$finding = true;
-        foreach (spl_autoload_functions() as $load) {
-            if (!$events && is_array($load) && method_exists($load[0], 'findFile')) {
-                self::ask($load[0]->findFile($class));
-            }
-            $load($class);
-            if (class_exists($class, false)) {
-                self::$watching = false;
-                spl_autoload_unregister([self::class, 'find']);
-                if ($events) {
-                    self::subscribe();
+        if ($class !== 'PHPUnit\Event\Facade') {
+            foreach (spl_autoload_functions() as $load) {
+                if (is_array($load) && method_exists($load[0], 'findFile')) {
+                    self::ask($load[0]->findFile($class));
                 }
-                break;
             }
         }
+        if (self::load($class)) {
+            self::$watching = false;
+            spl_autoload_unregister([self::class, 'find']);
+            if ($class === 'PHPUnit\Event\Facade') {
+                self::subscribe();
+            }
+        }
+        // PHP may pass over the autoloader after one that is gone by now.
+        if ($asked !== $class) {
+            self::load($asked);
+        }
         self::$finding = false;
+    }
+
+    /** Whether one of the autoloaders has a class. */
+    private static function load(string $class): bool
+    {
+        foreach (spl_autoload_functions() as $load) {
+            $load($class);
+            if (class_exists($class, false)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static function subscribe(): void

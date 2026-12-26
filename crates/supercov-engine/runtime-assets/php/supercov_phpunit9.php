@@ -39,7 +39,7 @@ final class PHPUnit_SupercovListener implements TestListener
             PHPUnit_Supercov::begin($test->toString(), '');
         } elseif (method_exists($class, 'getPrintableTestCaseName')) {
             // Pest: a class it made up, for a file and descriptions somebody wrote.
-            $name = $class::getPrintableTestCaseName() . '::' . $test->getName();
+            $name = $test->getPrintableTestCaseName() . '::' . $test->getName();
             PHPUnit_Supercov::begin($name, self::file($class), 'p', self::groups($test));
         } else {
             $name = $class . '::' . $test->getName();
