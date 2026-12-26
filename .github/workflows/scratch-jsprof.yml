@@ -1,0 +1,30 @@
+name: scratch js profile
+on:
+  push:
+    branches: [scratch/jsprof]
+jobs:
+  prof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: { actions: read, contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: js-markdown-it, rounds: 6, env: "", test: "npx mocha --ignore test/pathological.mjs --ignore test/cjs.js", native: "npx c8 --exclude dist --exclude test --reporter=text mocha --ignore test/pathological.mjs --ignore test/cjs.js" }
+          - { project: js-nest, rounds: 1, env: "--no-experimental-strip-types", test: 'npx mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts', native: 'npx nyc --reporter=text mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts' }
+    name: ${{ matrix.project }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: supercov, path: bin, run-id: 51944233916, github-token: "${{ github.token }}" }
+      - env: { SPEED_PROJECT: "${{ matrix.project }}", SPEED_ROUNDS: "1", SPEED_NATIVE: "1", SPEED_OUTPUT: "${{ runner.temp }}/results" }
+        run: chmod +x bin/*; lscpu | grep 'Model name'; SUPERCOV_BINARIES=supercov=$PWD/bin/supercov node scripts/speed/languages.mjs | tail -5 | cut -c1-300
+      - env: { NODE_OPTIONS: "${{ matrix.env }}", TEST: "${{ matrix.test }}", NATIVE: "${{ matrix.native }}" }
+        run: python3 st/jsprof.py out ${{ matrix.rounds }} "plain=$RUNNER_TEMP/project-plain=$TEST" "supercov=$RUNNER_TEMP/project-supercov=$PWD/bin/supercov -- $TEST" "native=$RUNNER_TEMP/project-native=$NATIVE"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "prof-${{ matrix.project }}", path: out, retention-days: 3 }
