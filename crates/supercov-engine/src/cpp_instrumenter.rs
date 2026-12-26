@@ -163,6 +163,13 @@ const JUMPS: &[&str] = &[
     "seh_leave_statement",
 ];
 
+/// What names a function.
+const FUNCTIONS: &[&str] = &[
+    "function_declarator",
+    "abstract_function_declarator",
+    "operator_cast",
+];
+
 /// Statements that hold others, and are none themselves.
 const AROUND: &[&str] = &[
     "compound_statement",
@@ -293,6 +300,12 @@ fn overlaps(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
     ranges.get(from).is_some_and(|range| range.0 < end)
 }
 
+/// Whether any of `places` is in a range.
+fn within(places: &[usize], start: usize, end: usize) -> bool {
+    let from = places.partition_point(|place| *place < start);
+    places.get(from).is_some_and(|place| *place < end)
+}
+
 fn text(text: &'static str) -> Piece {
     Piece::Text(Cow::Borrowed(text))
 }
@@ -384,6 +397,12 @@ struct Collector<'s> {
     regions: Regions,
     /// Where the preprocessor's lines are.
     directives: Vec<(usize, usize)>,
+    /// Where the macros are that may leave what they are in, and those that
+    /// call something.
+    leaving: Vec<usize>,
+    calling: Vec<usize>,
+    /// What is given to macros that may leave it out.
+    left_out: Vec<(usize, usize)>,
     /// The region each number is written in.
     written: Vec<usize>,
     /// The regions something of the declaration being read is in.
@@ -415,6 +434,8 @@ pub(crate) fn instrument(file: &str, source: &[u8], cpp: bool, macros: &Macros) 
         .expect("parsing has no time limit");
     let lexed = Lexed::of(source);
     let regions = Regions::of(&lexed);
+    let left_out = macros.left_out(&lexed);
+    let (leaving, calling) = (macros.leaving(&lexed), macros.calling(&lexed));
     let lines = lexed.tokens.iter();
     let lines = lines.filter(|token| token.kind == TokenKind::Directive);
     let directives = lines.map(|line| (line.start, line.end)).collect();
@@ -428,6 +449,9 @@ pub(crate) fn instrument(file: &str, source: &[u8], cpp: bool, macros: &Macros) 
         lines: Lines::of(source),
         regions,
         directives,
+        leaving,
+        calling,
+        left_out,
         written: Vec::new(),
         used: BTreeSet::new(),
         guarded: false,
@@ -714,29 +738,50 @@ impl<'s> Collector<'s> {
         self.before(self.token_at(at), 0) != Before::Open
     }
 
+    /// The `#pragma` right in front of a statement that is about it, by token.
+    fn ruling(&self, node: Node) -> Option<usize> {
+        let lines = (0..self.token_at(node.start_byte())).rev();
+        let mut lines = lines.take_while(|index| {
+            let token = self.lexed.tokens[*index];
+            token.kind == TokenKind::Directive || self.is_unseen(token)
+        });
+        lines.find(|index| {
+            let line = self.lexed.tokens[*index];
+            is_about_what_follows(&self.source[line.start..line.end])
+        })
+    }
+
     /// Where a statement begins with the attributes and macros in front of it.
     /// None where a `#pragma` is about it, and nothing may come between.
     fn leading(&self, node: Node) -> Option<usize> {
         let start = node.start_byte();
-        let mut seen = self.masked.text[..start].iter();
-        let seen = seen.rposition(|byte| !byte.is_ascii_whitespace());
-        let mut from = seen.map_or(0, |seen| seen + 1);
-        let line = self.directives.partition_point(|line| line.0 < start);
-        if let Some((begin, end)) = line.checked_sub(1).map(|line| self.directives[line])
-            && end > from
-        {
-            from = end;
-            if is_about_what_follows(&self.source[begin..end]) {
-                let before = self.token_at(begin).checked_sub(1)?;
-                let before = self.lexed.tokens[before];
-                let apart = before.kind == TokenKind::Directive;
-                return (!apart && self.together(before.end, start)).then_some(before.end);
-            }
+        if let Some(line) = self.ruling(node) {
+            let mut before = self.lexed.tokens[..line].iter().rev();
+            // Behind what is on a line of its own nothing can be written.
+            return before
+                .find(|token| self.together(token.end, start))
+                .filter(|token| token.kind != TokenKind::Directive)
+                .map(|token| token.end);
         }
+        let seen = self.masked.text[..start].trim_ascii_end().len();
+        let line = self.directives.partition_point(|line| line.0 < start);
+        let line = line.checked_sub(1).map(|line| self.directives[line].1);
+        let from = seen.max(line.unwrap_or_default());
         if self.macros.ends_a_statement(&self.source[from..start]) {
             return Some(start);
         }
-        let first = self.lexed.tokens.get(self.token_at(from));
+        // Behind the end of what is given to a macro: `DEBUG_ONLY(x = 1;)`.
+        let mut at = from;
+        let mut depth = 0;
+        for index in self.token_at(from)..self.token_at(start) {
+            depth += i32::from(self.lexed.text(index) == b"(");
+            depth -= i32::from(self.lexed.text(index) == b")");
+            if depth < 0 {
+                depth = 0;
+                at = self.lexed.tokens[index].end;
+            }
+        }
+        let first = self.lexed.tokens.get(self.token_at(at));
         Some(first.map_or(start, |token| token.start.min(start)))
     }
 
@@ -883,13 +928,15 @@ impl<'s> Collector<'s> {
 
     /// Whether a function is `constexpr`, by a macro in front of it too.
     fn is_constexpr(&self, function: Node) -> bool {
-        let start = function.start_byte();
-        let mut seen = self.masked.text[..start].iter();
-        let seen = seen.rposition(|byte| !byte.is_ascii_whitespace());
         let declarator = function.child_by_field_name("declarator");
-        let end = declarator.map_or(start, |declarator| declarator.start_byte());
-        let head = seen.map_or(0, |seen| seen + 1)..end.max(start);
-        self.cpp && self.macros.is_constant(&self.source[head])
+        let end = self.token_at(declarator.unwrap_or(function).start_byte());
+        // A `friend` and a `template <…>` are no part of the function.
+        let begin = (0..end).rev().find(|index| {
+            self.lexed.tokens[*index].kind == TokenKind::Directive
+                || matches!(self.lexed.text(*index), b";" | b"{" | b"}")
+        });
+        let mut head = begin.map_or(0, |begin| begin + 1)..end;
+        self.cpp && head.any(|index| self.macros.is_constant(self.lexed.text(index)))
     }
 
     /// What a function is called, `A::f`.
@@ -905,6 +952,16 @@ impl<'s> Collector<'s> {
 
     fn function(&mut self, node: Node) {
         let whole = (node.start_byte(), node.end_byte());
+        let declarator = node.child_by_field_name("declarator");
+        let takes = |declarator| holds(declarator, FUNCTIONS, &[]);
+        if node.kind() == "function_definition" && !declarator.is_some_and(takes) {
+            // `class A_MACRO B : public C {`, with what is in it.
+            self.error(node);
+            children(node)
+                .into_iter()
+                .for_each(|child| self.functions(child));
+            return;
+        }
         if self.has_word(node, &["consteval"]) {
             self.limitation(
                 whole,
@@ -952,9 +1009,10 @@ impl<'s> Collector<'s> {
             && let [only] = runs.as_slice()
             && only.kind() == "return_statement"
             && self.together(body.start_byte(), body.end_byte() - 1)
-        {
             // Before C++14 such a function holds nothing else.
-            let entry = self.returned(*only);
+            && let entry = self.returned(*only)
+            && !entry.is_empty()
+        {
             self.point(whole, PointKind::Function, label, &entry);
             self.one(*only, entry);
             return;
@@ -1003,7 +1061,9 @@ impl<'s> Collector<'s> {
     /// Whether a statement is a declaration of which nothing runs.
     fn runs_nothing(&self, node: Node) -> bool {
         let kind = node.kind();
-        if DECLARED.contains(&kind) || kind.ends_with("_specifier") || kind.starts_with("preproc") {
+        // `A_MACRO(x)` without a semicolon reads as a type.
+        let a_type = kind.ends_with("_specifier") && kind != "macro_type_specifier";
+        if DECLARED.contains(&kind) || a_type || kind.starts_with("preproc") {
             return true;
         }
         if kind == "expression_statement" {
@@ -1048,8 +1108,7 @@ impl<'s> Collector<'s> {
     /// Whether control always gets from the start of an expression or a
     /// declaration to its end.
     fn goes_through(&self, node: Node) -> bool {
-        let text = self.source_of(node);
-        if self.macros.may_leave(text) || node.has_error() {
+        if within(&self.leaving, node.start_byte(), node.end_byte()) || node.has_error() {
             return false;
         }
         if !self.cpp {
@@ -1058,7 +1117,8 @@ impl<'s> Collector<'s> {
                 "gnu_asm_expression",
                 "compound_statement",
             ];
-            return !holds(node, &calls, &[]) && !self.macros.calls(text);
+            return !holds(node, &calls, &[])
+                && !within(&self.calling, node.start_byte(), node.end_byte());
         }
         // Any operator may be a function, and any class has constructors.
         let native = node.child_by_field_name("type");
@@ -1093,10 +1153,13 @@ impl<'s> Collector<'s> {
             numbers: reached,
             dead: false,
         };
-        let begins = block.first().map_or(holder.end_byte(), |first| {
-            let before = first.prev_sibling();
-            before.map_or(first.start_byte(), |before| before.end_byte())
-        });
+        let first = block.first().and_then(|first| first.prev_sibling());
+        // A macro in front of the first may be a statement as well.
+        let begins = if holder.kind() == "compound_statement" {
+            holder.start_byte() + 1
+        } else {
+            first.map_or(holder.start_byte(), |before| before.end_byte())
+        };
         self.sequence(block, now, begins, holder)
     }
 
@@ -1107,14 +1170,33 @@ impl<'s> Collector<'s> {
         for node in block {
             let start = node.start_byte();
             // A macro the parser does not see may be whole statements.
-            if start > last && self.macros.may_leave(&self.source[last..start]) {
+            if start > last && within(&self.leaving, last, start) {
                 now.numbers.clear();
                 now.dead = false;
                 through = false;
             }
             last = node.end_byte();
+            if self.is_misplaced(*node) {
+                // A macro holds the brace that ends the function before.
+                self.error(*node);
+                self.class(*node);
+                now = after(End::Unknown, Vec::new());
+                through = false;
+                continue;
+            }
             if self.runs_nothing(*node) {
                 self.classes(*node);
+                continue;
+            }
+            if overlaps(&self.left_out, start, start + 1) {
+                self.limitation(
+                    (start, last),
+                    "code-in-a-macro",
+                    false,
+                    "the macro that is given this may leave it out of the program, so whether it ran is not observed",
+                );
+                now = after(End::Unknown, Vec::new());
+                through = false;
                 continue;
             }
             let here = self.regions.at(start);
@@ -1157,7 +1239,7 @@ impl<'s> Collector<'s> {
             now = after(end, now.numbers);
         }
         let end = holder.end_byte();
-        if last < end && self.macros.may_leave(&self.source[last..end]) {
+        if last < end && within(&self.leaving, last, end) {
             return End::Unknown;
         }
         let home = self.regions.at(end - 1);
@@ -1169,6 +1251,16 @@ impl<'s> Collector<'s> {
             End::Unknown
         } else {
             End::At(now.numbers)
+        }
+    }
+
+    /// Whether this is no statement of C++, where a function holds no other.
+    fn is_misplaced(&self, node: Node) -> bool {
+        let typed = node.child_by_field_name("type").is_some();
+        match node.kind() {
+            "template_declaration" | "namespace_definition" | "linkage_specification" => true,
+            "function_definition" => self.cpp && typed,
+            _ => false,
         }
     }
 
@@ -1378,7 +1470,7 @@ impl<'s> Collector<'s> {
                     let mut otherwise = vec![text(" else {")];
                     otherwise.extend(self.hit(number));
                     otherwise.push(text("}"));
-                    let rank = Rank::Closes(self.source.len() - at.0, Reverse(0));
+                    let rank = Rank::Closes(self.source.len() - at.0, Reverse(self.made));
                     self.insert(consequence.end_byte(), rank, number, otherwise);
                     vec![number]
                 }
@@ -1490,7 +1582,7 @@ impl<'s> Collector<'s> {
             return End::Unknown;
         };
         let expression = self.condition_of(clause);
-        if self.is_ruled(node) {
+        if self.ruling(node).is_some() {
             self.limitation(
                 at,
                 "loop-of-a-pragma",
@@ -1546,21 +1638,14 @@ impl<'s> Collector<'s> {
             yes
         };
         self.nested(body, first, Vec::new());
-        if no.is_empty() || breaks(body) || self.macros.may_leave(self.source_of(body)) {
+        if no.is_empty()
+            || breaks(body)
+            || within(&self.leaving, body.start_byte(), body.end_byte())
+        {
             End::Unknown
         } else {
             End::At(no)
         }
-    }
-
-    /// Whether a `#pragma` right in front of a loop says how to run it.
-    fn is_ruled(&self, node: Node) -> bool {
-        let before = self.token_at(node.start_byte()).checked_sub(1);
-        before.is_some_and(|before| {
-            let line = self.lexed.tokens[before];
-            line.kind == TokenKind::Directive
-                && is_about_what_follows(&self.source[line.start..line.end])
-        })
     }
 
     /// `for (x : y)`: whether it ran its body at all, by a flag the body sets.
@@ -1574,7 +1659,7 @@ impl<'s> Collector<'s> {
         let Some(body) = node.child_by_field_name("body") else {
             return;
         };
-        if !self.together(at.0, at.1) || self.is_ruled(node) {
+        if !self.together(at.0, at.1) || self.ruling(node).is_some() {
             self.nested(body, Vec::new(), Vec::new());
             self.observed_two_way(at, "for", Vec::new(), Vec::new());
             return;

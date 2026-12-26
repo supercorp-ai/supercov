@@ -170,6 +170,9 @@ const OPERATORS: &[&[u8]] = &[
 
 /// Words of a declaration that say nothing of what runs.
 const SPECIFIERS: &[&[u8]] = &[
+    b"_Nullable",
+    b"_Nonnull",
+    b"_Null_unspecified",
     b"constexpr",
     b"inline",
     b"static",
@@ -571,10 +574,30 @@ impl Macros {
             })
     }
 
-    /// Whether a macro in `text` calls something.
-    pub(crate) fn calls(&self, text: &[u8]) -> bool {
-        let lexed = Lexed::of_a_macro(text);
-        (0..lexed.tokens.len()).any(|index| self.calling.contains(lexed.text(index)))
+    /// Where a macro that calls something is.
+    pub(crate) fn calling(&self, lexed: &Lexed) -> Vec<usize> {
+        let calls = |index: &usize| self.calling.contains(lexed.text(*index));
+        let found = (0..lexed.tokens.len()).filter(calls);
+        found.map(|index| lexed.tokens[index].start).collect()
+    }
+
+    /// What is given to macros that may leave it out of the program:
+    /// `DEBUG_ONLY(x = 1;)`.
+    pub(crate) fn left_out(&self, lexed: &Lexed) -> Vec<(usize, usize)> {
+        let drops = |definition: &Definition| {
+            definition.parameters.is_some()
+                && !definition
+                    .texts()
+                    .any(|word| definition.is_a_parameter(word))
+        };
+        let given = |index: usize| {
+            let (class, _) = self.class(lexed.text(index))?;
+            let definitions = self.definitions.get(lexed.text(index))?;
+            let close = lexed.arguments(index + 1)?;
+            (class == Class::Argument && definitions.iter().any(drops))
+                .then(|| (lexed.tokens[index + 1].end, lexed.tokens[close].start))
+        };
+        (0..lexed.tokens.len()).filter_map(given).collect()
     }
 
     /// Whether `name` is a macro's, as far as can be told.
@@ -601,17 +624,18 @@ impl Macros {
         says(name) || definitions.flat_map(Definition::texts).any(says)
     }
 
-    /// Whether a macro in `text` may leave the statement it is in: one that
-    /// does, or one the project does not define and nothing is known of.
-    pub(crate) fn may_leave(&self, text: &[u8]) -> bool {
-        let lexed = Lexed::of_a_macro(text);
-        (0..lexed.tokens.len()).any(|index| {
-            let name = lexed.text(index);
+    /// Where a macro is that may leave the statement it is in: one that does,
+    /// or one the project does not define and nothing is known of.
+    pub(crate) fn leaving(&self, lexed: &Lexed) -> Vec<usize> {
+        let leaves = |index: &usize| {
+            let name = lexed.text(*index);
             if self.definitions.contains_key(name) {
                 return self.leaving.contains(name);
             }
             lexed.text(index + 1) == b"(" && reads_as_a_macro(name)
-        })
+        };
+        let found = (0..lexed.tokens.len()).filter(leaves);
+        found.map(|index| lexed.tokens[index].start).collect()
     }
 
     /// Whether the last macro of `text` ends a statement by itself.
@@ -1692,7 +1716,11 @@ mod tests {
             ("ABCD(1)", false),
             ("My_ASSERT(1)", false),
         ] {
-            assert_eq!(macros.may_leave(text.as_bytes()), leaves, "{text}");
+            assert_eq!(
+                !macros.leaving(&Lexed::of(text.as_bytes())).is_empty(),
+                leaves,
+                "{text}"
+            );
         }
         for (text, ends) in [
             ("SEMI(a)", true),
@@ -1733,8 +1761,11 @@ mod tests {
             "#define DONE do { if (x) exit(1); } while (0)\n#define ALL DONE\n#define SIZE sizeof(x)\n\
              #define NEXT __attribute__((fallthrough))\n",
         );
-        assert!(macros.calls(b"a = DONE") && macros.calls(b"ALL"));
-        assert!(!macros.calls(b"SIZE + exit(1)"));
+        assert!(
+            !macros.calling(&Lexed::of(b"a = DONE")).is_empty()
+                && !macros.calling(&Lexed::of(b"ALL")).is_empty()
+        );
+        assert!(macros.calling(&Lexed::of(b"SIZE + exit(1)")).is_empty());
         for (name, falls) in [
             (&b"NEXT"[..], true),
             (b"Q_FALL_THROUGH", true),
