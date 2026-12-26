@@ -53,7 +53,7 @@ Future<void> main() async {
   say('mapped', [mapped(null, twice: false), mapped(2, twice: true), mapped(null, twice: true)]);
   final cache = Cache();
   say('cache', [cache.of('a', () => 1), cache.of('a', () => 2), cache.once(5), Cache().once(5), cache.fill(3).kept, Cache().fill(null).last]);
-  say('filled', [filled(null, 1), filled(2, 1), grown(null, 1), grown(2, 1), stepped([null, null]), stepped([1, 2, null]), settled(null, null), settled([1], [2])]);
+  say('filled', [filled(null, 1), filled(2, 1), grown(null, 1), grown(2, 1), stepped([null, null]), stepped([1, 2, null]), keptAnyway(null, null), keptAnyway([1], [2])]);
   for (final a in both_) for (final b in both_) for (final c in both_) say('decided', decided(a, b, c));
   say('both', [for (final a in both_) for (final b in both_) for (final c in both_) for (final d in both_) '${both(a, b, c, d)} ${narrowed(a, b, c, d)}']);
   say('nested', [nested([1, 2, 3], true), nested([1, 2], false), nested([3], true), nested([], true)]);
