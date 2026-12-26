@@ -260,9 +260,16 @@ class Mutation {
       ],
     ));
     var changed = const <String>[];
+    final watch = Stopwatch()..start();
+    final compiles = <List<Object?>>[];
+    counts['compiles'] = compiles;
     for (var round = 1;; round++) {
       final (output, errors) = await _compiler.compile(runner, changed);
-      counts['compiler rounds'] = round;
+      compiles.add([
+        watch.elapsedMilliseconds,
+        for (final error in errors.take(8)) '${p.basename(error.path)}:${error.line} ${error.message}',
+      ]);
+      watch.reset();
       if (errors.isEmpty) {
         _output['main'] = File(output!).copySync(p.join(root, 'main.dill')).path;
         break;
@@ -284,6 +291,8 @@ class Mutation {
       final (output, errors) =
           await _compiler.compile(runner, [for (final name in {?last, mutant.file}) p.join(root, name)]);
       last = mutant.file;
+      compiles.add([watch.elapsedMilliseconds, 'own ${mutant.file}:${mutant.line}']);
+      watch.reset();
       if (errors.isEmpty) {
         _output['${mutant.id}'] = File(output!).copySync(p.join(root, 'own-${mutant.id}.dill')).path;
       } else {

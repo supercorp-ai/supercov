@@ -569,7 +569,32 @@ class Finder extends RecursiveAstVisitor<void> {
         ExpressionFunctionBody(:final expression) => (expression.offset, expression.end, false),
         _ => null,
       },
-    ));
+    )..place = _demanded(node) ? Place.own : Place.here);
+  }
+
+  /// Whether [node] has to be constant although nothing around it says so: a
+  /// default value, or what a const constructor sets. No switch can stand
+  /// there, so the change needs a build of its own.
+  static bool _demanded(AstNode node) {
+    for (AstNode? at = node; at != null; at = at.parent) {
+      if (at is FunctionBody || at is Statement) return false;
+      if (at is FormalParameterDefaultClause) return true;
+      if (at is ConstructorInitializer) {
+        final owner = at.parent;
+        return owner is ConstructorDeclaration && owner.constKeyword != null ||
+            owner is PrimaryConstructorBody && owner.declaration?.constKeyword != null;
+      }
+      if (at is FieldDeclaration) {
+        if (at.isStatic) return false;
+        if (at.thisOrAncestorOfType<EnumDeclaration>() != null) return true;
+        final owner = at.thisOrAncestorOfType<ClassDeclaration>();
+        if (owner == null) return false;
+        final name = owner.namePart;
+        return owner.body.members.any((member) => member is ConstructorDeclaration && member.constKeyword != null) ||
+            name is PrimaryConstructorDeclaration && name.constKeyword != null;
+      }
+    }
+    return false;
   }
 
   bool _ignored(int line) {

@@ -4,6 +4,7 @@ Steps: coverage:<rounds>                      plain, --coverage, branch coverage
        mutant-dry   mt-dry                    mutants each would make
        ours|mutant|dm|mt:<seconds>[:<files>]  mutation runs from a clean checkout, then
                                               after an edit on the edited file alone
+       verdicts                               each rival's verdicts against ours
 """
 
 import json
@@ -35,6 +36,12 @@ def prototype(bench):
 
 def lib_files(package):
     return sorted(str(path.relative_to(package)) for path in (package / 'lib').rglob('*.dart'))
+
+
+def mutated(bench):
+    """The files the prototype found something to change in, if it ran before."""
+    report = bench.out / 'ours-mutate' / 'mutants.json'
+    return sorted({m['file'] for m in json.loads(report.read_text())['mutants']}) if report.exists() else []
 
 
 def coverage(bench, rounds):
@@ -115,17 +122,22 @@ def mutant(bench, seconds, files=''):
     bench.discard(root)
 
 
-def dart_mutant(bench, seconds, files):
+def dart_mutant(bench, seconds, files=''):
     """t09tanaka's dart_mutant, with a plan that gives every file all the tests."""
     activate(bench, 'dart_mutant')
     root, package = bench.checkout('dart_mutant')
     tests = sorted(str(path.relative_to(package)) for path in (package / 'test').rglob('*_test.dart'))
-    names = files.split(',')
-    plan = bench.out / 'dart_mutant-plan.json'
-    plan.write_text(json.dumps({'version': 1, 'targets': [{'file': name, 'tests': tests} for name in names]}))
-    bench.run('dart_mutant/clean', ['dart_mutant', 'run', '--plan', plan, '--jobs', '4',
-                                    '--report', bench.out / 'dart_mutant.json'], package,
-              timeout=int(seconds), tail=40)
+
+    def run(label, names, report):
+        plan = bench.out / f'dart_mutant-plan-{label}.json'
+        plan.write_text(json.dumps({'version': 1, 'targets': [{'file': name, 'tests': tests} for name in names]}))
+        bench.run(f'dart_mutant/{label}', ['dart_mutant', 'run', '--plan', plan, '--jobs', '4', '--report', report],
+                  package, timeout=int(seconds), tail=40)
+
+    run('clean', [name for name in files.split(',') if name] or mutated(bench) or lib_files(package),
+        bench.out / 'dart_mutant.json')
+    bench.edit(package, 1)
+    run('edit', [bench.project['edit']], bench.out / 'dart_mutant-edit.json')
     bench.discard(root)
 
 
@@ -144,13 +156,33 @@ def mutation_test_config(bench, names):
 def mutation_test(bench, dry, seconds=600, files=''):
     activate(bench, 'mutation_test')
     root, package = bench.checkout('mutation_test')
-    names = [name for name in files.split(',') if name] or lib_files(package)
-    config = mutation_test_config(bench, names)
-    # Rules given with --rules replace the builtin ones, so the config goes in as an input file.
-    command = ['dart', 'pub', 'global', 'run', 'mutation_test', *(['--dry'] if dry else []),
-               '-o', bench.out / 'mutation_test', '-f', 'all', config]
-    bench.run('mutation_test/' + ('dry' if dry else 'clean'), command, package, timeout=int(seconds), tail=30)
+    names = [name for name in files.split(',') if name] or (not dry and mutated(bench)) or lib_files(package)
+
+    def run(label, names):
+        # Rules given with --rules replace the builtin ones, so the config goes in as an input file.
+        config = mutation_test_config(bench, names)
+        bench.run(f'mutation_test/{label}', ['dart', 'pub', 'global', 'run', 'mutation_test',
+                                             *(['--dry'] if dry else []), '-o', bench.out / f'mutation_test-{label}',
+                                             '-f', 'all', config], package, timeout=int(seconds), tail=30)
+
+    run('dry' if dry else 'clean', names)
+    if not dry:
+        bench.edit(package, 1)
+        run('edit', [bench.project['edit']])
     bench.discard(root)
+
+
+def verdicts(bench):
+    """Compares what each rival said with what the prototype said, on the changes both make."""
+    ours = bench.out / 'ours-mutate' / 'mutants.json'
+    package = bench.source / bench.project['package']
+    for script, pattern, extra in (('verdicts.py', 'mutant/*.json', []),
+                                   ('verdicts_dm.py', 'dart_mutant.json', [package]),
+                                   ('verdicts_mt.py', 'mutation_test-clean/*junit.xml', [package])):
+        for report in sorted(bench.out.glob(pattern)):
+            print(f'== {script} {report.name}', flush=True)
+            result = subprocess.run([sys.executable, HERE / script, report, ours, *extra], capture_output=True, text=True)
+            print('\n'.join(line[:700] for line in (result.stdout + result.stderr).splitlines()[:70]), flush=True)
 
 
 def main():
@@ -173,6 +205,8 @@ def main():
             mutation_test(bench, True)
         elif kind == 'mt':
             mutation_test(bench, False, *options)
+        elif kind == 'verdicts':
+            verdicts(bench)
         else:
             raise SystemExit(f'unknown step {step}')
     subprocess.run(['du', '-sh', str(bench.out)])
