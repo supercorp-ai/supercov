@@ -896,6 +896,14 @@ same reason a Maven build's checks of its sources and classes are skipped in
 the copy, and the run names them: license headers, formatters, linters, and
 which APIs may be called. Your own build still runs them.
 
+Gradle skips a test task whose inputs are what they were, and a test that does
+not run records no coverage. In the copy every task that runs tests or a
+program (`Test`, `JavaExec`) therefore always runs; every other task runs only
+where something changed, so a second run compiles what you edited and nothing
+else. A task of your own that starts the tests another way, and that Gradle
+finds up to date, needs `--rerun-tasks` in your command:
+`npx supercov -- ./gradlew integrationTest --rerun-tasks`.
+
 If tests do run concurrently anyway, Supercov says so and stops attributing
 rather than reporting numbers nobody can trust: statements and branches still
 count run-wide, and condition coverage is dropped, because concurrent

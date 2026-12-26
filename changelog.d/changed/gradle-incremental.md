@@ -1,0 +1,1 @@
+- **Java and Kotlin: a Gradle project is compiled only where it changed.** Supercov ran Gradle with `--rerun-tasks`, which compiles everything again on every run. It now has only the tests run again: on KotlinPoet a run takes 19 seconds instead of 30, where the plain run takes 18 and one with JaCoCo 22.

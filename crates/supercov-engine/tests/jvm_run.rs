@@ -367,6 +367,30 @@ fn a_gradle_project_runs_through_its_own_build_and_publishes_what_each_test_reac
     assert_eq!(result.build, JvmBuild::Gradle);
     // The shared suite: two tests, a disabled one, three invocations.
     assert_eq!(result.tests, 6);
+
+    // Run again with nothing changed: Gradle finds the test task up to date,
+    // and it runs all the same; what it compiled stays.
+    let compiled = root
+        .join(".supercov/workspaces/workspace")
+        .join(root.file_name().unwrap())
+        .join("build/classes/java/main/app/Calculator.class");
+    let time = || {
+        std::fs::metadata(&compiled)
+            .unwrap_or_else(|error| panic!("{}: {error}", compiled.display()))
+            .modified()
+            .unwrap()
+    };
+    let first = time();
+    let mut diagnostics = Vec::new();
+    let again = DirectJvmRunRequest {
+        run_id: "run-jvm-gradle-again".into(),
+        started_at: "2026-01-01T00:01:00.000Z".into(),
+        ..request
+    };
+    let result = run_direct_jvm(&again, &mut diagnostics)
+        .unwrap_or_else(|error| panic!("{error}\n{}", String::from_utf8_lossy(&diagnostics)));
+    assert_eq!((result.exit_code, result.tests), (0, 6));
+    assert_eq!(time(), first, "the unchanged source was compiled again");
     std::fs::remove_dir_all(root).ok();
 }
 
