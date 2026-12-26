@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Pest's own mutation testing on everything its tests cover, one mutant at a
-# time and in parallel, and the command its parallel mode runs for a mutant.
+# time and in parallel, and ours, on one machine. Not with --processes, which
+# makes Pest count every mutant as tested (pestphp/pest issues 1937 and 2018).
 set -uxo pipefail
 name=$1
+here=$(cd "$(dirname "$0")" && pwd)
 out=$PWD/out
 work=$HOME/work/$name
 mkdir -p "$out" "$HOME/ini/pcov"
@@ -16,30 +18,9 @@ own() { # label arguments...
   echo "$label: exit $?" | tee -a "$out/times.txt"
   plain "$out/$label.log" | grep -E "Mutations|Score|Duration" | tail -4 | tee -a "$out/times.txt"
 }
-own parallel --parallel --processes=4
+OUT=$out/ours "$here/mutants.sh" "$name" > "$out/ours.log" 2>&1
+sed 's/^/ours /' "$out/ours/times.txt" | tee -a "$out/times.txt"
+own parallel --parallel
 own alone
-# The same command a mutant of the parallel run gets (MutationTest::start), without any mutant.
-filter='--filter="::(.*)"'
-{
-  echo "== without the parallel variables"
-  php vendor/bin/pest --bail "$filter"; echo "exit $?"
-  echo "== with them"
-  PARATEST=1 TEST_TOKEN=1 UNIQUE_TEST_TOKEN=1_abc LARAVEL_PARALLEL_TESTING=1 php vendor/bin/pest --bail "$filter"; echo "exit $?"
-} > "$out/child.log" 2>&1
-plain "$out/child.log" | grep -v "✓" | tail -n 60
 composer show | grep -E "pestphp|phpunit/phpunit|paratest" | tee "$out/versions.txt"
-if [ "$name" = termwind ]; then
-  # The mutant our driver calls missed and the by-hand run calls caught.
-  sed -n '98,102p' src/Html/InheritStyles.php
-  python3 - <<'PY'
-import pathlib
-path = pathlib.Path("src/Html/InheritStyles.php")
-lines = path.read_text().split("\n")
-assert lines[99].strip() == "return $elements;", lines[99]
-lines[99] = ""
-path.write_text("\n".join(lines))
-PY
-  php vendor/bin/pest --stop-on-defect > "$out/mutant-267.log" 2>&1; echo "exit $?" >> "$out/mutant-267.log"
-  plain "$out/mutant-267.log" | tail -n 60
-fi
 exit 0
