@@ -55,8 +55,6 @@ final class SupercovMutants
     private static string $root = '';
     /** @var resource */
     private static $counter;
-    /** @var array<string, int> how many of the plan's sets each test class is in */
-    private static array $width = [];
 
     /** In a process that is started with a mutant already on. */
     public static function prepare(): void
@@ -239,7 +237,7 @@ final class SupercovMutants
         if (!is_file(self::$out . "/share-{$round}-" . self::$slot . '.bin')) {
             self::write("share-{$round}-" . self::$slot, ['times' => [], 'turns' => [], 'failed' => [true, 'it crashed'], 'classes' => [], 'trails' => [], 'memory' => 0]);
         }
-        $state = ['times' => [], 'turns' => [], 'groups' => $groups, 'whole' => []];
+        $state = ['times' => [], 'typical' => [], 'turns' => [], 'groups' => $groups, 'whole' => []];
         $passed = [];
         $later = [];
         $memory = 0;
@@ -257,6 +255,12 @@ final class SupercovMutants
             }
             $passed += array_fill_keys($part['trails'], true);
             $later += self::learn($part['classes'], $source, false);
+        }
+        // The first test of a class also pays for loading what the class needs.
+        foreach ($parts as $tests) {
+            $times = array_values(array_intersect_key($state['times'], array_flip($tests)));
+            sort($times);
+            $state['typical'][$tests[0]] = min($state['times'][$tests[0]] ?? 0, $times[intdiv(count($times), 2)] ?? 0);
         }
         self::$turns = $state['turns'];
         self::save($state);
@@ -319,7 +323,6 @@ final class SupercovMutants
                         self::$role = 'control';
                         self::$control = $control['id'];
                         self::$until = $control['until'];
-                        self::settle();
                         self::$started = hrtime(true);
                         pcntl_alarm($control['seconds']);
                         self::control($execute($control['tests']));
@@ -497,7 +500,6 @@ final class SupercovMutants
         self::$role = 'warm';
         self::$mutant = $mutant;
         self::$started = hrtime(true);
-        self::settle();
         SupercovProbe::$m = $mutant['n'];
         putenv("SUPERCOV_ACTIVE_MUTANT={$mutant['n']}");
         putenv('SUPERCOV_TURNS=' . self::TURNS);
@@ -554,12 +556,6 @@ final class SupercovMutants
         self::leave();
     }
 
-    /** Collecting cycles writes to every object it visits, each of which the fork then has to copy. */
-    private static function settle(): void
-    {
-        getenv('SUPERCOV_GC') === 'off' && gc_disable();
-    }
-
     /** Ends a fork without running what is due at the end of the process it was copied from. */
     private static function leave(): never
     {
@@ -568,10 +564,9 @@ final class SupercovMutants
     }
 
     /**
-     * The tests a mutant runs, in this order: those that reach it, class by
-     * class, the quickest class first. A class keeps the suite's order, as its
-     * tests leave things behind for one another. Where one of them needs a test
-     * that is not among them, whole classes in the suite's order.
+     * The tests a mutant runs, in this order: those that reach it, quick ones
+     * first and otherwise as in the suite. Where one of them needs a test that
+     * is not among them, whole classes in the suite's order.
      */
     private static function selection(array $plan, array $state, int $reach, bool $plain): array
     {
@@ -584,37 +579,14 @@ final class SupercovMutants
         if ($plain) {
             return $tests;
         }
-        $spent = $width = [];
-        foreach ($tests as $test) {
-            $group = $state['groups'][$test];
-            $spent[$group] = ($spent[$group] ?? 0) + ($state['times'][$test] ?? 0);
-        }
         // Rough steps, so that two runs put the same tests in the same order.
-        $step = array_map(static fn (int $time): int => $time < 20_000_000 ? 0 : 1 + (int) log($time / 20_000_000, 4), $spent);
-        if (getenv('SUPERCOV_ORDER') === 'narrow') {
-            foreach (array_keys($step) as $group) {
-                $width[$group] = self::width($plan, $state)[$group];
-            }
+        $step = [];
+        foreach ($tests as $test) {
+            $time = $state['typical'][$test] ?? $state['times'][$test] ?? 0;
+            $step[$test] = $time < 2_000_000 ? 0 : 1 + (int) log($time / 2_000_000, 4);
         }
-        usort($tests, static fn (int $a, int $b): int => [$step[$state['groups'][$a]], $width[$state['groups'][$a]] ?? 0, $a] <=> [$step[$state['groups'][$b]], $width[$state['groups'][$b]] ?? 0, $b]);
+        usort($tests, static fn (int $a, int $b): int => [$step[$a], $a] <=> [$step[$b], $b]);
         return $tests;
-    }
-
-    /** How many of the plan's sets each class has a test in. */
-    private static function width(array $plan, array $state): array
-    {
-        if (self::$width === []) {
-            foreach ($plan['reach'] as $tests) {
-                foreach (array_intersect_key($state['groups'], array_flip($tests)) as $group) {
-                    $in[$group] = true;
-                }
-                foreach (array_keys($in ?? []) as $group) {
-                    self::$width[$group] = (self::$width[$group] ?? 0) + 1;
-                }
-                $in = [];
-            }
-        }
-        return self::$width;
     }
 
     private static function isLoaded(string $class): bool

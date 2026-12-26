@@ -55,10 +55,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: psr7, first: 0, rounds: 2, tools: ours ours-narrow ours-no-gc }
-          - { project: php-parser, first: 0, rounds: 2, tools: ours ours-narrow ours-no-gc }
-          - { project: math-part, first: 0, rounds: 2, tools: ours ours-narrow ours-no-gc }
-          - { project: pennant, first: 0, rounds: 2, tools: ours ours-narrow ours-no-gc }
+          - { project: psr7, first: 0, tools: ours ours-covers default covering }
+          - { project: psr7, first: 1, tools: ours ours-covers default covering }
+          - { project: psr7, first: 2, tools: ours ours-covers default covering }
+          - { project: pennant, first: 0, tools: ours default covering }
+          - { project: pennant, first: 1, tools: ours default covering }
+          - { project: pennant, first: 2, tools: ours default covering }
+          - { project: diff, first: 0, tools: ours ours-covers phar-default phar-covering }
+          - { project: diff, first: 1, tools: ours ours-covers phar-default phar-covering }
+          - { project: php-parser, first: 0, tools: ours ours-covers default covering }
+          - { project: php-parser, first: 1, tools: ours ours-covers default covering }
+          - { project: php-parser, first: 2, tools: ours ours-covers default covering }
+          - { project: math-part, first: 0, tools: ours default covering }
+          - { project: math, first: 0, tools: ours default }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
