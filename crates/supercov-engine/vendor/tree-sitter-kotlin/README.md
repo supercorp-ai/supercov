@@ -53,4 +53,6 @@ Supercov's own, each found in the corpus:
 - `set(a, b)` as a call, and `get` on a new line never read as infix;
 - two file annotations on one line, and `::ref` starting a line;
 - a line that starts with `+` or `-` as a statement of its own, not the rest of
-  the line before it.
+  the line before it;
+- the body of a loop on the line after it, which read as a statement of its own;
+- `as String?` before a block comment, which took the `?` in.

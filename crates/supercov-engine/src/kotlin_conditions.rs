@@ -299,7 +299,7 @@ fn names_after(node: Node, from: usize, name: &str, source: &str) -> bool {
         return false;
     }
     if node.kind() == "identifier" {
-        return node.start_byte() >= from && &source[node.byte_range()] == name;
+        return &source[node.byte_range()] == name;
     }
     let mut cursor = node.walk();
     node.named_children(&mut cursor)

@@ -558,6 +558,8 @@ q_dot_from_semi:
                 lexer->mark_end(lexer);
                 return true;
             }
+            // The `?` is read: a comment after it would take it in.
+            return false;
         }
     }
 

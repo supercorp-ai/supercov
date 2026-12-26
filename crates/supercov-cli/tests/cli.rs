@@ -2541,6 +2541,68 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
             vec!["spec/a.spec.js"],
             Err("No test command found here"),
         ),
+        // PHP: the project's own script, then the program its framework or
+        // Composer installs.
+        (
+            "Composer's test script",
+            vec![
+                r#"composer.json={"scripts":{"test":["@lint","@php artisan test"]}}"#,
+                "artisan",
+            ],
+            Ok(("composer test", "from the test script in composer.json")),
+        ),
+        (
+            "Laravel",
+            vec![
+                r#"composer.json={"require-dev":{"phpunit/phpunit":"^11"}}"#,
+                "artisan",
+            ],
+            Ok(("php artisan test", "from artisan")),
+        ),
+        (
+            "Symfony",
+            vec!["composer.json", "bin/phpunit", "phpunit.dist.xml"],
+            Ok(("php bin/phpunit", "from bin/phpunit")),
+        ),
+        (
+            "PHPUnit",
+            vec![r#"composer.json={"require-dev":{"phpunit/phpunit":"^11"}}"#],
+            Ok(("vendor/bin/phpunit", "which requires phpunit/phpunit")),
+        ),
+        (
+            "Pest, which runs PHPUnit's tests too",
+            vec![r#"composer.json={"require-dev":{"phpunit/phpunit":"^12","pestphp/pest":"^4"}}"#],
+            Ok(("vendor/bin/pest", "which requires pestphp/pest")),
+        ),
+        (
+            "Symfony's PHPUnit, with the packages elsewhere",
+            vec![
+                r#"composer.json={"require-dev":{"symfony/phpunit-bridge":"^7"},"config":{"vendor-dir":"libs"}}"#,
+            ],
+            Ok(("libs/bin/simple-phpunit", "requires symfony/phpunit-bridge")),
+        ),
+        (
+            "Codeception, with its programs elsewhere",
+            vec![
+                r#"composer.json={"require":{"codeception/codeception":"^5"},"config":{"bin-dir":"tools"}}"#,
+            ],
+            Ok(("tools/codecept run", "requires codeception/codeception")),
+        ),
+        (
+            "PHPUnit that Composer did not install",
+            vec!["phpunit.xml.dist"],
+            Ok(("phpunit", "from phpunit.xml.dist")),
+        ),
+        (
+            "PHPUnit and Behat",
+            vec![r#"composer.json={"require-dev":{"phpunit/phpunit":"^11","behat/behat":"^3"}}"#],
+            Err("composer.json requires phpunit/phpunit and behat/behat"),
+        ),
+        (
+            "a PHP project that says nothing of tests",
+            vec![r#"composer.json={"require":{"php":"^8.4"}}"#],
+            Err("No test command found here"),
+        ),
         // Several languages, or one and a doubt: none is chosen.
         (
             "JavaScript and Go",
@@ -3077,16 +3139,16 @@ fn a_command_supercov_cannot_measure_is_refused_with_the_reason() {
         "{unknown}"
     );
 
-    let runner = empty.supercov(&["--", "phpunit"]).exits(2);
+    let runner = empty.supercov(&["--", "swift", "test"]).exits(2);
     assert!(
-        runner.contains("This looks like a PHP test run (the test command runs `phpunit`)"),
+        runner.contains("This looks like a Swift test run (the test command runs `swift`)"),
         "{runner}"
     );
 
-    empty.write("composer.json", "{}");
+    empty.write("Package.swift", "");
     let project = empty.supercov(&["--", "make", "test"]).exits(2);
     assert!(
-        project.contains("This looks like a PHP project (composer.json is present)"),
+        project.contains("This looks like a Swift project (Package.swift is present)"),
         "{project}"
     );
 
@@ -19151,7 +19213,7 @@ fn tests_without_evidence_are_explained_by_what_they_load() {
 fn line_queries_and_commands_at_their_edges() {
     // A command that only mentions another language's runner, and runs node.
     let project = Project::cart("command-edges");
-    let ran = project.supercov(&["--", "sh", "-c", "echo phpunit && node --test"]);
+    let ran = project.supercov(&["--", "sh", "-c", "echo swift test && node --test"]);
     assert_eq!(ran.code(), 0, "{}", ran.stderr());
     // Several lines from past their end: none, and none failed.
     let lines = project

@@ -65,6 +65,8 @@ module.exports = grammar({
     [$.type, $._reserved_identifier],
     [$._receiver_type, $._reserved_identifier],
     [$.inheritance_modifier, $._reserved_identifier],
+    [$.member_modifier, $._reserved_identifier],
+    [$.visibility_modifier, $._reserved_identifier],
     [$.modifiers, $.function_type],
     [$.type_modifiers, $._reserved_identifier],
     [$.function_modifier, $.type_modifiers, $._reserved_identifier],
@@ -333,11 +335,13 @@ module.exports = grammar({
       $.expression,
     ),
 
-    explicit_delegation: $ => seq(
+    // A `{` after what a class delegates to opens the class's body, never a
+    // lambda passed to it: `class A(b: B) : B by b {`.
+    explicit_delegation: $ => prec(1, seq(
       $.type,
       'by',
       $.primary_expression,
-    ),
+    )),
 
     getter: $ => prec.right(seq(
       optional($.modifiers),
@@ -385,7 +389,9 @@ module.exports = grammar({
       'in',
       $.expression,
       ')',
-      optional(choice($.block, $.statement)),
+      // Never absent: a body on the next line is the loop's, not a statement
+      // after it.
+      choice($.block, $.statement, ';'),
     )),
 
     while_statement: $ => prec.right(seq(
@@ -394,7 +400,7 @@ module.exports = grammar({
       '(',
       field('condition', $.expression),
       ')',
-      optional(choice($.block, $.statement, ';')),
+      choice($.block, $.statement, ';'),
     )),
 
     do_while_statement: $ => prec.right(seq(
@@ -872,7 +878,7 @@ module.exports = grammar({
 
     parenthesized_expression: $ => seq('(', $.expression, ')'),
 
-    collection_literal: $ => seq('[', commaSep1($.expression), optional(','), ']'),
+    collection_literal: $ => seq('[', optional(seq(commaSep1($.expression), optional(','))), ']'),
 
     when_expression: $ => seq(
       'when',
@@ -941,6 +947,7 @@ module.exports = grammar({
       $.identifier,
       ':',
       $.type,
+      optional(','),
       ')',
       $.block,
     ),
@@ -1115,6 +1122,12 @@ module.exports = grammar({
         'operator',
         'suspend',
         'value',
+        // Modifiers that name parameters, properties and enum entries too.
+        'inline',
+        'internal',
+        'override',
+        'private',
+        'public',
       ),
       $.identifier,
     )),

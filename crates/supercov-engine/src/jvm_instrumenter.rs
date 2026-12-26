@@ -56,15 +56,42 @@ pub fn parse(
     parser
         .set_language(&grammar)
         .expect("the JVM grammars are built for this tree-sitter");
-    let tree = parser
-        .parse(source, None)
-        .expect("a parser given its language and no time limit returns a tree");
+    let mut read = |source: &str| {
+        parser
+            .parse(source, None)
+            .expect("a parser given its language and no time limit returns a tree")
+    };
+    let mut tree = read(source);
+    if tree.root_node().has_error() && language == JvmLanguage::Java {
+        tree = read(&without_varargs_annotations(source));
+    }
     if tree.root_node().has_error() {
         return Err(JvmInstrumenterError::Parse(
             crate::go_instrumenter::parse_failure(&tree, source),
         ));
     }
     Ok(tree)
+}
+
+/// Java with the annotations before a `...` blanked out, every byte in its
+/// place: `T @NonNull ... elements`, which the grammar does not read.
+fn without_varargs_annotations(source: &str) -> String {
+    let mut out = source.to_owned();
+    for (at, _) in source.match_indices("...") {
+        let mut end = at;
+        loop {
+            let before = source[..end].trim_end();
+            let name = before
+                .trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
+            if name.len() == before.len() || !name.ends_with('@') {
+                break;
+            }
+            let start = name.len() - 1;
+            out.replace_range(start..before.len(), &" ".repeat(before.len() - start));
+            end = start;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -567,9 +594,9 @@ impl Collector<'_> {
             });
     }
 
-    /// Braces a loop's body, where it has one: a Kotlin `while` may not.
+    /// Braces a loop's body, where it has one: `while (step());` may not.
     fn ensure_body(&mut self, node: Node) {
-        if let Some(body) = node.child_by_field_name("body") {
+        if let Some(body) = loop_body(node) {
             self.ensure_block(body);
         }
     }
@@ -598,6 +625,19 @@ impl Collector<'_> {
             self.add_point(node, PointKind::Statement, None);
         }
     }
+}
+
+/// A loop's body: a block or one statement. Java's grammar names it; in
+/// Kotlin's it follows the `)`, or a `do`.
+fn loop_body(node: Node) -> Option<Node> {
+    node.child_by_field_name("body").or_else(|| {
+        let mut cursor = node.walk();
+        node.children(&mut cursor)
+            .skip_while(|child| !matches!(child.kind(), ")" | "do"))
+            .skip(1)
+            .find(|child| !child.is_extra())
+            .filter(|body| body.is_named())
+    })
 }
 
 /// The rank of what closes at an `if`'s end: its added `else` just below it,
@@ -1374,37 +1414,23 @@ fn record_loop_ran(collector: &mut Collector, node: Node, language: JvmLanguage)
         return false;
     }
     let java = language == JvmLanguage::Java;
+    // A label (`outer@ for`) and an annotated variable are both inside a
+    // Kotlin loop, before its body.
+    let text = collector.text(node);
+    let head = text.split_once('{').map_or(text.as_str(), |(head, _)| head);
+    if !java && head.contains('@') {
+        return false;
+    }
+    // `for (x in xs);` has none.
+    let Some(body) = loop_body(node) else {
+        return false;
+    };
     // Where the flag is set: just inside the body's brace, or before its one
     // statement, which `ensure_block` then braces.
-    let (set_at, set_rank) = if java {
-        let body = node
-            .child_by_field_name("body")
-            .expect("a Java loop has its body");
-        if body.kind() == "block" {
-            (body.start_byte() + 1, 100)
-        } else {
-            (body.start_byte(), 80)
-        }
+    let (set_at, set_rank) = if body.kind() == "block" {
+        (body.start_byte() + 1, 100)
     } else {
-        // A label (`outer@ for`) and an annotated variable are both inside
-        // the loop, before its body.
-        let text = collector.text(node);
-        if text
-            .split_once('{')
-            .map_or(text.as_str(), |(head, _)| head)
-            .contains('@')
-        {
-            return false;
-        }
-        // The grammar puts a braced body straight under the loop; an
-        // unbraced one is a statement there instead.
-        let block = node
-            .children(&mut node.walk())
-            .find(|child| child.kind() == "block");
-        match block {
-            Some(block) => (block.start_byte() + 1, 100),
-            None => return false,
-        }
+        (body.start_byte(), 80)
     };
     if !collector.branches_measured {
         return true;
@@ -1437,7 +1463,9 @@ fn record_loop_ran(collector: &mut Collector, node: Node, language: JvmLanguage)
     );
     collector.edit(
         statement.end_byte(),
-        100,
+        // After what closes the body, an unbraced `if`'s included
+        // (`closing_rank`).
+        200_000,
         format!("; if (!{flag}) {{ {HITS}[{}] = 2{end} }}", probes[0]),
     );
     true
@@ -1466,14 +1494,13 @@ pub(crate) fn annotated_start(statement: Node, language: JvmLanguage) -> usize {
         return statement.start_byte();
     }
     let mut start = with_annotations(statement);
-    while let Some(before) = start.prev_sibling() {
+    while let Some(before) = start.prev_sibling().filter(|before| {
         let bare = before.kind() == "annotated_expression"
             && before
                 .child(1)
                 .is_some_and(|arguments| arguments.kind() == "parenthesized_expression");
-        if !bare && !before.is_extra() {
-            break;
-        }
+        bare || before.is_extra()
+    }) {
         start = before;
     }
     // A comment before the statement is not of it.
@@ -1780,7 +1807,7 @@ class Outer {
     while (true) {
         break
     }
-    for (item in items) sum += 1
+    each@ for (item in items) sum += 1
     return sum
 }
 "#;
@@ -2321,13 +2348,13 @@ class Outer {
             .filter(|branch| branch.kind == "for")
             .map(|branch| branch.source.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(loops, ["for (x in xs) {"]);
+        assert_eq!(loops, ["for (x in xs) {", "for (x in xs) n += x"]);
         assert!(
             out.contains("var _scvRan46 = false; /*line :3:5*/for (x in xs) { if (!_scvRan46)"),
             "{out}"
         );
-        // A labelled loop and one without braces have nowhere for the flag.
-        assert_eq!(obligations.manifest.limitations.len(), 2);
+        // A labelled loop has nowhere for the flag.
+        assert_eq!(obligations.manifest.limitations.len(), 1);
     }
 
     /// A compound condition's branch is its decision's outcome, with the
@@ -2712,6 +2739,81 @@ class Outer {
         let plain = rewrite_plain(source, &obligations.edits);
         assert!(plain.contains(" = 2 };  com.supercorp"), "{plain}");
         assert!(obligations.manifest.limitations.is_empty());
+    }
+
+    /// A Kotlin loop's body may be one statement, on its own line too: the
+    /// probe before it goes with it into braces, or the loop would run the
+    /// probe and leave the statement for after.
+    #[test]
+    fn a_kotlin_loop_s_one_statement_stays_in_the_loop() {
+        for (head, body) in [
+            ("for (x in xs)", "n += x"),
+            ("while (n < 3)", "n++"),
+            ("for (x in xs)", "// why\n        println(x)"),
+        ] {
+            let source =
+                format!("fun f(xs: List<Int>) {{\n    var n = 0\n    {head}\n        {body}\n}}\n");
+            let (obligations, _) = kotlin(&source);
+            let plain = rewrite_plain(&source, &obligations.edits);
+            let statement = body.rsplit("  ").next().unwrap();
+            let (before, after) = plain
+                .split_once(&format!("= 2; {statement} }}"))
+                .expect(&plain);
+            assert!(before.contains("{ "), "{plain}");
+            assert!(obligations.manifest.limitations.is_empty(), "{plain}");
+            assert_eq!(
+                after.contains("_scvRan"),
+                head.starts_with("for"),
+                "{plain}"
+            );
+        }
+        // An `if` alone in the loop closes before what follows the loop.
+        let (_, out) =
+            kotlin("fun f(xs: List<Int>) {\n    for (x in xs)\n        if (x > 1) println(x)\n}\n");
+        assert!(out.contains("} }; if (!_scvRan"), "{out}");
+        // One with no body has nothing to brace, and says so.
+        let (obligations, _) = kotlin("fun f(xs: List<Int>) {\n    for (x in xs);\n}\n");
+        assert_eq!(obligations.manifest.limitations.len(), 1);
+    }
+
+    /// What follows `by b` in a class's header is the class's body.
+    #[test]
+    fn a_class_that_delegates_has_its_body() {
+        let source = "class A(b: B) : B by b {\n    val x: Int? = null\n    override fun f(): Int { return 1 }\n}\n";
+        let tree = parse(source, JvmLanguage::Kotlin).unwrap();
+        let shape = tree.root_node().to_sexp();
+        assert!(shape.contains("class_body"), "{shape}");
+        assert!(!shape.contains("lambda"), "{shape}");
+    }
+
+    /// Kotlin that ordinary projects hold and the grammar did not read.
+    #[test]
+    fn kotlin_found_in_projects_is_read() {
+        for source in [
+            "private enum class C {\n    public,\n    private;\n}\n",
+            "fun f(override: List<Int>) = when {\n    a -> b { c<D>() }\n    override.isNotEmpty() -> 1\n    else -> 2\n}\n",
+            "fun f() {\n    internal.write(1)\n    inline = true\n    return 1\n}\n",
+            "annotation class A(val paths: Array<String> = [])\n",
+            "fun f() {\n    try {\n        g()\n    } catch (\n        @Suppress(\"x\") t: Throwable,\n    ) {\n        h()\n    }\n}\n",
+            "val a = b[1] as String?\n\n/** c */\nval d = 1\n",
+        ] {
+            parse(source, JvmLanguage::Kotlin)
+                .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        }
+    }
+
+    #[test]
+    fn a_java_annotation_before_varargs_is_read() {
+        let source = "class A {\n  int f(@N T @N @a.B ... xs) {\n    return g(xs);\n  }\n}\n";
+        assert!(parse(source, JvmLanguage::Java).is_ok());
+        let blank = without_varargs_annotations(source);
+        assert_eq!(blank.len(), source.len());
+        assert!(blank.contains("f(@N T         ... xs)"), "{blank}");
+        for plain in ["f(T ... xs)", "f(T[] ... xs)", "// ..."] {
+            assert_eq!(without_varargs_annotations(plain), plain);
+        }
+        let (_, out) = java(source);
+        assert!(out.contains("@N T @N @a.B ... xs"), "{out}");
     }
 
     /// A call written where a keyword touches what it takes needs a space
