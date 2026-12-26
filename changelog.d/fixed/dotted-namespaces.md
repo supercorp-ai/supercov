@@ -1,1 +1,0 @@
-- TypeScript: a file that declares `namespace a.b { … }` no longer ends the run with an internal error, "begin > end", after the tests have passed.
