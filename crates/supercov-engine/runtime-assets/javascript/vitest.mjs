@@ -10,6 +10,8 @@ const { appendEvidenceRecord, ownCrypto } = part("./atomic.cjs");
 const { installCompileCache, saveCompileCache, useViteFiles } = part("./vitestCache.cjs");
 // Before a test can replace one of its functions.
 ownCrypto();
+// From here on Node finds what the test file loads (moduleHooks.cjs).
+process[Symbol.for("supercov.resolvedStart")]?.();
 const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
 const emittedSetupFiles = new Set();
 const attempts = new Map();

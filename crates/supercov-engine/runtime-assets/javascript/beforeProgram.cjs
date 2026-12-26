@@ -301,6 +301,11 @@ module.exports = async function beforeProgram() {
         missingFile: env.SUPERCOV_MISSING_LOADS,
     };
     hooks.initialize(loaderData);
+    // A worker of Vitest's (moduleHooks.cjs). A strong pass has more kinds of
+    // them, each with notes of its own (vitestStrongSpawner.mjs).
+    if (env.SUPERCOV_INSIDE_VITEST === "1" && env.SUPERCOV_COMPILE_CACHE && env.SUPERCOV_STRONG !== "1" &&
+        /\/node_modules\/(?:vitest\/dist\/workers?|tinypool\/dist\/entry)\//.test(entrypoint))
+        hooks.rememberStart(env.SUPERCOV_COMPILE_CACHE + sep + "resolved-start");
     if (loaderData.missingFile)
         Module._resolveFilename = hooks.resolvingInCopy(Module._resolveFilename);
     // A user's test command may itself be implemented by an installed package.

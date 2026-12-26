@@ -683,7 +683,8 @@ until the copy takes its assignment, before its test file loads: up to then
 every worker does the same, and from then on Node answers each import, as a
 test may change what one finds. Six rounds each, in turns on one machine:
 cookie-es 50.7 to 38.6 s, defu 9.1 to 7.3 s, ufo 103 to 81 s, with the same
-verdicts.
+verdicts. The workers of a run without mutants share what the first one found in
+the same way, up to where Supercov's setup file loads, ahead of the project's.
 
 How long each test takes without a mutant orders a mutant's files. Vitest 4
 sets a test's duration after its `afterEach` hooks, so the baselines had noted

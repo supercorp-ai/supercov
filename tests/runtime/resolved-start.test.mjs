@@ -1,19 +1,22 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as Module from "node:module";
+import { fileURLToPath } from "node:url";
 
-const register = new URL("../../runtime/javascript/register.mjs", import.meta.url).href;
-const hooks = new URL("../../runtime/javascript/moduleHooks.cjs", import.meta.url).href;
+const runtime = new URL("../../runtime/javascript/", import.meta.url);
+const preload = fileURLToPath(new URL("v8CoverageHook.cjs", runtime));
+const register = new URL("register.mjs", runtime).href;
+const hooks = new URL("moduleHooks.cjs", runtime).href;
 
-// A worker of a strong pass: it starts (imports the package `tool`, which
-// imports `./part.js`, `dep` and a built-in), takes its assignment, then
-// imports `late` through a dependency.
-function worker(root, notes) {
-    const child = spawnSync(process.execPath, ["--import", register, "worker.mjs"], {
+// A worker of Vitest's: it starts (imports the package `tool`, which imports
+// `./part.js`, `dep` and a built-in), gets to its test file, then imports
+// `late` through a dependency.
+function worker(root, notes, ...options) {
+    const child = spawnSync(process.execPath, ["--require", preload, ...options, "--import", register, "worker.mjs"], {
         cwd: root,
         env: { ...process.env, SUPERCOV_PROJECT_ROOT: root, NOTES: notes, NODE_OPTIONS: "" },
         encoding: "utf8",
@@ -22,7 +25,7 @@ function worker(root, notes) {
     return child.stdout.trim();
 }
 
-test("a worker started ahead reads where the first one found its modules, up to its assignment", { skip: typeof Module.registerHooks !== "function" }, () => {
+test("a worker reads where the first one found its modules, up to its test file", { skip: typeof Module.registerHooks !== "function" }, () => {
     const root = mkdtempSync(join(tmpdir(), "supercov-resolved-start-"));
     try {
         const write = (path, text) => {
@@ -39,32 +42,46 @@ test("a worker started ahead reads where the first one found its modules, up to 
             write(`node_modules/${name}/b.js`, `export const ${name} = "other ${value}";`);
         }
         write("own.mjs", 'export const own = "own";');
+        const resolve = "(specifier, context, next) => next(specifier, context)";
+        write("loader.mjs", `export const resolve = ${resolve};`);
+        write("hooks.cjs", `require("node:module").registerHooks({ resolve: ${resolve} });`);
         write("worker.mjs", `
             import { rememberStart } from "${hooks}";
             rememberStart(process.env.NOTES);
             const { value, late } = await import("tool");
             const { own } = await import("./own.mjs");
-            globalThis[Symbol.for("supercov.resolvedStart")]();
-            console.log(value, own, await late(), globalThis[Symbol.for("supercov.resolvedStart")]);
+            const ended = Symbol.for("supercov.resolvedStart");
+            process[ended]?.();
+            console.log(value, own, await late(), process[ended]);
         `);
-        const notes = join(root, "notes");
+        const notes = join(root, "made", "notes");
         assert.equal(worker(root, notes), "part,part,dep own late undefined");
         const noted = readFileSync(notes, "utf8");
-        // The dependencies' own imports, and nothing of the project's or
-        // after the assignment.
-        const found = Object.assign({}, ...Object.values(JSON.parse(noted)));
+        // The dependencies' own imports, and nothing of the project's or of
+        // what the test file loads.
+        const found = Object.assign({}, ...Object.values(JSON.parse(noted).found));
         assert.deepEqual(Object.keys(found).sort(), ["./part.js", "dep", "node:path"]);
 
-        // What the notes say is where the next worker loads from; what comes
-        // after its assignment Node finds.
+        // What the notes say is where the next worker loads from; what its
+        // test file loads Node finds.
         writeFileSync(notes, noted.replace("dep/a.js", "dep/b.js"));
         write("node_modules/late/package.json", '{"type":"module","exports":"./b.js"}');
         assert.equal(worker(root, notes), "part,part,other dep own other late undefined");
 
-        // Notes that cannot be read or written change nothing.
-        const missing = join(root, "no", "such", "notes");
-        assert.equal(worker(root, missing), "part,part,dep own other late undefined");
-        assert.equal(existsSync(missing), false);
+        // Node finds all of it in a worker with other options than the first
+        // one's, and where the notes can be neither read nor written.
+        const asNode = "part,part,dep own other late undefined";
+        assert.equal(worker(root, notes, "--no-warnings"), asNode);
+        assert.equal(worker(root, join(root, "package.json", "notes")), asNode);
+        // It does with module hooks of the program's own, which are asked for
+        // each, and with a loader of its own.
+        const others = join(root, "others");
+        const hooked = ["--require", join(root, "hooks.cjs")];
+        assert.equal(worker(root, others, ...hooked), asNode);
+        assert.deepEqual(JSON.parse(readFileSync(others, "utf8")).found, {});
+        rmSync(others);
+        assert.equal(worker(root, others, "--no-warnings", "--experimental-loader", "./loader.mjs"), asNode);
+        assert.throws(() => readFileSync(others), { code: "ENOENT" });
     }
     finally {
         rmSync(root, { recursive: true, force: true });
