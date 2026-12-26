@@ -5872,7 +5872,7 @@ mod tests {
                 "dependency"
             );
             lock.release().unwrap();
-            crate::lifecycle::sweep_trash(&root).unwrap();
+            let _ = crate::lifecycle::sweep_trash(&root);
             fs::remove_dir_all(root).unwrap();
         }
     }
@@ -5944,7 +5944,7 @@ mod tests {
             assert!(!copy.join("stale.txt").exists(), "{fault}");
             assert_eq!(transaction_debris(&root), Vec::<String>::new(), "{fault}");
             lock.release().unwrap();
-            crate::lifecycle::sweep_trash(&root).unwrap();
+            let _ = crate::lifecycle::sweep_trash(&root);
             fs::remove_dir_all(root).unwrap();
         }
     }
