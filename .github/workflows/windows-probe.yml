@@ -1,68 +1,104 @@
 name: Windows probe
 
-# Windows can only be exercised on a Windows runner: three dependencies compile
-# C and assembly in their build scripts and need MSVC, and nothing else runs the
-# Windows process supervisor. This builds the release binary and runs the same
-# packed-install coverage gate a release runs, without the staging, packing and
-# size gates a release also needs, so a Windows question can be answered in one
-# dispatch.
-#
-# `SUPERCOV_PHASE_TIMING=1` makes the run print where its setup phase went, and
-# the gate runs twice, because a second run over an identical file set on a
-# machine with real-time scanning is not the same measurement as the first.
-
+# Throwaway probe on a scratch branch: Supercov started from inside a Gradle
+# task and a Maven goal, on the project that task belongs to.
 on:
   workflow_dispatch:
     inputs:
       architectures:
-        description: Which Windows architectures to probe
         required: false
-        type: choice
+        type: string
         default: x64
-        options:
-          - x64
-          - both
 
 permissions:
   contents: read
 
-# A cache (npm's, Cargo's, apt's, Maven's) whose download stalls is given up
-# after three minutes a segment, and the job goes on without it: a cache only
-# saves time. On 2026-12-03 Self Coverage's build sat 35 minutes in its setup
-# (the cancelled job kept no log) and the job's limit ended it; a restore
-# that stalls retries for up to ten minutes a segment by default.
-env:
-  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-
 jobs:
-  probe:
-    name: ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+  nested:
+    name: nested ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(inputs.architectures == 'both' && '{"include":[{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]}' || '{"include":[{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]}') }}
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: 5.2.13
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-java@v5
         with:
-          node-version: 24
-          cache: npm
-      - uses: dtolnay/rust-toolchain@1.95.0
-        with:
-          targets: ${{ matrix.target }}
-      # The same-version native packages do not exist until a release publishes
-      # them, so the circular optional dependency is omitted here as it is
-      # everywhere else that installs before a release.
-      - uses: ./.github/actions/npm-ci
-        with:
-          args: --omit=optional
-      - run: cargo build --release --target ${{ matrix.target }} -p supercov
-      - name: Packed install and real Rust run, first pass
-        env:
-          SUPERCOV_PHASE_TIMING: 1
-        run: node scripts/native-package-integration.mjs --target ${{ matrix.target }} --binary target/${{ matrix.target }}/release/supercov.exe
-      - name: Packed install and real Rust run, second pass
-        env:
-          SUPERCOV_PHASE_TIMING: 1
-        run: node scripts/native-package-integration.mjs --target ${{ matrix.target }} --binary target/${{ matrix.target }}/release/supercov.exe
+          distribution: temurin
+          java-version: |
+            21
+            17
+      - name: Supercov from npm, and whether npm serves the release's bytes
+        run: |
+          mkdir -p "$RUNNER_TEMP/sc" && cd "$RUNNER_TEMP/sc"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "supercov@$VERSION"
+          binary=$(ls node_modules/@supercov/cli-*/bin/supercov*)
+          binary="$PWD/$binary"
+          [ "$RUNNER_OS" = Windows ] && binary=$(cygpath -m "$binary")
+          echo "BINARY=$binary" >> "$GITHUB_ENV"
+          "$binary" --version
+          for platform in darwin-arm64 linux-x64-gnu win32-x64; do
+            curl -q -sSfL --retry 5 -o gh.tgz "https://github.com/supercorp-ai/supercov/releases/download/v$VERSION/supercov-cli-$platform-$VERSION.tgz"
+            curl -q -sSfL --retry 5 -o npm.tgz "https://registry.npmjs.org/@supercov/cli-$platform/-/cli-$platform-$VERSION.tgz"
+            if cmp gh.tgz npm.tgz; then echo "SAME BYTES $platform"; else echo "DIFFERENT $platform"; fi
+          done
+          tar -tzf npm.tgz
+      - name: Gradle, several modules
+        if: ${{ !cancelled() }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"; [ -n "$JAVA_HOME" ] || export JAVA_HOME="$JAVA_HOME_17_arm64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          cd "$RUNNER_TEMP"
+          git -c core.autocrlf=false clone -q --depth 1 --branch 1.14.2 https://github.com/square/kotlinpoet.git
+          cd kotlinpoet
+          gradlew=./gradlew
+          [ "$RUNNER_OS" = Windows ] && gradlew=gradlew.bat
+          cat >> build.gradle.kts <<KTS
+
+          abstract class Nested @javax.inject.Inject constructor(private val exec: org.gradle.process.ExecOperations) : DefaultTask() {
+            @TaskAction
+            fun run() {
+              println("OUTER ENVIRONMENT " + System.getenv().keys.sorted().joinToString(" "))
+              val result = exec.exec {
+                commandLine("$BINARY", "--", "$gradlew", ":kotlinpoet:test", ":interop:javapoet:test")
+                isIgnoreExitValue = true
+              }
+              println("NESTED EXIT " + result.exitValue)
+            }
+          }
+          tasks.register<Nested>("nested")
+          KTS
+          echo "::group::first, before the project was ever built"
+          time ./gradlew nested || echo "FAILED $?"
+          echo "::endgroup::"
+          ls -la .gradle || true
+          echo "::group::a second time"
+          time ./gradlew nested || echo "FAILED $?"
+          echo "::endgroup::"
+          echo "::group::with the copy of the last run gone, after a build of the project"
+          ./gradlew -q :kotlinpoet:compileKotlin || true
+          rm -rf .supercov/workspaces
+          time ./gradlew nested || echo "FAILED $?"
+          echo "::endgroup::"
+          "$BINARY" runs || true
+          "$BINARY" runs latest || true
+      - name: Maven, one module
+        if: ${{ !cancelled() }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"; [ -n "$JAVA_HOME" ] || export JAVA_HOME="$JAVA_HOME_21_arm64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          mvn --version
+          cd "$RUNNER_TEMP"
+          git -c core.autocrlf=false clone -q --depth 1 --branch rel/commons-csv-1.12.0 https://github.com/apache/commons-csv.git
+          cd commons-csv
+          time mvn -B -q org.codehaus.mojo:exec-maven-plugin:3.5.0:exec "-Dexec.executable=$BINARY" "-Dexec.args=-- mvn test -Drat.skip" || echo "FAILED $?"
+          "$BINARY" runs latest || true
+          time "$BINARY" -- mvn -B -q test -Drat.skip || echo "FAILED $?"
+          "$BINARY" runs latest || true
