@@ -1,9 +1,23 @@
 {
- "baselines": [],
- "prototypes": [
+ "baselines": [
   {
-   "project": "guardclauses",
-   "steps": "coverage mutate"
+   "project": "mediatr",
+   "leg": "stryker mtp",
+   "options": "env:AssemblyVersion=15.0.0.0",
+   "tag": "version"
+  },
+  {
+   "project": "mediatr",
+   "leg": "stryker vstest",
+   "options": "env:AssemblyVersion=15.0.0.0",
+   "tag": "version"
+  },
+  {
+   "project": "polly",
+   "leg": "stryker mtp",
+   "options": "env:AssemblyVersion=8.0.0.0",
+   "tag": "version"
   }
- ]
+ ],
+ "prototypes": []
 }
