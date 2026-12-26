@@ -1,0 +1,75 @@
+name: JVM plugins
+
+# The Gradle and Maven plugins (packaging/jvm) on each system a build may run
+# on: their own tests, then public projects measured through the plugin and by
+# the command itself, `supercov -- ./gradlew test` or `supercov -- mvn test`,
+# which must say the same (scripts/jvm-plugins-proof.mjs). For a pull request
+# that changes them; what else could break them is a change to the CLI, and
+# main runs their own tests beside its own (compatibility.yml, the JVM jobs).
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - packaging/jvm/**
+      # A release changes nothing in it but the version.
+      - "!packaging/jvm/maven-plugin/pom.xml"
+      - scripts/jvm-release.mjs
+      - scripts/jvm-plugins-proof.mjs
+      - .github/workflows/jvm-plugins.yml
+
+permissions:
+  contents: read
+  # The stop-on-failure step cancels this commit's runs.
+  actions: write
+
+concurrency:
+  group: jvm-plugins-${{ github.ref }}
+  cancel-in-progress: true
+
+# A cache whose download stalls is given up after three minutes a segment, and
+# the job goes on without it: a cache only saves time.
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+
+jobs:
+  prove:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      # Maven Central through a mirror that limits no runner, more retries, and
+      # what main's JVM jobs fetched. Nothing is saved: the projects' own
+      # libraries would crowd that cache.
+      - uses: ./.github/actions/jvm-dependencies
+        with:
+          step: restore
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci
+          save-if: false
+      - run: cargo build -p supercov
+      - run: node scripts/jvm-release.mjs --binary target/debug/supercov
+      - name: The Gradle plugin's tests
+        working-directory: packaging/jvm/gradle-plugin
+        run: ./gradlew build
+      - name: The Maven plugin's tests
+        working-directory: packaging/jvm/maven-plugin
+        run: ./mvnw -B -ntp install
+      - run: node scripts/jvm-plugins-proof.mjs
+      # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure

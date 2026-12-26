@@ -1,1 +1,4 @@
 * text=auto eol=lf
+# cmd reads a label in a batch file only behind a CR LF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
