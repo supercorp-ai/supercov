@@ -561,6 +561,7 @@ pub(crate) struct Plan {
     pub(crate) first: u32,
     pub(crate) taken: u32,
     pub(crate) edits: Vec<Edit>,
+    pub(crate) functions: Vec<(String, usize, usize)>,
 }
 
 /// What compilers refused of each file, for as long as it stays as it is.
@@ -751,6 +752,7 @@ pub(crate) fn prepare_cpp_project(
             first: layout.files[*file].0,
             taken: planned.taken,
             edits: planned.edits.clone(),
+            functions: planned.functions.clone(),
         };
         let dropped = dropped.get(*file).map_or(&none, |(_, dropped)| dropped);
         let (written, _) = state.text(source, &plan, dropped);

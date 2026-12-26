@@ -62,7 +62,7 @@ elseif(FRAMEWORK STREQUAL "unity")
   FetchContent_Declare(unity
     URL https://github.com/ThrowTheSwitch/Unity/archive/refs/tags/v2.6.0.tar.gz)
   FetchContent_MakeAvailable(unity)
-  suite(tests/unity.c unity)
+  suite(tests/unity_test.c unity)
 else()
   add_executable(program tests/program.cpp)
   target_link_libraries(program PRIVATE numbers)

@@ -3,7 +3,7 @@
 // framework that Supercov is told of tests by, built with this machine's
 // compiler, or the one CC and CXX name.
 //
-//   node scripts/cpp-coverage-integration.mjs ['Catch2 3' …]
+//   node scripts/cpp-coverage-integration.mjs ['Catch2 3' … | program]
 //
 // Each suite tests the same things. What they leave out (GAPS below), and no
 // more, has to read as uncovered, and each line has to name the tests that
@@ -23,6 +23,8 @@ const launcher = resolve(repository, 'bin/supercov.js');
 const fixture = resolve(repository, 'tests/fixtures/cpp-coverage');
 const temporary = mkdtempSync(resolve(realpathSync.native(tmpdir()), 'supercov-cpp-coverage-'));
 const environment = { ...process.env, SUPERCOV_RUST_BINARY: binary, NO_COLOR: '1' };
+
+const asked = (name) => process.argv.length === 2 || process.argv.includes(name);
 
 const NUMBER = {
   zero: ['7 branch false', '9 statement return 0;'],
@@ -46,7 +48,7 @@ const FRAMEWORKS = [
   { name: 'Catch2 2', option: 'catch2-v2', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'catch2', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', skips: 0 },
   { name: 'doctest', option: 'doctest', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'doctest', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', skips: 0 },
   { name: 'Unity', option: 'unity', runner: 'unity', named: (name) => `test_${name}`, scenarios: ['inside', 'negative', 'positive', 'total'], more: [], skips: 1 },
-].filter(({ name }) => process.argv.length === 2 || process.argv.includes(name));
+].filter(({ name }) => asked(name));
 
 function run(program, args, cwd) {
   const result = spawnSync(program, args, { cwd, encoding: 'utf8', env: environment });
@@ -155,6 +157,13 @@ try {
     }
   }
 
+  if (asked('program')) withoutAFramework();
+} finally {
+  rmSync(temporary, { recursive: true, force: true, maxRetries: 5 });
+}
+
+/** Programs that are tests by themselves, and what a build may ask of one. */
+function withoutAFramework() {
   const project = configured('program', []);
   measured(project, ['ctest', '--test-dir', 'build']);
   assert.deepEqual(outcomes(project), { passed: 6, failed: 0, skipped: 0 });
@@ -185,6 +194,4 @@ try {
   const limitations = query(project, ['file', 'src/words.cpp']).gapLines.flatMap((line) => line.limitations);
   assert.deepEqual(limitations.map(({ kind, line }) => [kind, line]), [['probe-refused', 31]], JSON.stringify(limitations));
   console.log('[cpp-coverage] a probe the compiler refuses is taken out, and said to be');
-} finally {
-  rmSync(temporary, { recursive: true, force: true, maxRetries: 5 });
 }

@@ -105,6 +105,9 @@ pub(crate) struct CppFile {
     /// How many numbers it takes.
     pub(crate) taken: u32,
     pub(crate) edits: Vec<Edit>,
+    /// Each function not known to be `constexpr`, by the last part of its
+    /// name, and where it is.
+    pub(crate) functions: Vec<(String, usize, usize)>,
 }
 
 /// What nothing that runs is in.
@@ -979,6 +982,10 @@ impl<'s> Collector<'s> {
             std::mem::take(&mut self.switches),
         );
         let label = self.name_of(node);
+        if let Some(name) = label.as_deref().filter(|_| !constant) {
+            let name = name.rsplit("::").next().unwrap_or(name).to_owned();
+            self.out.functions.push((name, whole.0, whole.1));
+        }
         let tried = child_of_kind(node, "try_statement")
             .or_else(|| child_of_kind(node, "constructor_try_statement"));
         let holder = tried.unwrap_or(node);

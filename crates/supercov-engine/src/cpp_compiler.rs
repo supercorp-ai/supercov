@@ -20,7 +20,7 @@ use object::{Object, ObjectSection};
 use serde::{Deserialize, Serialize};
 
 use crate::cpp_project::{Dropped, Layout, Plan, State, is_unit, replace};
-use crate::cpp_writer::Mark;
+use crate::cpp_writer::{Edit, Mark};
 use crate::fault_fs as fs;
 use crate::fault_process::Launch;
 use crate::workspace::{create_link, lexical_normalize};
@@ -479,6 +479,14 @@ impl Compile {
         })
     }
 
+    /// The first number of GCC's version.
+    fn major(&self) -> Option<u32> {
+        let mut command = Command::new(&self.compiler);
+        let said = command.arg("-dumpversion").launch_output().ok()?.stdout;
+        let said = String::from_utf8_lossy(&said).into_owned();
+        said.trim().split('.').next()?.parse().ok()
+    }
+
     /// Compiles again without what the compiler refused. Repairs share the
     /// headers and the list of what is left out, so there is one at a time.
     fn repair(&self, first: &Output) -> Result<i32, String> {
@@ -514,6 +522,10 @@ impl Compile {
                 "-fdiagnostics-column-unit=byte",
             ]
         };
+        // GCC counts columns in bytes unasked until 11, which was the first
+        // to have the option.
+        let old = !clang && self.major() < Some(11);
+        let precise = &precise[..precise.len() - usize::from(old)];
         let layout = self.state.json::<Layout>("layout.json");
         let mut dropped = self.state.json::<Dropped>("dropped.json");
         let mut files = BTreeMap::new();
@@ -678,6 +690,30 @@ impl Compile {
         }
     }
 
+    /// The probes in what GCC says it was evaluating, by the file they are in.
+    fn named(
+        &self,
+        text: &str,
+        dropped: &Dropped,
+        files: &mut BTreeMap<String, Option<Known>>,
+    ) -> BTreeMap<String, BTreeSet<u32>> {
+        let mut found = BTreeMap::new();
+        let names = evaluated(text);
+        if names.is_empty() {
+            return found;
+        }
+        for file in self.files_of_the_plain() {
+            let known = files
+                .entry(file.clone())
+                .or_insert_with(|| Known::read(&self.state, &file, dropped));
+            let sites = known.as_ref().map(|known| known.of(&names));
+            if let Some(sites) = sites.filter(|sites| !sites.is_empty()) {
+                found.insert(file, sites);
+            }
+        }
+        found
+    }
+
     /// What the errors in `text` point at, by file.
     fn blame(
         &self,
@@ -711,7 +747,10 @@ impl Compile {
             let error = said.starts_with("error") || said.starts_with("fatal error");
             places.push((error, local, row, column));
         }
-        let mut found = BTreeMap::<String, BTreeSet<u32>>::new();
+        let mut found = self.named(text, dropped, files);
+        if !found.is_empty() {
+            return found;
+        }
         // What errors point into, then what the notes beside them do, and only
         // then what is near, and at last all of a file that has any.
         for (errors, near) in [
@@ -741,6 +780,42 @@ impl Compile {
         }
         found
     }
+}
+
+/// The function GCC was evaluating at each probe it refused. Before 14 it
+/// says no more of where the probe is.
+fn evaluated(text: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut last = None;
+    for line in text.lines() {
+        if let Some((_, said)) = line.split_once(" expansion of ") {
+            last = called(said);
+        } else if line.contains("error: ") && line.contains("__scv_h") {
+            names.extend(last.clone());
+        }
+    }
+    names
+}
+
+/// The last part of the name of what is called in `‘a.A::f<int>(1)’`.
+fn called(said: &str) -> Option<String> {
+    let said = said.split(" [with ").next()?;
+    let before = |text: &str, open: char, close: char| {
+        let mut depth = 0_usize;
+        text.char_indices().rev().find_map(|(at, letter)| {
+            depth += usize::from(letter == close);
+            let opens = depth > 0 && letter == open;
+            depth -= usize::from(opens);
+            (opens && depth == 0).then(|| text[..at].to_owned())
+        })
+    };
+    let mut name = before(said, '(', ')')?;
+    if name.ends_with('>') {
+        name = before(&name, '<', '>')?;
+    }
+    let part = name.rsplit(|letter: char| !letter.is_alphanumeric() && letter != '_');
+    let part = part.into_iter().next()?;
+    (!part.is_empty()).then(|| part.to_owned())
 }
 
 /// A rewritten file, and where in it is what.
@@ -775,6 +850,21 @@ impl Known {
         self.text = written.text;
         self.marks = written.marks;
         self.begins = begins;
+    }
+
+    /// The probes there still are in the functions of these names.
+    fn of(&self, names: &BTreeSet<String>) -> BTreeSet<u32> {
+        let functions = self.plan.functions.iter();
+        let functions = functions.filter(|(name, ..)| names.contains(name));
+        let functions = functions.collect::<Vec<_>>();
+        let there = self.marks.iter().map(|mark| mark.site);
+        let there = there.collect::<BTreeSet<_>>();
+        let sites = self.plan.edits.iter().map(Edit::site);
+        let sites = sites.filter(|(at, site)| {
+            let mut functions = functions.iter();
+            functions.any(|(_, start, end)| start < at && at < end) && there.contains(site)
+        });
+        sites.map(|(_, site)| site).collect()
     }
 
     /// The smallest probe around a place, or every one within `near` lines.
@@ -888,6 +978,31 @@ mod tests {
         ] {
             assert_eq!(asked(&["-c", source]).is_a_check(&place), check, "{source}");
         }
+    }
+
+    #[test]
+    fn a_function_s_name_is_taken_from_what_gcc_says_of_a_call() {
+        for (said, name) in [
+            ("‘five()’", Some("five")),
+            ("'a.A::f<int>(g(1), (2))'", Some("f")),
+            (
+                "‘n::max<A<3>, T>(1) [with T = int (*)(int)]’",
+                Some("max"),
+            ),
+            ("‘((const A*)this)->A::size()’", Some("size")),
+            ("‘a.A::operator+(b)’", None),
+            ("‘five’", None),
+        ] {
+            assert_eq!(called(said).as_deref(), name, "{said}");
+        }
+        let said = concat!(
+            "a.cc:14:25:   in ‘constexpr’ expansion of ‘outer()’\n",
+            "a.cc:14:25:   in ‘constexpr’ expansion of ‘five()’\n",
+            "a.cc:14:30: error: modification of ‘__scv_h’ is not a constant expression\n",
+            "a.cc:15:25:   in ‘constexpr’ expansion of ‘six()’\n",
+            "a.cc:15:30: error: division by zero\n",
+        );
+        assert_eq!(evaluated(said).into_iter().collect::<Vec<_>>(), ["five"]);
     }
 
     #[test]

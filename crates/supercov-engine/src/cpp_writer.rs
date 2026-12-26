@@ -167,6 +167,14 @@ pub(crate) enum Edit {
 }
 
 impl Edit {
+    /// Where it goes, and what it is known by when a compiler refuses it.
+    pub(crate) fn site(&self) -> (usize, u32) {
+        match self {
+            Self::Insertion(insertion) => (insertion.at, insertion.site),
+            Self::Decision(decision) => (decision.start, decision.number),
+        }
+    }
+
     fn order(&self) -> (usize, u8, Rank) {
         match self {
             Self::Insertion(insertion) => (insertion.at, 0, insertion.rank),
