@@ -130,6 +130,8 @@ struct Process {
     credit: Option<(String, u32)>,
     units: BTreeMap<u32, Unit>,
     rest: Reached,
+    /// Whether the last it wrote is that it ended.
+    ended: bool,
 }
 
 /// The frames of an evidence file, up to one its process did not finish.
@@ -195,6 +197,7 @@ fn read_process(bytes: &[u8], numbers: &PhpNumbers) -> Process {
     let mut process = Process::default();
     let mut place = String::new();
     for (kind, content) in frames(bytes) {
+        process.ended = kind == b'Z';
         if kind == b'P' {
             (process.credit, place) = beginning(content);
             continue;
@@ -273,6 +276,42 @@ impl Record {
 pub struct PhpRecorded {
     pub evidence: OwnedEvidence,
     pub outcomes: Vec<OwnedTestOutcome>,
+    /// What cannot be known, where a process never said that it ended.
+    pub limitation: Option<serde_json::Value>,
+}
+
+/// What the run says of `processes` that never said that they ended, the
+/// first of its files being `file`: what they ran is known up to the test
+/// before the end.
+fn unreported(processes: &BTreeMap<String, Process>, file: &str) -> Option<serde_json::Value> {
+    // The test such a process was in the middle of, or that started it.
+    let during = |process: &Process| {
+        let mut units = process.units.values();
+        let own = units.find(|unit| unit.kind != b'c' && unit.end.is_none());
+        let started = || {
+            let (name, number) = process.credit.as_ref()?;
+            processes.get(name)?.units.get(number)
+        };
+        let unit = own.or_else(started);
+        unit.map_or("no test".to_owned(), |unit| unit.name.clone())
+    };
+    let lost = processes.values().filter(|process| !process.ended);
+    let count = lost.clone().count();
+    let tests = lost.map(during).collect::<BTreeSet<_>>();
+    let tests = tests.into_iter().take(3).collect::<Vec<_>>().join(", ");
+    (count > 0).then(|| {
+        serde_json::json!({
+            "id": "php-process-did-not-report",
+            "kind": "semantic-safety",
+            "file": file,
+            "source": "",
+            "line": 1,
+            "column": 1,
+            "reason": format!(
+                "{count} PHP process(es) ended without reporting (during {tests}), so what only they ran since the test before reads as not run: a process that a signal kills, or that becomes another program, cannot say what it ran"
+            ),
+        })
+    })
 }
 
 /// Says what kind each test is of: the one a group of its names, or else its
@@ -321,7 +360,11 @@ pub fn read_php_evidence(
             unit.name = name;
         }
     }
-    Ok(assemble(processes, project, exit_code))
+    let limitation = unreported(&processes, &project.instrumented[0].0);
+    Ok(PhpRecorded {
+        limitation,
+        ..assemble(processes, project, exit_code)
+    })
 }
 
 fn assemble(
@@ -433,7 +476,11 @@ fn assemble(
         decision_vectors: Vec::new(),
     };
     read_ends(&mut evidence, &project.probes);
-    PhpRecorded { evidence, outcomes }
+    PhpRecorded {
+        evidence,
+        outcomes,
+        limitation: None,
+    }
 }
 
 #[cfg(test)]
@@ -639,6 +686,57 @@ mod tests {
                 "{cut}"
             );
         }
+    }
+
+    /// A process says last that it ended. The run says of those that did not
+    /// that what they ran is not all known, and which tests that was during.
+    #[test]
+    fn a_process_that_never_said_that_it_ended_is_told_of() {
+        let run = Run::new();
+        let of = |processes: Vec<(&str, Written)>| {
+            let limitation = run.read(&processes, 0).limitation?;
+            assert_eq!(limitation["file"], "src/a.php");
+            assert_eq!(limitation["id"], "php-process-did-not-report");
+            let reason = limitation["reason"].as_str().unwrap();
+            let told = reason.split_once(", so what only they ran").unwrap().0;
+            Some(told.to_owned())
+        };
+        let file = "/copy/tests/ATest.php";
+        let whole = || {
+            Written::began("", "/copy")
+                .unit(0, b'c', b"ATest", file)
+                .test(1, "ATest::testA", file)
+                .ended(1, 1, "passed")
+        };
+        let child = |credit: &str| Written::began(credit, "/copy").reached(NOBODY, &[1]);
+        let last = |written: Written| written.frame(b'Z', b"");
+        assert_eq!(of(vec![("1-a", last(whole()))]), None);
+        assert_eq!(
+            of(vec![("2-b", last(child("1-a:1")))]),
+            None,
+            "one of another's"
+        );
+        assert_eq!(
+            of(vec![("2-b", child("1-a:1"))]).unwrap(),
+            "1 PHP process(es) ended without reporting (during ATest::testA)"
+        );
+        // One that could not become another program goes on after it said so.
+        assert_eq!(
+            of(vec![("2-b", last(child("1-a:1")).reached(NOBODY, &[2]))]).unwrap(),
+            "1 PHP process(es) ended without reporting (during ATest::testA)"
+        );
+        let cut = whole().test(2, "ATest::testB", file);
+        assert_eq!(
+            of(vec![
+                ("1-a", cut),
+                ("2-b", last(child("1-a:1"))),
+                ("3-c", child("")),
+                ("4-d", child("9-z:1")),
+                ("5-e", child("1-a:9")),
+            ])
+            .unwrap(),
+            "4 PHP process(es) ended without reporting (during ATest::testB, no test)"
+        );
     }
 
     /// What a process did for a test of another's is that test's, and what

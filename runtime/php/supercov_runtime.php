@@ -164,6 +164,9 @@ final class PHPUnit_Supercov
             self::$credit = "{$inherited[0]}:{$whose}";
             self::pass(self::$credit . ":{$whose}");
         }
+        // The file says from here on that there was a process, whose last
+        // word in it is that it ended: one that is killed never gets to that.
+        self::open();
         if ($isolated || $whose !== '') {
             // Tests that such a process runs are that test's own work.
             return;
@@ -283,12 +286,19 @@ final class PHPUnit_Supercov
             return;
         }
         if (self::$file === null) {
-            self::$file = @fopen(__DIR__ . '/evidence/' . self::$name . '.bin', 'wb');
-            $process = self::$credit . "\n" . realpath(dirname(__DIR__, 2));
-            $record = self::frame('P', $process) . $record;
+            self::open();
         }
         if (self::$file) {
             fwrite(self::$file, $record);
+        }
+    }
+
+    private static function open(): void
+    {
+        self::$file = @fopen(__DIR__ . '/evidence/' . self::$name . '.bin', 'wb');
+        if (self::$file) {
+            $process = self::$credit . "\n" . realpath(dirname(__DIR__, 2));
+            fwrite(self::$file, self::frame('P', $process));
         }
     }
 
@@ -297,10 +307,21 @@ final class PHPUnit_Supercov
         // A program that ran out of memory has none to write this with.
         ini_set('memory_limit', '-1');
         self::write();
-        // And once more when the functions the program registered have run.
+        // And for the last time when the functions the program registered have
+        // run, and the destructors of what it still had after them: PHP
+        // closes an output buffer after both.
         register_shutdown_function(static function (): void {
-            self::write();
+            ob_start(static function (string $printed): string {
+                self::leave();
+                return $printed;
+            });
         });
+    }
+
+    /** What a process says last, before it ends or becomes another program. */
+    public static function leave(): void
+    {
+        self::write(self::frame('Z', ''));
     }
 
     // PHPUnit, which Pest and ParaTest run tests with.

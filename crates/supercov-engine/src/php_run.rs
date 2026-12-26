@@ -156,7 +156,7 @@ pub fn run_direct_php(
 
         let roots = ExplicitSourceRoots::from_environment_in(&root, &workspace, &ambient)
             .map_err(|error| error.to_string())?;
-        let project = prepare_php_project(&workspace, files, roots.as_ref())?;
+        let mut project = prepare_php_project(&workspace, files, roots.as_ref())?;
         for (file, reason) in &project.unparseable {
             let _ = writeln!(
                 diagnostics,
@@ -238,6 +238,8 @@ pub fn run_direct_php(
             return Err(nothing_recorded(&command, exit_code));
         }
         measured.replace(Some(directory));
+        let limitation = recorded.limitation.clone();
+        project.manifest.limitations.extend(limitation);
         let mut run = build_frontend_run(OwnedRunInputs {
             declaration: php_declaration(),
             manifest: &project.manifest,

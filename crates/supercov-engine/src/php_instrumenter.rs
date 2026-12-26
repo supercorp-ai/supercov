@@ -900,11 +900,11 @@ impl<'s> Collector<'s> {
                     self.read(body.statements.as_slice(), function)
                 }
             },
-            Statement::Inline(node) => {
-                if node.kind == InlineKind::Text && self.short_tag.is_none() {
-                    let start = range(node).0;
-                    self.short_tag = short_tag(node.value).map(|at| start + at);
-                }
+            Statement::Inline(node)
+                if node.kind == InlineKind::Text && self.short_tag.is_none() =>
+            {
+                let start = range(node).0;
+                self.short_tag = short_tag(node.value).map(|at| start + at);
             }
             Statement::Function(node) => {
                 self.constants(node.attribute_lists.iter().map(Node::AttributeList));
@@ -1905,13 +1905,18 @@ impl<'s> Collector<'s> {
                     node.class
                 }
                 Expression::Call(Call::Function(node)) => {
-                    if calls(node.function, b"get_defined_vars") {
+                    let before = if calls(node.function, b"get_defined_vars") {
                         // Without the locals of ours among them.
-                        self.wrap(
-                            range(node),
-                            vec![text(" \\PHPUnit_Supercov::v(")],
-                            vec![text(")")],
-                        );
+                        Some(" \\PHPUnit_Supercov::v(")
+                    } else if calls(node.function, b"pcntl_exec") {
+                        // The program that takes this one's place cannot say
+                        // what this one ran.
+                        Some(" (\\PHPUnit_Supercov::leave() ?: ")
+                    } else {
+                        None
+                    };
+                    if let Some(before) = before {
+                        self.wrap(range(node), vec![text(before)], vec![text(")")]);
                     }
                     // PHP says what an `assert` that failed was by writing
                     // its code out again.
@@ -2921,6 +2926,10 @@ mod tests {
                     "<?php R; S::$h[1]=1;$x = -((($a)||!(S::$h[2]=1)) && (($b)?(S::$h[3]=1):!(S::$h[4]=1)));",
                 ),
                 (
+                    "<?php $x = -$a && $b;",
+                    "<?php R; S::$h[1]=1;$x = ((-$a)||!(S::$h[2]=1)) && (($b)?(S::$h[3]=1):!(S::$h[4]=1));",
+                ),
+                (
                     "<?php f(!$a && (!$b || $c));",
                     "<?php R; S::$h[1]=1;f(!(($a)&&(S::$h[2]=1)) && (!(($b)||!(S::$h[3]=1)) || (($c)?(S::$h[4]=1):!(S::$h[5]=1))));",
                 ),
@@ -3033,8 +3042,8 @@ mod tests {
     }
 
     /// A string, an array, a call's arguments or a member's name can hold a
-    /// branch. What `assert` is given is left as it is, and `get_defined_vars` finds
-    /// no variable of a probe's.
+    /// branch. What `assert` is given is left as it is, `get_defined_vars` finds
+    /// no variable of a probe's, and `pcntl_exec` leaves nothing unwritten.
     #[test]
     fn what_an_expression_holds_is_read_wherever_it_is() {
         copied(
@@ -3060,6 +3069,7 @@ mod tests {
                     "<?php $x = <<<X\n {$a[$b ?: 1]}\n X;",
                     "<?php R; S::$h[1]=1;$x = <<<X\n {$a[ S::t($b,2) ?: ((S::$h[3]=1)?(1):0)]}\n X;",
                 ),
+                ("<?php $x = <<<X\nX;", "<?php R; S::$h[1]=1;$x = <<<X\nX;"),
                 (
                     "<?php $x = [$a && $b, 'k' => $c ?: 1, ...$d];",
                     "<?php R; S::$h[1]=1;$x = [(($a)||!(S::$h[2]=1)) && (($b)?(S::$h[3]=1):!(S::$h[4]=1)), 'k' =>  S::t($c,5) ?: ((S::$h[6]=1)?(1):0), ...$d];",
@@ -3099,6 +3109,10 @@ mod tests {
                 (
                     r#"<?php $x = get_defined_vars(); \Get_Defined_Vars();"#,
                     r#"<?php R; S::$h[1]=1;$x =  S::v(get_defined_vars()); S::$h[2]=1; S::v(\Get_Defined_Vars());"#,
+                ),
+                (
+                    "<?php pcntl_exec($a ?: 'b', $c);",
+                    "<?php R; S::$h[1]=1; (S::leave() ?: pcntl_exec( S::t($a,2) ?: ((S::$h[3]=1)?('b'):0), $c));",
                 ),
                 (
                     r#"<?php assert($a && $b); \assert($a ?: 1);"#,
