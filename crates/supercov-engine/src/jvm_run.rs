@@ -2311,23 +2311,62 @@ enum RatSkip {
     MavenOpts(String),
 }
 
-/// The checks a build runs over every source file that the copy's code
-/// would fail: Supercov's runtime and listeners carry no license header,
-/// and instrumented sources follow no project's style. Each by the plugin
-/// that runs it, the properties that skip it and its name.
+/// The checks a build runs over its sources, its POM or its classes that
+/// the copy's would fail: Supercov's runtime and listeners carry no license
+/// header and are written for this JDK, not for the oldest or the Android
+/// release a library keeps to, and what is instrumented follows no project's
+/// style. Each by the plugin that runs it, the properties that skip it and
+/// its name.
 const SOURCE_CHECKS: &[(&str, &[&str], &str)] = &[
+    (
+        "animal-sniffer-maven-plugin",
+        &["animal.sniffer.skip"],
+        "Animal Sniffer",
+    ),
     ("apache-rat", &["rat.skip"], "Apache RAT"),
     (
         "maven-checkstyle-plugin",
         &["checkstyle.skip"],
         "Checkstyle",
     ),
+    ("detekt-maven-plugin", &["detekt.skip"], "detekt"),
+    (
+        "editorconfig-maven-plugin",
+        &["editorconfig.skip"],
+        "EditorConfig",
+    ),
+    ("fmt-maven-plugin", &["fmt.skip"], "fmt-maven-plugin"),
+    ("forbiddenapis", &["forbiddenapis.skip"], "Forbidden APIs"),
+    (
+        "formatter-maven-plugin",
+        &["formatter.skip"],
+        "formatter-maven-plugin",
+    ),
+    ("impsort-maven-plugin", &["impsort.skip"], "ImpSort"),
+    ("ktlint-maven-plugin", &["ktlint.skip"], "ktlint"),
+    // Two plugins have this name, each with a property of its own.
+    (
+        "license-maven-plugin",
+        &["license.skip", "license.skipCheckLicense"],
+        "license-maven-plugin",
+    ),
+    (
+        "modernizer-maven-plugin",
+        &["modernizer.skip"],
+        "Modernizer",
+    ),
     ("maven-pmd-plugin", &["pmd.skip", "cpd.skip"], "PMD"),
+    ("sortpom-maven-plugin", &["sort.skip"], "SortPom"),
     ("spotbugs-maven-plugin", &["spotbugs.skip"], "SpotBugs"),
     (
         "spotless-maven-plugin",
         &["spotless.check.skip"],
         "Spotless",
+    ),
+    (
+        "spring-javaformat-maven-plugin",
+        &["spring-javaformat.skip"],
+        "Spring Java Format",
     ),
 ];
 
@@ -2659,7 +2698,7 @@ pub fn run_direct_jvm(
                 .join(", ");
             let _ = writeln!(
                 diagnostics,
-                "[supercov] added {added}: {names} check every source file in the build, and the workspace copy holds instrumented sources and Supercov's own runtime and listeners, written to no project's license headers or style. Your own build still runs the checks."
+                "[supercov] added {added}: {names} check the build's sources or classes, and the workspace copy holds instrumented ones and Supercov's own runtime and listeners, written to no project's license headers, style or API rules. Your own build still runs the checks."
             );
         }
         if let Some(note) = note {
@@ -4217,6 +4256,17 @@ mod tests {
         assert_eq!(
             source_checks(&root),
             [("Checkstyle", &["checkstyle.skip"][..])]
+        );
+        // One that looks at the classes: a library built for Android's API
+        // failed on what Supercov's recorder calls (jsoup).
+        fs::write(
+            root.join("pom.xml"),
+            "<project><artifactId>plain</artifactId><build><plugins><plugin><artifactId>animal-sniffer-maven-plugin</artifactId></plugin></plugins></build></project>",
+        )
+        .unwrap();
+        assert_eq!(
+            source_checks(&root),
+            [("Animal Sniffer", &["animal.sniffer.skip"][..])]
         );
         fs::write(
             root.join("pom.xml"),
