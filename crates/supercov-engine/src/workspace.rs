@@ -5803,8 +5803,9 @@ mod tests {
         prepare_cached_workspace_with_operations(root, lock, reuse, &mut Open(open))
     }
 
-    /// A project with two modules, a dependency and its lock, and the copy of
-    /// it a run left, with each module built. The project has changed since.
+    /// A project with three modules, a dependency and its lock, and the copy
+    /// of it a run left, with each module built. The project has changed since:
+    /// one module is gone.
     fn a_built_copy() -> (PathBuf, ProjectLock, PathBuf) {
         let root = project();
         let write = |at: &Path, name: &str, contents: &str| {
@@ -5815,11 +5816,13 @@ mod tests {
             write(&root, file, "one");
         }
         write(&root, "gone/C.java", "one");
+        fs::create_dir_all(root.join("app/empty")).unwrap();
         write(&root, "node_modules/example/index.js", "dependency");
         let lock = ProjectLock::acquire(&root, "run", "now").unwrap();
         let copy = prepare_cached_workspace(&root, &lock, &[]).unwrap();
         write(&copy, "app/build/results/output.bin", "built");
         write(&copy, "app/build/A.class", "built");
+        write(&copy, "gone/build/C.class", "built");
         write(&copy, "lib/build/B.class", "built");
         write(&copy, "node_modules/.cache/output.bin", "built");
         write(&copy, "stale.txt", "stale");
@@ -5829,18 +5832,20 @@ mod tests {
         (root, lock, copy)
     }
 
-    /// A process can have a file of the last copy open, or the copy itself.
-    /// Windows then moves nothing it is in, and the run ended with "Access is
-    /// denied". The copy is as one that was moved aside and made again, and
-    /// has what it carries over.
+    /// A process can have a file of the last copy open, or a directory: the
+    /// copy itself, or an empty one. Windows then moves nothing it is in, and
+    /// the run ended with "Access is denied". The copy is as one that was moved
+    /// aside and made again, and has what it carries over.
     #[test]
     fn a_copy_that_cannot_be_moved_is_renewed_where_it_is() {
-        let built = ["app/build", "lib/build"].map(PathBuf::from);
+        let built = ["app/build", "gone/build", "lib/build"].map(PathBuf::from);
         let output = "app/build/results/output.bin";
         for (open, carried) in [
             (output, &built[..]),
             (output, &[]),
+            ("gone/build/C.class", &built[..]),
             ("node_modules/.cache/output.bin", &built[..]),
+            ("app/empty", &built[..]),
             ("", &built[..]),
         ] {
             let (root, mut lock, copy) = a_built_copy();
@@ -5861,11 +5866,17 @@ mod tests {
             ] {
                 assert_eq!(read(file), contents, "{file}, with {open:?} open");
             }
-            for file in [output, "app/build/A.class", "lib/build/B.class"] {
+            for file in [
+                output,
+                "app/build/A.class",
+                "gone/build/C.class",
+                "lib/build/B.class",
+            ] {
                 let there = (!carried.is_empty()).then(|| "built".to_owned());
                 assert_eq!(read(file), there, "{file}, with {open:?} open");
             }
-            assert!(!copy.join("gone").exists());
+            assert!(copy.join("app/empty").is_dir());
+            assert_eq!(copy.join("gone").exists(), !carried.is_empty());
             assert_eq!(transaction_debris(&root), Vec::<String>::new(), "{open:?}");
             assert_eq!(
                 fs::read_to_string(root.join("node_modules/example/index.js")).unwrap(),
