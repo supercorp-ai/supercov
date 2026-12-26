@@ -285,6 +285,44 @@ impl Project {
         }
     }
 
+    /// `supercov_with`, for a suite in Vitest's Browser Mode. On a machine with
+    /// more to do than it has processors Vitest can wait for ever once its
+    /// browser has started: 14 of 709 runs did without Supercov, six and nine
+    /// of them at a time on four processors (Vitest 4.1.12, 2026-12-26). So
+    /// one that takes over three minutes is stopped and begun again, twice.
+    #[cfg(unix)]
+    pub fn supercov_in_a_browser(&self, args: &[&str], env: &[(&str, &str)]) -> Ran {
+        use std::{os::unix::process::CommandExt, process::Stdio, sync::mpsc, time::Duration};
+
+        (0..3)
+            .find_map(|_| {
+                let child = self
+                    .supercov_command(args)
+                    .envs(env.iter().copied())
+                    .process_group(0)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let group = child.id() as i32;
+                let (ended, end) = mpsc::channel::<()>();
+                let watch = supercov_engine::threads::spawn(move || {
+                    let late = end.recv_timeout(Duration::from_secs(180)).is_err();
+                    if late {
+                        // SAFETY: a signal to the group the command above leads.
+                        unsafe { libc::kill(-group, libc::SIGTERM) };
+                    }
+                    late
+                });
+                let output = child.wait_with_output().unwrap();
+                let _ = ended.send(());
+                let args = args.iter().map(|arg| arg.to_string()).collect();
+                (!watch.join().unwrap()).then_some(Ran { args, output })
+            })
+            .unwrap_or_else(|| panic!("supercov {args:?} never ended, three times"))
+    }
+
     /// The command `supercov_with` runs, for a test that starts it its own way.
     /// An explicit binary lets the same regression run against a released
     /// version without changing its fixture or assertions.
