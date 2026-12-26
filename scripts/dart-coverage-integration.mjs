@@ -178,8 +178,10 @@ function dart() {
   assert.equal(query(project, []).tests, 3);
 
   // What the command writes is in the project, about the project.
-  // An older package:test writes no lcov.info itself.
-  const lcov = run('dart', ['test', '--help'], project).stdout.includes('--coverage-path');
+  // An older package:test writes no lcov.info itself, and one of Windows on
+  // ARM finds no service of the Dart VM to ask.
+  const lcov = run('dart', ['test', '--coverage-path=coverage/lcov.info', 'test/more'], project).status === 0;
+  rmSync(resolve(project, 'coverage'), { recursive: true, force: true });
   const reports = lcov ? ['report.json', 'coverage/lcov.info'] : ['report.json'];
   measured(project, ['dart', 'test', '--file-reporter=json:report.json', ...(lcov ? ['--coverage-path=coverage/lcov.info'] : [])]);
   for (const file of reports) {
