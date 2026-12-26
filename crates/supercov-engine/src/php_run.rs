@@ -8,12 +8,13 @@
 //! Each PHP process writes what it reached to a file of its own, and the run
 //! puts them together once the command has ended.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::coverage_report::CoverageManifest;
 use crate::frontend_protocol::validate_frontend_report_request;
 use crate::integrity::{FrontendIntegrityInputs, create_explicit_run_integrity};
 use crate::lifecycle::{
@@ -257,9 +258,17 @@ pub fn run_direct_php(
         validate_frontend_report_request(&run.declaration, &run.request)
             .map_err(|error| error.to_string())?;
         let archive_path = work_directory.join("evidence.raw.gz");
+        let mut entries = run.archive_entries();
+        // `SUPERCOV_MUTANTS=1`, as `supercov mutants` measures.
+        if crate::go_run::mutants_requested() {
+            let listed = crate::php_mutants::list_mutants(&root, &points_of(&project.manifest));
+            entries.push(crate::evidence_archive::EvidenceArchiveEntry {
+                path: "mutants.json".into(),
+                contents: serde_json::to_vec(&listed.mutants).expect("plain data serializes"),
+            });
+        }
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
-        let (raw, archived) =
-            crate::lifecycle::archive_entries(run.archive_entries(), inputs, &archive_path)?;
+        let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
         let metadata = RunMetadata {
             id: request.run_id.clone(),
             started_at: request.started_at.clone(),
@@ -322,6 +331,16 @@ pub fn run_direct_php(
     }
     let release = lock.release().map_err(|error| error.to_string());
     result.and_then(|result| release.map(|()| result))
+}
+
+/// Each measured file's points, by which its mutants are listed.
+fn points_of(manifest: &CoverageManifest) -> BTreeMap<String, BTreeSet<String>> {
+    let mut points = BTreeMap::<String, BTreeSet<String>>::new();
+    for point in &manifest.points {
+        let ids = points.entry(point.file.clone()).or_default();
+        ids.insert(point.id.clone());
+    }
+    points
 }
 
 /// Why a command that ran left nothing to publish.

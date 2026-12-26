@@ -147,12 +147,29 @@ $show = static function (string $whose, array $mutant, string $original, string 
     );
 };
 
+// Whether an item is of an array that a value is assigned to.
+$assignedTo = static function (?Node $node): bool {
+    while ($node instanceof Node\ArrayItem || $node instanceof Node\Expr\List_ || $node instanceof Node\Expr\Array_) {
+        $inner = $node;
+        $node = $node->getAttribute('parent');
+        if ($node instanceof Node\Expr\Assign) {
+            return $node->var === $inner;
+        }
+        if ($node instanceof Node\Stmt\Foreach_) {
+            return $node->valueVar === $inner;
+        }
+    }
+
+    return false;
+};
+
 // Why a mutant of Infection's is left out on purpose.
-$leftOut = static function (Node $node, string $mutator, string $code): ?string {
+$leftOut = static function (Node $node, string $mutator, string $code) use ($assignedTo): ?string {
     $parent = $node->getAttribute('parent');
 
     return match (true) {
         str_starts_with($code, 'no PHP') => 'theirs, which is no PHP',
+        $mutator === 'ArrayItem' && $assignedTo($node) => 'theirs, a value assigned to a comparison, which PHP refuses',
         // The bracket that opens a pattern is not the one that closes it.
         str_starts_with($mutator, 'PregMatchRemove')
             && preg_match('/^[({[<]/', $node->args[0]->value->value) === 1 => 'theirs, a pattern that PHP refuses',
@@ -218,6 +235,13 @@ foreach ($listed as $file => $ours) {
     foreach ($collector->alone as [, $mutation]) {
         $alone[$program($writer->createCode($mutation))][] = $mutation->getMutatorName();
     }
+    // Where Infection means a mutant that it writes no PHP for.
+    $broken = [];
+    foreach ($theirs as [$mutant, $code]) {
+        if (str_starts_with($code, 'no PHP')) {
+            $broken["{$mutant['mutator']}:{$mutant['line']}"] = true;
+        }
+    }
     $listedHere = [];
     foreach ($ours as $mutant) {
         $code = $program(substr($source, 0, $mutant['start']) . $mutant['text'] . substr($source, $mutant['end']));
@@ -232,6 +256,8 @@ foreach ($listed as $file => $ours) {
             $count('the same program under another name', "{$mutant['mutator']} for " . implode('/', array_unique($made[$code])));
         } elseif (str_starts_with($mutant['mutator'], 'PregMatchRemove') && preg_match('/^.[({[<]/', $mutant['text']) === 1) {
             $count('ours, where Infection makes a pattern that PHP refuses', $mutant['mutator']);
+        } elseif (isset($broken["{$mutant['mutator']}:{$mutant['line']}"])) {
+            $count('ours, where Infection writes no PHP', $mutant['mutator']);
         } elseif (array_filter($collector->read, static fn (array $range): bool => $range[0] <= $mutant['start'] && $mutant['end'] <= $range[1]) === []) {
             $count('ours, where Infection does not look', $mutant['mutator']);
         } else {

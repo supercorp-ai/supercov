@@ -31,12 +31,66 @@ use crate::mutant_list::{CandidateMutant, ListedMutants, MutantOperator, Mutants
 use crate::php_instrumenter::{
     PhpFileObligations, build_php_obligations, parse, range, unparenthesized,
 };
+use crate::php_reading::{Reading, unended};
 
 /// The tool whose mutants these are.
 pub const MUTANT_SET: &str = "infection@0.35.16";
 
 /// PHP's name in a mutant list.
 pub const PHP: &str = "php";
+
+/// The mutators that put another operator, or another word, in the place of
+/// one, which is then a mutant's descriptor.
+const SWAPS: [&str; 42] = [
+    "AssignCoalesce",
+    "Assignment",
+    "AssignmentEqual",
+    "BitwiseAnd",
+    "BitwiseOr",
+    "BitwiseXor",
+    "Decrement",
+    "DivEqual",
+    "Division",
+    "Equal",
+    "Exponentiation",
+    "GreaterThan",
+    "GreaterThanNegotiation",
+    "GreaterThanOrEqualTo",
+    "GreaterThanOrEqualToNegotiation",
+    "Identical",
+    "Increment",
+    "LessThan",
+    "LessThanNegotiation",
+    "LessThanOrEqualTo",
+    "LessThanOrEqualToNegotiation",
+    "LogicalAnd",
+    "LogicalLowerAnd",
+    "LogicalLowerOr",
+    "LogicalOr",
+    "Minus",
+    "MinusEqual",
+    "ModEqual",
+    "Modulus",
+    "MulEqual",
+    "Multiplication",
+    "NotEqual",
+    "NotIdentical",
+    "NullSafeMethodCall",
+    "NullSafePropertyCall",
+    "Plus",
+    "PlusEqual",
+    "PowEqual",
+    "ProtectedVisibility",
+    "PublicVisibility",
+    "ShiftLeft",
+    "ShiftRight",
+];
+
+/// Whether a mutant of this name that says which operator it changes has the
+/// new one as its descriptor.
+pub(crate) fn swaps(mutator: &str) -> bool {
+    SWAPS.contains(&mutator)
+}
 
 /// How a mutant is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +170,8 @@ struct Walker<'s, 'ast, 'arena> {
     comments: HashMap<usize, Ignored>,
     ignored: Vec<String>,
     mutants: Vec<Mutant>,
+    /// Each `yield` and `print` that ends before the parser had it end.
+    unended: Vec<(usize, usize)>,
     /// The mutant of the last statement read that is one only if another
     /// follows, for the function being read and each around it.
     waiting: Vec<Option<Mutant>>,
@@ -247,15 +303,18 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
             comments: comments(source, program),
             ignored: Vec::new(),
             mutants: Vec::new(),
+            unended: Vec::new(),
             waiting: vec![None],
         }
     }
 
-    fn walk(mut self, program: &'ast Program<'arena>) -> Vec<Mutant> {
+    /// The mutants, unless a `yield` or a `print` has to be told where it ends.
+    fn walk(mut self, program: &'ast Program<'arena>) -> Result<Vec<Mutant>, Vec<(usize, usize)>> {
         let mut steps = vec![Step::Into(Node::Program(program))];
         loop {
             match steps.pop() {
-                None => return self.mutants,
+                None if self.unended.is_empty() => return Ok(self.mutants),
+                None => return Err(self.unended),
                 Some(Step::OutOf(node, ignored)) => {
                     self.leave(&node);
                     self.ignored.truncate(ignored);
@@ -288,6 +347,9 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
                 return false;
             }
             self.ignored.extend_from_slice(&comments.mutators);
+        }
+        if let Node::Expression(expression) = node {
+            self.unended.extend(unended(expression));
         }
         self.names.read(&node);
         if is_statement(&node) {
@@ -509,7 +571,7 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
         text: Text,
     ) -> Option<Mutant> {
         let ignored = self.ignored.iter().any(|name| name == mutator);
-        (!ignored).then(|| Mutant {
+        (!ignored).then_some(Mutant {
             mutator,
             at,
             kind,
@@ -557,8 +619,13 @@ impl<'s, 'ast, 'arena> Walker<'s, 'ast, 'arena> {
     }
 
     /// The statement being read, left out if another follows it.
-    fn if_more_follows(&mut self, mutator: &'static str, whole: (usize, usize)) {
-        let made = self.made(mutator, whole, Kind::Removed, whole, Text::new());
+    fn if_more_follows(
+        &mut self,
+        mutator: &'static str,
+        whole: (usize, usize),
+        edit: (usize, usize),
+    ) {
+        let made = self.made(mutator, whole, Kind::Removed, edit, Text::new());
         if let Some(waiting) = self.waiting.last_mut() {
             *waiting = made;
         }
@@ -579,6 +646,16 @@ fn joined(left: Option<&u8>, right: Option<&u8>) -> bool {
 }
 
 impl Mutant {
+    /// Gives its places as the file has them.
+    fn put_back(&mut self, reading: &Reading) {
+        let place = |(start, end)| (reading.place(start), reading.place(end));
+        self.at = place(self.at);
+        self.edit = place(self.edit);
+        if let Kind::Operator(token, _) = &mut self.kind {
+            *token = place(*token);
+        }
+    }
+
     /// Keeps the new code from running into what stands beside it.
     fn set_apart(&mut self, source: &[u8]) {
         let before = self.edit.0.checked_sub(1).map(|at| &source[at]);
@@ -635,10 +712,17 @@ impl Mutant {
 /// A file's mutants in the order they are numbered in. Of two that make the
 /// same code, one.
 fn mutants_of(file: &str, source: &[u8], classes: &Classes) -> Vec<Mutant> {
-    let arena = bumpalo::Bump::new();
-    let program = parse(&arena, file, source);
-    let mut mutants = Walker::new(source, program, classes).walk(program);
+    let mut reading = Reading::of(source);
+    let mut mutants = loop {
+        let arena = bumpalo::Bump::new();
+        let program = parse(&arena, file, &reading.text);
+        match Walker::new(&reading.text, program, classes).walk(program) {
+            Ok(mutants) => break mutants,
+            Err(unended) => reading = reading.closed(&unended),
+        }
+    };
     for mutant in &mut mutants {
+        mutant.put_back(&reading);
         mutant.set_apart(source);
     }
     mutants.sort_by_key(|mutant| (mutant.at.0, std::cmp::Reverse(mutant.at.1)));
@@ -687,6 +771,48 @@ fn described(source: &[u8], mutants: &[Mutant]) -> Vec<Described> {
         .collect()
 }
 
+/// A file's statements and functions, gone through from its start.
+struct Points<'p> {
+    /// What begins later, the next one last.
+    ahead: Vec<&'p (String, PointKind, usize, usize)>,
+    /// What has begun, each in the one before it.
+    begun: Vec<&'p (String, PointKind, usize, usize)>,
+}
+
+impl<'p> Points<'p> {
+    fn of(obligations: &'p PhpFileObligations) -> Self {
+        let mut ahead = obligations.point_spans.iter().collect::<Vec<_>>();
+        ahead.sort_by_key(|(_, _, start, end)| (std::cmp::Reverse(*start), *end));
+        Self {
+            ahead,
+            begun: Vec::new(),
+        }
+    }
+
+    /// The innermost function around what is at `at`, and the innermost
+    /// statement around it in that function: what declares the function ran
+    /// as the file was loaded. Asked in the order of the starts.
+    fn around(&mut self, at: (usize, usize)) -> (Option<String>, Option<String>) {
+        while let Some(next) = self.ahead.pop_if(|(_, _, start, _)| *start <= at.0) {
+            let inside = |(_, _, _, end): &&(String, PointKind, usize, usize)| next.2 < *end;
+            let within = self.begun.iter().rposition(inside);
+            self.begun.truncate(within.map_or(0, |last| last + 1));
+            self.begun.push(next);
+        }
+        let mut statement = None;
+        for (id, kind, _, end) in self.begun.iter().rev() {
+            if *end < at.1 {
+                continue;
+            }
+            if *kind == PointKind::Function {
+                return (statement, Some(id.clone()));
+            }
+            statement.get_or_insert_with(|| id.clone());
+        }
+        (statement, None)
+    }
+}
+
 /// A file's mutants as `mutants.json` lists them, each with the innermost
 /// statement and function of `obligations` around it.
 fn candidates(
@@ -695,20 +821,7 @@ fn candidates(
     obligations: &PhpFileObligations,
     classes: &Classes,
 ) -> Vec<CandidateMutant> {
-    let innermost = |wanted: PointKind, (start, end): (usize, usize), within: (usize, usize)| {
-        obligations
-            .point_spans
-            .iter()
-            .filter(|(_, kind, from, to)| {
-                *kind == wanted
-                    && *from <= start
-                    && end <= *to
-                    && within.0 <= *from
-                    && *to <= within.1
-            })
-            .min_by_key(|(_, _, from, to)| to - from)
-            .map(|(id, _, from, to)| (id.clone(), (*from, *to)))
-    };
+    let mut points = Points::of(obligations);
     let text = |(start, end): (usize, usize)| String::from_utf8_lossy(&source[start..end]);
     let mutants = mutants_of(file, source, classes);
     let described = described(source, &mutants);
@@ -716,13 +829,7 @@ fn candidates(
         .into_iter()
         .zip(described)
         .map(|(mutant, described)| {
-            let function = innermost(PointKind::Function, mutant.at, (0, source.len()));
-            // A statement in the mutant's own function: what declares the
-            // function ran as the file was loaded.
-            let within = function
-                .as_ref()
-                .map_or((0, source.len()), |(_, within)| *within);
-            let statement = innermost(PointKind::Statement, mutant.at, within);
+            let (statement, function) = points.around(mutant.at);
             CandidateMutant {
                 log_only: false,
                 id: String::new(),
@@ -741,8 +848,8 @@ fn candidates(
                 },
                 value_used: false,
                 effects: false,
-                statement: statement.map(|(id, _)| id),
-                function: function.map(|(id, _)| id),
+                statement,
+                function,
                 decision: None,
                 branch: None,
                 chain: None,
@@ -773,7 +880,9 @@ pub(crate) fn list_mutants(
         let source = std::fs::read(root.join(file)).ok()?;
         let obligations = build_php_obligations(file, &source).ok()?;
         let points = obligations.manifest.points.iter();
-        let points = points.map(|point| point.id.clone()).collect::<BTreeSet<_>>();
+        let points = points
+            .map(|point| point.id.clone())
+            .collect::<BTreeSet<_>>();
         (Some(&points) == recorded.get(file))
             .then(|| candidates(file, &source, &obligations, &classes))
     });

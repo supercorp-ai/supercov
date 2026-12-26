@@ -6,9 +6,7 @@ use mago_syntax::ast::{
     UnaryPrefixOperator, VariadicArrayElement, YieldPair,
 };
 
-use super::tree::{
-    self, Text, called, elements, function_name, taken_apart, tight,
-};
+use super::tree::{self, Text, called, elements, function_name, taken_apart, tight};
 use super::{Kind, Walker};
 use crate::php_instrumenter::{range, unparenthesized};
 
@@ -265,9 +263,7 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
         // what an answer is chosen by.
         let compared = match self.around.parent() {
             Some(Node::Match(_) | Node::Switch(_)) => true,
-            Some(Node::Binary(binary)) => {
-                tree::compares(binary) && !tree::compares_size(binary)
-            }
+            Some(Node::Binary(binary)) => tree::compares(binary) && !tree::compares_size(binary),
             _ => false,
         };
         let grandparent = self.around.grandparent();
@@ -313,8 +309,10 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
             })
         };
         let limit = |of: Option<Node>, function: Option<Node>| {
-            matches!(of, Some(Node::PositionalArgument(_) | Node::NamedArgument(_)))
-                && called(function).as_deref() == Some(b"preg_split")
+            matches!(
+                of,
+                Some(Node::PositionalArgument(_) | Node::NamedArgument(_))
+            ) && called(function).as_deref() == Some(b"preg_split")
         };
         let down = match value {
             i64::MAX => !minus,
@@ -332,8 +330,8 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
             0 => compared.is_none() && assigned.is_none(),
             1 => {
                 let around = self.around.parents().skip(1).take(2).collect::<Vec<_>>();
-                !(minus && limit(around.first().copied(), around.get(1).copied()))
-                    && !compared_with(&[b"preg_match"])
+                let limits = minus && limit(around.first().copied(), around.get(1).copied());
+                !limits && !compared_with(&[b"preg_match"])
             }
             _ => true,
         };
@@ -351,7 +349,11 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
 
     fn number(&mut self, mutator: &'static str, whole: (usize, usize), value: i64) {
         // `$a-0` with one less would read `$a--1`.
-        let strong = if value < 0 { tight::PREFIX } else { tight::ATOM };
+        let strong = if value < 0 {
+            tight::PREFIX
+        } else {
+            tight::ATOM
+        };
         self.instead(mutator, whole, value.to_string().as_bytes(), strong);
     }
 
@@ -424,7 +426,10 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
             }
             name => {
                 if let Some((to, taken)) = of_bytes(name) {
-                    let kept = arguments.iter().take(taken).map(|each| self.source_of(each));
+                    let kept = arguments
+                        .iter()
+                        .take(taken)
+                        .map(|each| self.source_of(each));
                     let kept = kept.collect::<Vec<_>>().join(b", ".as_slice());
                     let text = [to.as_bytes(), b"(", &kept, b")"].concat();
                     self.instead("MBString", whole, &text, tight::REACHED_INTO);
@@ -499,7 +504,9 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
         };
         let whole = range(call);
         let arguments = self.source_of(&call.argument_list).to_vec();
-        if matches!(name.as_slice(), b"floor" | b"ceil" | b"round") {
+        if name == b"array_all" {
+            self.instead("ArrayAll", whole, b"true", tight::ATOM);
+        } else if matches!(name.as_slice(), b"floor" | b"ceil" | b"round") {
             let argument = arguments[1..arguments.len() - 1].to_vec();
             self.rounded(&name, whole, &argument);
         } else if let Some((to, _)) = of_bytes(&name) {
@@ -521,7 +528,10 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
             .concat();
             self.instead("PregMatchMatches", whole, &text, tight::UNARY);
         }
-        let Some(pattern) = arguments.first().map(|first| unparenthesized(first.value())) else {
+        let Some(pattern) = arguments
+            .first()
+            .map(|first| unparenthesized(first.value()))
+        else {
             return;
         };
         let written = match pattern {

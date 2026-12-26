@@ -81,6 +81,8 @@ fn does_something(statements: &[Statement]) -> bool {
 impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
     pub(super) fn returned(&mut self, statement: &'ast Return<'arena>) {
         let whole = range(statement);
+        // What ends the statement stays: it can be `?>`.
+        let edit = (whole.0, range(&statement.terminator).0);
         let value = statement.value;
         let nothing = value.is_none_or(is_null);
         let scope = self.scope();
@@ -97,10 +99,10 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
             })
         });
         if void || (!typed && !nothing) {
-            self.removed("ReturnRemoval", whole, whole);
+            self.removed("ReturnRemoval", whole, edit);
         } else {
             // Only if something is left for the function to do.
-            self.if_more_follows("ReturnRemoval", whole);
+            self.if_more_follows("ReturnRemoval", whole, edit);
         }
         let Some(value) = value else {
             return;
@@ -110,7 +112,12 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
         if array && let Expression::Variable(_) = written {
             let name = self.source_of(written);
             let text = [
-                b"count(", name, b") > 1 ? array_slice(", name, b", 0, 1, true) : ", name,
+                b"count(",
+                name,
+                b") > 1 ? array_slice(",
+                name,
+                b", 0, 1, true) : ",
+                name,
             ]
             .concat();
             self.instead("ArrayOneItem", at, &text, tight::CONDITIONAL);
@@ -144,17 +151,14 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
         }
         let nothing = match written {
             Expression::Call(Call::Function(_)) => "FunctionCall",
-            Expression::Instantiation(Instantiation { class, .. })
-                if matches!(
-                    class,
+            Expression::Instantiation(Instantiation {
+                class:
                     Expression::Identifier(_)
-                        | Expression::Self_(_)
-                        | Expression::Static(_)
-                        | Expression::Parent(_)
-                ) =>
-            {
-                "NewObject"
-            }
+                    | Expression::Self_(_)
+                    | Expression::Static(_)
+                    | Expression::Parent(_),
+                ..
+            }) => "NewObject",
             Expression::AnonymousClass(_) => "NewObject",
             _ => {
                 if variable_name(written) == Some(b"$this") {
@@ -296,7 +300,12 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
         let block = self.source_of(&finally.block);
         if clauses.is_empty() {
             let text = [self.source_of(&statement.block), b" ", block].concat();
-            let shown = [inside(self.source_of(&statement.block)), b" ", inside(block)].concat();
+            let shown = [
+                inside(self.source_of(&statement.block)),
+                b" ",
+                inside(block),
+            ]
+            .concat();
             self.found("UnwrapFinally", whole, Kind::Code(shown), whole, text);
         } else {
             self.removed("Finally_", range(finally), range(finally));
@@ -386,10 +395,10 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
         let Ok(above) = self.declared.above(&class.parents, &name) else {
             return;
         };
-        let start = method.modifiers.first().map_or_else(
-            || range(&method.function).0,
-            |modifier| range(modifier).0,
-        );
+        let start = method
+            .modifiers
+            .first()
+            .map_or_else(|| range(&method.function).0, |modifier| range(modifier).0);
         let whole = (start, range(&method.name).1);
         if let Some(protected) = written(|modifier| modifier.is_protected()) {
             let is_final = class.is_final || written(|modifier| modifier.is_final()).is_some();
@@ -431,12 +440,7 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
     }
 
     /// An expression that comes to one of its parts.
-    pub(super) fn only(
-        &mut self,
-        mutator: &'static str,
-        whole: (usize, usize),
-        part: &Expression,
-    ) {
+    pub(super) fn only(&mut self, mutator: &'static str, whole: (usize, usize), part: &Expression) {
         let part = unparenthesized(part);
         let text = self.source_of(part);
         self.instead(mutator, whole, text, tightness(part));

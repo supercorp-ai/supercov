@@ -441,9 +441,9 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
         .as_ref()
         .is_none_or(|run| crate::checkout_comparison(&root, run).stale);
     let valued = !stale
-        && latest.as_ref().is_some_and(|run| {
-            supercov_engine::strong_plan::run_recorded_mutant_values(&run.evidence_path)
-        });
+        && latest
+            .as_ref()
+            .is_some_and(|run| supercov_engine::strong_plan::plans_as_it_is(&run.evidence_path));
     // A shard's verdicts go into a run of its own. On an unchanged checkout
     // the latest run can be one restored from an earlier round, and every
     // job of this round would save into its own copy of it: copies of one
@@ -1078,7 +1078,7 @@ fn continued_run<'a>(
                 && run.metadata.command == command
                 && run.metadata.integrity.fingerprint == latest.metadata.integrity.fingerprint
         })
-        .filter(|run| supercov_engine::strong_plan::run_recorded_mutant_values(&run.evidence_path))
+        .filter(|run| supercov_engine::strong_plan::plans_as_it_is(&run.evidence_path))
         .collect::<Vec<_>>();
     runs.sort_by(|left, right| right.metadata.started_at.cmp(&left.metadata.started_at));
     if let Some(run) = runs

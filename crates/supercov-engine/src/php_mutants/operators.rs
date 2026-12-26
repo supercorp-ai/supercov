@@ -72,10 +72,7 @@ fn joined<'b, 'arena>(
 
 /// The operands of a chain of `&&` or of `||`, in the order they are written.
 /// `and` is which of the two, or none for both.
-fn chain<'b, 'arena>(
-    root: &'b Binary<'arena>,
-    and: Option<bool>,
-) -> Vec<&'b Expression<'arena>> {
+fn chain<'b, 'arena>(root: &'b Binary<'arena>, and: Option<bool>) -> Vec<&'b Expression<'arena>> {
     let mut found = Vec::new();
     let mut open = vec![root.rhs, root.lhs];
     while let Some(expression) = open.pop() {
@@ -194,7 +191,12 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
             }
             Op::GreaterThanOrEqual(_) => {
                 self.swap(binary, "GreaterThanOrEqualTo", ">", tight::COMPARISON);
-                negate(self, "GreaterThanOrEqualToNegotiation", "<", tight::COMPARISON);
+                negate(
+                    self,
+                    "GreaterThanOrEqualToNegotiation",
+                    "<",
+                    tight::COMPARISON,
+                );
             }
             Op::And(_) => self.and(binary),
             Op::Or(_) => self.or(binary),
@@ -552,9 +554,7 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
             Op::StringCast(..) | Op::BinaryCast(..) => self.cast(unary, "CastString", "string"),
             Op::BitwiseNot(_) => self.only("BitwiseNot", whole, operand),
             Op::Not(_) => {
-                let is_not = |expression: &Expression| {
-                    matches!(expression, Expression::UnaryPrefix(unary) if matches!(unary.operator, Op::Not(_)))
-                };
+                let is_not = |expression: &Expression| matches!(expression, Expression::UnaryPrefix(unary) if matches!(unary.operator, Op::Not(_)));
                 let inner = unparenthesized(operand);
                 let within = matches!(self.around.parent(), Some(Node::UnaryPrefix(unary)) if matches!(unary.operator, Op::Not(_)));
                 // Infection makes this one twice, by its rule for `!` as well.

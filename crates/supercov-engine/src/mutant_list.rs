@@ -153,6 +153,10 @@ pub fn language_of_path(path: &str) -> Option<&'static str> {
         "rb" => "ruby",
         "go" => "go",
         "java" | "kt" | "kts" | "scala" | "groovy" => "jvm",
+        // What Drupal and older code name their PHP files.
+        "php" | "phtml" | "inc" | "module" | "install" | "theme" | "profile" => {
+            crate::php_mutants::PHP
+        }
         _ => return None,
     })
 }
@@ -290,6 +294,7 @@ pub(crate) fn list_from_sources(
             RUST => list_rust_mutants(root, &files),
             crate::go_mutants::GO => crate::go_mutants::list_mutants(root, &files),
             crate::python_mutants::PYTHON => crate::python_mutants::list_mutants(root, &files),
+            crate::php_mutants::PHP => crate::php_mutants::list_mutants(root, &files),
             // `language_of_path` names no language but those above and Ruby.
             other => {
                 debug_assert_eq!(other, crate::ruby_mutants::RUBY);
@@ -935,6 +940,8 @@ mod tests {
             ("a.rb", Some("ruby")),
             ("a.go", Some("go")),
             ("A.java", Some("jvm")),
+            ("a.php", Some("php")),
+            ("a.module", Some("php")),
             ("a.txt", None),
             ("Makefile", None),
         ] {

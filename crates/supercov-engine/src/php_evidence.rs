@@ -38,6 +38,10 @@ const KINDS: &[(&str, &str)] = &[
     ("functional", "integration"),
 ];
 
+/// The names PHP's tests are recorded under. ParaTest runs PHPUnit's, and a
+/// project's Pest tests run in PHPUnit too.
+pub(crate) const RUNNERS: [&str; 2] = ["phpunit", "pest"];
+
 /// How PHP's runners attribute what they record. PHPUnit tells of each test
 /// it runs, and Pest and ParaTest run theirs with it.
 pub fn php_declaration() -> FrontendRunDeclaration {
@@ -61,7 +65,7 @@ pub fn php_declaration() -> FrontendRunDeclaration {
         frontend_version: "php-owned-v1".into(),
         language: "php".into(),
         structural_source: StructuralSource::OwnedProbes,
-        runners: vec![runner("phpunit"), runner("pest")],
+        runners: RUNNERS.map(runner).to_vec(),
         structural_limitations: Vec::new(),
     }
 }

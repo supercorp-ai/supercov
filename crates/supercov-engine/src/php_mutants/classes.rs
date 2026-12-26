@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use mago_syntax::ast::{
     BinaryOperator, ClassLikeMember, Expression, Extends, Identifier, Implements, Literal,
-    Modifier, Node, TraitUseAdaptation, TraitUseSpecification, UseItem, UseItems,
+    MaybeTypedUseItem, Modifier, Node, TraitUseAdaptation, TraitUseSpecification, UseItem,
+    UseItems,
 };
 
 use crate::php_instrumenter::parse;
@@ -69,7 +70,7 @@ impl Names {
                     let group = written(list.namespace.value()) + "\\";
                     list.items
                         .iter()
-                        .filter(|item| item.r#type.is_none())
+                        .filter(|MaybeTypedUseItem { r#type: kind, .. }| kind.is_none())
                         .for_each(|item| self.import(&group, &item.item));
                 }
                 // Functions and constants.
@@ -201,7 +202,8 @@ impl Read {
                     let has = |wanted: fn(&Modifier) -> bool| method.modifiers.iter().any(wanted);
                     // Only a constructor that has to be written is one that
                     // PHP compares another with.
-                    if !has(|modifier| modifier.is_private()) && (name != "__construct" || method.is_abstract())
+                    if !has(|modifier| modifier.is_private())
+                        && (name != "__construct" || method.is_abstract())
                     {
                         let visibility = if has(|modifier| modifier.is_protected()) {
                             Visibility::Protected
@@ -227,10 +229,8 @@ impl Read {
                                 } else {
                                     Visibility::Public
                                 };
-                                methods.insert(
-                                    written(alias.value).to_ascii_lowercase(),
-                                    visibility,
-                                );
+                                methods
+                                    .insert(written(alias.value).to_ascii_lowercase(), visibility);
                             }
                         }
                     }
@@ -244,8 +244,7 @@ impl Read {
             above,
             methods,
         };
-        self.declared
-            .push((names.own(&written(name.value)), class));
+        self.declared.push((names.own(&written(name.value)), class));
     }
 }
 
@@ -292,9 +291,7 @@ impl Classes {
     fn add(&mut self, read: Read) -> Vec<String> {
         // The first of a name is the one: PHP has no two.
         for (name, class) in read.declared {
-            self.known
-                .entry(name.to_ascii_lowercase())
-                .or_insert(class);
+            self.known.entry(name.to_ascii_lowercase()).or_insert(class);
         }
         read.named
     }
