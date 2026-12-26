@@ -8978,7 +8978,6 @@ fn rewritten_test_file(project: &Project, file: &str) -> String {
 
 /// The command's own run, without Supercov: the fixture is right before
 /// Supercov is asked to keep it so.
-#[cfg(unix)]
 fn passes_plainly(project: &Project, command: &[&str]) {
     let ran = std::process::Command::new(command[0])
         .args(&command[1..])
@@ -26846,6 +26845,165 @@ fn a_python_test_whose_process_ends_during_it_is_failed_and_credited() {
     contains_all(&dies, &["outcome failed", "line: pkg/w.py:2"]);
     let summary = project.supercov(&["runs", "latest"]).succeeds();
     contains_all(&summary, &["Passed      1", "Failed      1"]);
+}
+
+/// A test puts a stand-in for what its code calls, or takes it away, and
+/// that is still so as Supercov records what the test ran: the test gives it
+/// back in a cleanup. Each such test passes as it does without Supercov, is
+/// credited with what it ran, a module it is the first to import included,
+/// and is one a mutation pass can run. The code it tests calls the stand-in.
+#[test]
+fn a_python_test_s_stand_ins_are_not_what_supercov_calls() {
+    let project = Project::empty("python-stand-ins");
+    project.write(".gitignore", ".supercov\n__pycache__\n");
+    project.write("pkg/__init__.py", "");
+    project.write(
+        "pkg/w.py",
+        "def double(n):\n    return n * 2 if n else 0\n\n\ndef down(n):\n    while n > 0:\n        n -= 1\n    return n\n\n\ndef first(path):\n    return open(path)[0]\n\n\ndef sent(n):\n    return n + 1 if n > 2 and n < 9 else 0\n",
+    );
+    project.write("tests/__init__.py", "");
+    project.write(
+        "tests/test_w.py",
+        r#"import builtins
+import importlib
+import marshal
+import os
+import pickle
+import subprocess
+import sys
+import time
+import unittest
+
+from pkg.w import double, down, first, sent
+
+# What cloudpickle, and so joblib, Ray and Dask, do with a function that
+# another process cannot import: its code goes, with the globals that names.
+RECEIVER = """import marshal, pickle, sys, types
+code, space = pickle.load(sys.stdin.buffer)
+print(types.FunctionType(marshal.loads(code), space)(3))
+"""
+
+
+class W(unittest.TestCase):
+    def test_a_function_sent_to_another_process(self):
+        names = [name for name in sent.__code__.co_names if name in sent.__globals__]
+        space = {name: sent.__globals__[name] for name in names}
+        message = pickle.dumps((marshal.dumps(sent.__code__), space))
+        ran = subprocess.run([sys.executable, "-c", RECEIVER], input=message, capture_output=True)
+        self.assertEqual((ran.stdout.split(), ran.stderr), ([b"4"], b""))
+
+    def without(self, *functions):
+        for module, name in functions:
+            if hasattr(module, name):
+                self.addCleanup(setattr, module, name, getattr(module, name))
+                setattr(module, name, None)
+
+    def test_an_endless_loop(self):
+        self.without((builtins, "open"), (os, "write"), (time, "monotonic"))
+        self.assertEqual(down(2), 0)
+
+    def test_a_file_of_its_own(self):
+        self.addCleanup(setattr, builtins, "open", open)
+        builtins.open = lambda path: [path, "read"]
+        self.assertEqual(first("a"), "a")
+
+
+def lacking(module, name, late):
+    def test(self):
+        self.without((module, name))
+        self.assertEqual(double(2), 4)
+        self.assertEqual(importlib.import_module(f"pkg.{late}").half(4), 2)
+    return test
+
+
+for module, names in [
+    (builtins, ["open", "sorted"]),
+    (os, ["close", "fstat", "ftruncate", "getpid", "open", "pwrite", "write"]),
+    (sys, ["_getframe", "getrefcount"]),
+    (time, ["monotonic", "time", "time_ns"]),
+]:
+    for name in names:
+        late = f"late_{module.__name__}_{name}"
+        setattr(W, f"test_without_{module.__name__}_{name}", lacking(module, name, late))
+"#,
+    );
+    let gone = [
+        "builtins_open",
+        "builtins_sorted",
+        "os_close",
+        "os_fstat",
+        "os_ftruncate",
+        "os_getpid",
+        "os_open",
+        "os_pwrite",
+        "os_write",
+        "sys__getframe",
+        "sys_getrefcount",
+        "time_monotonic",
+        "time_time",
+        "time_time_ns",
+    ];
+    for name in gone {
+        project.write(
+            &format!("pkg/late_{name}.py"),
+            "def half(n):\n    return n // 2 if n else 0\n",
+        );
+    }
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let command = [
+        "python3", "-m", "unittest", "discover", "-s", "tests", "-t", ".",
+    ];
+    passes_plainly(&project, &command);
+    let measured = [&["--"][..], &command].concat();
+    project.supercov(&measured).succeeds();
+    for name in gone {
+        let test = project
+            .supercov(&[
+                "runs",
+                "latest",
+                "test",
+                &format!("tests.test_w.W.test_without_{name}"),
+            ])
+            .succeeds();
+        contains_all(
+            &test,
+            &[
+                "outcome passed",
+                "line: pkg/w.py:2",
+                &format!("line: pkg/late_{name}.py:2"),
+            ],
+        );
+    }
+    // What the function ran where it was sent is this test's: that process
+    // records too, and what the function came with is its own.
+    let sent = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "test",
+            "tests.test_w.W.test_a_function_sent_to_another_process",
+        ])
+        .succeeds();
+    contains_all(&sent, &["outcome passed", "line: pkg/w.py:16"]);
+    #[cfg(unix)]
+    {
+        let reply = project
+            .supercov(&[&["mutants", "--file", "pkg/w.py", "--json"][..], &measured].concat())
+            .json();
+        assert_eq!(reply["summary"]["error"], 0, "{reply}");
+        let statuses = strong_statuses(&project);
+        for (id, status) in [
+            ("pkg/w.py:2:12-2:17:ArithmeticOperator:/", "killed"),
+            ("pkg/w.py:7:9-7:15:AssignmentOperator:+=", "timeout"),
+        ] {
+            assert_eq!(
+                statuses.get(id).map(String::as_str),
+                Some(status),
+                "{id}: {statuses:?}"
+            );
+        }
+    }
 }
 
 /// The same of a Ruby test: its process ends during it, after a test that

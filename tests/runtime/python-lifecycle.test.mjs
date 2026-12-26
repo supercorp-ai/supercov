@@ -316,17 +316,17 @@ test("positioned transport retries short writes and commits only a complete fram
 import struct, zlib
 runtime.output.close()
 runtime.output = rt._FileOutput(runtime.output_descriptor)
-original = os.pwrite
+original = rt.os.pwrite
 writes = []
 def short_write(fd, data, offset):
     written = original(fd, data[:7], offset)
     writes.append((offset, written))
     return written
-os.pwrite = short_write
+rt.os.pwrite = short_write
 start = runtime.output_cursor
 payload = b'{"t":"probe","value":"more than seven bytes"}'
 runtime._write_payload(payload)
-os.pwrite = original
+rt.os.pwrite = original
 with open(runtime.output_path, "rb") as stream:
     stream.seek(start); data = stream.read(runtime.output_cursor - start)
 length, checksum = struct.unpack_from("<II", data, 4)
@@ -347,20 +347,20 @@ runtime.output.close()
 runtime.output = rt._FileOutput(runtime.output_descriptor)
 start = runtime.output_cursor
 with open(runtime.output_path, "rb") as stream: prefix = stream.read(start)
-original = os.pwrite
+original = rt.os.pwrite
 calls = 0
 def stalled_write(fd, data, offset):
     global calls
     calls += 1
     return original(fd, data[:7], offset) if calls == 1 else 0
-os.pwrite = stalled_write
+rt.os.pwrite = stalled_write
 failed = False
 try:
     runtime._write_payload(b'{"t":"probe","value":"interrupted"}')
 except OSError:
     failed = True
 finally:
-    os.pwrite = original
+    rt.os.pwrite = original
 with open(runtime.output_path, "rb") as stream: data = stream.read()
 print(json.dumps({"failed": failed, "committed": data[start], "prefix": data[:start] == prefix,
                   "cursor": runtime.output_cursor == start}))

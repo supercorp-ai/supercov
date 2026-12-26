@@ -1,0 +1,1 @@
+- Python: a test that puts a stand-in for `sys._getframe`, `os.getpid`, `time.time`, `builtins.open` or another function Supercov calls passes as it does without Supercov, and is measured.

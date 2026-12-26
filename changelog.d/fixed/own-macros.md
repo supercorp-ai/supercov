@@ -1,0 +1,1 @@
+- Rust: a macro of the project's own that has the name of a standard one, such as url's `assert!`, is called as it was written. A message was added to its arguments, and the crate failed to build with "no rules expected `,`".
