@@ -9,7 +9,7 @@
 //! does not add up is not used.
 use crate::{
     fault_fs::{self as fs, OpenOptions},
-    js_instrumenter::CandidateLimitation,
+    js_instrumenter::{CandidateLimitation, INLINE_MAP},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -71,6 +71,8 @@ struct Entry {
     written: Option<Duration>,
     offset: usize,
     lengths: [usize; PARTS],
+    /// How much of the copy is its code: its map follows that.
+    code: usize,
     checksum: u32,
 }
 
@@ -112,6 +114,8 @@ impl Making {
     /// What was made of it for `asked`.
     pub(crate) fn made(self, asked: Asked) -> Made {
         let bytes = self.parts.concat();
+        let copy = &self.parts[Part::Code as usize];
+        let map = memchr::memmem::rfind(copy, INLINE_MAP.as_bytes());
         Made {
             entry: Entry {
                 asked,
@@ -119,6 +123,7 @@ impl Making {
                 limitations: self.limitations,
                 written: None,
                 offset: 0,
+                code: map.unwrap_or(copy.len()),
                 lengths: self.parts.map(|part| part.len()),
                 checksum: crc32fast::hash(&bytes),
             },
@@ -151,6 +156,12 @@ impl Made {
     /// Whether the copy gets another text than its author wrote.
     pub(crate) fn is_rewritten(&self) -> bool {
         self.entry.lengths[Part::Code as usize] > 0
+    }
+
+    /// How many bytes of the copy are its code, and how many it has with the
+    /// map after that.
+    pub(crate) fn sizes(&self) -> [usize; 2] {
+        [self.entry.code, self.entry.lengths[Part::Code as usize]]
     }
 
     pub(crate) fn is_measured(&self) -> bool {
@@ -331,6 +342,7 @@ mod tests {
             let source = found("src/a.js", "export const a = 1;\n", SOURCE).unwrap();
             assert_eq!(source.part(Part::Authored), b"export const a = 1;\n");
             assert_eq!(source.part(Part::Code), b"probed(export const a = 1;\n)");
+            assert_eq!(source.sizes(), [28, 28]);
             assert_eq!(source.part(Part::Layout), b"");
             assert_eq!(source.part(Part::Points), br#"{"id":"p"}"#);
             assert_eq!(source.part(Part::Probes), br#""key":{}"#);
@@ -393,7 +405,7 @@ mod tests {
         // An index that is whole, of bodies that are not there, or no index.
         for (index, reads) in [
             (
-                r#"{"key":"with","files":{"a":{"asked":{"measured":true,"elides":false,"bundled":false,"switched":false},"assertions":0,"offset":9,"lengths":[1,0,0,0,0,0,0,0,18446744073709551615],"checksum":0}}}"#,
+                r#"{"key":"with","files":{"a":{"asked":{"measured":true,"elides":false,"bundled":false,"switched":false},"assertions":0,"offset":9,"lengths":[1,0,0,0,0,0,0,0,18446744073709551615],"code":0,"checksum":0}}}"#,
                 true,
             ),
             ("[]", false),

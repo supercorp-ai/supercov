@@ -703,6 +703,7 @@ function superviseLaunch(childProcess, method, original, args) {
 }
 
 module.exports = {
+    __proto__: null,
     discoverWorkspaceMapping,
     guestCoverageEnvironment,
     patchBuilder,

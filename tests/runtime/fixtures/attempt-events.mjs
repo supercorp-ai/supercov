@@ -3,8 +3,8 @@ import { logRecords } from '../../../scripts/speed/log-records.mjs';
 
 // The records of a finished attempt, from the log the runtime hands to the
 // test's own evidence record (flushBufferedServerEvidence), or from that
-// record.
-export function attemptEvents({ scope, log }) {
+// record, which says whose they are.
+export function attemptEvents({ log }, scope) {
   return [...logRecords(log)].map((record) => ({ ...record, scope }));
 }
 

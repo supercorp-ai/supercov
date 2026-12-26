@@ -2321,6 +2321,9 @@ impl Prologue {
     }
 }
 
+/// What is between the code of a copy and the map at its end.
+pub(crate) const INLINE_MAP: &str = "\n//# sourceMappingURL=data:application/json;base64,";
+
 /// How the statement [`runtime_loader`] writes starts.
 pub(crate) const RUNTIME_LOADER_START: &str = "if (!globalThis.__SUPERCOV_DIRECT_RUNTIME__) try {";
 
@@ -2585,7 +2588,7 @@ pub fn instrument_node_assertion_phases_with_runtime_imports(
         code.push_str(&format!("\n{statement}\n"));
     }
     let map = map.to_json_string();
-    code.push_str("\n//# sourceMappingURL=data:application/json;base64,");
+    code.push_str(INLINE_MAP);
     BASE64_STANDARD.encode_string(map, &mut code);
     code.push('\n');
     Ok(NodeAssertionInstrumentation {
@@ -7406,10 +7409,9 @@ fn insert_runtime_bindings<'a>(
 /// a comparison, not a call (six, before the two were bound: each read them
 /// through the file, in every probe of every render of a page): in
 /// minimatch's backtracking matcher the call per statement was most of a
-/// tenfold slowdown, and its guard test failed. It checked `clock.fast` first,
-/// a load and a branch in every probe; the runtime instead keeps the epoch
-/// NaN, which nothing equals, wherever the clock is not fast (no async hook
-/// keeps it current), so the call decides there, as before.
+/// tenfold slowdown, and its guard test failed. It checks nothing else: where
+/// the runtime does not know whose the running code is (runtime.mjs, "The
+/// clock"), the epoch is NaN, which nothing equals, and the call decides.
 fn probe_v2_hit<'a>(
     ast: AstBuilder<'a>,
     hit: &str,
@@ -21008,9 +21010,10 @@ export function shapes(n: number): unknown {
 
     /// A returned equality over a property TypeScript narrows its object by
     /// stays as written, through `!` and a private field too; one over a
-    /// literal key of a call's result is only a value, and is recorded. A
-    /// block of one statement returns nothing. An argument is recorded the
-    /// same way: an assertion's argument over a name narrows.
+    /// literal key of a call's result is only a value, and is recorded, and so
+    /// is the `typeof` of one. A block of one statement returns nothing. An
+    /// argument is recorded the same way: an assertion's argument over a name
+    /// narrows.
     #[test]
     fn a_returned_equality_is_recorded_only_where_no_operand_narrows() {
         MUTANTS_FOR_TEST.with(|flag| flag.set(Some(true)));
@@ -21036,6 +21039,12 @@ export function shapes(n: number): unknown {
             "  new Set([0]).add(Number(g() !== 2));\n",
             "  f(x !== null);\n",
             "}\n",
+            "export function numeric(g: () => unknown, x: unknown) {\n",
+            "  return [typeof g() === 'number', () => typeof x === 'number'];\n",
+            "}\n",
+            "export function gives(g: () => unknown) {\n",
+            "  return typeof g() === 'number';\n",
+            "}\n",
         );
         let code = instrument_candidate(source, "src/sites.ts").unwrap().code;
         MUTANTS_FOR_TEST.with(|flag| flag.set(None));
@@ -21043,6 +21052,7 @@ export function shapes(n: number): unknown {
             "\"src/sites.ts:11:10\"",
             "\"src/sites.ts:18:5\"",
             "\"src/sites.ts:19:27\"",
+            "\"src/sites.ts:26:10\"",
         ] {
             assert!(code.contains(recorded), "{recorded}:\n{code}");
         }
@@ -21051,6 +21061,7 @@ export function shapes(n: number): unknown {
             "\"src/sites.ts:8:10\"",
             "\"src/sites.ts:14:9\"",
             "\"src/sites.ts:20:5\"",
+            "\"src/sites.ts:23:42\"",
         ] {
             assert!(!code.contains(untouched), "{untouched}:\n{code}");
         }

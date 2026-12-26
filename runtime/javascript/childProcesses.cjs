@@ -44,7 +44,7 @@ if (!globalThis[PATCHED]) {
     globalThis[PATCHED] = true;
     if (testRunner) {
         superviseSpawn(builtin("node:child_process"));
-        own?.keepAtExit();
+        own?.keepAtExit?.();
     }
     else
         onBuiltin("child_process", superviseSpawn);

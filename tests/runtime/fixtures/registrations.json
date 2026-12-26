@@ -1,0 +1,8 @@
+[
+  {"id": "node:test:4682c99ff5cc545866dc1547", "record": {"registration": {"line": 3, "column": 1}, "test": "adds > one", "testFile": "tests/a.test.js", "provenance": {"runner": "node:test", "kind": "unit", "source": "runner-default"}}},
+  {"id": "node:test:c535eed601f5c7363b255758", "record": {"registration": {}, "test": "(top level)", "provenance": {"runner": "node:test", "kind": "unit", "source": "runner-default"}}},
+  {"id": "node:test:597b3319d7040a10a6525253", "record": {"registration": {"line": 3, "column": 1, "ordinal": 2}, "test": "adds > one", "testFile": "tests/a.test.js", "provenance": {"runner": "node:test", "kind": "unit", "source": "runner-default"}}},
+  {"id": "node:test:8cc2b72d1eab5858a091818b", "record": {"registration": {"line": 3, "column": 1, "parent": "node:test:0123"}, "test": "adds > one", "testFile": "tests/a.test.js", "provenance": {"runner": "node:test", "kind": "unit", "source": "runner-default"}}},
+  {"id": "node:test:c0f70e0df86863223ab06529", "record": {"registration": {"line": 3, "column": 9}, "test": "[before] \"set\nup\" \u007f\u0001\u2028\u00e9", "testFile": "tests/a.test.js", "role": "setup", "provenance": {"runner": "node:test", "kind": "unit", "source": "runner-default"}}},
+  {"id": "node:test:ae2f4488bc4e3770b1b66d67", "record": {"registration": {"line": 3, "column": 1, "parent": "node:test:0123", "ordinal": 1}, "test": "adds > one", "testFile": "tests/a.test.js", "role": "setup", "provenance": {"runner": "node:test", "kind": "unit", "source": "runner-default"}}}
+]

@@ -100,12 +100,12 @@ with tempfile.TemporaryDirectory() as temporary:
     _, recovered = probes.load_plan(str(path), 1)
     assert recovered.layout() == changed.layout()
     for cache in root.glob('plan.json.*'): cache.unlink()
-    original_mkstemp = tempfile.mkstemp
-    def unwritable(*args, **kwargs): raise PermissionError('read-only cache')
-    tempfile.mkstemp = unwritable
+    original_temporary = probes._temporary
+    def unwritable(path): raise PermissionError('read-only cache')
+    probes._temporary = unwritable
     _, uncached = probes.load_plan(str(path), 1)
     assert uncached.layout() == changed.layout()
-    tempfile.mkstemp = original_mkstemp
+    probes._temporary = original_temporary
     code = 'import sys;sys.path.insert(0,sys.argv[1]);import supercov_probes as p;print(p.load_plan(sys.argv[2],1)[1].digest)'
     children = [subprocess.Popen([sys.executable, '-c', code, sys.argv[1], str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(4)]
     for process in children:
@@ -372,6 +372,58 @@ for choose in (compound.choose, single.choose):
 '''
     child(code, root, plain)
     child(code, root, env)
+`));
+
+// cloudpickle sends a function that another process cannot import as its code
+// and the globals that names: attrs' own tests sent a closure of a measured
+// module, and found a ContextVar among them.
+test('a probe is pickled as the one of the process that loads it, or as its sink', { skip }, () => run(fixture + `
+with tempfile.TemporaryDirectory() as temporary:
+    root = pathlib.Path(temporary)
+    (root / 'm.py').write_text(source)
+    plan = root / 'plan.json'
+    plan.write_text(json.dumps({'version': 1, 'root': str(root), 'files': {'m.py': file_plan('m')}}))
+    plain = {k:v for k,v in os.environ.items() if not k.startswith('SUPERCOV_') and k != 'PYTHONPATH'}
+    env = dict(plain, PYTHONPATH=sys.argv[1], SUPERCOV_PYTHON_PLAN=str(plan), SUPERCOV_RUN_ID='pickled', SUPERCOV_PYTHON_EVIDENCE_DIR=str(root / 'evidence'))
+    child('''import contextvars, marshal, pathlib, pickle, types
+import m, supercov_probes
+named = {name: getattr(supercov_probes, name) for name in supercov_probes.PROBE_NAMES}
+for name, probe in named.items():
+    again = pickle.loads(pickle.dumps(probe))
+    assert again == probe, name
+    if isinstance(probe, types.MethodType):
+        # As cloudpickle has a method: the function and what it is bound to.
+        assert types.MethodType(probe.__func__, pickle.loads(pickle.dumps(probe.__self__))) == probe
+other = contextvars.ContextVar('other')
+for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1):
+    assert pickle.loads(pickle.dumps(named['hits_get'], protocol)) == named['hits_get']
+    try: pickle.dumps(other, protocol)
+    except TypeError as error: refused = str(error)
+    else: raise AssertionError('a ContextVar was pickled')
+assert 'ContextVar' in refused, refused
+space = {name: m.__dict__[name] for name in m.choose.__code__.co_names if name in m.__dict__}
+assert len(space) > 1, space
+pathlib.Path('sent').write_bytes(pickle.dumps((marshal.dumps(m.choose.__code__), space, named)))
+''', root, env)
+    # Without Supercov each probe is a sink that keeps the program's own value.
+    child('''import marshal, pathlib, pickle, sys, types
+code, space, named = pickle.loads(pathlib.Path('sent').read_bytes())
+choose = types.FunctionType(marshal.loads(code), space)
+assert [choose(a, b) for a, b in [(0, 1), (1, 0), (1, 1)]] == ['no', 'no', 'yes']
+named['hits_get']()[3] = 1
+assert named['condition_probe'](0, 0, 'x', True) is True
+assert named['condition_value_probe'](0, 0, 'x', True) == 'x'
+assert named['mutant_arith'](0, 'add', None, 2, 3) == 5
+assert list(named['iter_probe'](0, 1, [1, 2])) == [1, 2]
+assert not [name for name in sys.modules if name.startswith('supercov')]
+''', root, plain)
+    # And in a process that measures, that process's own.
+    child('''import marshal, pathlib, pickle, types
+import supercov_probes
+code, space, named = pickle.loads(pathlib.Path('sent').read_bytes())
+assert all(probe == getattr(supercov_probes, name) for name, probe in named.items())
+assert types.FunctionType(marshal.loads(code), space)(1, 1) == 'yes'
+''', root, env)
 `));
 
 test('a value decision returns its operand in every planned file, not only the first', { skip }, () => run(fixture + `

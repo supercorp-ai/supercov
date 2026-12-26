@@ -1358,17 +1358,23 @@ pub fn coverage_test_query(
         .collect::<Vec<_>>();
     let selected = selected_test_ids(&summaries, options.kind, options.runner)?;
     let selector = options.selector.to_lowercase();
-    let matches = tests
+    let mut matches = tests
         .into_iter()
         .filter(|test| {
             selected
                 .as_ref()
                 .is_none_or(|ids| ids.contains(&test.summary.id))
         })
-        .filter(|test| {
-            test.summary.id == selector || test.summary.name.to_lowercase().contains(&selector)
-        })
         .collect::<Vec<_>>();
+    // An id names one test, also where the names of others hold it.
+    if matches
+        .iter()
+        .any(|test| test.summary.id == options.selector)
+    {
+        matches.retain(|test| test.summary.id == options.selector);
+    } else {
+        matches.retain(|test| test.summary.name.to_lowercase().contains(&selector));
+    }
     if matches.is_empty() {
         // A test the run has that this view leaves out is not missing.
         let narrowed = options.view != CoverageViewId::All
@@ -1376,7 +1382,8 @@ pub fn coverage_test_query(
             || options.runner.is_some();
         let in_run = narrowed
             && index.test_details(CoverageViewId::All)?.iter().any(|test| {
-                test.summary.id == selector || test.summary.name.to_lowercase().contains(&selector)
+                test.summary.id == options.selector
+                    || test.summary.name.to_lowercase().contains(&selector)
             });
         return Err(if in_run {
             QueryError::TestNotInView(options.selector.into())

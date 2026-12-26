@@ -1052,7 +1052,11 @@ impl CheckedTestResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    rename_all = "camelCase",
+    deny_unknown_fields,
+    try_from = "TestResultWire<S, B>"
+)]
 #[cfg_attr(
     test,
     schemars(
@@ -1077,11 +1081,9 @@ pub struct TestResultRecord<S, B = RuntimeSnapshot, V = Vec<ServerRecord>> {
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_status: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub flaky: bool,
-    #[serde(default)]
     pub provenance: TestProvenance,
-    #[serde(default = "default_test_role")]
     pub role: String,
     /// How exactly this test's coverage could be credited to it.
     ///
@@ -1095,28 +1097,134 @@ pub struct TestResultRecord<S, B = RuntimeSnapshot, V = Vec<ServerRecord>> {
     /// nothing and a test whose reach cannot be narrowed both have an empty
     /// hit set, and reporting the second as the first is a wrong number
     /// wearing the shape of a right one.
-    #[serde(default = "default_attribution")]
     pub attribution: String,
-    #[serde(default)]
     pub phases: Vec<CoveragePhase>,
-    #[serde(default)]
     pub runtime: Vec<S>,
-    #[serde(default)]
     pub browser: Vec<B>,
-    #[serde(default, deserialize_with = "server_work")]
     #[cfg_attr(test, schemars(schema_with = "inline_server_schema"))]
     pub server: V,
     /// When the attempt ran, on the runner's clock: its first and last
     /// moment, in milliseconds since the epoch. Server work that names no
     /// test is judged by it; a frontend that runs each test in a process of
     /// its own has no need of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<[i64; 2]>,
     /// How long the test took, in milliseconds, as its runner measured it:
     /// the strong pass orders a mutant's tests by it and sets their time
     /// limits from it. Nothing else reads it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+}
+
+/// [`TestResultRecord`] as evidence holds it. A test's process can leave its
+/// id to be worked out of what names it, and leaves out what it recorded
+/// itself is of: the test the record is of.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(bound(deserialize = "S: Deserialize<'de>, B: Deserialize<'de>"))]
+#[cfg_attr(
+    test,
+    schemars(bound = "S: schemars::JsonSchema, B: schemars::JsonSchema")
+)]
+struct TestResultWire<S, B> {
+    test_id: Option<String>,
+    registration: Option<crate::registration::Registration>,
+    scope: Option<OwnScope>,
+    test: String,
+    test_file: Option<String>,
+    title: Option<String>,
+    retry: Option<usize>,
+    status: Option<String>,
+    expected_status: Option<String>,
+    #[serde(default)]
+    flaky: bool,
+    #[serde(default)]
+    provenance: TestProvenance,
+    #[serde(default = "default_test_role")]
+    role: String,
+    #[serde(default = "default_attribution")]
+    attribution: String,
+    #[serde(default)]
+    phases: Vec<CoveragePhase>,
+    #[serde(default)]
+    runtime: Vec<S>,
+    #[serde(default)]
+    browser: Vec<B>,
+    #[serde(default, deserialize_with = "server_work")]
+    #[cfg_attr(test, schemars(schema_with = "inline_server_schema"))]
+    server: InlineWork,
+    span: Option<[i64; 2]>,
+    duration_ms: Option<u64>,
+}
+
+/// The scope a test's own record has.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OwnScope {
+    version: usize,
+    run_id: String,
+    worker_id: String,
+    test_id: Option<String>,
+    test_key: String,
+    retry: usize,
+    attempt_id: String,
+}
+
+impl<S, B, V: ServerWork> TryFrom<TestResultWire<S, B>> for TestResultRecord<S, B, V> {
+    type Error = &'static str;
+
+    fn try_from(record: TestResultWire<S, B>) -> Result<Self, Self::Error> {
+        let test_id = record.test_id.or_else(|| {
+            let (runner, file) = (&record.provenance.runner, record.test_file.as_deref());
+            let named = record.registration?;
+            Some(named.test_id(runner, file, &record.test, &record.role))
+        });
+        let scope = record
+            .scope
+            .map(|own| {
+                let test_id = own.test_id.or_else(|| test_id.clone());
+                Ok::<_, Self::Error>(ExecutionScope {
+                    version: own.version,
+                    run_id: own.run_id,
+                    worker_id: own.worker_id,
+                    test_id: test_id.ok_or("a scope of a test with no id")?,
+                    test_key: own.test_key,
+                    retry: own.retry,
+                    attempt_id: own.attempt_id,
+                })
+            })
+            .transpose()?;
+        let server = match record.server {
+            InlineWork::Attempt(attempt) => {
+                let named = attempt.scope.as_ref().or(scope.as_ref());
+                named.ok_or("what a test recorded, with no scope")?;
+                V::of_attempt(*attempt, &scope)?
+            }
+            InlineWork::Records(records) => V::of_records(records),
+        };
+        Ok(Self {
+            test_id,
+            scope,
+            test: record.test,
+            test_file: record.test_file,
+            title: record.title,
+            retry: record.retry,
+            status: record.status,
+            expected_status: record.expected_status,
+            flaky: record.flaky,
+            provenance: record.provenance,
+            role: record.role,
+            attribution: record.attribution,
+            phases: record.phases,
+            runtime: record.runtime,
+            browser: record.browser,
+            server,
+            span: record.span,
+            duration_ms: record.duration_ms,
+        })
+    }
 }
 
 // What counts as a large result here. A small one can share probes with
@@ -1125,12 +1233,12 @@ pub struct TestResultRecord<S, B = RuntimeSnapshot, V = Vec<ServerRecord>> {
 const SERVER_BLOCK_SIZE: usize = 16_384;
 
 /// What a finished test recorded in its own process, in its result: a log.
-/// Releases up to 5.2.13 wrote it as blocks.
+/// Releases up to 5.2.13 wrote it as blocks, and the test's scope with it.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InlineAttempt {
-    scope: ExecutionScope,
+    scope: Option<ExecutionScope>,
     #[serde(default)]
     log: ProbeLog,
     #[serde(default)]
@@ -1452,8 +1560,9 @@ impl ProbeLog {
 }
 
 impl InlineAttempt {
-    fn into_records(self) -> Result<Vec<ServerRecord>, &'static str> {
-        let scope = Some(std::sync::Arc::new(self.scope));
+    /// `of` is the scope its result has.
+    fn into_records(self, of: &Option<ExecutionScope>) -> Result<Vec<ServerRecord>, &'static str> {
+        let scope = self.scope.or_else(|| of.clone()).map(std::sync::Arc::new);
         let mut records = Vec::with_capacity(
             1 + self.log.ids.len()
                 + self
@@ -1543,15 +1652,34 @@ fn inline_server_schema(generator: &mut schemars::SchemaGenerator) -> schemars::
     }
 }
 
-/// What a reader of results makes of what a test's process recorded.
-pub(crate) trait ServerWork: Default {
-    fn of_attempt(attempt: InlineAttempt) -> Result<Self, &'static str>;
+/// What a test's process recorded, as its result has it.
+enum InlineWork {
+    Attempt(Box<InlineAttempt>),
+    Records(Vec<ServerRecord>),
+}
+
+impl Default for InlineWork {
+    fn default() -> Self {
+        Self::Records(Vec::new())
+    }
+}
+
+/// What a reader of results makes of what a test's process recorded, in the
+/// scope `of`.
+pub(crate) trait ServerWork: Sized {
+    fn of_attempt(
+        attempt: InlineAttempt,
+        of: &Option<ExecutionScope>,
+    ) -> Result<Self, &'static str>;
     fn of_records(records: Vec<ServerRecord>) -> Self;
 }
 
 impl ServerWork for Vec<ServerRecord> {
-    fn of_attempt(attempt: InlineAttempt) -> Result<Self, &'static str> {
-        attempt.into_records()
+    fn of_attempt(
+        attempt: InlineAttempt,
+        of: &Option<ExecutionScope>,
+    ) -> Result<Self, &'static str> {
+        attempt.into_records(of)
     }
     fn of_records(records: Self) -> Self {
         records
@@ -1559,11 +1687,14 @@ impl ServerWork for Vec<ServerRecord> {
 }
 
 impl ServerWork for Checked {
-    fn of_attempt(attempt: InlineAttempt) -> Result<Self, &'static str> {
+    fn of_attempt(
+        attempt: InlineAttempt,
+        of: &Option<ExecutionScope>,
+    ) -> Result<Self, &'static str> {
         if attempt.blocks.is_empty() {
             attempt.log.check()?;
         } else {
-            attempt.into_records()?;
+            attempt.into_records(of)?;
         }
         Ok(Self { observed: true })
     }
@@ -1577,20 +1708,16 @@ impl ServerWork for Checked {
 /// A test can repeat its entire scope on every hit. Share equal scopes
 /// as the records arrive. Replacing them after the whole test is parsed
 /// leaves the tiny, long-lived hit ids between millions of freed strings.
-fn server_work<'de, V: ServerWork, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<V, D::Error> {
-    struct Records<V>(std::marker::PhantomData<V>);
-    impl<'de, V: ServerWork> serde::de::Visitor<'de> for Records<V> {
-        type Value = V;
+fn server_work<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<InlineWork, D::Error> {
+    struct Work;
+    impl<'de> serde::de::Visitor<'de> for Work {
+        type Value = InlineWork;
         fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
             out.write_str("an array of server records or a local attempt")
         }
         fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-            V::of_attempt(InlineAttempt::deserialize(
-                serde::de::value::MapAccessDeserializer::new(map),
-            )?)
-            .map_err(serde::de::Error::custom)
+            let map = serde::de::value::MapAccessDeserializer::new(map);
+            Deserialize::deserialize(map).map(InlineWork::Attempt)
         }
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
             self,
@@ -1642,10 +1769,10 @@ fn server_work<'de, V: ServerWork, D: serde::Deserializer<'de>>(
                 records.push(record);
             }
             records.shrink_to_fit();
-            Ok(V::of_records(records))
+            Ok(InlineWork::Records(records))
         }
     }
-    deserializer.deserialize_any(Records(std::marker::PhantomData))
+    deserializer.deserialize_any(Work)
 }
 
 fn default_test_role() -> String {
@@ -6752,6 +6879,47 @@ mod tests {
             read.as_ref().map(known).map_err(String::clone),
         );
         read
+    }
+
+    /// A test's process leaves its id to be worked out of what names it, and
+    /// says once whose its record is.
+    #[test]
+    fn a_test_s_own_record_reads_as_one_with_its_id_and_scopes_written_out() {
+        use serde_json::json;
+        let id = "node:test:17f8744adf50ed407fe28617";
+        let scope = json!({"version": 1, "runId": "run", "workerId": "node:test-1", "testId": id,
+            "testKey": "key", "retry": 0, "attemptId": "key-0-token"});
+        let log = json!({"modules": [], "probes": [{"type": "hit", "id": "src/a.js:3:1"}],
+            "contexts": [{}], "marks": [[0, 0, 5]], "ids": [3]});
+        let mut written = serde_json::to_value(raw("a", 0, "passed", &[])).unwrap();
+        written["testId"] = json!(id);
+        written["testFile"] = json!("tests/a.test.js");
+        written["provenance"]["runner"] = json!("node:test");
+        written["scope"] = scope.clone();
+        written["server"] = json!({"scope": scope, "log": log});
+        let mut own = written.clone();
+        let without = |from: &mut serde_json::Value, field: &str| {
+            assert!(from.as_object_mut().unwrap().remove(field).is_some());
+        };
+        without(&mut own, "testId");
+        without(&mut own["scope"], "testId");
+        without(&mut own["server"], "scope");
+        own["registration"] = json!({"line": 3, "column": 1});
+        let read = read_result(&own).unwrap();
+        assert_eq!(read, read_result(&written).unwrap());
+        assert_eq!(read.test_id.as_deref(), Some(id));
+        assert_eq!(read.server.len(), 2);
+        assert!(
+            read.server
+                .iter()
+                .all(|record| { record.context.scope.as_deref() == read.scope.as_ref() })
+        );
+        without(&mut own, "registration");
+        let nameless = read_result(&own).unwrap_err();
+        assert!(
+            nameless.starts_with("a scope of a test with no id"),
+            "{nameless}"
+        );
     }
 
     #[test]

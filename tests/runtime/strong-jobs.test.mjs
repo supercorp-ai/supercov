@@ -8,6 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { delimiter } from "node:path";
 import { WASM_OUT, avaArguments, buildOnce, commandFor, drive, nodeTestWords, shellQuoted, shellWords, jestArguments, mochaArguments, outcomes, packageIsCommonJs, slots, vitestArguments, windowsCommand, withoutNpx } from "../../runtime/javascript/strongJobs.mjs";
+import { recordedTestId } from "../../runtime/javascript/runnerEvidence.cjs";
 
 const runner = resolve(import.meta.dirname, "fixtures/strong-jobs-runner.mjs");
 
@@ -499,12 +500,14 @@ test("a test's outcome is its last attempt's that says one", () => {
             { testId: "late", status: "failed", retry: 0 },
             { testId: "evidence-only", status: "unknown" },
             { testId: "setup", status: "failed", role: "setup" },
+            { registration: { line: 1 }, test: "node", testFile: "a.test.js", provenance: { runner: "node:test" }, status: "passed" },
             { noId: true },
         ].map((record) => JSON.stringify(record)).join("\n") + "\n{cut short");
         writeFileSync(join(directory, "attempt-x/mcdc.json"), JSON.stringify({ testId: "bun", status: "failed" }));
         writeFileSync(join(directory, "other.txt"), "not evidence");
         assert.deepEqual(Object.fromEntries(outcomes(directory)), {
             jest: "passed", retried: "passed", late: "passed", "evidence-only": "unknown", bun: "failed",
+            [recordedTestId({ registration: { line: 1 }, test: "node", testFile: "a.test.js", provenance: { runner: "node:test" } })]: "passed",
         });
         assert.deepEqual([...outcomes(join(directory, "missing"))], []);
     }

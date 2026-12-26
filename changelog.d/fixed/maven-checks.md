@@ -1,0 +1,1 @@
+- Java and Kotlin: a Maven build that checks its sources or classes with Animal Sniffer, Forbidden APIs, Modernizer, ktlint, detekt, EditorConfig or a formatter no longer fails in the measured copy, which holds instrumented code and Supercov's own. Your own build still runs the checks.
