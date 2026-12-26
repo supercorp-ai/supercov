@@ -5642,6 +5642,10 @@ exec cargo "$@"
                 .collect(),
         );
         std::fs::write(&request.plan, serde_json::to_vec(&small).unwrap()).unwrap();
+        // The directories it builds in, which are there from the first pass on.
+        let site = "fs.create_dir_all#rust-build-cache.target";
+        let refused = crate::fault::during(site, || run_strong_rust(&request, &mut Vec::new()));
+        assert_eq!(refused.unwrap_err(), "injected fault at fs");
         // Under nextest, the places only nextest reaches.
         let nextest_start = line_of(body, "impl Nextest {");
         let nextest_end = nextest_start
