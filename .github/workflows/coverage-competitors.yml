@@ -147,6 +147,7 @@ jobs:
           SPEED_NATIVE: "1"
           SPEED_ROUNDS: ${{ inputs.rounds || '3' }}
           SPEED_DIAGNOSE: ${{ inputs.diagnose }}
+          SUPERCOV_PHASE_TIMING: ${{ inputs.diagnose }}
           SPEED_OUTPUT: ${{ runner.temp }}/results
           SUPERCOV_BINARIES: ${{ inputs.before_ref != '' && format('before={0}/bin/before,', runner.temp) || '' }}supercov=${{ runner.temp }}/bin/supercov
         run: |

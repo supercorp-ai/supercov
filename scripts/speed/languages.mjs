@@ -197,11 +197,12 @@ const projects = {
   // compilers and sizes.
   'js-hono': {
     edit: 'src/utils/url.ts',
-    native: 'npx vitest --run --coverage.enabled --coverage.reporter=text',
+    native: 'npx vitest --run --coverage.enabled --coverage.reporter=text --exclude src/utils/body.test.ts',
     repo: 'https://github.com/honojs/hono', ref: 'v4.6.14',
     setup: 'npx --yes bun@1.1.39 install --frozen-lockfile',
-    // Its configuration turns V8's coverage on for every run.
-    test: 'npx vitest --run --coverage.enabled=false',
+    // Its configuration turns V8's coverage on for every run, and one of its
+    // tests compares two `File`s, which Node 24 never finds equal.
+    test: 'npx vitest --run --coverage.enabled=false --exclude src/utils/body.test.ts',
   },
   'js-vue': {
     edit: 'packages/shared/src/general.ts',
@@ -222,19 +223,24 @@ const projects = {
     edit: 'src/utils/isObject.ts',
     native: 'npx jest --config ./scripts/jest/jest.config.js --coverage --coverageReporters=text',
     repo: 'https://github.com/react-hook-form/react-hook-form', ref: 'v7.54.2',
-    setup: 'corepack enable && CYPRESS_INSTALL_BINARY=0 pnpm install --frozen-lockfile',
+    // It names no version of pnpm, and its lockfile is one of pnpm 9's.
+    setup: 'CYPRESS_INSTALL_BINARY=0 npx --yes pnpm@9.15.4 install --frozen-lockfile',
     test: 'npx jest --config ./scripts/jest/jest.config.js',
   },
   // Mocha with ES modules, and with ts-node.
   'js-markdown-it': {
     edit: 'lib/common/utils.mjs',
-    native: 'npx c8 --exclude dist --exclude test --reporter=text mocha',
+    // Its pathological inputs are tests of how long the parser takes.
+    native: 'npx c8 --exclude dist --exclude test --reporter=text mocha --ignore test/pathological.mjs',
     repo: 'https://github.com/markdown-it/markdown-it', ref: '14.1.0',
     setup: 'npm install --no-audit --no-fund && CJS_ONLY=1 npm run build',
-    test: 'npx mocha',
+    test: 'npx mocha --ignore test/pathological.mjs',
   },
   'js-nest': {
     edit: 'packages/common/utils/shared.utils.ts',
+    // Node 24 takes the types out of TypeScript itself, and refuses the
+    // decorators and parameter properties that ts-node compiles.
+    env: { NODE_OPTIONS: '--no-experimental-strip-types' },
     native: 'npx nyc --reporter=text mocha "packages/**/*.spec.ts"',
     repo: 'https://github.com/nestjs/nest', ref: 'v10.4.15',
     setup: 'npm ci --no-audit --no-fund',
@@ -259,24 +265,26 @@ const projects = {
   // node:test through borp, a process for each of 184 files.
   'js-fastify': {
     edit: 'lib/noop-set.js',
+    // In a GitHub action its runner reports to GitHub.
+    env: { GITHUB_ACTION: '' },
     native: 'npx borp --coverage',
-    repo: 'https://github.com/fastify/fastify', ref: 'v5.2.0',
+    repo: 'https://github.com/fastify/fastify', ref: 'v5.12.10',
     setup: 'npm install --no-audit --no-fund --ignore-scripts',
     test: 'npx borp',
   },
   'js-elysia': {
     edit: 'src/utils.ts',
-    native: 'bun test --coverage',
-    repo: 'https://github.com/elysiajs/elysia', ref: '1.1.26',
-    setup: 'npm install --global --no-audit --no-fund bun@1.1.39 && bun install --frozen-lockfile',
-    test: 'bun test',
+    native: 'bun test --coverage ./test',
+    repo: 'https://github.com/elysiajs/elysia', ref: '1.4.34',
+    setup: 'npm install --global --no-audit --no-fund bun@1.4.4 && bun install --frozen-lockfile',
+    test: 'bun test ./test',
   },
   'python-flask': {
     edit: 'src/flask/helpers.py',
     native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=flask --cov-branch',
     nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
     repo: 'https://github.com/pallets/flask', ref: '3.1.0',
-    setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3 asgiref python-dotenv',
+    setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3 asgiref==3.8.1 blinker==1.9.0 click==8.1.8 itsdangerous==2.2.0 jinja2==3.1.5 python-dotenv==1.0.1 werkzeug==3.1.3',
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
   },
   'python-rich': {
@@ -301,7 +309,7 @@ const projects = {
     edit: 'markdown/util.py',
     native: '.venv/bin/python -m coverage run --branch --source=markdown -m unittest discover tests && .venv/bin/python -m coverage report',
     nativeSetup: '.venv/bin/pip install -q coverage==7.6.9',
-    repo: 'https://github.com/Python-Markdown/markdown', ref: '3.7',
+    repo: 'https://github.com/Python-Markdown/markdown', ref: '3.11.5',
     setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pyyaml==6.0.2',
     test: '.venv/bin/python -m unittest discover tests',
   },
@@ -335,10 +343,10 @@ const projects = {
   },
   'rust-url': {
     edit: 'url/src/parser.rs',
-    native: 'cargo llvm-cov --workspace',
-    compared: 'cargo test --workspace --tests',
+    native: 'cargo llvm-cov --package url',
+    compared: 'cargo test --package url --tests',
     repo: 'https://github.com/servo/rust-url', ref: 'v2.5.4',
-    test: 'cargo test --workspace',
+    test: 'cargo test --package url',
   },
   'rust-indexmap': {
     edit: 'src/util.rs',
@@ -434,7 +442,10 @@ function shell(cwd, command, label, mayFail = false) {
   const started = process.hrtime.bigint();
   const result = spawnSync('bash', ['-c', command], {
     cwd, encoding: 'utf8', timeout: 3_600_000, maxBuffer: 1 << 30,
-    env: { ...process.env, CI: 'true', SUPERCOV_PHASE_TIMING: '1', ...project.env },
+    // SUPERCOV_PHASE_TIMING=1 of the caller's says where a run's time goes
+    // in its log. It is no part of what is compared: with it on, each Node
+    // process says a line of its own as it ends.
+    env: { ...process.env, CI: 'true', ...project.env },
   });
   const seconds = Number(process.hrtime.bigint() - started) / 1e9;
   writeFileSync(join(output, 'logs', `${label}.log`), `$ ${command}\nexit ${result.status}\n${result.stdout}${result.stderr}`);
