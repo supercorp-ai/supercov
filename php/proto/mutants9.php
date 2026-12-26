@@ -28,7 +28,8 @@ final class SupercovMutantExtension implements BeforeFirstTestHook
                 foreach ([$own->errors(), $own->failures(), $own->warnings(), $own->risky()] as $defects) {
                     foreach ($defects as $defect) {
                         $test = $defect->failedTest();
-                        return [true, ($test instanceof Test ? SupercovTests::id($test) : '?') . ': ' . substr($defect->getExceptionAsString(), 0, 300)];
+                        // The failure's own text would be worked out here, which can take longer than the test.
+                        return [true, ($test instanceof Test ? SupercovTests::id($test) : '?') . ': ' . $defect->thrownException()::class];
                     }
                 }
                 return [!$own->wasSuccessful(), ''];

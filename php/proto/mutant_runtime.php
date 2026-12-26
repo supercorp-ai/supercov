@@ -107,7 +107,7 @@ final class SupercovMutants
         self::$records = fopen(self::$out . '/records.jsonl', 'ab');
         try {
             $plan = json_decode(file_get_contents(self::$out . '/plan.json'), true, flags: JSON_THROW_ON_ERROR);
-            if ($names !== $plan['names']) {
+            if ($names !== $plan['names'] && self::$role !== 'cold') {
                 throw new RuntimeException('not the suite the coverage run saw: ' . count($names) . ' tests, not ' . count($plan['names']));
             }
             if (self::$role === 'cold') {
@@ -116,7 +116,8 @@ final class SupercovMutants
                 $mutant = $plan['mutants'][array_search(SupercovProbe::$m, array_column($plan['mutants'], 'n'), true)];
                 self::$mutant = $mutant;
                 self::$started = hrtime(true);
-                self::judge($execute(self::order($plan['reach'][$mutant['reach']], $state['times'])));
+                $tests = self::present(self::order($plan['reach'][$mutant['reach']], $state['times']), $plan['names'], $names);
+                self::judge($tests === [] ? [true, 'no test is left'] : $execute($tests));
             }
             self::master($plan, $groups, $execute);
         } catch (Throwable $error) {
@@ -124,6 +125,32 @@ final class SupercovMutants
             self::leave();
         }
         exit(0);
+    }
+
+    /**
+     * The same tests in a suite built with the mutant on, whose data sets can be
+     * others: those that are gone are left out, new ones of the same test added.
+     */
+    private static function present(array $wanted, array $planned, array $names): array
+    {
+        $method = static fn (string $name): string => preg_replace('/(#| with data set ).*/s', '', $name);
+        $numbers = array_flip($names);
+        $methods = $tests = $turns = [];
+        foreach ($wanted as $test) {
+            $methods[$method($planned[$test])] = true;
+            if (isset($numbers[$planned[$test]])) {
+                $tests[] = $numbers[$planned[$test]];
+                $turns[$numbers[$planned[$test]]] = self::$turns[$test] ?? 0;
+            }
+        }
+        $known = array_flip($planned);
+        foreach ($names as $number => $name) {
+            if (!isset($known[$name]) && (isset($methods[$method($name)]) || str_starts_with($name, 'PHPUnit\\'))) {
+                $tests[] = $number;
+            }
+        }
+        self::$turns = $turns;
+        return $tests;
     }
 
     private static function master(array $plan, array $groups, Closure $execute): void
@@ -178,7 +205,7 @@ final class SupercovMutants
             $state['turns'] += $part['turns'];
             $memory = max($memory, $part['memory']);
             if ($part['failed'][0]) {
-                throw new RuntimeException('fails without a mutant: ' . $part['failed'][1]);
+                throw new RuntimeException("part {$slot} fails without a mutant: " . $part['failed'][1]);
             }
             self::learn($part['classes'], $source);
         }

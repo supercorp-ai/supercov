@@ -26,18 +26,14 @@ tail -5 "$out/coverage.log"
 fresh
 timed compile php "$here/proto/mutate.php" "$work" "$source" "$copy" "$out/mutants.json" "$filter"
 timed plan python3 "$here/proto/plan.py" "$out/ours" "$out/mutants.json" "$out/judge"
-( cd "$copy" && PHP_INI_SCAN_DIR=":$HOME/ini/mutants" SUPERCOV_OUT="$out/judge" SUPERCOV_THREADS=$(nproc) \
-    timed judge php vendor/bin/phpunit $(extension SupercovMutantExtension) --stop-on-defect --fail-on-risky --fail-on-warning --do-not-cache-result ) > "$out/judge.log" 2>&1 || true
-cat "$out/times.txt"
-tail -c 1500 "$out/judge.log"
-cat "$out/judge/crash.txt" 2>/dev/null | head -40 || true
-python3 - "$out/judge/results.json" <<'PY'
-import collections, json, sys
-data = json.load(open(sys.argv[1]))
-print(data["clock"])
-print(collections.Counter((r["how"], r["v"]) for r in data["results"]))
-print(collections.Counter(r["t"][:60] for r in data["results"] if r["v"] in ("error", "timeout")).most_common(12))
-slow = sorted(data["results"], key=lambda r: -r["ms"])
-print("slowest", [(r["n"], r["v"], round(r["ms"])) for r in slow[:8]])
-print("sum of mutant time", round(sum(r["ms"] for r in slow)), "ms")
-PY
+# Judged twice: as PHP comes, and with its compiled code shared between the processes.
+mkdir -p "$HOME/ini/mutants-opcache" "$out/judge-opcache"
+{ cat "$HOME/ini/mutants/90.ini"; printf 'opcache.enable_cli=1\nopcache.file_update_protection=0\n'; } > "$HOME/ini/mutants-opcache/90.ini"
+cp "$out/judge/plan.json" "$out/judge-opcache/"
+for variant in "" -opcache; do
+  ( cd "$copy" && PHP_INI_SCAN_DIR=":$HOME/ini/mutants$variant" SUPERCOV_OUT="$out/judge$variant" SUPERCOV_THREADS=$(nproc) \
+      timed "judge$variant" php vendor/bin/phpunit $(extension SupercovMutantExtension) --stop-on-defect --fail-on-risky --fail-on-warning --do-not-cache-result ) > "$out/judge$variant.log" 2>&1 || true
+  tail -c 600 "$out/judge$variant.log"
+  head -40 "$out/judge$variant/crash.txt" 2>/dev/null || true
+  python3 "$here/show.py" "$out" "$variant" || true
+done

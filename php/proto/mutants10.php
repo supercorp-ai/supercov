@@ -68,9 +68,13 @@ final class SupercovMutantExtension implements Extension
             $failed = (new ShellExitCodeCalculator())->calculate(Registry::get(), $result, false) !== 0;
             foreach ([...$result->testErroredEvents(), ...$result->testFailedEvents()] as $event) {
                 $test = method_exists($event, 'test') ? $event->test()->id() : $event->testClassName();
-                return [$failed, $test . ': ' . substr($event->throwable()->message(), 0, 300)];
+                return [$failed, $test . ': ' . $event->throwable()->className()];
             }
-            return [$failed, $failed ? 'not a failure' : ''];
+            if (!$failed) {
+                return [false, ''];
+            }
+            $why = array_filter(get_class_methods($result), static fn (string $name): bool => str_starts_with($name, 'has') && $name !== 'hasTests' && $result->{$name}());
+            return [true, 'no failure: ' . implode(' ', $why) . ' ' . substr(json_encode($result->testRunnerTriggeredWarningEvents()), 0, 600)];
         });
     }
 }
