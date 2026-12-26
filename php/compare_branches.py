@@ -90,7 +90,13 @@ for name, listed in sorted(jumps.items()):
             print("no function", name, function["name"], function["line"], function["end"], [c["name"] for c in candidates][:3])
             continue
         ops = candidates[0]["ops"]
-        actual = [(number, op) for number, (op, _) in sorted(ops.items()) if op in JUMP]
+        # A call like `min(…)` inside a namespace is compiled twice, arguments and
+        # all: as a call of the namespace's own function, and as the built-in one.
+        copies = set()
+        for number, (op, rest) in ops.items():
+            if op == "JMP_FRAMELESS":
+                copies.update(range(number + 1, int(rest.split()[-1])))
+        actual = [(number, op) for number, (op, _) in sorted(ops.items()) if op in JUMP and number not in copies]
         expected = function["sites"]
         if [re.sub("_RW?$", "", op) if op.startswith("FE") else op for _, op in actual] != [s["op"] for s in expected]:
             totals["functions whose jumps do not line up"] += 1
@@ -156,6 +162,10 @@ for name, listed in sorted(jumps.items()):
         for number, op in kept:
             if op in OTHER:
                 extra[op] += len(by_number[number])
+            elif number in copies:
+                extra["in the unused copy of a call"] += len(by_number[number])
+                if any(by_number[number].values()):
+                    print("  the copy ran:", name, function["name"], number, op)
 print("edges Xdebug counts that no source-level branch stands for:", dict(extra))
 for key, count in sorted(totals.items(), key=str):
     print(f"{count:6} {key if isinstance(key, str) else ' '.join(key)}")

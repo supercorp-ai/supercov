@@ -75,8 +75,11 @@ def coverage_commands(name):
 
 def infection_config(name):
     path = directory(name) / "infection.json"
+    where = {"directories": [PROJECTS[name]["source"]]}
+    if "excludes" in PROJECTS[name]:
+        where["excludes"] = PROJECTS[name]["excludes"]
     path.write_text(json.dumps({
-        "source": {"directories": [PROJECTS[name]["source"]], "excludes": PROJECTS[name].get("excludes", [])},
+        "source": where,
         "mutators": {"@default": True},
     }))
     return path

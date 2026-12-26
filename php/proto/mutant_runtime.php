@@ -206,6 +206,7 @@ final class SupercovMutants
         $preloaded = false;
         $running = [];
         $reader = fopen(self::$out . '/records.jsonl', 'rb');
+        $unread = '';
         $limit = (string) max(256 << 20, 2 * $memory);
         while (true) {
             while (count($running) < $slots) {
@@ -240,12 +241,13 @@ final class SupercovMutants
             unset($running[$pid]);
             $record = null;
             // Every child adds one line before it ends, so what is new is all from children.
-            while (($line = fgets($reader)) !== false) {
-                $read = json_decode($line, true);
+            $unread .= stream_get_contents($reader);
+            while (($end = strpos($unread, "\n")) !== false) {
+                $read = json_decode(substr($unread, 0, $end), true, flags: JSON_THROW_ON_ERROR);
+                $unread = substr($unread, $end + 1);
                 self::learn($read['classes'], $source);
                 self::$results[$read['n']] = $read;
             }
-            fseek($reader, 0, SEEK_CUR);
             $record = self::$results[$mutant['n']] ?? null;
             if ($record === null) {
                 posix_kill(-$pid, SIGKILL);
