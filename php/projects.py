@@ -73,6 +73,10 @@ def coverage_commands(name):
     else:
         add("turbocov-lines", [], settings(name, "turbocov-as-pcov", extension="turbocov_as_pcov.so",
                                            pcov__enabled=1, pcov__directory=here))
+        # PHPUnit 9 can keep its analysis of the source files between runs, if it is told where.
+        for tool in ("pcov", "turbocov-lines"):
+            commands[f"{tool}-cached"] = ([*phpunit, "--coverage-cache", f".cache-{tool}", "--coverage-clover", f".reports/{tool}-cached.xml"],
+                                          commands[tool][1], f".reports/{tool}-cached.xml")
     add("xdebug-paths", ["--path-coverage"], xdebug)
     return commands
 

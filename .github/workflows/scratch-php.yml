@@ -18,9 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { project: diff, rounds: 3, skip: "xdebug-lines,xdebug-branches,xdebug-paths", tools: "" }
-          - { project: math, rounds: 2, skip: "xdebug-lines,xdebug-paths", tools: "" }
-          - { project: math13, rounds: 2, skip: "pcov,xdebug-lines,xdebug-branches,xdebug-paths", tools: "" }
+          - { project: psr7, rounds: 7, skip: "xdebug-lines,xdebug-paths", tools: "" }
+          - { project: php-parser, rounds: 7, skip: "xdebug-lines,xdebug-paths", tools: "" }
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
