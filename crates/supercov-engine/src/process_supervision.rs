@@ -163,7 +163,7 @@ impl std::fmt::Display for SupervisionError {
 
 impl std::error::Error for SupervisionError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CommandSpec {
     pub program: OsString,
     pub arguments: Vec<OsString>,
@@ -185,7 +185,7 @@ pub struct CommandSpec {
 
 /// How what a command prints names the project where it named Supercov's
 /// copy.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ConsoleNames {
     /// Each spelling of the copy's directory with the project's, longest
     /// first.
@@ -193,9 +193,56 @@ pub struct ConsoleNames {
     /// How a tool that names a file from where it runs reaches the project
     /// from the copy: `../../../../`.
     pub up_to_the_project: Option<String>,
+    /// Keeps the lines the caller reads itself, as the command printed them.
+    pub heard: Option<HeardLines>,
+}
+
+/// The lines of a command's output its caller wants, among all it prints.
+#[derive(Debug, Clone)]
+pub struct HeardLines {
+    wanted: fn(&str) -> bool,
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+/// The most lines [`HeardLines`] keeps: a suite may print without end.
+const HEARD_LIMIT: usize = 1000;
+
+impl HeardLines {
+    pub fn new(wanted: fn(&str) -> bool) -> Self {
+        Self {
+            wanted,
+            lines: std::sync::Arc::default(),
+        }
+    }
+
+    /// Keep the wanted lines of `printed`.
+    fn hear(&self, printed: &[u8]) {
+        let printed = String::from_utf8_lossy(printed);
+        let mut lines = self.lines.lock().unwrap_or_else(|error| error.into_inner());
+        let room = HEARD_LIMIT - lines.len();
+        lines.extend(
+            printed
+                .lines()
+                .filter(|line| (self.wanted)(line))
+                .take(room)
+                .map(str::to_owned),
+        );
+    }
+
+    /// What was heard, one line after another.
+    pub fn text(&self) -> String {
+        let lines = self.lines.lock().unwrap_or_else(|error| error.into_inner());
+        lines.join("\n")
+    }
 }
 
 impl ConsoleNames {
+    fn hear(&self, printed: &[u8]) {
+        if let Some(heard) = &self.heard {
+            heard.hear(printed);
+        }
+    }
+
     /// One line as the command would have printed it in the project.
     pub fn line<'a>(&self, line: &'a str) -> std::borrow::Cow<'a, str> {
         let named = crate::workspace::project_named(line, &self.places);
@@ -516,6 +563,7 @@ fn relay(
     let (ended, wait) = std::sync::mpsc::channel();
     crate::threads::background(move || {
         let mut pass = |bytes: &[u8]| -> io::Result<()> {
+            names.hear(bytes);
             match std::str::from_utf8(bytes) {
                 Ok(text) => to.write_all(names.line(text).as_bytes())?,
                 Err(_) => to.write_all(bytes)?,
@@ -582,6 +630,7 @@ fn relay_terminal(mut terminal: Terminal, names: ConsoleNames) -> std::sync::mps
             .try_clone()
             .expect("an open terminal duplicates");
         let mut pass = |bytes: &[u8]| -> io::Result<()> {
+            names.hear(bytes);
             match std::str::from_utf8(bytes) {
                 Ok(text) => to.write_all(names.line(text).as_bytes())?,
                 Err(_) => to.write_all(bytes)?,
@@ -2576,6 +2625,7 @@ mod tests {
                 "/home/me/shop".into(),
             )],
             up_to_the_project: Some("../../../../".into()),
+            heard: None,
         };
         let printed = "# example.com/shop [example.com/shop.test]\n../../../../crypto.go:4:15: undefined: undefinedThing\n../../../../pkg/inner/inner.go:4:9: cannot use s\n\tat ../../../../../elsewhere.go:1 and a/../../../../b.go\n[ERROR] Please refer to /home/me/shop/.supercov/workspaces/workspace/shop/target/surefire-reports for the individual test results.\nlast line, with no end";
         let kept = Kept::default();
@@ -2697,6 +2747,7 @@ mod tests {
                 "/home/me/shop".into(),
             )],
             up_to_the_project: None,
+            heard: None,
         };
         // A line whose name comes in two writes, the terminal's width as the
         // command reads it, and a question that has no end of line.
@@ -4111,6 +4162,7 @@ mod console_name_tests {
         let names = ConsoleNames {
             places: Vec::new(),
             up_to_the_project: Some("../../".into()),
+            heard: None,
         };
         for (printed, shown) in [
             ("../../pkg/a.go:12: failed", "pkg/a.go:12: failed"),
@@ -4124,6 +4176,23 @@ mod console_name_tests {
         }
         let plain = ConsoleNames::default();
         assert_eq!(plain.line("../../a.go"), "../../a.go");
+    }
+
+    /// A caller hears the lines it wants, whatever their bytes, up to a
+    /// limit; one that wants none hears nothing.
+    #[test]
+    fn a_caller_hears_the_lines_it_wants() {
+        let heard = HeardLines::new(|line| line.contains("error"));
+        let names = ConsoleNames {
+            heard: Some(heard.clone()),
+            ..ConsoleNames::default()
+        };
+        names.hear(b"one error\nfine\nerror \xff\n");
+        assert_eq!(heard.text(), "one error\nerror \u{fffd}");
+        names.hear("error\n".repeat(HEARD_LIMIT).as_bytes());
+        assert_eq!(heard.text().lines().count(), HEARD_LIMIT);
+        ConsoleNames::default().hear(b"error\n");
+        assert_eq!(heard.text().lines().count(), HEARD_LIMIT);
     }
 
     #[test]

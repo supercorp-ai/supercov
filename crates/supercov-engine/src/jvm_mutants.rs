@@ -2812,8 +2812,16 @@ impl Enumerator<'_> {
             );
         }
         // One probe serves every return mutant of the value (Kotlin's
-        // returns are `kotlin_return`'s).
-        if let Some(first) = self.mutants.get_mut(before) {
+        // returns are `kotlin_return`'s). None where a constant the source
+        // only names (`Byte f() { return LIMIT; }`) may have to be narrowed,
+        // as no method takes it for one.
+        let narrowed = matches!(&returns, Ty::Boxed(Prim::Byte | Prim::Short | Prim::Char))
+            && cast.is_none()
+            && matches!(value.kind(), "identifier" | "field_access")
+            && !matches!(self.java_type_of(value), Ty::Boxed(_));
+        if let Some(first) = self.mutants.get_mut(before)
+            && !narrowed
+        {
             first.probe = Some(probe);
         }
     }
@@ -9093,6 +9101,8 @@ val stored: Long get() = 5
     byte small() { return 5; }
     long wide() { return 5; }
     Integer boxed() { return 5; }
+    Byte limit() { return Limits.LEAST; }
+    Byte made() { return Limits.least(); }
 }
 "#;
         let listed = enumerated("H.java", source);
@@ -9103,9 +9113,13 @@ val stored: Long get() = 5
             (5, "((byte) .wr(\u{2}, "),
             (6, ".wrJ(\u{2}, "),
             (7, ".wr(\u{2}, "),
+            (9, ".wr(\u{2}, "),
         ] {
             assert_eq!(opened(&listed, line, ProbeKind::Return), [open], "{line}");
         }
+        // A constant of another class may need the narrowing no call gives.
+        assert_eq!(listed_on(&listed, 8), ["NullReturnVals:null"]);
+        assert_eq!(opened(&listed, 8, ProbeKind::Return), [""; 0]);
     }
 
     /// An assignment or a step is a statement, a value, or a lambda's body,

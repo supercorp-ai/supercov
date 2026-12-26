@@ -219,7 +219,7 @@ fn tracked_of(root: &Path, files: &[String]) -> Option<BTreeSet<String>> {
 }
 
 /// A file URL's path, its percent escapes decoded.
-fn url_path(rest: &str) -> String {
+pub(crate) fn url_path(rest: &str) -> String {
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     let bytes = rest.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -239,10 +239,13 @@ fn url_path(rest: &str) -> String {
         decoded.push(bytes[index]);
         index += 1;
     }
-    let path = String::from_utf8_lossy(&decoded).into_owned();
-    // `file:///C:/x` on Windows.
+    drive_path(&String::from_utf8_lossy(&decoded)).to_owned()
+}
+
+/// `C:/x` of `/C:/x`, which `file:///C:/x` and Maven say on Windows.
+pub(crate) fn drive_path(path: &str) -> &str {
     if path.len() > 2 && path.as_bytes()[0] == b'/' && path.as_bytes()[2] == b':' {
-        return path[1..].to_owned();
+        return &path[1..];
     }
     path
 }
