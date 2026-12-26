@@ -125,6 +125,9 @@ pub struct PhpFileObligations {
     pub ranges: Vec<PhpRange>,
     /// How many numbers `ranges` take.
     pub taken_by_ranges: u64,
+    /// What each point is of: what a mutant's place is compared with.
+    #[serde(skip)]
+    pub point_spans: Vec<(String, PointKind, usize, usize)>,
     edits: Vec<Edit>,
     /// How many times each function's body writes, by the function's place.
     writes: Vec<usize>,
@@ -324,6 +327,7 @@ struct Collector<'s> {
     /// (`--metric lines`), when only statements and functions are probed.
     branches_measured: bool,
     points: Vec<PointMeta>,
+    point_spans: Vec<(String, PointKind, usize, usize)>,
     branches: Vec<BranchMeta>,
     decisions: Vec<DecisionMeta>,
     limitations: Vec<serde_json::Value>,
@@ -394,7 +398,7 @@ fn first_of<'b, 'arena>(statements: &'b [Statement<'arena>]) -> Option<&'b State
         .find(|statement| !matches!(statement, Statement::Noop(_)))
 }
 
-fn unparenthesized<'b, 'arena>(mut expression: &'b Expression<'arena>) -> &'b Expression<'arena> {
+pub(crate) fn unparenthesized<'b, 'arena>(mut expression: &'b Expression<'arena>) -> &'b Expression<'arena> {
     while let Expression::Parenthesized(inner) = expression {
         expression = inner.expression;
     }
@@ -571,6 +575,7 @@ impl<'s> Collector<'s> {
             lines,
             branches_measured,
             points: Vec::new(),
+            point_spans: Vec::new(),
             branches: Vec::new(),
             decisions: Vec::new(),
             limitations: Vec::new(),
@@ -660,6 +665,8 @@ impl<'s> Collector<'s> {
             }),
         };
         self.proves(number, target(id.clone()), at.0);
+        self.point_spans
+            .push((id.clone(), kind.clone(), at.0, at.1));
         self.points.push(PointMeta {
             id,
             kind,
@@ -2369,6 +2376,7 @@ fn build_php_obligations_for(
         taken: collector.taken,
         ranges: collector.ranges,
         taken_by_ranges: collector.taken_by_ranges,
+        point_spans: collector.point_spans,
         edits,
         writes,
         header,

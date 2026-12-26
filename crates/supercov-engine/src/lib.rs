@@ -86,6 +86,7 @@ pub mod owned_server;
 mod php_command;
 pub mod php_evidence;
 pub mod php_instrumenter;
+pub mod php_mutants;
 mod php_outline;
 pub mod php_project;
 pub mod php_run;

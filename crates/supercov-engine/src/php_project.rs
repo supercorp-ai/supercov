@@ -186,7 +186,7 @@ impl Tree {
 }
 
 /// `path` and each directory it is in, the root (an empty path) last.
-fn upwards(path: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn upwards(path: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(path), |at| {
         (!at.is_empty()).then(|| at.rsplit_once('/').map_or("", |(outer, _)| outer))
     })
