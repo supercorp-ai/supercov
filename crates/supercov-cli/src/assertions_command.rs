@@ -665,6 +665,13 @@ fn run_pass(
     Ok(sent)
 }
 
+/// The language the questions about a run are asked in.
+fn language_of(name: &str) -> Result<coverage::Language, String> {
+    coverage::Language::from_manifest(name).ok_or_else(|| {
+        "assertions are not assessed for PHP yet, only for JavaScript, TypeScript, Python, Ruby, Go, Rust, Java and Kotlin".to_owned()
+    })
+}
+
 fn assess(root: &Path, run: &StoredRun, options: &Options) -> Result<Value, String> {
     if options.changed {
         // The checkout has changed since the run: its code is the snapshot
@@ -676,8 +683,7 @@ fn assess(root: &Path, run: &StoredRun, options: &Options) -> Result<Value, Stri
             )
         })?;
         let stored = maps::load_manifest(run)?;
-        let language = coverage::Language::from_manifest(&stored.manifest.language)
-            .expect("a run is in one of the languages Supercov measures");
+        let language = language_of(&stored.manifest.language)?;
         let input = narrowed(run, assessment_input(run)?, &options.filter)?;
         let sources = snapshot
             .iter()
@@ -702,8 +708,7 @@ fn assess(root: &Path, run: &StoredRun, options: &Options) -> Result<Value, Stri
         .chain(input.tests.iter().filter_map(|test| test.file.as_deref()))
         .collect::<BTreeSet<_>>();
     let inputs = maps::load_inputs_for(root, run, |file| needed.contains(file))?;
-    let language = coverage::Language::from_manifest(&inputs.inputs.language)
-        .expect("a run is in one of the languages Supercov measures");
+    let language = language_of(&inputs.inputs.language)?;
     let population = coverage::population_from(root, &input, &inputs.inputs.files, language);
     let n = population.statements.len();
     let mut pass = Pass {

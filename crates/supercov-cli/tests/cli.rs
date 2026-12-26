@@ -2541,6 +2541,68 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
             vec!["spec/a.spec.js"],
             Err("No test command found here"),
         ),
+        // PHP: the project's own script, then the program its framework or
+        // Composer installs.
+        (
+            "Composer's test script",
+            vec![
+                r#"composer.json={"scripts":{"test":["@lint","@php artisan test"]}}"#,
+                "artisan",
+            ],
+            Ok(("composer test", "from the test script in composer.json")),
+        ),
+        (
+            "Laravel",
+            vec![
+                r#"composer.json={"require-dev":{"phpunit/phpunit":"^11"}}"#,
+                "artisan",
+            ],
+            Ok(("php artisan test", "from artisan")),
+        ),
+        (
+            "Symfony",
+            vec!["composer.json", "bin/phpunit", "phpunit.dist.xml"],
+            Ok(("php bin/phpunit", "from bin/phpunit")),
+        ),
+        (
+            "PHPUnit",
+            vec![r#"composer.json={"require-dev":{"phpunit/phpunit":"^11"}}"#],
+            Ok(("vendor/bin/phpunit", "which requires phpunit/phpunit")),
+        ),
+        (
+            "Pest, which runs PHPUnit's tests too",
+            vec![r#"composer.json={"require-dev":{"phpunit/phpunit":"^12","pestphp/pest":"^4"}}"#],
+            Ok(("vendor/bin/pest", "which requires pestphp/pest")),
+        ),
+        (
+            "Symfony's PHPUnit, with the packages elsewhere",
+            vec![
+                r#"composer.json={"require-dev":{"symfony/phpunit-bridge":"^7"},"config":{"vendor-dir":"libs"}}"#,
+            ],
+            Ok(("libs/bin/simple-phpunit", "requires symfony/phpunit-bridge")),
+        ),
+        (
+            "Codeception, with its programs elsewhere",
+            vec![
+                r#"composer.json={"require":{"codeception/codeception":"^5"},"config":{"bin-dir":"tools"}}"#,
+            ],
+            Ok(("tools/codecept run", "requires codeception/codeception")),
+        ),
+        (
+            "PHPUnit that Composer did not install",
+            vec!["phpunit.xml.dist"],
+            Ok(("phpunit", "from phpunit.xml.dist")),
+        ),
+        (
+            "PHPUnit and Behat",
+            vec![r#"composer.json={"require-dev":{"phpunit/phpunit":"^11","behat/behat":"^3"}}"#],
+            Err("composer.json requires phpunit/phpunit and behat/behat"),
+        ),
+        (
+            "a PHP project that says nothing of tests",
+            vec![r#"composer.json={"require":{"php":"^8.4"}}"#],
+            Err("No test command found here"),
+        ),
         // Several languages, or one and a doubt: none is chosen.
         (
             "JavaScript and Go",
