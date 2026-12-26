@@ -30,6 +30,7 @@ const roots = [...new Set([workspace, (() => {
             }
         })()])];
 const prefixes = sep === "/" ? roots.map((root) => root.endsWith("/") ? root : `${root}/`) : undefined;
+/** The path a file has in the copy, by `/`: undefined for one outside it. */
 const local = (file) => {
     // Absolute and with nothing to resolve: inside a root it starts with it.
     if (prefixes && typeof file === "string" && file[0] === "/" && !/\/\.{0,2}(?:\/|$)/.test(file)) {
@@ -210,4 +211,4 @@ function listName(files) {
     return `${text.length}-${(hash >>> 0).toString(16)}`;
 }
 
-module.exports = { asAuthored, authoredFile, copyOf };
+module.exports = { asAuthored, authoredFile, copyOf, inCopy: local, workspace };

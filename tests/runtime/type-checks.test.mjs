@@ -10,18 +10,20 @@ import test from "node:test";
 // what it was asked: a file's errors are its lines with "error" in them, and its
 // code is its text in capitals. A program prints a file only if it is bound, and
 // whatever it is given, as the real one does. Its exports cannot be assigned to,
-// as the real one's cannot. The scripts mocha-failure-output.mjs and
-// jest-transformers-integration.mjs run ts-node and ts-jest themselves.
+// as the real one's cannot. The scripts mocha-failure-output.mjs,
+// jest-transformers-integration.mjs and typescript-builds.mjs run ts-node,
+// ts-jest and `tsc` themselves.
 const TYPESCRIPT = `
 const { readFileSync } = require('node:fs');
 const asked = [];
 const snapshot = (text) => ({ getText: (from, to) => text.slice(from, to), getLength: () => text.length });
 const fileOf = (fileName, text, version) => ({ fileName, text, version, path: '', imports: undefined });
+const parsed = { languageVersion: 9, scriptKind: 3, ...process.env.OLDER ? {} : { impliedNodeFormat: 99, setExternalModuleIndicator() {}, jsDocParsingMode: 0 } };
 const programOf = (options, read) => {
   const files = new Map();
   const getSourceFile = (name) => {
     if (!files.has(name) && read(name) !== undefined)
-      files.set(name, { ...fileOf(name, read(name), '1'), path: name.toLowerCase(), imports: ['resolved'] });
+      files.set(name, { ...fileOf(name, read(name), '1'), ...parsed, path: name.toLowerCase(), imports: ['resolved'] });
     return files.get(name);
   };
   return {
@@ -47,7 +49,7 @@ for (const [name, value] of Object.entries({
   ScriptSnapshot: { fromString: snapshot },
   canIncludeBindAndCheckDiagnostics: process.env.OLDER ? undefined : () => true,
   createModuleResolutionCache: (cwd, canonical, options) => ({ cwd, name: canonical('/A'), options }),
-  updateLanguageServiceSourceFile: (file, text, version, change) => change === undefined && fileOf(file.fileName, text.getText(0, text.getLength()), version),
+  createSourceFile: (name, text, how, parents, kind) => fileOf(name, text, [typeof how === 'object' ? Object.keys(how).join('+') : how, parents, kind].join(' ')),
   bindSourceFile: (file, options) => { file.bound = 'bound for ' + options.target; },
   createLanguageService(host, registry) {
     const program = programOf(host.getCompilationSettings(), (name) => {
@@ -79,6 +81,8 @@ for (const [name, value] of Object.entries({
 })) Object.defineProperty(ts, name, { enumerable: true, get: () => value });
 module.exports = ts;
 `;
+// How the copy is parsed: as the author's file was.
+const PARSED = "languageVersion+impliedNodeFormat+setExternalModuleIndicator+jsDocParsingMode true 3";
 
 function answers(t, program, { env, first = [] } = {}) {
   const root = realpathSync(mkdtempSync(resolve(tmpdir(), "supercov-type-checks-")));
@@ -165,11 +169,11 @@ test("a program reads each file as written, and its code is the copy's", t => {
     asked: [
       // Checked first, and printed once, with the place of the author's file.
       "check a as written",
-      "print copy of a /src/a.ts resolved 1 copy bound for 9 false false transformers",
+      `print copy of a /src/a.ts resolved ${PARSED} bound for 9 false false transformers`,
       "print plain /src/plain.ts resolved 1    transformers",
       "check plain",
       "check ",
-      "print copy of empty /src/empty.ts resolved 1 copy bound for 9 false false transformers",
+      `print copy of empty /src/empty.ts resolved ${PARSED} bound for 9 false false transformers`,
     ],
     registry: "registry",
   });
@@ -194,15 +198,16 @@ test("a file's declarations, and those of one that is not there, are asked of Ty
 });
 
 test("a TypeScript before 5.6, which checks what it prints, has checked the author's file by then", t => {
-  const printed = "print copy of wrong /src/wrong.ts resolved 1 copy bound for 9 false false transformers";
+  const printed = `print copy of wrong /src/wrong.ts resolved ${PARSED} bound for 9 false false transformers`;
+  const before = printed.replace(PARSED, "9 true 3");
   const program = `
     given.createLanguageService(host()).getEmitOutput(file('wrong.ts')).outputFiles;
     return ts.asked;
   `;
   const checked = "check wrong as written\nan error in it";
   assert.deepEqual(answers(t, program), [printed]);
-  assert.deepEqual(answers(t, program, { env: { OLDER: "1" } }), [checked, printed]);
-  assert.deepEqual(answers(t, program, { env: { OLDER: "1", SUPERCOV_STRONG: "1" } }), [printed]);
+  assert.deepEqual(answers(t, program, { env: { OLDER: "1" } }), [checked, before]);
+  assert.deepEqual(answers(t, program, { env: { OLDER: "1", SUPERCOV_STRONG: "1" } }), [before]);
   // So has any that is told to print no file with an error in it.
   const told = program.replace("host()", "host({ getCompilationSettings: () => ({ target: 9, noEmitOnError: true }) })");
   assert.deepEqual(answers(t, told), [checked, printed]);
@@ -289,4 +294,138 @@ test("where a package of types is, is asked once of each directory", t => {
     "mocha /project/src/a.ts /own",
     "mocha /project/src/a.ts", "mocha /project/src/a.ts",
   ]);
+});
+
+// `tsc` is a file that exports nothing and runs on its last line. This one is
+// given its options as they are, writes what it is asked for as lines, and says
+// of a file what the author's or the copy's text of it is. Before TypeScript
+// 5.0 all of its code is on one object, `ts`.
+const COMMAND = `
+const { readFileSync } = require('node:fs');
+const said = [];
+const file = (name) => process.cwd().replaceAll('\\\\', '/') + '/src/' + name;
+@var sys = { args: process.argv.slice(2), readFile(name) { try { return readFileSync(name, 'utf8'); } catch {} } };
+@function createSourceFile(fileName, text) { return { fileName, text }; }
+@function bindSourceFile(source) { source.bound = true; }
+@function getTsBuildInfoEmitOutputFilePath(options) { return options.incremental ? options.tsBuildInfoFile ?? process.cwd() + '/packages/tsconfig.tsbuildinfo' : undefined; }
+@function getParsedCommandLineOfConfigFile(name) { return name ? { options: JSON.parse(name) } : undefined; }
+@function createProgram(...given) {
+  const { options, host } = given.length > 1 ? { options: given[1], host: given[2] } : given[0];
+  const sources = ['a.ts', 'plain.ts'].map((name) => ({ fileName: file(name), path: name, text: @sys.readFile(file(name)) }));
+  const { declaration, composite } = options;
+  return {
+    getCompilerOptions: () => options,
+    getSourceFile: (name) => sources.find((source) => source.fileName === name),
+    getSemanticDiagnostics: () => [],
+    emit(source, write = host.writeFile, token, only, transformers) {
+      if (source) {
+        if (!source.bound || source.path !== 'a.ts' || options.declaration || options.composite || transformers !== 'transformers') throw new Error('not as the copy is printed');
+        write(source.fileName + '.js', source.text.toUpperCase(), 'mark');
+        write(source.fileName + '.js.map', 'map of ' + source.text, 'mark');
+        return {};
+      }
+      for (const written of sources) {
+        // Named as it was transformed.
+        const from = [{ fileName: written.fileName }];
+        write(written.fileName + '.js', written.text.toUpperCase(), 'mark', 'onError', from, 'more');
+        write(written.fileName + '.js.map', 'map of ' + written.text, 'mark', 'onError', from, 'more');
+        if (declaration) write(written.fileName + '.d.ts', 'types of ' + written.text, 'mark', 'onError', from, 'more');
+      }
+      if (options.incremental) write(options.tsBuildInfoFile, 'notes', 'mark');
+      return 'emitted';
+    },
+  };
+}
+@function executeCommandLine(system, callback, [form, config]) {
+  const parsed = @getParsedCommandLineOfConfigFile(config);
+  const options = parsed?.options ?? {};
+  const host = { writeFile: (name, text, ...rest) => said.push([name, text, ...rest.filter(Boolean).map((value) => typeof value === 'object' ? 'sources' : value)].join(' ')) };
+  const program = form === 'object' ? @createProgram({ rootNames: [], options, host }) : @createProgram([], options, host);
+  const emitted = options.noEmit ? program.getSourceFile(file('a.ts')).text : program.emit(undefined, undefined, undefined, undefined, 'transformers');
+  console.log(JSON.stringify({ said, emitted, options }).replaceAll(process.cwd().replaceAll('\\\\', '/'), ''));
+}
+@executeCommandLine(@sys, @noop, @sys.args);
+`;
+const LATEST = `"use strict";${COMMAND.replaceAll("@function", "function").replace("@var", "var").replace("@noop", "() => {}").replaceAll("@", "")}`;
+const EARLIER = `"use strict";var ts = {};${COMMAND.replace(/^@(?:function|var) (\w+)( =)?/gmu, (_, name, assigned) => assigned ? `ts.${name} =` : `ts.${name} = function ${name}`).replaceAll("@", "ts.")}`;
+
+function commands(t, { text = LATEST, file = "tsc.js", env = {}, kept = true } = {}) {
+  const root = realpathSync(mkdtempSync(resolve(tmpdir(), "supercov-tsc-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const copy = resolve(root, ".supercov/workspaces/workspace-2/app");
+  const write = (name, contents) => {
+    mkdirSync(dirname(resolve(copy, name)), { recursive: true });
+    writeFileSync(resolve(copy, name), contents);
+  };
+  cpSync(resolve(import.meta.dirname, "../../runtime/javascript"), resolve(copy, ".supercov/node_modules"), { recursive: true });
+  write(`node_modules/typescript/lib/${file}`, text);
+  write("src/a.ts", "copy of a");
+  write(".supercov/node_modules/.authored/src/a.ts", "a");
+  write("src/plain.ts", "plain");
+  write(".supercov/node_modules/authored-sources.json", JSON.stringify(["src/a.ts"]));
+  const runtime = (name) => resolve(copy, ".supercov/node_modules", name);
+  return (options, form = "array") => {
+    const result = spawnSync(process.execPath, [
+      "--require", runtime("v8CoverageHook.cjs"), `--import=${pathToFileURL(runtime("register.mjs")).href}`,
+      resolve(copy, "node_modules/typescript/lib", file), form, options === undefined ? "" : JSON.stringify(options),
+    ], {
+      cwd: copy, encoding: "utf8", timeout: 15000,
+      env: { ...process.env, SUPERCOV_PROJECT_ROOT: copy, SUPERCOV_SOURCE_PROJECT_ROOT: kept ? root : resolve(root, "elsewhere"), ...env },
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const answer = JSON.parse(result.stdout);
+    const notes = answer.options.tsBuildInfoFile?.replace(root.replaceAll("\\", "/"), "<project>");
+    return { ...answer, said: answer.said.map((line) => line.replace(root.replaceAll("\\", "/"), "<project>")), notes };
+  };
+}
+
+test("tsc checks files as written, and writes the code of the copies", t => {
+  const code = [
+    "/src/a.ts.js COPY OF A mark onError sources more",
+    "/src/a.ts.js.map map of copy of a mark onError sources more",
+  ];
+  const declared = "/src/a.ts.d.ts types of a mark onError sources more";
+  const plain = [
+    "/src/plain.ts.js PLAIN mark onError sources more",
+    "/src/plain.ts.js.map map of plain mark onError sources more",
+    "/src/plain.ts.d.ts types of plain mark onError sources more",
+  ];
+  for (const [text, file] of [[LATEST, "tsc.js"], [LATEST, "_tsc.js"], [EARLIER, "tsc.js"]]) {
+    const tsc = commands(t, { text, file });
+    for (const form of ["array", "object"]) {
+      const { said, emitted, options } = tsc({ declaration: true, composite: true }, form);
+      assert.deepEqual(said, [...code, declared, ...plain]);
+      assert.equal(emitted, "emitted");
+      assert.deepEqual(options, { declaration: true, composite: true });
+    }
+    assert.deepEqual(tsc(undefined).said, [...code, ...plain.slice(0, 2)]);
+    assert.equal(tsc({ noEmit: true }).emitted, "a");
+    // One output for all files is what the copies make.
+    for (const options of [{ outFile: "all.js" }, { out: "all.js" }])
+      assert.deepEqual(tsc({ ...options, declaration: true }).said, [...code, declared.replace("of a", "of copy of a"), ...plain]);
+    assert.equal(tsc({ outFile: "all.js", noEmit: true }).emitted, "a");
+  }
+});
+
+test("a tsc that is none of these runs as it is", t => {
+  const nothing = { said: ["/src/a.ts.js COPY OF A mark onError sources more", "/src/a.ts.js.map map of copy of a mark onError sources more", "/src/plain.ts.js PLAIN mark onError sources more", "/src/plain.ts.js.map map of plain mark onError sources more"], emitted: "emitted", options: {}, notes: undefined };
+  // Its functions have other names, and it starts another way.
+  assert.deepEqual(commands(t, { text: LATEST.replaceAll("bindSourceFile", "bindFile") })({}), nothing);
+  assert.deepEqual(commands(t, { text: LATEST.replaceAll("executeCommandLine", "run") })({}), nothing);
+});
+
+test("tsc's notes on a build stay in the copy, and those on a check are kept for the next run's", t => {
+  const tsc = commands(t);
+  const built = tsc({ incremental: true });
+  assert.equal(built.notes, "/.supercov/typescript/packages/tsconfig.tsbuildinfo");
+  assert.equal(built.said.at(-1), "/.supercov/typescript/packages/tsconfig.tsbuildinfo notes mark");
+  // Named by the way to it from the copy, which is another for each copy.
+  assert.equal(tsc({ incremental: true, noEmit: true }).notes, "<project>/.supercov/cache/typescript/workspace-2/packages/tsconfig.tsbuildinfo");
+  assert.equal(tsc({ incremental: true, tsBuildInfoFile: "/elsewhere/kept" }).notes, "/.supercov/typescript/outside/elsewhere/kept");
+  assert.equal(tsc({ noEmit: true }).notes, undefined);
+  // A mutation pass checks nothing, and a container may have the copy alone.
+  assert.equal(commands(t, { env: { SUPERCOV_STRONG: "1" } })({ incremental: true, noEmit: true }).notes, "/.supercov/typescript/packages/tsconfig.tsbuildinfo");
+  assert.equal(commands(t, { kept: false })({ incremental: true, noEmit: true }).notes, "/packages/tsconfig.tsbuildinfo");
+  // Before TypeScript 3.6 the function that names them has another name.
+  assert.equal(commands(t, { text: EARLIER.replaceAll("getTsBuildInfoEmitOutputFilePath", "getOutputPathForBuildInfo") })({ incremental: true, tsBuildInfoFile: "own" }).notes, "own");
 });

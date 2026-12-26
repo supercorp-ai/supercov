@@ -251,13 +251,11 @@ module.exports = async function beforeProgram() {
         // entry as workers, so only those load the wrapper.
         env.SUPERCOV_PLAYWRIGHT_WORKER = "0";
     }
-    // Linters, formatters and type checks read the project to judge it, not to
-    // run it: such a process sees every file as its author wrote it
-    // (authoredView.cjs).
+    // Linters and formatters read the project to judge it, not to run it: such
+    // a process sees every file as its author wrote it (authoredView.cjs).
+    // `tsc` does both (typeChecks.cjs).
     if (installed &&
-        (/\/node_modules\/(?:\.bin\/(?:eslint|eslint_d|prettier|standard|semistandard|ts-standard|xo|jshint|tslint)$|(?:eslint|eslint_d|prettier|standard|semistandard|ts-standard|xo|jshint|tslint)\/)/.test(entrypoint) ||
-            (/\/node_modules\/(?:\.bin\/(?:tsc|vue-tsc)$|(?:typescript|vue-tsc)\/bin\/)/.test(entrypoint) &&
-                process.argv.includes("--noEmit"))))
+        /\/node_modules\/(?:\.bin\/(?:eslint|eslint_d|prettier|standard|semistandard|ts-standard|xo|jshint|tslint)$|(?:eslint|eslint_d|prettier|standard|semistandard|ts-standard|xo|jshint|tslint)\/)/.test(entrypoint))
         part("./authoredView.cjs").installAuthoredSourceView();
     // A runner prints a failure with the project's own lines and paths
     // (failureOutput.cjs). Its setup file and Vitest's reporter ask for that by
@@ -444,7 +442,7 @@ module.exports = async function beforeProgram() {
         }
     };
     // Some packages get code of Supercov's added as they compile (frameworks.cjs).
-    const ADDED_TO = /[\\/](?:next[\\/]dist[\\/](?:build[\\/]output[\\/]log|server[\\/]config|lib[\\/]verify-typescript-setup)|send[\\/]index|jest-runtime[\\/]build[\\/]index)\.js$/;
+    const ADDED_TO = /[\\/](?:next[\\/]dist[\\/](?:build[\\/]output[\\/]log|server[\\/]config|lib[\\/]verify-typescript-setup)|send[\\/]index|jest-runtime[\\/]build[\\/]index|typescript[\\/]lib[\\/]_?tsc)\.js$/;
     const compile = Module.prototype._compile;
     Module.prototype._compile = function _compile(content, filename, ...rest) {
         resolveBack();

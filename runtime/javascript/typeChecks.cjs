@@ -1,12 +1,13 @@
 "use strict";
-// What ts-node and ts-jest get for TypeScript. Both check types as they
-// compile, in the process that runs the tests.
+// How TypeScript compiles a project: for ts-node and ts-jest, in the process
+// that runs the tests, and as the command's own `tsc`.
 //
 // A program of theirs reads each file as its author wrote it, so it finds the
 // errors that it finds without Supercov, and no others. The copy is no text to
 // check types in: a probe in a condition stops TypeScript narrowing through it,
-// and a measured file says `@ts-nocheck`. Under ts-node a type error in one went
-// unseen, and the run passed where the command alone fails.
+// and a measured file says `@ts-nocheck`. Under ts-node, and in a build before
+// the tests (`tsc && node --test dist`), a type error in one went unseen, and
+// the run passed where the command alone fails.
 //
 // The code they ask of it is the copy's, which the program prints too: from a
 // file it does not hold, with the copy's text and the place of the author's, whose
@@ -14,7 +15,8 @@
 // only a type, a `const enum`, a decorator's metadata) is as a program of the
 // copies has it. One of those beside one of the authors' files, which ts-jest had,
 // resolves, reads and binds all a project imports a second time.
-const { part } = require("./processStart.cjs");
+const { files, part } = require("./processStart.cjs");
+const { authoredFile, inCopy, workspace } = part("./sourceText.cjs");
 
 // The tests of a mutant passed these checks in the measured run.
 const strong = process.env.SUPERCOV_STRONG === "1" || Boolean(process.env.SUPERCOV_STRONG_JOB);
@@ -26,7 +28,11 @@ const PLACE = ["path", "resolvedPath", "originalFileName", "packageJsonLocations
 
 /** The code of the copy whose text is `text`, by the program that holds the author's file. */
 const print = (ts, program, author, text, transformers) => {
-    const copy = ts.updateLanguageServiceSourceFile(author, ts.ScriptSnapshot.fromString(text), `${author.version} copy`, undefined);
+    // Parsed as the author's was. What says so is on the file from TypeScript
+    // 4.7 on, which is also the first to take it.
+    const { languageVersion, impliedNodeFormat, setExternalModuleIndicator, jsDocParsingMode } = author;
+    const how = setExternalModuleIndicator ? { languageVersion, impliedNodeFormat, setExternalModuleIndicator, jsDocParsingMode } : languageVersion;
+    const copy = ts.createSourceFile(author.fileName, text, how, true, author.scriptKind);
     for (const name of PLACE)
         copy[name] = author[name];
     // It is not checked as it is printed, as any file is. TypeScript heeds this
@@ -88,17 +94,20 @@ const keepsTypes = (ts) => {
     };
 };
 
-const adapt = (ts) => {
-    const { authoredFile } = part("./sourceText.cjs");
+/** What the author wrote of a file the copy changed, undefined for any other. */
+const written = (readFile) => {
     const texts = new Map();
-    // What the author wrote of a file the copy changed, undefined for any other.
-    const authored = (name) => {
+    return (name) => {
         if (!texts.has(name)) {
             const file = authoredFile(name);
-            texts.set(name, file === name ? undefined : ts.sys.readFile(file));
+            texts.set(name, file === name ? undefined : readFile(file));
         }
         return texts.get(name);
     };
+};
+
+const adapt = (ts) => {
+    const authored = written(ts.sys.readFile);
     const createLanguageService = (host, ...rest) => {
         keepsPackages(ts, host, host.getCompilationSettings());
         const { getScriptSnapshot } = host;
@@ -180,4 +189,80 @@ function forTypeChecks(ts) {
     return given;
 }
 
-module.exports = { forTypeChecks };
+// Where `tsc` keeps its notes for the next build (`.tsbuildinfo`), instead of in
+// `file`. They say which files need no output again, and what a run puts out
+// stays in its copy: by the project's own notes the copy would miss an output,
+// and by the copy's the project. So a build's are the copy's. A check puts out
+// nothing, and its notes are kept for the next run's: they name each package by
+// the way to it, which is another from the copy than from the project.
+const notesAt = (file, checks) => {
+    const copy = workspace.replaceAll("\\", "/");
+    const local = inCopy(file) ?? `outside/${file.split(/[:\\/]+/).filter(Boolean).join("/")}`;
+    if (!checks || strong)
+        return `${copy}.supercov/typescript/${local}`;
+    // A container that has the copy alone keeps them there.
+    const kept = `${process.env.SUPERCOV_SOURCE_PROJECT_ROOT}/.supercov`.replaceAll("\\", "/");
+    // Runs at the same time have a copy each, `workspace-2` the second.
+    return files.existsSync(kept) ? `${kept}/cache/typescript/${copy.split("/").at(-3)}/${local}` : file;
+};
+
+// A program's outputs that run.
+const CODE = /\.[cm]?jsx?(?:\.map)?$/;
+
+/**
+ * What the command's `tsc` makes each of its programs with (frameworks.cjs):
+ * `createProgram`, but for the files it reads and the code it writes. What else
+ * it writes, as declarations are, is of the author's.
+ */
+function forCommand(ts) {
+    const { createProgram, getParsedCommandLineOfConfigFile, getTsBuildInfoEmitOutputFilePath, sys } = ts;
+    const { readFile } = sys;
+    const authored = written(readFile);
+    let bundled = false;
+    sys.readFile = (name, ...rest) => (bundled ? undefined : authored(name)) ?? readFile(name, ...rest);
+    const withNotes = (...asked) => {
+        const parsed = getParsedCommandLineOfConfigFile(...asked);
+        // TypeScript has had this function since 3.6, and notes since 3.4.
+        const notes = parsed && getTsBuildInfoEmitOutputFilePath?.(parsed.options);
+        if (notes)
+            parsed.options.tsBuildInfoFile = notesAt(notes, parsed.options.noEmit);
+        return parsed;
+    };
+    const create = (...asked) => {
+        const { options, host } = Array.isArray(asked[0]) ? { options: asked[1], host: asked[2] } : asked[0];
+        // One output for all files is not one file's to print: a program that
+        // writes one reads the copies.
+        bundled = !options.noEmit && Boolean(options.outFile || options.out);
+        const program = createProgram(...asked);
+        if (bundled)
+            return program;
+        const own = { ...program };
+        // Their declarations are nobody's.
+        const code = (author, transformers) => {
+            const { declaration, composite } = options;
+            try {
+                options.declaration = options.composite = undefined;
+                return print(ts, own, author, readFile(author.fileName), transformers).outputFiles;
+            }
+            finally {
+                Object.assign(options, { declaration, composite });
+            }
+        };
+        program.emit = (file, write = host.writeFile, token, only, transformers, ...rest) => {
+            const printed = new Map();
+            return own.emit(file, (name, text, mark, onError, sources, ...more) => {
+                const source = sources?.[0].fileName;
+                if (source === undefined || !CODE.test(name) || authored(source) === undefined)
+                    return write(name, text, mark, onError, sources, ...more);
+                // What it names is the file as it was transformed to be written.
+                if (!printed.has(source))
+                    printed.set(source, code(own.getSourceFile(source), transformers));
+                return write(name, printed.get(source).find((output) => output.name === name).text, mark, onError, sources, ...more);
+            }, token, only, transformers, ...rest);
+        };
+        return program;
+    };
+    return { createProgram: create, getParsedCommandLineOfConfigFile: withNotes };
+}
+
+module.exports = { forCommand, forTypeChecks };
