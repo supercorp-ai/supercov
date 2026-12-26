@@ -89,6 +89,31 @@ $traversers = new NodeTraverserFactory(
 );
 $writer = new MutantCodeFactory(new MutantCodePrinter(new InfectionPrettyPrinter()));
 
+// Two of the mutators keep the variable of the first `$x instanceof C` they
+// saw in the whole run, and leave out by it what another file has. Ours look
+// at one expression at a time, so Infection is asked with that forgotten too.
+$forgotten = static function (Node $node, callable $asked) use ($mutators): array {
+    if (!$node instanceof Node\Expr\BinaryOp\BooleanOr && !$node instanceof Node\Expr\BinaryOp\BooleanAnd) {
+        return $asked();
+    }
+    $kept = [];
+    foreach (['LogicalOr', 'LogicalAndAllSubExprNegation'] as $name) {
+        $kept[$name] = (function (): ?string {
+            [$seen, $this->seenVariabeName] = [$this->seenVariabeName, null];
+
+            return $seen;
+        })->call($mutators[$name]);
+    }
+    $made = $asked();
+    foreach ($kept as $name => $seen) {
+        (function () use ($seen): void {
+            $this->seenVariabeName = $seen;
+        })->call($mutators[$name]);
+    }
+
+    return $made;
+};
+
 $listed = [];
 foreach (file($list, FILE_IGNORE_NEW_LINES) as $line) {
     $mutant = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
@@ -130,13 +155,15 @@ foreach ($listed as $file => $ours) {
     $info = new SplFileInfo($path);
     $traversers->createEnrichmentTraverser($info, new EmptyTrace($info))->traverse($tree);
     $generator = new NodeMutationGenerator($mutators, $path, $tree, $tokens, $source);
-    $collector = new class($generator) extends NodeVisitorAbstract {
+    $collector = new class($generator, $forgotten) extends NodeVisitorAbstract {
         /** @var list<array{Node, \Infection\Mutation\Mutation}> */
         public array $found = [];
+        /** @var list<array{Node, \Infection\Mutation\Mutation}> with nothing kept of another expression */
+        public array $alone = [];
         /** @var list<array{int, int}> what Infection reads */
         public array $read = [];
 
-        public function __construct(private readonly NodeMutationGenerator $generator)
+        public function __construct(private readonly NodeMutationGenerator $generator, private readonly \Closure $forgotten)
         {
         }
 
@@ -145,7 +172,11 @@ foreach ($listed as $file => $ours) {
             if (LabelNodesAsEligibleVisitor::isEligible($node)) {
                 $this->read[] = [$node->getStartFilePos(), $node->getEndFilePos() + 1];
             }
-            foreach ($this->generator->generate($node) as $mutation) {
+            $asked = fn (): array => iterator_to_array($this->generator->generate($node), false);
+            foreach (($this->forgotten)($node, $asked) as $mutation) {
+                $this->alone[] = [$node, $mutation];
+            }
+            foreach ($asked() as $mutation) {
                 $this->found[] = [$node, $mutation];
             }
 
@@ -156,11 +187,14 @@ foreach ($listed as $file => $ours) {
 
     $original = $program($source);
     // program => the mutators that make it
-    $made = $theirs = [];
+    $made = $alone = $theirs = [];
     foreach ($collector->found as [$node, $mutation]) {
         $code = $program($writer->createCode($mutation));
         $theirs[] = [['file' => $file, 'line' => $node->getStartLine(), 'mutator' => $mutation->getMutatorName()], $code];
         $made[$code][] = $mutation->getMutatorName();
+    }
+    foreach ($collector->alone as [, $mutation]) {
+        $alone[$program($writer->createCode($mutation))][] = $mutation->getMutatorName();
     }
     $listedHere = [];
     foreach ($ours as $mutant) {
@@ -170,6 +204,8 @@ foreach ($listed as $file => $ours) {
             $show('OURS IS NO PHP', $mutant, $original, $code);
         } elseif (in_array($mutant['mutator'], $made[$code] ?? [], true)) {
             ++$same;
+        } elseif (in_array($mutant['mutator'], $alone[$code] ?? [], true)) {
+            $count('ours, left out for what Infection saw before', $mutant['mutator']);
         } elseif (isset($made[$code])) {
             $count('the same program under another name', "{$mutant['mutator']} for " . implode('/', array_unique($made[$code])));
         } elseif (array_filter($collector->read, static fn (array $range): bool => $range[0] <= $mutant['start'] && $mutant['end'] <= $range[1]) === []) {
@@ -184,6 +220,8 @@ foreach ($listed as $file => $ours) {
         }
         if ($code === $original) {
             $count('theirs, but it changes nothing', $mutant['mutator']);
+        } elseif (!in_array($mutant['mutator'], $alone[$code] ?? [], true)) {
+            $count('theirs, made for what Infection saw before', $mutant['mutator']);
         } elseif (isset($listedHere[$code])) {
             $count('the same program, listed once', "{$mutant['mutator']} by " . implode('/', array_unique($listedHere[$code])));
         } else {
