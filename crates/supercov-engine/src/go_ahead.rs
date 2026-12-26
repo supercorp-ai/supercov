@@ -1113,6 +1113,12 @@ struct Task {
     /// needs it.
     rank: u64,
     begun: bool,
+    done: bool,
+}
+
+/// TRACE: which way of starting ahead is being measured.
+fn mode() -> String {
+    std::env::var("SUPERCOV_GO_AHEAD_MODE").unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -1227,6 +1233,7 @@ impl Tasks {
             needed,
             rank,
             begun: false,
+            done: false,
         })
     }
 
@@ -1240,6 +1247,7 @@ impl Tasks {
             .position(|task| task.is_ready() && !task.needed)
         {
             self.tasks[at].begun = true;
+            self.tasks[at].done = true;
             let path = self.tasks[at].step.last_output();
             self.done(at, path, false);
         }
@@ -1310,6 +1318,9 @@ struct Making {
 
 impl Making {
     fn all(&self) {
+        if mode() == "wrap" {
+            return;
+        }
         let tasks = self.state().tasks.len();
         trace(&format!("ahead-plans {tasks}"));
         let at_once = std::thread::available_parallelism().map_or(1, usize::from);
@@ -1339,9 +1350,17 @@ impl Making {
             };
             let step = state.tasks[at].step.clone();
             let paths = state.tasks[at].paths.clone();
+            // TRACE: does everything else wait for this one?
+            let most = state.tasks.iter().filter(|task| !task.done);
+            let critical = most.map(|task| task.rank).max() == Some(state.tasks[at].rank);
             drop(state);
-            trace(&format!("ahead-begins {}", step.name));
-            let made = self.make(&step, paths);
+            let behind = match mode().as_str() {
+                "nice" => !critical,
+                "niceall" => true,
+                _ => false,
+            };
+            trace(&format!("ahead-begins {} behind={behind}", step.name));
+            let made = self.make(&step, paths, behind);
             trace(&format!(
                 "ahead-ends {} {:?}",
                 step.name,
@@ -1349,6 +1368,7 @@ impl Making {
             ));
             state = self.state();
             state.under_way -= 1;
+            state.tasks[at].done = true;
             if let Some((path, different)) = made {
                 state.done(at, Some(path), different);
             }
@@ -1359,7 +1379,12 @@ impl Making {
 
     /// Where the output of `last` is with the files as they are now, and
     /// whether it is another, once its tool passed and printed nothing.
-    fn make(&self, last: &Step, paths: Vec<Option<String>>) -> Option<(String, bool)> {
+    fn make(
+        &self,
+        last: &Step,
+        paths: Vec<Option<String>>,
+        behind: bool,
+    ) -> Option<(String, bool)> {
         let paths = paths.into_iter().collect::<Option<Vec<_>>>()?;
         let digests = paths
             .iter()
@@ -1375,7 +1400,7 @@ impl Making {
             if place.fill(&step, last, &self.kept).is_some() {
                 return Some((place.outputs[0].to_str()?.to_owned(), false));
             }
-            self.run(&step, &place, &paths)?;
+            self.run(&step, &place, &paths, behind)?;
             place.ready(&place.outputs[0])?;
         }
         let made = place.made()?;
@@ -1392,7 +1417,7 @@ impl Making {
         Some((made.to_str()?.to_owned(), !same))
     }
 
-    fn run(&self, step: &Step, place: &Place, paths: &[String]) -> Option<()> {
+    fn run(&self, step: &Step, place: &Place, paths: &[String], behind: bool) -> Option<()> {
         let outputs = place
             .outputs
             .iter()
@@ -1418,7 +1443,21 @@ impl Making {
             &place.said,
         )
         .ok()?;
-        let mut running = Command::new(&step.tool)
+        let mut tool = Command::new(&step.tool);
+        #[cfg(unix)]
+        if behind {
+            use std::os::unix::process::CommandExt as _;
+            // SAFETY: setpriority is a plain system call.
+            unsafe {
+                tool.pre_exec(|| {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = behind;
+        let mut running = tool
             .args(arguments)
             .current_dir(&step.directory)
             .env_clear()
