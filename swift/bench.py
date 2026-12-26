@@ -208,6 +208,92 @@ def sc_mutate():
     shutil.rmtree(os.path.join(out, "hits"), ignore_errors=True)
 
 
+def mutated_files():
+    """The files of the comparison: the sources that match `mutate`, or all of them."""
+    import fnmatch
+    entry = json.load(open(os.path.join(OUT, "sc-mutate-mutants.json")))
+    return sorted({m["path"] for m in entry})
+
+
+def muter_run():
+    """Muter on the same files and operators.
+
+    A mutant that does not compile stops Muter, so those that the compiler
+    rejected in the prototype's build get Muter's own `disable` comment first:
+    work that a developer would have to do by hand.
+    """
+    workers = [int(w) for w in os.environ.get("MUTER_WORKERS", "1").split(",")]
+    root = os.path.join(WORK, "muter")
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root)
+    for count in workers:
+        copy = os.path.join(root, f"w{count}", NAME)
+        shutil.copytree(SRC, copy, symlinks=True, ignore=lambda d, names: [n for n in names if n.startswith(".build")])
+        shifts = disable(copy)
+        run(f"muter-init-{count}", [os.environ["MUTER"], "init"], cwd=copy)
+        conf = os.path.join(copy, "muter.conf.yml")
+        text = open(conf).read()
+        extra = SPEC.get("tests", [])
+        if extra:
+            text = text.replace("arguments:\n- test\n", "arguments:\n- test\n" + "".join(f"- {w}\n" for w in extra))
+        open(conf, "w").write(text + f"mutationTestWorkers: {count}\n")
+        files = [w for f in mutated_files() for w in ("--files-to-mutate", f)]
+        report = os.path.join(OUT, f"muter-{count}.json")
+        run(f"muter-run-{count}", [os.environ["MUTER"], "run", *files, "--operators", *OPERATORS.split(","), "--format", "stryker", "--output", report,
+                                  "--skip-coverage", "--skip-update-check", "-c", conf], cwd=copy, timeout=int(os.environ.get("MUTER_LIMIT", "9000")))
+        show(f"muter-run-{count}")
+        json.dump(shifts, open(os.path.join(OUT, f"muter-{count}-shifts.json"), "w"))
+        logs = [os.path.join(root, f"w{count}", d) for d in os.listdir(os.path.join(root, f"w{count}")) if d.endswith("_logs")]
+        for folder in logs:
+            subprocess.run(["tar", "czf", os.path.join(OUT, f"muter-{count}-logs.tgz"), "-C", os.path.dirname(folder), os.path.basename(folder)])
+        if os.path.exists(report):
+            run(f"verdicts-{count}", [sys.executable, os.path.join(HERE, "verdicts.py"), report, os.path.join(OUT, "sc-mutate-mutants.json"),
+                                      os.path.join(OUT, f"muter-{count}-shifts.json"), os.path.join(OUT, f"verdicts-{count}.json")])
+            show(f"verdicts-{count}")
+        shutil.rmtree(os.path.join(root, f"w{count}"), ignore_errors=True)
+
+
+def disable(copy):
+    """Puts Muter's comment above each rejected mutant; returns the lines that were added, by file."""
+    path = os.path.join(OUT, "sc-mutate-rejected.json")
+    rejected = json.load(open(path)) if os.path.exists(path) else {}
+    shifts = {}
+    for name, keys in rejected.items():
+        file = os.path.join(copy, name)
+        data = open(file, "rb").read()
+        lines = data.split(b"\n")
+        starts, at = [], 0
+        for line in lines:
+            starts.append(at)
+            at += len(line) + 1
+        wanted = {}
+        for key in keys:
+            kind, *rest = key.split(":")
+            if kind == "m":
+                offset, operator = int(rest[0]), rest[2]
+                wanted.setdefault(max(i for i, s in enumerate(starts) if s <= offset), set()).add(operator)
+        out, added = [], []
+        for i, line in enumerate(lines):
+            if i in wanted:
+                out.append(b"// muter:disable next-line " + ", ".join(sorted(wanted[i])).encode())
+                added.append(i + 1)
+            out.append(line)
+        open(file, "wb").write(b"\n".join(out))
+        shifts[name] = added
+    print("comments added for Muter:", sum(len(v) for v in shifts.values()), flush=True)
+    return shifts
+
+
+def xcmutate_run():
+    """xcmutate on the same files, as its documentation says for Linux."""
+    run("xcmutate-help", [os.environ["XCMUTATE"], "run", "--help"])
+    subprocess.run("git config user.email bench@example.com; git config user.name bench; git add -A; git commit -qm base", shell=True, cwd=SRC)
+    run("xcmutate-run", [os.environ["XCMUTATE"], "run", "--package", ".", "--runner", "swiftpm", "--reporter", "text", "--reporter", "json", *mutated_files()],
+        timeout=int(os.environ.get("MUTER_LIMIT", "9000")))
+    show("xcmutate-run")
+    subprocess.run(f"find . -maxdepth 3 -name '*.json' -newer Package.swift -path '*xcmutate*' | head; cp -r xcmutate-report* {OUT}/ 2>/dev/null; true", shell=True, cwd=SRC)
+
+
 clone()
 subprocess.run("swift --version; nproc; grep -m1 'model name' /proc/cpuinfo; free -g | head -2", shell=True)
 for leg in LEGS:

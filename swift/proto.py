@@ -15,7 +15,7 @@ usage: proto.py coverage <package> <out> [option]...
 
 Nothing in <package> is written.
 """
-import concurrent.futures, fnmatch, json, mmap, os, re, shutil, signal, subprocess, sys, threading, time
+import concurrent.futures, fnmatch, json, mmap, os, re, shlex, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAC = sys.platform == "darwin"
@@ -228,8 +228,13 @@ package.targets += [
                 self.save()
                 return True
             dropped, lost = self.blame(text)
-            self.rounds.append({"seconds": took, "errors": len(dropped) + len(lost), "dropped": dropped[:200], "lost": lost[:20]})
-            say(f"build {attempt}: {took}s, {len(dropped)} edits rejected, {len(lost)} errors not ours")
+            took_check = 0
+            if dropped:
+                self.timed("rewrite", self.rewrite)
+                more, took_check, passes = self.check(text)
+                dropped += more
+            self.rounds.append({"seconds": took, "check": took_check, "errors": len(dropped) + len(lost), "dropped": dropped[:400], "lost": lost[:20]})
+            say(f"build {attempt}: {took}s, check {took_check}s, {len(dropped)} edits rejected, {len(lost)} errors not ours")
             for key in dropped[:12]:
                 say("   ", *key)
             for key in lost[:12]:
@@ -238,8 +243,65 @@ package.targets += [
                 say(text[-3000:])
                 self.save()
                 return False
-            self.timed("rewrite", self.rewrite)
         return False
+
+    def check(self, text):
+        """Compiles every rewritten file of the modules that failed, all at once and without output.
+
+        SwiftPM stops at the first failing files, so on its own it would take a build for each batch
+        of rejected edits. Its log has the compiler command, which works for the other files too.
+        """
+        start, dropped, passes = time.monotonic(), [], 0
+        commands = {}
+        for match in re.finditer(r"Failed frontend command:\n([^\n]+)", text):
+            words = shlex.split(match[1])
+            commands[words[words.index("-module-name") + 1]] = words
+        roots = [os.path.realpath(self.copy), self.copy]
+        rel = lambda path: next((os.path.relpath(path, r) for r in roots if path.startswith(r + "/")), None)
+        for words in commands.values():
+            base, sources, at = [], [], 1
+            while at < len(words):
+                word = words[at]
+                if word == "-primary-file":
+                    at += 1
+                    continue
+                if word in ("-o", "-emit-dependencies-path", "-emit-const-values-path", "-emit-reference-dependencies-path", "-serialize-diagnostics-path", "-index-unit-output-path",
+                            "-index-store-path", "-supplementary-output-file-map", "-output-filelist", "-index-unit-output-path-filelist", "-debug-module-path"):
+                    at += 2
+                    continue
+                if word in ("-filelist", "-primary-filelist"):
+                    if word == "-filelist" and os.path.exists(words[at + 1]):
+                        sources += open(words[at + 1]).read().split("\n")[:-1]
+                    at += 2
+                    continue
+                if word in ("-c", "-index-system-modules"):
+                    at += 1
+                    continue
+                (sources if word.endswith(".swift") and word.startswith("/") else base).append(word)
+                at += 1
+            ours = [p for p in sources if self.state["files"].get(rel(p), {}).get("slots")]
+            while ours and passes < 12:
+                passes += 1
+                share = max(1, min(8, -(-len(ours) // (os.cpu_count() or 2))))
+                groups = [ours[i:i + share] for i in range(0, len(ours), share)]
+                def one(group):
+                    chosen = set(group)
+                    files = [w for p in sources for w in (("-primary-file", p) if p in chosen else (p,))]
+                    done = subprocess.run([words[0], base[0], "-emit-sil", *files, *base[1:], *[w for _ in group for w in ("-o", "/dev/null")]],
+                                          cwd=self.copy, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                    return ANSI.sub("", done.stdout.decode(errors="replace"))
+                with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 2) as pool:
+                    texts = list(pool.map(one, groups))
+                found, lost = self.blame("\n".join(texts))
+                dropped += found
+                if not found:
+                    if lost:
+                        say("    check:", lost[:3])
+                    break
+                self.timed("rewrite", self.rewrite)
+                again = {f[0] for f in found}
+                ours = [p for p in ours if rel(p) in again]
+        return dropped, round(time.monotonic() - start, 2), passes
 
     def blame(self, text):
         """The edits that compiler errors point into, innermost first."""
@@ -287,7 +349,7 @@ def prepare(project):
         say(json.dumps(project.times))
         return False
     ok = project.timed("build", project.build)
-    say(json.dumps({"mode": project.mode, "changed": changed, "slots": project.state["next"], "times": project.times, "rounds": [{k: r[k] for k in ("seconds", "errors")} for r in project.rounds], "ok": ok}))
+    say(json.dumps({"mode": project.mode, "changed": changed, "slots": project.state["next"], "times": project.times, "rounds": [{k: r.get(k, 0) for k in ("seconds", "check", "errors")} for r in project.rounds], "ok": ok}))
     return ok
 
 

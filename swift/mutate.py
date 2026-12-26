@@ -147,7 +147,7 @@ def run(project, prepare):
     for r in results:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     rejected = {p: k for p, k in project.state["skip"].items() if k}
-    summary = {"mutants": len(results), "status": counts, "workers": workers, "times": project.times, "rounds": [{k: r[k] for k in ("seconds", "errors")} for r in project.rounds],
+    summary = {"mutants": len(results), "status": counts, "workers": workers, "times": project.times, "rounds": [{k: r.get(k, 0) for k in ("seconds", "check", "errors")} for r in project.rounds],
                "rejected": sum(len(k) for k in rejected.values()), "slots": project.state["next"], "limit": limit, "control failures": len(wrong)}
     json.dump(results, open(os.path.join(project.out, "mutants.json"), "w"), indent=0)
     json.dump(rejected, open(os.path.join(project.out, "rejected.json"), "w"), indent=0)

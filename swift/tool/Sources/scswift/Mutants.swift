@@ -221,6 +221,7 @@ final class Mutants: SyntaxVisitor {
   private func bare(_ node: Syntax) -> Range<Int> {
     if let inner = node.as(TryExprSyntax.self) { return bare(Syntax(inner.expression)) }
     if let inner = node.as(AwaitExprSyntax.self) { return bare(Syntax(inner.expression)) }
+    if let inner = node.as(UnsafeExprSyntax.self) { return bare(Syntax(inner.expression)) }
     return node.range
   }
 
