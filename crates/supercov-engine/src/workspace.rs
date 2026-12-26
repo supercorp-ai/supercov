@@ -1118,7 +1118,7 @@ impl Walk<'_> {
             from.parent().expect("entry parent").join(&link)
         };
         let Some(lexical_target) = lexical_normalize(&unresolved_target) else {
-            return self.leads_out(from, &link, to);
+            return self.leads_out(from, &link, None, to);
         };
         // A dangling symlink is a fact of the user's tree that their own
         // tooling tolerates: npm and pnpm workspaces routinely leave links
@@ -1139,7 +1139,11 @@ impl Walk<'_> {
                 .as_deref()
                 .is_some_and(|target| !inside(roots.canonical_source, target));
         if escapes {
-            return self.leads_out(from, &link, to);
+            #[cfg(unix)]
+            let around = self.around(&lexical_target, canonical_target.as_deref());
+            #[cfg(not(unix))]
+            let around = None;
+            return self.leads_out(from, &link, around, to);
         }
         let local_target = lexical_target.strip_prefix(roots.source);
         let local_target = local_target.expect("a link that stays is inside the project");
@@ -1183,19 +1187,46 @@ impl Walk<'_> {
             .map_err(|error| io_error(to, error))
     }
 
-    /// Leaves the link at `from`, which says `link`, out of the project's copy
-    /// at `to`, as it leads out of the project. One of another package leads
+    /// Where in the copy `target` is, what a link of the project leads to:
+    /// `resolved`, if that is there. Only what its repository has is around
+    /// the copy as it is around the project.
+    #[cfg(unix)]
+    fn around(&self, target: &Path, resolved: Option<&Path>) -> Option<PathBuf> {
+        let roots = self.roots;
+        let (tree, project) = enclosing_tree(roots.source)?;
+        let canonical = tree_around(roots.canonical_source, &project);
+        if resolved.is_some_and(|resolved| !inside(canonical, resolved)) {
+            return None;
+        }
+        let local = target.strip_prefix(&tree).ok()?;
+        Some(tree_around(roots.final_destination, &project).join(local))
+    }
+
+    /// Makes the link at `from`, which says `link` and leads out of the
+    /// project, in the copy, at `to`, where the copy has what it leads to
+    /// `around` it. Otherwise it is left out. One of another package leads
     /// where it did.
     fn leads_out(
         &self,
         from: &Path,
         link: &Path,
+        #[cfg_attr(windows, allow(unused_variables))] around: Option<PathBuf>,
         #[cfg_attr(windows, allow(unused_variables))] to: &Path,
     ) -> Result<(), WorkspaceError> {
         #[cfg(unix)]
         if self.beside.is_some() {
             // fault-site: workspace.walk.link-out
             return create_link(from, to, false).map_err(|error| io_error(to, error));
+        }
+        #[cfg(unix)]
+        if let Some(around) = around {
+            let link = if link.is_absolute() {
+                pathdiff(to, &around)
+            } else {
+                link.to_owned()
+            };
+            // fault-site: workspace.walk.link-around
+            return create_link(&link, to, false).map_err(|error| io_error(to, error));
         }
         omit_escaping_link(from, link);
         Ok(())
