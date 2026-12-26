@@ -112,6 +112,9 @@ impl Asked {
                 match (&*option, asked.builds) {
                     ("p" | "project", false) => asked.named.extend(rest.next().map(PathBuf::from)),
                     ("ignoreconfig", _) => asked.alone = on,
+                    ("jsx", false) => {
+                        asked.given.insert("jsx".into(), Value::Null);
+                    }
                     ("sourcemap" | "inlinesourcemap", true) => {
                         let value = if on { "true" } else { "false" };
                         asked.code.extend([argument.clone(), value.into()]);
@@ -167,11 +170,14 @@ impl Project {
     }
 
     /// Whether the code of each file is the same without what the file
-    /// imports. It is for a compiler that sees one file at a time, but for
-    /// what decorators are told of imported types.
+    /// imports. It is where its imports stay as they are written, and where
+    /// it is for a compiler that sees one file at a time, but that an import
+    /// of React is left out if JSX finds a runtime of its own. What decorators
+    /// are told of a type depends on what the type is.
     fn stands_alone(&self) -> bool {
         let on = |option| self.on(option) == Some(true);
-        (on("isolatedModules") || on("verbatimModuleSyntax")) && !on("emitDecoratorMetadata")
+        let isolated = on("isolatedModules") && !self.options.contains_key("jsx");
+        (on("verbatimModuleSyntax") || isolated) && !on("emitDecoratorMetadata")
     }
 }
 
@@ -1636,9 +1642,27 @@ mod tests {
         let two = r#"
             put dist/a.js
             case "$*" in *--noResolve*) ;; *) put dist/b.js;; esac"#;
-        let cases: [(&str, &str, &[&str], &[&str]); 7] = [
+        let cases: [(&str, &str, &[&str], &[&str]); 10] = [
             (one, r#""isolatedModules": true"#, &[], &[alone]),
             (one, r#""verbatimModuleSyntax": true"#, &[], &[alone]),
+            (
+                one,
+                r#""verbatimModuleSyntax": true, "jsx": "react-jsx""#,
+                &[],
+                &[alone],
+            ),
+            (
+                one,
+                r#""isolatedModules": true, "jsx": "react-jsx""#,
+                &[],
+                &[whole],
+            ),
+            (
+                one,
+                r#""isolatedModules": true"#,
+                &["--jsx", "react-jsx"],
+                &["workspace/p -p . --jsx react-jsx CODE ALONE"],
+            ),
             (one, r#""isolatedModules": false"#, &[], &[whole]),
             (
                 one,

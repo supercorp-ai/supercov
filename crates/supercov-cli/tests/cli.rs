@@ -19803,7 +19803,7 @@ fn a_tools_change_to_a_file_edited_while_the_command_ran_is_kept_back() {
     let project = Project::empty("kept-back");
     project.write(
         "package.json",
-        r#"{ "name": "kept-back", "scripts": { "test": "oxlint --fix src && node edit.cjs && node --test test/fee.test.js" } }"#,
+        r#"{ "name": "kept-back", "scripts": { "test": "oxlint --fix src && oxlint --fix src && node edit.cjs && node --test test/fee.test.js" } }"#,
     );
     project.write(".gitignore", "node_modules\n.supercov\n");
     project.write(
