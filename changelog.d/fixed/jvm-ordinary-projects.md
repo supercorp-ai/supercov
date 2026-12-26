@@ -10,6 +10,8 @@
     with `+"text"`, loops on one line, and contracts named in full.
   - A `pom.xml` beside a Gradle build: the build your command starts is the one
     measured.
+  - Kotlin modules without Java that compile for another JVM version than the
+    build's Java would ("Inconsistent JVM Target Compatibility").
   - Maven modules whose parent has a parent of its own, and JUnit dependencies
     declared on one line in a Gradle script.
   - `supercov mutants`: values returned to a written type (`fun size(): Long =
