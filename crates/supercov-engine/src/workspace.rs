@@ -50,6 +50,16 @@ pub(crate) fn is_left_out(local: &Path) -> bool {
         || names().any(|name| name == "node_modules" || NESTED_EXCLUSIONS.contains(&name))
 }
 
+/// Whether `local`, a path in the project as [`local_name`] has it, is a
+/// lock Gradle took on what it keeps in `.gradle`. The build that took it may
+/// be running still, an IDE's or the one that started this run, and Windows
+/// then lets nothing read the file: the copy failed on `checksums.lock`. What
+/// a lock guards is no use without it, and Gradle makes it again, as in a
+/// fresh checkout.
+fn is_gradle_lock(local: &str) -> bool {
+    local.ends_with(".lock") && local.split('/').any(|name| name == ".gradle")
+}
+
 /// Whether the copy uses a virtual environment of the project's own, linked
 /// in rather than copied: what the command does to it, it does to the
 /// project's. Read to the depth a project keeps one at -- `.venv`, or a
@@ -905,7 +915,7 @@ impl Walk<'_> {
                 if name == "node_modules" {
                     self.launchers.push((from.join(".bin"), to.join(".bin")));
                 }
-            } else if kind.is_file() {
+            } else if kind.is_file() && !is_gradle_lock(&path) {
                 self.files.push((from, to));
             }
             // A socket or FIFO -- a dev server's `tmp/puma.sock`, a database
@@ -5393,6 +5403,32 @@ mod tests {
         assert!(fs::symlink_metadata(workspace.join("examples/app/lib/pkg")).is_err());
         assert!(workspace.join("src/index.js").exists());
         lock.release().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A Gradle task that ran Supercov on its own build failed on Windows:
+    /// that build holds its locks, and there nothing else may read the file.
+    #[test]
+    fn a_lock_gradle_holds_is_not_copied() {
+        let root = project();
+        let state = root.join(".gradle/8.1.1/checksums");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("md5-checksums.bin"), "sums").unwrap();
+        fs::write(state.join("checksums.lock"), "held").unwrap();
+        fs::write(root.join("yarn.lock"), "versions").unwrap();
+        let held = std::fs::File::options()
+            .write(true)
+            .open(state.join("checksums.lock"))
+            .unwrap();
+        held.lock().unwrap();
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        let workspace = prepare_isolated_workspace(&root, "run", &lock).unwrap();
+        let copied = workspace.join(".gradle/8.1.1/checksums");
+        assert!(copied.join("md5-checksums.bin").is_file());
+        assert!(!copied.join("checksums.lock").exists());
+        assert!(workspace.join("yarn.lock").is_file());
+        lock.release().unwrap();
+        drop(held);
         fs::remove_dir_all(root).unwrap();
     }
 
