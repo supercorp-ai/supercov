@@ -5816,8 +5816,8 @@ impl Enumerator<'_> {
                         };
                         Constant::Number(value as f64)
                     }
-                    (Constant::Bool(a), "and", Constant::Bool(b)) => Constant::Bool(a && b),
-                    (Constant::Bool(a), "or", Constant::Bool(b)) => Constant::Bool(a || b),
+                    (Constant::Bool(a), "and", Constant::Bool(b)) => Constant::Bool(a & b),
+                    (Constant::Bool(a), "or", Constant::Bool(b)) => Constant::Bool(a | b),
                     (Constant::Bool(a), "xor", Constant::Bool(b)) => Constant::Bool(a != b),
                     _ => return None,
                 })
@@ -5992,6 +5992,9 @@ impl Enumerator<'_> {
                         }
                     }
                     "toLong" | "roundToLong" => Ty::Prim(Prim::Long),
+                    // A string's is a property in Kotlin: a call is a Java
+                    // method's, an Int of `CharSequence` or a Long of `File`.
+                    "length" => Ty::Unknown,
                     "toDouble" => Ty::Prim(Prim::Double),
                     "toFloat" => Ty::Prim(Prim::Float),
                     "toString"
