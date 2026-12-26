@@ -4,7 +4,7 @@
 
   <groupId>com.supercov</groupId>
   <artifactId>supercov-maven-plugin</artifactId>
-  <version>5.2.13</version>
+  <version>5.2.14</version>
   <packaging>maven-plugin</packaging>
 
   <name>Supercov Maven Plugin</name>
