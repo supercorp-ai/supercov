@@ -1,1 +1,0 @@
-- `supercov runs <run> test <id>` shows that test where the names of other tests hold its id. It listed all of them, and there was no way to ask for the one.
