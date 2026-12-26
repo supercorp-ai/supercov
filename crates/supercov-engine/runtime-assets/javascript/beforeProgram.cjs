@@ -443,19 +443,25 @@ module.exports = async function beforeProgram() {
             resolveBack();
         }
     };
-    // Some packages get code of Supercov's added as they compile (frameworks.cjs).
-    const ADDED_TO = /[\\/](?:next[\\/]dist[\\/](?:build[\\/]output[\\/]log|server[\\/]config|lib[\\/]verify-typescript-setup)|send[\\/]index|jest-runtime[\\/]build[\\/]index)\.js$/;
+    // Some packages get code of Supercov's added as they compile, or have what
+    // they export changed once they have run (frameworks.cjs).
+    const ADDED_TO = /[\\/](?:next[\\/]dist[\\/](?:build[\\/]output[\\/]log|server[\\/]config|lib[\\/]verify-typescript-setup)|send[\\/]index|jest-runtime[\\/]build[\\/]index|ts-node[\\/]dist[\\/]resolver-functions|ts-jest[\\/]dist[\\/](?:legacy[\\/])?compiler[\\/]ts-compiler)\.js$/;
     const compile = Module.prototype._compile;
     Module.prototype._compile = function _compile(content, filename, ...rest) {
         resolveBack();
+        let added = false;
         if (typeof content === "string" && typeof filename === "string") {
-            if (ADDED_TO.test(filename))
+            added = ADDED_TO.test(filename);
+            if (added)
                 content = part("./frameworks.cjs").appended(content, filename);
             content = hooks.NODE_COVERAGE_FILTERS
                 ? hooks.mapToCopy(content, filename)
                 : hooks.compiled(content, filename);
         }
-        return Reflect.apply(compile, this, [content, filename, ...rest]);
+        const result = Reflect.apply(compile, this, [content, filename, ...rest]);
+        if (added)
+            part("./frameworks.cjs").loaded(this.exports, filename);
+        return result;
     };
     if (hooks.RESOLVE_HOOK) {
         resolveHooks = registerHooks({ resolve: hooks.resolveSync });

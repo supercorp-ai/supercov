@@ -1,7 +1,8 @@
 "use strict";
 // Code added to some packages as a process loads them: Next.js, `send` (which
-// Express serves files with) and Jest's runtime each take the copy for
-// something it is not, or do again for every test file what a run needs once.
+// Express serves files with), Jest's runtime, ts-node and ts-jest each take the
+// copy for something it is not, or do again for every test file what a run needs
+// once.
 const Module = require("node:module");
 const { resolve, sep } = require("node:path");
 const { files } = require("./processStart.cjs");
@@ -204,6 +205,76 @@ const jestRuntime = `
 })((module.exports.default ?? module.exports).prototype, process.__SUPERCOV_JEST_MODULE__); } catch {}
 `.replace(/\n\s*/g, " ");
 
+// ts-node and ts-jest check types as they compile: each file a process loads
+// that their TypeScript has not seen makes another program, and TypeScript from
+// 5.6 on asks of every file in one that is a package's what the nearest
+// package.json says. A host that keeps what it resolved is asked once. Theirs
+// are not, so each of a suite's test files had the same few hundred package.json
+// files parsed again, for every declaration file beside them: half the time
+// NestJS's own tests took, plain. Both keep the text they read of a file for the
+// life of the process, so what one says is the same each time, and is kept with
+// it.
+//
+// The cache is one of its own, of what package.json files say and nothing else:
+// TypeScript reports what went wrong with a lookup it finds in a host's cache,
+// and has none here. Both look modules up in another.
+const keepsPackages = (host, ts, cwd, getCanonicalFileName, options) => {
+    // TypeScript words what it traces of its lookups by where it found it.
+    if (options.traceResolution)
+        return;
+    const cache = ts.createModuleResolutionCache(cwd, getCanonicalFileName, options);
+    host.getModuleResolutionCache ??= () => cache;
+};
+// Nor does ts-node keep where a package of types is, which each program asks
+// again of every file that names one. It may change the answer it gets, so gets
+// its own.
+const keepsTypes = (ts, options) => {
+    const answers = new Map();
+    const resolveTypeReferenceDirective = (name, file, asked, ...rest) => {
+        const [, redirected, cache, mode] = rest;
+        // Asked another way, it is for something else.
+        if (asked !== options || options.traceResolution || redirected !== undefined || cache !== undefined)
+            return ts.resolveTypeReferenceDirective(name, file, asked, ...rest);
+        // TypeScript looks from the file's directory up, and less far for the
+        // file it makes up for the packages of types a program takes in unasked.
+        const from = file.endsWith("/__inferred type names__.ts") ? file : file.slice(0, file.lastIndexOf("/"));
+        const key = `${mode}\0${name}\0${from}`;
+        let answer = answers.get(key);
+        if (answer === undefined)
+            answers.set(key, answer = ts.resolveTypeReferenceDirective(name, file, asked, ...rest));
+        const { resolvedTypeReferenceDirective: found } = answer;
+        return { ...answer, resolvedTypeReferenceDirective: found && { ...found } };
+    };
+    return Object.create(ts, { resolveTypeReferenceDirective: { value: resolveTypeReferenceDirective } });
+};
+const tsNode = (exports) => {
+    const { createResolverFunctions } = exports;
+    exports.createResolverFunctions = (asked) => {
+        const { ts, cwd, getCanonicalFileName, config: { options } } = asked;
+        // Before 10.5 ts-node called it `serviceHost`.
+        keepsPackages(asked.host ?? asked.serviceHost, ts, cwd, getCanonicalFileName, options);
+        return createResolverFunctions({ ...asked, ts: keepsTypes(ts, options) });
+    };
+};
+// ts-jest makes its host where it makes the service, which it asks of the
+// TypeScript it holds.
+const tsJest = ({ TsCompiler: { prototype } }) => {
+    const create = prototype._createLanguageService;
+    prototype._createLanguageService = function () {
+        const ts = this._ts;
+        const canonical = ts.sys.useCaseSensitiveFileNames ? (name) => name : (name) => name.toLowerCase();
+        this._ts = Object.create(ts, { createLanguageService: { value: (host, ...rest) => {
+            keepsPackages(host, ts, this.configSet.cwd, canonical, this._initialCompilerOptions);
+            return ts.createLanguageService(host, ...rest);
+        } } });
+        try {
+            return create.call(this);
+        } finally {
+            this._ts = ts;
+        }
+    };
+};
+
 // `next build` type-checks in a worker of its own instead of running tsc. A
 // probe in a condition stops TypeScript narrowing through it, so an inferred
 // return type widens, and a file outside the source roots that calls the
@@ -239,4 +310,12 @@ function appended(content, filename) {
     return content;
 }
 
-module.exports = { appended };
+/** One of these packages' files has run: what it exports may be changed. */
+function loaded(exports, filename) {
+    if (/[\\/]ts-node[\\/]dist[\\/]resolver-functions\.js$/.test(filename))
+        tsNode(exports);
+    if (/[\\/]compiler[\\/]ts-compiler\.js$/.test(filename))
+        tsJest(exports);
+}
+
+module.exports = { appended, loaded };
