@@ -16,6 +16,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -135,6 +136,16 @@ def annotate(at):
             print(f"annotated {source.relative_to(at)}", flush=True)
 
 
+def memory():
+    """What takes the machine's memory, every 20 seconds."""
+    with (out / "logs" / "memory.log").open("w") as stream:
+        while True:
+            free = subprocess.run("free -m | sed -n 2p | tr -s ' '; ps -eo rss,comm --sort=-rss --no-headers | head -4 | tr -s ' ' | tr '\n' ';'; ps -e --no-headers | wc -l", shell=True, capture_output=True, text=True).stdout
+            stream.write(f"{time.strftime('%H:%M:%S')} {' | '.join(free.split(chr(10)))}\n")
+            stream.flush()
+            time.sleep(20)
+
+
 def stryker(runner, extra):
     at = clone(f"stryker-{runner}")
     if "--annotate" in extra:
@@ -152,7 +163,11 @@ def stryker(runner, extra):
         "-r json -r cleartext -r html", "--verbosity info --log-to-file", f"--output {results}",
         *(["--test-runner mtp"] if runner == "mtp" else []), *map(shlex.quote, extra),
     ])
-    run(f"stryker-{runner}", f"{binary} {options}", tests, limit=limit, env=env)
+    # A machine that runs out of memory is lost with its logs, so only the tool may run out.
+    bound = f'sudo -E systemd-run --scope -q -p MemoryMax=13G -p MemorySwapMax=0 --uid={os.getuid()} --gid={os.getgid()} env PATH="$PATH" HOME="$HOME"'
+    threading.Thread(target=memory, daemon=True).start()
+    run(f"stryker-{runner}", f"{bound} {binary} {options}", tests, limit=limit, env=env)
+    subprocess.run("sudo dmesg | grep -iE 'out of memory|oom-kill' | tail -5; tail -3 " + str(out / "logs" / "memory.log"), shell=True)
     # The trace log is hundreds of megabytes on a big project: its end says why it stopped.
     for log in glob.glob(str(results / "**" / "*.txt"), recursive=True):
         if os.path.getsize(log) > 20_000_000:

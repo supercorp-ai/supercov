@@ -1,14 +1,8 @@
 {
-  "baselines": [],
+  "baselines": [
+    {"project": "mediatr", "leg": "stryker mtp", "options": "env:AssemblyVersion=15.0.0.0", "tag": "version-memory"}
+  ],
   "prototypes": [
-    {"project": "guardclauses", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
-    {"project": "fluentvalidation", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
-    {"project": "mediatr", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
-    {"project": "serilog", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
-    {"project": "polly", "script": "final.py", "steps": "coverage", "tag": "final-coverage"},
-    {"project": "humanizer", "script": "final.py", "steps": "coverage 2", "tag": "final-coverage"},
-    {"project": "serilog", "script": "final.py", "steps": "mutation", "tag": "final-mutation"},
-    {"project": "serilog", "script": "final.py", "steps": "mutation -c 4", "tag": "final-mutation-c4"},
-    {"project": "mediatr", "script": "truth.py", "tag": "truth"}
+    {"project": "polly", "script": "final.py", "steps": "coverage", "tag": "final-coverage"}
   ]
 }

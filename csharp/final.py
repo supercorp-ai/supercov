@@ -100,8 +100,9 @@ def coverage():
         elif tool == "coverlet" and not mtp:
             p.run(label, test(extra, f'--collect "XPlat Code Coverage" --results-directory {out}/coverlet/{mark} {settings}'), at["coverlet"], check=False)
         elif tool == "microsoft":
-            command = test(extra)
-            p.run(label, f"""{tools}/dotnet-coverage collect -f cobertura -o {out}/microsoft/{mark}.xml "{f"bash -c '{command}'" if "&&" in command else command}" """, at["microsoft"], check=False)
+            # A test program that is started directly is built first, outside the collector.
+            first, _, last = test(extra).rpartition(" && ")
+            p.run(label, f"""{first + " && " if first else ""}{tools}/dotnet-coverage collect -f cobertura -o {out}/microsoft/{mark}.xml "{last}" """, at["microsoft"], check=False)
         elif tool == "ours":
             ours(label, test(f"{extra} {inside}" if build else extra), cold)
         elif tool == "ours+tests":
