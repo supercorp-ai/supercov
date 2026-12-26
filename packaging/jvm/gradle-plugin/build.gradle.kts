@@ -49,7 +49,9 @@ tasks.test {
     useJUnitPlatform()
     systemProperty("supercov.test.version", version)
     systemProperty("supercov.test.repository", layout.buildDirectory.dir("repository").get().asFile.toURI())
-    systemProperty("supercov.test.release", file("../build/release").toURI())
+    // Where they download Supercov from: with -Preleased, from this version's
+    // release, as every other build does.
+    systemProperty("supercov.test.release", if (providers.gradleProperty("released").isPresent) "" else file("../build/release").toURI())
     testLogging {
         events("passed", "failed", "skipped")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL

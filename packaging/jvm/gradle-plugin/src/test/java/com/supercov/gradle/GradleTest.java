@@ -137,7 +137,8 @@ class GradleTest {
         write("settings.gradle", "pluginManagement { repositories { " + REPOSITORY + "; gradlePluginPortal() } }\n" + plugin
             + "rootProject.name = 'shop'\ninclude 'core', 'web'\n");
         write("build.gradle", "");
-        write("gradle.properties", "supercov.base=main\nsupercov.downloadUrl=" + System.getProperty("supercov.test.release") + "\n"
+        String release = System.getProperty("supercov.test.release");
+        write("gradle.properties", "supercov.base=main\n" + (release.isEmpty() ? "" : "supercov.downloadUrl=" + release + "\n")
             // The builds started here end soon after the tests do.
             + "org.gradle.daemon.idletimeout=20000\n");
         String module = "plugins { id 'java' }\nrepositories { mavenCentral() }\n"

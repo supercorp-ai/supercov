@@ -1,0 +1,11 @@
+<!-- Who publishes to Maven Central: a user token of its portal, from the
+     environment of the release workflow. -->
+<settings>
+  <servers>
+    <server>
+      <id>central</id>
+      <username>${env.MAVEN_CENTRAL_USERNAME}</username>
+      <password>${env.MAVEN_CENTRAL_PASSWORD}</password>
+    </server>
+  </servers>
+</settings>
