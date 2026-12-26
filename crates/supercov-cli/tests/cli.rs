@@ -13235,6 +13235,67 @@ fn a_go_run_names_the_tests_it_could_not_claim_and_the_files_it_could_not_read()
     );
 }
 
+/// Go and Java: each outcome of a compound condition is counted and named
+/// once, and a condition written over two lines says which values would show
+/// each part of it, as one on a single line does.
+#[test]
+fn a_compound_condition_s_outcomes_are_counted_and_named_once() {
+    // `if` on `a` with either `b` or `c`, over two lines, and `if` on `a`
+    // alone: four outcomes. The test is `true` for both, so each has never
+    // been false.
+    let check = |project: &Project, command: &[&str], file: &str| {
+        project.git(&["init", "-q"]);
+        project.commit("fixture");
+        project.supercov(&[&["--"], command].concat()).succeeds();
+        let summary = project.supercov(&["runs", "latest"]).succeeds();
+        assert!(summary.contains("Branches   50.00% (2/4)"), "{summary}");
+        let shown = project
+            .supercov(&["runs", "latest", "file", file])
+            .succeeds();
+        contains_all(
+            &shown,
+            &[
+                "Branch outcomes not taken       2",
+                "`a` was never false; needs `a` false, decision false",
+                "`b` was never false; needs `a` true, `b` false, `c` false, decision false",
+            ],
+        );
+        assert_eq!(shown.matches("decision never false").count(), 2, "{shown}");
+    };
+
+    if let Some(go) = go() {
+        let project = Project::empty("go-outcomes");
+        project.write("go.mod", "module example.com/w\n\ngo 1.22\n");
+        project.write(
+            "w.go",
+            "package w\n\nfunc Open(a, b, c bool) int {\n\tn := 0\n\tif a &&\n\t\t(b || c) {\n\t\tn++\n\t}\n\tif a {\n\t\tn++\n\t}\n\treturn n\n}\n",
+        );
+        project.write(
+            "w_test.go",
+            "package w\n\nimport \"testing\"\n\nfunc TestOpen(t *testing.T) {\n\tif got := Open(true, true, false); got != 2 {\n\t\tt.Fatal(got)\n\t}\n}\n",
+        );
+        check(&project, &[go, "test", "./..."], "w.go");
+    }
+
+    let maven = std::process::Command::new("mvn")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if maven {
+        let project = Project::empty("java-outcomes");
+        small_maven_project(&project);
+        project.write(
+            "src/main/java/w/W.java",
+            "package w;\n\npublic class W {\n    public static int open(boolean a, boolean b, boolean c) {\n        int n = 0;\n        if (a\n                && (b || c)) {\n            n++;\n        }\n        if (a) {\n            n++;\n        }\n        return n;\n    }\n}\n",
+        );
+        project.write(
+            "src/test/java/w/WTest.java",
+            "package w;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass WTest {\n    @Test\n    void open() {\n        assertEquals(2, W.open(true, true, false));\n    }\n}\n",
+        );
+        check(&project, &["mvn", "-q", "test"], "src/main/java/w/W.java");
+    }
+}
+
 #[test]
 fn a_run_of_one_test_script_points_at_the_whole_suite_however_it_was_named() {
     let project = Project::cart("scripts");

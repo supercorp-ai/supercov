@@ -282,7 +282,9 @@ try {
   for (const metric of ['lines', 'branches', 'mcdcConditions']) {
     assert.equal(entry.covered[metric], entry.totals[metric], `flow/flow.go: ${metric}\n${report}`);
   }
-  assert.ok(entry.totals.mcdcConditions > 0, report);
+  // Counted by hand: each way a condition, a loop or a switch can go, once,
+  // the two of a compound condition too; and each part of a compound one.
+  assert.deepEqual([entry.totals.branches, entry.totals.mcdcConditions], [47, 17], report);
   assert.equal(entry.measurementLimitations, 0, report);
   // Every construct is read for what a test would have to catch, too.
   const assessed = await assessWithStandIn(binary, root, {});
