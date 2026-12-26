@@ -90,7 +90,7 @@ jobs:
         name: Build the plugins
         run: |
           (cd packaging/jvm/gradle-plugin && ./gradlew publishAllPublicationsToTestRepository)
-          (cd packaging/jvm/maven-plugin && ./mvnw -B -ntp install -DskipTests)
+          (cd packaging/jvm/maven-plugin && ./mvnw -B -ntp install -DskipTests -DskipITs)
       - if: matrix.what == 'proof'
         run: node scripts/jvm-plugins-proof.mjs
       # A failure here ends this commit's other runs too: no waiting on them.

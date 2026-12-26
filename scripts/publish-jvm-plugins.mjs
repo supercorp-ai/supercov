@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 // Publish the Gradle plugin on the Gradle Plugin Portal, or the Maven plugin
 // on Maven Central, unless this version is there already. The release has to
-// be out: the plugin's own tests run first, on what is about to be published,
-// and it downloads Supercov from the release in them.
+// be out: the plugin's own tests run first, and it downloads Supercov from the
+// release in them.
 //
 // Usage: node scripts/publish-jvm-plugins.mjs <gradle|maven> <--every|--weekly|--dry-run>
 //   --every    this release, whichever it is
 //   --weekly   only where the newest version there is a week old. Maven
 //              Central takes seven releases a month from an organization for
 //              free, and Supercov makes more.
-//   --dry-run  makes what would be published, signed, and uploads nothing.
-//              Its tests take the archive `jvm-release.mjs --binary` packed.
+//   --dry-run  only makes what would be published, signed, and looks whether
+//              all of it is there. Needs the key and none of the other secrets.
 //
 // scripts/jvm-release.mjs comes first in both. Who publishes comes from the
 // environment: GRADLE_PUBLISH_KEY and GRADLE_PUBLISH_SECRET, or
@@ -30,8 +30,10 @@ const REGISTRIES = {
     metadata: "https://plugins.gradle.org/m2/com/supercov/com.supercov.gradle.plugin/maven-metadata.xml",
     secrets: ["GRADLE_PUBLISH_KEY", "GRADLE_PUBLISH_SECRET"],
     directory: "packaging/jvm/gradle-plugin",
-    command: (dryRun) => ["./gradlew", ...(dryRun ? ["build"] : ["build", "publishPlugins", "-Preleased"])],
-    // Its build publishes the same files to a folder, for its tests.
+    test: ["./gradlew", "build", "-Preleased"],
+    publish: ["./gradlew", "publishPlugins"],
+    // The same files, in a folder its own tests take them from.
+    make: ["./gradlew", "publishAllPublicationsToTestRepository"],
     made: (directory, version) => readdirSync(resolve(directory, "build/repository/com/supercov/supercov-gradle-plugin", version)),
     beside: [""],
   },
@@ -40,8 +42,10 @@ const REGISTRIES = {
     metadata: "https://repo1.maven.org/maven2/com/supercov/supercov-maven-plugin/maven-metadata.xml",
     secrets: ["MAVEN_CENTRAL_USERNAME", "MAVEN_CENTRAL_PASSWORD", "MAVEN_GPG_KEY", "MAVEN_GPG_PASSPHRASE"],
     directory: "packaging/jvm/maven-plugin",
+    test: ["./mvnw", "-B", "-ntp", "install", "-Dreleased=true"],
     // As the installation's settings (-gs): the user's own may name a mirror.
-    command: (dryRun) => ["./mvnw", "-B", "-ntp", "-Prelease", "-gs", "central-settings.xml", "deploy", dryRun ? "-DskipUpload=true" : "-Dreleased=true"],
+    publish: ["./mvnw", "-B", "-ntp", "deploy", "-DskipTests", "-DskipITs", "-Prelease", "-gs", "central-settings.xml"],
+    make: ["./mvnw", "-B", "-ntp", "deploy", "-DskipTests", "-DskipITs", "-Prelease", "-DskipUpload=true"],
     made: (directory) => execFileSync("jar", ["tf", resolve(directory, "target/central-publishing/central-bundle.zip")], { encoding: "utf8" })
       .split(/\r?\n/u).map((path) => path.split("/").at(-1)),
     // Central refuses a file without its signature and its checksums.
@@ -67,6 +71,8 @@ async function main(which, how) {
   assert(registry && ["--every", "--weekly", "--dry-run"].includes(how), "usage: publish-jvm-plugins.mjs <gradle|maven> <--every|--weekly|--dry-run>");
   const dryRun = how === "--dry-run";
   const { version } = JSON.parse(readFileSync(resolve(repository, "package.json"), "utf8"));
+  const directory = resolve(repository, registry.directory);
+  const run = ([command, ...args], env) => execFileSync(command, args, { cwd: directory, env, stdio: "inherit" });
   if (!dryRun) {
     const missing = registry.secrets.filter((name) => !process.env[name]);
     assert.deepEqual(missing, [], "secrets that are not set");
@@ -77,10 +83,10 @@ async function main(which, how) {
       console.log(`[jvm-plugins] ${which} ${version} is not published on ${registry.name}: ${reason}.`);
       return;
     }
+    // The builds in the tests run what others published: not with the secrets.
+    run(registry.test, Object.fromEntries(Object.entries(process.env).filter(([name]) => !registry.secrets.includes(name))));
   }
-  const [command, ...args] = registry.command(dryRun);
-  const directory = resolve(repository, registry.directory);
-  execFileSync(command, args, { cwd: directory, stdio: "inherit" });
+  run(dryRun ? registry.make : registry.publish, process.env);
   if (dryRun) {
     const made = registry.made(directory, version);
     const wanted = [".pom", ".jar", "-sources.jar", "-javadoc.jar"].flatMap((file) => registry.beside.map((beside) => `supercov-${which}-plugin-${version}${file}${beside}`));
