@@ -160,6 +160,11 @@ function assertMutants(project, command, { killed, left, killers }) {
   assert.deepEqual(others, left, result.stdout);
   assert.equal(ran.length - Object.values(left).flat().length, killed);
   for (const [place, name] of Object.entries(killers)) assert.match(String(caught[place]), new RegExp(`::${name}$`, 'u'), place);
+  // The run holds its mutants, so nothing is measured or run again.
+  const again = supercov(project, ['mutants', '--', ...command]);
+  assert.equal(again.status, 0, again.stderr);
+  assert.doesNotMatch(again.stderr, /measuring first/u);
+  assert.match(again.stdout, /ran 0 mutant\(s\)/u, again.stdout);
 }
 
 function dart() {
@@ -251,6 +256,16 @@ function dart() {
     left: LEFT,
     killers: { 'lib/shapes.dart:14 ReturnValue': 'classify both', 'lib/shapes.dart:45 RemovedAssignment': 'lengths', 'lib/src/totals.dart:21 LogicalOperator': '0' },
   });
+  // After an edit, what survived is kept where the tests that ran it are the
+  // same and none could reach the change.
+  const greeting = resolve(project, 'lib/greeting.dart');
+  const greets = readFileSync(greeting, 'utf8');
+  writeFileSync(greeting, `${greets}\nint unused(int a) => a + 1;\n`);
+  const edited = supercov(project, ['mutants', '--', 'dart', 'test']);
+  assert.equal(edited.status, 0, edited.stderr);
+  assert.doesNotMatch(edited.stdout, /candidates could not be read/u);
+  assert.match(edited.stdout, /verdict\(s\) kept from run/u);
+  writeFileSync(greeting, greets);
   // A program and an isolate that a test starts have the mutant on too.
   assertMutants(project, ['dart', 'test', 'suites/processes_test.dart'], PROCESSES);
 
