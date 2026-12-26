@@ -8501,7 +8501,8 @@ fn run_strong_jvm_with(
             // No switch was refused, and the copy does not compile: a switch
             // changed what the code around it means to the compiler. Those
             // beside the errors are left out, and the build runs again.
-            if refused.is_empty() && !unexplained.is_empty() {
+            let mut again = !refused.is_empty();
+            if !again && !unexplained.is_empty() {
                 let (places, beside) =
                     switches_beside_errors(&unexplained, &switched, &enumerated, &mut unsettled);
                 let places = places.join("\n  ");
@@ -8519,7 +8520,7 @@ fn run_strong_jvm_with(
                     "[supercov] the strong copy did not compile beside {} mutant(s), which get no verdict; the build runs again without them:\n  {places}",
                     beside.len()
                 );
-                for ((file, index), reason) in beside {
+                beside.into_iter().for_each(|((file, index), reason)| {
                     let mutant = &enumerated[&file].1[index];
                     let id = crate::jvm_strong::mutant_id(&file, mutant);
                     results.verdict(&id, "error", &reason);
@@ -8527,12 +8528,9 @@ fn run_strong_jvm_with(
                         .get_mut(&file)
                         .expect("a switched file is placed")
                         .retain(|placed| *placed != index);
-                }
-                switched = switch(&placed);
-                write_switched(&workspace, &switched)?;
-                continue;
+                });
+                again = true;
             }
-            let any_refused = !refused.is_empty();
             for (file, index, message) in refused {
                 // A refused switch is one placed in a switched file, and
                 // so one of its listed mutants.
@@ -8547,7 +8545,7 @@ fn run_strong_jvm_with(
                     &format!("the compiler refused it: {}", message.trim()),
                 );
             }
-            if any_refused {
+            if again {
                 switched = switch(&placed);
                 write_switched(&workspace, &switched)?;
                 continue;
@@ -8607,12 +8605,13 @@ fn switches_beside_errors(
     unsettled: &mut BTreeMap<String, usize>,
 ) -> (Vec<String>, BTreeMap<(String, usize), String>) {
     let files = errors.iter().map(|error| &error.file);
-    for file in files.collect::<BTreeSet<_>>() {
-        *unsettled.entry(file.clone()).or_default() += 1;
-    }
+    let files = files.collect::<BTreeSet<_>>();
+    files
+        .into_iter()
+        .for_each(|file| *unsettled.entry(file.clone()).or_default() += 1);
     let mut places = Vec::new();
     let mut beside = BTreeMap::new();
-    for error in errors {
+    errors.iter().for_each(|error| {
         let mut at = (error.line, error.column);
         let mut near = Vec::new();
         if let Some(switched) = switched.get(&error.file) {
@@ -8639,7 +8638,7 @@ fn switches_beside_errors(
                 .or_insert_with(|| format!("the compiler refused the copy beside it: {place}"));
         }
         places.push(place);
-    }
+    });
     (places, beside)
 }
 
