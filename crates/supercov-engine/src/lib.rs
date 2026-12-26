@@ -91,6 +91,7 @@ pub mod metric_selection;
 pub mod mutant_list;
 pub mod mutants_query;
 pub mod mutation_report;
+pub mod native_typescript;
 pub mod orchestration;
 pub mod outside_evidence;
 pub mod owned_evidence;
@@ -159,6 +160,7 @@ pub mod source_discovery;
 pub mod source_manifest;
 pub mod source_tools;
 pub mod source_units;
+mod source_view;
 mod stable_ids;
 #[cfg(test)]
 mod store_shapes;
