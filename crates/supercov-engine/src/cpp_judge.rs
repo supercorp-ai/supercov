@@ -585,31 +585,26 @@ impl Judge<'_> {
             .into_iter()
             .filter(|next| *next >= way);
         let part = chosen.iter().map(|chosen| (Some(chosen.clone()), way));
-        let mut tries = part.chain(ways.map(|way| (None, way)));
-        loop {
-            let Some((chosen, way)) = tries.next() else {
-                break;
-            };
-            let mut ran = self.execute(at, &chosen, way, on);
-            if self.results.stopped() {
-                break;
-            }
-            let shown = if ran.ended == Ended::Passed {
-                ran.complete(&chosen)
-            } else {
-                let control = self.control(at, &chosen, way);
-                // A machine where the tests take this long may have ended
-                // what only was slow.
-                if ran.ended == Ended::TimedOut && control.slow && control.why.is_none() {
-                    ran = self.once(at, &chosen, way, on, LONGEST_YET);
+        let tries = part.chain(ways.map(|way| (None, way)));
+        let shown = tries
+            .take_while(|_| !self.results.stopped())
+            .find_map(|(chosen, way)| {
+                let mut ran = self.execute(at, &chosen, way, on);
+                if ran.ended != Ended::Passed {
+                    let control = self.control(at, &chosen, way);
+                    // A machine where the tests take this long may have ended
+                    // what only was slow.
+                    if ran.ended == Ended::TimedOut && control.slow && control.why.is_none() {
+                        ran = self.once(at, &chosen, way, on, LONGEST_YET);
+                    }
+                    why = control.why;
                 }
-                why = control.why;
-                why.is_none() && ran.complete(&chosen)
-            };
-            if shown {
-                self.programs[at].way.fetch_max(way, Ordering::Relaxed);
-                return Ok((ran, way));
-            }
+                let sound = why.is_none() || ran.ended == Ended::Passed;
+                (sound && ran.complete(&chosen)).then_some((ran, way))
+            });
+        if let Some((ran, way)) = shown.filter(|_| !self.results.stopped()) {
+            self.programs[at].way.fetch_max(way, Ordering::Relaxed);
+            return Ok((ran, way));
         }
         // The next mutant need not find out again.
         self.programs[at].way.fetch_max(ALONE, Ordering::Relaxed);
