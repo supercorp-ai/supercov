@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, php, rust, go, jvm, csharp, released). Empty runs every job except released."
+        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, php, dart, rust, go, jvm, csharp, released). Empty runs every job except released."
         default: ""
         type: string
       os:
@@ -452,6 +452,43 @@ jobs:
         timeout-minutes: 15
         env:
           SUPERCOV_REQUIRE_PHP: "1"
+      # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  dart:
+    needs: plan
+    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',dart,')) && fromJSON(needs.plan.outputs.jobs)['dart'].run }}
+    name: Flutter ${{ matrix.flutter }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).dart.os }}
+        # The first with Dart 3, and the newest: each brings its own Dart.
+        flutter: ["3.10.6", "3.50.4"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/stable-rust
+      # The Compatibility jobs' Rust cache, kept by main; restored only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compatibility
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/npm-ci
+      - run: cargo build -p supercov
+      - uses: ./.github/actions/flutter
+        with:
+          version: ${{ matrix.flutter }}
+      - run: npm run test:dart
+        timeout-minutes: 20
+        env:
+          SUPERCOV_REQUIRE_DART: "1"
       # A failure here ends this commit's other runs too: no waiting on them.
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure

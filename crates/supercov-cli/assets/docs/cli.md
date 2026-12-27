@@ -164,7 +164,7 @@ suite and any build it runs do less work. The probes that stay record exactly
 as in a run of every kind: each test reaches the same lines, statements and
 functions.
 
-Python, Ruby, Go, Java, Kotlin, PHP, C# and Rust do the same: a run that leaves branches
+Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart and Rust do the same: a run that leaves branches
 out probes no decision, condition, short-circuit, loop, `try`, `match`, `case`,
 `switch` or `?` outcome, and records only statements and functions. Ruby keeps
 the probe of a decision or loop whose outcome is what proves a modifier
@@ -202,6 +202,8 @@ directory and says which it chose and why:
 | A `test` script in `composer.json` | `composer test` |
 | ... without one | `php artisan test` in a Laravel application, else the PHPUnit, Pest or other runner `composer.json` requires, from `vendor/bin` |
 | A `.sln`, `.slnx` or project of .NET's | `dotnet test`, with the solution's name where projects lie beside it |
+| A `test` script of Melos's, in `melos.yaml` or `pubspec.yaml` | `melos run test` |
+| `pubspec.yaml` with `test/` | `flutter test` for a package that depends on Flutter, `dart test` for any other; through `fvm` where the project names its Flutter with FVM |
 
 npm's own placeholder script (`echo "Error: no test specified"`) is not a
 suite. Where two languages each name a command, or a language's files leave its
@@ -1477,9 +1479,9 @@ what that run's tests did with it:
 - A helper, fixture or support file, or source outside what is measured (a
   simulator kept out of `SUPERCOV_SOURCE_ROOTS`): left out of a run only when
   that run's test files import it, directly or through other files. Supercov
-  reads the imports of JavaScript, TypeScript, Python and Ruby tests, with
+  reads the imports of JavaScript, TypeScript, Python, Ruby and Dart tests, with
   pytest's `conftest.py` files and `pytest_plugins`, and what `.rspec`
-  requires; a computed import, a glob of support files, a change to
+  requires, and `flutter_test_config.dart`; a computed import, a glob of support files, a change to
   `sys.path` or `$LOAD_PATH`, or tests in another language count every helper
   as loaded. A JavaScript, TypeScript or Python helper that only gained
   functions, which code written before cannot have called, leaves every run
