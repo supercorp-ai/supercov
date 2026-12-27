@@ -560,6 +560,7 @@ jobs:
           if [ "$CC" = gcc ]; then env -u CC -u CXX cargo test -p supercov --test cpp; fi
           node scripts/cpp-coverage-integration.mjs
           node scripts/cpp-syntax-zoo.mjs
+          node scripts/cpp-odd-programs.mjs
           # What CMake makes for Visual Studio itself.
           if [ "$CC" = cl ]; then env -u CMAKE_GENERATOR -u CC -u CXX node scripts/cpp-coverage-integration.mjs program; fi
           if [ "$CC" = gcc ]; then node scripts/failure-output.mjs cpp && node scripts/side-by-side.mjs cpp; fi

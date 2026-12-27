@@ -29,6 +29,7 @@ __declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned, unsigned long,
 __declspec(dllimport) __scv_letter *__stdcall GetEnvironmentStringsW(void);
 __declspec(dllimport) void *__stdcall GetStdHandle(unsigned long);
 __declspec(dllimport) unsigned long __stdcall GetFileType(void *);
+__declspec(dllimport) int __stdcall GetNamedPipeServerProcessId(void *, unsigned long *);
 /* As below. A library has its own, and reads them itself. */
 __declspec(selectany) int __scv_m = -1;
 __declspec(selectany) char *__scv_w = 0;
@@ -93,9 +94,17 @@ __SCV_SHARED void __scv_again(char **nothing) {
     while (all && (all[length] || all[length + 1])) length++;
     __scv_flush(12, (const char *)all, length * 2);
     for (stream = 0; stream < 2; stream++) {
-        /* A file or a pipe, and nothing says whose. */
-        const unsigned long kind = GetFileType(GetStdHandle((unsigned long)(-10 - stream)));
-        if (kind == 1 || kind == 3) __scv_flush(9, stream ? "1|" : "0|", 2);
+        /* A file, or a pipe by the process that made it. What a program reads
+           another may be waiting for right now, and to ask of it would wait. */
+        void *const handle = GetStdHandle((unsigned long)(-10 - stream));
+        const unsigned long kind = GetFileType(handle);
+        unsigned long maker;
+        char text[32];
+        unsigned at = 2;
+        text[0] = (char)('0' + stream);
+        text[1] = kind == 1 ? '/' : '|';
+        if (kind == 3 && stream && GetNamedPipeServerProcessId(handle, &maker)) at = __scv_digits(text, at, maker);
+        if (kind == 1 || kind == 3) __scv_flush(9, text, at);
     }
 }
 #else
@@ -184,9 +193,15 @@ __SCV_SHARED void __scv_again(char **environment) {
         if (__scv_fcntl(stream, 50, path + 1) == 0) {
             length += __scv_length(path + 1);
         } else if (__scv_lseek(stream, 0, 1) < 0 && !__scv_isatty(stream)) {
-            /* A pipe, and nothing says whose. */
+            /* A pipe by the number of this end, or a socket. */
+            __scv_wide own[23], theirs[23];
+            const int size = sizeof own;
             path[1] = '|';
             length = 2;
+            if (__scv_fdinfo(__scv_getpid(), stream, 6, own, size) == size) {
+                length = __scv_digits(path, 1, own[20]);
+                if (__scv_fdinfo(__scv_getppid(), stream, 6, theirs, size) == size && theirs[20] == own[20]) length = 1;
+            }
         }
 #elif defined(__linux__)
         char parent[64];

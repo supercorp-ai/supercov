@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::cpp_build::environment;
@@ -52,6 +52,9 @@ fn limit(took: Duration, way: usize) -> Duration {
     (took * if way == PRIVATE { 10 } else { 40 }).max(LEAST)
 }
 
+/// The same for a command that nobody timed.
+const UNKNOWN: Duration = Duration::from_secs(60);
+
 /// What the C library of Linux reads its settings from.
 const TUNABLES: &str = "GLIBC_TUNABLES";
 
@@ -77,6 +80,8 @@ struct Runnable {
     command: bool,
     /// Microseconds before its first test and after its last.
     start: u64,
+    /// How long that other program takes, once it ran without a mutant.
+    spent: OnceLock<Duration>,
     way: AtomicUsize,
     lock: RwLock<()>,
 }
@@ -197,6 +202,7 @@ fn runnables(programs: &[Program]) -> Vec<Runnable> {
             script: program.framework == 0 && !crate::cpp_build::is_built(Path::new(binary)),
             command,
             start,
+            spent: OnceLock::new(),
             way: AtomicUsize::new(if command { ALONE } else { PRIVATE }),
             lock: RwLock::new(()),
             program: Program {
@@ -215,6 +221,9 @@ type Chosen = Option<Vec<usize>>;
 impl Runnable {
     /// How long these tests took, and the program around them.
     fn took(&self, chosen: &Chosen) -> Duration {
+        if let Some(spent) = self.spent.get() {
+            return *spent;
+        }
         let time = |case: &Case| case.microseconds;
         let tests = match chosen {
             Some(chosen) => chosen.iter().map(|at| time(&self.program.cases[*at])).sum(),
@@ -315,6 +324,7 @@ struct Ran {
     /// How many tests a framework began, and the name of the last.
     began: usize,
     last: String,
+    time: Duration,
 }
 
 impl Ran {
@@ -323,6 +333,21 @@ impl Ran {
         self.ended != Ended::Passed || self.began >= chosen.as_ref().map_or(0, Vec::len)
     }
 }
+
+/// What tests do without a mutant.
+#[derive(Clone)]
+struct Control {
+    /// Why they do not pass, or nothing where they do.
+    why: Option<String>,
+    /// Whether they took longer than a mutant is given at first.
+    slow: bool,
+    time: Duration,
+}
+
+/// How many times what a run is given at first: a mutant that ran out of it,
+/// and what is known to end, whenever it does.
+const LONGER: u32 = 3;
+const LONGEST_YET: u32 = 15;
 
 /// The mutant of a run: its number, and what it is to a program under test.
 type On<'a> = Option<(u32, &'a str)>;
@@ -341,8 +366,8 @@ struct Judge<'a> {
     environment: Vec<(OsString, OsString)>,
     /// One at a time runs what is not one of the programs.
     commands: Mutex<()>,
-    /// Why these tests do not pass without a mutant, or nothing where they do.
-    controls: Mutex<HashMap<(usize, Chosen, usize), Option<String>>>,
+    /// What these tests do without a mutant.
+    controls: Mutex<HashMap<(usize, Chosen, usize), Control>>,
     results: &'a Results,
     runs: AtomicUsize,
 }
@@ -356,15 +381,21 @@ impl Judge<'_> {
     /// long: that may be from filling the memory a mutant asks for, or from a
     /// machine that is busy with something else.
     fn execute(&self, at: usize, chosen: &Chosen, way: usize, on: On) -> Ran {
-        let took = self.programs[at].took(chosen);
-        let ran = self.once(at, chosen, way, on, false);
+        let runnable = &self.programs[at];
+        if runnable.command {
+            let alone = || self.control(at, &None, ALONE).time;
+            runnable.spent.get_or_init(alone);
+        }
+        let took = runnable.took(chosen);
+        let ran = self.once(at, chosen, way, on, 1);
         if ran.ended == Ended::TimedOut && limit(took, way) == LEAST && !self.results.stopped() {
-            return self.once(at, chosen, way, on, true);
+            return self.once(at, chosen, way, on, LONGER);
         }
         ran
     }
 
-    fn once(&self, at: usize, chosen: &Chosen, way: usize, on: On, patient: bool) -> Ran {
+    /// Runs these tests in this way, with so many times what they may take.
+    fn once(&self, at: usize, chosen: &Chosen, way: usize, on: On, times: u32) -> Ran {
         let runnable = &self.programs[at];
         self.runs.fetch_add(1, Ordering::Relaxed);
         let (_shared, _alone) = if way == ALONE {
@@ -392,16 +423,21 @@ impl Judge<'_> {
                     .env(crate::strong_driver::ACTIVE_MUTANT, name);
             }
             let mut limits = Limits::of(limit(runnable.took(chosen), way), way == PRIVATE);
-            if patient {
+            if times > 1 {
                 let mut set = command.get_envs();
                 if set.any(|(name, value)| name == TUNABLES && value == Some(FILLS.as_ref())) {
                     command.env_remove(TUNABLES);
                 }
-                limits.processor *= 3;
-                // Without a mutant it ends, whenever it does.
-                limits.wall *= if on.is_some() { 3 } else { 15 };
+                limits.processor *= times;
+                limits.wall *= times;
             }
+            if runnable.command && runnable.spent.get().is_none() {
+                // What a script takes that nobody timed.
+                limits = Limits::of(UNKNOWN, false);
+            }
+            let started = Instant::now();
             let ended = self.watch.run(command, limits);
+            let time = started.elapsed();
             // fault-site: cpp-judge.page
             let told = fs::read(&page).unwrap_or_default();
             yard.restore();
@@ -413,6 +449,7 @@ impl Judge<'_> {
             let text = String::from_utf8_lossy(text);
             Ran {
                 ended,
+                time,
                 began: began as usize,
                 last: text.split_once('\n').map_or("", |(_, name)| name).into(),
             }
@@ -504,9 +541,8 @@ impl Judge<'_> {
         command
     }
 
-    /// Why these tests do not pass in this way without a mutant, or nothing
-    /// where they do.
-    fn unsound(&self, at: usize, chosen: &Chosen, way: usize) -> Option<String> {
+    /// What these tests do in this way without a mutant.
+    fn control(&self, at: usize, chosen: &Chosen, way: usize) -> Control {
         let key = (at, chosen.clone(), way);
         let known = |controls: &Mutex<HashMap<_, _>>| {
             controls.lock().expect("the controls").get(&key).cloned()
@@ -514,19 +550,26 @@ impl Judge<'_> {
         if let Some(known) = known(&self.controls) {
             return known;
         }
-        let ran = self.execute(at, chosen, way, None);
+        let mut ran = self.once(at, chosen, way, None, 1);
+        let slow = ran.ended == Ended::TimedOut;
+        if slow && !self.results.stopped() {
+            // Without a mutant it ends, whenever it does.
+            ran = self.once(at, chosen, way, None, LONGEST_YET);
+        }
         let why = match &ran.ended {
             Ended::Passed if ran.complete(chosen) => None,
             Ended::Passed => Some("not all of its tests ran".to_owned()),
             Ended::Failed(how) => Some(how.clone()),
             Ended::TimedOut => Some("it took too long".to_owned()),
         };
+        let time = ran.time;
+        let control = Control { why, slow, time };
         // What a stop ended says nothing of the tests.
         if !self.results.stopped() {
             let mut controls = self.controls.lock().expect("the controls");
-            controls.insert(key, why.clone());
+            controls.insert(key, control.clone());
         }
-        why
+        control
     }
 
     /// How these tests end with the mutant, or nothing where they fail
@@ -539,15 +582,21 @@ impl Judge<'_> {
             .filter(|next| *next >= way);
         let part = chosen.iter().map(|chosen| (Some(chosen.clone()), way));
         for (chosen, way) in part.chain(ways.map(|way| (None, way))) {
-            let ran = self.execute(at, &chosen, way, on);
+            let mut ran = self.execute(at, &chosen, way, on);
             if self.results.stopped() {
                 break;
             }
             let shown = if ran.ended == Ended::Passed {
                 ran.complete(&chosen)
             } else {
-                why = self.unsound(at, &chosen, way);
-                why.is_none()
+                let control = self.control(at, &chosen, way);
+                // A machine where the tests take this long may have ended
+                // what only was slow.
+                if ran.ended == Ended::TimedOut && control.slow && control.why.is_none() {
+                    ran = self.once(at, &chosen, way, on, LONGEST_YET);
+                }
+                why = control.why;
+                why.is_none() && ran.complete(&chosen)
             };
             if shown {
                 self.programs[at].way.fetch_max(way, Ordering::Relaxed);
@@ -830,6 +879,7 @@ mod tests {
     #[test]
     fn a_run_that_left_tests_out_shows_nothing_by_passing() {
         let ran = |ended, began| Ran {
+            time: Duration::ZERO,
             ended,
             began,
             last: String::new(),

@@ -45,6 +45,7 @@ pub mod cpp_natives;
 mod cpp_outline;
 pub mod cpp_project;
 pub mod cpp_run;
+mod cpp_streams;
 mod cpp_strong;
 mod cpp_writer;
 mod cpp_yard;

@@ -116,6 +116,7 @@ extern long __scv_readlink(const char *, char *, unsigned long) __SCV_NAMED("rea
 extern int __scv_munmap(void *, unsigned long) __SCV_NAMED("munmap");
 extern int __scv_sysctl(int *, unsigned, void *, unsigned long *, void *, unsigned long) __SCV_NAMED("sysctl");
 extern int __scv_pidinfo(int, int, __scv_wide, void *, int) __SCV_NAMED("proc_pidinfo");
+extern int __scv_fdinfo(int, int, int, void *, int) __SCV_NAMED("proc_pidfdinfo");
 #endif
 
 __SCV_SHARED __scv_wide __scv_now(int clock) {

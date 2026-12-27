@@ -254,8 +254,9 @@ fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
                 process.environment.extend(words);
             }
             9 => {
-                let place = record.name.get(1..).unwrap_or_default();
-                process.redirected |= !place.is_empty() && !place.starts_with(b"/dev/");
+                let told = String::from_utf8_lossy(record.name);
+                let of_the_command = told.len() < 2 || told[1..].starts_with("/dev/");
+                process.redirected |= !of_the_command && !crate::cpp_streams::is_ours(&told);
             }
             10 => process.directory = PathBuf::from(letters(record.name)),
             13 => {

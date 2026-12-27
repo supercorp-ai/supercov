@@ -1394,6 +1394,8 @@ How the copy is built depends on your command:
   source directory or one beside it, and does not run `configure` again.
   `./configure && make check` as one command works too.
 - What CMake's `FetchContent` has downloaded is used again and not measured.
+- Precompiled headers are made in the copy as the build makes them, and what
+  they hold of the project's is measured.
 
 A second run compiles only what changed since the last.
 
