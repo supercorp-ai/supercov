@@ -22,6 +22,7 @@ SPEC = json.load(open(os.path.join(HERE, "projects.json")))[NAME]
 WORK = os.path.abspath(os.environ.get("WORK", "work"))
 SRC = os.path.join(WORK, NAME)
 ROUNDS = int(os.environ.get("ROUNDS", "3"))
+TRIES = 4
 TESTS = SPEC.get("tests", [])
 SUPERCOV = os.environ["SUPERCOV_BIN"]
 ROWS = []
@@ -131,10 +132,16 @@ def files():
 
 
 def supercov(at):
-    fresh("supercov")
     asked = [word for file in files() for word in ("--file", file)]
-    code = run(f"supercov-mutants-{at}", [SUPERCOV, "mutants", *asked, "--", "swift", "test", *TESTS])
-    if code != 0:
+    # Vapor's own tests crash now and then, which leaves a tool nothing to
+    # judge by: it starts anew then, here and with Muter, and only the time of
+    # the run that was sound counts.
+    for _ in range(TRIES):
+        fresh("supercov")
+        code = run(f"supercov-mutants-{at}", [SUPERCOV, "mutants", *asked, "--", "swift", "test", *TESTS])
+        if code == 0:
+            break
+    else:
         raise SystemExit("supercov failed")
     rows = os.path.join(OUT, f"supercov-{at}.jsonl")
     subprocess.run([SUPERCOV, "runs", "latest", "mutants", "--format", "jsonl", "--output", rows], cwd=SRC, check=True, stdout=subprocess.DEVNULL)
@@ -245,15 +252,22 @@ def prepare(copy, refused):
 
 
 def muter(at, ready, chosen):
+    report = os.path.join(OUT, f"muter-{at}.json")
+    for _ in range(TRIES):
+        muter_once(at, ready, chosen, report)
+        if os.path.exists(report):
+            return json.load(open(report))
+    return None
+
+
+def muter_once(at, ready, chosen, report):
     folder = os.path.join(WORK, "muter", str(at))
     shutil.rmtree(folder, ignore_errors=True)
     copy = os.path.join(folder, NAME)
     shutil.copytree(ready, copy, symlinks=True)
-    report = os.path.join(OUT, f"muter-{at}.json")
     run(f"muter-mutants-{at}", [os.environ["MUTER"], "run", *[word for name in chosen for word in ("--files-to-mutate", name)], "--format", "stryker", "--output", report, "--skip-update-check", "-c", os.path.join(copy, "muter.conf.yml")],
         cwd=copy, timeout=int(os.environ.get("MUTER_LIMIT", "7200")))
     shutil.rmtree(folder, ignore_errors=True)
-    return json.load(open(report)) if os.path.exists(report) else None
 
 
 THEIRS = {"Killed": "killed", "Survived": "survived", "Timeout": "killed", "RuntimeError": "killed", "NoCoverage": "survived"}
