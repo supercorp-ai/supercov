@@ -85,7 +85,8 @@ each mutant:
 An isolate or a Dart program that the code under test starts does not know
 which mutant is on. The runtime notes when switched code runs in one, and a
 mutant that would survive then runs once more in a process where every isolate
-and every program it starts has it on.
+and every program it starts has it on. Only the tests that start one run there:
+each test of the mutant's files runs once by itself, without a mutant, to tell.
 
 ## Limits
 

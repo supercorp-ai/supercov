@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use crate::dart_project::{resolve, text_of};
 use crate::dart_runners::{Ended, Outcome, Row, Runners, Size};
 use crate::dart_strong::{PlanMutant, PlanTest, Program, Results, verdict};
+use crate::fault_fs as fs;
 use crate::strong_plan::Verdict;
 
 /// What is to be judged, and by what.
@@ -96,6 +97,9 @@ struct TestFile {
     first: OnceLock<Result<First, Ended>>,
     /// The tests that see what the garbage collector did.
     weak: Mutex<BTreeSet<i64>>,
+    /// The tests during which code with a switch ran in an isolate or a
+    /// program that they or the code under test started.
+    starting: OnceLock<Result<BTreeSet<i64>, Ended>>,
 }
 
 /// What a run without a mutant said of a file.
@@ -307,6 +311,7 @@ impl<'a> Judge<'a> {
                 ),
                 first: OnceLock::new(),
                 weak: Mutex::default(),
+                starting: OnceLock::new(),
             }
         });
         let cores = cores();
@@ -327,7 +332,7 @@ impl<'a> Judge<'a> {
         Ok(Self {
             trial,
             files: files.collect(),
-            runners: start(program, &program.main, 0, size, &trial.results.stop)?,
+            runners: start(program, (&program.main, 0), size, &trial.results.stop, None)?,
             apart: Gate::new((cores / 2).max(1)),
             valid: Mutex::default(),
             steady: Mutex::default(),
@@ -504,7 +509,8 @@ impl<'a> Judge<'a> {
             None => (program.main.as_path(), case.number),
         };
         self.count(|counts| counts.processes += 1);
-        start(program, dill, mutant, Size::ONE, &self.trial.results.stop).map_err(Ended::Broken)
+        let stop = &self.trial.results.stop;
+        start(program, (dill, mutant), Size::ONE, stop, None).map_err(Ended::Broken)
     }
 
     /// Runs tests with a mutant, and says whether they catch it.
@@ -581,11 +587,74 @@ impl<'a> Judge<'a> {
         }
         // Its code may have run where only a process of its own has it on.
         let mut tally = Tally::default();
-        let caught = self.decide_in(case, true, &mut tally);
+        let caught = self.decide_beyond(case, &mut tally);
         case.tests += tally.tests;
         case.micros += tally.micros;
         case.caught = caught?;
         Ok(())
+    }
+
+    /// Which tests of a file start isolates or programs that run code with a
+    /// switch: each by itself, in a process where nothing else runs.
+    fn starting(&self, file: usize) -> Result<&BTreeSet<i64>, Ended> {
+        let find = || {
+            let first = self.first(file)?;
+            let program = self.trial.program;
+            let note = program.work.join(format!("isolates-{file}"));
+            let inside = self.apart.enter();
+            let stop = &self.trial.results.stop;
+            let runners = start(program, (&program.main, 0), Size::ONE, stop, Some(&note))
+                .map_err(Ended::Broken)?;
+            let mut starting = BTreeSet::new();
+            let mut before = None;
+            for number in &first.numbers {
+                self.run(&runners, self.job(file, first, 0, &[*number]))?;
+                if note.exists() {
+                    // What the one before left running may say so only now.
+                    starting.extend(before.into_iter().chain([*number]));
+                    // fault-site: dart-judge.starting.remove
+                    fs::remove_file(&note).map_err(|error| Ended::Broken(error.to_string()))?;
+                }
+                before = Some(*number);
+            }
+            drop(runners);
+            drop(inside);
+            Ok(starting)
+        };
+        let starting = self.files[file].starting.get_or_init(find);
+        starting.as_ref().map_err(Clone::clone)
+    }
+
+    /// Runs those of a mutant's tests that start isolates and programs, with
+    /// the mutant on in these too.
+    fn decide_beyond(&self, case: &Case, tally: &mut Tally) -> Result<Option<Catch>, Ended> {
+        let mut left = Vec::new();
+        for (file, tests) in &case.files {
+            let first = self.first(*file)?;
+            let starting = self.starting(*file)?;
+            let chosen = self.select(first, tests.as_ref());
+            let mut chosen = chosen.unwrap_or_else(|| first.numbers.clone());
+            chosen.retain(|number| starting.contains(number));
+            let numbers = case.usable(*file, first, Some(chosen), &BTreeSet::new());
+            if numbers.as_ref().is_some_and(|numbers| !numbers.is_empty()) {
+                left.push((*file, numbers));
+            }
+        }
+        if left.is_empty() {
+            return Ok(None);
+        }
+        let inside = self.apart.enter();
+        let runners = self.alone(case)?;
+        let mut caught = None;
+        for (file, numbers) in left {
+            caught = self.kills(&runners, file, numbers, (case.number, tally))?;
+            if caught.is_some() {
+                break;
+            }
+        }
+        drop(runners);
+        drop(inside);
+        Ok(caught)
     }
 
     fn decide_in(
@@ -693,14 +762,11 @@ impl<'a> Judge<'a> {
             let program = self.trial.program;
             let runners = match case {
                 Some(case) => self.alone(case)?,
-                None => start(
-                    program,
-                    &program.main,
-                    0,
-                    Size::ONE,
-                    &self.trial.results.stop,
-                )
-                .map_err(Ended::Broken)?,
+                None => {
+                    let stop = &self.trial.results.stop;
+                    start(program, (&program.main, 0), Size::ONE, stop, None)
+                        .map_err(Ended::Broken)?
+                }
             };
             let outcome = self.run(&runners, data.clone())?;
             drop(runners);
@@ -1119,14 +1185,18 @@ struct Tally {
 }
 
 /// Starts processes of `dill`, a program with the same tests as `program`.
+/// `note` is the file they say of isolates in, if not the pass's own.
 fn start(
     program: &Program,
-    dill: &Path,
-    mutant: usize,
+    (dill, mutant): (&Path, usize),
     size: Size,
     stop: &Path,
+    note: Option<&Path>,
 ) -> Result<Runners, String> {
-    let command = program.command(dill, mutant)?;
+    let mut command = program.command(dill, mutant)?;
+    if let Some(note) = note {
+        command.env("SUPERCOV_ISOLATES", note);
+    }
     let words = command.get_args().map(std::ffi::OsStr::to_owned);
     let words = words.collect::<Vec<_>>();
     let name = command.get_program().to_owned();
