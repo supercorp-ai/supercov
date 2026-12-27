@@ -21,14 +21,14 @@ static GIVEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// What the system calls the ends of a pipe.
 #[cfg(target_os = "linux")]
-fn names(stream: &impl Stream) -> Vec<String> {
+pub(crate) fn names(stream: &impl Stream) -> Vec<String> {
     let link = std::fs::read_link(format!("/proc/self/fd/{}", stream.as_raw_fd()));
     let link = link.map(|link| link.to_string_lossy().into_owned());
     link.into_iter().collect()
 }
 
 #[cfg(target_os = "macos")]
-fn names(stream: &impl Stream) -> Vec<String> {
+pub(crate) fn names(stream: &impl Stream) -> Vec<String> {
     // What `proc_pidfdinfo` tells of a pipe: of its file and what `stat`
     // does first, and then the numbers of this end and of the other.
     const OF_A_PIPE: libc::c_int = 6;
@@ -67,9 +67,15 @@ pub(crate) fn is_ours(told: &str) -> bool {
     if GIVEN.lock().expect("the pipes").contains(&told[1..]) {
         return true;
     }
-    // The command reads what Supercov does, and a socket has no name.
-    let own = names(&std::io::stdin());
-    told.starts_with('0') && (own.contains(&told[1..].to_owned()) || told == "0|" && own.is_empty())
+    is_read_from(&names(&std::io::stdin()), told)
+}
+
+/// Whether a program reads what has these names: the command reads what
+/// Supercov does, and a socket has no name.
+#[cfg(unix)]
+fn is_read_from(own: &[String], told: &str) -> bool {
+    let named = own.iter().any(|name| told.strip_prefix('0') == Some(name));
+    named || told == "0|" && own.is_empty()
 }
 
 #[cfg(windows)]
@@ -100,5 +106,8 @@ mod tests {
         given(&reader);
         assert!(is_ours(&told));
         assert!(!is_ours("1|"));
+        let own = [named];
+        assert!(is_read_from(&own, &told.replacen('1', "0", 1)) && !is_read_from(&own, &told));
+        assert!(is_read_from(&[], "0|") && !is_read_from(&own, "0|") && !is_read_from(&[], "0"));
     }
 }

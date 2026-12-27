@@ -282,7 +282,13 @@ fn a_compiler_is_known_by_its_name_and_place() {
     use std::os::unix::process::CommandExt;
     let project = Project::empty("cpp-tools");
     let program = std::path::PathBuf::from(env!("CARGO_BIN_EXE_supercov"));
-    for file in ["place.json", "none/place.json", "tools/a", "none/tools/a"] {
+    for file in [
+        "place.json",
+        "none/place.json",
+        "tools/a",
+        "none/tools/a",
+        "bare/tools/a",
+    ] {
         project.write(file, "{}");
     }
     project.write("real/gcc", "no program");
@@ -312,7 +318,13 @@ fn a_compiler_is_known_by_its_name_and_place() {
         // It is there and cannot be started.
         ("@/tools/gcc", "tools:real", false, 127, "/real/gcc: "),
         ("@/tools/gcc", "tools:real", true, 127, "/real/gcc: "),
-        ("cc", "real:none/tools:tools", false, 127, "/real/cc: "),
+        (
+            "cc",
+            "real:bare/tools:none/tools:tools",
+            false,
+            127,
+            "/real/cc: ",
+        ),
         // Supercov itself, by whatever name.
         ("cc", "real:other", false, 2, ""),
         ("@/other/cc", "tools", false, 2, ""),
@@ -388,10 +400,15 @@ fn supercov_test_finds_the_tests_of_a_build() {
     is("make test");
     project.edit("Makefile", "\ntest:", "\ncheck:");
     is("make check");
+    project.write("CMakeLists.txt", "project(w C)\n");
+    is("make check");
     project.write("CMakeLists.txt", "project(w C)\nenable_testing()\n");
     is("ctest --test-dir build");
     project.write("out/debug/CMakeCache.txt", "");
     is("ctest --test-dir out/debug");
+    project.write("CMakeCache.txt", "");
+    is("ctest --test-dir");
+    std::fs::remove_file(project.root.join("CMakeCache.txt")).unwrap();
     project.write("out/release/CMakeCache.txt", "");
     is("out/debug, out/release");
     project.write("build/CMakeCache.txt", "");
@@ -524,6 +541,9 @@ fn a_cpp_run_whose_own_step_fails_says_so() {
         "fs.canonicalize#cpp-run.canonicalize",
         "fs.create_dir_all#lifecycle.recover-abandoned-runs",
         "fs.read_dir#cpp-project.walk.read-dir",
+        "fs.read_dir#cpp-project.walk.read-dir@2",
+        "fs.file_type#cpp-project.walk.file-type",
+        "fs.read#cpp-project.judge",
         "fs.read#source-capture.capture.read",
         "fs.open#integrity.digest-paths",
         "fs.read_dir#workspace.recover-cached-workspace",
@@ -717,6 +737,22 @@ fn a_change_reaches_the_tests_that_ran_it() {
     project.edit("src/limit.h", "LIMIT 3", "LIMIT 4");
     assert_eq!(affected(), of_a);
     project.edit("tests/t.c", "b(2)", "b(3)");
+    assert_eq!(affected(), format!("{of_a}{of_b}"));
+    // The test's own file may be one of those that include it.
+    project.edit(
+        "tests/t.c",
+        "int a(int);",
+        "#include \"../src/limit.h\"\nint a(int);",
+    );
+    project.supercov(&["--", "make", "test"]).succeeds();
+    project.edit("src/limit.h", "LIMIT 4", "LIMIT 5");
+    assert_eq!(affected(), format!("{of_a}{of_b}"));
+    // One that ran what is in the header is judged by what it ran.
+    project.edit("tests/t.c", "return count", "return unused(0) + count");
+    project.supercov(&["--", "make", "test"]).succeeds();
+    project.edit("src/limit.h", "return n;", "return n + 1;");
+    assert_eq!(affected(), format!("{of_a}{of_b}"));
+    project.edit("src/limit.h", "LIMIT 5", "LIMIT 6");
     assert_eq!(affected(), format!("{of_a}{of_b}"));
 }
 
@@ -1203,4 +1239,15 @@ fn a_cpp_pass_whose_own_step_fails_says_so() {
         let (code, said) = pass(fault);
         assert_ne!(code, 0, "{fault}: {said}");
     }
+    // What a pass works in may be kept to be looked at.
+    let ran = project.supercov_with(
+        &["runs", "latest", "mutants", "test"],
+        &[("SUPERCOV_STRONG_KEEP", "1")],
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    let mut find = std::process::Command::new("find");
+    find.args([".supercov", "-name", "yards"])
+        .current_dir(&project.root);
+    let kept = find.output().unwrap().stdout;
+    assert!(cfg!(windows) || !kept.is_empty());
 }

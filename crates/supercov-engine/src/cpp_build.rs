@@ -610,18 +610,16 @@ fn given_to_meson(text: &str) -> Vec<String> {
 /// The directories below `workspace` that CMake or Meson set a build up in.
 pub(crate) fn configured_in(workspace: &Path) -> Vec<String> {
     const DEPTH: usize = 5;
-    let mut found = Vec::new();
-    let mut pending = vec![(String::new(), 0)];
-    while let Some((directory, depth)) = pending.pop() {
-        let at = workspace.join(&directory);
+    fn within(workspace: &Path, directory: &str, depth: usize, found: &mut Vec<String>) {
+        let at = workspace.join(directory);
         if at.join("CMakeCache.txt").is_file() || is_of_meson(&at) {
-            found.push(directory.clone());
+            found.push(directory.to_owned());
             if !directory.is_empty() {
-                continue;
+                return;
             }
         }
         if depth == DEPTH {
-            continue;
+            return;
         }
         // fault-site: cpp-build.configured-in
         for entry in fs::read_dir(&at).into_iter().flatten().flatten() {
@@ -633,10 +631,12 @@ pub(crate) fn configured_in(workspace: &Path) -> Vec<String> {
                 } else {
                     format!("{directory}/{name}")
                 };
-                pending.push((path, depth + 1));
+                within(workspace, &path, depth + 1, found);
             }
         }
     }
+    let mut found = Vec::new();
+    within(workspace, "", 0, &mut found);
     found.sort();
     found
 }
@@ -869,6 +869,7 @@ mod tests {
                 "out/debug",
             ),
             ("./run.sh", &["build"], "build"),
+            ("make test", &["build"], "build"),
             ("./run.sh", &["build", "out"], ""),
             ("./run.sh", &[], ""),
             ("ctest --test-dir build", &[], ""),
@@ -966,6 +967,55 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
+    }
+
+    #[test]
+    fn settings_that_cannot_be_written_are_said_so() {
+        let root = root("unwritten");
+        put(
+            &root,
+            &[
+                (
+                    "b/CMakeCache.txt",
+                    b"HAS_X:BOOL=ON\nHAS_X-ADVANCED:INTERNAL=1\n",
+                ),
+                ("meson.build", b"project('w', 'c')\n"),
+            ],
+        );
+        let state = State(root.join("state"));
+        let steps = |system: System| {
+            let build = Build {
+                system,
+                directory: "b".into(),
+                configured: true,
+            };
+            build.steps(&state, &root, &root.join("copy"), &says("ctest"))
+        };
+        assert_eq!(steps(System::CMake).unwrap().len(), 2);
+        assert_eq!(steps(System::Meson).unwrap().len(), 2);
+        for (system, name) in [
+            (System::CMake, "b.cmake"),
+            (System::CMake, "b.cmake.without"),
+            (System::CMake, "b.cmake.either"),
+            (System::Meson, "b.meson"),
+        ] {
+            let script = root.join("state/configure").join(name);
+            std::fs::remove_file(&script).unwrap();
+            std::fs::create_dir(&script).unwrap();
+            let error = steps(system).err().unwrap();
+            assert!(error.contains(name), "{name}: {error}");
+            std::fs::remove_dir(script).unwrap();
+            steps(system).unwrap();
+        }
+        // What was fetched under a name that is no text is fetched again.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"\xff-src");
+            std::fs::create_dir_all(root.join("b/_deps").join(name)).unwrap();
+            steps(System::CMake).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
