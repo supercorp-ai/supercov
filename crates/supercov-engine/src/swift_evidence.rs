@@ -471,3 +471,171 @@ impl Recorded {
         SwiftRecorded { evidence, outcomes }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_test_is_named_as_a_filter_knows_it() {
+        for (told, name) in [
+            (
+                "t:Shop.Suite/adds()/A.swift:1:2",
+                Some(("Shop.Suite/adds()", SWIFT_TESTING)),
+            ),
+            ("t:Shop.`a / b`()", Some(("Shop.`a / b`()", SWIFT_TESTING))),
+            ("t:Shop.one()", Some(("Shop.one()", SWIFT_TESTING))),
+            (
+                "x:Shop.Tests|-[Shop.Tests testOne]",
+                Some(("Shop.Tests/testOne", XCTEST)),
+            ),
+            (
+                "x:Shop.Tests|Tests.testOne",
+                Some(("Shop.Tests/testOne", XCTEST)),
+            ),
+            ("x:cut short", None),
+            ("", None),
+        ] {
+            let read = named(told);
+            let read = read.as_ref().map(|(name, runner)| (name.as_str(), *runner));
+            assert_eq!(read, name, "{told}");
+        }
+    }
+
+    #[test]
+    fn a_name_has_no_line_breaks_in_a_report() {
+        let mut recorded = Recorded::default();
+        let test = recorded.test("Shop.Suite/`a\nb`()", SWIFT_TESTING);
+        assert_eq!(
+            (
+                test.package.as_str(),
+                test.class.as_str(),
+                test.method.as_str()
+            ),
+            ("Shop", "Suite", "`a b`()")
+        );
+        let test = recorded.test("alone", XCTEST);
+        assert_eq!(
+            (
+                test.package.as_str(),
+                test.class.as_str(),
+                test.method.as_str()
+            ),
+            ("alone", "", "alone")
+        );
+    }
+
+    /// Each version of Swift Testing's events is read, and what one that was
+    /// killed left of a line is not.
+    #[test]
+    fn events_say_how_tests_ended() {
+        let test = |id: &str, more: Value| {
+            let mut payload = serde_json::json!({"kind": "function", "id": id});
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            serde_json::json!({"kind": "test", "payload": payload})
+        };
+        let event = |kind: &str, id: &str, at: f64, issue: Value| {
+            serde_json::json!({"kind": "event", "payload": {
+                "kind": kind, "testID": id, "instant": {"absolute": at}, "issue": issue,
+            }})
+        };
+        let none = Value::Null;
+        let records = [
+            test(
+                "a",
+                serde_json::json!({"sourceLocation": {"_filePath": "/A.swift"}, "_tags": [".slow"]}),
+            ),
+            test(
+                "b",
+                serde_json::json!({"sourceLocation": {"filePath": "/B.swift"}, "tags": ["e2e"]}),
+            ),
+            serde_json::json!({"kind": "test", "payload": {"kind": "suite", "id": "s"}}),
+            event("runStarted", "", 0.0, none.clone()),
+            event("testStarted", "a", 1.0, none.clone()),
+            event(
+                "issueRecorded",
+                "a",
+                1.1,
+                serde_json::json!({"isKnown": true}),
+            ),
+            event(
+                "issueRecorded",
+                "a",
+                1.1,
+                serde_json::json!({"severity": "warning"}),
+            ),
+            event(
+                "issueRecorded",
+                "a",
+                1.1,
+                serde_json::json!({"_severity": "warning"}),
+            ),
+            event("testEnded", "a", 1.5, none.clone()),
+            event(
+                "issueRecorded",
+                "b",
+                1.1,
+                serde_json::json!({"severity": "error"}),
+            ),
+            event("testEnded", "b", 2.0, none.clone()),
+            event("testSkipped", "c", 2.0, none),
+        ];
+        let lines = records.map(|record| format!("{record}\n")).concat();
+        let events = Events::read(format!("{lines}{{\"kind\": \"ev").as_bytes());
+        assert_eq!(events.places["a"], "/A.swift");
+        assert_eq!(events.places["b"], "/B.swift");
+        assert_eq!(
+            (&events.tags["a"][..], &events.tags["b"][..]),
+            (&["slow".to_owned()][..], &["e2e".to_owned()][..])
+        );
+        assert_eq!(
+            events.ended,
+            [
+                ("a".to_owned(), "passed", Some(500)),
+                ("b".to_owned(), "failed", None),
+                ("c".to_owned(), "skipped", None),
+            ]
+        );
+    }
+
+    /// What a process wrote of its tests is read as far as it goes.
+    #[test]
+    fn a_process_that_was_killed_leaves_what_it_wrote() {
+        let place =
+            std::env::temp_dir().join(format!("supercov-swift-process-{}", std::process::id()));
+        std::fs::create_dir_all(&place).unwrap();
+        let (slots, block, span) = (4_u32, 8_u32, 96_u32);
+        let mut bytes = vec![0_u8; 64 + 4 * 4];
+        for (at, number) in [(4, slots), (8, block), (12, span)] {
+            bytes[at..at + 4].copy_from_slice(&number.to_le_bytes());
+        }
+        // The third probe outside, and the first of the test numbered 1.
+        bytes[64 + 2] = 1;
+        bytes[64 + 4] = 1;
+        let hits = place.join("1.hits");
+        std::fs::write(&hits, &bytes).unwrap();
+        std::fs::write(
+            hits.with_extension("names"),
+            "S1\tx:A.B|B.testC\nE1\ts\t0.5\nE1\tf\tsoon\nE9\tp\t1\nE1\tcut\n\nS\n\u{e9}1\t2\nS2\tx:A.B|B.testD\nE2\tp\t0.25\n",
+        )
+        .unwrap();
+        let process = Process::read(&hits).unwrap();
+        assert_eq!(
+            process.tests,
+            [
+                (String::new(), None, vec![2]),
+                ("x:A.B|B.testC".to_owned(), Some(("failed", 0)), vec![0]),
+                ("x:A.B|B.testD".to_owned(), Some(("passed", 250)), vec![]),
+            ]
+        );
+        std::fs::write(&hits, &bytes[..10]).unwrap();
+        assert!(Process::read(&hits).is_err());
+        std::fs::write(&hits, &bytes[..66]).unwrap();
+        assert!(Process::read(&hits).is_err());
+        assert!(Process::read(&place.join("none")).is_err());
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+}

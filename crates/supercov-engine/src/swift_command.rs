@@ -188,3 +188,110 @@ impl Launch {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(command: &str) -> Option<Launch> {
+        let words = command.split_whitespace().map(str::to_owned);
+        Launch::read(&words.collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn what_builds_nothing_is_left_to_swift() {
+        for command in ["", "--version", "package describe", "main.swift"] {
+            assert_eq!(read(command), None, "{command}");
+        }
+    }
+
+    /// The build before a command gets what decides how it builds, and none of
+    /// what is about running the tests or the program.
+    #[test]
+    fn a_build_is_asked_for_what_the_command_builds() {
+        for (command, options) in [
+            ("test", ""),
+            (
+                "test --filter A -s B --parallel --num-workers=3 -c release",
+                "-c release",
+            ),
+            (
+                "test --xunit-output out.xml -Xswiftc -DA --jobs=2",
+                "-Xswiftc -DA --jobs=2",
+            ),
+            ("build --product tool -v", "--product tool -v"),
+            (
+                "run -c release tool -c debug --package-path x",
+                "-c release",
+            ),
+            ("run --skip-build --package-path=a tool", "--package-path=a"),
+            ("test -c", "-c"),
+        ] {
+            let launch = read(command).unwrap();
+            assert_eq!(launch.options.join(" "), options, "{command}");
+            assert_eq!(launch.tests, command.starts_with("test"), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_command_says_which_package_and_where_it_is_built() {
+        let launch =
+            read("test --scratch-path=out -c release --package-path tools --build-system native")
+                .unwrap();
+        assert_eq!(launch.package, Path::new("tools"));
+        assert_eq!(
+            launch.place,
+            ["--package-path", "tools", "--scratch-path=out"]
+        );
+        assert!(launch.release && launch.native);
+        let from = Path::new("/copy");
+        assert_eq!(
+            launch.scratch_in(&from.join("tools"), from),
+            Path::new("/copy/out")
+        );
+        let launch = read("build --build-path here -c debug --build-system swiftbuild").unwrap();
+        assert_eq!(launch.place, ["--build-path", "here"]);
+        assert!(!launch.release && !launch.native);
+        let launch = read("test").unwrap();
+        assert_eq!(launch.package, Path::new("."));
+        assert_eq!(
+            launch.scratch_in(&from.join("tools"), from),
+            Path::new("/copy/tools/.build")
+        );
+    }
+
+    #[test]
+    fn traits_flags_and_events_are_read() {
+        let only =
+            |names: &[&str]| Traits::Only(names.iter().map(|name| (*name).to_owned()).collect());
+        for (command, traits) in [
+            ("test", Traits::Default),
+            ("test --enable-all-traits", Traits::All),
+            ("test --disable-default-traits", only(&[])),
+            ("test --traits=A,B", only(&["A", "B"])),
+        ] {
+            assert_eq!(read(command).unwrap().traits, traits, "{command}");
+        }
+        assert_eq!(
+            read("test -Xswiftc -D -Xswiftc A").unwrap().compiler,
+            ["-D", "A"]
+        );
+        for (command, events) in [
+            (
+                "test --event-stream-output-path a.json --event-stream-version 0",
+                Some("a.json"),
+            ),
+            (
+                "test --experimental-event-stream-output=b.json",
+                Some("b.json"),
+            ),
+            ("test --filter a", None),
+        ] {
+            assert_eq!(
+                read(command).unwrap().events,
+                events.map(PathBuf::from),
+                "{command}"
+            );
+        }
+    }
+}

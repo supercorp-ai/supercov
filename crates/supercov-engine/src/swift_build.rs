@@ -1233,3 +1233,177 @@ pub(crate) fn variables(program: &Path, copy: &Path, home: &Path) -> Vec<(OsStri
     }
     variables
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_of_a_path_that_lead_back_are_taken_out() {
+        for (path, read) in [("/a/./b/../c", "/a/c"), ("a/..", ""), ("/a", "/a")] {
+            assert_eq!(plain(Path::new(path)), Path::new(read), "{path}");
+        }
+    }
+
+    #[test]
+    fn only_flags_that_decide_what_is_compiled_are_told() {
+        let words = |text: &str| {
+            text.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        for (flags, told) in [
+            ("-DA -O -D B", "-D A -D B"),
+            ("-Xcc -DNOT -warn-concurrency", ""),
+            (
+                "-Xfrontend -enable-experimental-feature -Xfrontend Extern",
+                "-enable-experimental-feature Extern",
+            ),
+            (
+                "-enable-upcoming-feature ExistentialAny -D",
+                "-enable-upcoming-feature ExistentialAny -D",
+            ),
+        ] {
+            assert_eq!(telling(&words(flags)), words(told), "{flags}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_s_colours_are_taken_out_of_what_was_said() {
+        for (said, plain) in [
+            ("\u{1b}[1;31merror\u{1b}[0m: no", "error: no"),
+            ("\u{1b}[2Kdone", "Kdone"),
+            ("cut \u{1b}[31", "cut "),
+            ("none", "none"),
+        ] {
+            assert_eq!(without_colours(said.as_bytes()), plain);
+        }
+    }
+
+    #[test]
+    fn a_compiler_s_error_is_read_with_its_place() {
+        assert_eq!(
+            error_in("  /a b/c:d.swift:3:14: error: no such 'x': error: y"),
+            Some(("/a b/c:d.swift", 3, 14, "no such 'x': error: y"))
+        );
+        assert_eq!(
+            error_in("/a.swift:1:2: fatal error: module"),
+            Some(("/a.swift", 1, 2, "module"))
+        );
+        for other in [
+            "/a.swift:1:2: warning: x",
+            "/a.swift:1:x: error: y",
+            "/a.swift:x:1: error: y",
+            "a.swift:1: error: y",
+            "error: y",
+            "swift: error: y",
+        ] {
+            assert_eq!(error_in(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_line_and_a_column_are_a_byte_of_the_text() {
+        let text = b"ab\ncd\nef";
+        for ((line, column), at) in [
+            ((0, 0), 0),
+            ((1, 2), 1),
+            ((2, 1), 3),
+            ((3, 2), 7),
+            ((9, 1), 8),
+        ] {
+            assert_eq!(offset_of(text, line, column), at, "{line}:{column}");
+        }
+    }
+
+    /// The innermost edit around an error is at fault; a whole body where
+    /// nothing smaller in it was; and everything around an error that stays.
+    #[test]
+    fn the_edits_that_errors_point_into_are_refused() {
+        let root =
+            std::env::temp_dir().join(format!("supercov-swift-blame-{}", std::process::id()));
+        let text = "0123456789\n0123456789\n";
+        write(&root.join("a.swift"), text.as_bytes()).unwrap();
+        let launch = Launch::default();
+        let toolchain = Toolchain {
+            environment: Vec::new(),
+            identity: String::new(),
+            version: (6, 4),
+            modules: Vec::new(),
+            host: PathBuf::new(),
+        };
+        let source = Source {
+            base: 0,
+            room: 0,
+            slots: 0,
+            records: Records::default(),
+            groups: ["f:0", "c:1", "s:2", "f:11"].map(str::to_owned).to_vec(),
+            places: vec![(0, 9), (1, 8), (2, 5), (11, 20)],
+            of: String::new(),
+        };
+        let written = Written {
+            from: "now".into(),
+            to: String::new(),
+        };
+        let package = Package {
+            files: BTreeMap::from([("a.swift".into(), source)]),
+            written: BTreeMap::from([("a.swift".into(), written)]),
+            refused: BTreeMap::from([(
+                "a.swift".into(),
+                Refused {
+                    of: "another text".into(),
+                    edits: ["s:2".to_owned()].into(),
+                },
+            )]),
+            ..Package::default()
+        };
+        let mut build = Build {
+            copy: &root,
+            launch: &launch,
+            toolchain: &toolchain,
+            home: &root,
+            from: &root,
+            place: root.join("place"),
+            directory: root.clone(),
+            package,
+            branches: true,
+        };
+        let mut errors = BTreeMap::new();
+        let mut blamed = |places: &[(usize, usize)]| {
+            let said = places.iter().map(|(line, column)| {
+                format!(
+                    "{}/a.swift:{line}:{column}: error: no {column}\n",
+                    root.display()
+                )
+            });
+            let said = said.collect::<String>() + "/elsewhere.swift:1:1: error: no\n";
+            let any = build.blame(&said, &mut errors);
+            let refused = &build.package.refused["a.swift"].edits;
+            (any, refused.iter().cloned().collect::<Vec<_>>().join(" "))
+        };
+        // The body of the first line is not at fault for what is in it, and
+        // what was refused of another text is forgotten.
+        assert_eq!(blamed(&[(1, 4), (1, 4), (1, 1)]), (true, "s:2".into()));
+        assert_eq!(blamed(&[(2, 3)]), (true, "f:11 s:2".into()));
+        assert_eq!(blamed(&[(1, 4)]), (true, "c:1 f:11 s:2".into()));
+        assert_eq!(blamed(&[(1, 4)]), (true, "c:1 f:0 f:11 s:2".into()));
+        // Nothing is left to take out.
+        assert!(!blamed(&[(1, 4)]).0);
+        assert!(!blamed(&[(2, 3)]).0);
+        assert!(!blamed(&[]).0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_copy_without_builds_holds_only_what_builds_write() {
+        let outputs = Outputs::of(Path::new("/nowhere"));
+        assert!(outputs.hold(Path::new("tools/.build/debug/a.o")));
+        assert!(!outputs.hold(Path::new("report.txt")));
+        // A package at the root that is built outside of the copy.
+        let outputs = Outputs {
+            directories: vec![PathBuf::new()],
+            ..outputs
+        };
+        assert!(!outputs.hold(Path::new("report.txt")));
+    }
+}

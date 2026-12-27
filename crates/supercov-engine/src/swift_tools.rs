@@ -145,7 +145,7 @@ pub(crate) struct Toolchain {
     pub(crate) version: (u32, u32),
     /// Where the compiler finds the modules of Swift itself.
     pub(crate) modules: Vec<PathBuf>,
-    host: PathBuf,
+    pub(crate) host: PathBuf,
 }
 
 impl Toolchain {
@@ -274,4 +274,49 @@ pub(crate) fn found(environment: &[(OsString, OsString)], program: &str) -> Path
     let path = environment.iter().find(|(name, _)| name == "PATH");
     path.and_then(|(_, path)| which::which_in(program, Some(path), ".").ok())
         .unwrap_or_else(|| program.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_is_its_first_two_numbers() {
+        for (said, version) in [
+            ("Apple Swift version 6.4.4 (swiftlang-6.4)", (6, 4)),
+            ("Swift version 6.2 (swift-6.2-RELEASE)", (6, 2)),
+            ("Swift version 7-dev", (7, 0)),
+            ("something else", (0, 0)),
+        ] {
+            assert_eq!(version_in(said), version, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_toolchain_s_environment_has_nothing_of_the_run_in_it() {
+        let ours = "/project/.supercov/cache/swift/0123/bin";
+        let path = std::env::join_paths([ours, "/usr/bin", "/project/bin"]).unwrap();
+        let given = [
+            ("PATH", path),
+            ("SUPERCOV_SWIFT_COPY", "/copy".into()),
+            (crate::rust_runtime::RUN_ID_ENV, "run".into()),
+            ("HOME", "/home".into()),
+        ];
+        let given = given.map(|(name, value)| (OsString::from(name), value));
+        let left = std::env::join_paths(["/usr/bin", "/project/bin"]).unwrap();
+        assert_eq!(
+            environment_of(given.into_iter()),
+            [
+                (OsString::from("PATH"), left),
+                ("HOME".into(), "/home".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_program_that_is_not_on_the_path_is_named_as_it_is() {
+        assert_eq!(found(&[], "swift"), Path::new("swift"));
+        let path = [("PATH".into(), "/nowhere".into())];
+        assert_eq!(found(&path, "swift"), Path::new("swift"));
+    }
 }

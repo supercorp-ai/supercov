@@ -203,6 +203,46 @@ fn a_swift_run_of_lines_leaves_branches_out() {
     assert_eq!(line(&branches, "Branches "), line(&[], "Branches "));
 }
 
+/// So many conditions that no probe can tell of all of them at once.
+#[test]
+fn a_decision_too_wide_keeps_its_outcome() {
+    if !swift_is_here() {
+        return;
+    }
+    let conditions = (0..25).map(|at| format!("n != {}", at + 5));
+    let source = format!(
+        "public func none(_ n: Int) -> Bool {{\n    if {} {{ return true }}\n    return false\n}}\n",
+        conditions.collect::<Vec<_>>().join(" && ")
+    );
+    let project = project(
+        "swift-wide",
+        &[
+            ("Sources/Shop/Wide.swift", &source),
+            (
+                "Sources/checks/main.swift",
+                "import Shop\n\nprint(none(2), none(29))\n",
+            ),
+        ],
+    );
+    project.supercov(&CHECKS).succeeds();
+    contains_all(
+        &summary(&project),
+        &["Branches   50.00% (2/4)", "nothing to measure (0/0)"],
+    );
+    let file = [
+        "runs",
+        "latest",
+        "file",
+        "Sources/Shop/Wide.swift",
+        "--json",
+    ];
+    let file = project.supercov(&file).json()["data"].to_string();
+    contains_all(
+        &file,
+        &["swift-decision-too-wide", "more than 24 conditions"],
+    );
+}
+
 /// Which code of a file is compiled its target says: by the names it defines,
 /// everywhere or on one system, in one configuration or with one trait; by
 /// the version of the language; and by the modules there are. What is not

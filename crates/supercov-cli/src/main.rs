@@ -2604,7 +2604,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
             )
     }) {
         eprintln!(
-            "[supercov] This looks like a {} test run ({}), and Supercov does not support {} yet.",
+            "[supercov] This looks like a test run of {} ({}), and Supercov does not support {} yet.",
             ecosystem.language, ecosystem.evidence, ecosystem.language
         );
         eprintln!(
@@ -2617,7 +2617,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
         match unsupported {
             Some(ecosystem) => {
                 eprintln!(
-                    "[supercov] This looks like a {} project ({}), and Supercov does not support {} yet.",
+                    "[supercov] This looks like a project of {} ({}), and Supercov does not support {} yet.",
                     ecosystem.language, ecosystem.evidence, ecosystem.language
                 );
                 eprintln!(

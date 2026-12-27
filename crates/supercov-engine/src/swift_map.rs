@@ -391,3 +391,29 @@ pub(crate) fn measured(
     measured.manifest.scope = Some(serde_json::to_value(scope).expect("plain data serializes"));
     Ok(measured)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_in_a_text_that_is_no_utf8_stays_where_it_is() {
+        let text = Text::new(b"a\xff\nb = 1  \nc");
+        assert_eq!(text.text, "a?\nb = 1  \nc");
+        assert_eq!(text.place(1), (1, 2));
+        assert_eq!(text.place(3), (2, 1));
+        assert_eq!(text.first_line((3, 12)), "b = 1");
+        assert_eq!(text.between((3, 99)), "");
+        assert_eq!(text.first_line((3, 99)), "");
+    }
+
+    #[test]
+    fn conditions_are_joined_without_the_comments_between() {
+        let text = Text::new(b"a /* one */ && b // two\n && c /* three */");
+        let joined = text.joined((0, text.text.len()), &[(0, 1), (15, 16), (28, 29)]);
+        assert_eq!(
+            joined.split_whitespace().collect::<Vec<_>>(),
+            ["a", "&&", "b", "&&", "c"]
+        );
+    }
+}

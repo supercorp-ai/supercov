@@ -1250,6 +1250,8 @@ them, `where`, `?:`, `??`, the cases of a `switch`, whether a `for` had anything
 to go through, and `&&` and `||` wherever they stand. `?.` is not a branch, and
 a pattern (`if case`) or `#available` has a branch and no condition for MC/DC.
 
+A decision of more than 24 conditions keeps its outcome and has no MC/DC.
+
 Where the compiler refuses a probe, Supercov takes that probe out, builds again,
 and names the place in the run as a measurement limit. Two more places are
 limits: a `?:`, `??`, `&&` or `||` in the first value of a property or in a

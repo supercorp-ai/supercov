@@ -3212,16 +3212,16 @@ fn a_command_supercov_cannot_measure_is_refused_with_the_reason() {
         "{unknown}"
     );
 
-    let runner = empty.supercov(&["--", "swift", "test"]).exits(2);
+    let runner = empty.supercov(&["--", "mix", "test"]).exits(2);
     assert!(
-        runner.contains("This looks like a Swift test run (the test command runs `swift`)"),
+        runner.contains("This looks like a test run of Elixir (the test command runs `mix`)"),
         "{runner}"
     );
 
-    empty.write("Package.swift", "");
+    empty.write("mix.exs", "");
     let project = empty.supercov(&["--", "make", "test"]).exits(2);
     assert!(
-        project.contains("This looks like a Swift project (Package.swift is present)"),
+        project.contains("This looks like a project of Elixir (mix.exs is present)"),
         "{project}"
     );
 
@@ -19466,7 +19466,7 @@ fn tests_without_evidence_are_explained_by_what_they_load() {
 fn line_queries_and_commands_at_their_edges() {
     // A command that only mentions another language's runner, and runs node.
     let project = Project::cart("command-edges");
-    let ran = project.supercov(&["--", "sh", "-c", "echo swift test && node --test"]);
+    let ran = project.supercov(&["--", "sh", "-c", "echo mix test && node --test"]);
     assert_eq!(ran.code(), 0, "{}", ran.stderr());
     // Several lines from past their end: none, and none failed.
     let lines = project

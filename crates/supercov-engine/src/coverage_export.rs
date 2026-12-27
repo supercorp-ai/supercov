@@ -1003,6 +1003,7 @@ mod tests {
         assert_eq!(columns_of("src/main/java/A.java"), Columns::BytesFromOne);
         assert_eq!(columns_of("src/main/kotlin/A.kt"), Columns::BytesFromOne);
         assert_eq!(columns_of("src/A.cs"), Columns::BytesFromOne);
+        assert_eq!(columns_of("Sources/A/A.swift"), Columns::BytesFromOne);
         assert_eq!(columns_of("src/a.tsx"), Columns::Utf16FromOne);
         assert_eq!(columns_of("Makefile"), Columns::Utf16FromOne);
     }

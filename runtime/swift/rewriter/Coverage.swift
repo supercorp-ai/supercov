@@ -245,7 +245,10 @@ final class Coverage: SyntaxVisitor {
     guard let yes, let no else { return limit("swift-unprobed", range, Self.refused) }
     let leaves = found?.leaves ?? []
     var ends: [Records.End] = []
-    if let found, leaves.count > 1 {
+    // A probe tells of so many at once.
+    let wide = leaves.count > 24
+    if wide { limit("swift-decision-too-wide", range, "more than 24 conditions, so only what the decision came to is observed, not whether each condition decided it") }
+    if let found, leaves.count > 1, !wide {
       guard let told = every(found, leaves, yes: yes) else {
         let missing = leaves.contains { $0.no == nil }
         limit("swift-conditions-together", range, missing ? Self.refused : "its conditions can be told apart only by a variable, and there is no place for one")
@@ -254,7 +257,7 @@ final class Coverage: SyntaxVisitor {
       }
       ends = told
     }
-    records.decisions.append(.init(kind: kind, start: range.lowerBound, end: range.upperBound, conditions: leaves.count > 1 ? leaves.map { [$0.shown.lowerBound, $0.shown.upperBound] } : [], ends: ends, yes: yes, no: no))
+    records.decisions.append(.init(kind: kind, start: range.lowerBound, end: range.upperBound, conditions: leaves.count > 1 && !wide ? leaves.map { [$0.shown.lowerBound, $0.shown.upperBound] } : [], ends: ends, yes: yes, no: no))
   }
   /// Every way through a decision with the probe that says it was taken.
   private func every(_ found: Logic, _ leaves: [Leaf], yes: [Int]) -> [Records.End]? {
