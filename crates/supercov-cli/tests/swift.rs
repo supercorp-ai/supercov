@@ -860,3 +860,247 @@ fn ctrl_c_during_a_swift_run_publishes_nothing() {
     let runs = project.supercov(&["runs", "--json"]).json();
     assert_eq!(runs["data"]["runs"].as_array().map(Vec::len), Some(0));
 }
+
+/// How the latest run's mutants fared, each as `line name: status`, in the
+/// order of the code.
+fn fared(project: &Project) -> Vec<String> {
+    let listed = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
+    let listed = listed.json();
+    let mutants = listed["data"]["mutants"].as_array().unwrap().iter();
+    let mut found = mutants
+        .map(|mutant| {
+            let line = mutant["span"]["start"][0].as_u64().unwrap();
+            let name = mutant["mutator"].as_str().unwrap().to_owned();
+            let status = mutant["strong"]["status"].as_str().unwrap_or("none");
+            (line, name, status.to_owned())
+        })
+        .collect::<Vec<_>>();
+    found.sort();
+    let found = found.into_iter();
+    found
+        .map(|(line, name, status)| format!("{line} {name}: {status}"))
+        .collect()
+}
+
+const TESTED: &str = r#"// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Stock",
+    targets: [
+        .target(name: "Stock"),
+        .testTarget(name: "StockTests", dependencies: ["Stock"], swiftSettings: [.swiftLanguageMode(.v5)]),
+        .testTarget(name: "More-Tests", dependencies: ["Stock"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    ]
+)
+"#;
+
+/// Every way a mutant can fare: noticed by a test of either library, by a
+/// crash, by never ending, or only by the command as a whole; refused by the
+/// compiler; and missed.
+#[test]
+fn a_swift_package_s_mutants_are_judged_by_its_tests() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-mutants",
+        &[
+            ("Package.swift", TESTED),
+            ("Sources/checks/main.swift", ""),
+            ("Sources/Shop/Price.swift", ""),
+            (
+                "Sources/Stock/Stock.swift",
+                r#"import Dispatch
+
+public func larger(_ a: Int, _ b: Int) -> Int {
+    a > b ? a : b
+}
+public func last(_ values: [Int]) -> Int {
+    values[values.count - 1]
+}
+public func rounds(_ n: Int) -> Int {
+    var at = 0
+    while at != n { at = at + 1 }
+    return at
+}
+public func greeting(_ name: String) -> String {
+    "hi " + name
+}
+public func unused() -> Bool {
+    true
+}
+public func inTime(_ n: Int, _ tell: @escaping @Sendable (Bool) -> Void) {
+    DispatchQueue.global().async { tell(n > 2) }
+}
+public func ready() -> Bool {
+    true
+}
+public func fresh() -> Bool {
+    true
+}
+public func even(_ n: Int) -> Bool {
+    n % 2 == 0
+}
+"#,
+            ),
+            (
+                "Tests/StockTests/StockTests.swift",
+                r#"import Testing
+import XCTest
+@testable import Stock
+
+final class StockTests: XCTestCase {
+    static var isReady = false
+    func testAFirst() { Self.isReady = true }
+    func testBReady() { XCTAssertTrue(Self.isReady && ready()) }
+    func testLast() { XCTAssertEqual(last([1, 2]), 2) }
+    func testRounds() { XCTAssertEqual(rounds(3), 3) }
+    func testInTime() {
+        let told = expectation(description: "told")
+        inTime(3) { if $0 { told.fulfill() } }
+        wait(for: [told], timeout: 1)
+    }
+}
+
+var isWarm = false
+final class AFreshTests: XCTestCase {
+    func testWarms() { isWarm = fresh() }
+}
+final class BFreshTests: XCTestCase {
+    func testCools() { isWarm = false }
+}
+final class CFreshTests: XCTestCase {
+    func testIsFresh() { XCTAssertTrue(fresh() && !isWarm) }
+}
+
+@Suite struct Larger {
+    @Test func ofTwo() { #expect(larger(2, 1) == 2) }
+    @Test func ofOthers() { #expect(larger(1, 2) == 2) }
+    @Test func greets() { #expect(greeting("you") == "hi you") }
+}
+"#,
+            ),
+            (
+                "Tests/More-Tests/More.swift",
+                "import Testing\n@testable import Stock\n\n@Test func isEven() { #expect(even(4)) }\n",
+            ),
+        ],
+    );
+    // What the first time decided the second leaves as it is.
+    let twice = ["mutants", "--", "sh", "-c", "swift test && swift test"];
+    let said = project.supercov(&twice).succeeds();
+    contains_all(&said, &["mutation score 76.9%", "unviable      1"]);
+    assert_eq!(
+        fared(&project),
+        [
+            "4 ConditionalBoundaryReplacement: survived",
+            "4 RelationalOperatorReplacement: killed",
+            "4 SwapTernary: killed",
+            "7 ArithmeticOperatorReplacement: killed",
+            "11 ArithmeticOperatorReplacement: timeout",
+            "11 RelationalOperatorReplacement: killed",
+            "15 ArithmeticOperatorReplacement: unviable",
+            "18 SwapBooleanLiteral: no-coverage",
+            "21 ConditionalBoundaryReplacement: survived",
+            "21 RelationalOperatorReplacement: killed",
+            "21 RemoveSideEffects: killed",
+            "24 SwapBooleanLiteral: killed",
+            "27 SwapBooleanLiteral: killed",
+            "30 RelationalOperatorReplacement: killed",
+        ]
+    );
+    let summary = summary(&project);
+    contains_all(&summary, &["weak score — ", "mutation score 76.9%"]);
+    // One that a crash showed names the test that ran.
+    let last = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
+    let last = last.json()["data"]["mutants"].to_string();
+    contains_all(&last, &["StockTests/testLast", "the compiler refused it: "]);
+}
+
+/// A test that fails now and then notices nothing by it, and what it does
+/// notice has to come back every time. A pass that a step of its own fails, or
+/// whose command never gets to its tests, says so for every mutant.
+#[test]
+fn a_swift_test_that_fails_now_and_then_is_asked_again() {
+    if !swift_is_here() {
+        return;
+    }
+    let manifest = "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Shop\", targets: [.target(name: \"Shop\"), .testTarget(name: \"ShopTests\", dependencies: [\"Shop\"])])\n";
+    let project = project(
+        "swift-unsteady",
+        &[
+            ("Package.swift", manifest),
+            (
+                "Sources/Shop/Price.swift",
+                "public func warm(_ n: Int) -> Bool {\n    n > 0\n}\n",
+            ),
+            ("Sources/checks/main.swift", ""),
+            (
+                "Tests/ShopTests/ShopTests.swift",
+                r#"import XCTest
+import Shop
+
+final class ShopTests: XCTestCase {
+    func testIsWarm() throws {
+        let file = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRIES"]!)
+        let tries = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        try (tries + "x").write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertTrue(warm(5) && tries.count != 2)
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let tries = Project::empty("swift-tries");
+    let tries = tries.root.join("tries").display().to_string();
+    let environment = [("TRIES", &*tries), ("SUPERCOV_STRONG_WORKERS", "1")];
+    let command =
+        "test -n \"$SUPERCOV_SWIFT_PASS$FAIL\" && test -n \"$FAIL\" && exit 3; swift test";
+    let ran = project.supercov_with(&["--", "sh", "-c", command], &environment);
+    ran.succeeds();
+    let pass = |name: &str, value: &str| {
+        let environment = [&environment[..], &[(name, value)]].concat();
+        let pass = ["runs", "latest", "mutants", "test"];
+        all(&project.supercov_with(&pass, &environment))
+    };
+    let errors = [
+        "2 ConditionalBoundaryReplacement: error",
+        "2 RelationalOperatorReplacement: error",
+    ];
+    let said = pass("FAIL", "yes");
+    contains_all(&said, &["the command (exit 3) did not get to its tests: "]);
+    assert_eq!(fared(&project), errors);
+    // One of the pass's own ends it without a verdict.
+    for (fault, judges) in [
+        ("fs.canonicalize#swift-strong.root", false),
+        ("fs.create_dir_all#swift-run.purpose", false),
+        ("fs.read#swift-judge.plan", true),
+        ("fs.open_with#swift-judge.results", true),
+        ("fs.read#swift-judge.authored", true),
+    ] {
+        let said = pass("SUPERCOV_TEST_FAULT", fault);
+        let place = fault.split('#').nth(1).unwrap();
+        assert!(fired_at(&said, place), "{fault}: {said}");
+        let why = "[supercov] the mutants of this package are not judged: ";
+        assert!(!judges || said.contains(why), "{fault}: {said}");
+        let fared = fared(&project).concat();
+        assert!(!fared.contains("killed"), "{fault}: {fared}");
+    }
+
+    // Now it runs as the command, and then for the one that lives it fails,
+    // passes without the mutant, passes again, and once more with nothing
+    // beside it; and for the other it fails, by itself again, and three times
+    // more, for it has the look of what comes and goes.
+    std::fs::write(&tries, "x").unwrap();
+    pass("AGAIN", "yes");
+    assert_eq!(
+        fared(&project),
+        [
+            "2 ConditionalBoundaryReplacement: survived",
+            "2 RelationalOperatorReplacement: killed",
+        ]
+    );
+    assert_eq!(std::fs::read_to_string(&tries).unwrap().len(), 11);
+}

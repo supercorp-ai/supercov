@@ -1055,3 +1055,123 @@ fn kill_group(leader: u32) {
         libc::kill(-leader.cast_signed(), libc::SIGKILL);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_names_where_it_is() {
+        let said = "✘ Test sum() recorded an issue at PricesTests.swift:12:3: no";
+        assert_eq!(place_of(said), Some(("PricesTests.swift".into(), 12)));
+        for said in [
+            "at 12:3",
+            "looked at 12:3",
+            "looked at A.swift",
+            "at A.swift:b:c",
+        ] {
+            assert_eq!(place_of(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_failure_is_the_same_one_at_another_time() {
+        for (one, other) in [
+            ("failed after 0.123 seconds", "failed after 12.4 seconds"),
+            (
+                "object 0x1f3 at A.swift:12:3",
+                "object 0x7f9 at A.swift:12:3",
+            ),
+        ] {
+            assert_eq!(shape(one), shape(other), "{one}");
+        }
+        assert_ne!(shape("A.swift:12:3"), shape("A.swift:13:3"));
+    }
+
+    #[test]
+    fn what_test_libraries_write_is_read() {
+        for (line, failed) in [
+            (
+                "/a/B.swift:3: error: -[M.C test] : XCTAssertEqual failed",
+                true,
+            ),
+            ("✘ Test a() recorded an issue at B.swift:3:1", true),
+            ("B.swift:3: Fatal error: Index out of range", true),
+            ("✘ Test a() failed after 0.001 seconds with 1 issue.", true),
+            ("the download failed after 3 tries", false),
+            ("Test a() passed after 0.001 seconds.", false),
+        ] {
+            assert_eq!(says_failed(line), failed, "{line}");
+        }
+        for (line, running) in [
+            ("Test Case '-[M.C test]' started.", Some(".C/test")),
+            ("Test Case 'C.test' started at 2026-12-27", Some(".C/test")),
+            ("Test Case '-[M.C test]' passed (0.001 seconds).", None),
+            ("Test Suite 'All tests' started.", None),
+            ("Test Case 'x' started", None),
+            ("Test Case 'x", None),
+        ] {
+            assert_eq!(started_in(line).as_deref(), running, "{line}");
+        }
+        for (line, ran) in [
+            ("\t Executed 3 tests, with 0 failures", Some(3)),
+            ("Test run with 1 test in 1 suite passed", Some(1)),
+            ("Executed 3 statements", None),
+            ("Executed many tests", None),
+            ("Executed", None),
+            ("Executed 3", None),
+        ] {
+            assert_eq!(ran_in(line), ran, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_filter_finds_only_the_test_it_names() {
+        assert_eq!(escaped("Shop.A/`a+b`"), "Shop\\.A/`a\\+b`");
+        assert_eq!(escaped("Shop.a_b/é"), "Shop\\.a_b/é");
+    }
+
+    #[test]
+    fn tests_may_take_a_multiple_of_what_they_took() {
+        let took = Duration::from_secs(4);
+        assert_eq!(limit(2.0, took), Duration::from_secs(18));
+        assert_eq!(limit(0.1, took), Duration::from_secs(14));
+        assert!(memory_of_one(1 << 20) >= 1 << 30);
+        assert!(memory_of(std::process::id()).is_some_and(|has| has > 1 << 20));
+        assert_eq!(memory_of(u32::MAX >> 1), None);
+    }
+
+    fn sh(script: &str, seconds: u64, memory: u64, stops: bool) -> (Ended, usize) {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        watched(&mut command, Duration::from_secs(seconds), memory, stops)
+    }
+
+    #[test]
+    fn a_test_process_is_ended_once_it_has_said_enough() {
+        let most = u64::MAX;
+        let passed = "echo 'Executed 2 tests, with 0 failures'";
+        assert_eq!(sh(passed, 9, most, true), (Ended::Passed, 2));
+        // What closed its output has not ended.
+        let quiet = "exec >&- 2>&-; sleep 0.1";
+        assert_eq!(sh(quiet, 9, most, true), (Ended::Passed, 0));
+        let failing = "echo \"Test Case 'C.test' started\"; echo 'a.swift:1: error: no'; sleep 60";
+        assert_eq!(
+            sh(failing, 50, most, true).0,
+            Ended::Failed("a.swift:1: error: no".into(), Some(".C/test".into()))
+        );
+        // A command of the user's ends as it does, whatever it says.
+        assert_eq!(sh("echo 'a: error: no'", 9, most, false).0, Ended::Passed);
+        let ended = sh("exit 3", 9, most, true).0;
+        assert_eq!(ended, Ended::Failed("exit status: 3".into(), None));
+        let late = |why: &str| Ended::Late(why.into());
+        assert_eq!(sh("sleep 60", 0, most, true).0, late("no end after 0 s"));
+        assert_eq!(
+            sh("sleep 60", 50, 1024, true).0,
+            late("no end at 0 MB of memory")
+        );
+        let mut nothing = Command::new("/nowhere/at/all");
+        let (ended, _) = watched(&mut nothing, Duration::from_secs(1), most, true);
+        assert!(matches!(ended, Ended::Failed(..)), "{ended:?}");
+    }
+}
