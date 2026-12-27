@@ -1584,7 +1584,7 @@ mod tests {
         }
         assert_eq!(name_of(Path::new("bin/CL.EXE")), "CL");
         assert_eq!(name_of(Path::new("g++-4.8")), "g++-4.8");
-        assert_eq!(absolute(Path::new("/")), Path::new("/"));
+        assert_eq!(absolute(Path::new("/")).parent(), None);
         let above = absolute(Path::new("a/.."));
         assert_eq!(above.join("a"), absolute(Path::new("a")));
     }

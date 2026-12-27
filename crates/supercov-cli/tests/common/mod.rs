@@ -356,6 +356,12 @@ impl Project {
                 command.env_remove(name);
             }
         }
+        // The projects these tests make for CMake are in folders with names so
+        // long that MSBuild has none for the files it would make in a copy.
+        #[cfg(windows)]
+        if std::env::var_os("CMAKE_GENERATOR").is_none() {
+            command.env("CMAKE_GENERATOR", "Unix Makefiles");
+        }
         command
     }
 

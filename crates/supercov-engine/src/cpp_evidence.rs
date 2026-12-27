@@ -626,7 +626,7 @@ impl Naming<'_> {
         let mut words = vec![self.program(process)];
         let given = process.arguments.iter().skip(1).map(|argument| {
             let path = Path::new(argument);
-            let local = path.is_absolute().then(|| self.local(path)).flatten();
+            let local = path.has_root().then(|| self.local(path)).flatten();
             legible(local.unwrap_or_else(|| argument.clone()).as_bytes())
         });
         words.extend(given);
