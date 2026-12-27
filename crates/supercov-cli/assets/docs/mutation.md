@@ -22,6 +22,7 @@ counts and verdicts can be compared with that tool's:
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
 | C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Unity, `ctest` and any test program, on Linux and macOS |
+| Swift | Muter 17, all eight operators | Full, under XCTest and Swift Testing with `swift test`, on Linux and macOS |
 
 Each language was validated against its tool on public projects (see
 [Compared with the established tools](#compared-with-the-established-tools)).
@@ -53,7 +54,8 @@ each mutant it says how far the tests got toward killing it:
 A `not-infected` mutant is a certain survivor, and its reason says what is
 missing: `a never equal to b` for `a < b` made `a <= b` means no test tries
 the boundary. The weak score is `infected / (infected + not-infected +
-not-reached)`, with unknown and equivalent mutants left out.
+not-reached)`, with unknown and equivalent mutants left out. A run that
+recorded no values, as Dart's and Swift's do not, has none.
 
 **Strong mutation** (`mutants test`) runs the tests again with each mutant
 switched on and records what the established tools record:
@@ -65,7 +67,7 @@ switched on and records what the established tools record:
 | `timeout` | A test hit its time, evaluation or JVM heap limit with the mutant in place |
 | `no-coverage` | No test ran the mutated code |
 | `equivalent` | No test can tell it from the original, proven before running it; left out of the score |
-| `unviable` | The mutant does not compile (Rust, Go, C# and Dart); counted apart and left out of the score |
+| `unviable` | The mutant does not compile (Rust, Go, C#, Dart and Swift); counted apart and left out of the score |
 | `unplaceable` | No switch could be placed for it in the pass's build (JavaScript), so it was not run; counted apart and left out of the score |
 | `error` | The pass could not give it a verdict, with the reason; left out of the score |
 
@@ -621,6 +623,7 @@ no mutants shows none of this.
 | PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
 | Dart | `dart test`, `flutter test` |
 | C, C++ | GoogleTest, Catch2, doctest, Unity, `ctest`, any other test program |
+| Swift | XCTest, Swift Testing; `swift test` |
 
 ### JavaScript and TypeScript
 
@@ -1046,6 +1049,41 @@ operators given as a macro's argument are not mutated, nor is what a macro's
 definition says, nor a global's initializer. C++98 sources have no mutant but
 removed `!` and calls. A mutant in code this build did not compile
 (`#ifdef _WIN32`) is not listed.
+
+### Swift
+
+A package is built once with every mutant in it, in a copy of its own that the
+next pass builds on. Your command's tests run there without a mutant first.
+Then each mutant gets a test process of its own, with the mutant on from its
+start, that runs only the tests that reach it and ends at the first failure.
+
+A failure counts when the test that failed fails again by itself and the same
+tests pass without the mutant. A failure that also comes without a mutant now
+and then has to come back five times. Tests that only pass together with the
+rest of their suite run with it, and tests that need everything run as your own
+command runs them.
+
+The mutants are Muter's, by its names: `RelationalOperatorReplacement` (`==` to
+`!=`, `<` to `>=`), `ConditionalBoundaryReplacement` (`<` to `<=`),
+`ArithmeticOperatorReplacement` (`+` to `-`), `ChangeLogicalConnector` (`&&` to
+`||`), `SwapTernary`, `SwapBooleanLiteral`, `SwapRangeOperator` (`...` to `..<`)
+and `RemoveSideEffects` (a call whose result nobody uses). Muter leaves out what
+its index of the project cannot show to compile. Supercov needs no index: it
+builds every mutant, and what the compiler refuses is `unviable`, with what it
+said.
+
+`SUPERCOV_STRONG_WORKERS` sets how many mutants run at once. The default is half
+the processors, since most test processes keep more than one busy.
+
+Limits:
+
+- The first value of a stored property, a default argument, an enum's raw value
+  and code at a file's top level have no mutants: no choice can be made there
+  while the program runs.
+- A mutant that code outside every test reached too, such as work on a dispatch
+  queue, runs your whole command where the tests that reach it let it live.
+- A run records no values, so the weak report tells reached from not reached
+  and no more.
 
 ## Compared with the established tools
 

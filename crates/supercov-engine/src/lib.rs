@@ -207,10 +207,13 @@ pub mod swift_build;
 mod swift_command;
 pub mod swift_evidence;
 mod swift_facts;
+mod swift_judge;
 pub mod swift_map;
+pub mod swift_mutants;
 mod swift_outline;
 pub mod swift_project;
 pub mod swift_run;
+pub mod swift_strong;
 pub mod swift_tools;
 pub mod test_command_discovery;
 #[cfg(test)]
