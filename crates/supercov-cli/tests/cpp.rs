@@ -1019,7 +1019,7 @@ fn a_build_of_cmake_may_be_beside_the_sources() {
     cmake
         .args(["-S", ".", "-B", "."])
         .current_dir(&project.root);
-    common::with_make(&mut cmake);
+    common::with_generator(&mut cmake);
     let configured = cmake.output().unwrap();
     assert!(configured.status.success(), "{configured:?}");
     let measures = || {

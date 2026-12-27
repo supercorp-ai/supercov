@@ -504,15 +504,19 @@ jobs:
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).cpp.os }}
         # What each system comes with, and the oldest GCC measured. On Windows
-        # `clang` is clang-cl, `gcc` is MinGW's, and `cl` is Visual Studio's.
-        compiler: [clang, gcc, gcc-9, cl]
+        # `clang` is clang-cl, `gcc` is MinGW's, `cl` is Visual Studio's, and
+        # `cl-14.29` that of Visual Studio 2019.
+        compiler: [clang, gcc, gcc-9, cl, cl-14.29]
         exclude:
           - { os: macos-latest, compiler: gcc }
           - { os: macos-latest, compiler: gcc-9 }
           - { os: macos-latest, compiler: cl }
+          - { os: macos-latest, compiler: cl-14.29 }
           - { os: ubuntu-latest, compiler: cl }
+          - { os: ubuntu-latest, compiler: cl-14.29 }
           - { os: ubuntu-24.04-arm, compiler: gcc-9 }
           - { os: ubuntu-24.04-arm, compiler: cl }
+          - { os: ubuntu-24.04-arm, compiler: cl-14.29 }
           - { os: windows-latest, compiler: gcc-9 }
     steps:
       - uses: actions/checkout@v6
@@ -544,10 +548,11 @@ jobs:
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $of = @{ clang = 'clang-cl', 'clang-cl'; gcc = 'gcc', 'g++'; cl = 'cl', 'cl' }['${{ matrix.compiler }}']
+          $of = @{ clang = 'clang-cl', 'clang-cl'; gcc = 'gcc', 'g++'; cl = 'cl', 'cl' }['${{ matrix.compiler }}'.Split('-')[0]]
+          $older = if ('${{ matrix.compiler }}' -match '-(.*)') { "-vcvars_ver=$($Matches[1])" }
           if ('${{ matrix.compiler }}' -ne 'gcc') {
             $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-            cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|VSCMD_[^=]*)=' } >> $env:GITHUB_ENV
+            cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" $older >nul && set" | Where-Object { $_ -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|VSCMD_[^=]*)=' } >> $env:GITHUB_ENV
           }
           "CC=$($of[0])", "CXX=$($of[1])", 'CMAKE_GENERATOR=Ninja', 'CMAKE_BUILD_TYPE=Release' >> $env:GITHUB_ENV
           # The runner's clang-cl is older than its standard library asks for.
