@@ -50,13 +50,13 @@ class StubProbe
   %i[pre es hs h hm0 p ok0 z lp].each { |name| define_method(name) { |*| nil } }
 end
 
-# `--load-one` runs in its own process: load one file, with or without its
-# insertions, and report how many methods it defines.
 # The arrays a file's probes store into (`ruby_probes::stored`).
 module Supercov
   def self.const_missing(name) = const_set(name, [])
 end
 
+# `--load-one` runs in its own process: load one file, with or without its
+# insertions, and report how many methods it defines.
 def load_one(plan_path, path, probed)
   plans = JSON.parse(File.read(plan_path))
   file = SweptFile.new(path, plans.fetch(path))
