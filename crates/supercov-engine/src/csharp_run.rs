@@ -180,6 +180,16 @@ fn number(state: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The environment without what another run of Supercov put there: a test of
+/// Supercov's own runs in a build of one.
+pub(crate) fn inherited(run_id: &str) -> Vec<(OsString, OsString)> {
+    let others = |name: &OsString| {
+        name.to_string_lossy().starts_with("SUPERCOV_CSHARP_") || name == IMPORTED
+    };
+    let kept = std::env::vars_os().filter(|(name, _)| !others(name));
+    crate::rust_runtime::measured_environment(kept, None, run_id)
+}
+
 /// The variables a build finds Supercov by: `copy` is where the project at
 /// `root` is copied to, and `run` where the run keeps its files.
 fn environment(
@@ -190,18 +200,9 @@ fn environment(
     run: &Path,
     alone: bool,
 ) -> Vec<(OsString, OsString)> {
-    let inherited = || std::env::vars_os();
-    // A test of Supercov's own runs in a build of another run.
-    let others = |name: &OsString| {
-        name.to_string_lossy().starts_with("SUPERCOV_CSHARP_") || name == IMPORTED
-    };
-    let mut environment = crate::rust_runtime::measured_environment(
-        inherited().filter(|(name, _)| !others(name)),
-        None,
-        &request.run_id,
-    );
+    let mut environment = inherited(&request.run_id);
     // One that the project has already is imported by ours.
-    let imported = inherited().find(|(name, value)| {
+    let imported = std::env::vars_os().find(|(name, value)| {
         name == IMPORTED && !Path::new(value).ends_with(TARGETS) && !value.is_empty()
     });
     environment.extend(imported.map(|(_, file)| ("SUPERCOV_CSHARP_AFTER".into(), file)));
@@ -226,6 +227,128 @@ fn environment(
         ("MSBUILDDISABLENODEREUSE".into(), "1".into()),
     ]);
     environment
+}
+
+/// The test command in the copy, and what has to be built there before it.
+fn planned(
+    request: &DirectCSharpRunRequest,
+    root: &Path,
+    copy: &Path,
+    run: &Path,
+    environment: Vec<(OsString, OsString)>,
+    diagnostics: &mut dyn Write,
+) -> ExecutionPlan {
+    let names = console_names(root, copy);
+    let command = |words: &[String]| CommandSpec {
+        program: words[0].clone().into(),
+        arguments: words[1..].iter().map(OsString::from).collect(),
+        cwd: copy.to_owned(),
+        environment: Some(environment.clone()),
+        captured_output: None,
+        keep_failed_output: false,
+        console: Some(names.clone()),
+    };
+    let builds = crate::csharp_command::builds_before(root, &request.command);
+    let preparation = builds.iter().map(|build| {
+        let _ = writeln!(
+            diagnostics,
+            "[supercov] the test command takes the project for built, and its copy is not: running `{}` first",
+            build.join(" ")
+        );
+        ExecutionPhase {
+            name: "build".into(),
+            kind: PhaseKind::Build,
+            command: CommandSpec {
+                captured_output: Some(run.join("build.log")),
+                ..command(build)
+            },
+        }
+    });
+    ExecutionPlan {
+        preparation: preparation.collect(),
+        test: ExecutionPhase {
+            name: "test".into(),
+            kind: PhaseKind::Test,
+            command: command(&request.command),
+        },
+    }
+}
+
+/// Where a copy has what it was built of last.
+fn built_note(copy: &Path) -> PathBuf {
+    copy.join(STATE).join("built")
+}
+
+/// A copy of the project with all that its tests run, as a measured run
+/// leaves it.
+pub(crate) struct BuiltCopy {
+    pub(crate) copy: PathBuf,
+    pub(crate) service: Service,
+    pub(crate) builds: Vec<Build>,
+}
+
+/// The copy the last run left, where it is of the project as it is. Any other
+/// is made that by running the test command in it, which nothing is recorded
+/// of: only the command knows how to build what it tests.
+pub(crate) fn built_copy(
+    request: &DirectCSharpRunRequest,
+    lock: &ProjectLock,
+    run: &Path,
+    diagnostics: &mut dyn Write,
+) -> Result<BuiltCopy, String> {
+    let root = &request.root;
+    recover_cached_workspace(root, lock).map_err(|error| error.to_string())?;
+    let files = discover_csharp_files(root)?;
+    let source_roots = configured_source_roots(&std::env::vars().collect());
+    let integrity = integrity_of(root, &files, &request.command, source_roots.as_deref())?;
+    let integrity = serde_json::to_string(&integrity).expect("plain data serializes");
+    let copy = joined_one_way(&cached_workspace_path(root, lock));
+    ["evidence", "projects"].iter().try_for_each(|directory| {
+        let directory = run.join(directory);
+        // fault-site: csharp-run.built-copy.create-dir-all
+        fs::create_dir_all(&directory).map_err(said(&directory))
+    })?;
+    let service = Service::start(root, &copy, run)?;
+    if fs::read_to_string(built_note(&copy)).is_ok_and(|last| last == integrity) {
+        let builds = crate::csharp_mutants::noted_builds(&copy)?;
+        return Ok(BuiltCopy {
+            copy,
+            service,
+            builds,
+        });
+    }
+    let _ = writeln!(
+        diagnostics,
+        "[supercov] the copy of the project is not built as it is now: running `{}` in it",
+        request.command.join(" ")
+    );
+    service.prepare();
+    copied(root, lock, &files)?;
+    number(&copy.join(STATE))?;
+    crate::workspace::keep_supercov_out_of_scans(&copy);
+    let environment = environment(request, &service, root, &copy, run, files.alone);
+    let mut plan = planned(request, root, &copy, run, environment, diagnostics);
+    plan.test.command.captured_output = Some(run.join("test.log"));
+    let options = SupervisionOptions::from_environment().map_err(|error| error.to_string())?;
+    let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
+        .map_err(|error| error.to_string())?;
+    if let Some(signal) = execution.interrupted_signal {
+        return Err(format!(
+            "the test command was interrupted by {}",
+            signal.name()
+        ));
+    }
+    let builds = read_builds(run)?;
+    if execution.exit_code == 0 {
+        // Best effort: without either the next pass builds it again.
+        let _ = crate::csharp_mutants::note_maps(&copy, &builds);
+        let _ = fs::write(built_note(&copy), &integrity);
+    }
+    Ok(BuiltCopy {
+        copy,
+        service,
+        builds,
+    })
 }
 
 pub fn run_direct_csharp(
@@ -280,8 +403,7 @@ pub fn run_direct_csharp(
         // The last build was of the same files, and there is nothing to
         // compile: what compiles starts if a build asks for it all the same.
         let inputs = serde_json::to_string(&integrity).expect("plain data serializes");
-        let note = Path::new(STATE).join("built");
-        let is_built = fs::read_to_string(workspace.join(&note)).is_ok_and(|last| last == inputs);
+        let is_built = fs::read_to_string(built_note(&workspace)).is_ok_and(|last| last == inputs);
         if !is_built {
             service.prepare();
         }
@@ -292,8 +414,6 @@ pub fn run_direct_csharp(
 
         let roots = ExplicitSourceRoots::from_environment_in(&root, &workspace, &ambient)
             .map_err(|error| error.to_string())?;
-        let names = console_names(&root, &workspace);
-        let environment = environment(request, &service, &root, &workspace, &run, files.alone);
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         let _ = writeln!(
             diagnostics,
@@ -302,39 +422,8 @@ pub fn run_direct_csharp(
             workspace.display()
         );
 
-        let command = |words: &[String]| CommandSpec {
-            program: words[0].clone().into(),
-            arguments: words[1..].iter().map(OsString::from).collect(),
-            cwd: workspace.clone(),
-            environment: Some(environment.clone()),
-            captured_output: None,
-            keep_failed_output: false,
-            console: Some(names.clone()),
-        };
-        let builds = crate::csharp_command::builds_before(&root, &request.command);
-        let preparation = builds.iter().map(|build| {
-            let _ = writeln!(
-                diagnostics,
-                "[supercov] the test command takes the project for built, and its copy is not: running `{}` first",
-                build.join(" ")
-            );
-            ExecutionPhase {
-                name: "build".into(),
-                kind: PhaseKind::Build,
-                command: CommandSpec {
-                    captured_output: Some(run.join("build.log")),
-                    ..command(build)
-                },
-            }
-        });
-        let plan = ExecutionPlan {
-            preparation: preparation.collect(),
-            test: ExecutionPhase {
-                name: "test".into(),
-                kind: PhaseKind::Test,
-                command: command(&request.command),
-            },
-        };
+        let environment = environment(request, &service, &root, &workspace, &run, files.alone);
+        let plan = planned(request, &root, &workspace, &run, environment, diagnostics);
         let options = SupervisionOptions::from_environment().map_err(|error| error.to_string())?;
         // What is in the copy now is Supercov's; what the command adds to
         // it or changes is the command's, and belongs in the project.
@@ -400,7 +489,7 @@ pub fn run_direct_csharp(
         }
         kept.replace(Some(run.join("evidence")));
         // Best effort: without it the next run is ready to compile.
-        let _ = fs::write(workspace.join(&note), &inputs);
+        let _ = fs::write(built_note(&workspace), &inputs);
         let mut published = build_frontend_run(OwnedRunInputs {
             declaration: csharp_declaration(),
             manifest: &measured.manifest,

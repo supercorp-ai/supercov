@@ -283,6 +283,16 @@ values only take tests away.
 Rust implements the contract with cargo-mutants 27.1.0 as its reference:
 `docs/design/rust-mutation.md`.
 
+## C#
+
+| Contract | C# |
+| --- | --- |
+| enumerator | `runtime/csharp/compiler/Mutants.cs`, asked by `csharp_mutants.rs` (Stryker.NET 5.2.0's Standard level; `docs/design/csharp-mutation.md`) |
+| schemata | `runtime/csharp/compiler/Switches.cs`, compiled by `Strong.cs` |
+| runtime switch | `runtime/csharp/runtime/Supercov.cs` (`S.M`) |
+| driver | `csharp_strong.rs`, with `runtime/csharp/worker/Worker.cs`: one process, one mutant after another |
+| value probes | none yet: C# has no weak verdicts beyond coverage |
+
 ## Rust compiled to wasm under a JavaScript host
 
 A Rust crate's mutants can only be told apart by the tests that load its
