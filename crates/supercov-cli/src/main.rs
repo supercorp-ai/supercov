@@ -4096,8 +4096,8 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
     }
 }
 
-/// Whether a summary is of a run of PHP or C#, which `supercov mutants` does
-/// not read yet.
+/// Whether a summary is of a run of PHP, which `supercov mutants` does not
+/// read yet.
 fn without_mutants(output: &PublicQueryOutput) -> bool {
     use supercov_engine::indexed_query::{IndexedQueryData, IndexedQueryOutput};
     matches!(
@@ -4111,7 +4111,7 @@ fn without_mutants(output: &PublicQueryOutput) -> bool {
         } if summary
             .source_scope
             .as_ref()
-            .is_some_and(|scope| matches!(scope.language.as_str(), "php" | "csharp"))
+            .is_some_and(|scope| scope.language == "php")
     )
 }
 

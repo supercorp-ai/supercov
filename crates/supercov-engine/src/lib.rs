@@ -37,7 +37,9 @@ pub mod csharp_mutants;
 mod csharp_outline;
 pub mod csharp_project;
 pub mod csharp_run;
+mod csharp_strong;
 pub mod csharp_tools;
+mod csharp_worker;
 pub mod decision_shape;
 #[cfg(unix)]
 pub mod docker_proxy;

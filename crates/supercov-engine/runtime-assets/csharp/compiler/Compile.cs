@@ -394,6 +394,16 @@ sealed class Output
             asked.ManifestResources, options, metadataPEStream: File(asked.OutputRefFilePath));
     }
 
+    /// <summary>The program itself, and what a debugger reads beside it.</summary>
+    public void SaveLibrary(string directory)
+    {
+        foreach (var (content, path) in files.Where((file, at) => at == 0 || file.Path.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)))
+        {
+            using var file = File.Create(Path.Combine(directory, Path.GetFileName(path)));
+            content.WriteTo(file);
+        }
+    }
+
     public void Save()
     {
         foreach (var (content, path) in files)

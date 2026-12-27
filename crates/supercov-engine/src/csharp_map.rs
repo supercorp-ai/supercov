@@ -32,15 +32,18 @@ pub(crate) struct Build {
     /// Where this was read.
     #[serde(skip)]
     pub(crate) map: PathBuf,
+    /// The directory with what the project runs from.
+    #[serde(skip)]
+    pub(crate) output: PathBuf,
     /// The project's file, and the files below, are named as in the copy.
     pub(crate) project: String,
-    framework: String,
-    assembly: String,
-    tests: bool,
+    pub(crate) framework: String,
+    pub(crate) assembly: String,
+    pub(crate) tests: bool,
     /// Why nothing in it is measured.
     unmeasured: Vec<String>,
     /// Why its tests are not told apart.
-    untold: Vec<String>,
+    pub(crate) untold: Vec<String>,
     pub(crate) files: Vec<BuiltFile>,
     /// The class, the method, the file and the line of each test.
     cases: Vec<(String, String, String, usize)>,
@@ -141,16 +144,18 @@ pub(crate) fn read_builds(run: &Path) -> Result<Vec<Build>, String> {
     notes.sort();
     let maps = crate::threads::parallel_map(&notes, |note| {
         // fault-site: csharp-map.read-builds.note
-        let map = fs::read_to_string(note).map_err(|error| failed(note, &error))?;
-        Ok(PathBuf::from(map.trim_end()))
+        let note = fs::read_to_string(note).map_err(|error| failed(note, &error))?;
+        let mut lines = note.lines().map(PathBuf::from);
+        let mut line = || lines.next().unwrap_or_default();
+        Ok((line(), line()))
     });
     read_maps(&maps.into_iter().collect::<Result<Vec<_>, String>>()?)
 }
 
-/// The builds with these maps. One the SDK's own compiler had to compile has
-/// none.
-pub(crate) fn read_maps(maps: &[PathBuf]) -> Result<Vec<Build>, String> {
-    let builds = crate::threads::parallel_map(maps, |map| {
+/// The builds with these maps, each with where its output is. One the SDK's
+/// own compiler had to compile has none.
+pub(crate) fn read_maps(maps: &[(PathBuf, PathBuf)]) -> Result<Vec<Build>, String> {
+    let builds = crate::threads::parallel_map(maps, |(map, output)| {
         if !map.is_file() {
             return Ok(None);
         }
@@ -160,6 +165,7 @@ pub(crate) fn read_maps(maps: &[PathBuf]) -> Result<Vec<Build>, String> {
         let build = serde_json::from_slice::<Build>(&bytes).map_err(|error| failed(&error))?;
         Ok(Some(Build {
             map: map.clone(),
+            output: output.clone(),
             ..build
         }))
     });

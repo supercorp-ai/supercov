@@ -131,9 +131,18 @@ fn innermost(points: &[(String, Span)], at: Span) -> Option<&(String, Span)> {
 /// Notes in a copy which maps its builds left, for its mutants to be listed
 /// later.
 pub(crate) fn note_maps(copy: &Path, builds: &[Build]) -> std::io::Result<()> {
-    let maps = builds.iter().map(|build| build.map.display().to_string());
-    let maps = maps.collect::<Vec<_>>().join("\n");
-    fs::write(copy.join(STATE).join("maps"), maps)
+    let maps = builds.iter();
+    let maps = maps.map(|build| format!("{}\n{}\n", build.map.display(), build.output.display()));
+    fs::write(copy.join(STATE).join("maps"), maps.collect::<String>())
+}
+
+/// The builds that `note_maps` noted.
+pub(crate) fn noted_builds(copy: &Path) -> Result<Vec<Build>, String> {
+    let maps = fs::read_to_string(copy.join(STATE).join("maps")).unwrap_or_default();
+    let maps = maps.lines().map(PathBuf::from).collect::<Vec<_>>();
+    let maps = maps.as_chunks::<2>().0.iter();
+    let maps = maps.map(|[map, output]| (map.clone(), output.clone()));
+    read_maps(&maps.collect::<Vec<_>>())
 }
 
 /// The mutants of the files in `recorded`, from the builds of the copy at
@@ -213,9 +222,8 @@ pub(crate) fn entry(mut mutants: Mutants) -> EvidenceArchiveEntry {
 /// The mutants of the files in `recorded` that one of the project's copies
 /// still has as the run measured them, and as the project has them now.
 fn listed_in(root: &Path, copy: &Path, recorded: &Points) -> Result<Mutants, String> {
-    let state = copy.join(STATE);
-    let known = |name: &str| fs::read_to_string(state.join(name)).unwrap_or_default();
-    if !known("stamp").starts_with(&crate::csharp_tools::version()) {
+    let stamp = fs::read_to_string(copy.join(STATE).join("stamp")).unwrap_or_default();
+    if !stamp.starts_with(&crate::csharp_tools::version()) {
         return Ok(Mutants::new());
     }
     let is_the_same = |file: &str| {
@@ -228,9 +236,7 @@ fn listed_in(root: &Path, copy: &Path, recorded: &Points) -> Result<Mutants, Str
     if recorded.is_empty() {
         return Ok(Mutants::new());
     }
-    let maps = known("maps");
-    let maps = maps.lines().map(PathBuf::from).collect::<Vec<_>>();
-    let builds = read_maps(&maps)?;
+    let builds = noted_builds(copy)?;
     let run = crate::csharp_tools::own_directory(root)?;
     let listed = Service::start(root, copy, &run)
         .and_then(|service| list(&service, copy, &builds, &recorded));

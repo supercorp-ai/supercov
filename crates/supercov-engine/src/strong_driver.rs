@@ -356,6 +356,11 @@ pub const STRONG_RUNNERS: &[&str] = &[
     "minitest",
     "test-unit",
     "cucumber",
+    // C#'s (`csharp_strong`): one process runs the tests with one mutant
+    // after another, through each framework's own runner.
+    "xunit",
+    "nunit",
+    "mstest",
 ];
 
 /// The JavaScript runners whose strong pass is `strongJobs.mjs`: each job
@@ -424,6 +429,9 @@ const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
     "minitest",
     "test-unit",
     "cucumber",
+    "xunit",
+    "nunit",
+    "mstest",
 ];
 
 pub fn drives(language: &str, runner: &str) -> bool {
@@ -436,6 +444,7 @@ pub fn drives(language: &str, runner: &str) -> bool {
         crate::mutant_list::RUST => matches!(runner, "rust-libtest" | "nextest" | "rustdoc"),
         crate::mutant_list::JVM => JVM_RUNNERS.contains(&runner),
         crate::go_mutants::GO => runner == "go-test",
+        crate::csharp_mutants::CSHARP => matches!(runner, "xunit" | "nunit" | "mstest"),
         // Python's and Ruby's drivers fork the loaded suite for each job,
         // which Windows cannot: there their mutants are not run.
         #[cfg(unix)]
@@ -477,6 +486,7 @@ pub fn has_driver(language: &str) -> bool {
             | crate::mutant_list::JVM
             | crate::mutant_list::RUST
             | crate::go_mutants::GO
+            | crate::csharp_mutants::CSHARP
             | crate::python_mutants::PYTHON
             | crate::ruby_mutants::RUBY
     )
@@ -545,6 +555,7 @@ pub fn run_strong_pass(
             };
             crate::go_strong::run_go_strong(&request, diagnostics).map(|_| 0)
         }
+        crate::csharp_mutants::CSHARP => crate::csharp_strong::run_strong_csharp(pass, diagnostics),
         crate::python_mutants::PYTHON => crate::python_strong::run_strong_python(pass, diagnostics),
         crate::ruby_mutants::RUBY => crate::ruby_run::run_strong_ruby(pass, diagnostics),
         other => Err(format!("no strong mutation driver for {other} yet")),
