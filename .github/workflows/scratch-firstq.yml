@@ -1,0 +1,38 @@
+name: scratch first question before and after
+on:
+  push:
+    branches: [scratch/firstq]
+concurrency: { group: scratch-firstq, cancel-in-progress: true }
+permissions: { actions: read, contents: read }
+jobs:
+  firstq:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: |
+          mkdir -p out; cp -R st "$RUNNER_TEMP/kept"
+          cargo build -q --profile measure -p supercov && cp target/measure/supercov out/new
+          CARGO_PROFILE_MEASURE_DEBUG=1 CARGO_PROFILE_MEASURE_STRIP=none RUSTFLAGS="-C force-frame-pointers=yes" cargo build -q --profile measure -p supercov --target-dir target/symbols && cp target/symbols/measure/supercov out/symbols
+          git checkout -q 6c18962c90 2>/dev/null || git checkout -q "$(git merge-base HEAD origin/main)"
+          cargo build -q --profile measure -p supercov && cp target/measure/supercov out/base
+      - run: |
+          set +e
+          (sudo apt-get update -q && sudo apt-get install -y -q linux-tools-common linux-tools-$(uname -r)) > /dev/null 2>&1
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_max_sample_rate=50000
+          lscpu | grep 'Model name'; nproc
+      - uses: actions/download-artifact@v4
+        with: { name: firstq-runs, path: runs, run-id: 52040066374, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "runs-*", path: stores, run-id: 52023417622, github-token: "${{ github.token }}" }
+      - run: |
+          set +e
+          for r in stores/*/*/run.json; do d=$(dirname "$r"); i=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['id'])" "$r"); mkdir -p "runs/$(basename "$d")"; cp -R "$d" "runs/$(basename "$d")/$i"; rm -f "runs/$(basename "$d")/$i"/query-index*; done
+          python3 -I "$RUNNER_TEMP/kept/fqview.py" "$PWD/runs" $PWD/out/base $PWD/out/new 15
+      - run: |
+          set +e
+          for p in python-jinja jvm-jsoup js-hono js-markdown-it js-commander-node; do mkdir -p "$RUNNER_TEMP/$p/project-supercov/.supercov/runs"; cp -R runs/$p/run_* "$RUNNER_TEMP/$p/project-supercov/.supercov/runs/"; done
+          mkdir -p none
+          python3 -I "$RUNNER_TEMP/kept/profile.py" "$RUNNER_TEMP" "$PWD/none" "$PWD/out/symbols"
