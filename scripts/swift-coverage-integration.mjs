@@ -105,7 +105,9 @@ const outcomes = (project) => {
 };
 
 /** What was printed without colours. */
-const legible = ({ stdout, stderr }) => `${stdout}\n${stderr}`.replaceAll(/\u001b\[[\d;]*m/gu, '');
+// Now and then Swift 6.4 does not end a line that says how far it is, and what
+// comes next follows on it: `[7 / 11] Shop/private/…/Prices.swift:3:14: error: …`.
+const legible = ({ stdout, stderr }) => `${stdout}\n${stderr}`.replaceAll(/\u001b\[[\d;]*m/gu, '').replaceAll(/^\[\d+\s*\/\s*\d+\] [^/\n]*(?=\/)/gmu, '');
 
 /** How each test ended, as both libraries say it. */
 const ended = (result) =>
@@ -225,7 +227,7 @@ try {
   writeFileSync(library, before.replace('sum += price.cents', 'sum += price.name'));
   const errors = (result) => [...new Set(legible(result).split('\n').flatMap((line) => line.match(/^\S*Prices\.swift:\d+:\d+: error: .*/u) ?? []))].sort();
   const [alone, under] = [run('swift', ['test'], project), run(binary, ['--', 'swift', 'test'], project)];
-  assert.deepEqual([under.status, errors(under)], [alone.status, errors(alone)], legible(under));
+  assert.deepEqual([under.status, errors(under)], [alone.status, errors(alone)], `${legible(under)}\n--- by itself:\n${legible(alone)}`);
   assert.equal(errors(alone).length, 1, legible(alone));
   assert.match(under.stderr, /exited 1 before any test reported an outcome/u);
   writeFileSync(library, before);

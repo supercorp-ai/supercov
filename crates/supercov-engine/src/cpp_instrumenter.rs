@@ -2074,6 +2074,7 @@ impl<'s> Collector<'s> {
 
     /// Where a jump into the next `case` goes: in front of what says that it
     /// falls through, which has to be right in front of the `case`.
+    /// Both are in the same `#if`: no directive is looked past.
     fn falling(&self, case: usize) -> usize {
         let mut from = None;
         let before = (0..self.token_at(case)).rev().map_while(|index| {
@@ -2100,8 +2101,7 @@ impl<'s> Collector<'s> {
             matches!(self.lexed.text(before), b";" | b"{" | b"}" | b":")
                 || self.lexed.tokens[before].kind == TokenKind::Directive
         };
-        from.filter(|from| self.together(*from, case) && begins(from))
-            .unwrap_or(case)
+        from.filter(begins).unwrap_or(case)
     }
 
     // Decisions.

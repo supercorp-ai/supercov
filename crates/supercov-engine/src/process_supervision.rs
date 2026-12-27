@@ -826,18 +826,24 @@ fn has_pathext_extension(found: &Path, pathext: Option<OsString>) -> bool {
 
 #[cfg(not(windows))]
 pub(crate) fn is_program_with(program: &str, cwd: &Path, path: Option<OsString>) -> bool {
+    which(program, cwd, path.as_deref()).is_some()
+}
+
+/// The file `program` names, as [`is_program`] finds it.
+#[cfg(not(windows))]
+pub(crate) fn which(program: &str, cwd: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |candidate: &Path| {
         std::fs::metadata(candidate)
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     };
     if program.is_empty() {
-        return false;
+        return None;
     }
     if program.contains('/') {
-        return executable(&cwd.join(program));
+        return Some(cwd.join(program)).filter(|named| executable(named));
     }
-    path.map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+    path.map(|path| std::env::split_paths(path).collect::<Vec<_>>())
         .unwrap_or_default()
         .iter()
         // An empty PATH entry is the working directory, as the shell reads it.
@@ -848,7 +854,7 @@ pub(crate) fn is_program_with(program: &str, cwd: &Path, path: Option<OsString>)
                 directory.join(program)
             }
         })
-        .any(|candidate| executable(&candidate))
+        .find(|candidate| executable(candidate))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1603,7 +1609,7 @@ fn forward_windows_control(child: &Child) {
 /// completion, an unwind, or uncatchable supervisor death all close this
 /// descriptor and make the watchdog kill the command's complete process group.
 #[cfg(unix)]
-struct ParentDeathGuard {
+pub(crate) struct ParentDeathGuard {
     _writer: OwnedFd,
 }
 
@@ -1645,7 +1651,7 @@ fn parent_death_pipe() -> Result<(OwnedFd, OwnedFd), SupervisionError> {
 const WATCHDOG_ENDED: i32 = libc::ECHILD;
 
 #[cfg(unix)]
-fn spawn_contained(
+pub(crate) fn spawn_contained(
     command: &mut Command,
     program: &OsString,
     watchdog_program: Option<&Path>,
@@ -1983,7 +1989,7 @@ fn groups_apart(processes: &[ProcessSnapshot], own: i32) -> std::collections::BT
 /// apart for each command and each Supercov, so the commands of a run
 /// Supercov's own tests start keep the outer run's marker beside theirs.
 #[cfg(unix)]
-fn supervision_marker() -> String {
+pub(crate) fn supervision_marker() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("SUPERCOV_SUPERVISED_{}_{next}", std::process::id())
@@ -2172,6 +2178,9 @@ fn interrupted_at_the_keyboard(
 pub struct ProcessSupervisor {
     signals: SignalFlags,
     watchdog_program: Option<PathBuf>,
+    /// The first command's process, where it was started before all else was
+    /// ready for it.
+    early: std::sync::Mutex<Option<crate::early_start::EarlyStart>>,
 }
 
 #[cfg(unix)]
@@ -2180,6 +2189,7 @@ impl ProcessSupervisor {
         Ok(Self {
             signals: SignalFlags::install()?,
             watchdog_program: None,
+            early: Default::default(),
         })
     }
 
@@ -2201,7 +2211,46 @@ impl ProcessSupervisor {
         Ok(Self {
             signals: SignalFlags::install()?,
             watchdog_program: Some(watchdog_program),
+            early: Default::default(),
         })
+    }
+
+    /// With the process of the first command there will be.
+    pub(crate) fn with_early(self, early: Option<crate::early_start::EarlyStart>) -> Self {
+        Self {
+            early: std::sync::Mutex::new(early),
+            ..self
+        }
+    }
+
+    /// The process of `spec`, with its marker: the variable every process it
+    /// starts carries.
+    fn start(
+        &self,
+        spec: &CommandSpec,
+    ) -> Result<(Child, Option<ParentDeathGuard>, String, Relays), SupervisionError> {
+        let early = self
+            .early
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((child, guard, marker)) = early.and_then(|early| early.go_on(spec)) {
+            return Ok((child, guard, marker, Relays(Vec::new())));
+        }
+        let mut command = spec.command()?;
+        let marker = supervision_marker();
+        command.env(&marker, "1");
+        let targets = Relays::request(&mut command, spec.console.as_ref());
+        let (mut child, guard) = spawn_contained(
+            &mut command,
+            &spec.program,
+            self.watchdog_program.as_deref(),
+        )?;
+        // This process's ends of a pipe the child was given go with the
+        // command; held, the pipe would never end.
+        drop(command);
+        let relays = Relays::start(&mut child, targets, spec.console.as_ref());
+        Ok((child, guard, marker, relays))
     }
 
     pub fn supervise(
@@ -2219,19 +2268,7 @@ impl ProcessSupervisor {
                 interrupted_signal: Some(signal),
             });
         }
-        let mut command = spec.command()?;
-        let marker = supervision_marker();
-        command.env(&marker, "1");
-        let targets = Relays::request(&mut command, spec.console.as_ref());
-        let (mut child, _parent_death_guard) = spawn_contained(
-            &mut command,
-            &spec.program,
-            self.watchdog_program.as_deref(),
-        )?;
-        // This process's ends of a pipe the child was given go with the
-        // command; held, the pipe would never end.
-        drop(command);
-        let relays = Relays::start(&mut child, targets, spec.console.as_ref());
+        let (mut child, _parent_death_guard, marker, relays) = self.start(spec)?;
         let result = self.monitor(&mut child, &marker, options, writer);
         relays.finish();
         result
