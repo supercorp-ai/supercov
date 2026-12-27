@@ -2079,8 +2079,6 @@ pub fn coverage_index_sections(
             (CoverageViewId::Failed, &report.filters.failed),
         ]
         .map(Ok::<_, CoverageIndexError>),
-        report.passed_is_whole,
-        Some(&report.view),
         |view| (view, &[]),
         |_| {},
     )?;
@@ -2088,9 +2086,8 @@ pub fn coverage_index_sections(
     Ok(sections)
 }
 
-/// The index of a run's views, given one at a time: a view built for the
-/// index is freed once its records are written, so the three are never held
-/// at once. The first view must be [`CoverageViewId::All`].
+/// The index of views given one at a time: a view built for the index is
+/// freed once its records are written, so no two are held at once.
 pub fn coverage_index_sections_from<V, E>(
     views: impl IntoIterator<Item = Result<(CoverageViewId, V), E>>,
 ) -> Result<Vec<QueryIndexSection>, E>
@@ -2098,146 +2095,14 @@ where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
-    coverage_index_sections_with_whole_passed(views, false)
-}
-
-/// [`coverage_index_sections_from`], told whether the passed view is the
-/// whole view (`passing_is_every_result`), which it then need not be given:
-/// its records are the whole view's with the passed view's id, written right
-/// after the whole view's,
-/// copied where they were built again -- on a large all-passing run the most
-/// of a second whole index, alone after the analysis. Each copied record
-/// points into the shared confidence, vector and condition records at the
-/// whole view's entries, which are the same; its strings and string runs
-/// are interned once already.
-pub fn coverage_index_sections_with_whole_passed<V, E>(
-    views: impl IntoIterator<Item = Result<(CoverageViewId, V), E>>,
-    passed_is_whole: bool,
-) -> Result<Vec<QueryIndexSection>, E>
-where
-    V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
-    E: From<CoverageIndexError>,
-{
-    sections_from(
-        views,
-        passed_is_whole,
-        None,
-        |view| (view.borrow(), &[]),
-        drop,
-    )
-}
-
-/// Where the whole view's own records lie in each section, as (start, end)
-/// byte ranges: its lines, its phases, its decisions' details and metadata
-/// with the anchors and hits of every obligation, and each test's records.
-#[derive(Default)]
-struct WholeBlocks {
-    lines: (usize, usize),
-    phases: (usize, usize),
-    obligations: [(usize, usize); 4],
-    tests: HashMap<String, [(usize, usize); 6]>,
-}
-
-/// Whether `passed` has every obligation, line and phase of the whole view
-/// as it is, and each of its tests as the whole view has it: what a skipped
-/// test that recorded nothing leaves out of a passed view and nothing else.
-/// Those records are then the whole view's, under the passed view's id.
-fn copies_whole(
-    whole: &crate::coverage_report::CoverageView,
-    passed: &crate::coverage_report::CoverageView,
-) -> bool {
-    let tests = whole
-        .tests
-        .iter()
-        .map(|test| (test.id.as_str(), test))
-        .collect::<HashMap<_, _>>();
-    passed.lines == whole.lines
-        && passed.decisions == whole.decisions
-        && passed.branches == whole.branches
-        && passed.points == whole.points
-        && passed.phases == whole.phases
-        && passed
-            .tests
-            .iter()
-            .all(|test| tests.get(test.id.as_str()) == Some(&test))
-}
-
-/// The records in `range` of `records` again at its end, as the passed
-/// view's: every per-view record starts with its view's id.
-fn copy_as_passed(records: &mut Vec<u8>, (start, end): (usize, usize), size: usize) {
-    let at = records.len();
-    records.extend_from_within(start..end);
-    records[at..]
-        .chunks_exact_mut(size)
-        .for_each(|record| record[0] = CoverageViewId::Passed as u8);
-}
-
-/// Byte 1 of a whole-view record of a test's lines, hits or decisions when
-/// they are the passed view's records of that test too: a test that passed
-/// has the same in both views, and its records were written twice, most of a
-/// large run's index.
-const ALSO_PASSED: u8 = 1;
-
-/// The whole view's records in `range` taken as the passed view's too.
-fn mark_also_passed(records: &mut [u8], (start, end): (usize, usize), size: usize) {
-    records[start..end]
-        .chunks_exact_mut(size)
-        .for_each(|record| record[1] = ALSO_PASSED);
-}
-
-/// Whether the test decision records from `at` to the end are those in
-/// `range`, record for record, but for their view and where their vectors
-/// lie, and each one's vectors are the same.
-fn same_decisions(
-    decisions: &[u8],
-    (start, end): (usize, usize),
-    at: usize,
-    vectors: &[u8],
-    values: &[u8],
-) -> bool {
-    let vectors_of = |record: &[u8]| {
-        let offset = get_usize(record, 16) * TEST_VECTOR_RECORD_SIZE;
-        &vectors[offset..offset + get_usize(record, 24) * TEST_VECTOR_RECORD_SIZE]
-    };
-    let same_vector = |whole: &[u8], passed: &[u8]| {
-        let values_of = |vector: &[u8]| {
-            let offset = get_usize(vector, 8);
-            &values[offset..offset + get_usize(vector, 16)]
-        };
-        whole[..8] == passed[..8] && values_of(whole) == values_of(passed)
-    };
-    decisions.len() - at == end - start
-        && decisions[start..end]
-            .chunks_exact(TEST_DECISION_RECORD_SIZE)
-            .zip(decisions[at..].chunks_exact(TEST_DECISION_RECORD_SIZE))
-            .all(|(whole, passed)| {
-                whole[1..16] == passed[1..16]
-                    && whole[24..] == passed[24..]
-                    && vectors_of(whole)
-                        .chunks_exact(TEST_VECTOR_RECORD_SIZE)
-                        .zip(vectors_of(passed).chunks_exact(TEST_VECTOR_RECORD_SIZE))
-                        .all(|(whole, passed)| same_vector(whole, passed))
-            })
-}
-
-/// Whether the records from `at` to the end are those in `range`, record for
-/// record, but for their view.
-fn same_records(records: &[u8], (start, end): (usize, usize), at: usize, size: usize) -> bool {
-    records.len() - at == end - start
-        && records[start..end]
-            .chunks_exact(size)
-            .zip(records[at..].chunks_exact(size))
-            .all(|(whole, passed)| whole[1..] == passed[1..])
+    sections_from(views, |view| (view.borrow(), &[]), drop)
 }
 
 pub(crate) fn sections_for_views<'r, E: From<CoverageIndexError>>(
     views: impl IntoIterator<Item = Result<(CoverageViewId, crate::coverage_report::IndexView<'r>), E>>,
-    passed_is_whole: bool,
 ) -> Result<Vec<QueryIndexSection>, E> {
     sections_from(
         views,
-        passed_is_whole,
-        None,
         |built| (&built.view, &built.phases),
         // Its lists and names are many, and nobody waits for them.
         |built| crate::threads::background(move || drop(built.view)),
@@ -2246,8 +2111,6 @@ pub(crate) fn sections_for_views<'r, E: From<CoverageIndexError>>(
 
 fn sections_from<'r, V, E>(
     views: impl IntoIterator<Item = Result<(CoverageViewId, V), E>>,
-    passed_is_whole: bool,
-    whole_view: Option<&CoverageView>,
     parts: impl Fn(&V) -> (&CoverageView, &[PhaseRow<'r>]),
     let_go: impl Fn(V),
 ) -> Result<Vec<QueryIndexSection>, E>
@@ -2260,10 +2123,10 @@ where
     if crate::fault::injected("coverage-index-build") {
         return Err(CoverageIndexError::SizeOverflow.into());
     }
-    let mut model_of_all = None;
+    let mut described = None;
     let mut strings = StringTable::default();
     let mut relations = StringRelations::default();
-    let mut summaries = Vec::with_capacity(3 * SUMMARY_RECORD_SIZE);
+    let mut summaries = Vec::with_capacity(SUMMARY_RECORD_SIZE);
     let mut gaps = Vec::new();
     let mut decision_gaps = Vec::new();
     let mut dimensions = Vec::new();
@@ -2287,81 +2150,14 @@ where
     let mut decision_vector_observations = Vec::new();
     let mut decision_conditions = Vec::new();
     let mut limitations = Vec::new();
-    // Every section whose records are a view's own, each record starting
-    // with its view's id, and the size of its records.
-    macro_rules! per_view {
-        ($apply:ident $(, $ranges:ident)?) => {
-            $apply!(
-                $($ranges;)?
-                summaries: SUMMARY_RECORD_SIZE,
-                gaps: FILE_GAP_RECORD_SIZE,
-                decision_gaps: DECISION_GAP_RECORD_SIZE,
-                dimensions: DIMENSION_RECORD_SIZE,
-                projection_records: PROJECTION_RECORD_SIZE,
-                scope_entries: SCOPE_ENTRY_RECORD_SIZE,
-                line_records: LINE_RECORD_SIZE,
-                test_summaries: TEST_SUMMARY_RECORD_SIZE,
-                phase_summaries: PHASE_SUMMARY_RECORD_SIZE,
-                anchors: ANCHOR_RECORD_SIZE,
-                test_retries: TEST_RETRY_RECORD_SIZE,
-                test_attempts: TEST_ATTEMPT_RECORD_SIZE,
-                hit_metadata: HIT_METADATA_RECORD_SIZE,
-                decision_metadata: DECISION_METADATA_RECORD_SIZE,
-                decision_details: DECISION_DETAIL_RECORD_SIZE,
-                limitations: LIMITATION_RECORD_SIZE,
-            )
-        };
-    }
-    macro_rules! lengths {
-        ($($records:ident: $size:expr),* $(,)?) => {
-            [$($records.len()),*]
-        };
-    }
-    macro_rules! copy_whole_as_passed {
-        ($whole:ident; $($records:ident: $size:expr),* $(,)?) => {{
-            let mut ranges = $whole.iter();
-            $(
-                let (start, end) = *ranges.next().expect("a range per section");
-                let mut copied = $records[start..end].to_vec();
-                copied
-                    .chunks_exact_mut($size)
-                    .for_each(|record| record[0] = CoverageViewId::Passed as u8);
-                $records.extend_from_slice(&copied);
-            )*
-        }};
-    }
-    // Where the whole view's own records lie, when the whole view is at hand:
-    // a passed view that differs from it only by tests that recorded nothing
-    // (skipped ones, most often) has those records copied rather than built
-    // again (`copies_whole`).
-    let mut blocks: Option<WholeBlocks> = None;
-    // Where each test's lines and hits lie among the whole view's records,
-    // for the passed view's records of the test to be found alike.
-    let mut whole_tests = HashMap::<String, [(usize, usize); 3]>::new();
     let no_tests = IdList::default();
     for item in views {
         let (id, owned) = item?;
-        // Written with the whole view's, below.
-        if id == CoverageViewId::Passed && passed_is_whole {
-            continue;
-        }
-        let starts = (id == CoverageViewId::All).then_some(per_view!(lengths));
-        let test_starts = (id == CoverageViewId::All).then_some([
-            test_lines.len(),
-            test_hits.len(),
-            test_decisions.len(),
-        ]);
         let (view, rows) = parts(&owned);
-        let copied = blocks.as_ref().filter(|_| {
-            id == CoverageViewId::Passed
-                && whole_view.is_some_and(|whole| copies_whole(whole, view))
-        });
-        let mut recorded = WholeBlocks::default();
         check_view(view)?;
         let scope = scope_projection(view.scope.as_ref(), &view.model.language, &view.model.name)?;
-        if id == CoverageViewId::All {
-            model_of_all = Some((view.variant.clone(), view.model.clone()));
-        }
+        // One run's views are all of one model.
+        described = Some((view.variant.clone(), view.model.clone()));
         summaries.extend_from_slice(&summary_record(id, view, &mut strings));
         // What the tests cover of each file, all kinds together: a directory
         // read e2e 18.18%, every other kind 0.00% and 100.00% in all, and
@@ -2395,366 +2191,239 @@ where
         for limitation in &view.limitations {
             limitations.extend_from_slice(&limitation_record(id, limitation, &mut strings));
         }
-        let at = line_records.len();
-        if let Some(copied) = copied {
-            copy_as_passed(&mut line_records, copied.lines, LINE_RECORD_SIZE);
-        } else {
-            for line in &view.lines {
-                let confidence_index = confidence_records.len() / CONFIDENCE_RECORD_SIZE;
-                confidence_records.extend_from_slice(&confidence_record(
-                    &line.confidence,
-                    &mut strings,
-                    &mut relations,
-                )?);
-                line_records.extend_from_slice(&line_record(
+        for line in &view.lines {
+            let confidence_index = confidence_records.len() / CONFIDENCE_RECORD_SIZE;
+            confidence_records.extend_from_slice(&confidence_record(
+                &line.confidence,
+                &mut strings,
+                &mut relations,
+            )?);
+            line_records.extend_from_slice(&line_record(
+                id,
+                line,
+                confidence_index,
+                &mut strings,
+                &mut relations,
+            ));
+        }
+        for test in &view.tests {
+            test_summaries.extend_from_slice(&test_summary_record(
+                id,
+                test,
+                &mut strings,
+                &mut relations,
+            )?);
+            // Interned by its summary: each record of the test names it by
+            // that number rather than hashing the long id again.
+            let test_string = strings.intern(&test.id);
+            for retry in &test.retries {
+                test_retries.extend_from_slice(&test_retry_record(id, test_string, *retry));
+            }
+            for attempt in &test.attempts {
+                test_attempts.extend_from_slice(&test_attempt_record(
                     id,
+                    test_string,
+                    attempt,
+                    &mut strings,
+                ));
+            }
+            for line in &test.lines {
+                test_lines.extend_from_slice(&test_line_record(
+                    id,
+                    test_string,
                     line,
-                    confidence_index,
                     &mut strings,
-                    &mut relations,
+                ));
+            }
+            for hit in &test.hits {
+                test_hits.extend_from_slice(&test_hit_record(id, test_string, hit, &mut strings));
+            }
+            for decision in &test.decisions {
+                let vectors_offset = test_vectors.len() / TEST_VECTOR_RECORD_SIZE;
+                for vector in &decision.vectors {
+                    test_vectors.extend_from_slice(&test_vector_record(vector, &mut vector_values));
+                }
+                test_decisions.extend_from_slice(&test_decision_record(
+                    id,
+                    test_string,
+                    &decision.id,
+                    vectors_offset,
+                    decision.vectors.len(),
+                    &mut strings,
                 ));
             }
         }
-        recorded.lines = (at, line_records.len());
-        if let Some(copied) = copied {
-            for test in &view.tests {
-                let ranges = &copied.tests[test.id.as_str()];
-                copy_as_passed(&mut test_summaries, ranges[0], TEST_SUMMARY_RECORD_SIZE);
-                copy_as_passed(&mut test_retries, ranges[1], TEST_RETRY_RECORD_SIZE);
-                copy_as_passed(&mut test_attempts, ranges[2], TEST_ATTEMPT_RECORD_SIZE);
-                mark_also_passed(&mut test_lines, ranges[3], TEST_LINE_RECORD_SIZE);
-                mark_also_passed(&mut test_hits, ranges[4], TEST_HIT_RECORD_SIZE);
-                mark_also_passed(&mut test_decisions, ranges[5], TEST_DECISION_RECORD_SIZE);
-            }
-        } else {
-            for test in &view.tests {
-                let at = [
-                    test_summaries.len(),
-                    test_retries.len(),
-                    test_attempts.len(),
-                    test_lines.len(),
-                    test_hits.len(),
-                    test_decisions.len(),
-                ];
-                test_summaries.extend_from_slice(&test_summary_record(
-                    id,
-                    test,
-                    &mut strings,
-                    &mut relations,
-                )?);
-                // Interned by its summary: each record of the test names it by
-                // that number rather than hashing the long id again.
-                let test_string = strings.intern(&test.id);
-                for retry in &test.retries {
-                    test_retries.extend_from_slice(&test_retry_record(id, test_string, *retry));
-                }
-                for attempt in &test.attempts {
-                    test_attempts.extend_from_slice(&test_attempt_record(
-                        id,
-                        test_string,
-                        attempt,
-                        &mut strings,
-                    ));
-                }
-                for line in &test.lines {
-                    test_lines.extend_from_slice(&test_line_record(
-                        id,
-                        test_string,
-                        line,
-                        &mut strings,
-                    ));
-                }
-                for hit in &test.hits {
-                    test_hits.extend_from_slice(&test_hit_record(
-                        id,
-                        test_string,
-                        hit,
-                        &mut strings,
-                    ));
-                }
-                let at_vectors = [test_vectors.len(), vector_values.len()];
-                for decision in &test.decisions {
-                    let vectors_offset = test_vectors.len() / TEST_VECTOR_RECORD_SIZE;
-                    for vector in &decision.vectors {
-                        test_vectors
-                            .extend_from_slice(&test_vector_record(vector, &mut vector_values));
-                    }
-                    test_decisions.extend_from_slice(&test_decision_record(
-                        id,
-                        test_string,
-                        &decision.id,
-                        vectors_offset,
-                        decision.vectors.len(),
-                        &mut strings,
-                    ));
-                }
-                // A passed test's lines, hits and decisions, as the whole
-                // view holds them, are the whole view's records, marked as
-                // the passed view's too, not written again.
-                let lines = (at[3], test_lines.len());
-                let hits = (at[4], test_hits.len());
-                let decisions = (at[5], test_decisions.len());
-                if id == CoverageViewId::All {
-                    whole_tests.insert(test.id.clone(), [lines, hits, decisions]);
-                } else if id == CoverageViewId::Passed
-                    && let Some(&[whole_lines, whole_hits, whole_decisions]) =
-                        whole_tests.get(test.id.as_str())
-                    && same_records(&test_lines, whole_lines, at[3], TEST_LINE_RECORD_SIZE)
-                    && same_records(&test_hits, whole_hits, at[4], TEST_HIT_RECORD_SIZE)
-                    && same_decisions(
-                        &test_decisions,
-                        whole_decisions,
-                        at[5],
-                        &test_vectors,
-                        &vector_values,
-                    )
-                {
-                    test_lines.truncate(at[3]);
-                    test_hits.truncate(at[4]);
-                    test_decisions.truncate(at[5]);
-                    test_vectors.truncate(at_vectors[0]);
-                    vector_values.truncate(at_vectors[1]);
-                    mark_also_passed(&mut test_lines, whole_lines, TEST_LINE_RECORD_SIZE);
-                    mark_also_passed(&mut test_hits, whole_hits, TEST_HIT_RECORD_SIZE);
-                    mark_also_passed(
-                        &mut test_decisions,
-                        whole_decisions,
-                        TEST_DECISION_RECORD_SIZE,
-                    );
-                }
-                if whole_view.is_some() {
-                    let end = [
-                        test_summaries.len(),
-                        test_retries.len(),
-                        test_attempts.len(),
-                        test_lines.len(),
-                        test_hits.len(),
-                        test_decisions.len(),
-                    ];
-                    recorded.tests.insert(
-                        test.id.clone(),
-                        std::array::from_fn(|at_| (at[at_], end[at_])),
-                    );
-                }
-            }
+        for phase in phase_rows(view, rows) {
+            phase_summaries.extend_from_slice(&phase_summary_record(id, &phase, &mut strings));
         }
-        let at = phase_summaries.len();
-        if let Some(copied) = copied {
-            copy_as_passed(
-                &mut phase_summaries,
-                copied.phases,
-                PHASE_SUMMARY_RECORD_SIZE,
-            );
-        } else {
-            for phase in phase_rows(view, rows) {
-                phase_summaries.extend_from_slice(&phase_summary_record(id, &phase, &mut strings));
-            }
-        }
-        recorded.phases = (at, phase_summaries.len());
-        let at = [
-            decision_details.len(),
-            decision_metadata.len(),
-            anchors.len(),
-            hit_metadata.len(),
-        ];
-        if let Some(copied) = copied {
-            copy_as_passed(
-                &mut decision_details,
-                copied.obligations[0],
-                DECISION_DETAIL_RECORD_SIZE,
-            );
-            copy_as_passed(
-                &mut decision_metadata,
-                copied.obligations[1],
-                DECISION_METADATA_RECORD_SIZE,
-            );
-            copy_as_passed(&mut anchors, copied.obligations[2], ANCHOR_RECORD_SIZE);
-            copy_as_passed(
-                &mut hit_metadata,
-                copied.obligations[3],
-                HIT_METADATA_RECORD_SIZE,
-            );
-        } else {
-            for decision in &view.decisions {
-                let confidence_index = confidence_records.len() / CONFIDENCE_RECORD_SIZE;
+        for decision in &view.decisions {
+            let confidence_index = confidence_records.len() / CONFIDENCE_RECORD_SIZE;
+            confidence_records.extend_from_slice(&confidence_record(
+                &decision.confidence,
+                &mut strings,
+                &mut relations,
+            )?);
+            let observations_offset =
+                decision_vector_observations.len() / DECISION_VECTOR_OBSERVATION_RECORD_SIZE;
+            for observation in &decision.vector_observations {
+                let observation_confidence = confidence_records.len() / CONFIDENCE_RECORD_SIZE;
                 confidence_records.extend_from_slice(&confidence_record(
-                    &decision.confidence,
+                    &observation.confidence,
                     &mut strings,
                     &mut relations,
                 )?);
-                let observations_offset =
-                    decision_vector_observations.len() / DECISION_VECTOR_OBSERVATION_RECORD_SIZE;
-                for observation in &decision.vector_observations {
-                    let observation_confidence = confidence_records.len() / CONFIDENCE_RECORD_SIZE;
-                    confidence_records.extend_from_slice(&confidence_record(
-                        &observation.confidence,
+                let vector_index = test_vectors.len() / TEST_VECTOR_RECORD_SIZE;
+                test_vectors.extend_from_slice(&test_vector_record(
+                    &observation.vector,
+                    &mut vector_values,
+                ));
+                decision_vector_observations.extend_from_slice(
+                    &decision_vector_observation_record(
+                        observation,
+                        observation_confidence,
+                        vector_index,
                         &mut strings,
                         &mut relations,
-                    )?);
-                    let vector_index = test_vectors.len() / TEST_VECTOR_RECORD_SIZE;
-                    test_vectors.extend_from_slice(&test_vector_record(
-                        &observation.vector,
-                        &mut vector_values,
-                    ));
-                    decision_vector_observations.extend_from_slice(
-                        &decision_vector_observation_record(
-                            observation,
-                            observation_confidence,
-                            vector_index,
-                            &mut strings,
-                            &mut relations,
-                        ),
-                    );
-                }
-                let conditions_offset = decision_conditions.len() / DECISION_CONDITION_RECORD_SIZE;
-                // A decision has conditions.
-                decision.conditions.iter().for_each(|condition| {
-                    let witness_vectors = if let Some(witness) = &condition.witness {
-                        let first = test_vectors.len() / TEST_VECTOR_RECORD_SIZE;
-                        test_vectors.extend_from_slice(&test_vector_record(
-                            &witness[0],
-                            &mut vector_values,
-                        ));
-                        let second = test_vectors.len() / TEST_VECTOR_RECORD_SIZE;
-                        test_vectors.extend_from_slice(&test_vector_record(
-                            &witness[1],
-                            &mut vector_values,
-                        ));
-                        Some((first, second))
-                    } else {
-                        None
-                    };
-                    decision_conditions.extend_from_slice(&decision_condition_record(
-                        condition,
-                        witness_vectors,
-                        &mut strings,
-                        &mut relations,
-                    ));
-                });
-                decision_details.extend_from_slice(&decision_detail_record(
-                    DecisionDetailInput {
-                        view_id: id,
-                        decision,
-                        confidence_index,
-                        observations: (observations_offset, decision.vector_observations.len()),
-                        conditions: (conditions_offset, decision.conditions.len()),
-                    },
+                    ),
+                );
+            }
+            let conditions_offset = decision_conditions.len() / DECISION_CONDITION_RECORD_SIZE;
+            // A decision has conditions.
+            decision.conditions.iter().for_each(|condition| {
+                let witness_vectors = if let Some(witness) = &condition.witness {
+                    let first = test_vectors.len() / TEST_VECTOR_RECORD_SIZE;
+                    test_vectors
+                        .extend_from_slice(&test_vector_record(&witness[0], &mut vector_values));
+                    let second = test_vectors.len() / TEST_VECTOR_RECORD_SIZE;
+                    test_vectors
+                        .extend_from_slice(&test_vector_record(&witness[1], &mut vector_values));
+                    Some((first, second))
+                } else {
+                    None
+                };
+                decision_conditions.extend_from_slice(&decision_condition_record(
+                    condition,
+                    witness_vectors,
                     &mut strings,
                     &mut relations,
                 ));
-                decision_metadata.extend_from_slice(&decision_metadata_record(
-                    id,
+            });
+            decision_details.extend_from_slice(&decision_detail_record(
+                DecisionDetailInput {
+                    view_id: id,
                     decision,
-                    &mut strings,
-                    &mut relations,
-                ));
-                anchors.extend_from_slice(&anchor_record(
-                    AnchorInput {
-                        view_id: id,
-                        kind: 0,
-                        id: &decision.meta.id,
-                        file: &decision.meta.file,
-                        line: decision.meta.line,
-                        column: decision.meta.column,
-                        covered: decision.covered,
-                        conditions: Some((
-                            decision
-                                .conditions
-                                .iter()
-                                .filter(|condition| condition.covered)
-                                .count(),
-                            decision.conditions.len(),
-                        )),
-                        tests: &decision.tests,
-                    },
-                    &mut strings,
-                    &mut relations,
-                ));
-            }
-            for branch in &view.branches {
-                anchors.extend_from_slice(&anchor_record(
-                    AnchorInput {
-                        view_id: id,
-                        kind: 1,
-                        id: &branch.meta.id,
-                        file: &branch.meta.file,
-                        line: branch.meta.line,
-                        column: branch.meta.column,
-                        covered: branch.covered,
-                        conditions: None,
-                        tests: &no_tests,
-                    },
-                    &mut strings,
-                    &mut relations,
-                ));
-                for alternative in &branch.alternatives {
-                    hit_metadata.extend_from_slice(&hit_metadata_record(
-                        HitMetadataInput {
-                            view_id: id,
-                            kind: 2,
-                            id: &alternative.id,
-                            file: &branch.meta.file,
-                            line: branch.meta.line,
-                            column: branch.meta.column,
-                            branch_kind: Some(&branch.meta.kind),
-                            label: Some(&branch.meta.id),
-                            alternative: Some(&alternative.label),
-                            source: &branch.meta.source,
-                            tests: &alternative.tests,
-                        },
-                        &mut strings,
-                        &mut relations,
-                    ));
-                }
-            }
-            for point in &view.points {
-                anchors.extend_from_slice(&anchor_record(
-                    AnchorInput {
-                        view_id: id,
-                        kind: match point.meta.kind {
-                            crate::coverage_analysis::PointKind::Statement => 2,
-                            crate::coverage_analysis::PointKind::Function => 3,
-                        },
-                        id: &point.meta.id,
-                        file: &point.meta.file,
-                        line: point.meta.line,
-                        column: point.meta.column,
-                        covered: point.covered,
-                        conditions: None,
-                        tests: &point.tests,
-                    },
-                    &mut strings,
-                    &mut relations,
-                ));
+                    confidence_index,
+                    observations: (observations_offset, decision.vector_observations.len()),
+                    conditions: (conditions_offset, decision.conditions.len()),
+                },
+                &mut strings,
+                &mut relations,
+            ));
+            decision_metadata.extend_from_slice(&decision_metadata_record(
+                id,
+                decision,
+                &mut strings,
+                &mut relations,
+            ));
+            anchors.extend_from_slice(&anchor_record(
+                AnchorInput {
+                    view_id: id,
+                    kind: 0,
+                    id: &decision.meta.id,
+                    file: &decision.meta.file,
+                    line: decision.meta.line,
+                    column: decision.meta.column,
+                    covered: decision.covered,
+                    conditions: Some((
+                        decision
+                            .conditions
+                            .iter()
+                            .filter(|condition| condition.covered)
+                            .count(),
+                        decision.conditions.len(),
+                    )),
+                    tests: &decision.tests,
+                },
+                &mut strings,
+                &mut relations,
+            ));
+        }
+        for branch in &view.branches {
+            anchors.extend_from_slice(&anchor_record(
+                AnchorInput {
+                    view_id: id,
+                    kind: 1,
+                    id: &branch.meta.id,
+                    file: &branch.meta.file,
+                    line: branch.meta.line,
+                    column: branch.meta.column,
+                    covered: branch.covered,
+                    conditions: None,
+                    tests: &no_tests,
+                },
+                &mut strings,
+                &mut relations,
+            ));
+            for alternative in &branch.alternatives {
                 hit_metadata.extend_from_slice(&hit_metadata_record(
                     HitMetadataInput {
                         view_id: id,
-                        kind: match point.meta.kind {
-                            crate::coverage_analysis::PointKind::Statement => 0,
-                            crate::coverage_analysis::PointKind::Function => 1,
-                        },
-                        id: &point.meta.id,
-                        file: &point.meta.file,
-                        line: point.meta.line,
-                        column: point.meta.column,
-                        branch_kind: None,
-                        label: point.meta.label.as_deref(),
-                        alternative: None,
-                        source: &point.meta.source,
-                        tests: &point.tests,
+                        kind: 2,
+                        id: &alternative.id,
+                        file: &branch.meta.file,
+                        line: branch.meta.line,
+                        column: branch.meta.column,
+                        branch_kind: Some(&branch.meta.kind),
+                        label: Some(&branch.meta.id),
+                        alternative: Some(&alternative.label),
+                        source: &branch.meta.source,
+                        tests: &alternative.tests,
                     },
                     &mut strings,
                     &mut relations,
                 ));
             }
         }
-        let end = [
-            decision_details.len(),
-            decision_metadata.len(),
-            anchors.len(),
-            hit_metadata.len(),
-        ];
-        recorded.obligations = std::array::from_fn(|at_| (at[at_], end[at_]));
+        for point in &view.points {
+            anchors.extend_from_slice(&anchor_record(
+                AnchorInput {
+                    view_id: id,
+                    kind: match point.meta.kind {
+                        crate::coverage_analysis::PointKind::Statement => 2,
+                        crate::coverage_analysis::PointKind::Function => 3,
+                    },
+                    id: &point.meta.id,
+                    file: &point.meta.file,
+                    line: point.meta.line,
+                    column: point.meta.column,
+                    covered: point.covered,
+                    conditions: None,
+                    tests: &point.tests,
+                },
+                &mut strings,
+                &mut relations,
+            ));
+            hit_metadata.extend_from_slice(&hit_metadata_record(
+                HitMetadataInput {
+                    view_id: id,
+                    kind: match point.meta.kind {
+                        crate::coverage_analysis::PointKind::Statement => 0,
+                        crate::coverage_analysis::PointKind::Function => 1,
+                    },
+                    id: &point.meta.id,
+                    file: &point.meta.file,
+                    line: point.meta.line,
+                    column: point.meta.column,
+                    branch_kind: None,
+                    label: point.meta.label.as_deref(),
+                    alternative: None,
+                    source: &point.meta.source,
+                    tests: &point.tests,
+                },
+                &mut strings,
+                &mut relations,
+            ));
+        }
         let unnamed = || CoverageIndexError::InvalidRecord("dimension name");
         for value in &view.coverage_by_kind {
             let name = value.kind.as_deref().ok_or_else(unnamed)?;
@@ -2855,31 +2524,11 @@ where
                 ));
             }
         }
-        if id == CoverageViewId::All && whole_view.is_some() {
-            blocks = Some(recorded);
-        }
-        if let Some(starts) = starts
-            && passed_is_whole
-        {
-            let whole = starts
-                .into_iter()
-                .zip(per_view!(lengths))
-                .collect::<Vec<_>>();
-            per_view!(copy_whole_as_passed, whole);
-            let [lines, hits, decisions] = test_starts.expect("the whole view's starts are known");
-            let lines = (lines, test_lines.len());
-            let hits = (hits, test_hits.len());
-            let decisions = (decisions, test_decisions.len());
-            mark_also_passed(&mut test_lines, lines, TEST_LINE_RECORD_SIZE);
-            mark_also_passed(&mut test_hits, hits, TEST_HIT_RECORD_SIZE);
-            mark_also_passed(&mut test_decisions, decisions, TEST_DECISION_RECORD_SIZE);
-        }
         // Of this view's lists alone: the next has its own.
         relations.lists.clear();
         let_go(owned);
     }
-    let (variant, model) =
-        model_of_all.ok_or(CoverageIndexError::InvalidRecord("no view of every test"))?;
+    let (variant, model) = described.ok_or(CoverageIndexError::InvalidRecord("no view"))?;
     let model = coverage_model_record(&variant, &model, &mut strings, &mut relations);
     let [blob, string_records] = strings.sections();
     let string_relations = relations.section();
@@ -3177,11 +2826,8 @@ impl<'a> CoverageIndex<'a> {
     pub fn summary(&self, view: CoverageViewId) -> Result<CoverageSummary, CoverageIndexError> {
         self.readable("summary")?;
         let descriptor = self.section(SECTION_VIEW_SUMMARIES);
-        if descriptor.count != 3 {
-            return Err(CoverageIndexError::InvalidRecord("summary view count"));
-        }
         let mut found = None;
-        for index in 0..3 {
+        for index in 0..descriptor.count {
             let record = self.index.record(SECTION_VIEW_SUMMARIES, index)?;
             if CoverageViewId::try_from(record[0])? != view {
                 continue;
@@ -4062,34 +3708,15 @@ impl<'a> CoverageIndex<'a> {
                     });
             }
         }
-        // A whole view's record of a test's lines, hits or decisions may be
-        // the passed view's too (`ALSO_PASSED`).
-        let shared_position = |record: &[u8]| -> Result<Option<usize>, CoverageIndexError> {
-            let owner = CoverageViewId::try_from(record[0])?;
-            let also_passed = match record[1] {
-                0 => false,
-                ALSO_PASSED if owner == CoverageViewId::All => true,
-                _ => return Err(CoverageIndexError::InvalidRecord("shared test record")),
-            };
-            if owner != view && !(also_passed && view == CoverageViewId::Passed) {
-                return Ok(None);
-            }
-            let id = self.string(get_u32(record, 4))?;
-            positions
-                .get(&id)
-                .copied()
-                .map(Some)
-                .ok_or(CoverageIndexError::InvalidRecord("unknown test relation"))
-        };
         let descriptor = self.section(SECTION_TEST_LINES);
         for index in 0..descriptor.count {
             let record = self.index.record(SECTION_TEST_LINES, index)?;
-            if record[2..4].iter().any(|byte| *byte != 0)
+            if record[1..4].iter().any(|byte| *byte != 0)
                 || record[12..16].iter().any(|byte| *byte != 0)
             {
                 return Err(CoverageIndexError::InvalidRecord("test line record"));
             }
-            if let Some(position) = shared_position(record)? {
+            if let Some(position) = position(record)? {
                 details[position]
                     .lines
                     .push(crate::coverage_report::SourceLine {
@@ -4101,12 +3728,12 @@ impl<'a> CoverageIndex<'a> {
         let descriptor = self.section(SECTION_TEST_HITS);
         for index in 0..descriptor.count {
             let record = self.index.record(SECTION_TEST_HITS, index)?;
-            if record[2..4].iter().any(|byte| *byte != 0)
+            if record[1..4].iter().any(|byte| *byte != 0)
                 || record[12..].iter().any(|byte| *byte != 0)
             {
                 return Err(CoverageIndexError::InvalidRecord("test hit record"));
             }
-            if let Some(position) = shared_position(record)? {
+            if let Some(position) = position(record)? {
                 details[position]
                     .hits
                     .push(self.string(get_u32(record, 8))?);
@@ -4116,12 +3743,12 @@ impl<'a> CoverageIndex<'a> {
         let vectors = self.section(SECTION_TEST_VECTORS).count;
         for index in 0..descriptor.count {
             let record = self.index.record(SECTION_TEST_DECISIONS, index)?;
-            if record[2..4].iter().any(|byte| *byte != 0)
+            if record[1..4].iter().any(|byte| *byte != 0)
                 || record[12..16].iter().any(|byte| *byte != 0)
             {
                 return Err(CoverageIndexError::InvalidRecord("test decision record"));
             }
-            if let Some(position) = shared_position(record)? {
+            if let Some(position) = position(record)? {
                 let offset = get_u64(record, 16);
                 let count = get_u64(record, 24);
                 let end = offset
@@ -4893,7 +4520,7 @@ impl MutantText {
 
 /// The sections of a run's mutants: present and empty for a run that did
 /// not list them, so every index has them.
-pub(crate) fn mutation_sections(
+pub fn mutation_sections(
     results: Option<&MutationResults>,
 ) -> Result<Vec<QueryIndexSection>, CoverageIndexError> {
     let mut text = MutantText::default();
@@ -6271,11 +5898,12 @@ mod tests {
                 }),
             ),
             (
-                "summary view count",
+                "missing coverage view",
                 Box::new(move |s: &mut Vec<QueryIndexSection>| {
+                    let at = all(s) * size;
                     let section = s.iter_mut().find(|section| section.kind == kind).unwrap();
-                    section.count = 2;
-                    section.bytes.truncate(2 * size);
+                    section.count -= 1;
+                    section.bytes.drain(at..at + size);
                 }),
             ),
         ];
@@ -6906,455 +6534,105 @@ mod tests {
             assert!(got.contains(said), "{said}: {got}");
         }
     }
-    /// Everything a query can read from an index, in every view.
-    /// What every reader returns for every view, as text.
-    fn everything_read(index: &CoverageIndex<'_>) -> String {
+    /// What every reader returns for `view`, as text.
+    fn everything_read(index: &CoverageIndex<'_>, view: CoverageViewId) -> String {
         let mut read = format!("{:?}\n", index.model().unwrap());
-        for view in [
-            CoverageViewId::All,
-            CoverageViewId::Passed,
-            CoverageViewId::Failed,
+        read += &format!("{view:?} summary {:?}\n", index.summary(view).unwrap());
+        read += &format!("gaps {:?}\n", index.file_gaps(view, None, None).unwrap());
+        for dimension in [
+            CoverageDimension::Kind,
+            CoverageDimension::Runner,
+            CoverageDimension::Tests,
         ] {
-            read += &format!("{view:?} summary {:?}\n", index.summary(view).unwrap());
-            read += &format!("gaps {:?}\n", index.file_gaps(view, None, None).unwrap());
-            for dimension in [
-                CoverageDimension::Kind,
-                CoverageDimension::Runner,
-                CoverageDimension::Tests,
-            ] {
-                read += &format!(
-                    "dimension {:?}\n",
-                    index.dimensions(view, dimension).unwrap()
-                );
-            }
-            read += &format!("scope {:?}\n", index.scope_entries(view).unwrap());
             read += &format!(
-                "projection {:?}\n",
-                index.projection(view, None, None).unwrap()
+                "dimension {:?}\n",
+                index.dimensions(view, dimension).unwrap()
             );
-            let lines = index.lines(view).unwrap();
-            read += &format!("lines {lines:?}\n");
-            for line in &lines {
-                read += &format!(
-                    "anchors {:?}\n",
-                    index.anchors(view, &line.file, line.line).unwrap()
-                );
-                read += &format!(
-                    "line {:?}\n",
-                    index.line(view, &line.file, line.line).unwrap()
-                );
-            }
-            for file in lines
-                .iter()
-                .map(|line| line.file.as_str())
-                .collect::<BTreeSet<_>>()
-            {
-                read += &format!(
-                    "decision gaps {:?}\n",
-                    index.decision_gaps(view, None, None, file).unwrap()
-                );
-                read += &format!("in file {:?}\n", index.lines_in_file(view, file).unwrap());
-                read += &format!(
-                    "hits in file {:?}\n",
-                    index.hit_metadata_in_file(view, file).unwrap()
-                );
-                read += &format!(
-                    "details in file {:?}\n",
-                    index.decision_details_in_file(view, file).unwrap()
-                );
-                read += &format!(
-                    "limits in file {:?}\n",
-                    index.limitations_in_file(view, file).unwrap()
-                );
-            }
-            read += &format!("tests {:?}\n", index.test_summaries(view).unwrap());
-            read += &format!("test details {:?}\n", index.test_details(view).unwrap());
-            read += &format!("hits {:?}\n", index.hit_metadata(view).unwrap());
-            read += &format!("limits {:?}\n", index.limitations(view).unwrap());
-            read += &format!("decisions {:?}\n", index.decision_metadata(view).unwrap());
-            read += &format!("details {:?}\n", index.decision_details(view).unwrap());
-            read += &format!("phases {:?}\n", index.phase_summaries(view).unwrap());
         }
+        read += &format!("scope {:?}\n", index.scope_entries(view).unwrap());
+        read += &format!(
+            "projection {:?}\n",
+            index.projection(view, None, None).unwrap()
+        );
+        let lines = index.lines(view).unwrap();
+        read += &format!("lines {lines:?}\n");
+        for line in &lines {
+            read += &format!(
+                "anchors {:?}\n",
+                index.anchors(view, &line.file, line.line).unwrap()
+            );
+            read += &format!(
+                "line {:?}\n",
+                index.line(view, &line.file, line.line).unwrap()
+            );
+        }
+        for file in lines
+            .iter()
+            .map(|line| line.file.as_str())
+            .collect::<BTreeSet<_>>()
+        {
+            read += &format!(
+                "decision gaps {:?}\n",
+                index.decision_gaps(view, None, None, file).unwrap()
+            );
+            read += &format!("in file {:?}\n", index.lines_in_file(view, file).unwrap());
+            read += &format!(
+                "hits in file {:?}\n",
+                index.hit_metadata_in_file(view, file).unwrap()
+            );
+            read += &format!(
+                "details in file {:?}\n",
+                index.decision_details_in_file(view, file).unwrap()
+            );
+            read += &format!(
+                "limits in file {:?}\n",
+                index.limitations_in_file(view, file).unwrap()
+            );
+        }
+        read += &format!("tests {:?}\n", index.test_summaries(view).unwrap());
+        read += &format!("test details {:?}\n", index.test_details(view).unwrap());
+        read += &format!("hits {:?}\n", index.hit_metadata(view).unwrap());
+        read += &format!("limits {:?}\n", index.limitations(view).unwrap());
+        read += &format!("decisions {:?}\n", index.decision_metadata(view).unwrap());
+        read += &format!("details {:?}\n", index.decision_details(view).unwrap());
+        read += &format!("phases {:?}\n", index.phase_summaries(view).unwrap());
         read
     }
 
-    /// A run whose passed view is its whole view has that view's records
-    /// copied under the passed view's id, and every reader answers as it did
-    /// when the passed view's records were built again.
+    /// A run's index holds one view, and one asked for the passed or the
+    /// failed results holds that one: each reads as it does beside the
+    /// others, and holds none of them.
     #[test]
-    fn a_passed_view_that_is_the_whole_reads_as_when_built_again() {
-        for mut whole in [report(), scoped_report(), phased_report()] {
-            whole.filters.passed = whole.view.clone();
-            whole.passed_is_whole = true;
-            let copied = coverage_index_sections(&whole).unwrap();
-            let mut built = coverage_index_sections_from::<_, CoverageIndexError>(
-                [
-                    (CoverageViewId::All, &whole.view),
-                    (CoverageViewId::Passed, &whole.filters.passed),
-                    (CoverageViewId::Failed, &whole.filters.failed),
-                ]
-                .map(Ok),
-            )
-            .unwrap();
-            built.extend(mutation_sections(whole.mutation.as_ref()).unwrap());
-            let read = |sections: &[QueryIndexSection]| {
+    fn an_index_of_one_view_reads_as_that_view_beside_the_others() {
+        for run in [report(), scoped_report(), phased_report()] {
+            let indexed = |sections: Vec<QueryIndexSection>| {
                 let root = root();
                 let path = root.join("query-index.v1.bin");
-                write_query_index(sections, &identity(), &path).unwrap();
-                let container = QueryIndex::open(&path, &identity()).unwrap();
-                // The index is closed before its directory is removed.
-                everything_read(&CoverageIndex::new(&container).unwrap())
+                write_query_index(&sections, &identity(), &path).unwrap();
+                (root, QueryIndex::open(&path, &identity()).unwrap())
             };
-            let (copied_read, built_read) = (read(&copied), read(&built));
-            assert!(copied_read.contains("Passed summary"), "{copied_read}");
-            assert_eq!(copied_read, built_read);
-        }
-    }
-
-    /// A passed view that lacks only a skipped test that recorded nothing
-    /// has the whole view's records copied, each test's by its own, and
-    /// every reader answers as it did when they were built again; a passed
-    /// view whose tests differ otherwise is built again.
-    #[test]
-    fn a_passed_view_without_a_silent_skipped_test_reads_as_when_built_again() {
-        for mut run in [report(), scoped_report(), phased_report()] {
-            run.filters.passed = run.view.clone();
-            let mut skipped = run.view.tests[0].clone();
-            skipped.id = "skipped-test".into();
-            skipped.name = "a skipped test".into();
-            skipped.outcome = "skipped".into();
-            skipped.hits.clear();
-            skipped.lines.clear();
-            skipped.decisions.clear();
-            run.view.tests.insert(0, skipped);
-            // Not every result passed: one was skipped.
-            run.passed_is_whole = false;
-            assert!(copies_whole(&run.view, &run.filters.passed));
-            let copied = coverage_index_sections(&run).unwrap();
-            let mut built = coverage_index_sections_from::<_, CoverageIndexError>(
-                [
-                    (CoverageViewId::All, &run.view),
-                    (CoverageViewId::Passed, &run.filters.passed),
-                    (CoverageViewId::Failed, &run.filters.failed),
-                ]
-                .map(Ok),
-            )
-            .unwrap();
-            built.extend(mutation_sections(run.mutation.as_ref()).unwrap());
-            let read = |sections: &[QueryIndexSection]| {
-                let root = root();
-                let path = root.join("query-index.v1.bin");
-                write_query_index(sections, &identity(), &path).unwrap();
-                let container = QueryIndex::open(&path, &identity()).unwrap();
-                everything_read(&CoverageIndex::new(&container).unwrap())
-            };
-            let (copied_read, built_read) = (read(&copied), read(&built));
-            assert!(copied_read.contains("Passed summary"), "{copied_read}");
-            assert_eq!(copied_read, built_read);
-            run.filters.passed.tests[0].hits.clear();
-            run.filters.passed.tests[0].hits.push("elsewhere".into());
-            assert!(!copies_whole(&run.view, &run.filters.passed));
-        }
-    }
-
-    /// A test whose lines, hits and decisions are the same in the whole view
-    /// and the passed view has them written once, for both: each view reads
-    /// every test's as its own.
-    #[test]
-    fn a_passed_tests_records_are_written_once_for_both_views() {
-        for mut run in [report(), scoped_report(), phased_report()] {
-            // A failed test in the whole view, which the passed view lacks.
-            let mut failed = run.view.tests[0].clone();
-            failed.id = "failed-test".into();
-            failed.name = "a failed test".into();
-            failed.outcome = "failed".into();
-            run.filters.passed = run.view.clone();
-            run.view.tests.push(failed);
-            run.passed_is_whole = false;
-            let mut sections = coverage_index_sections_from::<_, CoverageIndexError>(
-                [
-                    (CoverageViewId::All, &run.view),
-                    (CoverageViewId::Passed, &run.filters.passed),
-                    (CoverageViewId::Failed, &run.filters.failed),
-                ]
-                .map(Ok),
-            )
-            .unwrap();
-            sections.extend(mutation_sections(run.mutation.as_ref()).unwrap());
-            let lines = sections
-                .iter()
-                .find(|section| section.kind == SECTION_TEST_LINES)
-                .unwrap();
-            let written = run
-                .view
-                .tests
-                .iter()
-                .chain(&run.filters.failed.tests)
-                .map(|test| test.lines.len())
-                .sum::<usize>();
-            assert_eq!(lines.count, written as u64);
-            let root = root();
-            let path = root.join("query-index.v1.bin");
-            write_query_index(&sections, &identity(), &path).unwrap();
-            let container = QueryIndex::open(&path, &identity()).unwrap();
-            let index = CoverageIndex::new(&container).unwrap();
-            for (view, expected) in [
+            let (_root, container) = indexed(coverage_index_sections(&run).unwrap());
+            let together = CoverageIndex::new(&container).unwrap();
+            let views = [
                 (CoverageViewId::All, &run.view),
                 (CoverageViewId::Passed, &run.filters.passed),
                 (CoverageViewId::Failed, &run.filters.failed),
-            ] {
-                let read = index
-                    .test_details(view)
-                    .unwrap()
-                    .into_iter()
-                    .map(|detail| {
-                        (
-                            detail.summary.id.clone(),
-                            detail.lines,
-                            detail.hits,
-                            detail.decisions,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let tests = expected
-                    .tests
-                    .iter()
-                    .map(|test| {
-                        (
-                            test.id.as_str().to_owned(),
-                            test.lines.clone(),
-                            test.hits
-                                .iter()
-                                .map(|hit| hit.as_str().to_owned())
-                                .collect::<Vec<_>>(),
-                            test.decisions.clone(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(read, tests, "{view:?}");
+            ];
+            for (view, built) in views {
+                let mut sections =
+                    coverage_index_sections_from([Ok::<_, CoverageIndexError>((view, built))])
+                        .unwrap();
+                sections.extend(mutation_sections(run.mutation.as_ref()).unwrap());
+                let (_root, container) = indexed(sections);
+                let alone = CoverageIndex::new(&container).unwrap();
+                let read = everything_read(&alone, view);
+                assert!(read.contains(&format!("{view:?} summary")), "{read}");
+                assert_eq!(read, everything_read(&together, view));
+                for (other, _) in views {
+                    assert_eq!(alone.summary(other).is_ok(), other == view);
+                }
             }
         }
-    }
-
-    /// A passed test is written once, for both views, only when its lines,
-    /// hits and decisions are the whole view's record for record: any of
-    /// them that differs, a test only the passed view has, or the failed
-    /// view's tests are written for their own view. Each view reads its own
-    /// tests, built view by view or with the whole view at hand.
-    #[test]
-    fn a_passed_test_shares_its_records_only_when_they_are_alike() {
-        use crate::coverage_report::{SourceLine, TestCoverageResult, TestDecisionResult};
-        let mut run = report();
-        let base = run.view.tests[0].clone();
-        assert!(!base.lines.is_empty() && !base.hits.is_empty() && !base.decisions.is_empty());
-        type Change = Box<dyn Fn(&mut TestCoverageResult)>;
-        let changes: Vec<(&str, Change)> = vec![
-            ("alike", Box::new(|_| {})),
-            (
-                "a line more",
-                Box::new(|test| {
-                    test.lines.push(SourceLine {
-                        file: "src/a.js".into(),
-                        line: 9,
-                    })
-                }),
-            ),
-            ("another line", Box::new(|test| test.lines[0].line = 9)),
-            (
-                "a hit more",
-                Box::new(|test| test.hits.push("elsewhere".into())),
-            ),
-            (
-                "another hit",
-                Box::new(|test| test.hits[0] = "elsewhere".into()),
-            ),
-            (
-                "a decision more",
-                Box::new(|test| {
-                    test.decisions.push(TestDecisionResult {
-                        id: "d".into(),
-                        vectors: Vec::new(),
-                    })
-                }),
-            ),
-            (
-                "another decision",
-                Box::new(|test| test.decisions[0].id = "other".into()),
-            ),
-            (
-                "a vector more",
-                Box::new(|test| {
-                    let vector = test.decisions[0].vectors[0].clone();
-                    test.decisions[0].vectors.push(vector);
-                }),
-            ),
-            (
-                "another outcome",
-                Box::new(|test| {
-                    let vector = &mut test.decisions[0].vectors[0];
-                    vector.outcome = !vector.outcome;
-                }),
-            ),
-            (
-                "other values",
-                Box::new(|test| test.decisions[0].vectors[0].values = vec![Some(true), Some(true)]),
-            ),
-        ];
-        run.view.tests.clear();
-        run.filters.passed.tests.clear();
-        for (name, change) in &changes {
-            let mut whole = base.clone();
-            whole.id = (*name).into();
-            let mut passed = whole.clone();
-            change(&mut passed);
-            run.view.tests.push(whole);
-            run.filters.passed.tests.push(passed);
-        }
-        let mut only_passed = base.clone();
-        only_passed.id = "only passed".into();
-        run.filters.passed.tests.push(only_passed);
-        let mut failed = base.clone();
-        failed.id = "failed".into();
-        failed.outcome = "failed".into();
-        run.view.tests.push(failed.clone());
-        run.filters.failed.tests = vec![failed];
-        run.passed_is_whole = false;
-        let mut built = coverage_index_sections_from::<_, CoverageIndexError>(
-            [
-                (CoverageViewId::All, &run.view),
-                (CoverageViewId::Passed, &run.filters.passed),
-                (CoverageViewId::Failed, &run.filters.failed),
-            ]
-            .map(Ok),
-        )
-        .unwrap();
-        built.extend(mutation_sections(run.mutation.as_ref()).unwrap());
-        for sections in [built, coverage_index_sections(&run).unwrap()] {
-            let count = |kind: u32| {
-                sections
-                    .iter()
-                    .find(|section| section.kind == kind)
-                    .unwrap()
-                    .count as usize
-            };
-            // Only the test alike is written once.
-            let lines = |tests: &[TestCoverageResult]| {
-                tests.iter().map(|test| test.lines.len()).sum::<usize>()
-            };
-            assert_eq!(
-                count(SECTION_TEST_LINES),
-                lines(&run.view.tests) + lines(&run.filters.passed.tests) - base.lines.len()
-                    + lines(&run.filters.failed.tests)
-            );
-            let root = root();
-            let path = root.join("query-index.v1.bin");
-            write_query_index(&sections, &identity(), &path).unwrap();
-            let container = QueryIndex::open(&path, &identity()).unwrap();
-            let index = CoverageIndex::new(&container).unwrap();
-            for (view, expected) in [
-                (CoverageViewId::All, &run.view),
-                (CoverageViewId::Passed, &run.filters.passed),
-                (CoverageViewId::Failed, &run.filters.failed),
-            ] {
-                let read = index
-                    .test_details(view)
-                    .unwrap()
-                    .into_iter()
-                    .map(|detail| {
-                        (
-                            detail.summary.id.clone(),
-                            detail.lines,
-                            detail.hits,
-                            detail.decisions,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let tests = expected
-                    .tests
-                    .iter()
-                    .map(|test| {
-                        (
-                            test.id.clone(),
-                            test.lines.clone(),
-                            test.hits
-                                .iter()
-                                .map(|hit| hit.as_str().to_owned())
-                                .collect::<Vec<_>>(),
-                            test.decisions.clone(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(read, tests, "{view:?}");
-            }
-        }
-        // A record marked as the passed view's too that is not the whole
-        // view's, or marked otherwise, is refused.
-        let marked = |record: usize, mark: u8| {
-            let (_root, container) = index_of(&run, &move |s: &mut Vec<QueryIndexSection>| {
-                patch(
-                    s,
-                    SECTION_TEST_LINES,
-                    record,
-                    TEST_LINE_RECORD_SIZE,
-                    1,
-                    &[mark],
-                );
-            });
-            let index = CoverageIndex::new(&container).unwrap();
-            index
-                .test_details(CoverageViewId::Passed)
-                .map(|_| ())
-                .map_err(|error| format!("{error:?}"))
-        };
-        let passed_record = {
-            let sections = coverage_index_sections(&run).unwrap();
-            let section = sections
-                .iter()
-                .find(|section| section.kind == SECTION_TEST_LINES)
-                .unwrap();
-            (0..section.count as usize)
-                .find(|record| {
-                    section.bytes[record * TEST_LINE_RECORD_SIZE] == CoverageViewId::Passed as u8
-                })
-                .unwrap()
-        };
-        assert!(
-            marked(passed_record, ALSO_PASSED)
-                .unwrap_err()
-                .contains("shared test record")
-        );
-        assert!(marked(0, 2).unwrap_err().contains("shared test record"));
-    }
-
-    /// A passed view whose lines, decisions, branches, points or phases
-    /// differ from the whole view's is not the whole view's records.
-    #[test]
-    fn a_passed_view_whose_obligations_differ_is_not_copied() {
-        let whole = [report(), scoped_report(), phased_report()]
-            .into_iter()
-            .map(|run| run.view)
-            .find(|view| {
-                !view.decisions.is_empty() && !view.branches.is_empty() && !view.points.is_empty()
-            })
-            .expect("a fixture view with decisions, branches and points");
-        assert!(copies_whole(&whole, &whole.clone()));
-        let mut decisions = whole.clone();
-        decisions.decisions.pop();
-        assert!(!copies_whole(&whole, &decisions));
-        let mut branches = whole.clone();
-        branches.branches.pop();
-        assert!(!copies_whole(&whole, &branches));
-        let mut points = whole.clone();
-        points.points.pop();
-        assert!(!copies_whole(&whole, &points));
-        let mut lines = whole.clone();
-        lines.lines.pop();
-        assert!(!copies_whole(&whole, &lines));
-        let phased = phased_report().view;
-        assert!(!phased.phases.is_empty(), "the phased fixture has phases");
-        let mut phases = phased.clone();
-        phases.phases.pop();
-        assert!(!copies_whole(&phased, &phases));
     }
 
     fn read_everything(index: &CoverageIndex<'_>) -> Result<usize, CoverageIndexError> {
@@ -7923,7 +7201,7 @@ mod tests {
         // A view that could not be built, or none at all.
         assert!(matches!(
             coverage_index_sections_from::<CoverageView, CoverageIndexError>(Vec::new()),
-            Err(CoverageIndexError::InvalidRecord("no view of every test"))
+            Err(CoverageIndexError::InvalidRecord("no view"))
         ));
         assert!(matches!(
             coverage_index_sections_from::<CoverageView, CoverageIndexError>([Err(

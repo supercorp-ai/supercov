@@ -2483,18 +2483,6 @@ pub struct CoverageReport {
     /// never part of it.
     #[serde(skip)]
     pub mutation: Option<crate::coverage_index::MutationResults>,
-    /// Every result passed, so the passed view is the whole view
-    /// ([`passing_is_every_result`]): its query index records are the whole
-    /// view's, copied.
-    #[serde(skip)]
-    pub passed_is_whole: bool,
-}
-
-/// Whether the passing results are all of them: then they are all of them in
-/// order, and the passed view is the whole view. Publication and a query that
-/// rebuilds the index both decide by it, so both write the same bytes.
-pub fn passing_is_every_result(results: &[RawTestResult]) -> bool {
-    passing_coverage_results(results).len() == results.len()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -5344,10 +5332,6 @@ fn analyze_views<'a>(request: &'a CoverageReportRequest) -> Result<CoverageRepor
     // the whole view: built again, it was a second whole view's work beside
     // the first, on a large Vitest run 6.5 s of a core.
     let passing_is_all = passing.len() == all.len();
-    debug_assert_eq!(
-        passing_is_all,
-        passing_is_every_result(&request.raw_results)
-    );
     // A run whose results outside the passed view recorded nothing -- tests
     // it skipped, most often -- has a passed view that is the whole view
     // without those tests: built again, it was the work of a second whole
@@ -5400,7 +5384,6 @@ fn analyze_views<'a>(request: &'a CoverageReportRequest) -> Result<CoverageRepor
         execution,
         filters: CoverageFilters { passed, failed },
         mutation: None,
-        passed_is_whole: passing_is_all,
     })
 }
 
@@ -9090,11 +9073,8 @@ mod tests {
             request.manifest.metrics = metrics;
             let build = |compact| {
                 let built = views_with_phases(&request, &views, None, compact).unwrap();
-                sections_for_views(
-                    built.map(|item| Ok::<_, CoverageIndexError>(item.unwrap())),
-                    false,
-                )
-                .unwrap()
+                sections_for_views(built.map(|item| Ok::<_, CoverageIndexError>(item.unwrap())))
+                    .unwrap()
             };
             assert_eq!(build(true), build(false));
         }
@@ -9291,7 +9271,6 @@ mod tests {
             analyze_coverage_view(&request, crate::coverage_index::CoverageViewId::Passed).unwrap();
         assert_eq!(report.filters.passed, built);
         assert_ne!(report.filters.passed, report.view);
-        assert!(!report.passed_is_whole);
         assert_eq!(report.view.test_files.len(), 2);
         assert_eq!(report.filters.passed.test_files.len(), 1);
         assert_eq!(report.view.coverage_by_kind.len(), 2);

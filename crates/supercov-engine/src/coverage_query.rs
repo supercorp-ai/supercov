@@ -1376,16 +1376,13 @@ pub fn coverage_test_query(
         matches.retain(|test| test.summary.name.to_lowercase().contains(&selector));
     }
     if matches.is_empty() {
-        // A test the run has that this view leaves out is not missing.
-        let narrowed = options.view != CoverageViewId::All
-            || options.kind.is_some()
-            || options.runner.is_some();
-        let in_run = narrowed
-            && index.test_details(CoverageViewId::All)?.iter().any(|test| {
-                test.summary.id == options.selector
-                    || test.summary.name.to_lowercase().contains(&selector)
-            });
-        return Err(if in_run {
+        // A test the view has that its kind or runner leaves out is not
+        // missing. One the view itself leaves out is in the run's own index,
+        // which whoever opened this one asks.
+        let left_out = summaries.iter().any(|test| {
+            test.id == options.selector || test.name.to_lowercase().contains(&selector)
+        });
+        return Err(if left_out {
             QueryError::TestNotInView(options.selector.into())
         } else {
             QueryError::TestNotFound(options.selector.into())
