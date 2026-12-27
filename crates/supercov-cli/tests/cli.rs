@@ -3847,6 +3847,23 @@ fn rust_recorder_stays_embedded_when_the_target_query_fails() {
         .join(".supercov/workspaces/workspace")
         .join(project.root.file_name().unwrap());
     assert!(!workspace.join(".supercov/recorder").exists());
+    // Asked again later in that run, and answered: the next one knows.
+    let source = std::fs::read_to_string(project.root.join("src/lib.rs")).unwrap();
+    project.write("src/lib.rs", &format!("{source}\n// Edited.\n"));
+    let next = project.supercov_with(
+        &["--", "cargo", "test", "--lib"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "spawn#rust-cargo-configuration.target-cfg",
+        )],
+    );
+    next.succeeds();
+    let log = next.stderr();
+    assert!(
+        !fired_at(&log, "rust-cargo-configuration.target-cfg"),
+        "{log}"
+    );
+    assert!(workspace.join(".supercov/recorder").exists(), "{log}");
 }
 
 #[test]
