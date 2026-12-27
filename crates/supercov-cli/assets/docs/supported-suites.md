@@ -1149,7 +1149,7 @@ one source file:
 | MediatR | 1.04x | 1.09x | 1.07x | 1.19x |
 | MoreLINQ | 2.39x | 1.14x | 1.97x | 1.37x |
 
-What an edit costs more is the start of Supercov's part, about a second: it
+What an edit costs more is the start of Supercov's part, a second or two: it
 ends with each run, where the SDK's own compiler stays for the next build.
 MediatR is compiled each time, edited or not. coverlet and Supercov say the
 same of every line that both measure in these four.
