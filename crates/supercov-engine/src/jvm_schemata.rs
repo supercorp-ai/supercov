@@ -20,14 +20,12 @@
 //! cast a negation cannot keep) is reported by the build at a position
 //! inside its region; the pass drops it and the mutant is `unviable`.
 
-use crate::jvm_instrumenter::JvmLanguage;
-use crate::jvm_mutants::{Form, JvmMutant, Prim, Range, ReturnValue};
+use crate::jvm_instrumenter::{JvmLanguage, runs_together};
+use crate::jvm_mutants::{Form, JvmMutant, Prim, Range, ReturnValue, Stands, Ty, named_helper};
+use crate::kotlin_conditions::{NEGATE, NotNull};
 
 /// The runtime class the switches call.
 pub const RUNTIME: &str = "com.supercorp.supercov.Supercov";
-/// Kotlin's helpers with contracts, top-level functions of the runtime's
-/// package.
-pub const KOTLIN_NEGATE: &str = "com.supercorp.supercov.supercovNegate";
 
 /// A file with its switches, and where each switch landed in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +118,9 @@ impl Writer<'_> {
             }
             out.push_str(&self.source[at..span.0]);
             let (text, inner) = self.site(*position);
+            if runs_together(&out, &text) {
+                out.push(' ');
+            }
             let base = out.len();
             regions.extend(
                 inner
@@ -195,15 +196,16 @@ impl Writer<'_> {
         let id = format!("{f}_{k}");
         match self.language {
             JvmLanguage::Java => match form {
-                Form::Negate => format!("{RUNTIME}.n({f}, {k}, {})", h(0)),
+                Form::Negate { bound: None, .. } => format!("{RUNTIME}.n({f}, {k}, {})", h(0)),
+                Form::Negate {
+                    bound: Some(class), ..
+                } => {
+                    format!("{RUNTIME}.n({f}, {k}, {}, {class}.class){}", h(0), h(1))
+                }
                 Form::Compare(helper) | Form::Arith(helper) => {
                     format!("{RUNTIME}.{helper}({f}, {k}, {}, {})", h(0), h(1))
                 }
-                Form::Compound {
-                    from,
-                    to,
-                    statement,
-                } => {
+                Form::Compound { from, to, stands } => {
                     let choice = format!(
                         "({on} ? ({} {to} {}) : ({} {from} {}))",
                         h(0),
@@ -211,20 +213,20 @@ impl Writer<'_> {
                         h(0),
                         h(1)
                     );
-                    statement_or_value(&choice, *statement)
+                    standing(&choice, *stands)
                 }
                 Form::Step {
                     from,
                     to,
                     prefix,
-                    statement,
+                    stands,
                 } => {
                     let choice = if *prefix {
                         format!("({on} ? {to}{} : {from}{})", h(0), h(0))
                     } else {
                         format!("({on} ? {}{to} : {}{from})", h(0), h(0))
                     };
-                    statement_or_value(&choice, *statement)
+                    standing(&choice, *stands)
                 }
                 Form::StepBy { operator } => {
                     let to = if *operator == "+=" { "-=" } else { "+=" };
@@ -244,15 +246,19 @@ impl Writer<'_> {
                     witness,
                     cast,
                 } => {
-                    let hole = match witness {
-                        Some(written) if *cast => format!("({written}) (Object) ({})", h(0)),
-                        _ => h(0),
+                    let hole = match cast {
+                        Some(cast) => format!("{cast} ({})", h(0)),
+                        None => h(0),
                     };
                     java_return(*value, f, k, &hole, witness.as_deref())
                 }
             },
             JvmLanguage::Kotlin => match form {
-                Form::Negate => format!("{KOTLIN_NEGATE}({f}, {k}, {})", h(0)),
+                Form::Negate { known, .. } => format!(
+                    "{NEGATE}({f}, {k}, {}{})",
+                    known.as_ref().map_or(String::new(), NotNull::arguments),
+                    h(0)
+                ),
                 Form::Compare(helper) | Form::Arith(helper) => {
                     let (from, to) = kotlin_operators(helper, mutant);
                     format!(
@@ -282,14 +288,14 @@ impl Writer<'_> {
                     from,
                     to,
                     prefix,
-                    statement,
+                    stands,
                 } => {
                     let choice = if *prefix {
                         format!("if ({on}) {to}{} else {from}{}", h(0), h(0))
                     } else {
                         format!("if ({on}) {}{to} else {}{from}", h(0), h(0))
                     };
-                    if *statement {
+                    if *stands == Stands::AsStatement {
                         choice
                     } else {
                         format!("({choice})")
@@ -308,13 +314,14 @@ impl Writer<'_> {
     }
 }
 
-/// A Java choice as a statement (a call, which a statement expression may
-/// be anywhere) or as a value.
-fn statement_or_value(choice: &str, statement: bool) -> String {
-    if statement {
-        format!("{RUNTIME}.v{choice}")
-    } else {
-        choice.to_owned()
+/// A Java choice where the code it is of stands: a value as it is, a statement
+/// as a call, which a statement expression may be anywhere, and a lambda's
+/// body as a call that has the value.
+fn standing(choice: &str, stands: Stands) -> String {
+    match stands {
+        Stands::AsValue => choice.to_owned(),
+        Stands::AsStatement => format!("{RUNTIME}.v{choice}"),
+        Stands::AsLambda => format!("{RUNTIME}.body{choice}"),
     }
 }
 
@@ -339,7 +346,7 @@ fn java_return(
         ReturnValue::Zero(prim @ (Prim::Byte | Prim::Short | Prim::Char)) => {
             format!("(({}) {})", prim.java(), call("rZ"))
         }
-        ReturnValue::Zero(_) => call("rZ"),
+        ReturnValue::Zero(prim) => call(&zero_helper(prim, witness, JvmLanguage::Java)),
         ReturnValue::BoxedZero(prim) => generic(boxed_zero_helper(prim)),
         ReturnValue::EmptyString => call("rS"),
         ReturnValue::EmptyList => generic("rList"),
@@ -358,28 +365,27 @@ fn kotlin_return(
     witness: Option<&str>,
 ) -> String {
     // The same Java helpers: Kotlin calls them with its own types, which
-    // are the JVM's, and has no literal to cast back from `int`. Its type
-    // argument follows the name.
+    // are the JVM's. Its type argument follows the name.
     match (value, witness) {
-        // A Kotlin `Char`, `Byte` or `Short` is exactly the JVM's, so the
-        // helper's overload of that type applies without Java's cast.
-        (ReturnValue::Zero(Prim::Byte | Prim::Short | Prim::Char), _) => {
-            format!("{RUNTIME}.rZ({f}, {k}, {hole})")
+        // A Kotlin `Char`, `Byte` or `Short` is exactly the JVM's: no cast,
+        // as Java has.
+        (ReturnValue::Zero(prim), _) => format!(
+            "{RUNTIME}.{}({f}, {k}, {hole})",
+            zero_helper(prim, witness, JvmLanguage::Kotlin)
+        ),
+        (ReturnValue::EmptyString | ReturnValue::True | ReturnValue::False, _) | (_, None) => {
+            java_return(value, f, k, hole, None)
         }
-        (
-            ReturnValue::Zero(_)
-            | ReturnValue::EmptyString
-            | ReturnValue::True
-            | ReturnValue::False,
-            _,
-        )
-        | (_, None) => java_return(value, f, k, hole, None),
         (other, Some(witness)) => {
             let plain = java_return(other, f, k, hole, None);
             let (name, rest) = plain.split_once('(').expect("a call");
             format!("{name}<{witness}>({rest}")
         }
     }
+}
+
+fn zero_helper(prim: Prim, witness: Option<&str>, language: JvmLanguage) -> String {
+    named_helper("rZ", &Ty::Prim(prim), witness, language)
 }
 
 fn boxed_zero_helper(prim: Prim) -> &'static str {
@@ -431,6 +437,66 @@ pub fn mutant_at(switched: &Switched, offset: usize) -> Option<usize> {
         .filter(|(_, (start, end))| *start <= offset && offset < (*end).max(*start + 1))
         .min_by_key(|(_, (start, end))| end - start)
         .map(|(index, _)| *index)
+}
+
+/// Where `offset` of the switched source, which no switch holds, is in the
+/// source as written: as far after the switch before it.
+pub fn written_offset(switched: &Switched, mutants: &[JvmMutant], offset: usize) -> usize {
+    switched
+        .regions
+        .iter()
+        .map(|(index, (_, end))| (*end, mutants[*index].placement.span.1))
+        .filter(|(end, _)| *end <= offset)
+        .max()
+        .map_or(offset, |(end, written)| written + offset - end)
+}
+
+/// The placed mutants of the innermost code around `at` of the source as
+/// written that holds one: of `find(<switch>)` whose `find` the compiler no
+/// longer knows, the one it is given. Every placed mutant of the file for
+/// none.
+pub fn switches_beside(
+    switched: &Switched,
+    source: &str,
+    language: JvmLanguage,
+    mutants: &[JvmMutant],
+    at: Option<usize>,
+) -> Vec<usize> {
+    let placed = switched
+        .regions
+        .iter()
+        .map(|(index, _)| *index)
+        .collect::<std::collections::BTreeSet<_>>();
+    let within = |(start, end): Range| {
+        placed
+            .iter()
+            .copied()
+            .filter(|index| {
+                let span = mutants[*index].placement.span;
+                start <= span.0 && span.1 <= end
+            })
+            .collect::<Vec<_>>()
+    };
+    let everywhere = (0, source.len());
+    let Some(at) = at else {
+        return within(everywhere);
+    };
+    let tree = crate::jvm_instrumenter::parse(source, language).expect("a listed file parses");
+    let innermost = tree.root_node().descendant_for_byte_range(at, at);
+    std::iter::successors(innermost, |node| node.parent())
+        .map(|node| within((node.start_byte(), node.end_byte())))
+        .find(|found| !found.is_empty())
+        .unwrap_or_else(|| within(everywhere))
+}
+
+/// The 1-based line and column (in characters) of a byte offset of `text`.
+pub fn position_of(text: &str, offset: usize) -> (usize, usize) {
+    let before = &text[..offset];
+    let line = before.rfind('\n').map_or(0, |at| at + 1);
+    (
+        before.matches('\n').count() + 1,
+        before[line..].chars().count() + 1,
+    )
 }
 
 /// The byte offset of a 1-based line and column (in characters) of `text`.
@@ -497,6 +563,25 @@ mod tests {
         assert_eq!(mutant_at(&out, 0), None);
     }
 
+    /// The compiler reads the scope of a name an `instanceof` binds from
+    /// the condition as written, so the switch is on the value it tests: in
+    /// a conditional, before `&&`, and where the name outlives an `if`.
+    #[test]
+    fn a_java_binding_is_switched_at_the_value_it_tests() {
+        let source = "class A {\n  static Class<?> f(Object o) { return o instanceof Class<?> c ? c : A.class; }\n  static int g(Object o) {\n    if (at(o, 1 + 2) instanceof String s && s.isEmpty()) { return 1; }\n    if (!(o instanceof R(int x, var y))) { return 2; }\n    return x;\n  }\n}\n";
+        let (out, _) = switched(source, JvmLanguage::Java);
+        for expected in [
+            format!("{RUNTIME}.n(3, 1, o, Class.class) instanceof Class<?> c ? c : A.class"),
+            format!(
+                "{RUNTIME}.n(3, 2, at(o, 1 + 2), String.class) instanceof String s && {RUNTIME}.n(3, 3, s.isEmpty())"
+            ),
+            format!("if (!({RUNTIME}.n(3, 5, o, R.class) instanceof R(int x, var y))) {{"),
+        ] {
+            assert!(out.source.contains(&expected), "{expected}\n{}", out.source);
+        }
+        assert!(crate::jvm_instrumenter::parse(&out.source, JvmLanguage::Java).is_ok());
+    }
+
     #[test]
     fn java_statement_forms_are_statement_expressions() {
         let source = "class A {\n  int c;\n  void f(int i) {\n    for (; i < 3; i++) { c++; log(); }\n  }\n  void log() {}\n}\n";
@@ -520,14 +605,14 @@ mod tests {
         let source = "fun f(s: String?, a: Int): Int {\n    if (s != null) return s.length + a\n    return -a\n}\n";
         let (out, _) = switched(source, JvmLanguage::Kotlin);
         assert!(
-            out.source.contains(&format!("{KOTLIN_NEGATE}(3, ")),
+            out.source.contains(&format!("{NEGATE}(3, ")),
             "{}",
             out.source
         );
         assert!(out.source.contains(".let { supercovL3_"), "{}", out.source);
         assert!(out.source.contains("else -supercovV3_"), "{}", out.source);
         assert!(
-            out.source.contains(&format!("{RUNTIME}.rZ(3, ")),
+            out.source.contains(&format!("{RUNTIME}.rZI(3, ")),
             "{}",
             out.source
         );
@@ -539,7 +624,7 @@ mod tests {
         let (out, _) = switched(source, JvmLanguage::Kotlin);
         assert!(
             out.source
-                .contains(&format!("return {RUNTIME}.rZ(3, 0, s[i])")),
+                .contains(&format!("return {RUNTIME}.rZC(3, 0, s[i])")),
             "{}",
             out.source
         );
@@ -662,7 +747,7 @@ mod tests {
             Form::Compound {
                 from: "*=",
                 to: "/=",
-                statement: true,
+                stands: Stands::AsStatement,
             },
         );
         assert_eq!(
@@ -702,7 +787,14 @@ mod tests {
     /// a name with no operator writes none.
     #[test]
     fn kotlin_operators_follow_pits_replacements() {
-        let mutant = crafted((0, 1), vec![], Form::Negate);
+        let mutant = crafted(
+            (0, 1),
+            vec![],
+            Form::Negate {
+                bound: None,
+                known: None,
+            },
+        );
         for (helper, from, to) in [
             ("lt", "<", "<="),
             ("le", "<=", "<"),
@@ -741,7 +833,7 @@ mod tests {
             (ReturnValue::BoxedTrue, "rBT(3, 0, v)", "<T>rBT(3, 0, v)"),
             (ReturnValue::BoxedFalse, "rBF(3, 0, v)", "<T>rBF(3, 0, v)"),
             (ReturnValue::Null, "rN(3, 0, v)", "<T>rN(3, 0, v)"),
-            (ReturnValue::Zero(Prim::Int), "rZ(3, 0, v)", "rZ(3, 0, v)"),
+            (ReturnValue::Zero(Prim::Int), "rZ(3, 0, v)", "rZI(3, 0, v)"),
             (ReturnValue::EmptyString, "rS(3, 0, v)", "rS(3, 0, v)"),
             (
                 ReturnValue::EmptyList,
@@ -804,6 +896,171 @@ mod tests {
         );
     }
 
+    /// Code after a switch is as far after it as written, and before the
+    /// first where it was; a line and column lead to an offset and back.
+    #[test]
+    fn code_of_a_copy_is_found_in_the_file_as_written() {
+        let source =
+            "fun f(a: Int, b: Int): Int {\n    val é = a + b; g(a - b); h()\n    return a * b\n}\n";
+        let (out, mutants) = switched(source, JvmLanguage::Kotlin);
+        assert!(out.source.len() > source.len());
+        for word in ["fun f", "val é", "; g(", "; h()", "return", "}\n"] {
+            let copy = out.source.find(word).unwrap();
+            let written = source.find(word).unwrap();
+            assert_eq!(written_offset(&out, &mutants, copy), written, "{word}");
+            for (text, at) in [(&out.source[..], copy), (source, written)] {
+                let (line, column) = position_of(text, at);
+                assert_eq!(offset_of(text, line, column), Some(at), "{word}");
+            }
+        }
+        assert_eq!(position_of(source, 0), (1, 1));
+        assert_eq!(position_of(source, source.find("; g(").unwrap()), (2, 18));
+        assert_eq!(offset_of(source, 9, 1), None);
+    }
+
+    /// The switches beside an error are those of the innermost code around it
+    /// that holds one: a call's own, then its statement's, then its
+    /// function's, then the file's.
+    #[test]
+    fn the_switches_beside_an_error_are_of_the_innermost_code_with_one() {
+        let source = "class C {\n    int f(int a) {\n        int t = g(a + 1);\n        return h(t) - 2;\n    }\n    int k(int a) { return a * 3; }\n}\n";
+        let (out, mutants) = switched(source, JvmLanguage::Java);
+        let beside = |out: &Switched, word: &str| {
+            let at = source.find(word).unwrap();
+            switches_beside(out, source, JvmLanguage::Java, &mutants, Some(at))
+                .into_iter()
+                .map(|index| mutants[index].original.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(beside(&out, "g(a"), ["a + 1"]);
+        assert_eq!(beside(&out, "t = g"), ["a + 1"]);
+        assert_eq!(beside(&out, "h(t)"), ["h(t) - 2", "h(t) - 2"]);
+        assert_eq!(beside(&out, "f(int"), ["a + 1", "h(t) - 2", "h(t) - 2"]);
+        // Without the switch the call was given, the next code around it.
+        let but = |left_out: &[&str]| {
+            let kept = (0..mutants.len())
+                .filter(|index| !left_out.contains(&mutants[*index].original.as_str()))
+                .collect::<Vec<_>>();
+            switch_source(source, JvmLanguage::Java, 3, &mutants, &kept)
+        };
+        assert_eq!(beside(&but(&["a + 1"]), "g(a"), ["h(t) - 2", "h(t) - 2"]);
+        assert_eq!(
+            beside(&but(&["a + 1", "h(t) - 2"]), "g(a"),
+            ["a * 3", "a * 3"]
+        );
+        let none = but(&["a + 1", "h(t) - 2", "a * 3"]);
+        assert_eq!(beside(&none, "g(a"), [""; 0]);
+        let every =
+            |out: &Switched| switches_beside(out, source, JvmLanguage::Java, &mutants, None).len();
+        assert_eq!((every(&out), every(&none)), (mutants.len(), 0));
+    }
+
+    /// A choice between an assignment and its mutant is written for where it
+    /// stands: a value as it is, a statement and a lambda's body as a call,
+    /// as Java has no other expression that is a statement.
+    #[test]
+    fn a_java_choice_is_written_for_where_it_stands() {
+        let s = RUNTIME;
+        let on = format!("{s}.on(3, 0)");
+        for (stands, call) in [
+            (Stands::AsValue, String::new()),
+            (Stands::AsStatement, format!("{s}.v")),
+            (Stands::AsLambda, format!("{s}.body")),
+        ] {
+            let compound = Form::Compound {
+                from: "*=",
+                to: "/=",
+                stands,
+            };
+            assert_eq!(
+                one(
+                    "c *= 2",
+                    JvmLanguage::Java,
+                    crafted((0, 6), vec![(0, 1), (5, 6)], compound)
+                ),
+                format!("{call}({on} ? (c /= 2) : (c *= 2))")
+            );
+            for (prefix, source, hole, choice) in [
+                (true, "++n", (2, 3), "--n : ++n"),
+                (false, "n++", (0, 1), "n-- : n++"),
+            ] {
+                let step = Form::Step {
+                    from: "++",
+                    to: "--",
+                    prefix,
+                    stands,
+                };
+                assert_eq!(
+                    one(source, JvmLanguage::Java, crafted((0, 3), vec![hole], step)),
+                    format!("{call}({on} ? {choice})")
+                );
+            }
+        }
+        // Kotlin's `if` is a statement, and in parentheses a value.
+        for (stands, text) in [
+            (Stands::AsStatement, format!("if ({on}) n-- else n++")),
+            (Stands::AsValue, format!("(if ({on}) n-- else n++)")),
+        ] {
+            let step = Form::Step {
+                from: "++",
+                to: "--",
+                prefix: false,
+                stands,
+            };
+            assert_eq!(
+                one(
+                    "n++",
+                    JvmLanguage::Kotlin,
+                    crafted((0, 3), vec![(0, 1)], step)
+                ),
+                text
+            );
+        }
+    }
+
+    /// A switch in place of what touches the keyword before it is parted from
+    /// it, a value Java narrows only where it is returned is cast for its
+    /// helper, and a Kotlin negation says what it leaves not null.
+    #[test]
+    fn a_switch_compiles_where_its_code_did() {
+        let s = RUNTIME;
+        let returned = |cast: Option<&str>| {
+            crafted(
+                (6, 9),
+                vec![(6, 9)],
+                Form::Return {
+                    value: ReturnValue::Null,
+                    witness: Some("Byte".into()),
+                    cast: cast.map(str::to_owned),
+                },
+            )
+        };
+        assert_eq!(
+            one("return(5)", JvmLanguage::Java, returned(None)),
+            format!("return {s}.<Byte>rN(3, 0, (5))")
+        );
+        assert_eq!(
+            one("return(5)", JvmLanguage::Java, returned(Some("(byte)"))),
+            format!("return {s}.<Byte>rN(3, 0, (byte) ((5)))")
+        );
+        let negated = |known: Option<NotNull>| {
+            crafted((0, 6), vec![(0, 6)], Form::Negate { bound: None, known })
+        };
+        assert_eq!(
+            one("x == 1", JvmLanguage::Kotlin, negated(None)),
+            format!("{NEGATE}(3, 0, x == 1)")
+        );
+        let known = NotNull {
+            path: "x".into(),
+            when: true,
+            cast: false,
+        };
+        assert_eq!(
+            one("x == 1", JvmLanguage::Kotlin, negated(Some(known))),
+            format!("{NEGATE}(3, 0, x, \"\", x == 1)")
+        );
+    }
+
     /// Kotlin calls the same helpers with the type argument after the
     /// name; values with no type argument ignore the declared type.
     #[test]
@@ -815,7 +1072,7 @@ mod tests {
         );
         assert_eq!(
             kotlin_return(ReturnValue::Zero(Prim::Int), 3, 0, "v", Some("Int")),
-            format!("{s}.rZ(3, 0, v)")
+            format!("{s}.rZI(3, 0, v)")
         );
         assert_eq!(
             kotlin_return(ReturnValue::Null, 3, 0, "v", None),
@@ -827,8 +1084,22 @@ mod tests {
     /// is left out: its text is already inside the first switch.
     #[test]
     fn an_overlapping_site_is_left_out() {
-        let first = crafted((0, 3), vec![(0, 3)], Form::Negate);
-        let second = crafted((2, 5), vec![(2, 5)], Form::Negate);
+        let first = crafted(
+            (0, 3),
+            vec![(0, 3)],
+            Form::Negate {
+                bound: None,
+                known: None,
+            },
+        );
+        let second = crafted(
+            (2, 5),
+            vec![(2, 5)],
+            Form::Negate {
+                bound: None,
+                known: None,
+            },
+        );
         let out = switch_source("abcde", JvmLanguage::Java, 3, &[first, second], &[0, 1]);
         assert_eq!(out.source, format!("{RUNTIME}.n(3, 0, abc)de"));
         assert_eq!(out.regions, vec![(0, (0, out.source.len() - 2))]);
@@ -838,7 +1109,14 @@ mod tests {
     /// written unchanged.
     #[test]
     fn a_site_past_the_end_is_left_out() {
-        let past = crafted((1, 10), vec![(1, 10)], Form::Negate);
+        let past = crafted(
+            (1, 10),
+            vec![(1, 10)],
+            Form::Negate {
+                bound: None,
+                known: None,
+            },
+        );
         let out = switch_source("abc", JvmLanguage::Java, 3, &[past], &[0]);
         assert_eq!(out.source, "abc");
         assert!(out.regions.is_empty());

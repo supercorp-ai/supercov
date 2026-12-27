@@ -51,4 +51,12 @@ Supercov's own, each found in the corpus:
 - an annotated setter after an expression-bodied getter, and annotations whose
   arguments span lines or are followed by line comments;
 - `set(a, b)` as a call, and `get` on a new line never read as infix;
-- two file annotations on one line, and `::ref` starting a line.
+- two file annotations on one line, and `::ref` starting a line;
+- a line that starts with `+` or `-` as a statement of its own, not the rest of
+  the line before it;
+- the body of a loop on the line after it, which read as a statement of its own;
+- `as String?` before a block comment, which took the `?` in;
+- `listOf<String>("a")` as a call, not two comparisons;
+- `!a.b()` as `!(a.b())`, and `!initialized ->` in a `when`, which read as `!in`;
+- `else if condition ->` in a `when`, `a.(b)()`, and a comma after the last type
+  argument or parameter.

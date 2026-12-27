@@ -1654,25 +1654,25 @@ impl Linking<'_> {
         // fault-site: workspace.link-store.directory
         let mut links = links.directory(name.as_os_str())?;
         // fault-site: workspace.link-store.read-dir
-        for package in sorted_entries(&store).map_err(|error| io_error(&store, error))? {
+        let packages = sorted_entries(&store).map_err(|error| io_error(&store, error))?;
+        packages.into_iter().try_for_each(|package| {
             let (target, own_name) = (package.path(), &package.file_name());
             let local = name.join(own_name);
             // What every package finds is links to the others.
             if own_name == "node_modules" {
-                self.shared(&target, &local, &mut links)?;
-                continue;
+                return self.shared(&target, &local, &mut links);
             }
             if self.dependents.hold(&self.modules.join(&local)) {
                 // fault-site: workspace.link-store.free
                 let to = links.free(own_name)?;
                 if linked_directory(&target, &to) {
-                    self.own_in_store(&to.join("node_modules"), &local.join("node_modules"))?;
-                    continue;
+                    return self
+                        .own_in_store(&to.join("node_modules"), &local.join("node_modules"));
                 }
             }
             // fault-site: workspace.link-store.create-link
-            links.link(own_name, &target)?;
-        }
+            links.link(own_name, &target)
+        })?;
         // fault-site: workspace.link-store.done
         links.done()
     }
@@ -2990,6 +2990,7 @@ pub fn console_names(root: &Path, workspace: &Path) -> crate::process_supervisio
     crate::process_supervision::ConsoleNames {
         places: copy_and_project(root, workspace),
         up_to_the_project: up,
+        heard: None,
     }
 }
 
@@ -3987,7 +3988,7 @@ fn clear_around(root: &Path, workspace: &Path) {
 /// `../../../tools/master`, beside the component's own repository rather
 /// than in it, so the repository alone does not hold what the build reads.
 fn ant_anchor(root: &Path) -> Option<(PathBuf, PathBuf)> {
-    if crate::jvm_project::detect_build(root) != crate::jvm_project::JvmBuild::Ant {
+    if crate::jvm_project::detect_build(root, &[]) != crate::jvm_project::JvmBuild::Ant {
         return None;
     }
     let build = crate::ant_build::read_ant_build(root, &std::collections::BTreeMap::new());
@@ -5336,7 +5337,7 @@ mod tests {
             let recovered = crate::fault::during(fault, || recover_cached_workspace(&root, &lock));
             assert!(recovered.is_err(), "{fault} {keep_copy}: {recovered:?}");
             lock.release().unwrap();
-            let _ = crate::lifecycle::sweep_trash(&root);
+            crate::lifecycle::sweep_trash(&root).unwrap();
             fs::remove_dir_all(root).unwrap();
         }
     }
@@ -6856,7 +6857,7 @@ mod tests {
                 "instrumented"
             );
             lock.release().unwrap();
-            let _ = crate::lifecycle::sweep_trash(&root);
+            crate::lifecycle::sweep_trash(&root).unwrap();
             fs::remove_dir_all(root).unwrap();
         }
     }
@@ -8739,7 +8740,7 @@ mod tests {
     #[test]
     fn what_the_last_run_left_around_a_copy_is_corrected() {
         type Change = (&'static str, fn(&Path, &Path));
-        let changes: [Change; 8] = [
+        let changes: [Change; 9] = [
             ("nothing", |_, _| {}),
             ("a package was installed", |tree, _| {
                 file_in(
@@ -8783,6 +8784,23 @@ mod tests {
                     std::os::unix::fs::symlink(text, link).unwrap();
                 }
             }),
+            (
+                "a package that uses it through another was installed",
+                |tree, _| {
+                    let store = "node_modules/.pnpm/seventh@1/node_modules";
+                    file_in(tree, &format!("{store}/seventh/index.js"));
+                    link_in(
+                        tree,
+                        &format!("{store}/third"),
+                        "../../third@2/node_modules/third",
+                    );
+                    link_in(
+                        tree,
+                        "packages/own/node_modules/seventh",
+                        "../../../node_modules/.pnpm/seventh@1/node_modules/seventh",
+                    );
+                },
+            ),
             ("a test wrote in them", |_, around| {
                 for file in [
                     "left.js",
@@ -8803,6 +8821,7 @@ mod tests {
             }),
             ("only a package beside it uses it", |tree, _| {
                 fs::remove_file(tree.join("packages/own/node_modules/third")).unwrap();
+                fs::remove_file(tree.join("packages/own/node_modules/seventh")).unwrap();
             }),
             ("nothing uses it", |tree, _| {
                 fs::remove_file(tree.join("packages/own/node_modules/helper")).unwrap();

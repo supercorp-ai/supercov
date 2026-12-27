@@ -2258,14 +2258,6 @@ fn a_test_command_whose_separator_was_lost_is_measured() {
 /// a directory (`path/`).
 #[test]
 fn supercov_test_reads_the_test_command_from_the_projects_files() {
-    let maven = if cfg!(windows) { "mvnw.cmd" } else { "./mvnw" };
-    let gradle = if cfg!(windows) {
-        "gradlew.bat"
-    } else {
-        "./gradlew"
-    };
-    let maven_test = format!("{maven} test");
-    let gradle_test = format!("{gradle} test");
     // A case: what it is, its files, and the command and reason chosen, or
     // the refusal.
     type Case<'a> = (&'a str, Vec<&'a str>, Result<(&'a str, &'a str), &'a str>);
@@ -2391,7 +2383,7 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
         (
             "Maven's wrapper",
             vec!["pom.xml", "mvnw", "mvnw.cmd"],
-            Ok((maven_test.as_str(), "the Maven wrapper")),
+            Ok(("./mvnw test", "the Maven wrapper")),
         ),
         (
             "Gradle",
@@ -2401,10 +2393,7 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
         (
             "Gradle's wrapper, settings alone",
             vec!["settings.gradle", "gradlew", "gradlew.bat"],
-            Ok((
-                gradle_test.as_str(),
-                "settings.gradle and the Gradle wrapper",
-            )),
+            Ok(("./gradlew test", "settings.gradle and the Gradle wrapper")),
         ),
         (
             "Maven and Gradle",
@@ -2775,6 +2764,53 @@ fn supercov_test_measures_the_command_it_found() {
             .succeeds()
             .contains("npx supercov test")
     );
+}
+
+/// Where a Gradle or Maven project keeps its wrapper, `supercov test` starts
+/// it: the shell script, or on Windows the batch file beside it. The wrapper
+/// here says what it was given and stops, as a build that fails early does.
+#[test]
+fn supercov_test_starts_the_projects_wrapper() {
+    for (build, script, batch) in [
+        ("settings.gradle", "gradlew", "gradlew.bat"),
+        ("pom.xml", "mvnw", "mvnw.cmd"),
+    ] {
+        let project = Project::empty("supercov-test-wrapper");
+        project.write(
+            build,
+            if build == "pom.xml" {
+                "<project></project>\n"
+            } else {
+                ""
+            },
+        );
+        project.write(
+            "src/main/java/w/W.java",
+            "package w;\n\npublic class W {\n    public static int twice(int n) {\n        return n * 2;\n    }\n}\n",
+        );
+        project.write(
+            "src/test/java/w/WTest.java",
+            "package w;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass WTest {\n    @Test\n    void doubles() {\n        assertEquals(4, W.twice(2));\n    }\n}\n",
+        );
+        let shell = "#!/bin/sh\necho \"wrapper given: $*\"\nexit 3\n";
+        #[cfg(unix)]
+        project.write_script(script, shell);
+        #[cfg(not(unix))]
+        project.write(script, shell);
+        project.write(
+            batch,
+            "@echo off\r\necho wrapper given: %*\r\nexit /b 3\r\n",
+        );
+        project.git(&["init", "-q"]);
+
+        let ran = project.supercov(&["test", "--", "--offline"]);
+        let output = format!("{}{}", ran.stdout(), ran.stderr());
+        contains_all(
+            &output,
+            &["wrapper given: test --offline", "the command exited 3"],
+        );
+        assert_ne!(ran.code(), 0, "{output}");
+    }
 }
 
 /// With no run and no command given, `supercov mutants` measures what
@@ -5472,6 +5508,22 @@ fn the_harness_commands_refuse_input_they_cannot_read() {
             "{request}"
         );
     }
+    // Minimizing reads the run's evidence itself.
+    std::fs::write(&input, query(&run, "minimize", None)).unwrap();
+    let unread = project.supercov_with(
+        &["__query-stored-run"],
+        &[
+            ("SUPERCOV_INTERNAL_INPUT_FILE", input_path),
+            (
+                "SUPERCOV_TEST_FAULT",
+                "fs.read_from#evidence-archive.read.read-from",
+            ),
+        ],
+    );
+    assert!(
+        unread.exits(2).contains("invalid coverage archive"),
+        "a run's evidence that cannot be read"
+    );
     // Each of the two indexes a stored diff opens, refused: the older run's,
     // then the newer's. Before each, the inventory opens one and reads past
     // it, so they are the second and fourth opens.
@@ -9598,15 +9650,32 @@ fn server_logs(project: &Project, run: &str) -> Vec<(String, serde_json::Value)>
         .collect()
 }
 
-/// How many times each type of probe is in a log's numbers.
+/// The numbers of a log's text, in base 32: a digit up to `B` is a number's
+/// last.
+fn logged_numbers(log: &serde_json::Value) -> Vec<usize> {
+    let text = log["ids"].as_str().unwrap().as_bytes();
+    let numbers = text.split_inclusive(|byte| *byte <= b'B').map(|digits| {
+        digits.iter().rev().fold(0, |number, byte| {
+            let first = if *byte <= b'B' { b'#' } else { b']' };
+            32 * number + usize::from(byte - first)
+        })
+    });
+    numbers.collect()
+}
+
+/// How many times each type of probe is in a log.
 fn logged_types(log: &serde_json::Value) -> std::collections::BTreeMap<String, usize> {
     let mut types = std::collections::BTreeMap::new();
-    for id in log["ids"].as_array().unwrap() {
-        let id = id.as_u64().unwrap() as usize;
-        let own = &log["probes"][id / 4]["type"];
-        let named = ["hit", "logical", "decision"].get(id % 4).copied();
+    let mut numbers = logged_numbers(log).into_iter();
+    while let Some(number) = numbers.next() {
+        let own = &log["probes"][number / 4]["type"];
+        let named = ["hit", "logical", "decision"].get(number % 4).copied();
         let kind = named.unwrap_or_else(|| own.as_str().unwrap());
         *types.entry(kind.to_owned()).or_default() += 1;
+        // Which vector of the decision it is.
+        if kind == "decision" && number % 4 == 2 {
+            numbers.next();
+        }
     }
     types
 }
@@ -9743,7 +9812,7 @@ test('adds', () => {
     let [(_, log)] = &logs[..] else {
         panic!("one test's log, not {}", logs.len());
     };
-    let events = log["ids"].as_array().unwrap().len();
+    let events = logged_types(log).values().sum::<usize>();
     assert!(events > 262_144, "{events}");
     // Publication uses the already parsed records. Make the CLI read the
     // archive itself, including both repeated probes and the single final
@@ -29621,7 +29690,7 @@ import path from "node:path";
 test("writes a worker record", () => {
   const directory = path.join(process.env.SUPERCOV_SERVER_EVIDENCE_ROOT, process.env.SUPERCOV_RUN_ID);
   fs.mkdirSync(directory, { recursive: true });
-  const log = { modules: [], probes: [], contexts: [], marks: [], ids: [] };
+  const log = { modules: "", probes: [], contexts: [], marks: [], ids: "" };
   const record = { test: "empty worker", testId: "vitest:empty", status: "passed", runtime: [{ log }] };
   fs.writeFileSync(path.join(directory, "empty.mcdc.jsonl"), JSON.stringify(record) + "\n");
 });

@@ -194,40 +194,7 @@ function appendTo(journal, lines) {
         journal.size += Buffer.byteLength(lines);
 }
 function appendEvidenceRecord(directory, prefix, payload) {
-    const journal = journalOf(directory, prefix);
-    // What a test with hundreds of thousands of assertions reached can exceed
-    // V8's longest string. It is one line of the journal still, which ends
-    // once the last of it is written.
-    const piece = 16384;
-    const log = payload.server?.log ?? payload.runtime?.[0]?.log;
-    if (log?.ids.length >= piece) {
-        const { ids } = log;
-        // A text that says the same has its quotes escaped.
-        const numbers = '"ids":[]';
-        log.ids = [];
-        const [before, after] = JSON.stringify(payload).split(numbers);
-        log.ids = ids;
-        makeDirectory(directory);
-        const descriptor = openSync(journal.path, "a", FILE_MODE);
-        const write = text => {
-            writeFileSync(descriptor, text);
-            journal.size += Buffer.byteLength(text);
-        };
-        try {
-            write(before + numbers.slice(0, -1));
-            for (let at = 0; at < ids.length; at += piece)
-                write((at ? "," : "") + ids.slice(at, at + piece).join(","));
-            write(`]${after}\n`);
-            fsyncSync(descriptor);
-        }
-        finally {
-            closeSync(descriptor);
-        }
-        openToAll(journal.path);
-        fsyncDirectory(directory);
-        return;
-    }
-    appendTo(journal, `${JSON.stringify(payload)}\n`);
+    appendTo(journalOf(directory, prefix), `${JSON.stringify(payload)}\n`);
 }
 /** The same for the small records of tests known to be over at one time. */
 function appendEvidenceRecords(directory, prefix, payloads) {

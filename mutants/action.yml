@@ -1,5 +1,5 @@
 name: Supercov Mutants
-description: 'Mutation-test the lines a pull request changed and comment with the mutants no test catches. JS, TS, Rust, Java, Kotlin, Python.'
+description: 'Mutation-test the lines a pull request changed and comment with the mutants no test catches, in every language Supercov measures.'
 author: Supercorp
 branding:
   icon: shield

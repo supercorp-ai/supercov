@@ -428,8 +428,12 @@ impl Judge<'_> {
                 if set.any(|(name, value)| name == TUNABLES && value == Some(FILLS.as_ref())) {
                     command.env_remove(TUNABLES);
                 }
-                limits.processor *= times;
                 limits.wall *= times;
+                // What has no mutant does not loop, however busy it is.
+                limits.processor = match on {
+                    Some(_) => limits.processor * times,
+                    None => limits.wall,
+                };
             }
             if runnable.command && runnable.spent.get().is_none() {
                 // What a script takes that nobody timed.
@@ -507,12 +511,12 @@ impl Judge<'_> {
         #[cfg(unix)]
         std::os::unix::process::CommandExt::arg0(&mut command, &arguments[0]);
         command.env_clear();
-        for (name, value) in given {
+        given.for_each(|(name, value)| {
             match value.to_str().filter(|_| runnable.script) {
                 Some(value) => command.env(name, placed(value)),
                 None => command.env(name, value),
             };
-        }
+        });
         for argument in &arguments[1..] {
             command.arg(placed(argument));
         }
@@ -523,8 +527,12 @@ impl Judge<'_> {
             };
         }
         // What memory a program is given holds, as `FILLED` has it for variables.
-        let tunes = |word: &String| word.starts_with(TUNABLES);
-        if cfg!(target_os = "linux") && !program.environment.iter().any(tunes) {
+        #[cfg(target_os = "linux")]
+        if !program
+            .environment
+            .iter()
+            .any(|word| word.starts_with(TUNABLES))
+        {
             command.env(TUNABLES, FILLS);
         }
         if let Some((name, value)) = setting {
@@ -581,27 +589,26 @@ impl Judge<'_> {
             .into_iter()
             .filter(|next| *next >= way);
         let part = chosen.iter().map(|chosen| (Some(chosen.clone()), way));
-        for (chosen, way) in part.chain(ways.map(|way| (None, way))) {
-            let mut ran = self.execute(at, &chosen, way, on);
-            if self.results.stopped() {
-                break;
-            }
-            let shown = if ran.ended == Ended::Passed {
-                ran.complete(&chosen)
-            } else {
-                let control = self.control(at, &chosen, way);
-                // A machine where the tests take this long may have ended
-                // what only was slow.
-                if ran.ended == Ended::TimedOut && control.slow && control.why.is_none() {
-                    ran = self.once(at, &chosen, way, on, LONGEST_YET);
+        let tries = part.chain(ways.map(|way| (None, way)));
+        let shown = tries
+            .take_while(|_| !self.results.stopped())
+            .find_map(|(chosen, way)| {
+                let mut ran = self.execute(at, &chosen, way, on);
+                if ran.ended != Ended::Passed {
+                    let control = self.control(at, &chosen, way);
+                    // A machine where the tests take this long may have ended
+                    // what only was slow.
+                    if ran.ended == Ended::TimedOut && control.slow && control.why.is_none() {
+                        ran = self.once(at, &chosen, way, on, LONGEST_YET);
+                    }
+                    why = control.why;
                 }
-                why = control.why;
-                why.is_none() && ran.complete(&chosen)
-            };
-            if shown {
-                self.programs[at].way.fetch_max(way, Ordering::Relaxed);
-                return Ok((ran, way));
-            }
+                let sound = why.is_none() || ran.ended == Ended::Passed;
+                (sound && ran.complete(&chosen)).then_some((ran, way))
+            });
+        if let Some((ran, way)) = shown.filter(|_| !self.results.stopped()) {
+            self.programs[at].way.fetch_max(way, Ordering::Relaxed);
+            return Ok((ran, way));
         }
         // The next mutant need not find out again.
         self.programs[at].way.fetch_max(ALONE, Ordering::Relaxed);
@@ -717,10 +724,16 @@ pub(crate) fn judge(
         runs: AtomicUsize::new(0),
     };
     let mut tests = HashMap::<&str, Vec<(usize, usize)>>::new();
-    for (at, runnable) in judge.programs.iter().enumerate() {
-        for (case, known) in runnable.program.cases.iter().enumerate() {
-            tests.entry(&known.id).or_default().push((at, case));
-        }
+    let cases = judge
+        .programs
+        .iter()
+        .enumerate()
+        .flat_map(|(at, runnable)| {
+            let cases = runnable.program.cases.iter().enumerate();
+            cases.map(move |(case, known)| (known.id.as_str(), (at, case)))
+        });
+    for (id, place) in cases {
+        tests.entry(id).or_default().push(place);
     }
     let over = std::sync::atomic::AtomicBool::new(false);
     let workers = crate::go_strong::workers();
@@ -730,13 +743,13 @@ pub(crate) fn judge(
         std::thread::scope(|scope| {
             let worker = |_| {
                 crate::threads::spawn_scoped(scope, || {
-                    while let Some(at) = these.get(next.fetch_add(1, Ordering::Relaxed))
-                        && !results.stopped()
-                    {
+                    let mine = || these.get(next.fetch_add(1, Ordering::Relaxed));
+                    let mine = std::iter::from_fn(mine).take_while(|_| !results.stopped());
+                    mine.for_each(|at| {
                         let done = judge.verdict(&work[*at], &tests);
                         results.record(&work[*at].mutant.id, &done.verdict);
                         settled.lock().expect("the verdicts").push((*at, done.by));
-                    }
+                    });
                 })
             };
             drop(
@@ -815,6 +828,20 @@ mod tests {
             assert_eq!(all[0].whole, None);
             assert_eq!(all[1].program.arguments, ["t", "--other"]);
         }
+        let twice = ["one", "two"].map(|name| program(0, &["t"], &[(name, 5)]));
+        assert_eq!(
+            runnables(&twice)[0].whole.as_deref(),
+            Some(&["t".to_owned()][..])
+        );
+        assert!(runnables(&[]).is_empty());
+        for (words, takes) in [
+            (&["t", "-r", "xml"][..], true),
+            (&["t", "-x=1", "a"], false),
+            (&["t", "a"], false),
+        ] {
+            let words = words.iter().map(|word| (*word).to_owned());
+            assert_eq!(takes_names(CATCH2, &words.collect::<Vec<_>>()), takes);
+        }
         let boost = ["t", "--run_test", "A", "-l", "all", "--", "-t", "x"];
         let boost = only(program(BOOST, &boost, &[("A/one", 1)]));
         assert_eq!(boost.program.arguments, ["t", "-l", "all", "--", "-t", "x"]);
@@ -867,6 +894,17 @@ mod tests {
         // All the tests there are is the program as the command ran it.
         let few = only(program(GOOGLETEST, &["t"], &[("a", 1), ("b", 1)]));
         assert_eq!(few.runs(vec![0, 1])[0].1, None);
+        // One that alone takes longer than the first run is to take.
+        assert_eq!(runnable.runs(vec![0]).len(), 1);
+        assert_eq!(runnable.runs(vec![])[0].1, Some(vec![]));
+        // Those of several processes are told by name, all of them too.
+        let programs = ["one", "two"].map(|name| {
+            let filter = format!("--gtest_filter={name}");
+            program(GOOGLETEST, &["t", &filter], &[(name, 1)])
+        });
+        let both = &runnables(&programs)[0];
+        assert_eq!(both.runs(vec![0, 1])[0].1, Some(vec![0, 1]));
+        assert_eq!(both.arguments(&None).1.unwrap().1, "one:two");
         let whole = only(program(0, &["t"], &[("t", 1)]));
         assert_eq!(whole.runs(vec![0]).len(), 1);
     }
@@ -874,6 +912,7 @@ mod tests {
     #[test]
     fn a_name_is_itself_to_ctest() {
         assert_eq!(regex_escaped("a.b[1]+(c|d)"), r"a\.b\[1\]\+\(c\|d\)");
+        assert_eq!((regex_escaped(""), escaped("")), Default::default());
     }
 
     #[test]
@@ -888,5 +927,133 @@ mod tests {
         assert!(!ran(Ended::Passed, 1).complete(&Some(vec![3, 4])));
         assert!(ran(Ended::Passed, 0).complete(&None));
         assert!(ran(Ended::Failed(String::new()), 1).complete(&Some(vec![3, 4])));
+    }
+
+    /// Judges one mutant with each of `programs`, which are scripts that a
+    /// framework's tests are said to be in, and says what was recorded.
+    #[cfg(unix)]
+    fn judged(name: &str, programs: &[(&str, &[&str])], stopped: bool) -> Vec<String> {
+        let root = std::env::temp_dir();
+        let root = root.join(format!("supercov-cpp-judge-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/b/c/w")).unwrap();
+        let results = root.join("results.jsonl");
+        if stopped {
+            std::fs::write(root.join(crate::strong_driver::STOPPED_AT), "").unwrap();
+        }
+        let pass = StrongPass {
+            root: root.clone(),
+            command: vec!["make".into()],
+            run_id: "run-1".into(),
+            watchdog_program: None,
+            strong: crate::strong_driver::StrongRun {
+                plan: root.join("plan"),
+                results: results.clone(),
+            },
+        };
+        let began = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let programs = programs
+            .iter()
+            .enumerate()
+            .map(|(at, (script, environment))| Program {
+                directory: root.join("a/b/c/w"),
+                began: u64::try_from(began.as_nanos()).unwrap(),
+                environment: environment.iter().map(|word| (*word).to_owned()).collect(),
+                ..program(
+                    GOOGLETEST,
+                    &["sh", "-c", script, "sh"],
+                    &[(&at.to_string(), 1)],
+                )
+            });
+        let mut programs = programs.collect::<Vec<_>>();
+        // What nothing is known of but its test.
+        programs.push(Program {
+            cases: Vec::new(),
+            ..Program::default()
+        });
+        let mutants = (0..programs.len()).map(|at| {
+            let mutant = serde_json::json!({"id": format!("a.c:{at}"), "file": "a.c", "index": at});
+            serde_json::from_value(mutant).unwrap()
+        });
+        let mutants = mutants.collect::<Vec<crate::cpp_strong::PlanMutant>>();
+        let tests = (0..programs.len())
+            .map(|at| format!("suite::{at}"))
+            .collect::<Vec<_>>();
+        let work = mutants.iter().zip(&tests).map(|(mutant, test)| Work {
+            mutant,
+            number: 7,
+            tests: vec![test],
+        });
+        let file = std::fs::File::create(&results).unwrap();
+        let to = Results::to(file, &results);
+        let state = State(root.join("state"));
+        judge(
+            &pass,
+            &root,
+            &state,
+            &programs,
+            &work.collect::<Vec<_>>(),
+            &to,
+        )
+        .unwrap();
+        let said = std::fs::read_to_string(&results).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let mut said = said
+            .lines()
+            .map(|line| {
+                let line = serde_json::from_str::<serde_json::Value>(line).unwrap();
+                let reason = line["reason"].as_str().unwrap_or_default();
+                let reason = reason.rsplit_once('(').map_or(reason, |(_, why)| why);
+                format!(
+                    "{} {} {reason}",
+                    line["id"].as_str().unwrap(),
+                    line["status"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>();
+        said.sort();
+        said.dedup();
+        said
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mutant_went_as_the_programs_of_its_tests_do() {
+        // Says that so many tests began.
+        let began = r"printf '\001\000\000\000\000a\n0\000' > $SUPERCOV_CPP_TEST; ";
+        let busy = "[ -z \"$SUPERCOV_CPP_MUTANT\" ] || while :; do :; done";
+        let killed = format!("{began} [ -z \"$SUPERCOV_CPP_MUTANT$GONE\" ]");
+        let timed_out = format!("{began} {busy}");
+        let all = judged(
+            "verdicts",
+            &[
+                (&killed, &["GONE"]),
+                (began, &[]),
+                (&timed_out, &["GLIBC_TUNABLES=none"]),
+                (&timed_out, &[]),
+                ("exit 3", &[]),
+            ],
+            false,
+        );
+        assert_eq!(
+            all,
+            [
+                "a.c:0 killed ",
+                "a.c:1 survived ",
+                "a.c:2 timeout ",
+                "a.c:3 timeout ",
+                "a.c:4 error exit status: 3)",
+                "a.c:5 error nothing says how its tests are run",
+            ]
+        );
+        assert_eq!(
+            judged("stopped", &[(began, &[])], true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            judged("nothing", &[], false),
+            ["a.c:0 error nothing says how its tests are run"]
+        );
     }
 }

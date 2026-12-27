@@ -699,9 +699,9 @@ fn request_times(raw: &RawTestResult) -> RequestTimes<'_> {
             .events
             .iter()
             .filter(|event| event.event_type == "hit")
-            .map(|event| &event.id);
+            .map(|event| event.id.as_str());
         for id in snapshot.hits.iter().chain(events) {
-            if let Some(seen) = times.get_mut(id.as_str()) {
+            if let Some(seen) = times.get_mut(id) {
                 *seen = None;
             }
         }

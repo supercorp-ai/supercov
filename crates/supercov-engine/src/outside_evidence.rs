@@ -636,7 +636,7 @@ pub fn import_line_evidence(request: &ImportRequest<'_>) -> Result<ImportOutcome
                 phases: vec![],
                 runtime: vec![RuntimeSnapshot {
                     decisions: vec![],
-                    hits,
+                    hits: hits.into(),
                     events: vec![],
                     logicals: vec![],
                     ..Default::default()

@@ -47,8 +47,9 @@ pub(crate) fn compiled(state: &State) -> Vec<Compiled> {
     let entries = fs::read_dir(state.marks()).into_iter().flatten().flatten();
     let paths = entries.map(|entry| entry.path()).collect::<Vec<_>>();
     let read = crate::threads::parallel_map(&paths, |path| {
-        let compiled = serde_json::from_slice::<Compiled>(&fs::read(path).ok()?).ok()?;
-        compiled.object.exists().then_some(compiled)
+        let text = fs::read(path).unwrap_or_default();
+        let compiled = serde_json::from_slice::<Compiled>(&text).ok();
+        compiled.filter(|compiled| compiled.object.exists())
     });
     read.into_iter().flatten().collect()
 }
@@ -372,4 +373,214 @@ pub(crate) fn measure(
     };
     out.manifest.scope = Some(serde_json::to_value(scope).expect("plain data serializes"));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpp_macros::Macros;
+    use crate::cpp_project::CppFiles;
+
+    const SOURCE: &str = "int a(int b) {
+    if (b && b > 1) { b = 1; } else { b = 2; }
+#ifdef X
+    b = 3;
+#ifdef Y
+    if (b && b < 9) b = 4;
+#endif
+#endif
+    return b;
+}
+";
+
+    fn planned(source: &str) -> CppFile {
+        crate::cpp_instrumenter::instrument(
+            "a.c",
+            source.as_bytes(),
+            false,
+            &Macros::default(),
+            false,
+        )
+    }
+
+    /// `a.c` of `file` with its numbers from 10, where the objects have
+    /// `marks` of it, `refused` was, and `ran` did.
+    fn said(
+        file: CppFile,
+        marks: &[u32],
+        plain: bool,
+        refused: &[u32],
+        ran: &[u32],
+        roots: Option<&ExplicitSourceRoots>,
+    ) -> String {
+        let of = |digest: &str, numbers: &[u32]| Compiled {
+            files: BTreeMap::from([("a.c".to_owned(), (digest.to_owned(), numbers.to_vec()))]),
+            plain: if plain {
+                vec!["a.c".into()]
+            } else {
+                Vec::new()
+            },
+            ..serde_json::from_value(json!({"object": "", "source": "", "files": {}, "plain": []}))
+                .unwrap()
+        };
+        // What was compiled of another text says nothing.
+        let compiled = [
+            of("now", marks),
+            of("before", &(0..200).collect::<Vec<_>>()),
+        ];
+        let mut project = PreparedCppProject {
+            files: CppFiles {
+                excluded: vec![("t.c".into(), "test file")],
+                ..CppFiles::default()
+            },
+            planned: vec![("a.c".into(), 10, file)],
+            digests: BTreeMap::from([("a.c".to_owned(), "now".to_owned())]),
+            rewritten: Vec::new(),
+        };
+        let refused = ("now".to_owned(), refused.iter().copied().collect());
+        let dropped = Dropped::from([("a.c".to_owned(), refused)]);
+        let ran = ran.iter().map(|number| number + 10).collect();
+        let measured = measure(&mut project, &compiled, &dropped, &ran, roots).unwrap();
+        let manifest = measured.manifest;
+        let kinds = manifest.limitations.iter();
+        let kinds = kinds.map(|limitation| {
+            let has = |name: &'static str| {
+                if limitation.get(name).is_some() {
+                    name
+                } else {
+                    ""
+                }
+            };
+            let kind = limitation["kind"].as_str().unwrap();
+            format!(" {kind} {}{}", has("blocking"), has("wholeFile"))
+        });
+        let scope = manifest.scope.as_ref().unwrap()["entries"]
+            .as_array()
+            .unwrap();
+        let scope = scope
+            .iter()
+            .map(|entry| format!(" {}:{}", entry["file"], entry["status"]));
+        format!(
+            "{} points {} decisions {} branches {} ways {} unmeasured;{};{}",
+            manifest.points.len(),
+            manifest.decisions.len(),
+            manifest.branches.len(),
+            measured.ways.len(),
+            manifest.unmeasured.len(),
+            kinds.collect::<String>(),
+            scope.collect::<String>()
+        )
+        .replace('"', "")
+    }
+
+    #[test]
+    fn a_part_of_a_file_is_measured_where_it_was_compiled() {
+        let file = planned(SOURCE);
+        assert_eq!(file.regions.len(), 3);
+        let marks = file
+            .regions
+            .iter()
+            .map(|region| region.number)
+            .collect::<Vec<_>>();
+        let of = |marks: &[u32], refused: &[u32], ran: &[u32]| {
+            said(planned(SOURCE), marks, false, refused, ran, None)
+        };
+        let first = |region: usize| {
+            let mut points = file.points.iter().filter(|point| point.region == region);
+            points.next_back().unwrap().numbers[0]
+        };
+        assert_eq!(
+            of(&marks, &[], &[]),
+            "8 points 2 decisions 2 branches 6 ways 0 unmeasured;; a.c:included t.c:excluded"
+        );
+        assert_eq!(
+            of(&marks[..2], &[], &[]),
+            "6 points 1 decisions 1 branches 3 ways 0 unmeasured;; a.c:included t.c:excluded"
+        );
+        assert_eq!(
+            of(&marks[..1], &[], &[]),
+            "5 points 1 decisions 1 branches 3 ways 0 unmeasured;; a.c:included t.c:excluded"
+        );
+        assert_eq!(
+            of(&[], &[], &[]),
+            "0 points 0 decisions 0 branches 0 ways 0 unmeasured;; a.c:excluded t.c:excluded"
+        );
+        assert_eq!(
+            of(&[], &[], &[first(2)]),
+            "8 points 2 decisions 2 branches 6 ways 0 unmeasured;; a.c:included t.c:excluded"
+        );
+        assert_eq!(
+            of(&marks[..1], &[marks[1]], &[]),
+            "6 points 1 decisions 1 branches 3 ways 1 unmeasured; probe-refused ; a.c:included t.c:excluded"
+        );
+        let decision = file.decisions[0].first;
+        assert_eq!(
+            of(&marks, &[decision], &[]),
+            "8 points 2 decisions 2 branches 3 ways 5 unmeasured; probe-refused ; a.c:included t.c:excluded"
+        );
+        assert_eq!(
+            of(&marks, &file.points[1].numbers, &[]),
+            "8 points 2 decisions 2 branches 6 ways 5 unmeasured; probe-refused ; a.c:included t.c:excluded"
+        );
+
+        // An object without probes may have run what no number says.
+        let plain = |ran: &[u32]| said(planned(SOURCE), &[], true, &[], ran, None);
+        assert_eq!(
+            plain(&[]),
+            "8 points 2 decisions 2 branches 0 ways 14 unmeasured; compiled-without-probes wholeFile; a.c:included t.c:excluded"
+        );
+        assert_eq!(
+            plain(&[first(0)]),
+            "5 points 1 decisions 1 branches 0 ways 5 unmeasured; compiled-without-probes ; a.c:included t.c:excluded"
+        );
+        // Nothing says so of a part without a mark.
+        let mut unmarked = planned(SOURCE);
+        unmarked.regions[1].marked = false;
+        unmarked.regions[2].marked = false;
+        assert_eq!(
+            said(unmarked, &marks[..1], false, &[], &[], None),
+            "8 points 2 decisions 2 branches 3 ways 6 unmeasured; not-known-to-be-compiled blocking; a.c:included t.c:excluded"
+        );
+        assert_eq!(
+            said(planned("int a;\n"), &[], false, &[], &[], None),
+            "0 points 0 decisions 0 branches 0 ways 0 unmeasured;; a.c:excluded t.c:excluded"
+        );
+        assert_eq!(
+            said(planned("#define A 1\n"), &[], false, &[], &[], None),
+            "0 points 0 decisions 0 branches 0 ways 0 unmeasured;; a.c:excluded t.c:excluded"
+        );
+    }
+
+    #[test]
+    fn named_roots_are_the_scope() {
+        let root = std::env::temp_dir().join(format!("supercov-cpp-scope-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let root = crate::workspace::canonicalize_simplified(root).unwrap();
+        let named = BTreeMap::from([("SUPERCOV_SOURCE_ROOTS".to_owned(), "src".to_owned())]);
+        let roots = ExplicitSourceRoots::from_environment_in(&root, &root, &named).unwrap();
+        let file = planned(SOURCE);
+        let marks = file
+            .regions
+            .iter()
+            .map(|region| region.number)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            said(file, &marks, false, &[], &[], roots.as_ref()),
+            "8 points 2 decisions 2 branches 6 ways 0 unmeasured;; a.c:included"
+        );
+
+        // Marks of what is no more, or of nothing.
+        let state = State(root.clone());
+        assert!(compiled(&state).is_empty());
+        std::fs::create_dir_all(state.marks()).unwrap();
+        let mark = |object: &std::path::Path| {
+            let mark = json!({"object": object, "source": "", "files": {}, "plain": []});
+            serde_json::to_vec(&mark).unwrap()
+        };
+        std::fs::write(state.marks().join("a"), "none").unwrap();
+        std::fs::write(state.marks().join("b"), mark(&root.join("gone.o"))).unwrap();
+        std::fs::write(state.marks().join("c"), mark(&root.join("src"))).unwrap();
+        assert_eq!(compiled(&state).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
