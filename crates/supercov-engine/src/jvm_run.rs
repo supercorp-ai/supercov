@@ -82,6 +82,10 @@ const SERVICES_FILE: &str = "META-INF/services/org.junit.platform.launcher.TestE
 
 const LISTENER_CLASS: &str = "com.supercorp.supercov.SupercovListener";
 
+/// What a test of the platform is called, for the listener and the driver.
+const NAMES_SOURCE: &str =
+    include_str!("../runtime-assets/jvm/com/supercorp/supercov/SupercovNames.java");
+
 /// The strong pass's driver.
 const STRONG_SOURCE: &str =
     include_str!("../runtime-assets/jvm/com/supercorp/supercov/SupercovStrong.java");
@@ -2088,6 +2092,7 @@ fn instrument_workspace(
             )?;
             if frameworks.platform || frameworks.junit4 {
                 write(&test.join("SupercovListener.java"), LISTENER_SOURCE)?;
+                write(&test.join("SupercovNames.java"), NAMES_SOURCE)?;
                 if strong.is_some() {
                     // fault-site: jvm-run.instrument-workspace.strong-driver
                     write(&test.join("SupercovStrong.java"), STRONG_SOURCE)?;
@@ -2637,13 +2642,13 @@ fn instrument_ant(
         &sources.join(PACKAGE_DIRECTORY).join("SupercovConfig.java"),
         &config,
     )?;
-    // fault-site: jvm-run.instrument-ant.write-4
-    write(
-        &listener_sources
-            .join(PACKAGE_DIRECTORY)
-            .join("SupercovListener.java"),
-        LISTENER_SOURCE,
-    )?;
+    for (name, text) in [
+        ("SupercovListener.java", LISTENER_SOURCE),
+        ("SupercovNames.java", NAMES_SOURCE),
+    ] {
+        // fault-site: jvm-run.instrument-ant.write-4
+        write(&listener_sources.join(PACKAGE_DIRECTORY).join(name), text)?;
+    }
     // fault-site: jvm-run.instrument-ant.write-5
     write(
         &listener_sources

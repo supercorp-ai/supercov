@@ -168,6 +168,7 @@ const mappings = [
   ...runtimeFiles("jvm", [
     "com/supercorp/supercov/Supercov.java",
     "com/supercorp/supercov/SupercovListener.java",
+    "com/supercorp/supercov/SupercovNames.java",
     "com/supercorp/supercov/SupercovTestNGListener.java",
     "com/supercorp/supercov/SupercovAntFormatter.java",
     "com/supercorp/supercov/SupercovStrong.java",
