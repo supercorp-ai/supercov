@@ -899,6 +899,23 @@ running exactly those JUnit 4 tests through the lifecycle it listens to — and
 measures them; your own build still runs JUnit 4 as it did. In a Gradle build
 the copy also switches each JUnit 4 module's test tasks to `useJUnitPlatform()`,
 leaving any task the build already put on the platform or on TestNG as it was.
+Tests that use Kotlin's own annotations alone (`kotlin.test`) are JUnit 4 tests
+too, until your build calls `useJUnitPlatform()`, and are measured the same way.
+
+Kotlin 1.4 or newer is needed: the copy holds a little Kotlin of Supercov's own
+that 1.3 does not compile. A JUnit 4 test that names the exact exception
+Mockito throws for wrong arguments may fail in the copy, since Mockito throws
+another one where JUnit's platform is on the classpath.
+
+A Kotlin Multiplatform module is measured in its JVM target: `src/jvmMain` and
+`src/jvmTest` as another module's `main` and `test`. The code its targets share,
+`src/commonMain`, is measured where the command builds it for the JVM alone:
+where that is the only target, with `./gradlew jvmTest`, or with `./gradlew
+test` where Android is not among the targets. Elsewhere the shared code is left
+out of the numbers, since a probe in it would stop the other target's build.
+
+A project that keeps the files of several builds, a `pom.xml` beside a Gradle
+build, is measured with the one your command starts.
 
 Supercov instruments an isolated copy and leaves your build file alone. In the
 copy it adds a test-scoped `junit-platform-launcher`, because the listener is
@@ -928,7 +945,9 @@ Some conditions are read by the compiler as well as evaluated at runtime, and
 those Supercov leaves exactly as written. `x instanceof String s`, a record
 deconstruction pattern, and Kotlin's `x is String` or `x != null` all narrow a
 type for the code beneath them; wrapping such a condition to observe its
-operands would take the narrowing away and the code would stop compiling. An
+operands would take the narrowing away and the code would stop compiling.
+(Kotlin's `x == "a"` and `x?.length == 2` narrow too, and are measured like any
+other: a contract in the copy tells the compiler what it needs to know.) An
 `if` is still measured — which way it went is recorded from inside its arms
 instead — but it carries no condition vectors, so it contributes no MC/DC
 obligation. A loop is a harder case: it has one arm, and no place to record an
