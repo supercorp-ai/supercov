@@ -422,6 +422,22 @@ pub fn copy_path(root: &Path, copy: usize) -> Result<PathBuf, WorkspaceError> {
         .join(copy_layout(root)?))
 }
 
+/// The project's copies that there are.
+pub(crate) fn copies(root: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(workspace_container(root))
+        .into_iter()
+        .flatten();
+    let numbers = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let number = name.strip_prefix("workspace")?.strip_prefix('-');
+        number.map_or(Some(1), |number| number.parse::<usize>().ok())
+    });
+    let numbers = numbers.collect::<BTreeSet<_>>().into_iter();
+    numbers
+        .filter_map(|copy| copy_path(root, copy).ok())
+        .collect()
+}
+
 pub fn isolated_workspace_path(root: &Path, run_id: &str) -> Result<PathBuf, WorkspaceError> {
     if run_id.is_empty()
         || run_id == "."
@@ -1747,28 +1763,23 @@ pub(crate) fn replace_cached_workspace(
     root: &Path,
     lock: &ProjectLock,
 ) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
-    replace_workspace_as_asked(root, lock, &BTreeSet::new(), Asked::default())
+    replace_workspace_as_asked(root, lock, &[], &BTreeSet::new(), Asked::default())
 }
 
-/// [`replace_cached_workspace`] with what a language's copy has otherwise,
-/// and without the project's own files and directories in `left`.
+/// [`replace_cached_workspace`] for a build that goes on from the last one's
+/// files: `reuse_paths` are moved out of the last copy, and `left` is not
+/// copied from the project, by its paths with `/` between the parts.
 pub(crate) fn replace_workspace_as_asked(
     root: &Path,
     lock: &ProjectLock,
+    reuse_paths: &[PathBuf],
     left: &BTreeSet<String>,
     asked: Asked<'_>,
 ) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
-    swap_in_copy(
-        root,
-        lock,
-        &[],
-        left,
-        asked,
-        None,
-        &mut SystemWorkspaceOperations,
-    )
-    .inspect(|copy| let_copy_be_scanned(&copy.workspace))
-    .map(|copy| (copy.workspace, copy.replaced))
+    let mut operations = SystemWorkspaceOperations;
+    swap_in_copy(root, lock, reuse_paths, left, asked, None, &mut operations)
+        .inspect(|copy| let_copy_be_scanned(&copy.workspace))
+        .map(|copy| (copy.workspace, copy.replaced))
 }
 
 /// Gives what a copy holds unchanged from the one it replaced the time it had
@@ -1800,8 +1811,9 @@ pub(crate) fn keep_times(replaced: &Path, workspace: &Path) {
             }
             // The copies of macOS and Windows have the project's times, and
             // an edit made while the last run was building is older there
-            // than what that run built without it.
-            Some(kind) if kind.is_file() => {
+            // than what that run built without it. What a build is to go on
+            // from was moved here, and is no longer there.
+            Some(kind) if kind.is_file() && before.exists() => {
                 let _ = give_time(&now, SystemTime::now());
             }
             _ => {}
@@ -2418,6 +2430,7 @@ pub fn sync_command_outputs(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandOutputs {
     CSharp,
+    Cpp,
     JavaScript,
     Dart,
     Go,
@@ -2686,6 +2699,11 @@ pub fn sync_outputs_of(
                         // module that records coverage.
                         built.insert(relative.clone());
                         built_directories.add(relative);
+                    }
+                }
+                CommandOutputs::Cpp => {
+                    if crate::cpp_build::is_of_the_copy(workspace, relative) {
+                        built.insert(relative.clone());
                     }
                 }
                 CommandOutputs::CSharp => {

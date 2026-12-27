@@ -121,6 +121,18 @@ impl FrontendIntegrityInputs {
         }
     }
 
+    pub fn embedded_cpp() -> Self {
+        Self {
+            language: "cpp".into(),
+            version: "cpp-owned-v1".into(),
+            root: PathBuf::from("."),
+            instrumenter_files: Vec::new(),
+            execution_files: Vec::new(),
+            engine_instrumenter_sha256: env!("SUPERCOV_CPP_FRONTEND_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
+        }
+    }
+
     pub fn embedded_php() -> Self {
         Self {
             language: "php".into(),
@@ -876,6 +888,7 @@ fn not_a_change(root: &Path, line: &str) -> bool {
         .iter()
         .any(|directory| path == *directory || path.ends_with(&format!("/{directory}")))
         || crate::php_project::installed_by_composer(&root.join(path))
+        || root.join(path).join("CMakeCache.txt").is_file()
         || (path.ends_with('/')
             // Git lists no empty directory.
             && fs::read_dir(root.join(path)).is_ok_and(|entries| {

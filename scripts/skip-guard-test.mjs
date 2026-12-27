@@ -1,6 +1,6 @@
 // Every job that claims a language must fail when that language is missing.
 //
-// The Go, JVM, PHP and C# suites skip on a machine without the toolchain, so a
+// The Go, JVM, PHP, C# and C++ suites skip on a machine without the toolchain, so a
 // contributor without one can still run the suite. That is exactly what
 // makes them worthless in CI unless something checks: a job whose toolchain
 // setup quietly failed skips every test in the language and reports success,
@@ -29,6 +29,7 @@ const required = {
   'test:php': ['SUPERCOV_REQUIRE_PHP'],
   'test:csharp': ['SUPERCOV_REQUIRE_DOTNET'],
   'test:dart': ['SUPERCOV_REQUIRE_DART'],
+  'test:cpp': ['SUPERCOV_REQUIRE_CPP'],
 };
 
 // A step is its `- run:` line and everything indented under it up to the next

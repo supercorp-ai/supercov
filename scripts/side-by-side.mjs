@@ -1,7 +1,7 @@
 // Runs of one project started at the same moment each have a copy of the
 // project to themselves, and all of them are recorded.
 //
-//   node scripts/side-by-side.mjs python ruby go rust php csharp dart node jvm
+//   node scripts/side-by-side.mjs python ruby go rust php csharp dart cpp node jvm
 //
 // Each language gets one small project with a test that takes a moment, and
 // three measured runs of it are started together, twice: once with nothing
@@ -151,6 +151,14 @@ const PROJECTS = {
         'tests/Shop.Tests/Shop.Tests.csproj': `<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>${framework}</TargetFramework></PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />\n    <PackageReference Include="xunit" Version="2.9.3" />\n    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />\n    <ProjectReference Include="../../src/Shop/Shop.csproj" />\n  </ItemGroup>\n</Project>\n`,
         'tests/Shop.Tests/PriceTests.cs': 'using Xunit;\n\npublic class PriceTests\n{\n    [Fact]\n    public void Halves()\n    {\n        System.Threading.Thread.Sleep(500);\n        Assert.Equal(5, Shop.Price.Half(10));\n    }\n}\n',
       };
+    },
+  },
+  cpp: {
+    command: ['make', 'test'],
+    files: {
+      'Makefile': 'price_test: tests/price_test.c src/price.c\n\t$(CC) -o $@ $^\n\ntest: price_test\n\t./price_test\n\n.PHONY: test\n',
+      'src/price.c': 'int half(int price)\n{\n    if (price < 0) {\n        return 0;\n    }\n    return price / 2;\n}\n',
+      'tests/price_test.c': '#include <unistd.h>\n\nint half(int price);\n\nint main(void)\n{\n    usleep(500000);\n    return half(10) == 5 ? 0 : 1;\n}\n',
     },
   },
   jvm: {
