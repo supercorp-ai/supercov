@@ -137,6 +137,7 @@ const mappings = [
     "package/sc.h",
     "rewriter/Coverage.swift",
     "rewriter/Edits.swift",
+    "rewriter/Mutants.swift",
     "rewriter/Project.swift",
     "rewriter/main.swift",
   ]),

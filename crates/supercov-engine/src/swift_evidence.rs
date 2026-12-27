@@ -28,8 +28,8 @@ use crate::swift_map::Measured;
 /// What ran outside every test.
 const OUTSIDE: &str = "#<outside every test>";
 
-const XCTEST: &str = "xctest";
-const SWIFT_TESTING: &str = "swift-testing";
+pub(crate) const XCTEST: &str = "xctest";
+pub(crate) const SWIFT_TESTING: &str = "swift-testing";
 
 /// How Swift's test frameworks attribute what they record.
 pub fn swift_declaration() -> FrontendRunDeclaration {
@@ -97,24 +97,26 @@ fn legible(text: &str) -> String {
 
 /// What the run has to say of a test, or of what ran outside all of them.
 #[derive(Debug, Default)]
-struct Record {
+pub(crate) struct Record {
     package: String,
     class: String,
     method: String,
     file: Option<String>,
-    runner: &'static str,
+    pub(crate) runner: &'static str,
     tags: Vec<String>,
-    status: &'static str,
-    milliseconds: Option<u64>,
+    pub(crate) status: &'static str,
+    pub(crate) milliseconds: Option<u64>,
     /// The probes of the whole run that it reached.
-    probes: BTreeSet<usize>,
+    pub(crate) probes: BTreeSet<usize>,
+    /// The name of its file and the line it begins on, where it says so.
+    pub(crate) place: Option<(String, usize)>,
 }
 
 /// What the processes of a run left, by each test's name.
 #[derive(Debug, Default)]
 pub(crate) struct Recorded {
-    tests: BTreeMap<String, Record>,
-    outside: BTreeSet<usize>,
+    pub(crate) tests: BTreeMap<String, Record>,
+    pub(crate) outside: BTreeSet<usize>,
 }
 
 impl Recorded {
@@ -145,7 +147,10 @@ fn named(told: &str) -> Option<(String, &'static str)> {
     }
     // `-[Module.Class test]` on a Mac, and `Class.test` elsewhere.
     let (class, name) = told.strip_prefix("x:")?.split_once('|')?;
-    let method = name.trim_end_matches(']').rsplit([' ', '.']).next()?;
+    let name = name.trim_end_matches(']');
+    let method = name
+        .rsplit_once([' ', '.'])
+        .map_or(name, |(_, method)| method);
     Some((format!("{class}/{method}"), XCTEST))
 }
 
@@ -157,27 +162,21 @@ fn without_place(id: &str) -> &str {
     }
 }
 
-/// How many bytes a test's marks are read at a time.
-const PIECE: usize = 1 << 16;
+/// The `File.swift` and the `1` of such a name.
+fn place_in(id: &str) -> Option<(String, usize)> {
+    let mut parts = id.rsplit_once('/')?.1.split(':');
+    let (file, line) = (parts.next()?, parts.next()?);
+    Some((file.to_owned(), line.parse().ok()?))
+}
 
 /// The probes marked in one test's part of a file.
 fn marked(mut file: &std::fs::File, start: u64, slots: usize) -> std::io::Result<Vec<usize>> {
-    let mut found = Vec::new();
-    let mut piece = vec![0; PIECE.min(slots)];
-    let mut at = 0;
-    file.seek(SeekFrom::Start(start))?;
-    while at < slots {
-        let length = PIECE.min(slots - at);
-        file.read_exact(&mut piece[..length])?;
-        let marks = piece[..length].iter().enumerate();
-        found.extend(
-            marks
-                .filter(|(_, mark)| **mark != 0)
-                .map(|(byte, _)| at + byte),
-        );
-        at += length;
-    }
-    Ok(found)
+    let mut marks = vec![0; slots];
+    file.seek(SeekFrom::Start(start))
+        .and_then(|_| file.read_exact(&mut marks))?;
+    let marks = marks.into_iter().enumerate();
+    let marks = marks.filter(|(_, mark)| *mark != 0_u8);
+    Ok(marks.map(|(at, _)| at).collect())
 }
 
 /// How a test ended, and how many milliseconds it took.
@@ -329,16 +328,19 @@ pub(crate) fn read_swift_evidence(
         let hits = ending("hits");
         let processes = crate::threads::parallel_map_up_to(&hits, 8, |path| Process::read(path));
         for process in processes {
-            for (index, (told, end, probes)) in
-                process.map_err(unreadable)?.tests.into_iter().enumerate()
-            {
+            let mut tests = process.map_err(unreadable)?.tests.into_iter();
+            // What ran outside is the first, and named after no test.
+            let outside = tests.next().into_iter().flat_map(|(_, _, probes)| probes);
+            recorded.outside.extend(outside.map(|probe| base + probe));
+            for (told, end, probes) in tests {
                 let probes = probes.into_iter().map(|probe| base + probe);
-                let Some((name, runner)) = named(&told).filter(|_| index > 0) else {
+                let Some((name, runner)) = named(&told) else {
                     recorded.outside.extend(probes);
                     continue;
                 };
                 let test = recorded.test(&name, runner);
                 test.probes.extend(probes);
+                test.place = place_in(&told);
                 if let Some((status, milliseconds)) = end {
                     // How it ended last is how it ended.
                     test.status = status;
@@ -631,11 +633,48 @@ mod tests {
                 ("x:A.B|B.testD".to_owned(), Some(("passed", 250)), vec![]),
             ]
         );
+        // The second test's marks are not in the file.
+        std::fs::write(&hits, &bytes[..72]).unwrap();
+        assert!(Process::read(&hits).is_err());
+        let evidence = crate::swift_build::evidence_in(&place);
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::write(evidence.join("1.hits"), &bytes[..10]).unwrap();
+        let packages = [(place.clone(), Package::default())];
+        assert!(read_swift_evidence(&place, &packages, &[0]).is_err());
         std::fs::write(&hits, &bytes[..10]).unwrap();
         assert!(Process::read(&hits).is_err());
         std::fs::write(&hits, &bytes[..66]).unwrap();
         assert!(Process::read(&hits).is_err());
         assert!(Process::read(&place.join("none")).is_err());
         std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    /// What ran outside of tests in a run that failed proves nothing only
+    /// where no test was told of.
+    #[test]
+    fn what_ran_outside_failed_with_a_run_that_has_no_tests() {
+        name_kinds(&mut []);
+        let mut measured = crate::swift_map::measured(&[], Default::default(), None).unwrap();
+        measured.proves.push(vec![0]);
+        for (exit_code, has_test, status) in [
+            (0, false, "passed"),
+            (1, false, "failed"),
+            (1, true, "passed"),
+            (0, true, "passed"),
+        ] {
+            let mut recorded = Recorded::default();
+            recorded.outside.insert(0);
+            if has_test {
+                recorded.test("A.B/c", XCTEST).status = "failed";
+            }
+            let told = recorded.assemble(&measured, exit_code);
+            let outside = told
+                .evidence
+                .tests
+                .iter()
+                .filter(|test| test.name == OUTSIDE);
+            let outside = outside.map(|test| test.status.as_str()).collect::<Vec<_>>();
+            assert_eq!(outside, [status], "exit {exit_code}, {has_test}");
+        }
     }
 }
