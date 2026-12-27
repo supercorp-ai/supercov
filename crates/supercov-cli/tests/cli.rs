@@ -11836,28 +11836,28 @@ fn a_build_that_fails_in_the_switched_copy_makes_its_mutants_errors() {
 /// output: a test that loads one of them runs as it does without Supercov.
 #[test]
 fn a_test_loads_what_git_has_in_a_folder_named_as_output() {
-    let project = linked_project(
-        "tracked-output",
-        &[
-            (
-                "package.json",
-                r#"{ "name": "x", "version": "1.0.0", "scripts": { "build": "node build/make.js", "test": "node --test" } }"#,
-            ),
-            (".gitignore", ".supercov\n/build/made.js\n"),
-            ("build/make.js", "exports.code = 'x = 1';\n"),
-            ("dist/index.js", "exports.built = true;\n"),
-            (
-                "src/a.js",
-                "exports.a = (x) => {\n  return x > 1 ? 2 : 1;\n};\n",
-            ),
-            (
-                "test/a.test.js",
-                "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { a } = require('../src/a.js');\nconst { code } = require('../build/make.js');\nconst { built } = require('../dist/index.js');\ntest('a', () => { equal(a(1), 1); equal(code, 'x = 1'); equal(built, true); });\n",
-            ),
-        ],
-    );
+    let project = Project::empty("tracked-output");
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{ "name": "x", "version": "1.0.0", "scripts": { "build": "node build/make.js", "test": "node --test" } }"#,
+        ),
+        (".gitignore", ".supercov\n/build/made.js\n"),
+        ("build/make.js", "exports.code = 'x = 1';\n"),
+        ("dist/index.js", "exports.built = true;\n"),
+        (
+            "src/a.js",
+            "exports.a = (x) => {\n  return x > 1 ? 2 : 1;\n};\n",
+        ),
+        (
+            "test/a.test.js",
+            "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { a } = require('../src/a.js');\nconst { code } = require('../build/make.js');\nconst { built } = require('../dist/index.js');\ntest('a', () => { equal(a(1), 1); equal(code, 'x = 1'); equal(built, true); });\n",
+        ),
+    ] {
+        project.write(path, text);
+    }
     project.git(&["init", "-q"]);
-    project.git(&["add", "."]);
+    project.commit("tracked-output");
     let run = project.supercov(&["--", "npm", "test"]);
     assert!(!run.stderr().contains("starts without"), "{}", run.stderr());
     run.succeeds();
