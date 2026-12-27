@@ -34,7 +34,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     frontend_protocol::validate_frontend_report_request,
-    integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
+    integrity::{
+        FrontendIntegrityInputs, GitBeside, create_explicit_run_integrity, explicit_run_integrity,
+    },
     jvm_project::{
         JvmBuild, PreparedJvmProject, detect_build, jvm_integrity_inputs, prepare_jvm_project,
     },
@@ -2558,6 +2560,7 @@ pub fn run_direct_jvm(
     let mut lock = ProjectLock::acquire(&root, &request.run_id, &request.started_at)
         .map_err(|error| error.to_string())?;
     let initialization_ms = elapsed_ms(initialization_started);
+    let git = GitBeside::of(&root);
     let work_directory = root.join(".supercov/work").join(&request.run_id);
     // Whether the tests were measured. A run that failed before that has no
     // evidence worth keeping; one that failed after has evidence that cost the
@@ -2588,7 +2591,7 @@ pub fn run_direct_jvm(
         );
         let source_inputs =
             crate::source_capture::capture(&root, "jvm", integrity_inputs.assertion_paths())?;
-        let integrity = create_explicit_run_integrity(
+        let mut integrity = explicit_run_integrity(
             &root,
             &integrity_inputs,
             &FrontendIntegrityInputs::embedded_jvm(),
@@ -2760,6 +2763,7 @@ pub fn run_direct_jvm(
                 "[supercov] added {added}: {names} check the build's sources or classes, and the workspace copy holds instrumented ones and Supercov's own runtime and listeners, written to no project's license headers, style or API rules. Your own build still runs the checks."
             );
         }
+        integrity.git = git.said();
         let test_started = Instant::now();
         let plan = ExecutionPlan {
             preparation: Vec::new(),

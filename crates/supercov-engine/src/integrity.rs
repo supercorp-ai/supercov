@@ -1195,13 +1195,25 @@ pub fn create_explicit_run_integrity(
     inputs: &ExplicitIntegrityInputs,
     frontend: &FrontendIntegrityInputs,
 ) -> Result<RunIntegrity, IntegrityError> {
+    let git = GitBeside::of(root);
+    let mut integrity = explicit_run_integrity(root, inputs, frontend)?;
+    integrity.git = git.said();
+    Ok(integrity)
+}
+
+/// [`create_explicit_run_integrity`] without what git says, for a run that
+/// asked it already and takes the answer when its tests start.
+pub(crate) fn explicit_run_integrity(
+    root: &Path,
+    inputs: &ExplicitIntegrityInputs,
+    frontend: &FrontendIntegrityInputs,
+) -> Result<RunIntegrity, IntegrityError> {
     if !valid_sha256(&frontend.engine_instrumenter_sha256) {
         return Err(IntegrityError::InvalidEngineDigest("instrumenter engine"));
     }
     if !valid_sha256(&frontend.engine_execution_sha256) {
         return Err(IntegrityError::InvalidEngineDigest("execution engine"));
     }
-    let git = GitBeside::of(root);
     let source = digest_files(root, inputs.source_files.iter().map(|path| root.join(path)))?;
     let tests = digest_files(root, inputs.test_files.iter().map(|path| root.join(path)))?;
     let dependencies = digest_manifests(
@@ -1267,7 +1279,7 @@ pub fn create_explicit_run_integrity(
     Ok(RunIntegrity {
         schema_version: RUN_INTEGRITY_SCHEMA_VERSION,
         instrumenter_version: format!("supercov-{}-{}", frontend.language, frontend.version),
-        git: git.said(),
+        git: None,
         fingerprint: RunFingerprint {
             // The frozen store contract names the digest primitive here. The
             // domain-separation version belongs to the producer implementation,

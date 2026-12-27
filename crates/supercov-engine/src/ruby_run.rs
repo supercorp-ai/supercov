@@ -21,7 +21,9 @@ use crate::ruby_probes::RUBY_BLOCK;
 use crate::workspace::canonicalize_simplified;
 use crate::{
     frontend_protocol::validate_frontend_report_request,
-    integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
+    integrity::{
+        FrontendIntegrityInputs, GitBeside, create_explicit_run_integrity, explicit_run_integrity,
+    },
     lifecycle::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
         recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
@@ -297,6 +299,7 @@ fn run_direct_ruby_in(
     let mut lock = ProjectLock::acquire(&root, &request.run_id, &request.started_at)
         .map_err(|error| error.to_string())?;
     let initialization_ms = elapsed_ms(initialization_started);
+    let git = GitBeside::of(&root);
     let work_directory = root.join(".supercov/work").join(&request.run_id);
     // Whether the tests were measured. A run that failed before that has no
     // evidence worth keeping; one that failed after has evidence that cost the
@@ -323,7 +326,7 @@ fn run_direct_ruby_in(
             &mut integrity_inputs.execution_configuration,
             source_roots.as_deref(),
         );
-        let integrity = create_explicit_run_integrity(
+        let mut integrity = explicit_run_integrity(
             &root,
             &integrity_inputs,
             &FrontendIntegrityInputs::embedded_ruby(),
@@ -372,6 +375,7 @@ fn run_direct_ruby_in(
         if crate::go_tools::ran_before(&compiled) {
             variables.push((COMPILED_ENV.into(), compiled.as_os_str().to_owned()));
         }
+        integrity.git = git.said();
         let test_started = Instant::now();
         let tests_began = SystemTime::now();
         let plan = ExecutionPlan {

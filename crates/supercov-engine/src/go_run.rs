@@ -35,7 +35,9 @@ use crate::{
         PreparedGoProject, build_constraint, go_integrity_inputs, module_path, package_clause,
     },
     go_test_harness::{GENERATED_TEST_FILE, Harness, HarnessedFile, probe_size_file},
-    integrity::{FrontendIntegrityInputs, create_explicit_run_integrity},
+    integrity::{
+        FrontendIntegrityInputs, GitBeside, create_explicit_run_integrity, explicit_run_integrity,
+    },
     lifecycle::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
         recover_abandoned_runs, remove_stored_tree_deferred,
@@ -821,6 +823,7 @@ pub fn run_direct_go(
     let mut lock = ProjectLock::acquire(&root, &request.run_id, &request.started_at)
         .map_err(|error| error.to_string())?;
     let initialization_ms = elapsed_ms(initialization_started);
+    let git = GitBeside::of(&root);
     let work_directory = root.join(".supercov/work").join(&request.run_id);
     // Whether the tests were measured. A run that failed before that has no
     // evidence worth keeping; one that failed after has evidence that cost the
@@ -851,7 +854,7 @@ pub fn run_direct_go(
         );
         let source_inputs =
             crate::source_capture::capture(&root, "go", integrity_inputs.assertion_paths())?;
-        let integrity = create_explicit_run_integrity(
+        let mut integrity = explicit_run_integrity(
             &root,
             &integrity_inputs,
             &FrontendIntegrityInputs::embedded_go(),
@@ -976,6 +979,7 @@ pub fn run_direct_go(
                 .filter(|_| ran_before && unchanged),
             &kept_tools,
         );
+        integrity.git = git.said();
         let test_started = Instant::now();
         let tests_began = std::time::SystemTime::now();
         let plan = ExecutionPlan {
