@@ -81,6 +81,7 @@ gates! {
     csharp_coverage => "scripts/csharp-coverage-integration.mjs",
     dart_coverage => "scripts/dart-coverage-integration.mjs",
     cpp_coverage => "scripts/cpp-coverage-integration.mjs",
+    swift_coverage => "scripts/swift-coverage-integration.mjs",
     rust_public_cargo => "scripts/rust-public-cargo-integration.mjs",
     rust_fixture_matrix => "scripts/rust-fixture-matrix.mjs",
     rust_syntax_matrix => "scripts/rust-syntax-matrix.mjs",
@@ -176,6 +177,7 @@ gates! {
     failure_output_csharp => "scripts/failure-output.mjs" ["csharp"],
     failure_output_dart => "scripts/failure-output.mjs" ["dart"],
     failure_output_cpp => "scripts/failure-output.mjs" ["cpp"],
+    failure_output_swift => "scripts/failure-output.mjs" ["swift"],
     failure_output_go => "scripts/failure-output.mjs" ["go"],
     failure_output_rust => "scripts/failure-output.mjs" ["rust"],
     side_by_side_node => "scripts/side-by-side.mjs" ["node"],
@@ -188,4 +190,5 @@ gates! {
     side_by_side_rust => "scripts/side-by-side.mjs" ["rust"],
     side_by_side_jvm => "scripts/side-by-side.mjs" ["jvm"],
     side_by_side_csharp => "scripts/side-by-side.mjs" ["csharp"],
+    side_by_side_swift => "scripts/side-by-side.mjs" ["swift"],
 }

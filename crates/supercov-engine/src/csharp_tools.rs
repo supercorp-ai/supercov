@@ -58,13 +58,17 @@ macro_rules! sources {
 }
 
 /// Supercov's part of a C# build, as it lies on the user's machine.
-const SOURCES: [(&str, &str); 20] = sources![
+const SOURCES: [(&str, &str); 27] = sources![
     "supercov.targets",
     "runtime/Supercov.cs",
     "runtime/Netstandard.cs",
     "hooks/AspNet.cs",
     "hooks/MSTest.cs",
     "hooks/NUnit.cs",
+    "hooks/RunMSTest.cs",
+    "hooks/RunNUnit.cs",
+    "hooks/RunXunit2.cs",
+    "hooks/RunXunit3.cs",
     "hooks/Tests.cs",
     "hooks/Xunit2.cs",
     "hooks/Xunit3.cs",
@@ -79,6 +83,9 @@ const SOURCES: [(&str, &str); 20] = sources![
     "compiler/Renderer.cs",
     "compiler/Sample.cs",
     "compiler/Server.cs",
+    "compiler/Strong.cs",
+    "compiler/Switches.cs",
+    "worker/Worker.cs",
 ];
 
 /// What two versions of that part differ by.
@@ -93,7 +100,7 @@ pub(crate) fn version() -> String {
     short(digest)
 }
 
-fn short(digest: Sha256) -> String {
+pub(crate) fn short(digest: Sha256) -> String {
     let mut digest = format!("{:x}", digest.finalize());
     digest.truncate(16);
     digest
@@ -109,7 +116,10 @@ fn unique() -> String {
 /// `place`, made by `make` in a directory beside it that is then given its
 /// name: another run of the project may make it at the same time, and none
 /// finds half of it.
-fn made_whole(place: &Path, make: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+pub(crate) fn made_whole(
+    place: &Path,
+    make: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     if place.is_dir() {
         return Ok(());
     }
@@ -128,7 +138,7 @@ fn made_whole(place: &Path, make: impl FnOnce(&Path) -> Result<(), String>) -> R
     made
 }
 
-fn failed(path: &Path, error: io::Error) -> String {
+pub(crate) fn failed(path: &Path, error: io::Error) -> String {
     format!("{}: {error}", path.display())
 }
 
@@ -381,7 +391,7 @@ fn program(home: &Path, roslyn: &Roslyn) -> Result<PathBuf, String> {
 }
 
 /// The end of what a program said, for an error of one line or a few.
-fn last_lines(said: &[u8]) -> String {
+pub(crate) fn last_lines(said: &[u8]) -> String {
     let said = String::from_utf8_lossy(said);
     let lines = said.lines().filter(|line| !line.trim().is_empty());
     let lines = lines.collect::<Vec<_>>();
@@ -783,6 +793,13 @@ impl Service {
             Some((_, why)) => Err(why),
             None => Err(compiler.last_words()),
         }
+    }
+
+    /// The `dotnet` that the build of the project with `map` ran with.
+    pub(crate) fn dotnet(&self, map: &Path) -> Result<PathBuf, String> {
+        let asked = Asked::of(map).ok_or("what its build asked of the compiler is not kept")?;
+        let roslyn = self.shared.roslyn(&asked.targets, &asked.host)?;
+        Ok(roslyn.dotnet())
     }
 
     /// The project files that the SDK's own compiler had to compile, and why.

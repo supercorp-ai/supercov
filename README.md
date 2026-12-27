@@ -16,7 +16,7 @@ Scoring needs a [TypeSafe AI](https://typesafe.ai) API key. Set it locally in `T
 
 [Website](https://supercov.com) · [Documentation](https://supercov.com/docs) · [npm](https://www.npmjs.com/package/supercov) · [GitHub](https://github.com/supercorp-ai/supercov) · [Discord](https://discord.gg/CudcAH53yF)
 
-Supported languages: [JavaScript](https://supercov.com/docs/javascript) · [TypeScript](https://supercov.com/docs/javascript) · [Rust](https://supercov.com/docs/rust) · [Python](https://supercov.com/docs/python) · [Ruby](https://supercov.com/docs/ruby) · [Go](https://supercov.com/docs/go) · [Java](https://supercov.com/docs/java) · [Kotlin](https://supercov.com/docs/kotlin) · [PHP](https://supercov.com/docs/php) · [C#](https://supercov.com/docs/csharp) · [Dart and Flutter](https://supercov.com/docs/dart) · [C](https://supercov.com/docs/cpp) · [C++](https://supercov.com/docs/cpp).
+Supported languages: [JavaScript](https://supercov.com/docs/javascript) · [TypeScript](https://supercov.com/docs/javascript) · [Rust](https://supercov.com/docs/rust) · [Python](https://supercov.com/docs/python) · [Ruby](https://supercov.com/docs/ruby) · [Go](https://supercov.com/docs/go) · [Java](https://supercov.com/docs/java) · [Kotlin](https://supercov.com/docs/kotlin) · [PHP](https://supercov.com/docs/php) · [C#](https://supercov.com/docs/csharp) · [Dart and Flutter](https://supercov.com/docs/dart) · [C](https://supercov.com/docs/cpp) · [C++](https://supercov.com/docs/cpp) · [Swift](https://supercov.com/docs/swift).
 
 In Claude Code, Codex and Gemini CLI you can also [install it as a plugin](#give-supercov-a-job).
 
@@ -184,8 +184,9 @@ node-tap, `bun:test` and Vitest Browser Mode; cargo-mutants for Rust, under
 `cargo test` and cargo-nextest; PIT for Java and Kotlin, under JUnit 5,
 JUnit 4, Kotest, Spock and TestNG with Maven, Gradle and Ant; mutmut for
 Python, under pytest and `python -m unittest`; Gremlins for Go, under `go
-test`; mutant for Ruby, under RSpec, Minitest, test-unit and Cucumber; and
-Infection for PHP, under PHPUnit, Pest and ParaTest. The run already knows which tests reach
+test`; mutant for Ruby, under RSpec, Minitest, test-unit and Cucumber;
+Infection for PHP, under PHPUnit, Pest and ParaTest; and Stryker.NET for C#,
+under xUnit, NUnit and MSTest. The run already knows which tests reach
 each mutant and which never change its value, so a mutant no test reaches or
 infects is decided without running anything, and the rest run only against
 the tests that can kill them. A plain run costs nothing more. See
@@ -320,9 +321,10 @@ Java and Kotlin have no registry of their own here, so a JVM project takes the b
 | [Dart and Flutter](https://supercov.com/docs/dart) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- flutter test` |
 | [C](https://supercov.com/docs/cpp) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- make test` |
 | [C++](https://supercov.com/docs/cpp) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- ctest --test-dir build` |
+| [Swift](https://supercov.com/docs/swift) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- swift test` |
 | Zig | Coming soon | — | — |
 
-The `npx` path requires Node.js 22 or newer; the other installs need no Node. Rust support currently uses Rust 1.95; cargo-nextest 0.9.138 and newer are supported. Python support requires CPython 3.9 or newer and measures pytest and unittest runs. Ruby support requires Ruby 3.3 or newer and measures RSpec, Minitest, test-unit and Cucumber runs. Go support requires Go 1.22 or newer and measures `go test`. Java and Kotlin support requires a JDK 17 or newer with Maven or Gradle, and measures every JUnit Platform engine -- JUnit 5, JUnit 4 through Vintage, Kotest and Spock -- as well as TestNG. PHP support requires PHP 7.4 or newer and measures PHPUnit, Pest and ParaTest runs, without Xdebug or PCOV. C# support requires the .NET 8 SDK or newer and measures xUnit, NUnit and MSTest runs. Dart and Flutter support requires Dart 3.0 or Flutter 3.10, or newer, and measures `dart test` and `flutter test`, widget tests included. C and C++ support requires GCC 9, Clang 14 or Apple Clang 16, or newer, on Linux or macOS, and measures what CMake or a makefile builds.
+The `npx` path requires Node.js 22 or newer; the other installs need no Node. Rust support currently uses Rust 1.95; cargo-nextest 0.9.138 and newer are supported. Python support requires CPython 3.9 or newer and measures pytest and unittest runs. Ruby support requires Ruby 3.3 or newer and measures RSpec, Minitest, test-unit and Cucumber runs. Go support requires Go 1.22 or newer and measures `go test`. Java and Kotlin support requires a JDK 17 or newer with Maven or Gradle, and measures every JUnit Platform engine -- JUnit 5, JUnit 4 through Vintage, Kotest and Spock -- as well as TestNG. PHP support requires PHP 7.4 or newer and measures PHPUnit, Pest and ParaTest runs, without Xdebug or PCOV. C# support requires the .NET 8 SDK or newer and measures xUnit, NUnit and MSTest runs. Dart and Flutter support requires Dart 3.0 or Flutter 3.10, or newer, and measures `dart test` and `flutter test`, widget tests included. C and C++ support requires GCC 9, Clang 14 or Apple Clang 16, or newer, on Linux or macOS, and measures what CMake or a makefile builds. Swift support requires Swift 6.2 or newer on Linux or macOS, and measures the XCTest and Swift Testing tests of a Swift package.
 
 ## Supported operating systems and architectures
 
@@ -334,7 +336,7 @@ The CLI is a single native binary. `npx supercov` selects the build for the mach
 | Linux | arm64, x64 | glibc 2.28 or newer (Debian 10, Ubuntu 18.10, RHEL 8 and later), or musl (Alpine); chosen automatically |
 | Windows | arm64, x64 | Windows 10 or newer |
 
-JavaScript, TypeScript, Python, Ruby, Rust, Go, Java, Kotlin, PHP, C# and Dart suites are verified on Linux, macOS and Windows -- CPython 3.9 through 3.14 (on arm64 Windows, 3.9 and 3.10 as the x64 builds, since python.org publishes no arm64 build before 3.11), Ruby 3.3, 3.4 and 4.0, Go 1.22, 1.25, 1.26 and 1.27, and PHP 7.4, 8.4 and 8.6 (on arm64 Windows as the x64 builds, the only ones php.net publishes) on every one, JDK 17 and 21 on every one that has them (Temurin publishes no 17 for arm64 Windows, so that pairing is 21 alone), the .NET SDK 8, 9, 10 and 11, and Flutter 3.10 and 3.50 with the Dart each brings. C and C++ suites are verified on Linux and macOS with GCC and Clang, and on Windows (x64) with Visual Studio, clang-cl and MinGW. Containers, VMs, and remote executors run the same Linux builds. Every release publishes the same binaries to npm, PyPI (`supercov-cli`, a wheel per platform) and RubyGems (`supercov`, a gem per platform except arm64 Windows, which Ruby has no platform for), and the source to crates.io (`supercov`).
+JavaScript, TypeScript, Python, Ruby, Rust, Go, Java, Kotlin, PHP, C# and Dart suites are verified on Linux, macOS and Windows -- CPython 3.9 through 3.14 (on arm64 Windows, 3.9 and 3.10 as the x64 builds, since python.org publishes no arm64 build before 3.11), Ruby 3.3, 3.4 and 4.0, Go 1.22, 1.25, 1.26 and 1.27, and PHP 7.4, 8.4 and 8.6 (on arm64 Windows as the x64 builds, the only ones php.net publishes) on every one, JDK 17 and 21 on every one that has them (Temurin publishes no 17 for arm64 Windows, so that pairing is 21 alone), the .NET SDK 8, 9, 10 and 11, and Flutter 3.10 and 3.50 with the Dart each brings. C and C++ suites are verified on Linux and macOS with GCC and Clang, and on Windows (x64) with Visual Studio, clang-cl and MinGW. Swift suites are verified on Linux and macOS, with Swift 6.2, 6.3 and 6.4. Containers, VMs, and remote executors run the same Linux builds. Every release publishes the same binaries to npm, PyPI (`supercov-cli`, a wheel per platform) and RubyGems (`supercov`, a gem per platform except arm64 Windows, which Ruby has no platform for), and the source to crates.io (`supercov`).
 
 ## Supported test suites
 
@@ -356,9 +358,10 @@ Supercov uses exact per-test attribution where an adapter is available. For othe
 | `go test` | Exact per test | Gremlins' mutants |
 | JUnit 5, JUnit 4, Kotest, Spock and TestNG | Exact per test | PIT's mutants |
 | PHPUnit, Pest and ParaTest | Exact per test | Infection's mutants |
-| xUnit, NUnit and MSTest | Exact per test, tests that run at the same time included | Not yet |
+| xUnit, NUnit and MSTest | Exact per test, tests that run at the same time included | Stryker.NET's mutants |
 | GoogleTest, Catch2, doctest, Boost.Test, CppUTest and Unity | Exact per test | Mull's mutants |
 | `ctest`, or any C or C++ program that is a test | Exact per program | Mull's mutants |
+| XCTest and Swift Testing, in a Swift package | Exact per test, tests that run at the same time included | Not yet |
 | RSpec | Exact example and before/example/after phase identity | mutant's mutants |
 | Minitest and test-unit | Exact test and setup/test/teardown identity | mutant's mutants |
 | Cucumber | Exact scenario and hook-phase identity | mutant's mutants |
