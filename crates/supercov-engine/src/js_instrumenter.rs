@@ -7064,9 +7064,10 @@ fn written_as_is(
 
 /// Strong mode (`js_schemata`): the file's listed mutants written behind
 /// switches, and nothing measured. The file reads its record from the
-/// runtime once, `const __supercovStrong = strongSlot("<file>")`, after the
-/// runtime's binding, which keeps `mcdcBegin` first so the loaders the
-/// JavaScript frontend adds find it as they find a measured file's.
+/// runtime once, `const __supercovStrong = strongSlot("<file>", {})`, after
+/// the runtime's binding, which keeps `mcdcBegin` first so the loaders the
+/// JavaScript frontend adds find it as they find a measured file's. The
+/// object tells the runtime which realm's functions the file makes.
 fn instrument_strong<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
@@ -7188,11 +7189,10 @@ fn instrument_strong<'a>(
         Span::default(),
         ast.expression_identifier(Span::default(), ast.ident(&strong_slot)),
         NONE,
-        ast.vec1(Argument::from(ast.expression_string_literal(
-            Span::default(),
-            ast.str(file),
-            None,
-        ))),
+        ast.vec_from_array([
+            Argument::from(ast.expression_string_literal(Span::default(), ast.str(file), None)),
+            Argument::from(ast.expression_object(Span::default(), ast.vec())),
+        ]),
         false,
     );
     program.body.insert(
@@ -8269,7 +8269,7 @@ impl<'a, 's> OptionalCallTransformer<'a, 's> {
                 (
                     key,
                     OptionalCallSiteRuntime {
-                        frame: names.allocate("_optionalCall"),
+                        frame: names.allocate("_scCall"),
                         first,
                     },
                 )

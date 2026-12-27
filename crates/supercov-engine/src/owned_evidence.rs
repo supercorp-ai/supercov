@@ -132,7 +132,8 @@ impl Cursor<'_> {
             .get(self.offset..end)
             .ok_or(OwnedEvidenceError::Truncated(part))?;
         self.offset = end;
-        String::from_utf8(slice.to_vec()).map_err(|_| OwnedEvidenceError::Truncated(part))
+        // A test's name can hold bytes that are no text: PHP's strings are bytes.
+        Ok(String::from_utf8_lossy(slice).into_owned())
     }
 }
 
