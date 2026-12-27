@@ -1,0 +1,26 @@
+name: scratch what a directory of links costs
+on:
+  push:
+    branches: [scratch/links]
+concurrency: { group: scratch-links, cancel-in-progress: true }
+permissions: { contents: read }
+jobs:
+  links:
+    runs-on: "${{ matrix.os }}"
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15] }
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, sparse-checkout: st }
+      - run: |
+          set +e
+          uname -a; df -T . 2>/dev/null || mount | head -3
+          cc -O2 -o links st/links.c -lpthread || exit 1
+          root=$RUNNER_TEMP/w/project
+          at=$root/.supercov/workspaces/workspace/project/node_modules
+          mkdir -p $at
+          for round in 1 2; do
+            ./links $at $root/node_modules/.pnpm/some-package@1.0.0/node_modules ../../../../../node_modules ../../../../../node_modules/.pnpm/a@1.0.0/n
+          done
