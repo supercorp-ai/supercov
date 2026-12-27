@@ -391,3 +391,50 @@ fn ctrl_c_during_a_cpp_run_publishes_nothing() {
     let runs = project.supercov(&["runs", "--json"]).json();
     assert_eq!(runs["data"]["runs"].as_array().map(Vec::len), Some(0));
 }
+
+/// A change to a function reaches the tests that ran it, and one to what a
+/// header defines those that ran code of a file that includes it.
+#[test]
+fn a_change_reaches_the_tests_that_ran_it() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-affected",
+        &[
+            (
+                "Makefile",
+                "all: t\nt: tests/t.c src/a.c src/b.c\n\t$(CC) -o $@ $^\ntest: t\n\t./t\n\t./t b\n",
+            ),
+            (
+                "src/limit.h",
+                "#define LIMIT 3\nstatic inline int unused(int n) { return n; }\n",
+            ),
+            (
+                "src/a.c",
+                "#include \"limit.h\"\nint a(int n) { return n < LIMIT; }\nint other(int n) { return unused(n); }\n",
+            ),
+            ("src/b.c", "int b(int n) { return n > 1; }\n"),
+            (
+                "tests/t.c",
+                "int a(int);\nint b(int);\nint main(int count, char **words) { (void)words; return count > 1 ? !b(2) : !a(2); }\n",
+            ),
+        ],
+    );
+    project.supercov(&["--", "make", "test"]).succeeds();
+    let affected = || {
+        let names = project.supercov(&["runs", "latest", "tests", "affected", "--names"]);
+        names.succeeds()
+    };
+    let (of_a, of_b) = ("t\n", "t b\n");
+    project.edit("src/b.c", "n > 1", "n >= 1");
+    assert_eq!(affected(), of_b);
+    project.edit("src/b.c", "n >= 1", "/* one */ n > 1");
+    assert_eq!(affected(), "");
+    project.edit("src/a.c", "unused(n);", "unused(n + 1);");
+    assert_eq!(affected(), "");
+    project.edit("src/limit.h", "LIMIT 3", "LIMIT 4");
+    assert_eq!(affected(), of_a);
+    project.edit("tests/t.c", "b(2)", "b(3)");
+    assert_eq!(affected(), format!("{of_a}{of_b}"));
+}

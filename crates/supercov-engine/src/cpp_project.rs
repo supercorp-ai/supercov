@@ -235,7 +235,7 @@ fn is_test_name(name: &str) -> bool {
 }
 
 /// The text of each `#include` line.
-fn includes(source: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn includes(source: &[u8]) -> impl Iterator<Item = &[u8]> {
     source.split(|byte| *byte == b'\n').filter_map(|line| {
         let line = line.trim_ascii_start().strip_prefix(b"#")?;
         line.trim_ascii_start().strip_prefix(b"include")

@@ -4,6 +4,9 @@
 //! and one branch of each `#if`. What is not understood belongs to what it
 //! stands in, so that a change there is one of the whole file.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
 use tree_sitter::{Node, Parser};
 
 use crate::cpp_lex::Lexed;
@@ -190,6 +193,61 @@ pub(crate) fn outline(source: &str, cpp: bool) -> Outline {
     }
 }
 
+/// The files that include each of `changed`, or include one that does. A name
+/// is that of every file it may be: which directories a compiler was told of
+/// is not asked.
+pub(crate) fn includers<'a>(
+    root: &Path,
+    files: impl IntoIterator<Item = &'a str>,
+    changed: impl IntoIterator<Item = &'a str>,
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    let changed = changed.into_iter().collect::<Vec<_>>();
+    let is_ours = |file: &&str| {
+        let ending = file.rsplit_once('.').map_or("", |(_, ending)| ending);
+        crate::cpp_project::is_source_ending(ending)
+    };
+    let changed = changed.into_iter().filter(is_ours).collect::<Vec<_>>();
+    if changed.is_empty() {
+        return BTreeMap::new();
+    }
+    let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
+    // By the last part of what is included: the rest of it, and who does.
+    let mut by_name = HashMap::<String, Vec<(String, &str)>>::new();
+    for file in files.into_iter().filter(is_ours) {
+        // fault-site: cpp-outline.includers
+        let source = std::fs::read(root.join(file)).unwrap_or_default();
+        for line in crate::cpp_project::includes(&source) {
+            let line = String::from_utf8_lossy(line);
+            let Some(included) = line.split(['"', '<', '>']).nth(1) else {
+                continue;
+            };
+            let parts = included
+                .split('/')
+                .filter(|part| !matches!(*part, "." | ".."));
+            let included = parts.collect::<Vec<_>>().join("/");
+            by_name
+                .entry(name(&included))
+                .or_default()
+                .push((included, file));
+        }
+    }
+    let of = |changed: &'a str| {
+        let mut found = BTreeSet::new();
+        let mut left = vec![changed];
+        while let Some(file) = left.pop() {
+            for (included, by) in by_name.get(&name(file)).into_iter().flatten() {
+                let before = file.strip_suffix(included.as_str());
+                let is_it = before.is_some_and(|before| before.is_empty() || before.ends_with('/'));
+                if is_it && found.insert(*by) {
+                    left.push(by);
+                }
+            }
+        }
+        (changed, found)
+    };
+    changed.into_iter().map(of).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::source_units::{Code, code};
@@ -287,6 +345,52 @@ int broken( { return 6; }
         assert_eq!(of("4"), ["C::d()"]);
         assert_eq!(of("5"), ["TEST_CASE(\"a\")"]);
         assert_eq!(of("6"), [""]);
+    }
+
+    #[test]
+    fn a_header_is_a_part_of_what_includes_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = [
+            ("inc/a/limits.h", "#define LIMIT 1\n"),
+            ("inc/b/limits.h", "#define LIMIT 2\n"),
+            (
+                "inc/a/all.h",
+                "# include \"./limits.h\"\n#include \"all.h\"\n",
+            ),
+            ("src/one.c", "#include <a/all.h>\n"),
+            (
+                "src/two.c",
+                "#include \"../inc/b/limits.h\"\n#include LIMITS\n",
+            ),
+            ("src/none.c", "int none;\n"),
+            ("README.md", "#include <a/all.h>\n"),
+        ];
+        for (file, text) in files {
+            let path = directory.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let names = files.map(|(file, _)| file);
+        let of = |changed: &[&'static str]| {
+            let found = super::includers(directory.path(), names, changed.iter().copied());
+            let found = found.into_iter();
+            found
+                .map(|(file, by)| (file, by.into_iter().collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(&["inc/a/limits.h", "inc/b/limits.h", "src/none.c"]),
+            [
+                ("inc/a/limits.h", vec!["inc/a/all.h", "src/one.c"]),
+                // `./limits.h` may be either to who does not know where it is.
+                (
+                    "inc/b/limits.h",
+                    vec!["inc/a/all.h", "src/one.c", "src/two.c"]
+                ),
+                ("src/none.c", vec![]),
+            ]
+        );
+        assert_eq!(of(&["README.md"]), []);
     }
 
     #[test]
