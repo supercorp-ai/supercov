@@ -238,11 +238,11 @@ fn a_csharp_run_s_mutants_are_listed_with_it_or_after_it() {
     // Asked again, they are there.
     assert_eq!(listed(), with_it);
     measure();
-    project.edit(basket, "10 + 40", "10 + 50");
+    project.edit(basket, "10 + 40", "10 + 45");
     assert_eq!(listed(), without(&with_it, &[basket]));
     measure();
     project.edit(price, "n * 2", "2 * n");
-    project.edit(basket, "10 + 50", "10 + 40");
+    project.edit(basket, "10 + 45", "10 + 40");
     assert_eq!(listed(), without(&with_it, &[basket, price]));
     project.edit(price, "2 * n", "n * 2");
 
