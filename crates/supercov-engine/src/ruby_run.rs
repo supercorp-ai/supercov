@@ -465,10 +465,12 @@ fn run_direct_ruby_in(
             }
             result => result.map_err(|error| error.to_string())?,
         };
-        validate_frontend_report_request(&run.declaration, &run.request)
-            .map_err(|error| error.to_string())?;
+        let (valid, mut entries) = crate::threads::both(
+            || validate_frontend_report_request(&run.declaration, &run.request),
+            || run.archive_entries(),
+        );
+        valid.map_err(|error| error.to_string())?;
         let archive_path = work_directory.join("evidence.raw.gz");
-        let mut entries = run.archive_entries();
         if let Some(mutants) = &project.mutants {
             entries.push(crate::evidence_archive::EvidenceArchiveEntry {
                 path: "mutants.json".into(),
