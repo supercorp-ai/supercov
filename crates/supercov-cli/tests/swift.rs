@@ -1133,6 +1133,79 @@ final class ShopTests: XCTestCase {
     assert_eq!(std::fs::read_to_string(&tries).unwrap().len(), 13);
 }
 
+/// What runs once in a process is of the test that came first, and that can be
+/// another one in the pass than in the run. And a machine that is held up makes
+/// no mutant late: its tests are late without it too.
+#[test]
+fn a_swift_mutant_is_not_judged_by_chance() {
+    if !swift_is_here() {
+        return;
+    }
+    let manifest = "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Shop\", targets: [.target(name: \"Shop\"), .testTarget(name: \"ShopTests\", dependencies: [\"Shop\"])])\n";
+    let project = project(
+        "swift-by-chance",
+        &[
+            ("Package.swift", manifest),
+            (
+                "Sources/Shop/Price.swift",
+                "public func first(_ n: Int) -> Bool {\n    n == 1\n}\n\npublic func five(_ n: Int) -> Bool {\n    n == 5\n}\n\npublic func warm(_ n: Int) -> Bool {\n    n > 0\n}\n",
+            ),
+            ("Sources/checks/main.swift", ""),
+            (
+                "Tests/ShopTests/ShopTests.swift",
+                r#"import XCTest
+import Shop
+
+func tried(_ name: String) throws -> Int {
+    let file = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRIES"]! + name)
+    let tries = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+    try (tries + "x").write(to: file, atomically: true, encoding: .utf8)
+    return tries.count
+}
+
+final class ShopTests: XCTestCase {
+    func testA() throws {
+        if try tried("first") != 1 { XCTAssertTrue(first(1)) }
+    }
+    func testB() throws {
+        if try tried("first") != 1 { XCTAssertTrue(first(1)) }
+    }
+    func testIsWarm() throws {
+        let tries = try tried("warm")
+        if (5...7).contains(tries) { sleep(60) }
+        XCTAssertTrue(five(5) && warm(5))
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let tries = Project::empty("swift-chances");
+    let tries = tries.root.join("tries").display().to_string();
+    let environment = [("TRIES", &*tries), ("SUPERCOV_STRONG_WORKERS", "1")];
+    let ran = project.supercov_with(&["--", "swift", "test"], &environment);
+    ran.succeeds();
+    // `testA` got there in the run, and only `testB` does in the pass.
+    std::fs::write(format!("{tries}first"), "x").unwrap();
+    let pass = ["runs", "latest", "mutants", "test"];
+    let said = all(&project.supercov_with(&pass, &environment));
+    assert_eq!(
+        fared(&project),
+        [
+            "2 RelationalOperatorReplacement: killed",
+            "6 RelationalOperatorReplacement: killed",
+            "10 ConditionalBoundaryReplacement: survived",
+            "10 RelationalOperatorReplacement: killed",
+        ],
+        "{said}"
+    );
+    // After the run and the pass's own: the first fails, passes without its
+    // mutant and fails again; the second is late twice, and late without its
+    // mutant; the third fails twice; and the second passes with nothing beside.
+    let tries = std::fs::read_to_string(format!("{tries}warm")).unwrap();
+    assert_eq!(tries.len(), 11);
+}
+
 /// Supercov's own program stands in for `swift`, first on the path: a run that
 /// cannot find it, or whose path nothing can go on a PATH, says so.
 #[cfg(unix)]
