@@ -1680,6 +1680,7 @@ mod tests {
 
     /// A body is at fault only where no smaller edit in it was: one of
     /// another file, before it or after it is not in it.
+    #[cfg(unix)]
     #[test]
     fn what_was_at_fault_elsewhere_does_not_explain_a_body() {
         let work = Work::new("bodies", "", "");
@@ -1786,6 +1787,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn source_of(groups: &[&str], places: Vec<(usize, usize)>) -> Source {
         Source {
             base: 0,
@@ -1889,6 +1891,7 @@ mod tests {
         assert!(targets[0].words.join(" ").ends_with("-swift-version 6"));
     }
 
+    #[cfg(unix)]
     fn target(module: &str, kind: &str, sources: &[&str]) -> Target {
         Target {
             name: module.into(),
