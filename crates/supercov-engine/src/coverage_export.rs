@@ -290,7 +290,7 @@ enum Columns {
 fn columns_of(file: &str) -> Columns {
     match file.rsplit_once('.').map_or("", |(_, extension)| extension) {
         "py" | "pyi" | "rb" | "rs" => Columns::BytesFromZero,
-        "go" | "java" | "kt" | "php" | "inc" | "module" | "phtml" | "cs" | "dart" => {
+        "go" | "java" | "kt" | "php" | "inc" | "module" | "phtml" | "cs" | "dart" | "swift" => {
             Columns::BytesFromOne
         }
         ending if crate::cpp_project::is_source_ending(ending) => Columns::BytesFromOne,
@@ -1004,6 +1004,7 @@ mod tests {
         assert_eq!(columns_of("src/main/java/A.java"), Columns::BytesFromOne);
         assert_eq!(columns_of("src/main/kotlin/A.kt"), Columns::BytesFromOne);
         assert_eq!(columns_of("src/A.cs"), Columns::BytesFromOne);
+        assert_eq!(columns_of("Sources/A/A.swift"), Columns::BytesFromOne);
         assert_eq!(columns_of("src/a.tsx"), Columns::Utf16FromOne);
         assert_eq!(columns_of("Makefile"), Columns::Utf16FromOne);
     }

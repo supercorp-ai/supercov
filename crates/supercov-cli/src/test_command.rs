@@ -43,6 +43,7 @@ Measures the project's test command, read from the files in this directory:
                                built in
   a Makefile's test or check target, beside C or C++
                                make test or make check
+  Package.swift                swift test
 
 It says which command it chose and why. Where two languages each name one,
 or a language's files leave its runner open, it chooses none: measure the
@@ -119,7 +120,7 @@ pub(crate) fn test_command(arguments: Vec<String>, options: RunOptions) -> ExitC
 pub(crate) fn not_chosen(not_found: &NotFound, instead: &str) -> String {
     if not_found.commands.is_empty() && not_found.doubts.is_empty() {
         return format!(
-            "[supercov] No test command found here: no package.json test script, Cargo.toml, go.mod, pom.xml, Gradle build, pytest settings, Python test files, Ruby spec/ or test/, PHP test script or runner, .NET solution or project, pubspec.yaml with test/, or C or C++ build with tests.\nGive it: {instead}\n"
+            "[supercov] No test command found here: no package.json test script, Cargo.toml, go.mod, pom.xml, Gradle build, pytest settings, Python test files, Ruby spec/ or test/, PHP test script or runner, .NET solution or project, pubspec.yaml with test/, C or C++ build with tests, or Package.swift.\nGive it: {instead}\n"
         );
     }
     let commands = not_found

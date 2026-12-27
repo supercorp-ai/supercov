@@ -23,6 +23,8 @@ enum Token {
     Not,
     And,
     Or,
+    /// Swift's `if a, b`: both, however loosely the parts of each bind.
+    Comma,
     Open,
     Close,
 }
@@ -73,6 +75,8 @@ fn tokens(source: &str, conditions: &[&str]) -> Option<Vec<Token>> {
             .filter(|after| !after.starts_with('='))
         {
             (Token::Not, after)
+        } else if let Some(after) = rest.strip_prefix(',') {
+            (Token::Comma, after)
         } else if let Some(after) = rest.strip_prefix('(') {
             (Token::Open, after)
         } else if let Some(after) = rest.strip_prefix(')') {
@@ -86,7 +90,7 @@ fn tokens(source: &str, conditions: &[&str]) -> Option<Vec<Token>> {
     (next == conditions.len()).then_some(tokens)
 }
 
-/// `or` binds loosest, then `and`, then `not`.
+/// A comma binds loosest, then `or`, then `and`, then `not`.
 struct Parser {
     tokens: Vec<Token>,
     at: usize,
@@ -95,6 +99,15 @@ struct Parser {
 impl Parser {
     fn peek(&self) -> Option<Token> {
         self.tokens.get(self.at).copied()
+    }
+
+    fn list(&mut self) -> Option<Shape> {
+        let mut left = self.or()?;
+        while self.peek() == Some(Token::Comma) {
+            self.at += 1;
+            left = Shape::And(Box::new(left), Box::new(self.or()?));
+        }
+        Some(left)
     }
 
     fn or(&mut self) -> Option<Shape> {
@@ -131,7 +144,7 @@ impl Parser {
                 self.at += 1;
                 Some(Shape::Condition(index))
             }
-            Token::And | Token::Or | Token::Close => None,
+            Token::And | Token::Or | Token::Comma | Token::Close => None,
         }
     }
 }
@@ -141,7 +154,7 @@ fn parse(source: &str, conditions: &[&str]) -> Option<Shape> {
         tokens: tokens(source, conditions)?,
         at: 0,
     };
-    let shape = parser.or()?;
+    let shape = parser.list()?;
     (parser.at == parser.tokens.len()).then_some(shape)
 }
 
@@ -187,6 +200,18 @@ pub fn possible_vectors(source: &str, conditions: &[&str]) -> Option<Vec<McdcVec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Swift's conditions with a comma between them must all hold, each as it
+    /// is written: `a || b, c` is `(a || b) && c`.
+    #[test]
+    fn a_comma_joins_conditions_more_loosely_than_any_operator() {
+        let with = |source| possible_vectors(source, &["a", "b", "c"]).unwrap();
+        assert_eq!(with("a || b, c"), with("(a || b) && c"));
+        assert_ne!(with("a || b, c"), with("a || b && c"));
+        for source in ["a,", ", a", "(a, b)"] {
+            assert_eq!(possible_vectors(source, &["a", "b"]), None, "{source:?}");
+        }
+    }
 
     /// A decision that does not parse as its conditions joined by operators
     /// -- cut short, unbalanced, or an operator where a condition belongs --

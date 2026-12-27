@@ -707,6 +707,7 @@ fn assess(root: &Path, run: &StoredRun, options: &Options) -> Result<Value, Stri
         let written = match written.as_str() {
             "dart" => "Dart",
             "cpp" => "C and C++",
+            "swift" => "Swift",
             _ => "C#",
         };
         format!(

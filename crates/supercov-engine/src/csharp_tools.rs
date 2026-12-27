@@ -100,7 +100,7 @@ pub(crate) fn version() -> String {
     short(digest)
 }
 
-fn short(digest: Sha256) -> String {
+pub(crate) fn short(digest: Sha256) -> String {
     let mut digest = format!("{:x}", digest.finalize());
     digest.truncate(16);
     digest
@@ -116,7 +116,10 @@ fn unique() -> String {
 /// `place`, made by `make` in a directory beside it that is then given its
 /// name: another run of the project may make it at the same time, and none
 /// finds half of it.
-fn made_whole(place: &Path, make: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+pub(crate) fn made_whole(
+    place: &Path,
+    make: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     if place.is_dir() {
         return Ok(());
     }
@@ -135,7 +138,7 @@ fn made_whole(place: &Path, make: impl FnOnce(&Path) -> Result<(), String>) -> R
     made
 }
 
-fn failed(path: &Path, error: io::Error) -> String {
+pub(crate) fn failed(path: &Path, error: io::Error) -> String {
     format!("{}: {error}", path.display())
 }
 
@@ -388,7 +391,7 @@ fn program(home: &Path, roslyn: &Roslyn) -> Result<PathBuf, String> {
 }
 
 /// The end of what a program said, for an error of one line or a few.
-fn last_lines(said: &[u8]) -> String {
+pub(crate) fn last_lines(said: &[u8]) -> String {
     let said = String::from_utf8_lossy(said);
     let lines = said.lines().filter(|line| !line.trim().is_empty());
     let lines = lines.collect::<Vec<_>>();
