@@ -162,7 +162,7 @@ static class Program
     sealed record Outcome(int Ran, Failure? Killer, string? Error, bool Spent);
 
     /// <summary>A mutant, its tests, and where those are cut: a framework puts what it is given at once in an order of its own.</summary>
-    sealed class Trial(int mutant, Case[] chosen, int[] cuts, long turns, HashSet<string> known)
+    sealed class Trial(int mutant, Case[] chosen, int[] cuts, long turns, HashSet<string> known, bool brief)
     {
         /// <summary>Runs tests in order until one fails, or all of them where `failing` wants each that does.</summary>
         public Outcome Attempt(Copy copy, bool active, Case[]? some = null, List<string>? failing = null)
@@ -198,7 +198,7 @@ static class Program
                 if (told[3] == "start")
                 {
                     var usual = Usual.TryGetValue(name, out var took) || Usual.TryGetValue(Method(type, method), out took) ? took : 2;
-                    Allow(3 + 5 * usual, name);
+                    Allow(brief ? 2 + 2 * usual : 3 + Math.Min(5 * usual, 5 + 2 * usual), name);
                     return true;
                 }
                 Allow(15, name);
@@ -225,7 +225,9 @@ static class Program
     {
         var trial = new Trial(
             asked.GetProperty("mutant").GetInt32(), [.. Numbers(asked, "cases", n => cases[n.GetInt32()])], [.. Numbers(asked, "cuts", n => n.GetInt32())],
-            asked.GetProperty("turns").GetInt64(), Numbers(asked, "known", n => n.GetString()!).ToHashSet());
+            asked.GetProperty("turns").GetInt64(), Numbers(asked, "known", n => n.GetString()!).ToHashSet(),
+            // A new process decides whether a test hangs, where this one was used before.
+            asked.GetProperty("brief").GetBoolean());
         // Every test that fails without the mutant, where the one that failed with it does.
         List<string> failing = [];
 
