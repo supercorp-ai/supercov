@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -65,17 +66,21 @@ pub(crate) fn plan(
     if let Some(output) = child.stdout.take() {
         let mut output = BufReader::new(output);
         let mut line = Vec::new();
-        let mut is_there = false;
-        while !is_there && output.read_until(b'\n', &mut line).unwrap_or_default() > 0 {
-            // What is said after its path is said once it is written.
-            is_there = is_written(plan.as_deref());
+        while plan.is_none() && output.read_until(b'\n', &mut line).unwrap_or_default() > 0 {
             let text = String::from_utf8_lossy(&line);
-            let path = text.strip_prefix(PLANNED);
-            plan = path.map(|path| PathBuf::from(path.trim_end())).or(plan);
+            plan = text
+                .strip_prefix(PLANNED)
+                .map(|path| PathBuf::from(path.trim_end()));
             said.append(&mut line);
         }
-        if plan.is_some() {
-            stop(child.id());
+        if let Some(plan) = &plan {
+            // The plan is written by a service of the build's, at no hurry: on
+            // a busy machine a whole build may end before that. A build that
+            // is held does not, and its service goes on.
+            send(child.id(), Signal::Hold);
+            await_commands(plan);
+            send(child.id(), Signal::End);
+            send(child.id(), Signal::GoOn);
         }
         let _ = output.read_to_end(&mut Vec::new());
     }
@@ -96,21 +101,36 @@ pub(crate) fn plan(
     Ok(found)
 }
 
-/// Whether all of a plan is there: its commands are the last of it.
-fn is_written(plan: Option<&Path>) -> bool {
-    let store = plan.and_then(|plan| fs::metadata(plan.join(COMMANDS)).ok());
-    store.is_some_and(|store| store.len() > 0)
+/// Waits until the commands of a plan, the last of it, are all there.
+fn await_commands(plan: &Path) {
+    let store = plan.join(COMMANDS);
+    let mut had = 0;
+    for _ in 0..WAITS {
+        let has = fs::metadata(&store).map_or(0, |store| store.len());
+        if has > 0 && has == had {
+            return;
+        }
+        had = has;
+        std::thread::sleep(WAIT);
+    }
 }
 
-/// Has a build end as a terminal's Ctrl-C does.
-#[cfg(unix)]
-fn stop(process: u32) {
+/// How often, and for how long each time: two minutes in all.
+const WAITS: u32 = 6_000;
+const WAIT: Duration = Duration::from_millis(20);
+
+/// What a build is told: to end is what a terminal's Ctrl-C tells it.
+#[derive(Clone, Copy)]
+enum Signal {
+    Hold = libc::SIGSTOP as isize,
+    GoOn = libc::SIGCONT as isize,
+    End = libc::SIGINT as isize,
+}
+
+fn send(process: u32, signal: Signal) {
     // SAFETY: it is this one's child, and not yet waited for.
-    unsafe { libc::kill(process.cast_signed(), libc::SIGINT) };
+    unsafe { libc::kill(process.cast_signed(), signal as i32) };
 }
-
-#[cfg(not(unix))]
-fn stop(_process: u32) {}
 
 #[derive(Debug, Default, Deserialize)]
 struct Manifest {
