@@ -34,9 +34,10 @@
 #endif
 
 /* Which `#if`s the compiler kept: a number in a section of the object file.
-   Microsoft's leaves it in what it tells the linker. */
+   Microsoft's leaves it in what it tells the linker, as `detect_mismatch`
+   does, which its older ones pass over in C. */
 #if defined(_MSC_VER) && !defined(__clang__)
-#define __SCV_MARK(n) __pragma(detect_mismatch("scv" #n, "1"))
+#define __SCV_MARK(n) __pragma(comment(linker, "/FAILIFMISMATCH:\"scv" #n "=1\""))
 #elif defined(_WIN32)
 #define __SCV_NAME_OF(name, count) name##count
 #define __SCV_NAME(name, count) __SCV_NAME_OF(name, count)

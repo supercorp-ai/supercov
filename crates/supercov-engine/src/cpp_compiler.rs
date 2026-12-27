@@ -370,8 +370,13 @@ impl Asked {
             compiles: true,
             of_cl: None,
         };
-        if cl.is_some() {
-            let of_cl = cpp_msvc::Asked::of(&arguments);
+        if let Some(cl) = cl {
+            let mut of_cl = cpp_msvc::Asked::of(&arguments);
+            if cl == Cl::Clang && of_cl.loses_its_objects(&arguments) {
+                // Where Microsoft's leaves them.
+                arguments.insert(0, "/Fo./".into());
+                of_cl = cpp_msvc::Asked::of(&arguments);
+            }
             asked.sources.clone_from(&of_cl.sources);
             asked.compiles = of_cl.compiles;
             asked.of_cl = Some(of_cl);
@@ -445,11 +450,14 @@ impl Asked {
             let objects = sources.map(|source| of_cl.object(&source.to_string_lossy()));
             return objects.map(|object| absolute(&object)).collect();
         }
-        if let Some(output) = &self.output {
+        if self.objects
+            && let Some(output) = &self.output
+        {
             return vec![absolute(output)];
         }
         if !self.objects {
-            return vec![absolute(Path::new("a.out"))];
+            let program = self.output.as_deref().map(Path::to_owned);
+            return vec![absolute(&program_of(program, cfg!(windows)))];
         }
         let objects = self.sources.iter().map(|index| {
             let source = Path::new(&self.arguments[*index]);
@@ -457,6 +465,17 @@ impl Asked {
             absolute(Path::new(name.file_name().unwrap_or_default()))
         });
         objects.collect()
+    }
+}
+
+/// The program a compiler writes that was told this name for it, or none.
+fn program_of(name: Option<PathBuf>, on_windows: bool) -> PathBuf {
+    match name {
+        // MinGW's gives it an ending if it has none.
+        Some(name) if on_windows && name.extension().is_none() => name.with_extension("exe"),
+        Some(name) => name,
+        None if on_windows => PathBuf::from("a.exe"),
+        None => PathBuf::from("a.out"),
     }
 }
 
@@ -1292,6 +1311,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_program_and_its_objects_are_where_the_compiler_leaves_them() {
+        let program = |name: Option<&str>, on_windows| {
+            let program = program_of(name.map(PathBuf::from), on_windows);
+            program.to_string_lossy().into_owned()
+        };
+        assert_eq!(program(Some("t"), true), "t.exe");
+        assert_eq!(program(Some("t.bin"), true), "t.bin");
+        assert_eq!(program(Some("t"), false), "t");
+        assert_eq!(program(None, true), "a.exe");
+        assert_eq!(program(None, false), "a.out");
+        for (words, kept) in [
+            (&["a.c", "/Fe:t.exe"][..], true),
+            (&["/c", "a.c"], false),
+            (&["a.c", "/Foout/"], false),
+            // One would take the other's place.
+            (&["x/a.c", "y/a.c"], false),
+        ] {
+            let given = words.iter().map(OsString::from).collect::<Vec<_>>();
+            let first = |cl| Asked::of(&given, Some(cl)).arguments[0].clone();
+            assert_eq!(first(Cl::Clang) == "/Fo./", kept, "{words:?}");
+            assert_eq!(first(Cl::Microsoft), words[0]);
+        }
+    }
+
     /// clang-cl takes all after `--` for files, a directory's option too.
     #[test]
     fn what_the_author_wrote_is_compiled_with_no_option_among_the_files() {
@@ -1350,7 +1394,16 @@ mod tests {
             assert_eq!(asked.sources.len(), sources, "{words:?}");
             let names = asked.outputs().into_iter();
             let names = names.map(|path| path.file_name().unwrap().to_owned());
-            assert_eq!(names.collect::<Vec<_>>(), outputs, "{words:?}");
+            let outputs = outputs.into_iter().map(|name| match name {
+                "a" => program_of(Some(name.into()), cfg!(windows)),
+                "a.out" => program_of(None, cfg!(windows)),
+                name => name.into(),
+            });
+            assert_eq!(
+                names.collect::<Vec<_>>(),
+                outputs.collect::<Vec<_>>(),
+                "{words:?}"
+            );
         }
         let place = Place {
             workspace: std::env::current_dir().unwrap(),

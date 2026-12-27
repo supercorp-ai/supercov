@@ -257,7 +257,7 @@ fn a_program_that_fails_proves_nothing() {
     );
     edit_later(&project, "src/w.c", "return n ?", "return m ?");
     let ran = project.supercov(&["--", "make", "test"]);
-    let said = format!("{}{}", ran.stdout(), ran.stderr());
+    let said = format!("{}{}", ran.stdout(), ran.stderr()).replace('\\', "/");
     assert_eq!(ran.code(), 1, "{said}");
     contains_all(
         &said,
@@ -582,7 +582,7 @@ fn verdicts(project: &Project) -> Vec<String> {
 const MUTATED: &str = "#include <stdlib.h>\n\
     int less(int a, int b) { return a<b; }\n\
     int sum(int n) {\n\
-    int i, all = 0;\n\
+    int all = 0; long long i;\n\
     for (i = 0; i < n; i++)\n\
     all += i;\n\
     return all;\n\
@@ -755,6 +755,9 @@ fn mutants_run_the_way_their_tests_can() {
     is("here", "killed");
     is("wrote", "killed");
     is("once", "error (`");
+    let once = said.iter().find(|said| said.contains("once.c")).unwrap();
+    let why = "also fails without a mutant (exit status: 3)";
+    assert!(once.contains(why), "{once}");
     is("run", "killed");
 }
 
