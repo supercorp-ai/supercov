@@ -1,6 +1,6 @@
 # Supported languages and test suites
 
-Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, and PHP today. Start with
+Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, and C# today. Start with
 the same test command the repository already uses; Supercov detects supported
 runners inside that command.
 
@@ -13,6 +13,7 @@ npx supercov -- rspec
 npx supercov -- go test ./...
 npx supercov -- mvn test
 npx supercov -- vendor/bin/phpunit
+npx supercov -- dotnet test
 ```
 
 ## Language support
@@ -28,6 +29,7 @@ npx supercov -- vendor/bin/phpunit
 | Java | Available | `npx supercov -- mvn test` | PIT 1.17.1's mutants |
 | Kotlin | Available | `npx supercov -- ./gradlew test` | PIT 1.17.1's mutants |
 | PHP | Available | `npx supercov -- vendor/bin/phpunit` | Infection 0.35.16's mutants |
+| C# | Available | `npx supercov -- dotnet test` | Not yet |
 | Zig | Coming soon | — | — |
 | C | Coming soon | — | — |
 
@@ -1083,6 +1085,70 @@ npx supercov -- vendor/bin/pest
 npx supercov -- php artisan test
 npx supercov -- composer test
 npx supercov mutants -- vendor/bin/phpunit
+```
+
+## C#
+
+| Runner | Attribution | Current requirement | Mutation testing |
+| --- | --- | --- | --- |
+| xUnit 2, 3 and 4 | Exact per test, each row of a theory its own | .NET 8 SDK or newer | Not yet |
+| NUnit 3 to 5 | Exact per test, each case its own | — | Not yet |
+| MSTest 2 to 4 | Exact per test, each row of data its own | — | Not yet |
+| TUnit, another framework, or a program of your own | Aggregate: its coverage counts run-wide | — | Not yet |
+
+Supercov runs your own command in an isolated copy of the project, and
+compiles the C# there in the compiler's place: the same sources and options,
+with probes in your own code. It adds no package and changes no file of yours.
+What it compiles with is the compiler of the SDK your project uses, so every C#
+that SDK knows is measured, source generators' work beside it. The first run
+of a project builds Supercov's own part with that compiler, in a few seconds;
+later runs find it, and compile only what you changed since the last one.
+
+A test is credited with what it ran, on any thread and after every `await`, so
+tests that run at the same time keep their coverage apart. The constructor and
+`Dispose` of a test's class, `[SetUp]` and `[TestInitialize]` belong to each
+test. What runs once for several tests, such as a fixture of a class, is a
+set-up of its own, and what runs outside every test counts for the run and for
+no test. A request to ASP.NET Core's `TestServer` (`WebApplicationFactory`) is
+handled in the name of the test that sent it.
+
+Every method, accessor, lambda and statement is measured, and every branch
+and decision: `if`, loops and `?:`; `&&` and `||` as a value; each `case`,
+each arm of a `switch` expression and its `when`; `??`, `??=` and `?.`. The
+value of an arm is a statement too, so an arm on a line of its own is a line
+that is covered or not. A pattern that declares a variable
+(`value is string s && s.Length > 2`) is a condition like any other. A few
+places allow no probe. They are left as they are, and the run names each: a
+lambda that is data for a query provider (an expression tree), a condition
+whose operands are no `bool`, and one of `dynamic`.
+
+A library built for several frameworks is compiled for each, and its code is
+counted once: covered where a test of any of them reached it.
+
+A few things to know:
+
+- F#, Visual Basic, Razor views and components, and .NET Framework's own
+  MSBuild (`msbuild.exe`) are not measured. Such projects build as ever beside
+  the C# ones.
+- Code marked `[ExcludeFromCodeCoverage]`, and what a source generator or a
+  tool wrote (`*.g.cs`, `*.Designer.cs`), is left out.
+- The measured build runs no analyzers and prints no warnings: your own build
+  does. A project that treats warnings as errors and has some passes here.
+- With `--no-build` or `--no-restore` Supercov builds or restores the same
+  target in the copy first, as nothing is built there yet.
+- `dotnet test` is measured through VSTest and, where your `global.json` says
+  so, through Microsoft's own testing platform.
+- A test that MSTest ignores is not in the list of tests: it tells no one of
+  it. xUnit's and NUnit's are there, as skipped.
+- A test that reads a method's compiled code, and does not only run it, sees
+  the probes in it, and may fail.
+- What a program that a test starts ran counts for the run, and for no test.
+- In Docker, run Supercov inside the container that has the SDK.
+
+```sh
+npx supercov -- dotnet test
+npx supercov -- dotnet test tests/Shop.Tests -c Release --filter Category=unit
+npx supercov -- dotnet vstest tests/Shop.Tests/bin/Release/net8.0/Shop.Tests.dll
 ```
 
 ## Containers, VMs, and remote execution

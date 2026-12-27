@@ -2603,6 +2603,32 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
             vec![r#"composer.json={"require":{"php":"^8.4"}}"#],
             Err("No test command found here"),
         ),
+        // .NET: the solution, or the project where there is none.
+        (
+            "a .NET solution",
+            vec!["Shop.sln", "src/Shop/Shop.csproj", "tests/Tests.csproj"],
+            Ok(("dotnet test", "from Shop.sln")),
+        ),
+        (
+            "a .NET project",
+            vec!["Shop.Tests.csproj"],
+            Ok(("dotnet test", "from Shop.Tests.csproj")),
+        ),
+        (
+            "a .NET solution of one project",
+            vec!["Shop.slnx", "Shop.csproj"],
+            Ok(("dotnet test", "from Shop.slnx")),
+        ),
+        (
+            "a .NET solution beside another project",
+            vec!["Shop.sln", "Build.csproj"],
+            Ok(("dotnet test Shop.sln", "from Shop.sln")),
+        ),
+        (
+            "two .NET solutions",
+            vec!["Shop.sln", "Tools.sln", "Shop.csproj"],
+            Err("there are several here: Shop.sln, Tools.sln, Shop.csproj"),
+        ),
         // Several languages, or one and a doubt: none is chosen.
         (
             "JavaScript and Go",

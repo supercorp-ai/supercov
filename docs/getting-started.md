@@ -35,7 +35,7 @@ When it finishes, review the test change and coverage comparison in your
 conversation. Ask separately if you want a commit or pull request.
 
 No account, config file, import, custom reporter, or hosted service is required.
-Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, and PHP today.
+Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, and C# today.
 
 ## What the agent does
 
@@ -55,8 +55,8 @@ the same complete command your project uses before merging or deploying.
 If the project has several suites, tell it which one to use.
 
 `npx supercov test` finds the command itself, from `package.json`,
-`Cargo.toml`, `go.mod`, Maven, Gradle, pytest, Ruby's files or
-`composer.json`, and says which it chose.
+`Cargo.toml`, `go.mod`, Maven, Gradle, pytest, Ruby's files, `composer.json` or
+a .NET solution, and says which it chose.
 
 Supercov runs that command in an isolated, instrumented copy of the project.
 The command keeps its normal arguments, environment, output, and exit status.
@@ -161,7 +161,8 @@ if anything is missing.
 - for Java and Kotlin, JDK 17 or newer, with Maven or Gradle;
 - for Python, CPython 3.9 or newer with pytest or unittest;
 - for Ruby, Ruby 3.3 or newer with RSpec, Minitest, test-unit or Cucumber;
-- for PHP, PHP 7.4 or newer with PHPUnit or Pest.
+- for PHP, PHP 7.4 or newer with PHPUnit or Pest;
+- for C#, the .NET 8 SDK or newer, with xUnit, NUnit or MSTest.
 
 The CLI is a native binary. `npx supercov` picks the build for your operating
 system and architecture, and nothing is compiled on install; the same binary is

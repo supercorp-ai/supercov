@@ -1,0 +1,1 @@
+- Rust, on macOS and Windows: a file you edit while a run is still building is always compiled again by the next run. The copy of the project kept the file's own time, which could be older than what was built without the edit.
