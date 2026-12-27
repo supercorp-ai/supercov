@@ -19,6 +19,7 @@ use std::process::{Command, Output, Stdio};
 use object::{Object, ObjectSection};
 use serde::{Deserialize, Serialize};
 
+use crate::cpp_msvc::{self, Cl};
 use crate::cpp_project::{DROPPED, Dropped, Layout, Plan, State, is_unit, replace};
 use crate::cpp_writer::{Edit, Mark};
 use crate::fault_fs as fs;
@@ -28,6 +29,10 @@ use crate::workspace::{create_link, lexical_normalize};
 /// The name CMake is told: what comes after it is the compiler and its
 /// arguments.
 pub(crate) const LAUNCHER: &str = "supercov-compiler";
+
+/// What Visual Studio is told its compiler is called: the one it has besides
+/// is only in the `PATH` of its own.
+pub(crate) const VISUAL_STUDIO: &str = "supercov-cl";
 
 /// Programs that run the compiler they are given.
 const LAUNCHERS: [&str; 6] = [
@@ -41,6 +46,9 @@ const LAUNCHERS: [&str; 6] = [
 
 /// The names of compilers, and `-` with a version may be after each.
 const COMPILERS: [&str; 8] = ["c++", "c89", "c99", "cc", "clang", "clang++", "g++", "gcc"];
+
+/// Those of Windows, where alone the first is a compiler.
+const OF_WINDOWS: [&str; 2] = ["cl", "clang-cl"];
 
 /// Set for what a compiler starts: a wrapped one that starts another.
 const COMPILING: &str = "SUPERCOV_CPP_COMPILING";
@@ -79,12 +87,16 @@ pub(crate) struct Compiled {
 /// The name a program was started by.
 fn name_of(program: &Path) -> String {
     let name = program.file_name().unwrap_or_default().to_string_lossy();
-    name.trim_end_matches(".exe").to_owned()
+    match name.rsplit_once('.') {
+        Some((name, ending)) if ending.eq_ignore_ascii_case("exe") => name.to_owned(),
+        _ => name.into_owned(),
+    }
 }
 
 /// Every name in `PATH` that is a compiler's or runs one.
 fn compiler_names(paths: &OsStr) -> BTreeSet<String> {
-    let known = COMPILERS.iter().chain(&LAUNCHERS);
+    let of_windows = OF_WINDOWS.iter().filter(|_| cfg!(windows));
+    let known = COMPILERS.iter().chain(&LAUNCHERS).chain(of_windows);
     let mut names = known
         .map(|name| (*name).to_owned())
         .collect::<BTreeSet<_>>();
@@ -116,15 +128,25 @@ pub(crate) fn make_tools(state: &State, program: &Path, paths: &OsStr) -> Result
     let failed = |error: std::io::Error| format!("{}: {error}", tools.display());
     // fault-site: cpp-compiler.make-tools
     fs::create_dir_all(&tools).map_err(failed)?;
+    let launcher = tools.join(executable(LAUNCHER));
+    link(program, &launcher).map_err(failed)?;
+    // Windows lets few make a link: then there is one copy, by many names.
+    let first = if fs::read_link(&launcher).is_ok() {
+        program
+    } else {
+        &launcher
+    };
+    if cfg!(windows) {
+        link(first, &tools.join(executable(VISUAL_STUDIO))).map_err(failed)?;
+    }
     let real = names_in(paths, None);
     for name in compiler_names(paths) {
         // One that is not here is not here for the project's build either.
-        if name != LAUNCHER && !real.contains(&name) {
-            continue;
+        if real.contains(&name) {
+            link(first, &tools.join(executable(&name))).map_err(failed)?;
         }
-        link(program, &tools.join(executable(&name))).map_err(failed)?;
     }
-    link(program, &tools.join(executable(LAUNCHER))).map_err(failed)
+    Ok(())
 }
 
 fn executable(name: &str) -> String {
@@ -158,7 +180,7 @@ pub fn called_as_a_compiler() -> Option<i32> {
     let mut arguments = std::env::args_os();
     let program = PathBuf::from(arguments.next()?);
     let name = name_of(&program);
-    if name.starts_with("supercov") && name != LAUNCHER {
+    if name.starts_with("supercov") && name != LAUNCHER && name != VISUAL_STUDIO {
         return None;
     }
     let paths = std::env::var_os("PATH").unwrap_or_default();
@@ -204,6 +226,7 @@ fn run(tools: &Path, name: &str, paths: &OsStr, mut arguments: Vec<OsString>) ->
             arguments.remove(0);
             real_program(tools, &compiler, paths)
         }
+        None if name == VISUAL_STUDIO => real_program(tools, OsStr::new("cl"), paths),
         None => real_program(tools, OsStr::new(name), paths),
     };
     let Some(compiler) = compiler else {
@@ -211,7 +234,8 @@ fn run(tools: &Path, name: &str, paths: &OsStr, mut arguments: Vec<OsString>) ->
         return 127;
     };
     let nested = std::env::var_os(COMPILING).is_some();
-    let asked = Asked::of(&arguments);
+    let cl = Cl::of(&compiler);
+    let asked = Asked::of(&arguments, cl);
     let state = State(tools.with_file_name("").components().collect());
     let place = state.json::<Place>("place.json");
     if nested || !asked.compiles || asked.is_a_check(&place) {
@@ -221,6 +245,7 @@ fn run(tools: &Path, name: &str, paths: &OsStr, mut arguments: Vec<OsString>) ->
         state,
         place,
         compiler,
+        cl,
         asked,
     }
     .run()
@@ -259,6 +284,8 @@ struct Asked {
     /// Whether it stops before it links.
     objects: bool,
     compiles: bool,
+    /// What it asks of a compiler that has Microsoft's options.
+    of_cl: Option<cpp_msvc::Asked>,
 }
 
 /// Options whose value is the next argument.
@@ -315,12 +342,16 @@ fn words(text: &str) -> Vec<OsString> {
 }
 
 impl Asked {
-    fn of(given: &[OsString]) -> Self {
+    fn of(given: &[OsString], cl: Option<Cl>) -> Self {
         let mut arguments = Vec::with_capacity(given.len());
         for argument in given {
             let text = argument.to_string_lossy();
             let file = text.strip_prefix('@').and_then(|file| fs::read(file).ok());
             match file {
+                Some(file) if cl.is_some() => {
+                    let words = cpp_msvc::words(&cpp_msvc::decoded(&file));
+                    arguments.extend(words.into_iter().map(OsString::from));
+                }
                 Some(file) => arguments.extend(words(&String::from_utf8_lossy(&file))),
                 None => arguments.push(argument.clone()),
             }
@@ -331,7 +362,16 @@ impl Asked {
             output: None,
             objects: false,
             compiles: true,
+            of_cl: None,
         };
+        if cl.is_some() {
+            let of_cl = cpp_msvc::Asked::of(&arguments);
+            asked.sources.clone_from(&of_cl.sources);
+            asked.compiles = of_cl.compiles;
+            asked.of_cl = Some(of_cl);
+            asked.arguments = arguments;
+            return asked;
+        }
         let mut language = None;
         let mut value_of = None;
         for (index, argument) in arguments.iter().enumerate() {
@@ -379,7 +419,7 @@ impl Asked {
     /// the compiler can do, or a test compiles something elsewhere.
     fn is_a_check(&self, place: &Place) -> bool {
         let source = absolute(self.source());
-        let text = source.to_string_lossy();
+        let text = source.to_string_lossy().replace('\\', "/");
         [
             "/CMakeScratch/",
             "/CMakeTmp/",
@@ -394,6 +434,11 @@ impl Asked {
 
     /// The files it writes: an object for each source, or the program.
     fn outputs(&self) -> Vec<PathBuf> {
+        if let Some(of_cl) = &self.of_cl {
+            let sources = self.sources.iter().map(|index| &self.arguments[*index]);
+            let objects = sources.map(|source| of_cl.object(&source.to_string_lossy()));
+            return objects.map(|object| absolute(&object)).collect();
+        }
         if let Some(output) = &self.output {
             return vec![absolute(output)];
         }
@@ -426,8 +471,12 @@ struct Compile {
     state: State,
     place: Place,
     compiler: PathBuf,
+    cl: Option<Cl>,
     asked: Asked,
 }
+
+/// The longest command Windows takes, in letters, with room for the rest.
+const LONGEST: usize = 30_000;
 
 /// Whether an argument is one that makes an error of a warning, or leaves the
 /// object for the linker to compile: no mark can be read from such a one.
@@ -436,19 +485,60 @@ fn is_left_out(argument: &OsStr) -> bool {
     text == "-pedantic-errors" || text.starts_with("-Werror") || text.starts_with("-flto")
 }
 
+/// `arguments` in a file, where they are more than a command can hold.
+fn in_a_file(arguments: Vec<OsString>, cl: bool, at: &Path) -> Vec<OsString> {
+    let length = arguments.iter().map(|argument| argument.len() + 3);
+    if !cfg!(windows) || length.sum::<usize>() < LONGEST {
+        return arguments;
+    }
+    let text = if cl {
+        cpp_msvc::response(&arguments)
+    } else {
+        let escaped = arguments.iter().map(|argument| {
+            let argument = argument.to_string_lossy().replace('\\', "\\\\");
+            format!("\"{}\"\n", argument.replace('"', "\\\""))
+        });
+        escaped.collect::<String>().into_bytes()
+    };
+    match fs::write(at, text) {
+        Ok(()) => vec![format!("@{}", at.display()).into()],
+        Err(_) => arguments,
+    }
+}
+
 impl Compile {
     fn command(&self, arguments: impl Iterator<Item = OsString>) -> Command {
         let mut command = Command::new(&self.compiler);
+        let file = self
+            .state
+            .0
+            .join("marks")
+            .join(format!("{}.rsp", std::process::id()));
         command
-            .args(arguments)
+            .args(in_a_file(arguments.collect(), self.cl.is_some(), &file))
             .env(COMPILING, "1")
             .stderr(Stdio::piped())
-            .stdout(Stdio::inherit());
+            .stdout(match self.cl {
+                // Microsoft's compiler writes its errors there.
+                Some(_) => Stdio::piped(),
+                None => Stdio::inherit(),
+            });
         command
     }
 
     fn compile(&self, more: &[&str]) -> std::io::Result<Output> {
         let kept = self.asked.arguments.iter();
+        if let Some(cl) = self.cl {
+            // What comes after `--` is all files, and after `/link` the linker's.
+            let quiet = cl.quiet().iter().chain(more).map(OsString::from);
+            let kept = kept.filter(|argument| !cpp_msvc::is_left_out(argument));
+            let mut command = self.command(quiet.chain(kept.cloned()));
+            if !more.is_empty() {
+                // For its errors to be in a language that is known here.
+                command.env("VSLANG", "1033");
+            }
+            return command.launch_output();
+        }
         let kept = kept.filter(|argument| !is_left_out(argument)).cloned();
         // What probes make of the code is nothing to warn of, and where a
         // constant became none, a warning may be an error.
@@ -478,15 +568,51 @@ impl Compile {
             Err(error) => return could_not_start(&self.compiler, &error),
         };
         if first.status.success() {
-            show(&first.stderr);
+            show(&first);
+            self.keep_header();
             self.note(Vec::new());
             return 0;
         }
+        // Visual Studio has many files compiled at once: each by itself says
+        // which of them it is.
+        if self.cl.is_some() && self.asked.sources.len() > 1 {
+            let codes = (0..self.asked.sources.len()).map(|at| self.only(at).run());
+            return codes.fold(0, |worst, code| if worst == 0 { code } else { worst });
+        }
         self.repair(&first).unwrap_or_else(|error| {
             eprintln!("[supercov] {error}");
-            show(&first.stderr);
+            show(&first);
             first.status.code().unwrap_or(1)
         })
+    }
+
+    /// The same for one of its sources.
+    fn only(&self, source: usize) -> Self {
+        let mut others = self.asked.sources.clone();
+        others.remove(source);
+        let arguments = self.asked.arguments.iter().enumerate();
+        let arguments = arguments.filter(|(index, _)| !others.contains(index));
+        let arguments = arguments.map(|(_, argument)| argument.clone());
+        Self {
+            state: self.state.clone(),
+            place: self.place.clone(),
+            compiler: self.compiler.clone(),
+            cl: self.cl,
+            asked: Asked::of(&arguments.collect::<Vec<_>>(), self.cl),
+        }
+    }
+
+    /// Leaves something where a header would be kept compiled: a build that
+    /// asked for the file looks for it, and nothing reads it.
+    fn keep_header(&self) {
+        let header = self
+            .asked
+            .of_cl
+            .as_ref()
+            .and_then(|of_cl| of_cl.header.as_ref());
+        if let Some(header) = header.map(|header| absolute(Path::new(header))) {
+            let _ = fs::write(header, b"");
+        }
     }
 
     /// The first number of the compiler's version.
@@ -511,8 +637,12 @@ impl Compile {
         // What is no fault of Supercov's is the project's to say.
         let plain = self.plain().map_err(said)?;
         if !plain.status.success() {
-            show(&plain.stderr);
+            show(&plain);
             return Ok(plain.status.code().unwrap_or(1));
+        }
+        self.keep_header();
+        if let Some(cl) = self.cl {
+            return self.rounds(first, cl.precise());
         }
         let version = Command::new(&self.compiler)
             .arg("--version")
@@ -535,7 +665,12 @@ impl Compile {
         // GCC counts columns in bytes unasked until 11, which was the first
         // to have the option.
         let old = !clang && self.major() < Some(11);
-        let precise = &precise[..precise.len() - usize::from(old)];
+        self.rounds(first, &precise[..precise.len() - usize::from(old)])
+    }
+
+    /// Takes out what is refused until nothing is, or compiles the author's.
+    fn rounds(&self, first: &Output, precise: &[&str]) -> Result<i32, String> {
+        let said = |error: std::io::Error| error.to_string();
         let layout = self.state.json::<Layout>("layout.json");
         let mut dropped = self.state.json::<Dropped>(DROPPED);
         let mut files = BTreeMap::new();
@@ -543,10 +678,11 @@ impl Compile {
         for _ in 0..ROUNDS {
             let output = self.compile(precise).map_err(said)?;
             if output.status.success() {
+                show_what_it_read(&output);
                 self.note(Vec::new());
                 return Ok(0);
             }
-            last = String::from_utf8_lossy(&output.stderr).into_owned();
+            last = self.said(&output);
             let blamed = self.blame(&last, &layout, &dropped, &mut files);
             if blamed.is_empty() {
                 break;
@@ -563,11 +699,22 @@ impl Compile {
             }
             self.state.keep_json(DROPPED, &dropped)?;
         }
-        let first = String::from_utf8_lossy(&first.stderr);
+        let first = self.said(first);
         self.log("refused.log", if last.is_empty() { &first } else { &last });
         let plain = self.plain().map_err(said)?;
+        show_what_it_read(&plain);
         self.note(self.files_of_the_plain());
         Ok(plain.status.code().unwrap_or(1))
+    }
+
+    /// The errors in what a compiler wrote, as GCC would put them.
+    fn said(&self, output: &Output) -> String {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        if self.cl.is_none() {
+            return errors.into_owned();
+        }
+        let more = String::from_utf8_lossy(&output.stdout);
+        cpp_msvc::as_gcc(&format!("{more}\n{errors}"))
     }
 
     /// Keeps the first error in what a compiler `said`, for whoever wants to
@@ -589,6 +736,29 @@ impl Compile {
     fn files_of_the_plain(&self) -> Vec<String> {
         const ALONE: [&str; 4] = ["-c", "-MD", "-MMD", "-MP"];
         const WITH_A_FILE: [&str; 4] = ["-MF", "-MQ", "-MT", "-o"];
+        let local = |path: &str| {
+            let path = absolute(Path::new(path));
+            let local = path.strip_prefix(&self.place.root).ok()?;
+            Some(local.to_string_lossy().replace('\\', "/"))
+        };
+        if self.cl.is_some() {
+            // It writes nothing then but the names of what it reads.
+            let more = ["/Zs", "/showIncludes"].map(OsString::from);
+            let arguments = more.into_iter().chain(self.plain_arguments());
+            let told = self.command(arguments).launch_output();
+            let told = told.map(|output| [output.stdout, output.stderr].concat());
+            let told = String::from_utf8_lossy(&told.unwrap_or_default()).into_owned();
+            let source = self.asked.source().to_string_lossy().into_owned();
+            let own = local(&source).or_else(|| {
+                let path = absolute(Path::new(&source));
+                let path = path.strip_prefix(&self.place.workspace).ok()?;
+                Some(path.to_string_lossy().replace('\\', "/"))
+            });
+            return own
+                .into_iter()
+                .chain(cpp_msvc::included(&told).filter_map(local))
+                .collect();
+        }
         let mut arguments = Vec::new();
         let mut given = self.plain_arguments().into_iter();
         while let Some(argument) = given.next() {
@@ -605,12 +775,8 @@ impl Compile {
         let rule = rule.map(|output| output.stdout).unwrap_or_default();
         let rule = String::from_utf8_lossy(&rule).replace("\\\n", " ");
         let read = words(&rule).into_iter();
-        let read = read.filter_map(|word| {
-            let path = absolute(Path::new(&word));
-            let local = path.strip_prefix(&self.place.root).ok()?;
-            Some(local.to_string_lossy().replace('\\', "/"))
-        });
-        read.collect()
+        read.filter_map(|word| local(&word.to_string_lossy()))
+            .collect()
     }
 
     /// Compiles what the author wrote: the project's own files, but for what
@@ -633,9 +799,17 @@ impl Compile {
             let own = self.place.root.join(local);
             (!of_a_build(local) && own.exists()).then_some(own)
         };
+        let directories = match self.cl {
+            Some(_) => &cpp_msvc::DIRECTORIES[..],
+            None => &DIRECTORIES,
+        };
+        let beside_it = if self.cl.is_some() { "/I" } else { "-iquote" };
         let mut arguments = Vec::new();
         let mut directory = None;
         for (index, argument) in self.asked.arguments.iter().enumerate() {
+            if self.cl.is_some() && cpp_msvc::is_left_out(argument) {
+                continue;
+            }
             let text = argument.to_string_lossy();
             if let Some(option) = directory.take() {
                 if let Some(own) = own(Path::new(argument)) {
@@ -644,16 +818,16 @@ impl Compile {
                 arguments.push(argument.clone());
                 continue;
             }
-            directory = DIRECTORIES.into_iter().find(|option| *option == text);
+            directory = directories.iter().find(|option| **option == text);
             if self.asked.sources.contains(&index) {
                 let source = Path::new(argument);
                 let beside = source.parent().unwrap_or(source);
-                arguments.extend(["-iquote".into(), absolute(beside).into_os_string()]);
+                arguments.extend([beside_it.into(), absolute(beside).into_os_string()]);
                 let own = own(source).map(PathBuf::into_os_string);
                 arguments.push(own.unwrap_or_else(|| argument.clone()));
                 continue;
             }
-            let together = DIRECTORIES.iter().find_map(|option| {
+            let together = directories.iter().find_map(|option| {
                 let path = text.strip_prefix(option)?;
                 let own = own(Path::new(path)).filter(|_| !path.is_empty())?;
                 Some([OsString::from(option), own.into_os_string()])
@@ -667,26 +841,41 @@ impl Compile {
     /// Writes down what is in the objects that were written. What cannot be
     /// read has no marks, and what is in it counts as never compiled.
     fn note(&self, plain: Vec<String>) {
-        let source = absolute(self.asked.source());
-        let source = source
-            .strip_prefix(&self.place.workspace)
-            .unwrap_or(&source);
+        let sources = self.asked.sources.iter();
+        let sources = sources.map(|index| {
+            let source = absolute(Path::new(&self.asked.arguments[*index]));
+            let local = source.strip_prefix(&self.place.workspace);
+            local
+                .unwrap_or(&source)
+                .to_string_lossy()
+                .replace('\\', "/")
+        });
+        // A program of several files is one object.
+        let mut sources = sources.collect::<Vec<_>>().into_iter();
+        let first = sources.next().unwrap_or_default();
+        let sources = std::iter::once(first.clone()).chain(sources);
+        let sources = sources.chain(std::iter::repeat(first));
         let layout = self.state.json::<Layout>("layout.json");
         let digests = self.state.json::<BTreeMap<String, String>>("digests.json");
         let firsts = layout.files.iter();
         let firsts = firsts.map(|(file, (first, kept))| (*first, *kept, file));
         let mut firsts = firsts.collect::<Vec<_>>();
         firsts.sort_unstable();
-        for object in self.asked.outputs() {
+        for (object, source) in self.asked.outputs().into_iter().zip(sources) {
             // fault-site: cpp-compiler.note.read
-            let bytes = fs::read(&object).unwrap_or_default();
+            let mut bytes = fs::read(&object).unwrap_or_default();
             let mut compiled = Compiled {
-                source: source.to_string_lossy().replace('\\', "/"),
+                source,
                 object,
                 files: BTreeMap::new(),
                 plain: plain.clone(),
             };
-            for mark in marks(&bytes) {
+            let marks = marks(&mut bytes, self.cl == Some(Cl::Microsoft));
+            if self.cl == Some(Cl::Microsoft) && !marks.is_empty() {
+                // The linker need not read them again.
+                let _ = fs::write(&compiled.object, &bytes);
+            }
+            for mark in marks {
                 let place = firsts.partition_point(|(first, ..)| *first <= mark);
                 let Some((first, kept, file)) = firsts[..place].last() else {
                     continue;
@@ -995,15 +1184,38 @@ fn put_in_place(path: &Path, text: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn show(text: &[u8]) {
-    let _ = std::io::stderr().write_all(text);
+fn show(output: &Output) {
+    let _ = std::io::stdout().write_all(&output.stdout);
+    let _ = std::io::stderr().write_all(&output.stderr);
 }
 
-/// The numbers a compiler left in an object file.
-fn marks(bytes: &[u8]) -> Vec<u32> {
-    let Ok(file) = object::File::parse(bytes) else {
+/// A build finds out there which headers a file is made of.
+fn show_what_it_read(output: &Output) {
+    let _ = std::io::stdout().write_all(&output.stdout);
+}
+
+/// The numbers a compiler left in an object file. Those `among_directives`
+/// are taken out of there.
+fn marks(bytes: &mut [u8], among_directives: bool) -> Vec<u32> {
+    let Ok(file) = object::File::parse(&*bytes) else {
         return Vec::new();
     };
+    if among_directives {
+        let directives = file.section_by_name(".drectve");
+        let range = directives.and_then(|section| section.file_range());
+        let range = range.map(|(start, size)| start as usize..(start + size) as usize);
+        let Some(text) = range.and_then(|range| bytes.get_mut(range)) else {
+            return Vec::new();
+        };
+        let found = cpp_msvc::marks(text);
+        for (_, word) in &found {
+            text[word.clone()].fill(b' ');
+        }
+        let mut marks = found.into_iter().map(|(mark, _)| mark).collect::<Vec<_>>();
+        marks.sort_unstable();
+        marks.dedup();
+        return marks;
+    }
     let sections = file.sections();
     let ours = sections.filter(|section| matches!(section.name(), Ok(".scv" | "__scv")));
     let mut marks = ours
@@ -1021,7 +1233,7 @@ mod tests {
     use super::*;
 
     fn asked(words: &[&str]) -> Asked {
-        Asked::of(&words.iter().map(OsString::from).collect::<Vec<_>>())
+        Asked::of(&words.iter().map(OsString::from).collect::<Vec<_>>(), None)
     }
 
     #[test]
@@ -1145,7 +1357,7 @@ mod tests {
 
     #[test]
     fn nothing_that_is_no_object_has_marks() {
-        assert!(marks(b"").is_empty());
-        assert!(marks(b"no object").is_empty());
+        assert!(marks(&mut [], false).is_empty());
+        assert!(marks(&mut b"no object".to_owned(), true).is_empty());
     }
 }

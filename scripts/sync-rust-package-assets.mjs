@@ -189,7 +189,7 @@ const mappings = [
     "runner.dart",
     "supercov.dart",
   ]),
-  ...runtimeFiles("cpp", ["scv_hook.h", "scv_mut.h", "scv_rt.h"]),
+  ...runtimeFiles("cpp", ["scv_hook.h", "scv_mut.h", "scv_rt.h", "scv_win.h"]),
   ...runtimeFiles("php", [
     "supercov_runtime.php",
     "supercov_phpunit.php",
