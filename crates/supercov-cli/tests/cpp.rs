@@ -59,6 +59,66 @@ fn project(label: &str, files: &[(&str, &str)]) -> Project {
     project
 }
 
+/// Does what Meson does of a project of one test.
+#[cfg(unix)]
+const MESON: &str = r#"#!/bin/sh
+case $1 in
+setup)
+    [ $# = 3 ] || { [ "$2" = -Dmode=fast ] && [ "$CC" = cc ] || exit 3; shift; }
+    mkdir -p "$2/meson-private"
+    echo "$3" > "$2/meson-private/coredata.dat" ;;
+compile)
+    from=$(cat "$3/meson-private/coredata.dat")
+    cc -o "$3/w_test" "$from/src/w.c" "$from/tests/w_test.c" ;;
+test)
+    "$3/w_test" ;;
+esac
+"#;
+
+/// A build that Meson set up is set up in the copy with the same options and
+/// compiler, and one that is not there yet as Meson would.
+#[cfg(unix)]
+#[test]
+fn a_build_of_meson_is_set_up_again_in_the_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-meson",
+        &[
+            ("meson.build", "project('w', 'c')\n"),
+            (".gitignore", "build/\n"),
+            ("tools/meson", MESON),
+        ],
+    );
+    let meson = project.root.join("tools/meson");
+    std::fs::set_permissions(&meson, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![project.root.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let paths = std::env::join_paths(paths).unwrap().into_string().unwrap();
+    let measures = |variables: &[(&str, &str)]| {
+        let mut settings = vec![("PATH", paths.as_str())];
+        settings.extend(variables);
+        let ran = project.supercov_with(&["--", "meson", "test", "-C", "build"], &settings);
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        let said = ran.stderr();
+        assert!(said.contains("coverage: 1 test(s) across 1"), "{said}");
+    };
+    measures(&[]);
+    project.write(
+        "build/meson-private/cmd_line.txt",
+        "[options]\nmode = fast\n",
+    );
+    project.write(
+        "build/meson-info/intro-compilers.json",
+        r#"{"host": {"c": {"exelist": ["ccache", "cc"]}}}"#,
+    );
+    measures(&[]);
+    // Set up already, and with a compiler somebody named.
+    measures(&[("CC", "cc")]);
+}
+
 /// Whether the run made to fail at `place` did: a fault nothing reaches
 /// would leave the run to pass for any reason.
 fn fired_at(stderr: &str, place: &str) -> bool {

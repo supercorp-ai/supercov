@@ -193,8 +193,25 @@ try {
   }
 
   if (asked('program')) withoutAFramework();
+  if (asked('meson') && !windows) builtByMeson();
 } finally {
   rmSync(temporary, { recursive: true, force: true, maxRetries: 5 });
+}
+
+/** A build that Meson set up, tested by Meson and by Ninja. */
+function builtByMeson() {
+  const project = resolve(temporary, 'meson');
+  cpSync(fixture, project, { recursive: true });
+  writeFileSync(resolve(project, '.gitignore'), 'build/\n.supercov/\n');
+  succeeds('git', ['init', '-q', '.'], project);
+  succeeds('meson', ['setup', 'build', '-Dchecked=true', '-Dbuildtype=release'], project);
+  for (const command of [['meson', 'test', '-C', 'build'], ['ninja', '-C', 'build', 'test']]) {
+    measured(project, command);
+    assert.deepEqual(outcomes(project), { passed: 6, failed: 0, skipped: 0 });
+    assertScenarios(project, { scenarios: PLAIN, named: (name) => `program ${name}` });
+  }
+  assertMutants(project, ['meson', 'test', '-C', 'build'], Object.values(LIVE));
+  console.log('[cpp-coverage] a build of Meson: the same by meson and by ninja');
 }
 
 /** Programs that are tests by themselves, and what a build may ask of one. */

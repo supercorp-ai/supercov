@@ -1272,6 +1272,8 @@ How the copy is built depends on your command:
   copy with everything your own cache says, and built. One you never
   configured is configured with the defaults, so configure it first where the
   tests need an option (`-DBUILD_TESTING=ON`).
+- With Meson (`meson test -C build`, `ninja -C build test`), the build directory
+  is set up again in the copy with the options and the compiler you gave it.
 - A command that builds by itself (`make test`, `cmake -B build && …`) does so
   in the copy. The compiler it calls, `cc`, `g++-14`, `clang++` or what `CC`
   and `CXX` name, is called through Supercov.
@@ -1298,7 +1300,7 @@ A few places allow no probe, and the run names each:
   What ran in it is not observed, and the run says so.
 
 Not measured yet: C++20 modules, builds that call a compiler by its full path
-from a hand-written makefile, and builds by Bazel, Meson or a Visual Studio
+from a hand-written makefile, and builds by Bazel or a Visual Studio
 project that CMake did not make. A test
 that compares the text of your source files sees the probes.
 

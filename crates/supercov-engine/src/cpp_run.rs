@@ -334,10 +334,17 @@ impl InCopy<'_> {
                     .0
                     .join(format!("{}-{}.log", step.name, preparation.len()));
                 let _ = fs::remove_file(&log);
+                let mut spec = command(step.program.into(), step.arguments, Some(log));
+                let environment = spec.environment.get_or_insert_default();
+                for (name, value) in step.settings {
+                    if !environment.iter().any(|(known, _)| *known == name) {
+                        environment.push((name, value));
+                    }
+                }
                 preparation.push(ExecutionPhase {
                     name: step.name,
                     kind: PhaseKind::Build,
-                    command: command("cmake".into(), step.arguments, Some(log)),
+                    command: spec,
                 });
             }
         }

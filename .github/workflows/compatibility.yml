@@ -530,12 +530,12 @@ jobs:
       - run: cargo build -p supercov
       - if: matrix.compiler == 'gcc-9'
         run: sudo apt-get update -q && sudo apt-get install -yq g++-9
-      # Boost.Test is all in its headers.
+      # Boost.Test is all in its headers. Meson is measured on Linux and macOS.
       - shell: bash
         run: |
           case "$RUNNER_OS" in
-            Linux) sudo apt-get update -q && sudo apt-get install -yq libboost-test-dev ;;
-            macOS) brew install -q boost ;;
+            Linux) sudo apt-get update -q && sudo apt-get install -yq libboost-test-dev meson ninja-build ;;
+            macOS) brew install -q boost meson ninja ;;
             Windows)
               curl -fsSL --retry 5 --retry-all-errors https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz | tar xz -C "$RUNNER_TEMP" boost_1_86_0/boost
               echo "BOOST_ROOT=$RUNNER_TEMP/boost_1_86_0" >> "$GITHUB_ENV" ;;
