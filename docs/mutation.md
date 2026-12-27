@@ -228,7 +228,7 @@ mutants the tests let survive.
   nothing its imports load and its code can name; for a Rust test, nothing
   its own function can name in any Rust file (a trait implementation's
   method counts where its type is named, as the language calls it
-  unnamed); for a Python or Ruby test, no code its imports load; for any other (a Playwright test, a mutant a
+  unnamed); for a Python, Ruby or Dart test, no code its imports load; for any other (a Playwright test, a mutant a
   server starts with), `runs latest tests affected` finds it unaffected and
   no code but tests' changed. The summary says how many verdicts were kept,
   from which runs and commits (`26 verdict(s) kept from run r5 (commit
