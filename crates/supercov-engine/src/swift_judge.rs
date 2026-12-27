@@ -331,11 +331,19 @@ fn run(
                 continue;
             }
             let reached = (source.base + mutant.by) as usize;
-            let chosen = planned.candidates.iter();
-            let chosen = chosen.filter_map(|candidate| places.get(&candidate.test).copied());
-            let chosen = chosen
+            // What runs once in a process is of the test that came first, and
+            // that can be another one than when the run was measured.
+            let mut chosen = (0..tests.len())
                 .filter(|test| recorded.tests[&tests[*test].name].probes.contains(&reached))
                 .collect::<Vec<_>>();
+            // The likeliest to notice it first, as the plan has them.
+            let likeliest = planned.candidates.iter();
+            let likeliest = likeliest.filter_map(|candidate| places.get(&candidate.test));
+            let likeliest = likeliest.copied().collect::<Vec<_>>();
+            chosen.sort_by_key(|test| {
+                let place = likeliest.iter().position(|likely| likely == test);
+                place.unwrap_or(usize::MAX)
+            });
             let outside = recorded.outside.contains(&reached);
             if chosen.is_empty() && !outside {
                 if !known.contains_key(*id) {
@@ -592,8 +600,8 @@ impl Trial<'_> {
         let judged = self.many_at_once(judged, workers);
         #[cfg(target_os = "macos")]
         let judged = judged.as_slice();
-        // Those whose failure did not come again are looked at with nothing
-        // else running.
+        // Those whose failure did not come again, and those that were late when
+        // the machine was, are looked at with nothing else running.
         let alone = Mutex::new(Vec::new());
         let killed = Mutex::new(Vec::new());
         crate::threads::parallel_map_up_to(judged, workers, |mutant| {
@@ -603,7 +611,14 @@ impl Trial<'_> {
             let started = Instant::now();
             let said = self.tried(mutant);
             let Said::Killed { line, by } = &said else {
-                self.record(mutant, &said, started);
+                if matches!(said, Said::Late(_)) && self.held_up(mutant) {
+                    alone
+                        .lock()
+                        .expect("no thread panics")
+                        .push((mutant, String::new()));
+                } else {
+                    self.record(mutant, &said, started);
+                }
                 return;
             };
             if self.again(mutant, *by) {
@@ -630,7 +645,7 @@ impl Trial<'_> {
             {
                 said = self.not_each_time(mutant).unwrap_or(said);
             }
-            if !matches!(said, Said::Killed { .. }) {
+            if !line.is_empty() && !matches!(said, Said::Killed { .. }) {
                 self.noise
                     .lock()
                     .expect("no thread panics")
@@ -661,6 +676,14 @@ impl Trial<'_> {
             }
         }
         doubts
+    }
+
+    /// Whether the tests of a mutant that is late are so without it too: the
+    /// machine is held up then, and says nothing of the mutant.
+    fn held_up(&self, mutant: &Judged) -> bool {
+        let starts = self.starts_of(&mutant.tests, false);
+        let mut ended = starts.iter().map(|start| self.one(start, NONE));
+        ended.any(|ended| matches!(ended, Ended::Late(_)))
     }
 
     /// What is said of a mutant whose tests failed twice, once they do not.

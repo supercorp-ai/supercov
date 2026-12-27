@@ -1063,7 +1063,8 @@ A failure counts when the test that failed fails again by itself and the same
 tests pass without the mutant. A failure that also comes without a mutant now
 and then has to come back five times. Tests that only pass together with the
 rest of their suite run with it, and tests that need everything run as your own
-command runs them.
+command runs them. A mutant is late
+when its tests are twice and are not without it.
 
 The mutants are Muter's, by its names: `RelationalOperatorReplacement` (`==` to
 `!=`, `<` to `>=`), `ConditionalBoundaryReplacement` (`<` to `<=`),
@@ -1091,6 +1092,8 @@ Limits:
 - The first value of a stored property, a default argument, an enum's raw value
   and code at a file's top level have no mutants: no choice can be made there
   while the program runs.
+- What runs once in a process, such as a function that a `static let` calls, is
+  tried with the test that came first, and not with each that uses its value.
 - A mutant that code outside every test reached too, such as work on a dispatch
   queue, runs your whole command where the tests that reach it let it live.
 - A run records no values, so the weak report tells reached from not reached
