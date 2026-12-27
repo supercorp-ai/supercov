@@ -1959,6 +1959,59 @@ mod tests {
         assert_ne!(time(&fixture.view("src/plain.ts")), old);
     }
 
+    /// What was found for the copy: it has `packages` whole.
+    fn found(fixture: &Fixture, packages: &[&str]) {
+        let found = serde_json::json!({
+            "packages": packages, "around": [], "project": null, "built": [],
+        });
+        let at = fixture.copy(".supercov/own-dependents.json");
+        write(&at, &found.to_string());
+    }
+
+    /// A package that uses the project finds the one in the view, where it is
+    /// there itself. Any other is left where it is.
+    #[test]
+    fn a_package_that_the_copy_has_whole_is_whole_in_the_view() {
+        let fixture = build();
+        let whole = ["node_modules/.pnpm/third@1", "node_modules/@acme/whole"];
+        let stored = "node_modules/.pnpm/third@1/node_modules";
+        for (file, text) in [
+            (&*format!("{stored}/third/lib/index.d.ts"), "third"),
+            ("node_modules/.pnpm/other@1/index.d.ts", "other"),
+            ("node_modules/.pnpm/node_modules/hoisted/a.d.ts", "hoisted"),
+            ("node_modules/@acme/whole/index.d.ts", "whole"),
+            ("node_modules/@acme/dep/index.d.ts", "dep"),
+        ] {
+            write(&fixture.copy(file), text);
+        }
+        let own = Path::new("../../../../src");
+        symlink(own, fixture.copy(&format!("{stored}/own"))).unwrap();
+        found(&fixture, &whole);
+        for _ in 0..2 {
+            fixture.run("", &["--noEmit"]);
+            for (path, is_link) in [
+                (whole[0], false),
+                (whole[1], false),
+                (&*format!("{stored}/third"), false),
+                (&*format!("{stored}/own"), true),
+                ("node_modules/.pnpm/other@1", true),
+                ("node_modules/.pnpm/node_modules/hoisted", true),
+                ("node_modules/@acme/dep", true),
+            ] {
+                assert_eq!(fixture.view(path).is_symlink(), is_link, "{path}");
+            }
+            // `third` finds the text of the author by it.
+            for (file, text) in [("third/lib/index.d.ts", "third"), ("own/a.ts", "author")] {
+                let file = fixture.view(&format!("{stored}/{file}"));
+                assert_eq!(fs::read_to_string(file).unwrap(), text);
+            }
+        }
+        // Not found, each is a link.
+        found(&fixture, &[]);
+        fixture.run("", &["--noEmit"]);
+        assert!(whole.iter().all(|at| fixture.view(at).is_symlink()));
+    }
+
     #[test]
     fn without_a_view_the_compiler_runs_as_it_was_started() {
         let fixture = build();
@@ -1978,6 +2031,10 @@ mod tests {
         fixture.run(BUILD, &[]);
         write(&fixture.copy("node_modules/dep/index.d.ts"), "dep");
         symlink("src", fixture.copy("near")).unwrap();
+        let whole = "node_modules/whole";
+        write(&fixture.copy(&format!("{whole}/index.d.ts")), "whole");
+        symlink("lib", fixture.copy(&format!("{whole}/link"))).unwrap();
+        found(&fixture, &[whole]);
         for step in [
             "fs.file_type#native-typescript.layout.file-type",
             "fs.read_link#native-typescript.layout.read-link",
@@ -1987,6 +2044,10 @@ mod tests {
             "fs.open_with#native-typescript.layout.time",
             "fs.hard_link#native-typescript.layout.file,fs.metadata#native-typescript.layout.file",
             "fs.write#workspace.record-unfolded",
+            "fs.file_type#native-typescript.whole.file-type",
+            "fs.read_link#native-typescript.whole.link",
+            "fs.symlink#native-typescript.whole.link",
+            "fs.hard_link#native-typescript.whole.file,fs.metadata#native-typescript.whole.file",
         ] {
             let ran = during(step, || fixture.run("exit 3", &["-p", "."]));
             as_it_is(ran, "-p .");
@@ -1996,6 +2057,7 @@ mod tests {
             for made in ["near", "node_modules/dep"] {
                 fs::remove_file(fixture.view(made)).unwrap();
             }
+            fs::remove_dir_all(fixture.view(whole)).unwrap();
         }
         // One that cannot be started says so.
         let gone = fixture.root.join("gone");
