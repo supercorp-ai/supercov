@@ -1,0 +1,102 @@
+name: C and C++ mutation validation
+
+# Mull 0.40.0 with Clang 22 against Supercov with Clang 22 and GCC 15, on the
+# public projects of benchmarks/mutation-cpp/compare.py: one project per
+# runner, the tools in turns.
+
+on:
+  push:
+    branches: [bench/mutation-cpp]
+    paths:
+      - .github/workflows/mutation-cpp.yml
+      - benchmarks/mutation-cpp/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-cpp-${{ github.ref }}
+  cancel-in-progress: true
+
+# See mutation-php.yml.
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mutation-cpp
+      - run: cargo build --release -p supercov
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supercov
+          path: target/release/supercov
+          retention-days: 3
+
+  project:
+    needs: build
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: cJSON, rounds: 3 }
+          - { project: CLI11, rounds: 3 }
+          - { project: fmt, rounds: 3 }
+          - { project: yaml-cpp, rounds: 3 }
+          - { project: leveldb, rounds: 1 }
+    env:
+      MULL: "0.40.0"
+      LLVM: "22"
+      GCC: "15"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: supercov
+          path: ${{ runner.temp }}/bin
+      - name: Install Mull and the compilers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir debs && cd debs
+          gh release download "$MULL" --repo mull-project/mull \
+            --pattern "Mull-$MULL-ubuntu-amd64-26.04.deb" \
+            --pattern "Mull-$LLVM-*-ubuntu-amd64-26.04.deb" \
+            --pattern "Mull-Extras-$LLVM-*-ubuntu-amd64-26.04.deb"
+          sudo apt-get update -q
+          sudo apt-get install -y -q ./*.deb catch2 "llvm-$LLVM" "clang-$LLVM" "g++-$GCC" ninja-build
+      - run: |
+          chmod +x "$RUNNER_TEMP/bin/supercov"
+          SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov" python3 -u benchmarks/mutation-cpp/compare.py ${{ matrix.project }} out ${{ matrix.rounds }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.project }}
+          path: out
+
+  summary:
+    needs: project
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - run: |
+          for summary in results/*/summary.json; do
+            echo "### $(jq -r .project "$summary")"
+            echo '```json'
+            cat "$summary"
+            echo '```'
+          done | tee -a "$GITHUB_STEP_SUMMARY"
