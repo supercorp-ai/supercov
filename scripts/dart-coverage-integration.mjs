@@ -194,7 +194,7 @@ function dart() {
   measured(project, ['dart', 'test', 'suites/processes_test.dart']);
   assert.deepEqual(outcomes(project), { passed: 4, failed: 0, skipped: 0 });
   assert.deepEqual(testsOf(project, 'bin/greet.dart:4'), ['a program of the project']);
-  assert.deepEqual(testsOf(project, 'lib/shapes.dart:22'), ['an isolate']);
+  assert.deepEqual(testsOf(project, 'lib/shapes.dart:22'), ['a server', 'an isolate']);
   assert.deepEqual(testsOf(project, 'lib/greeting.dart:6'), ['here']);
   assert.equal(query(project, []).measurement.complete, true);
 
