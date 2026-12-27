@@ -107,30 +107,35 @@ void work(List<TestFile> files, Json job, bool engine, void Function(Object) tel
   final wall = (job['wall'] as int) * 1000, patience = job['patience'] as int;
   var seen = 0, silent = 0;
   final asked = RawReceivePort();
-  asked
-    // The engine of a Flutter test is deleted once it has no such port. An
-    // isolate with nothing left to wait for may end, which tells at once.
-    ..keepIsolateAlive = engine
-    ..handler = (Object? _) {
-      // Dart can lose track of a timer while others in the process come and go:
-      // it then fires up to two minutes late. A timer without delay runs all
-      // that are due (dart-lang/sdk issue 65320).
-      Timer.run(() {});
-      timers.removeWhere((timer, _) => !timer.isActive);
-      final now = clock.elapsedMicroseconds;
-      // The test fails before a timer beyond its own limit is due. A server of
-      // dart:io has one of two minutes.
-      final own = limit;
-      final latest = own == null || now + own > wall ? wall : now + own;
-      if (turns != seen || timers.values.any((due) => due < latest)) {
-        seen = turns;
-        silent = 0;
-      } else if (++silent > quiet) {
-        quiet = silent;
-      }
-      if (silent >= patience) return finish('stuck');
-      tell(true);
-    };
+  // The engine of a Flutter test is deleted once it has no such port. An
+  // isolate with nothing left to wait for may end, which tells at once.
+  if (!engine) {
+    try {
+      (asked as dynamic).keepIsolateAlive = false;
+    } on NoSuchMethodError {
+      // Dart 3.0 has no such ports. The silence tells there.
+    }
+  }
+  asked.handler = (Object? _) {
+    // Dart can lose track of a timer while others in the process come and go:
+    // it then fires up to two minutes late. A timer without delay runs all
+    // that are due (dart-lang/sdk issue 65320).
+    Timer.run(() {});
+    timers.removeWhere((timer, _) => !timer.isActive);
+    final now = clock.elapsedMicroseconds;
+    // The test fails before a timer beyond its own limit is due. A server of
+    // dart:io has one of two minutes.
+    final own = limit;
+    final latest = own == null || now + own > wall ? wall : now + own;
+    if (turns != seen || timers.values.any((due) => due < latest)) {
+      seen = turns;
+      silent = 0;
+    } else if (++silent > quiet) {
+      quiet = silent;
+    }
+    if (silent >= patience) return finish('stuck');
+    tell(true);
+  };
   tell(asked.sendPort);
   runZonedGuarded(() async {
     final declarer = Declarer();

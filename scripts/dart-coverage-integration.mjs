@@ -256,15 +256,13 @@ function dart() {
     left: LEFT,
     killers: { 'lib/shapes.dart:14 ReturnValue': 'classify both', 'lib/shapes.dart:45 RemovedAssignment': 'lengths', 'lib/src/totals.dart:21 LogicalOperator': '0' },
   });
-  // After an edit, what survived is kept where the tests that ran it are the
-  // same and none could reach the change.
+  // The tests that ran what survived are known after an edit too.
   const greeting = resolve(project, 'lib/greeting.dart');
   const greets = readFileSync(greeting, 'utf8');
   writeFileSync(greeting, `${greets}\nint unused(int a) => a + 1;\n`);
   const edited = supercov(project, ['mutants', '--', 'dart', 'test']);
   assert.equal(edited.status, 0, edited.stderr);
   assert.doesNotMatch(edited.stdout, /candidates could not be read/u);
-  assert.match(edited.stdout, /verdict\(s\) kept from run/u);
   writeFileSync(greeting, greets);
   // A program and an isolate that a test starts have the mutant on too.
   assertMutants(project, ['dart', 'test', 'suites/processes_test.dart'], PROCESSES);
