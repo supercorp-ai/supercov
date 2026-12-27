@@ -46,18 +46,23 @@ end
 # raises here instead of passing silently.
 class StubProbe
   def c(_key, _index, value) = value
-  %i[d w u f l n ok hm].each { |name| define_method(name) { |_key, value| value } }
-  %i[pre es hs h hm0 p ok0 z t lp].each { |name| define_method(name) { |*| nil } }
+  %i[d w u f l n ok hm t].each { |name| define_method(name) { |_key, value| value } }
+  %i[pre es hs h hm0 p ok0 z lp].each { |name| define_method(name) { |*| nil } }
 end
 
 # `--load-one` runs in its own process: load one file, with or without its
 # insertions, and report how many methods it defines.
+# The arrays a file's probes store into (`ruby_probes::stored`).
+module Supercov
+  def self.const_missing(name) = const_set(name, [])
+end
+
 def load_one(plan_path, path, probed)
   plans = JSON.parse(File.read(plan_path))
   file = SweptFile.new(path, plans.fetch(path))
   synthetic = "/supercov-sweep/#{File.basename(path)}"
   $__supercov = StubProbe.new
-  $__supercov_hit = {}
+  $__supercov_hits = []
   $__supercov_loop = {}
   iseq = nil
   begin

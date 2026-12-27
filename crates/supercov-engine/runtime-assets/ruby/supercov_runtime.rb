@@ -28,8 +28,8 @@ require_relative "supercov_kept"
 # evidence records use the small encoder below.
 
 module Supercov
-  PLAN_VERSION = 2
-  EVIDENCE_VERSION = 1
+  PLAN_VERSION = 3
+  EVIDENCE_VERSION = 2
   PLAN_ENV = "SUPERCOV_RUBY_PLAN"
   EVIDENCE_DIR_ENV = "SUPERCOV_RUBY_EVIDENCE_DIR"
   RUN_ID_ENV = "SUPERCOV_RUN_ID"
@@ -59,8 +59,43 @@ module Supercov
   TRANSPORT_MAX_RECORD_SIZE = 4 * 1024 * 1024
   MAX_OPEN_EVALUATIONS = 64
 
+  # What the probes of a phase stored. A probe that says "this happened" is
+  # `(::Supercov::P<block>[<slot>] || (::Supercov::P<block>[<slot>] =
+  # $__supercov_hits << <number>))`: a number is a slot of the array for its
+  # block of 16,384, filled once the phase has it, so that storing it again
+  # reads one array slot. `HITS`, which `$__supercov_hits` is, lists what the
+  # phase's end has to write and to empty. While threads run tests side by
+  # side it is an `Apart` instead, which gives each number to the thread's own
+  # context, and fills no slot.
+  BLOCK_BITS = 14
+  SLOT = (1 << BLOCK_BITS) - 1
+  BLOCKS = []
+  HITS = []
+
+  class Apart
+    def initialize(runtime)
+      @runtime = runtime
+    end
+
+    def <<(number)
+      @runtime.store(number)
+      nil
+    end
+  end
+
+  # A number that only the call knows.
+  def self.hit(number)
+    slots = BLOCKS[number >> BLOCK_BITS]
+    slots[number & SLOT] ||= $__supercov_hits << number
+  end
+
+  # The arrays a file's probes name, before it loads.
+  def self.block(number)
+    BLOCKS[number] ||= [].tap { |slots| const_set(:"P#{number}", slots) }
+  end
+
   # Evidence transport: a preallocated file of framed records, JSON (kind 0)
-  # or the numbers one context's probes stored (kind 1). Each frame
+  # or what a context's boundary writes (kind 1, `write_boundary`). Each frame
   # is [commit u8][kind u8][2 zero][length u32][checksum u32][4 zero][payload][pad to 8].
   # The commit byte is written last so a killed process never leaves a
   # committed frame without its payload.
@@ -82,6 +117,7 @@ module Supercov
     end
 
     ESCAPES = { '"' => '\\"', "\\" => "\\\\", "\n" => "\\n", "\r" => "\\r", "\t" => "\\t", "\b" => "\\b", "\f" => "\\f" }.freeze
+    ESCAPED = /["\\\x00-\x1f]/
 
     def json(value, out = +"")
       case value
@@ -123,7 +159,8 @@ module Supercov
       text = text.encode("UTF-8", invalid: :replace, undef: :replace) unless text.encoding == Encoding::UTF_8 && text.valid_encoding?
       text = text.scrub unless text.valid_encoding?
       out << '"'
-      out << text.gsub(/["\\\x00-\x1f]/) { |char| ESCAPES[char] || format("\\u%04x", char.ord) }
+      text = text.gsub(ESCAPED) { |char| ESCAPES[char] || format("\\u%04x", char.ord) } if text.match?(ESCAPED)
+      out << text
       out << '"'
     end
   end
@@ -159,32 +196,58 @@ module Supercov
       write_json(Encode.json(record))
     end
 
-    # A record already written as JSON, in a string of its own.
-    def write_json(json) = write_payload(json.force_encoding(Encoding::BINARY), 0)
+    # A record already written as JSON.
+    def write_json(json) = write_frame(0, json)
 
-    # The numbers a context's probes stored: no text, so a boundary costs one
-    # `pack` whatever a test ran.
-    def write_numbers(context, numbers)
-      write_payload(numbers.unshift(context).pack("Q<L<*"), 1)
+    # What one context stored since its last boundary, whether its first
+    # assertion is what ends it, and the phase that starts there (`starting`,
+    # 0 for none): one record, so a boundary costs one write whatever a test
+    # ran. An evaluation is the number the runtime keeps it by
+    # (`Runtime#probe_decision`); the probes' numbers take a byte to five each.
+    def write_boundary(context, numbers, evaluations, asserted, starting, at, attempt, phase)
+      text = evaluations.empty? ? numbers.pack("U*") : evaluations.pack("Q<*") << numbers.pack("U*").force_encoding(Encoding::BINARY)
+      write_frame(1, text, [context, starting, at, attempt, asserted ? phase | ASSERTED : phase, evaluations.size])
     end
 
-    PADDING = Array.new(8) { |size| ("\0" * size).b.freeze }.freeze
+    # A boundary's fields, ahead of its evaluations and numbers.
+    FIELDS = %i[u64 u64 s64 u32 u32 u32].freeze
+    FIELDS_SIZE = 36
 
-    def write_payload(payload, kind)
+    PHASES = { "setup" => 1, "call" => 2, "teardown" => 3 }.freeze
+    ASSERTED = 4
+
+    def write_frame(kind, text, fields = nil)
+      size = text.bytesize
+      size += FIELDS_SIZE if fields
       @lock.synchronize do
-        if payload.bytesize > TRANSPORT_MAX_RECORD_SIZE
+        if size > TRANSPORT_MAX_RECORD_SIZE
           drop
           return
         end
-        payload_end = @cursor + TRANSPORT_RECORD_HEADER_SIZE + payload.bytesize
-        next_cursor = (payload_end + 7) & ~7
+        next_cursor = (@cursor + TRANSPORT_RECORD_HEADER_SIZE + size + 7) & ~7
         if next_cursor > @capacity && !grow(next_cursor)
           drop
           return
         end
-        frame = [0, kind, 0, 0, payload.bytesize, checksum(payload), 0].pack("CCCCL<L<L<")
-        put(frame << payload << PADDING[next_cursor - payload_end], @cursor)
-        commit(@cursor)
+        # Padded by the zeros the file is made of, and committed last. Placed
+        # field by field: `pack` reads its format again for every record.
+        if (buffer = @buffer)
+          payload = at = @cursor + TRANSPORT_RECORD_HEADER_SIZE
+          if fields
+            buffer.set_values(FIELDS, at, fields)
+            at += FIELDS_SIZE
+          end
+          buffer.set_string(text, at)
+          buffer.set_value(:U8, @cursor + 1, kind)
+          buffer.set_value(:u32, @cursor + 4, size)
+          buffer.set_value(:u32, @cursor + 8, checksum(buffer.get_string(payload, size)))
+          buffer.set_value(:U8, @cursor, 1)
+        else
+          payload = text.b
+          payload = fields.pack("Q<2q<L<3") << payload if fields
+          @file.pwrite([kind << 8, size, checksum(payload), 0].pack("L<4") << payload, @cursor)
+          @file.pwrite("\x01".b, @cursor)
+        end
         @cursor = next_cursor
       end
     end
@@ -228,14 +291,6 @@ module Supercov
         @buffer.set_string(bytes, offset)
       else
         @file.pwrite(bytes, offset)
-      end
-    end
-
-    def commit(offset)
-      if @buffer
-        @buffer.set_value(:U8, offset, 1)
-      else
-        @file.pwrite("\x01".b, offset)
       end
     end
 
@@ -330,7 +385,12 @@ module Supercov
       @next_context = 1
       @identities = {}
       @seen_hits = {}
-      @quoted = {}
+      # The test attempts named so far, and the last one with its number.
+      @attempts = 0
+      @attempt = nil
+      # Whose hits `HITS` holds.
+      @owner = 0
+      @together = true
       @compiled = {}
       kept = ENV[KEPT_ENV].to_s
       checksum = Transport.crc32 unless kept.empty? || @in_container
@@ -350,8 +410,9 @@ module Supercov
       # Per context, what its probes stored since the last boundary and its
       # loops under way (see sheet).
       @sheets = {}
-      @hits_by_thread = ByThread.new(self, 0)
+      @apart = Apart.new(self)
       @loops_by_thread = ByThread.new(self, 1)
+      @open_by_thread = ByThread.new(self, 3)
       # Per context, each value record's outcomes seen, as bits.
       @value_bits = {}
       # Per context, the value probes whose every kind has differed there.
@@ -369,18 +430,11 @@ module Supercov
       # without a call here. Emptied whenever a context starts or ends.
       @value_skip = []
       @builtins = {}
-      @open = {}
-      # Guards adding to and settling the arrivals a phase leaves open. Probes
-      # on a thread with no phase of its own add them while another thread's
-      # phase ends; adding to a hash being iterated raised, and a copy taken
-      # first was not atomic on Ruby 4.0, which then crashed. Taken once per
-      # arrival a phase opens, never per iteration.
-      @settle_lock = Mutex.new
-      @arrivals = {}
       @limitations = {}
       @active_threads = {}
       @asserted = {}
       @assertion_hooks = {}
+      @hooked_features = nil
       @realpath_cache = {}
       @saw_file = false
       @matched_file = false
@@ -482,6 +536,8 @@ module Supercov
       # whatever cache (bootsnap) it keeps, exactly as without Supercov.
       return nil if edits.empty?
 
+      first, last = plan["blocks"]
+      first.upto(last) { |number| Supercov.block(number) }
       @probes.merge!(plan["values"]) if plan["values"]
       left_to_coverage(absolute, plan["unprobed"]) if plan["unprobed"]
       # Ruby's Coverage reads the lines left to it, and a program its own, only
@@ -691,15 +747,13 @@ module Supercov
         thread = Thread.current
         ending = thread[:__supercov_context] || @context
         # A thread that joins another's phase ends nothing of it.
-        if thread[:__supercov_context] || others_active(thread).empty?
-          settle_arrivals(ending)
-          settle_loops(ending)
-        end
-        sample_stdlib(thread, ending)
+        settle_loops(ending) if thread[:__supercov_context] || others_active(thread).empty?
         if identity.nil?
+          sample(thread, ending)
           @context = 0
           thread[:__supercov_context] = nil
           @active_threads.delete(thread)
+          leave(ending)
         else
           context = @next_context
           @next_context += 1
@@ -715,26 +769,45 @@ module Supercov
           # read it first recorded under a context the evidence had not
           # declared yet (Campfire's system tests, a Puma request beside an
           # Action Cable thread), and the run could not be published.
-          record_json(
-            %({"t":"phase","ctx":#{context},"at":#{now_ms},"worker":#{quoted(stored["worker"])},"test":#{quoted(stored["test"])},"retry":#{stored["retry"]},"phase":#{quoted(stored["phase"])}}),
-          )
+          sample(thread, ending, false, context, stored)
           @context = context
           thread[:__supercov_context] = context
           @active_threads[thread] = context
+          leave(ending, context)
           hook_assertions if identity[:phase] == "call"
         end
-        @sheets.delete(ending) unless ending.zero? || @active_threads.value?(ending)
         route
         @context
       end
     end
 
-    # Flush the stdlib coverage delta into `context`. Stdlib counters are
-    # process-wide, so a delta collected while another thread is mid-phase
-    # belongs to no single test: it goes to the run's background and the run
-    # says so. Probe hits stay exact per thread.
-    def sample_stdlib(thread, context)
-      flush_keys(context)
+    # What is kept of a context goes once no thread is in it. Its tables,
+    # empty by now, serve `following`: growing them again for every phase cost
+    # more than storing into them.
+    def leave(ending, following = nil)
+      return if ending.zero? || @active_threads.value?(ending)
+
+      sheet = @sheets.delete(ending)
+      if sheet && following
+        sheet[3].clear
+        @sheets[following] = sheet
+      end
+      @identities.delete(ending)
+      @asserted.delete(ending) unless @asserted.empty?
+      @seen_hits.delete(ending) unless @seen_hits.empty?
+      return if @probes.empty?
+
+      @value_bits.delete(ending)
+      @values_done.delete(ending)
+      @value_counts.delete(ending)
+    end
+
+    # Write what `context` stored since its last boundary, which its first
+    # assertion (`asserted`) or the next phase (`starting`, as `identity`)
+    # ends. Stdlib counters are process-wide, so a delta collected while
+    # another thread is mid-phase belongs to no single test: it goes to the
+    # run's background and the run says so. Probe hits stay exact per thread.
+    def sample(thread, context, asserted = false, starting = 0, identity = nil)
       others = others_active(thread)
       if !others.empty? && coverage_alone? && !one_attempt?([context, *others])
         limitation(
@@ -745,6 +818,7 @@ module Supercov
       else
         collect_stdlib(context)
       end
+      write_boundary(context, asserted, starting, identity)
     end
 
     NO_CONTEXTS = [].freeze
@@ -757,10 +831,11 @@ module Supercov
       threads.filter_map { |other, ctx| ctx if other != thread && ctx != 0 && other.alive? }
     end
 
-    # What a context's probes stored since its last boundary, its loops under
-    # way, and the evaluations it saw condition by condition.
+    # What a context's probes stored since its last boundary, its loops and
+    # skippable right sides under way, the evaluations it saw condition by
+    # condition, and those still open.
     def sheet(context)
-      @sheets[context] || @seen_lock.synchronize { @sheets[context] ||= [{}, {}, {}] }
+      @sheets[context] || @seen_lock.synchronize { @sheets[context] ||= [{}, {}, {}, {}] }
     end
 
     # Point the probes' tables at the sheet of the one context every thread
@@ -770,7 +845,41 @@ module Supercov
     def route
       threads = @active_threads
       together = threads.empty? || (threads.size == 1 && threads.value?(@context)) || threads.all? { |thread, context| context == @context || !thread.alive? }
-      $__supercov_hit, $__supercov_loop = together ? sheet(@context) : [@hits_by_thread, @loops_by_thread]
+      # A thread may have stored since the boundary emptied `HITS`.
+      unless HITS.empty?
+        stored = sheet(@sheets.key?(@owner) ? @owner : @context)[0]
+        take_hits.each { |number| stored[number] = true }
+      end
+      @owner = @context
+      if together
+        sheet = sheet(@context)
+        $__supercov_hits = HITS
+        $__supercov_loop = sheet[1]
+        $__supercov_open = sheet[3]
+      else
+        $__supercov_hits = @apart
+        $__supercov_loop = @loops_by_thread
+        $__supercov_open = @open_by_thread
+      end
+      @together = together
+    end
+
+    # What a probe says while threads run tests side by side.
+    def store(number)
+      sheet(current_context)[0][number] = true
+    end
+
+    # What was stored since the last boundary, its slots empty again.
+    def take_hits
+      numbers = HITS.shift(HITS.size)
+      index = 0
+      size = numbers.size
+      while index < size
+        number = numbers[index]
+        BLOCKS[number >> BLOCK_BITS][number & SLOT] = nil
+        index += 1
+      end
+      numbers
     end
 
     # Whether phases are of one test attempt at most, counting a request that
@@ -800,8 +909,7 @@ module Supercov
         return if identity.nil? || identity["phase"] != "call"
 
         @asserted[context] = true
-        sample_stdlib(Thread.current, context)
-        record_json(%({"t":"assert","ctx":#{context}}))
+        sample(Thread.current, context, true)
       end
     end
 
@@ -829,24 +937,32 @@ module Supercov
     # loaded late -- Cucumber pulls rspec-expectations in with its World --
     # is still caught; a hooked library costs one hash lookup per phase.
     def hook_assertions
-      return if @assertion_hooks.size == ASSERTION_METHODS.size
+      # A library comes with files of its own.
+      features = $LOADED_FEATURES.size
+      return if features == @hooked_features || @assertion_hooks.size == ASSERTION_METHODS.size
+
+      @hooked_features = features
 
       ASSERTION_METHODS.each do |name, methods|
         next if @assertion_hooks[name] || !Object.const_defined?(name)
 
         owner = Object.const_get(name)
-        runtime = self
         hook = Module.new do
           methods.each do |method_name|
-            define_method(method_name) do |*args, **options, &block|
-              runtime.assertion
-              begin
-                super(*args, **options, &block)
-              rescue Exception => error # rubocop:disable Lint/RescueException
-                runtime.without_own_frames(error)
-                raise
+            # Written out as a method of its own: one a block defines costs
+            # each assertion three times as much.
+            module_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+              def #{method_name}(...)
+                runtime = ::Supercov.runtime
+                runtime.assertion
+                begin
+                  super
+                rescue ::Exception => error # rubocop:disable Lint/RescueException
+                  runtime.without_own_frames(error)
+                  raise
+                end
               end
-            end
+            RUBY
           end
         end
         owner.prepend(hook)
@@ -903,19 +1019,51 @@ module Supercov
       { CONTEXT_ENV => [Marshal.dump(identity)].pack("m0") }
     end
 
+    # How each phase of a test attempt ended: `[phase, outcome, xfail]` each.
     # `file` is where the runner says the test is defined. Assertion maps
     # select tests by source file and name, and a runner identity alone
     # ("CalcTest#test_x", "spec/m_spec.rb[1:1]") is not a path. Adapters that
     # cannot name the file leave it nil and the report falls back to deriving
     # one from the identity.
-    def outcome(worker, test, retry_index, phase, outcome, xfail, runner, file = nil, tags = nil, title = nil)
+    def outcome(worker, test, retry_index, phases, runner, file = nil, tags = nil, title = nil)
       @mutex.synchronize do
-        json = %({"t":"outcome","worker":#{quoted(worker)},"test":#{quoted(test)},"retry":#{retry_index.to_i},"phase":#{quoted(phase)},"outcome":#{quoted(outcome)},"xfail":#{xfail ? true : false},"runner":#{quoted(runner)})
-        json << %(,"file":#{quoted(file)}) if file
+        ensure_transport
+        number = attempt(worker, test, retry_index.to_i)
+        json = +%({"t":"outcome","n":#{number},"runner":"#{runner}","phases":[)
+        # Words of the adapters' own: nothing in them to escape.
+        index = 0
+        while (phase, outcome, xfail = phases[index])
+          json << "," if index > 0
+          json << %(["#{phase}","#{outcome}",#{xfail ? true : false}])
+          index += 1
+        end
+        json << "]"
+        if file
+          json << %(,"file":)
+          Encode.string(file, json)
+        end
         json << %(,"tags":#{Encode.json(tags)}) if tags && !tags.empty?
-        json << %(,"title":#{quoted(title)}) if title.is_a?(String) && !title.empty?
-        record_json(json << "}")
+        json << %(,"title":#{Encode.json(title)}) if title.is_a?(String) && !title.empty?
+        @transport.write_json(json << "}")
       end
+    end
+
+    # The number the evidence file knows a test attempt by, named there the
+    # first time. Called once the file is open: a forked child's names them
+    # afresh.
+    def attempt(worker, test, retry_index)
+      last = @attempt
+      return last[3] if last && last[1] == test && last[2] == retry_index && last[0] == worker
+
+      number = @attempts
+      @attempts += 1
+      json = +%({"t":"test","n":#{number},"retry":#{retry_index},"worker":)
+      Encode.string(worker, json)
+      json << %(,"test":)
+      Encode.string(test, json)
+      @transport.write_json(json << "}")
+      @attempt = [worker, test, retry_index, number]
+      number
     end
 
     # -- stdlib coverage deltas ---------------------------------------------
@@ -925,37 +1073,61 @@ module Supercov
       flush_hits
     end
 
-    # Write what `context`'s probes stored since its last boundary, as the
-    # numbers they are: what each proves is the reader's to work out, once per
-    # run rather than once per test here.
-    def flush_keys(context)
+    NONE = [].freeze
+
+    # What `context`'s probes stored since its last boundary, as the numbers
+    # they are: what each proves is the reader's to work out, once per run
+    # rather than once per test here.
+    def write_boundary(context, asserted = false, starting = 0, identity = nil)
       sheet = sheet(context)
       stored = sheet[0]
+      numbers = @together && context == @context && !HITS.empty? ? take_hits : NONE
       unless stored.empty?
-        # The probes move to the new table before the old one is read.
+        # The probes move to an empty table before this one is read.
         sheet[0] = {}
-        $__supercov_hit = sheet[0] if $__supercov_hit.equal?(stored)
-        ensure_transport
-        numbers = stored.keys
-        if numbers.size <= NUMBERS_PER_RECORD
-          @transport.write_numbers(context, numbers)
-        else
-          numbers.each_slice(NUMBERS_PER_RECORD) { |slice| @transport.write_numbers(context, slice) }
-        end
+        numbers += stored.keys
       end
       evaluations = sheet[2]
-      return if evaluations.empty?
+      if evaluations.empty?
+        evaluations = NONE
+      else
+        sheet[2] = {}
+        evaluations = evaluations.keys
+      end
+      return if !asserted && identity.nil? && numbers.empty? && evaluations.empty?
 
-      sheet[2] = {}
-      written = evaluations.keys.map do |evaluation|
+      # A phase that starts names what ends only where it left something.
+      context = 0 if !asserted && numbers.empty? && evaluations.empty?
+      ensure_transport
+      evaluations = write_long(context, evaluations) if !evaluations.empty? && evaluations.max > LONGEST_EVALUATION
+      if numbers.size > NUMBERS_PER_RECORD
+        *before, numbers = numbers.each_slice(NUMBERS_PER_RECORD).to_a
+        before.each { |slice| @transport.write_boundary(context, slice, NONE, false, 0, 0, 0, 0) }
+      end
+      if identity
+        number = attempt(identity["worker"], identity["test"], identity["retry"])
+        @transport.write_boundary(context, numbers, evaluations, asserted, starting, now_ms, number, Transport::PHASES.fetch(identity["phase"]))
+      else
+        @transport.write_boundary(context, numbers, evaluations, asserted, 0, 0, 0, 0)
+      end
+    end
+
+    LONGEST_EVALUATION = (1 << 64) - 1
+
+    # The evaluations of a decision too long for eight bytes go as text;
+    # gives the others back.
+    def write_long(context, evaluations)
+      long, short = evaluations.partition { |evaluation| evaluation > LONGEST_EVALUATION }
+      written = long.map do |evaluation|
         above = evaluation >> 32
         "#{evaluation & 0xffff_ffff}:#{(above >> 1).to_s(4).reverse}:#{above & 1}"
       end
       record("t" => "evaluations", "ctx" => context, "k" => written)
+      short
     end
 
-    # A record holds 4 MiB at most, and a number is four bytes.
-    NUMBERS_PER_RECORD = 1_000_000
+    # A record holds 4 MiB at most, and a number is six bytes at most.
+    NUMBERS_PER_RECORD = 500_000
 
     def collect_observations(context, final)
       # Ruby 3.4+ probes every statement of an instrumented file, so reading
@@ -1075,30 +1247,41 @@ module Supercov
     # -- probe callbacks (the receiver bound to $__supercov) ----------------
 
     # Condition leaf: records the operand's truthiness and passes it through.
+    #
+    # An open evaluation is one integer at its decision's key: one more than
+    # the last condition index it observed, and above that two bits per
+    # condition (0 not evaluated, 1 false, 2 true). An integer, so observing a
+    # condition allocates nothing. A condition that comes again before its
+    # decision has an outcome starts an evaluation inside the open one (or one
+    # an exception ended), which waits in the list at `~key`.
     def probe_condition(key, index, value)
-      # An open evaluation is two integers on its context's and decision's
-      # stack: the last condition index it observed, and two bits per
-      # condition (0 not evaluated, 1 false, 2 true). Integers, so observing
-      # a condition allocates nothing.
-      stack = ((@open[current_context] ||= {})[key] ||= [])
-      if stack.empty? || index <= stack[-2]
-        stack.shift(2) if stack.length >= MAX_OPEN_EVALUATIONS * 2
-        stack.push(-1, 0)
+      open = $__supercov_open
+      state = open[key]
+      if state.nil?
+        state = 0
+      elsif index < state & LAST_INDEX
+        waiting = (open[~key] ||= [])
+        waiting.shift if waiting.size >= MAX_OPEN_EVALUATIONS
+        waiting << state
+        state = 0
       end
-      stack[-2] = index
-      stack[-1] |= (value ? 2 : 1) << (2 * index)
+      open[key] = (state & ~LAST_INDEX) | (index + 1) | ((value ? 2 : 1) << (2 * index + 16))
       value
     end
+
+    LAST_INDEX = 0xffff
 
     # Decision outcome: closes the innermost open evaluation, whose number is
     # its key, then the outcome, then each condition's two bits.
     def probe_decision(key, value)
-      evaluations = @open[current_context]
-      stack = evaluations && evaluations[key]
-      bits = 0
-      if stack && !stack.empty?
-        bits = stack.pop
-        stack.pop
+      open = $__supercov_open
+      state = open[key]
+      if state
+        bits = state >> 16
+        waiting = open[~key]
+        open[key] = waiting && waiting.pop
+      else
+        bits = 0
       end
       sheet(current_context)[2][(bits << 33) | (value ? 1 << 32 : 0) | key] = true
       value
@@ -1420,7 +1603,7 @@ module Supercov
     # it entered its body since it was last left.
     def probe_loop_left(key)
       loops = $__supercov_loop
-      $__supercov_hit[key] = true unless loops[key]
+      Supercov.hit(key) unless loops[key]
       loops[key] = false
       nil
     end
@@ -1428,7 +1611,7 @@ module Supercov
     # for-loop head: the next body probe decides between zero and entered.
     def probe_for(key, collection)
       loops = $__supercov_loop
-      $__supercov_hit[key + 1] = true if loops[key] == PENDING
+      Supercov.hit(key + 1) if loops[key] == PENDING
       loops[key] = PENDING
       collection
     end
@@ -1437,61 +1620,36 @@ module Supercov
     PENDING = 1
 
     # A loop reached for the last time in a phase and never entered ran zero
-    # times; nothing reaches it again to say so, so the phase's end does.
+    # times, and a right side reached and never started was skipped; nothing
+    # reaches either again to say so, so the phase's end does.
     def settle_loops(context)
-      hits, loops = sheet(context)
+      stored, loops = sheet(context)
       return if loops.empty?
 
       # A copy in one step: another thread may still be adding its own.
-      loops.to_a.each { |key, state| hits[key + 1] = true if state == PENDING }
+      loops.to_a.each { |key, state| stored[key + 1] = true if state == PENDING }
       loops.clear
     end
 
-    # Operator assignment on a target that cannot be re-read: `pre` counts
-    # arrivals, `es` counts right sides that started. An arrival whose right
-    # side never started was a short-circuit; the check runs at the next
-    # arrival and when the phase ends, so recursion inside the right side
+    # Operator assignment on a target that cannot be re-read: `pre` says it
+    # was reached, `es` that its right side started. One reached whose right
+    # side never started was a short-circuit; the check runs when it is next
+    # reached and when the phase ends, so recursion inside the right side
     # cannot be mistaken for one.
     def probe_arrival(key)
-      state = arrival_state(current_context, key)
-      settle_arrival(current_context, key, state)
-      state[0] += 1
+      loops = $__supercov_loop
+      Supercov.hit(key + 1) if loops[key] == PENDING
+      loops[key] = PENDING
       nil
     end
 
     def probe_evaluation_started(key)
-      state = arrival_state(current_context, key)
-      state[1] += 1
-      $__supercov_hit[key] = true
+      $__supercov_loop[key] = false
+      Supercov.hit(key)
       nil
     end
 
-    def settle_arrival(context, key, state)
-      sheet(context)[0][key + 1] = true if state[0] > state[1]
-    end
-
-    # Arrival states by context, then by probe: a phase's end settles its own
-    # without reading every phase's before it.
-    def arrival_state(context, key)
-      by_key = @arrivals[context]
-      (by_key && by_key[key]) || @settle_lock.synchronize { (@arrivals[context] ||= {})[key] ||= [0, 0] }
-    end
-
-    def settle_arrivals(context)
-      return unless @arrivals[context]
-
-      arrivals = @settle_lock.synchronize { @arrivals[context]&.dup }
-      arrivals&.each do |key, state|
-        settle_arrival(context, key, state)
-      end
-    end
-
     # -- transport ----------------------------------------------------------
-
-    # `value` as JSON, encoded once: a test's name is in six records or more.
-    def quoted(value)
-      @quoted[value] ||= Encode.json(value).freeze
-    end
 
     def record(entry)
       ensure_transport
@@ -1521,8 +1679,12 @@ module Supercov
       worker = forked ? "#{@worker}-#{pid}" : @worker
       @worker = worker
       transport = Transport.new(@evidence_dir, worker, pid)
-      # A forked child's evidence file names its ids afresh.
-      @id_numbers = {} if forked
+      # A forked child's evidence file names its ids and its tests afresh.
+      if forked
+        @id_numbers = {}
+        @attempts = 0
+        @attempt = nil
+      end
       transport.write(
         "t" => "process",
         "v" => EVIDENCE_VERSION,
@@ -1534,8 +1696,11 @@ module Supercov
         "argv" => ARGV.dup,
         "lines" => "exact",
       )
-      identity = @identities[@context]
-      transport.write({ "t" => "phase", "ctx" => @context, "at" => now_ms }.merge(identity)) if forked && @context != 0 && identity
+      if forked && @context != 0 && (identity = @identities[@context])
+        transport.write({ "t" => "test", "n" => 0 }.merge(identity.except("phase")))
+        @attempts = 1
+        transport.write_boundary(0, NONE, NONE, false, @context, now_ms, 0, Transport::PHASES.fetch(identity["phase"]))
+      end
       # Seen by threads that do not take the lock only once it holds its
       # header.
       @transport = transport
@@ -1546,9 +1711,8 @@ module Supercov
       unmatched = @mutex.synchronize do
         return if @closed
 
-        settle_arrivals(@context)
         settle_loops(@context)
-        @sheets.keys.each { |context| flush_keys(context) }
+        @sheets.keys.each { |context| write_boundary(context) }
         collect_stdlib(@context, final: true)
         @closed = true
         @kept&.close(@plan_path)
@@ -1592,52 +1756,56 @@ module Supercov
 
     # What a probe saw is a number from its own `key` on (`ruby_probes.rs`
     # says which is which).
-    def t(key, value) = ($__supercov_hit[key] = value)
+    def t(key, value)
+      Supercov.hit(key)
+      value
+    end
+
     def lp(key, inside) = ($__supercov_loop[key] = inside)
 
     def s(key)
-      $__supercov_hit[key] = true
+      Supercov.hit(key)
       nil
     end
 
     # Value-context `&&`/`||`/`||=`/`&&=`: the left operand decides the branch.
     def l(key, left)
-      $__supercov_hit[left ? key : key + 1] = true
+      Supercov.hit(left ? key : key + 1)
       left
     end
 
     # `&.`: the receiver decides which alternative ran.
     def n(key, value)
-      $__supercov_hit[value.nil? ? key + 1 : key] = true
+      Supercov.hit(value.nil? ? key + 1 : key)
       value
     end
 
     # Where a branch or method body would start when it has no statement.
     def hs(key)
-      $__supercov_hit[key] = true
+      Supercov.hit(key)
       nil
     end
 
     # An exception taken by handler `index`, by a `rescue` modifier, or by
     # none; or the body completed.
     def h(key, index)
-      $__supercov_hit[key + 2 + index] = true
+      Supercov.hit(key + 2 + index)
       nil
     end
 
     def hm(key, value)
-      $__supercov_hit[key + 1] = true
+      Supercov.hit(key + 1)
       value
     end
 
     def hm0(key)
-      $__supercov_hit[key + 1] = true
+      Supercov.hit(key + 1)
       nil
     end
     alias p hm0
 
     def ok(key, value)
-      $__supercov_hit[key] = true
+      Supercov.hit(key)
       value
     end
     alias ok0 s
