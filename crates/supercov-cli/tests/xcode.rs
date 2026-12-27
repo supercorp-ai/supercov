@@ -100,6 +100,10 @@ fn an_xcode_app_is_measured_by_its_own_command() {
         .succeeds();
     contains_all(&slow, &["1"]);
 
+    let mutants = project.supercov(&["mutants"]);
+    mutants.exits(1);
+    contains_all(&all(&mutants), &["no Xcode projects yet"]);
+
     let again = project.supercov(&tested(MAC, &[]));
     again.succeeds();
     assert!(
@@ -170,6 +174,11 @@ fn an_xcode_command_that_cannot_be_measured_ends_as_it_does() {
     project.edit("Shop/Price.swift", "        1\n", "        \"1\"\n");
     let broken = project.supercov(&tested(MAC, &[]));
     broken.exits(65);
+    assert!(
+        !all(&broken).contains("back to the project"),
+        "{}",
+        all(&broken)
+    );
     contains_all(
         &all(&broken),
         &[

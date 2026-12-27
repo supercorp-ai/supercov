@@ -1868,7 +1868,7 @@ pub(crate) fn run_plan(
         .map(|plan| (plan, planned.file_wall_ms))
         .ok_or_else(|| {
             format!(
-                "run {} listed no mutants and measured no source to list them from: supercov mutants reads JavaScript, TypeScript, Python, Ruby, Go, Rust, Java, Kotlin and PHP",
+                "run {} listed no mutants and measured no source to list them from: supercov mutants reads JavaScript, TypeScript, Python, Ruby, Go, Rust, Java, Kotlin, PHP, Dart and Swift packages, but no Xcode projects yet",
                 run.id
             )
         })

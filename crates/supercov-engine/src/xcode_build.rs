@@ -478,6 +478,7 @@ impl Library<'_> {
             self.toolchain.run("clang", &words, Some(self.place))?;
             Ok(object)
         };
+        let support = format!("{sdk}/System/iOSSupport/System/Library/Frameworks");
         let library = |module: &str, target: &str, more: &[&str]| {
             let source = format!("{module}.swift");
             let output = at(format!("lib{module}-{architecture}"));
@@ -503,6 +504,10 @@ impl Library<'_> {
                 "-Xlinker",
                 &installed,
             ];
+            if environment == "-macabi" {
+                // What a Mac has of an iPhone's frameworks.
+                words.extend(["-Fsystem", &support]);
+            }
             words.extend(more);
             self.toolchain
                 .run("swiftc", &words, Some(self.place))
