@@ -50,6 +50,6 @@
       <CscEnvironment>$(_SupercovEnvironment)</CscEnvironment>
       <Utf8Output>$(_SupercovUtf8Output)</Utf8Output>
     </PropertyGroup>
-    <WriteLinesToFile File="$(SUPERCOV_CSHARP_RUN)/projects/$(MSBuildProjectName).$([MSBuild]::StableStringHash($(_SupercovMap)))" Lines="$(_SupercovMap)" Overwrite="true" />
+    <WriteLinesToFile File="$(SUPERCOV_CSHARP_RUN)/projects/$(MSBuildProjectName).$([MSBuild]::StableStringHash($(_SupercovMap)))" Lines="$(_SupercovMap);$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), $(OutDir)))" Overwrite="true" />
   </Target>
 </Project>

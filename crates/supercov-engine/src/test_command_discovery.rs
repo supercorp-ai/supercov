@@ -57,19 +57,77 @@ const GRADLE_WRAPPER: &str = "./gradlew";
 pub fn discover(root: &Path) -> Result<Found, NotFound> {
     let mut commands = Vec::new();
     let mut doubts = Vec::new();
-    for answer in [javascript, rust, go, java, python, ruby, php, dotnet, dart]
-        .into_iter()
-        .filter_map(|language| language(root))
+    for answer in [
+        javascript, rust, go, java, python, ruby, php, dotnet, dart, swift,
+    ]
+    .into_iter()
+    .filter_map(|language| language(root))
     {
         match answer {
             Ok(command) => commands.push(command),
             Err(doubt) => doubts.push(doubt),
         }
     }
+    // C and C++ are beside other languages too often to be a second answer.
+    if commands.is_empty() && doubts.is_empty() {
+        match cpp(root) {
+            Some(Ok(command)) => commands.push(command),
+            Some(Err(doubt)) => doubts.push(doubt),
+            None => {}
+        }
+    }
     if commands.len() == 1 && doubts.is_empty() {
         return Ok(commands.remove(0));
     }
     Err(NotFound { commands, doubts })
+}
+
+/// `ctest` where CMake is told of tests, or the target a makefile has for
+/// them.
+fn cpp(root: &Path) -> Option<Result<Found, String>> {
+    if !crate::cpp_project::has_a_build(root) {
+        return None;
+    }
+    if let Some(script) = read(root, "CMakeLists.txt") {
+        let script = script.to_ascii_lowercase();
+        if script.contains("enable_testing") || script.contains("include(ctest)") {
+            let builds = crate::cpp_build::configured_in(root);
+            let build = match builds.as_slice() {
+                [] => "build",
+                [only] => only,
+                several if several.iter().any(|build| build == "build") => "build",
+                several => {
+                    return Some(Err(format!(
+                        "CMake built it in several directories ({}): name one, as in ctest --test-dir {}",
+                        several.join(", "),
+                        several[0]
+                    )));
+                }
+            };
+            let build = if build.is_empty() { "." } else { build };
+            let mut command = vec!["ctest", "--test-dir", build];
+            let cache = read(&root.join(build), "CMakeCache.txt");
+            let configuration = match &cache {
+                Some(cache) => crate::cpp_build::one_of_several(cache),
+                // Visual Studio's are what CMake writes there unasked.
+                None => cfg!(windows).then_some("Debug"),
+            };
+            if let Some(configuration) = configuration {
+                command.extend(["-C", configuration]);
+            }
+            return found(&command, "CMakeLists.txt".into());
+        }
+    }
+    crate::cpp_build::MAKEFILES.into_iter().find_map(|file| {
+        let text = read(root, file)?;
+        let target = ["test", "check"].into_iter().find(|target| {
+            text.lines().any(|line| {
+                line.strip_prefix(target)
+                    .is_some_and(|rest| rest.trim_start().starts_with(':'))
+            })
+        })?;
+        found(&["make", target], file.into())
+    })
 }
 
 fn read(root: &Path, file: &str) -> Option<String> {
@@ -408,6 +466,11 @@ fn php(root: &Path) -> Option<Result<Found, String>> {
     let installed = format!("{programs}/{}", program[0]);
     let command = [&[installed.as_str()], &program[1..]].concat();
     found(&command, format!("composer.json, which requires {package}"))
+}
+
+fn swift(root: &Path) -> Option<Result<Found, String>> {
+    let manifest = crate::swift_project::MANIFEST;
+    exists(root, manifest).then(|| found(&["swift", "test"], manifest.into()))?
 }
 
 /// `dotnet test` takes the solution or the project in the directory, where

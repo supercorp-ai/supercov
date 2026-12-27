@@ -2671,6 +2671,11 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
             vec!["Shop.sln", "Tools.sln", "Shop.csproj"],
             Err("there are several here: Shop.sln, Tools.sln, Shop.csproj"),
         ),
+        (
+            "a Swift package",
+            vec!["Package.swift"],
+            Ok(("swift test", "from Package.swift")),
+        ),
         // Several languages, or one and a doubt: none is chosen.
         (
             "JavaScript and Go",
@@ -3207,16 +3212,16 @@ fn a_command_supercov_cannot_measure_is_refused_with_the_reason() {
         "{unknown}"
     );
 
-    let runner = empty.supercov(&["--", "swift", "test"]).exits(2);
+    let runner = empty.supercov(&["--", "mix", "test"]).exits(2);
     assert!(
-        runner.contains("This looks like a Swift test run (the test command runs `swift`)"),
+        runner.contains("This looks like a test run of Elixir (the test command runs `mix`)"),
         "{runner}"
     );
 
-    empty.write("Package.swift", "");
+    empty.write("mix.exs", "");
     let project = empty.supercov(&["--", "make", "test"]).exits(2);
     assert!(
-        project.contains("This looks like a Swift project (Package.swift is present)"),
+        project.contains("This looks like a project of Elixir (mix.exs is present)"),
         "{project}"
     );
 
@@ -19471,7 +19476,7 @@ fn tests_without_evidence_are_explained_by_what_they_load() {
 fn line_queries_and_commands_at_their_edges() {
     // A command that only mentions another language's runner, and runs node.
     let project = Project::cart("command-edges");
-    let ran = project.supercov(&["--", "sh", "-c", "echo swift test && node --test"]);
+    let ran = project.supercov(&["--", "sh", "-c", "echo mix test && node --test"]);
     assert_eq!(ran.code(), 0, "{}", ran.stderr());
     // Several lines from past their end: none, and none failed.
     let lines = project
@@ -20547,24 +20552,6 @@ fn an_index_that_cannot_be_read_mid_command_is_named() {
         unopened.contains("Failed to open newer coverage index"),
         "{unopened}"
     );
-
-    // Nor whose published run cannot be found again to read.
-    for (fault, place) in [
-        ("coverage-index@2", "coverage-index"),
-        (
-            "fs.symlink_metadata#run-store.load-run",
-            "run-store.load-run",
-        ),
-    ] {
-        let project = Project::cart("index-failed-run");
-        project.edit("test/cart.test.js", "20);", "21);");
-        let failed =
-            project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
-        let stderr = failed.stderr();
-        assert_eq!(failed.code(), 1, "{fault}: {stderr}");
-        assert!(fired_at(&stderr, place), "{fault}: {stderr}");
-        assert!(!stderr.contains("test(s) failed"), "{fault}: {stderr}");
-    }
 }
 
 /// A script standing in for rustdoc while Supercov stands in for it during
@@ -22326,7 +22313,7 @@ fn a_python_run_whose_own_step_fails_says_so() {
             "fs.file_type@1",
             "fs.read@4",
             "fs.read_dir@5",
-            "fs.symlink_metadata@15",
+            "fs.symlink_metadata#python-evidence.read-evidence-directory-with.entry-metadata",
             "fs.open@5",
             "fs.read@10",
             "fs.read@6 => source-capture.capture.read",
@@ -28726,26 +28713,33 @@ fn a_line_read_from_the_working_tree_is_stale_only_by_the_runs_record() {
     );
 }
 
-/// A failing command whose run cannot be read back keeps its exit code,
-/// with no failed tests named.
+/// A failing command's failed tests are named from what they reported, before
+/// anything is analysed: the first question is what builds the run's index,
+/// as after a run that passed.
 #[test]
-fn a_failing_run_that_cannot_be_read_back_names_no_failed_tests() {
+fn a_failing_run_names_its_failed_tests_without_its_index() {
     let project = Project::cart("failed-unread");
     project.write(
         "test/wrong.test.js",
-        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('wrong', () => assert.equal(1, 2));\n",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('wrong', () => assert.equal(1, 2));\ntest('to do', { todo: true }, () => assert.equal(1, 2));\n",
     );
     let ran = project.supercov_with(
         &["--", "node", "--test"],
         &[("SUPERCOV_TEST_FAULT", "coverage-index=50")],
     );
-    assert_eq!(ran.code(), 1, "{}", ran.stderr());
-    assert!(
-        fired_at(&ran.stderr(), "coverage-index"),
-        "{}",
-        ran.stderr()
-    );
-    assert!(!ran.stderr().contains("test(s) failed"), "{}", ran.stderr());
+    let stderr = ran.stderr();
+    assert_eq!(ran.code(), 1, "{stderr}");
+    assert!(!fired_at(&stderr, "coverage-index"), "{stderr}");
+    assert!(stderr.contains("1 test(s) failed: wrong\n"), "{stderr}");
+    let runs = project.root.join(".supercov/runs");
+    let mut runs = std::fs::read_dir(runs).unwrap();
+    let index = runs.next().unwrap().unwrap().path();
+    let index = index.join("query-index.v1.bin");
+    assert!(!index.exists(), "built before anything was asked");
+    let failed = project.supercov(&["runs", "latest", "test", "wrong"]);
+    let failed = failed.succeeds();
+    assert!(failed.contains("failed"), "{failed}");
+    assert!(index.exists());
 }
 
 /// Several lines asked at once: a line that holds only the anchors of its
@@ -37820,10 +37814,9 @@ fn mutants_test_names_each_mistake_in_its_options_before_it_reads_a_run() {
             &project.supercov(help).succeeds(),
             &[
                 "Usage: supercov mutants [options] [-- <test command>]",
-                // Every language with mutants is named, with its tool, and
-                // the ones in preview say so.
+                // Every language with mutants is named, with its tool.
                 "StrykerJS",
-                "in preview",
+                "Mull for C and C++",
                 "mutmut",
                 "cargo-mutants",
                 "Gremlins",
@@ -37847,18 +37840,15 @@ fn mutants_test_names_each_mistake_in_its_options_before_it_reads_a_run() {
     contains_all(
         &weak_help,
         &[
-            "in preview",
             "cargo-mutants",
             "PIT for\nJava and Kotlin",
             "Gremlins",
-            "mutant for Ruby",
+            "mutant\nfor Ruby",
         ],
     );
     let overview = project.supercov(&["--help"]).succeeds();
     assert!(
-        overview.contains(
-            "Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python, PHP; Go and Ruby in preview)"
-        ),
+        overview.contains("Test the tests with mutants (every language but C#):"),
         "{overview}"
     );
 
