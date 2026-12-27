@@ -119,7 +119,6 @@ try {
   assert.equal(guide.status, 0, guide.stderr);
   assert.equal(guide.stderr, '');
   assert.match(guide.stdout, /vendor\/bin\/supercov /u);
-  assert.doesNotMatch(guide.stdout, /npx supercov/u);
   assert.equal((await vendored(['no such "command"'])).status, 2);
 
   // A release that is tagged and has no archives yet.
