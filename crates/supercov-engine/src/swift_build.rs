@@ -327,6 +327,9 @@ pub(crate) fn carry(replaced: &Path, copy: &Path) {
     }
 }
 
+/// What a build said, in failing where it is an error.
+type Said = Result<Vec<u8>, Vec<u8>>;
+
 /// A package while it is readied.
 struct Build<'a> {
     copy: &'a Path,
@@ -823,7 +826,7 @@ package.targets += [
     /// Builds the package and takes out what the compiler refuses, until it
     /// builds. What the build said comes back where it does not: then the
     /// project itself does not compile, or was not told how.
-    fn build(&mut self) -> Result<Result<Vec<u8>, Vec<u8>>, String> {
+    fn build(&mut self) -> Result<Said, String> {
         let before = self.package.refused.clone();
         let mut errors = BTreeMap::new();
         let mut words = vec!["build".to_owned()];
@@ -949,7 +952,7 @@ package.targets += [
     /// Readies the package and builds it: whether it was built already, and
     /// what the build said. What the package is made of is known before it is
     /// built, and so are the edits the compiler refuses.
-    fn all(&mut self) -> Result<(bool, Result<Vec<u8>, Vec<u8>>), String> {
+    fn all(&mut self) -> Result<(bool, Said), String> {
         self.describe()?;
         self.ask()?;
         self.rewrite()?;

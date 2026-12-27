@@ -570,8 +570,9 @@ pub(crate) fn outline(source: &str) -> Outline {
     let mut declarations = Declarations {
         file: &file,
         found: Vec::new(),
-        bodies: vec![0..file.tokens.len()],
+        bodies: Vec::new(),
     };
+    declarations.bodies.push(0..file.tokens.len());
     while let Some(body) = declarations.bodies.pop() {
         let mut at = body.start;
         while at < body.end {

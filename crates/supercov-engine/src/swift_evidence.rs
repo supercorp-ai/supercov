@@ -180,11 +180,14 @@ fn marked(mut file: &std::fs::File, start: u64, slots: usize) -> std::io::Result
     Ok(found)
 }
 
+/// How a test ended, and how many milliseconds it took.
+type End = (&'static str, u64);
+
 /// What one process left: of each test its name as told, how it ended and how
 /// long it took, and the probes it reached, the first being what ran outside.
 #[derive(Default)]
 struct Process {
-    tests: Vec<(String, Option<(&'static str, u64)>, Vec<usize>)>,
+    tests: Vec<(String, Option<End>, Vec<usize>)>,
 }
 
 impl Process {
