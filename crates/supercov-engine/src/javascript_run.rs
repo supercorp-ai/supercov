@@ -677,6 +677,42 @@ fn node_cache_fits(path: &Path) -> bool {
     }
 }
 
+/// The command's process, on its way while the copy is made
+/// (`early_start.rs`).
+#[cfg(unix)]
+fn start_early(
+    request: &DirectJavascriptRunRequest,
+    root: &Path,
+    workspace: &Path,
+) -> crate::threads::Thread<Option<crate::early_start::EarlyStart>> {
+    let command = request.command.clone();
+    let watchdog = request
+        .watchdog_program
+        .clone()
+        // The project's first run has no copy yet, nor a folder for one.
+        .filter(|_| request.strong.is_none() && workspace.is_dir());
+    let wait = crate::workspace::workspace_container(root).join("wait.cjs");
+    let (project, workspace) = (root.to_owned(), workspace.to_owned());
+    crate::threads::spawn(move || {
+        crate::fault::aside(|| {
+            let watchdog = watchdog?;
+            const WAIT: &str = include_str!("../runtime-assets/javascript/wait.cjs");
+            if std::fs::read_to_string(&wait).ok().as_deref() != Some(WAIT) {
+                // fault-site: javascript-run.start-early.wait
+                crate::lifecycle::atomic_cache_write(&project, &wait, WAIT.as_bytes()).ok()?;
+            }
+            crate::early_start::EarlyStart::begin(
+                &command,
+                &workspace,
+                environment_with(BTreeMap::new()),
+                &node_options(&crate::javascript_frontend::preload(&workspace)),
+                &wait,
+                &watchdog,
+            )
+        })
+    })
+}
+
 fn node_options(preload: &Path) -> String {
     // The register import must be ABSOLUTE: node resolves a relative
     // `--import` against each child process's OWN working directory, and
@@ -829,6 +865,8 @@ fn run_javascript(
         })
     };
     let git = crate::integrity::GitBeside::of(&root);
+    #[cfg(unix)]
+    let early = start_early(request, &root, &prior_workspace);
     // Two copies' runtimes in one process, where a suite runs Supercov, keep
     // apart by this name.
     let collector_id = format!(
@@ -1424,6 +1462,8 @@ fn run_javascript(
     })?;
     let supervisor = ProcessSupervisor::new_crash_safe(watchdog_program)
         .map_err(|error| DirectJavascriptRunError::Failed(error.to_string()))?;
+    #[cfg(unix)]
+    let supervisor = supervisor.with_early(early.join().unwrap_or_else(crate::threads::rethrow));
     let mut output_baseline = None;
     let recorded = source_inputs.kept_beside_tests(&root);
     let execution = match execute_plan_with_supervisor(
