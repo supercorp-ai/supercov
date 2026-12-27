@@ -457,6 +457,7 @@ for line in it.makefile():
     job = json.loads(line)
     if job["mutant"] and "stop" in says:
         open(says["stop"], "w").close()
+        continue
     passed = job["mutant"] not in says.get("caught", [])
     say({"id": job["id"], "outcome": "passed" if passed else "failed", "message": "no",
          "ran": [[0, "x", passed, 1000, False, False]]})

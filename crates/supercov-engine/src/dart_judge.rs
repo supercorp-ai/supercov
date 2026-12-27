@@ -826,7 +826,11 @@ impl<'a> Judge<'a> {
         if list && (caught.own.is_none() || !single || !alone) {
             tries.push(before);
         }
-        for numbers in tries {
+        let mut tries = tries.into_iter();
+        loop {
+            let Some(numbers) = tries.next() else {
+                return Ok(None);
+            };
             let asked = numbers.as_ref().unwrap_or(&first.numbers);
             let data = self.job(file, first, case.number, asked);
             let outcome = if strict {
@@ -854,7 +858,6 @@ impl<'a> Judge<'a> {
                 return Ok(Some(outcome));
             }
         }
-        Ok(None)
     }
 
     /// Notes that a catch held, with how it came out now.
@@ -1109,9 +1112,8 @@ impl<'a> Judge<'a> {
             !confirmed && doubtful(case) || self.shaky(case)
         };
         all(&unsettled, &|case| {
-            if let Some(caught) = &mut case.caught {
-                caught.confirmed = false;
-            }
+            let caught = case.caught.as_mut();
+            caught.expect("it is not settled").confirmed = false;
             self.settle(case)
         });
         self.count(|counts| {
@@ -1478,7 +1480,14 @@ mod tests {
             })
         });
         let mut tests = tests.collect::<Vec<_>>();
-        // One that no file is known of.
+        // One that is not run, and one that no file is known of.
+        tests.push(PlanTest {
+            id: "skipped".into(),
+            file: world.files.first().map(|(file, ..)| (*file).to_owned()),
+            name: "x".into(),
+            runnable: false,
+            duration_ms: None,
+        });
         tests.push(PlanTest {
             id: "?".into(),
             file: None,
@@ -1610,7 +1619,7 @@ mod tests {
             mutants: vec![
                 (
                     1,
-                    vec![1, 0, 3, 4, 99],
+                    vec![1, 0, 3, 5, 99],
                     vec!["test/b_test.dart", "test/none_test.dart"],
                 ),
                 (2, Vec::new(), vec!["test/c_test.dart", "test/a_test.dart"]),
@@ -1671,6 +1680,15 @@ mod tests {
         assert_eq!(said.verdicts, [format!("1 error: {why}")]);
         assert_eq!(said.counts.broken, ["test/a_test.dart: x"]);
 
+        // All its tests pass, and something around them does not.
+        let said = judged(world(|ask| {
+            let rows = vec![row(0, true), row(1, true), row(2, true), row(-1, false)];
+            (ask.first && ask.time == 0).then(|| began(rows)).flatten()
+        }));
+        assert_eq!(said.verdicts, ["1 survived"]);
+        assert_eq!(said.asked[..2], ["0/0/first", "0/0/first"]);
+        assert!(said.counts.unreliable.is_empty());
+
         // The second one can be asked for no more.
         let said = judged(world(|ask| match (ask.first, ask.time) {
             (true, 0) => began(vec![row(0, false)]),
@@ -1707,6 +1725,28 @@ mod tests {
             "{:?}",
             said.asked
         );
+        // Of two such files, the first is named.
+        let said = judged(World {
+            files: vec![
+                ("test/a_test.dart", "", vec!["x"]),
+                ("test/b_test.dart", "", vec!["x"]),
+            ],
+            mutants: vec![(1, vec![0, 1], Vec::new())],
+            ..world(|ask| ask.first.then(|| Ok(failed(0))))
+        });
+        assert_eq!(said.verdicts.len(), 1);
+        assert_eq!(said.verdicts[0].matches("_test.dart: failed").count(), 1);
+    }
+
+    /// A test that also fails without the mutant when it is asked for by itself
+    /// does not catch it, but may with all of its file.
+    #[test]
+    fn a_test_that_fails_without_the_mutant_catches_nothing() {
+        let said = judged(world(|ask| {
+            (!ask.first && ask.tests == [0]).then(|| Ok(failed(0)))
+        }));
+        assert_eq!(said.verdicts, ["1 survived"]);
+        assert_eq!(said.asked, ["0/0/first", "0/1/0", "0/0/0", "0/1/0 1 2"]);
     }
 
     /// Names that are made anew in each run are matched by their order.
@@ -1771,6 +1811,43 @@ mod tests {
         assert_eq!(said.verdicts, ["1 survived"]);
         assert_eq!((said.counts.confirmed, said.counts.taken_back), (0, 1));
         assert_eq!(said.counts.unreliable, ["test/a_test.dart: x"]);
+
+        // The second time it is not the test that fails.
+        let said = judged(world(move |ask| match (ask.is(1, &[0]), ask.time) {
+            _ if ask.first => first(),
+            (true, 0) => Some(Ok(failed(0))),
+            (true, _) => began(vec![row(-1, false), row(0, true)]),
+            _ => None,
+        }));
+        assert!(
+            said.verdicts[0].starts_with("1 killed by a/x"),
+            "{:?}",
+            said.verdicts
+        );
+        assert_eq!(said.counts.confirmed, 1);
+
+        // It also fails in the control: it has to hold in new processes.
+        let said = judged(world(move |ask| {
+            if ask.first {
+                return first();
+            }
+            let control = ask.is(0, &[0]) && !ask.alone && ask.time == 1;
+            (control || ask.is(1, &[0])).then(|| Ok(failed(0)))
+        }));
+        assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        assert_eq!(said.counts.in_new_processes, 1);
+    }
+
+    /// Silence that does not come again is no catch, whoever kept it.
+    #[test]
+    fn a_silence_that_does_not_come_again_is_taken_back() {
+        let said = judged(world(|ask| {
+            let stuck = || outcome("stuck", vec![row(0, false)]);
+            (ask.is(1, &[0]) && ask.time == 0).then(|| Ok(stuck()))
+        }));
+        assert_eq!(said.verdicts, ["1 survived"]);
+        assert_eq!((said.counts.confirmed, said.counts.taken_back), (0, 1));
+        assert!(said.counts.unreliable.is_empty());
     }
 
     /// So is one that took much longer than it does without a mutant.
@@ -1856,6 +1933,15 @@ mod tests {
         assert_eq!((apart(&said, "0/1/0!"), apart(&said, "0/0/0!")), (5, 5));
         assert_eq!(said.counts.confirmed, 1);
 
+        // What fails in the control may be something around the test.
+        let said = judged(world(move |ask| match (ask.is(1, &[0]), control(ask)) {
+            (true, _) => Some(Ok(failed(0))),
+            (_, true) => Some(Ok(failed(-1))),
+            _ => None,
+        }));
+        assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        assert_eq!(said.counts.in_new_processes, 0);
+
         // It fails without the mutant too: nothing else catches it.
         let said = judged(world(move |ask| {
             let fails = ask.is(1, &[0]) || control(ask) || ask.is(0, &[0]) && ask.alone;
@@ -1918,6 +2004,27 @@ mod tests {
         assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
         assert!(said.early.is_empty());
         assert!(said.counts.in_new_processes > 0);
+        // It does not, and nothing else catches it.
+        let mut not = of(None);
+        not.script = Box::new(|ask| {
+            if ask.first {
+                return began(vec![weak(0, true), row(1, true), row(2, true)]);
+            }
+            let fails = ask.mutant == 1 && ask.tests.contains(&0) && !ask.alone;
+            fails.then(|| Ok(failed_as(weak(0, false))))
+        });
+        let said = judged(not);
+        assert_eq!(said.verdicts, ["1 survived"]);
+        assert_eq!(said.counts.taken_back, 1);
+        // The process ends as all of them run.
+        let mut gone = of(None);
+        gone.script = Box::new(|ask| {
+            if ask.first {
+                return began(vec![weak(0, true), row(1, true), row(2, true)]);
+            }
+            (ask.mutant == 1).then(|| Err(Ended::Broken("gone".into())))
+        });
+        assert_eq!(judged(gone).verdicts, ["1 error: gone"]);
         // All it has are such tests.
         let mut only = of(None);
         only.files[0].2 = vec!["x"];
@@ -1980,6 +2087,17 @@ mod tests {
             ..slow(false)
         });
         assert_eq!(said.verdicts, ["1 error: no room"]);
+        // It ends as it is tried again.
+        let said = judged(World {
+            own: vec![1],
+            ..world(|ask| {
+                let slow = || failed_as(self::slow(0));
+                let gone = || Err(Ended::Broken("gone".into()));
+                let again = if ask.time == 0 { Ok(slow()) } else { gone() };
+                ask.is(1, &[0]).then_some(again)
+            })
+        });
+        assert_eq!(said.verdicts, ["1 error: gone"]);
     }
 
     /// Code that ran in an isolate a test started has the mutant on only in a
@@ -2012,6 +2130,20 @@ mod tests {
             "{:?}",
             said.asked
         );
+
+        // It is reached by no test, or is in a file without any.
+        let said = judged(World {
+            files: vec![
+                ("test/a_test.dart", "", vec!["x", "y", "z"]),
+                ("test/b_test.dart", "", Vec::new()),
+            ],
+            mutants: vec![
+                (1, vec![99], Vec::new()),
+                (2, Vec::new(), vec!["test/b_test.dart"]),
+            ],
+            ..isolates(|_| None)
+        });
+        assert_eq!(said.verdicts, ["1 survived", "2 survived"]);
 
         // Each step of it that fails.
         let said = judged(isolates(|ask| {
@@ -2079,7 +2211,7 @@ mod tests {
 
         let gone: fn() -> Option<Result<Outcome, Ended>> =
             || Some(Err(Ended::Broken("gone".into())));
-        let slow = || Some(Ok(failed_as(slow(0))));
+        let slow = || Some(Ok(failed_as(self::slow(0))));
         let scripts: [(&str, Script); 8] = [
             (
                 "a first run",
@@ -2141,6 +2273,73 @@ mod tests {
                 ..world(|_| None)
             });
             assert_eq!(said.verdicts, ["1 error: gone"], "{place}");
+        }
+        // No process can be started for what is in doubt.
+        let said = judged(World {
+            starts: |time| {
+                if time == 1 {
+                    Ok(())
+                } else {
+                    Err("no room".into())
+                }
+            },
+            ..world(|ask| {
+                let late = || outcome("late", Vec::new());
+                ask.is(1, &[0]).then(|| Ok(late()))
+            })
+        });
+        assert_eq!(said.verdicts, ["1 error: no room"]);
+        // One of two tests catches it, and then:
+        let scripts: [(&str, Script); 4] = [
+            (
+                "that test alone without it",
+                Box::new(move |ask| match (ask.mutant, ask.tests) {
+                    (1, [0, 1]) => slow(),
+                    (1, [0]) => Some(Ok(failed(0))),
+                    (0, [0]) => gone(),
+                    _ => None,
+                }),
+            ),
+            (
+                "the others, as it does not hold",
+                Box::new(move |ask| match (ask.mutant, ask.tests) {
+                    (1, [0, 1]) if ask.time == 0 => Some(Ok(failed(0))),
+                    (0, [0]) if !ask.alone => Some(Ok(failed(0))),
+                    (1, [1] | [1, 2]) => gone(),
+                    _ => None,
+                }),
+            ),
+            (
+                "it and those before it, as nothing else does",
+                Box::new(move |ask| match (ask.mutant, ask.tests) {
+                    (1, [0, 1]) if ask.alone => gone(),
+                    (1, [0, 1]) => Some(Ok(failed(1))),
+                    (0, [1]) if !ask.alone => Some(Ok(failed(1))),
+                    _ => None,
+                }),
+            ),
+            (
+                "another in doubt",
+                Box::new(move |ask| match (ask.mutant, ask.tests, ask.time) {
+                    (1, [0, 1], 0) => slow(),
+                    (1, [0, 1, 2], 0) => Some(Ok(failed_as(self::slow(1)))),
+                    (1, [1], _) => gone(),
+                    _ => None,
+                }),
+            ),
+        ];
+        for (place, script) in scripts {
+            let said = judged(World {
+                script,
+                mutants: vec![(1, vec![0, 1], Vec::new())],
+                ..world(|_| None)
+            });
+            assert_eq!(
+                said.verdicts,
+                ["1 error: gone"],
+                "{place}: {:?}",
+                said.asked
+            );
         }
         // The control at the end can do without an answer.
         let said = judged(world(move |ask| match (ask.mutant, ask.tests, ask.time) {

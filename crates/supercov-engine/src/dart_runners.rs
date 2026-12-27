@@ -477,7 +477,7 @@ impl Shared {
                     .filter(|job| job.given.elapsed() > job.wall + LATE)
                     .map(|job| job.late = true)
                     .count();
-                if late > 0 && !runner.stopped {
+                if late > 0 {
                     runner.stopped = true;
                     stop(&mut runner.child);
                 } else if let Some(socket) = runner.socket.as_mut()
@@ -570,7 +570,7 @@ impl Shared {
                 runner.limit = most;
             } else if runner.load > each * 0.95 {
                 runner.limit = width.max(runner.limit * 3 / 4);
-            } else if waits && free > 0.0 && runner.load < each * 0.75 && full {
+            } else if waits && free.min(each * 0.75 - runner.load) > 0.0 && full {
                 let more = free.min(each - runner.load) as usize;
                 runner.limit = most.min(runner.limit + more.max(1));
             }
@@ -601,13 +601,14 @@ impl Shared {
                 self.next(&mut state);
                 continue;
             };
-            let Some(runner) = state.runners.get_mut(&known) else {
-                return;
-            };
-            let place = runner.flying.iter().position(|job| message["id"] == job.id);
-            if let Some(place) = place {
-                let job = runner.flying.remove(place);
+            // What it did not answer for in time is asked of another.
+            let job = state.runners.get_mut(&known).and_then(|runner| {
+                let mut flying = runner.flying.iter();
+                let place = flying.position(|job| message["id"] == job.id)?;
                 runner.stopped |= runner.single;
+                Some(runner.flying.remove(place))
+            });
+            if let Some(job) = job {
                 let outcome = serde_json::from_value(message).unwrap_or_default();
                 let _ = job.answer.send(Ok(outcome));
                 self.next(&mut state);
@@ -800,7 +801,8 @@ for line in it.makefile():
         };
         let place = Place::new();
         let runners = place.started(Listener::HERE, size, "single");
-        assert_eq!(said(runners.run(job(1, "pass"))), passed_in(0));
+        let long = after(0.4, job(1, "pass"));
+        assert_eq!(said(runners.run(long)), passed_in(0));
         let next = runners.ask(job(1, "pass"));
         assert!(next.recv_timeout(Duration::from_millis(300)).is_err());
         drop(runners);
@@ -863,27 +865,11 @@ for line in it.makefile():
         };
         let place = Place::new();
         let runners = place.started(Listener::HERE, size, "run");
-        let limit = || {
-            runners
-                .shared
-                .state()
-                .runners
-                .values()
-                .map(|it| it.limit)
-                .max()
-        };
-        let until = |reached: &dyn Fn(usize) -> bool| {
-            let begun = Instant::now();
-            while !limit().is_some_and(reached) {
-                assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", limit());
-                std::thread::sleep(LOOK);
-            }
-        };
-        let many = [(); 40].map(|()| runners.ask(after(0.5, job(1, "pass"))));
-        until(&|limit| limit > 9);
+        let mut asked = Vec::new();
+        reach(&runners, &mut asked, |limit| limit > 9);
         runners.calm();
-        until(&|limit| limit <= 8);
-        for one in many {
+        reach(&runners, &mut asked, |limit| limit <= 8);
+        for one in asked {
             assert_eq!(said(one.recv().unwrap()), passed_in(0));
         }
         let size = Size {
@@ -893,27 +879,31 @@ for line in it.makefile():
         };
         let place = Place::new();
         let runners = place.started(Listener::HERE, size, "run");
-        let waits = [(); 9].map(|()| runners.ask(after(0.4, job(1, "pass"))));
-        let limit = || {
-            runners
-                .shared
-                .state()
-                .runners
-                .values()
-                .map(|it| it.limit)
-                .max()
-        };
-        let grown = Instant::now();
-        while limit() < Some(3) && grown.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(LOOK);
-        }
-        let busy = runners.ask(after(3.0, job(1, "spin")));
-        while limit() > Some(1) && grown.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(LOOK);
-        }
-        assert_eq!(limit(), Some(1));
-        for one in waits.into_iter().chain([busy]) {
+        let mut asked = Vec::new();
+        reach(&runners, &mut asked, |limit| limit >= 3);
+        asked.push(runners.ask(after(3.0, job(1, "spin"))));
+        reach(&runners, &mut asked, |limit| limit == 1);
+        for one in asked {
             assert_eq!(said(one.recv().unwrap()).0, "passed");
+        }
+    }
+
+    /// Asks for jobs, so that some always wait, until the only process may run
+    /// as many as it is to.
+    fn reach(runners: &Runners, asked: &mut Vec<Receiver<Answer>>, enough: fn(usize) -> bool) {
+        let begun = Instant::now();
+        loop {
+            let (limit, waiting) = {
+                let state = runners.shared.state();
+                let limit = state.runners.values().map(|runner| runner.limit).max();
+                (limit.unwrap_or_default(), state.waiting.len())
+            };
+            if enough(limit) {
+                return;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(60), "{limit}");
+            (waiting..4).for_each(|_| asked.push(runners.ask(after(0.5, job(1, "pass")))));
+            std::thread::sleep(LOOK);
         }
     }
 

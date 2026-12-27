@@ -1168,6 +1168,12 @@ mod tests {
                 mutant("measured", "lib/a.dart", &json!([{ "test": 1 }])),
                 mutant("one nobody loads", "lib/c.dart", &all),
                 mutant("of no known test", "lib/a.dart", &json!([{ "test": 9 }])),
+                json!({
+                    "id": "of whole files",
+                    "file": "lib/a.dart",
+                    "index": 0,
+                    "wholeFiles": ["test/a_test.dart", "test/b_test.dart", "test/open_test.dart"],
+                }),
             ],
         }))
         .unwrap();
@@ -1179,8 +1185,10 @@ mod tests {
         });
         assert_eq!(
             kept.collect::<Vec<_>>(),
-            [vec![0, 2], vec![1], vec![2], vec![9]]
+            [vec![0, 2], vec![1], vec![2], vec![9], vec![]]
         );
+        let whole = &plan.mutants[4].whole_files;
+        assert_eq!(*whole, ["test/a_test.dart", "test/open_test.dart"]);
     }
 
     /// The mutants of one file, each where it is.
@@ -1288,6 +1296,15 @@ mod tests {
         let mut of_a_body = mutated(source);
         let moved = [(Place::Here, 0), (Place::Body, 0)];
         assert_eq!(refused(&mut of_a_body, "b;\n"), moved);
+        // On a line inside of one function, it is not of the next.
+        let mut of_the_first =
+            self::mutated("f() {\n  b;\n  return [!a];\n}\ng(b) {\n  return [!b];\n}\n");
+        let moved = [(Place::Body, 0), (Place::Here, 0)];
+        assert_eq!(refused(&mut of_the_first, "b;\n"), moved);
+        // Nor where a mutant stands on the line itself.
+        let mut above = self::mutated("final a = !b;\nf() {\n  return [!c];\n}\n");
+        let moved = [(Place::Own, 0), (Place::Here, 0)];
+        assert_eq!(refused(&mut above, "final a"), moved);
         // A file with no mutants says nothing.
         let problem = Problem {
             file: "b.dart".into(),
@@ -1591,6 +1608,23 @@ mod tests {
             let resolved = project.root().join(".dart_tool/package_config.json");
             std::fs::rename(&resolved, project.root().join("get.json")).unwrap();
             assert_eq!(project.run().verdicts, ["lib/a.dart#0 survived"]);
+            // Those of a Flutter package by its own tool.
+            let pubspec = "name: a\ndependencies:\n  flutter:\n    sdk: flutter\n";
+            write(&project.root().join("pubspec.yaml"), pubspec);
+            project.sdk = FakeSdk::new(true);
+            assert_eq!(project.run().verdicts, ["lib/a.dart#0 survived"]);
+            let get = project.root().join("get.json");
+            let text = std::fs::read_to_string(&get).unwrap();
+            std::fs::remove_file(&get).unwrap();
+            let failed = project.run();
+            assert!(
+                failed.verdicts[0].contains("flutter pub get did not resolve"),
+                "{:?}",
+                failed.verdicts
+            );
+            write(&get, &text);
+            write(&project.root().join("pubspec.yaml"), "name: a\n");
+            project.sdk = FakeSdk::new(false);
             let failed = crate::fault::during("spawn#child-signal-guard.output", || project.run());
             assert!(failed.verdicts[0].starts_with("lib/a.dart#0 error: dart pub get: "));
             write(&resolved, "no json");
@@ -1607,6 +1641,19 @@ mod tests {
                 "{:?}",
                 failed.verdicts
             );
+        }
+
+        /// What a build left is not copied. A package of that name is.
+        #[test]
+        fn a_package_named_build_is_copied_and_a_build_is_not() {
+            let mut project = Project::small("f(a) => [!a];\n");
+            project.mutant("lib/a.dart", 0, &[0]);
+            write(&project.root().join("build/lib/b.dart"), "b() {}\n");
+            assert_eq!(project.run().verdicts, ["lib/a.dart#0 survived"]);
+            assert!(!project.copy("build/lib/b.dart").exists());
+            write(&project.root().join("build/pubspec.yaml"), "name: build\n");
+            assert_eq!(project.run().verdicts, ["lib/a.dart#0 survived"]);
+            assert!(project.copy("build/lib/b.dart").exists());
         }
 
         /// Flutter's tests run in its engines, with the project's assets where

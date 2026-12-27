@@ -1297,10 +1297,13 @@ mod tests {
             ),
         ]);
         assert_mutants(&[(
-            "f(a) => [a is B && b, a != null || b, g((d) => d is B) && b, a is B ? 1 : 2, !a ? 1 : 2];",
+            "f(a) => [a is B && b, a != null || b, g((d) => d is B) && b, a is B ? 1 : 2, !a ? 1 : 2, !(a == 1) && b];",
             &[
                 "LogicalOperator `g((d) => d is B) && b` > g((d) => d is B) || b",
                 "BooleanLiteral `!a` > (a)",
+                "LogicalOperator `!(a == 1) && b` > !(a == 1) || b",
+                "BooleanLiteral `!(a == 1)` > ((a == 1))",
+                "EqualityOperator `a == 1` > a != 1",
             ],
         )]);
         assert_mutants(&[(
