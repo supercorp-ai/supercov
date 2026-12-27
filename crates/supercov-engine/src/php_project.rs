@@ -1564,10 +1564,12 @@ mod tests {
     #[test]
     fn a_file_loads_the_runtime_from_where_it_is() {
         let loads = loading(Path::new("/w/it's"), "a/b/c.php");
-        assert!(
-            loads.contains(r"is_file('/w/it\'s/.supercov/php/supercov_runtime.php')"),
-            "{loads}"
-        );
+        let from_the_copy = if cfg!(windows) {
+            r"is_file('/w/it\'s\\.supercov/php\\supercov_runtime.php')"
+        } else {
+            r"is_file('/w/it\'s/.supercov/php/supercov_runtime.php')"
+        };
+        assert!(loads.contains(from_the_copy), "{loads}");
         assert!(
             loads.contains("__DIR__.'/../../.supercov/php/supercov_runtime.php'"),
             "{loads}"

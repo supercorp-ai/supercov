@@ -37,6 +37,18 @@ pub struct FrontendIntegrityInputs {
 }
 
 impl FrontendIntegrityInputs {
+    pub fn embedded_csharp() -> Self {
+        Self {
+            language: "csharp".into(),
+            version: "csharp-owned-v1".into(),
+            root: PathBuf::from("."),
+            instrumenter_files: Vec::new(),
+            execution_files: Vec::new(),
+            engine_instrumenter_sha256: env!("SUPERCOV_CSHARP_FRONTEND_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
+        }
+    }
+
     pub fn embedded_javascript() -> Self {
         Self {
             language: "javascript".into(),
@@ -805,6 +817,7 @@ const LOCKFILES: &[&str] = &[
     "Cargo.lock",
     "go.sum",
     "composer.lock",
+    "packages.lock.json",
 ];
 
 /// Directories package managers install into, where a project does not
