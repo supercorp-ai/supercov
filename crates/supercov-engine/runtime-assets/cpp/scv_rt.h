@@ -19,8 +19,29 @@
 #define __SCV_NO 0
 #endif
 
-/* Which `#if`s the compiler kept: a number in a section of the object file. */
-#if defined(__APPLE__)
+/* What the C++ is that the compiler has: Microsoft's says so apart. */
+#ifdef _MSVC_LANG
+#define __SCV_CPP _MSVC_LANG
+#elif defined(__cplusplus)
+#define __SCV_CPP __cplusplus
+#endif
+#if defined(_MSC_VER) && !defined(__clang__)
+#define __SCV_ALWAYS __forceinline
+#define __SCV_UNUSED
+#else
+#define __SCV_ALWAYS __inline__ __attribute__((always_inline))
+#define __SCV_UNUSED __attribute__((unused))
+#endif
+
+/* Which `#if`s the compiler kept: a number in a section of the object file.
+   Microsoft's leaves it in what it tells the linker. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define __SCV_MARK(n) __pragma(detect_mismatch("scv" #n, "1"))
+#elif defined(_WIN32)
+#define __SCV_NAME_OF(name, count) name##count
+#define __SCV_NAME(name, count) __SCV_NAME_OF(name, count)
+#define __SCV_MARK(n) static const int __attribute__((section(".scv"), used)) __SCV_NAME(__scv_k, __COUNTER__) = n;
+#elif defined(__APPLE__)
 #define __SCV_MARK(n) __asm__(".pushsection __DATA,__scv,regular,no_dead_strip\n.long " #n "\n.popsection");
 #elif defined(__arm__)
 #define __SCV_MARK(n) __asm__(".pushsection .scv,\"\",%progbits\n.long " #n "\n.popsection");
@@ -30,7 +51,7 @@
 
 #if defined(__STDC_HOSTED__) && !__STDC_HOSTED__
 /* A program without a C library has nowhere to write to. */
-static __attribute__((unused)) unsigned char __scv_h[__SCV_N];
+static __SCV_UNUSED unsigned char __scv_h[__SCV_N];
 #define __SCV_PROGRAM(file)
 #else
 
@@ -46,12 +67,27 @@ static __attribute__((unused)) unsigned char __scv_h[__SCV_N];
 #else
 #define __SCV_FIRST(what) what(101)
 #endif
+#ifndef _WIN32
 #define __SCV_SHARED __attribute__((weak, visibility("default")))
+#elif defined(__GNUC__) && !defined(__clang__)
+/* What is weak is not to be relied on there. */
+#define __SCV_SHARED static __attribute__((unused))
+#elif defined(__cplusplus)
+#define __SCV_SHARED inline
+#else
+#define __SCV_SHARED __inline
+#endif
+
+#ifdef _WIN32
+typedef unsigned long long __scv_wide;
+#include "scv_win.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#ifndef _WIN32
 __extension__ typedef unsigned long long __scv_wide;
 
 /* Aligned to a page of any system, so that a file can be mapped over it. */
@@ -80,6 +116,7 @@ __SCV_SHARED __scv_wide __scv_now(int clock) {
     if (__scv_clock(clock, t)) return 0;
     return (__scv_wide)t[0] * 1000000000u + (__scv_wide)t[1];
 }
+#endif
 
 /* `value` in digits at the end of `text`. */
 __SCV_SHARED unsigned __scv_digits(char *text, unsigned at, __scv_wide value) {
@@ -195,6 +232,107 @@ __SCV_SHARED void __scv_exits(int status, void *nothing) {
 }
 #endif
 
+#ifdef _WIN32
+__SCV_SHARED void __cdecl __scv_finish(void) {
+    if (__scv_s[0] != 1) return;
+    __scv_s[0] = 2;
+    __scv_flush(6, "", 0);
+}
+
+/* A file of the evidence, by the end of its name. */
+__SCV_SHARED void *__scv_file_of(__scv_letter *path, unsigned end, char kind, unsigned long access) {
+    path[end] = (__scv_letter)kind;
+    path[end + 1] = 0;
+    return CreateFileW(path, access, 7, 0, 1, 0x80, 0);
+}
+
+/* Runs before anything of the program does, or of a library when that is
+   loaded: the first one counts, and the others use what it set up. */
+__SCV_SHARED void __cdecl __scv_start(void) {
+    __scv_letter path[4096], name[64];
+    char text[32];
+    void *memory, *file;
+    struct __scv_once *once;
+    unsigned char *numbers;
+    unsigned at, end;
+    int later;
+    if (__scv_s[0]) return;
+    __scv_s[0] = 1;
+    __scv_letters(name, 0, "SUPERCOV_CPP_EVIDENCE");
+    at = (unsigned)GetEnvironmentVariableW(name, path, 4000);
+    if (!at || at >= 4000) return;
+    end = __scv_letters(name, 0, "Local\\supercov-");
+    text[__scv_digits(text, 0, (__scv_wide)(unsigned)__scv_getpid())] = 0;
+    end = __scv_letters(name, end, text);
+    __scv_letters(name, end, "-s");
+    memory = CreateFileMappingW((void *)~(__scv_size)0, 0, 4, 0, sizeof(struct __scv_once), name);
+    later = GetLastError() == 183;
+    if (!memory) return;
+    once = (struct __scv_once *)MapViewOfFile(memory, 6, 0, 0, 0);
+    if (!once) return;
+    __scv_letters(name, end, "-h");
+    file = (void *)~(__scv_size)0;
+    if (!later) {
+        path[at++] = '\\';
+        text[__scv_digits(text, 0, (__scv_wide)(unsigned)__scv_getpid())] = 0;
+        at = __scv_letters(path, at, text);
+        path[at++] = '-';
+        text[__scv_digits(text, 0, __scv_now(0))] = 0;
+        at = __scv_letters(path, at, text);
+        path[at++] = '.';
+        /* What a process that is killed ran is in the file all the same. */
+        file = __scv_file_of(path, at, 'm', 0xC0000000ul);
+        if (file == (void *)~(__scv_size)0) return;
+    }
+    memory = CreateFileMappingW(file, 0, 4, 0, __SCV_N, name);
+    if (!later) CloseHandle(file);
+    if (!memory) return;
+    numbers = (unsigned char *)MapViewOfFile(memory, 6, 0, 0, 0);
+    if (!numbers) return;
+    __scv_h = numbers;
+    __scv_q = once;
+    if (later) return;
+    __scv_s[0] = 1;
+    once->log = __scv_file_of(path, at, 'l', 4);
+    __scv_s[1] = once->log != (void *)~(__scv_size)0;
+    __scv_s[2] = __scv_getpid();
+    __scv_t = __scv_now(0);
+    /* Which process started this one the system does not say: the nearest that
+       records left its number for it. */
+    __scv_letters(name, 0, "SUPERCOV_CPP_PARENT");
+    at = (unsigned)GetEnvironmentVariableW(name, path, 24);
+    end = 0;
+    while (end < at && at < 24) {
+        text[end] = (char)path[end];
+        end++;
+    }
+    text[end++] = ' ';
+    __scv_flush(0, text, end);
+    text[__scv_digits(text, 0, (__scv_wide)(unsigned)__scv_getpid())] = 0;
+    __scv_letters(path, 0, text);
+    SetEnvironmentVariableW(name, path);
+    at = (unsigned)GetCurrentDirectoryW(4096, path);
+    if (at < 4096) __scv_flush(10, (const char *)path, at * 2);
+    at = 0;
+    while (GetCommandLineW()[at]) at++;
+    __scv_flush(11, (const char *)GetCommandLineW(), at * 2);
+    atexit(__scv_finish);
+}
+#ifdef _MSC_VER
+#pragma section(".CRT$XCB", read)
+#pragma section(".CRT$XCU", read)
+__declspec(selectany) __declspec(allocate(".CRT$XCB")) void(__cdecl *__scv_starts)(void) = __scv_start;
+#ifdef _WIN64
+#pragma comment(linker, "/include:__scv_starts")
+#define __SCV_KEPT __pragma(comment(linker, "/include:__scv_programs"))
+#else
+#pragma comment(linker, "/include:___scv_starts")
+#define __SCV_KEPT __pragma(comment(linker, "/include:___scv_programs"))
+#endif
+#else
+static __attribute__((constructor(101))) void __scv_starts(void) { __scv_start(); }
+#endif
+#else
 /* Runs before anything of the program does, once for each file of it: the first
    one counts. */
 __attribute__((weak, visibility("default"), __SCV_FIRST(constructor))) void __scv_start(int argc, char **argv, char **environment) {
@@ -263,6 +401,8 @@ __attribute__((weak, visibility("default"), __SCV_FIRST(destructor))) void __scv
     __scv_flush(6, text, __scv_s[5] ? __scv_digits(text, 0, (__scv_wide)(unsigned)(__scv_s[5] - 1)) : 0);
 }
 
+#endif
+
 /* What the hooks of the test frameworks call. */
 __SCV_SHARED int __scv_reports(int framework) {
     if (__scv_s[3]) return 0;
@@ -286,7 +426,19 @@ __SCV_SHARED void __scv_begins(const char *file, const char *test) {
     __scv_flush(4, text, at);
 }
 /* At the end of a file with a `main`: the program is of this file. */
+#ifdef _MSC_VER
+#ifdef __cplusplus
+#define __SCV_C extern "C"
+#else
+#define __SCV_C
+#endif
+#define __SCV_PROGRAM(file) \
+    static void __cdecl __scv_program(void) { __scv_flush(7, file, __scv_length(file)); } \
+    __SCV_C __declspec(selectany) __declspec(allocate(".CRT$XCU")) void(__cdecl *__scv_programs)(void) = __scv_program; \
+    __SCV_KEPT
+#else
 #define __SCV_PROGRAM(file) static __attribute__((constructor)) void __scv_program(void) { __scv_flush(7, file, __scv_length(file)); }
+#endif
 /* `p` for one that passed, `f` that failed, `s` that was skipped. */
 __SCV_SHARED void __scv_ends(char how) {
 #ifdef __SCV_MUTANTS
@@ -314,9 +466,52 @@ __SCV_SHARED void __scv_ends(char how) {
 
 /* A decision with too many ways to write each out: every condition adds what
    tells it apart, and the sum is the number of the way. */
+#if !defined(_MSC_VER) || defined(__clang__)
 #define __SCV_SB(n) __extension__({ unsigned __scv_n = (n); __SCV_BOOL __scv_r = (
 #define __SCV_SE ); (void)__SCV_HIT(__scv_n); __scv_r; })
 #define __SCV_OFF(by) (__scv_n += (by), __SCV_NO)
+#elif defined(__cplusplus)
+/* No statement is part of an expression there, so the sum is in an object that
+   is there while the condition is worked out, or until something is thrown. */
+extern "C++" {
+namespace __scv {
+struct sum {
+    unsigned n;
+    sum *outer;
+    static sum *&last() {
+        static __declspec(thread) sum *innermost;
+        return innermost;
+    }
+    explicit sum(unsigned first) : n(first), outer(last()) { last() = this; }
+    ~sum() {
+        if (n != ~0u) last() = outer;
+    }
+    static bool off(unsigned by) { return last()->n += by, false; }
+    static bool ends(bool result) {
+        sum *it = last();
+        (void)__SCV_HIT(it->n);
+        it->n = ~0u;
+        last() = it->outer;
+        return result;
+    }
+    bool begins() const { return true; }
+};
+}
+}
+#define __SCV_SB(n) (::__scv::sum(n).begins() && ::__scv::sum::ends(
+#define __SCV_SE ))
+#define __SCV_OFF(by) ::__scv::sum::off(by)
+#else
+/* The same in C, where nothing is thrown: the sums that are not done yet. */
+static __declspec(thread) struct { unsigned at, n[64]; } __scv_sums;
+static __inline _Bool __scv_summed(_Bool result) {
+    (void)__SCV_HIT(__scv_sums.n[__scv_sums.at-- & 63]);
+    return result;
+}
+#define __SCV_SB(n_) (__scv_sums.n[++__scv_sums.at & 63] = (n_), __scv_summed(
+#define __SCV_SE ))
+#define __SCV_OFF(by) (__scv_sums.n[__scv_sums.at & 63] += (by), __SCV_NO)
+#endif
 
 #ifdef __cplusplus
 /* The same where the compiler may run the code by itself. */
@@ -324,7 +519,7 @@ __SCV_SHARED void __scv_ends(char how) {
 #if __has_builtin(__builtin_is_constant_evaluated)
 #define __SCV_CONSTANT __builtin_is_constant_evaluated()
 #endif
-#elif defined(__GNUC__) && __GNUC__ == 9
+#elif defined(__GNUC__) && __GNUC__ == 9 || defined(_MSC_VER) && _MSC_VER >= 1925
 #define __SCV_CONSTANT __builtin_is_constant_evaluated()
 #endif
 #ifndef __SCV_CONSTANT
@@ -332,14 +527,18 @@ __SCV_SHARED void __scv_ends(char how) {
 #endif
 #define __SCV_XE(n) (__SCV_CONSTANT ? (void)0 : (void)__SCV_HIT(n))
 #define __SCV_XK(n) __SCV_XE(n)
+#if !defined(_MSC_VER) || defined(__clang__)
 #define __SCV_SEK ); __SCV_XE(__scv_n); __scv_r; })
+#else
+#define __SCV_SEK __SCV_SE
+#endif
 extern "C++" {
 namespace __scv {
 /* Which way a condition went: its number if it held, else the complement. */
-#if __cplusplus >= 201103L
+#if __SCV_CPP >= 201103L
 constexpr
 #endif
-inline __attribute__((always_inline)) bool way(int n) {
+__SCV_ALWAYS bool way(int n) {
     return __SCV_XE(n < 0 ? ~n : n), n >= 0;
 }
 }
@@ -347,7 +546,7 @@ inline __attribute__((always_inline)) bool way(int n) {
 #define __SCV_W ::__scv::way
 #else
 /* A header may be both C and C++. */
-static __inline__ __attribute__((unused, always_inline)) _Bool __scv_way(int n) {
+static __SCV_UNUSED __SCV_ALWAYS _Bool __scv_way(int n) {
     (void)__SCV_HIT(n < 0 ? ~n : n);
     return n >= 0;
 }
