@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { modulesOf, numbersOf } from '../../scripts/speed/log-records.mjs';
 import { attemptEvents, journalEvents } from './fixtures/attempt-events.mjs';
 import { tell } from './fixtures/clock.mjs';
 
@@ -132,34 +133,28 @@ test('where each test is to be on disk, so is what other processes recorded for 
   }
 });
 
+// What a test's records are written in grows with them, and the next test's
+// has what it left: each says what it recorded still, and no more.
 test('what a test reached is in its own line of the journal, however much that is', async t => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-large-journal-'));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const { appendEvidenceRecord } = await import(atomic);
-  const log = (count) => ({
-    scope: { attemptId: `of ${count}` },
-    log: {
-      modules: [['module', 0, 2, 0, 1]],
-      probes: [{ type: 'hit', id: 'hit "\nλ' }, { type: 'logical', id: 'logical', outcome: 'RF' }],
-      contexts: [{}, { phaseId: 'assertion' }],
-      marks: [[0, 0, 100], [1, 1, -1]],
-      ids: Array.from({ length: count }, (_, i) => (i * 7) % 1e6),
-    },
+  const [large, small] = await recorded(t, 'large', (runtime, within, how) => {
+    // Numbers of every length, forward and back: 16 of each make the text
+    // longer than any that a log starts with.
+    const files = [1, 5, 40000, 90].map((points, at) => runtime.registerProbeV2({
+      key: `large-${at}-${how}`, points, pointAliases: [], decisionWidths: Array(points).fill(1),
+    }));
+    within(0, undefined, () => {
+      for (let place = 0; place < 40000; place += 9) {
+        files[2].hit(39999 - place);
+        files[2].end(place, 2, 1);
+        for (const [at, points] of [[0, 1], [1, 5], [3, 90]]) files[at].hit(place % points);
+        files[3].end(place % 90, 1, 0);
+      }
+    });
+    within(1, undefined, () => files[3].hit(1));
   });
-  // A runner that reads its own process's snapshot has it there (Vitest).
-  const snapshot = (count) => [{ log: log(count).log, comparisons: [{ id: 'site "ids":[]', outcomes: ['lt'] }] }];
-  const expected = [
-    { test: 'before', server: [] }, { test: 'small', server: log(2) }, { test: 'large', server: log(16384) },
-    { server: log(33001) }, { test: 'exact', server: log(32768) }, { test: 'after', server: log(16383) },
-    { test: 'of a snapshot "ids":[]', runtime: snapshot(16384), browser: [], server: [] },
-    { test: 'of a small one', runtime: snapshot(3), server: [] }, { test: 'of none', runtime: [], server: [] },
-  ];
-  const given = structuredClone(expected);
-  for (const result of expected) appendEvidenceRecord(directory, 'node_test', result);
-  // One journal: the size kept for it is what the lines took.
-  assert.equal(fs.readdirSync(directory).length, 1);
-  assert.deepEqual(records(directory), expected);
-  assert.deepEqual(expected, given, 'a record is as it was given');
+  assert.ok(large.flushed.log.ids.length > 20000, String(large.flushed.log.ids.length));
+  assert.equal(large.events.length, 2 * 4445 + 1 + 5 + 10 + 10);
+  assert.deepEqual(small.events.map(({ id }) => id), ['~plarge-3-result.1']);
 });
 
 test('a test with thousands of assertions says the same in its result and its journal', async t => {
@@ -305,6 +300,51 @@ async function recorded(t, name, work) {
   return results;
 }
 
+// Records some hits and decisions in a process of its own, and says what its
+// log has of them.
+function loggedAlone({ before = '', flags = [] } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-logged-alone-'));
+  try {
+    const result = spawnSync(process.execPath, [...flags, '--input-type=module', '-e', `
+      ${before}
+      const runtime = await import(${JSON.stringify(new URL('../../runtime/javascript/runtime.mjs', import.meta.url).href)});
+      const { runnerExecutionScope } = await import(${JSON.stringify(runner)});
+      const scope = runnerExecutionScope({ runner: 'node:test', name: 'alone' });
+      runtime.beginBufferedServerEvidence(scope);
+      const file = runtime.registerProbeV2({ key: 'alone', points: 9000, pointAliases: [], decisionWidths: Array(9000).fill(1) });
+      runtime.withCoverageCarrier({ version: 1, scope }, () => {
+        for (let place = 0; place < 9000; place++) {
+          file.hit(8999 - place);
+          file.end(place, 2, 1);
+        }
+      });
+      const { log } = runtime.flushBufferedServerEvidence(scope, true);
+      console.log('LOG ' + JSON.stringify([log.modules, log.ids]));
+    `], { encoding: 'utf8', maxBuffer: 1 << 28, env: { ...process.env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' } });
+    assert.equal(result.status, 0, result.stderr);
+    return { output: result.stdout, log: /^LOG (.*)$/m.exec(result.stdout)[1] };
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('a log says the same where the runtime has no quick way to its text', () => {
+  const { log } = loggedAlone();
+  // More than is made into text at a time.
+  assert.ok(JSON.parse(log)[1].length > 2 * 8192, log.slice(0, 100));
+  assert.equal(loggedAlone({ before: 'delete Buffer.prototype.latin1Slice;' }).log, log);
+});
+
+test('V8 inlines neither what records a hit nor what records a decision', () => {
+  // It inlines no function of more than 460 bytes of bytecode. Inlined, they
+  // make a hot hit too large to be inlined itself.
+  for (const name of ['recordHit', 'recordVector']) {
+    const { output } = loggedAlone({ flags: ['--print-bytecode', `--print-bytecode-filter=${name}`] });
+    const length = Number(/Bytecode length: (\d+)/.exec(output)?.[1]);
+    assert.ok(length > 460, `${name}: ${length}`);
+  }
+});
+
 test("a module's probes are numbers of the process", async t => {
   const [{ flushed, events }, other] = await recorded(t, 'every kind', (runtime, within, how) => {
     const file = runtime.registerProbeV2({
@@ -328,7 +368,7 @@ test("a module's probes are numbers of the process", async t => {
     });
     within(1, 'phase', () => file.hit(0));
   });
-  const [[one, ...first], [two, ...second]] = flushed.log.modules;
+  const [[one, ...first], [two, ...second]] = modulesOf(flushed.log.modules);
   // The modules in the order the test first names them. The one registered
   // last has its numbers after the other's.
   assert.deepEqual([one, two], ['second-result', 'kinds-result']);
@@ -352,7 +392,7 @@ test("a module's probes are numbers of the process", async t => {
     ['decision', `~d${one}.0`, 'true true'],
     ['hit', `~p${one}.0`, undefined],
   ]);
-  assert.deepEqual(other.flushed.log.modules, [[two, ...second]]);
+  assert.deepEqual(modulesOf(other.flushed.log.modules), [[two, ...second]]);
   assert.deepEqual(other.events.map(({ id, phaseId }) => [id, phaseId]), [[`~p${two}.0`, 'phase']]);
 });
 
@@ -373,9 +413,10 @@ test('a probe two tests take turns in is once in each, at its first time', async
     });
   });
   for (const [{ flushed, events }, phase] of [[a, 'p'], [b, 'q']]) {
-    assert.equal(new Set(flushed.log.ids).size, flushed.log.ids.length);
+    const ids = [...numbersOf(flushed.log.ids)].map(([, id]) => id);
+    assert.equal(new Set(ids).size, ids.length);
     assert.deepEqual(flushed.log.contexts, [{ phaseId: phase }]);
-    assert.deepEqual(events.map(({ type, id }) => `${type} ${id}`), ['hit ~pturns-result.0', 'hit ~pturns-result.1', 'decision ~dturns-result.0', 'hit ~pturns-result.2'].slice(0, flushed.log.ids.length));
+    assert.deepEqual(events.map(({ type, id }) => `${type} ${id}`), ['hit ~pturns-result.0', 'hit ~pturns-result.1', 'decision ~dturns-result.0', 'hit ~pturns-result.2'].slice(0, ids.length));
     assert.ok(events.every((event) => event.phaseId === phase));
   }
   assert.deepEqual(a.events.map(({ timestampMs }) => timestampMs), [100, 100, 100, 102]);
@@ -401,14 +442,14 @@ test('a module evaluated again has the numbers it had, and its probes are record
       for (const place of [1, 0]) file.end(place, 2, 1);
     });
   });
-  const [[, points, , decisions]] = again.flushed.log.modules;
-  assert.deepEqual(again.flushed.log.modules, [
+  const [[, points, , decisions]] = modulesOf(again.flushed.log.modules);
+  assert.deepEqual(modulesOf(again.flushed.log.modules), [
     ['again-result', points, 2, decisions, 1], ['between-result', points + 2, 1, decisions + 1, 0], ['again-result', points + 3, 2, decisions + 1, 1],
   ]);
   assert.deepEqual(again.events.map(({ id, vector }) => [id, vector?.values]), [
     ['~pagain-result.1', undefined], ['~dagain-result.0', [true]], ['~pbetween-result.0', undefined], ['~dagain-result.0', [false, true]],
   ]);
-  assert.deepEqual(shared.flushed.log.modules, [['shared-result', points + 5, 0, decisions + 2, 2]]);
+  assert.deepEqual(modulesOf(shared.flushed.log.modules), [['shared-result', points + 5, 0, decisions + 2, 2]]);
   assert.deepEqual(shared.events.map(({ id }) => id), ['~dshared-result.0']);
 });
 
@@ -434,7 +475,7 @@ test('a probe recorded again once the epochs start over is still once in its tes
       });
     }
   });
-  assert.deepEqual(flushed.log.modules.map(([key]) => key), ['over-result']);
+  assert.deepEqual(modulesOf(flushed.log.modules).map(([key]) => key), ['over-result']);
   assert.deepEqual(events.map(({ id, timestampMs }) => [id, timestampMs]), [
     ['~pover-result.0', 100], ['~dover-result.0', 100], ['~pover-result.1', 100], ['named-result.', 101], ['wide-result.', 102], ['compared-result.', 103],
   ]);

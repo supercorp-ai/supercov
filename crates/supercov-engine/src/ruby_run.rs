@@ -28,7 +28,7 @@ use crate::{
     },
     orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan},
     process_supervision::{CommandSpec, SupervisionOptions},
-    ruby_evidence::{RubyFrontendRun, build_ruby_frontend_run},
+    ruby_evidence::{Followed, RubyFrontendRun, build_ruby_frontend_run},
     ruby_instrumenter::RubyProbePlan,
     ruby_project::{PreparedRubyProject, prepare_ruby_project, ruby_integrity_inputs},
     run_store::{RawEvidenceMetadata, RunMetadata, RunTimings},
@@ -391,8 +391,18 @@ fn run_direct_ruby_in(
             },
         };
         let options = SupervisionOptions::from_environment().map_err(|error| error.to_string())?;
-        let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
-            .map_err(|error| error.to_string())?;
+        let (execution, followed) = std::thread::scope(|scope| {
+            let (running, ended) = std::sync::mpsc::channel();
+            let (evidence, plan_read) = (&evidence_directory, &project.plan);
+            let following = crate::threads::spawn_scoped(scope, move || {
+                Followed::follow(evidence, &request.run_id, plan_read, ended)
+            });
+            let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()));
+            drop(running);
+            let followed = following.join().unwrap_or_else(crate::threads::rethrow);
+            (execution, followed)
+        });
+        let execution = execution.map_err(|error| error.to_string())?;
         let test_command_ms = elapsed_ms(test_started);
         let compiling = compile_for_the_next_run(&ruby_directory, &runtime_directory, &compiled);
         if let Some(signal) = execution.interrupted_signal {
@@ -422,6 +432,7 @@ fn run_direct_ruby_in(
             &request.started_at,
             execution.exit_code,
             &root,
+            followed,
         ) {
             // No test reported an outcome and the command itself failed: it
             // never ran its tests (`No module named pytest`, an error while

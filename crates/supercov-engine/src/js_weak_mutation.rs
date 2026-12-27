@@ -1382,7 +1382,9 @@ pub(crate) fn observations(raw_results: &[RawTestResult]) -> Observations {
     };
     for raw in raw_results {
         for snapshot in raw.runtime.iter().chain(&raw.browser) {
-            observations.hits.extend(snapshot.hits.iter().cloned());
+            observations
+                .hits
+                .extend(snapshot.hits.iter().map(str::to_owned));
             for decision in &snapshot.decisions {
                 decision
                     .vectors
@@ -1808,7 +1810,7 @@ mod tests {
             raw
         };
         let unit = RuntimeSnapshot {
-            hits: vec!["s".into()],
+            hits: vec!["s".into()].into(),
             decisions: vec![DecisionSnapshot {
                 id: "d".into(),
                 vectors: vec![vector(vec![Some(true)], true)],

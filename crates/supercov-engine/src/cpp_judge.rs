@@ -428,8 +428,12 @@ impl Judge<'_> {
                 if set.any(|(name, value)| name == TUNABLES && value == Some(FILLS.as_ref())) {
                     command.env_remove(TUNABLES);
                 }
-                limits.processor *= times;
                 limits.wall *= times;
+                // What has no mutant does not loop, however busy it is.
+                limits.processor = match on {
+                    Some(_) => limits.processor * times,
+                    None => limits.wall,
+                };
             }
             if runnable.command && runnable.spent.get().is_none() {
                 // What a script takes that nobody timed.

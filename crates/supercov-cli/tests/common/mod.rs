@@ -360,7 +360,7 @@ impl Project {
                 command.env_remove(name);
             }
         }
-        with_make(&mut command);
+        with_generator(&mut command);
         command
     }
 
@@ -380,11 +380,15 @@ impl Project {
     }
 }
 
-/// Has CMake build with `make`, as it does by itself elsewhere, and not with a
-/// Visual Studio that may have no compiler.
-pub fn with_make(command: &mut Command) {
+/// Has CMake build on Windows with Ninja or `make`, and not with a Visual
+/// Studio that may have no compiler. Ninja first: the `gmake` that CMake finds
+/// on GitHub's x64 runners fails in every parallel build.
+pub fn with_generator(command: &mut Command) {
     if cfg!(windows) && std::env::var_os("CMAKE_GENERATOR").is_none() {
-        command.env("CMAKE_GENERATOR", "Unix Makefiles");
+        let ninja = Command::new("ninja").arg("--version").output();
+        let ninja = ninja.is_ok_and(|ran| ran.status.success());
+        let generator = if ninja { "Ninja" } else { "Unix Makefiles" };
+        command.env("CMAKE_GENERATOR", generator);
     }
 }
 
