@@ -91,7 +91,7 @@ fn a_program_s_run_counts_as_a_whole() {
     assert!(
         assessed
             .stderr()
-            .contains("assertions are not assessed for PHP and Dart yet"),
+            .contains("assertions are not assessed for Dart yet"),
         "{}",
         assessed.stderr()
     );

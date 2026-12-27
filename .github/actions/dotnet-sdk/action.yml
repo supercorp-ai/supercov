@@ -1,0 +1,25 @@
+name: Install a .NET SDK
+description: Put one .NET SDK on PATH, retried once if its download fails.
+inputs:
+  version:
+    description: The SDK's version, as setup-dotnet takes it.
+    default: "10.0.x"
+runs:
+  using: composite
+  steps:
+    # In a folder of its own. Beside the SDKs a runner comes with, the newest
+    # of them answers whichever was asked for, and Self Coverage deletes
+    # those of a Linux runner to have their space.
+    - uses: actions/setup-dotnet@v5
+      id: install
+      continue-on-error: true
+      with:
+        dotnet-version: ${{ inputs.version }}
+      env:
+        DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+    - if: steps.install.outcome == 'failure'
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: ${{ inputs.version }}
+      env:
+        DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
