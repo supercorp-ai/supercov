@@ -1,0 +1,1 @@
+- Rust: a `match` with an arm for another system, such as one behind `#[cfg(windows)]`, no longer loses the whole run with "Rust runtime emitted an unknown obligation".

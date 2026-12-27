@@ -12,7 +12,7 @@
 // that ctest starts one by one; a makefile; and a file whose probes the
 // compiler refuses.
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -59,6 +59,8 @@ const FRAMEWORKS = [
   { name: 'Catch2 3', option: 'catch2', runner: 'catch2', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', live: [larger, low, high], skips: 1 },
   { name: 'Catch2 2', option: 'catch2-v2', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'catch2', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', live: [larger, low, high], skips: 0 },
   { name: 'doctest', option: 'doctest', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'doctest', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', live: [larger, low, high], skips: 0 },
+  { name: 'Boost.Test', option: 'boost', runner: 'boost-test', named: (name) => `numbers/${name}`, more: ['limits/_0'], zero: 'limits/_0', live: [larger, low, high], skips: 1 },
+  { name: 'CppUTest', option: 'cpputest', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'cpputest', named: (name) => `Numbers.${name}`, more: [], live: Object.values(LIVE), skips: 0 },
   { name: 'Unity', option: 'unity', runner: 'unity', named: (name) => `test_${name}`, scenarios: ['inside', 'negative', 'positive', 'total'], more: [], live: [positive, low, high, negative], skips: 1 },
 ].filter(({ name }) => asked(name));
 
@@ -164,13 +166,13 @@ try {
     assertScenarios(project, framework);
     assert.match(supercov(project, ['runs', 'latest', 'runners']).stdout, new RegExp(`^${runner}\\s+${count} test\\(s\\)`, 'u'));
 
-    if (!windows) assertMutants(project, ctest, live);
+    assertMutants(project, ctest, live);
 
     // A test that failed ran what it ran and proves nothing by it; one that
     // was skipped ran nothing.
     measured(project, [...ctest, '-C', 'Failing', '-R', 'failing'], 8);
     assert.deepEqual(outcomes(project), { passed: 1, failed: 1, skipped: skips });
-    assert.deepEqual(testsOf(project, 'src/number.c:6'), [option === 'googletest' ? 'Failing.passes' : named('passes')]);
+    assert.deepEqual(testsOf(project, 'src/number.c:6'), [option === 'googletest' ? 'Failing.passes' : option === 'boost' ? 'passes' : named('passes')]);
 
     // Its process ends in the middle of the second: the first passed, and
     // the third never ran.
@@ -185,14 +187,49 @@ try {
       assert.deepEqual(outcomes(project), { passed: count, failed: 0, skipped: 0 });
       assertScenarios(project, framework);
       assert.ok(zero);
-      if (!windows) assertMutants(project, ctest, live);
+      assertMutants(project, ctest, live);
       console.log(`[cpp-coverage] ${name}: the same with a process for each test`);
     }
   }
 
   if (asked('program')) withoutAFramework();
+  if (asked('precompiled')) withHeadersCompiledOnce();
+  if (asked('meson') && !windows) builtByMeson();
+} catch (error) {
+  // Why a compiler refused a probe is what most failures come down to.
+  for (const file of readdirSync(temporary, { recursive: true })) {
+    if (/(?:refused|repaired)\.log$/u.test(file)) console.error(`${file}\n${readFileSync(resolve(temporary, file), 'utf8')}`);
+  }
+  throw error;
 } finally {
   rmSync(temporary, { recursive: true, force: true, maxRetries: 5 });
+}
+
+/** The project's own header among those a build compiles once. */
+function withHeadersCompiledOnce() {
+  const project = configured('precompiled', ['-DPRECOMPILED=ON']);
+  const ctest = ['ctest', '--test-dir', 'build'];
+  measured(project, ctest);
+  assert.deepEqual(outcomes(project), { passed: 6, failed: 0, skipped: 0 });
+  assertScenarios(project, { scenarios: PLAIN });
+  assertMutants(project, ctest, Object.values(LIVE));
+  console.log('[cpp-coverage] headers compiled once: the same');
+}
+
+/** A build that Meson set up, tested by Meson and by Ninja. */
+function builtByMeson() {
+  const project = resolve(temporary, 'meson');
+  cpSync(fixture, project, { recursive: true });
+  writeFileSync(resolve(project, '.gitignore'), 'build/\n.supercov/\n');
+  succeeds('git', ['init', '-q', '.'], project);
+  succeeds('meson', ['setup', 'build', '-Dchecked=true', '-Dbuildtype=release'], project);
+  for (const command of [['meson', 'test', '-C', 'build'], ['ninja', '-C', 'build', 'test']]) {
+    measured(project, command);
+    assert.deepEqual(outcomes(project), { passed: 6, failed: 0, skipped: 0 });
+    assertScenarios(project, { scenarios: PLAIN, named: (name) => `program ${name}` });
+  }
+  assertMutants(project, ['meson', 'test', '-C', 'build'], Object.values(LIVE));
+  console.log('[cpp-coverage] a build of Meson: the same by meson and by ninja');
 }
 
 /** Programs that are tests by themselves, and what a build may ask of one. */
@@ -210,12 +247,10 @@ function withoutAFramework() {
   assert.doesNotMatch(`${again.stdout}${again.stderr}`, several ? /number\.c\b/u : /Building C/u);
   assertScenarios(project, { scenarios: PLAIN });
 
-  if (!windows) {
-    assertMutants(project, ctest, Object.values(LIVE));
-    // The copy has the programs of a run without mutants by then: they are
-    // built once more.
-    measured(project, ctest);
-  }
+  assertMutants(project, ctest, Object.values(LIVE));
+  // The copy has the programs of a run without mutants by then: they are
+  // built once more.
+  measured(project, ctest);
 
   // What a makefile builds and runs, and none of CMake's.
   if (!windows) {

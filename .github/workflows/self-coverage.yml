@@ -349,10 +349,11 @@ jobs:
       # The system libraries the browsers need are 142 MB of packages a
       # slice fetched every run; one run's mirror gave them at 74 kB/s, 32
       # minutes. Kept, and apt installs from what is kept.
+      # And what the tests of C and C++ take from the system.
       - if: runner.os == 'Linux'
         uses: ./.github/actions/system-packages
         with:
-          command: npx -y "playwright@$(git ls-files '*package-lock.json' | xargs jq -r '.packages["node_modules/playwright-core"].version // empty' | sort -uV | tail -1)" install-deps
+          command: npx -y "playwright@$(git ls-files '*package-lock.json' | xargs jq -r '.packages["node_modules/playwright-core"].version // empty' | sort -uV | tail -1)" install-deps && sudo apt-get install -yq libboost-test-dev meson ninja-build
           key: apt-playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.locks.outputs.hash }}
           prefix: apt-playwright-${{ runner.os }}-${{ runner.arch }}-
       # Each fixture pins its own Playwright, and each version launches its

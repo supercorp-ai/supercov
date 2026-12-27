@@ -17,6 +17,8 @@ const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).h
 const { activateCoverageScope, beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier } = part("./runtime.mjs");
 const { runnerExecutionScope, writeRunnerEvidence } = part("./runnerEvidence.cjs");
 const { strongJob } = part("./strongJob.cjs");
+// Before a test can have a stand-in for it.
+const { apply } = Reflect;
 
 // The classes that make subtests in the project's tap.
 async function subtestClasses() {
@@ -108,7 +110,7 @@ function nameFromTheCopy(StackUtils) {
             const text = String(line).replace(/\\/g, "/");
             return inTheProject(text) ? text.split(`${project}/`).join(`${copy}/`) : line;
         });
-        return Reflect.apply(clean, this, [lines, ...rest]);
+        return apply(clean, this, [lines, ...rest]);
     };
     StackUtils.prototype.clean.supercovTap = true;
     const placed = (found) => {
@@ -118,11 +120,11 @@ function nameFromTheCopy(StackUtils) {
     };
     if (typeof at === "function")
         StackUtils.prototype.at = function supercovTapAt(...given) {
-            return placed(Reflect.apply(at, this, given));
+            return placed(apply(at, this, given));
         };
     if (typeof parseLine === "function")
         StackUtils.prototype.parseLine = function supercovTapParseLine(...given) {
-            return placed(Reflect.apply(parseLine, this, given));
+            return placed(apply(parseLine, this, given));
         };
 }
 
@@ -201,7 +203,7 @@ function patch(TestBase, testFile, evidenceDirectory) {
         this.on?.("subtestAdd", made);
         let result;
         try {
-            result = withCoverageCarrier({ version: 1, scope }, () => Reflect.apply(sub, this, [Class, extra, caller]));
+            result = withCoverageCarrier({ version: 1, scope }, () => apply(sub, this, [Class, extra, caller]));
         }
         finally {
             this.removeListener?.("subtestAdd", made);
@@ -228,7 +230,7 @@ function patch(TestBase, testFile, evidenceDirectory) {
         TestBase.prototype[name] = function supercovTapAssertion(...args) {
             if (!this.parent)
                 topLevel.points += 1;
-            return Reflect.apply(assertion, this, args);
+            return apply(assertion, this, args);
         };
     }
 }

@@ -17,7 +17,9 @@ import { setImmediate as scheduleTurn } from "node:timers";
 import { isMainThread } from "node:worker_threads";
 import { ownCrypto } from "./atomic.cjs";
 import { installCompileCache, saveCompileCache } from "./vitestCache.cjs";
-import { afterAll, afterEach, beforeAll, beforeEach, inject, vi } from "vitest";
+import { follow } from "./vitestHooks.cjs";
+import * as vitest from "vitest";
+const { afterAll, beforeAll, inject, vi } = vitest;
 // Before a test can replace one of its functions.
 ownCrypto();
 
@@ -217,44 +219,42 @@ beforeAll(() => {
         report({ started: true, at: realNow() });
 });
 
-// When each test running now started. Vitest says how long a test took only
-// once the hooks after it are done.
-const startedAt = new Map();
 const monotonicNow = performance.now.bind(performance);
-beforeEach((context) => {
-    startedAt.set(context.task.id, monotonicNow());
-    if (!assignment) {
-        // Outside a strong pass's stage.
+// A test that passed, until the next one starts: a hook of the project's
+// around it (`aroundEach`) can fail it yet.
+let passed;
+function testBeforeIsOver() {
+    if (passed?.task.result?.state === "fail")
+        testEnds(passed.task, passed.began, "fail");
+    passed = undefined;
+}
+// A test that is left out runs nothing: none of its hooks, and no fixture.
+function testStarts(task, context) {
+    testBeforeIsOver();
+    // Without an assignment this is no stage of a strong pass.
+    if (!assignment || killed || (!assignment.wholeFile && !chosen.has(`vitest:${task.id}`)))
         context.skip();
-        return;
-    }
-    const id = `vitest:${context.task.id}`;
-    if (killed || (!assignment.wholeFile && !chosen.has(id)))
-        context.skip();
-});
+    return monotonicNow();
+}
 
-afterEach((context) => {
-    if (!assignment)
+// Its hooks and fixtures are done too: a mutant can break what they do after
+// the test.
+function testEnds(task, began, state) {
+    if (state === "skip")
         return;
-    const result = context.task.result;
-    const ms = monotonicNow() - (startedAt.get(context.task.id) ?? NaN);
-    startedAt.delete(context.task.id);
-    if (result?.state === "skip")
-        return;
-    // `state` is not final before the hooks after a test are done; an error
-    // already recorded is what failed it.
-    const errors = result?.errors ?? [];
-    const failed = result?.state === "fail" || errors.length > 0;
+    const errors = task.result?.errors ?? [];
+    const failed = state === "fail" || errors.length > 0;
     const limitNow = limitReached && !limitReported;
     if (limitNow)
         limitReported = true;
+    passed = failed ? undefined : { task, began };
     const timeout = limitNow || errors.some((error) => runtime.isMutantTimeout?.(error) ||
         /SUPERCOV_MUTANT_TIMEOUT|MutantTimeout/.test(`${error?.name} ${error?.code} ${error?.message}`) ||
         /Test timed out in \d+ms/.test(`${error?.message}`));
-    report({ test: `vitest:${context.task.id}`, failed: failed || limitNow, timeout, ms: Number.isNaN(ms) ? result?.duration : Math.round(ms * 100) / 100, hits: hitsNow() });
+    report({ test: `vitest:${task.id}`, failed: failed || limitNow, timeout, ms: Math.round((monotonicNow() - began) * 100) / 100, hits: hitsNow() });
     // A test that fails without the mutant too (its file's baseline says)
     // decides nothing: the copy goes on past it.
-    const failsWithout = !limitNow && assignment.continueAfter?.includes(`vitest:${context.task.id}`);
+    const failsWithout = !limitNow && assignment.continueAfter?.includes(`vitest:${task.id}`);
     if ((failed || limitNow) && assignment.mutant && !failsWithout) {
         killed = true;
         // The report above is durable before waking the reporter. When the
@@ -266,7 +266,7 @@ afterEach((context) => {
             catch {}
         }
     }
-});
+}
 
 // Work a mutant left going after the tests (a loop that never ends between
 // awaits, timers that re-arm) keeps evaluating the mutant: Vitest would have
@@ -294,43 +294,46 @@ async function probeTurns(required) {
     for (let turn = 0; turn <= required; turn++)
         await new Promise((resolve) => nextTurn(resolve));
 }
-// No parameter is declared: Vitest 4 reads a suite hook's first one as the
-// fixtures it asks for, and passes the suite second (Vitest 1-3, first).
-afterAll(async function () {
+async function fileSettles() {
+    if (!assignment?.mutant || !runtime.mutantHitCount)
+        return;
+    const before = runtime.mutantHitCount();
+    const started = monotonicNow();
+    await Promise.all([pause(LEFT_RUNNING_PROBE_MS), probeTurns(LEFT_RUNNING_PROBE_EVALUATIONS)]);
+    const observed = runtime.mutantHitCount() - before;
+    if (observed >= LEFT_RUNNING_PROBE_EVALUATIONS) {
+        const remaining = LEFT_RUNNING_WINDOW_MS - (monotonicNow() - started);
+        await Promise.all([
+            remaining > 0 ? pause(remaining) : undefined,
+            probeTurns(LEFT_RUNNING_EVALUATIONS + 1 - observed),
+        ]);
+    }
+    const evaluations = runtime.mutantHitCount() - before;
+    if (evaluations > LEFT_RUNNING_EVALUATIONS)
+        report({
+            outside: true,
+            timeout: true,
+            message: `the mutant was evaluated ${evaluations} times in ${Math.round(monotonicNow() - started)} ms after the tests ended`,
+        });
+}
+function fileEnds(file) {
     if (!assignment)
         return;
+    testBeforeIsOver();
+    if (limitReached && !limitReported)
+        report({ outside: true, timeout: true, message: "the mutant was evaluated past the hit limit outside any test" });
     // A hook that failed skipped its suite's tests: what failed, and how
     // often the mutant had run by the file's end.
-    const hook = failedHook([...arguments].find((value) => value?.type === "suite"));
+    const hook = failedHook(file);
     if (hook)
         report({ hook: true, message: messageOf(hook), hits: hitsNow() });
-    if (assignment.mutant && runtime.mutantHitCount) {
-        const before = runtime.mutantHitCount();
-        const started = monotonicNow();
-        await Promise.all([pause(LEFT_RUNNING_PROBE_MS), probeTurns(LEFT_RUNNING_PROBE_EVALUATIONS)]);
-        const observed = runtime.mutantHitCount() - before;
-        if (observed >= LEFT_RUNNING_PROBE_EVALUATIONS) {
-            const remaining = LEFT_RUNNING_WINDOW_MS - (monotonicNow() - started);
-            await Promise.all([
-                remaining > 0 ? pause(remaining) : undefined,
-                probeTurns(LEFT_RUNNING_EVALUATIONS + 1 - observed),
-            ]);
-        }
-        const evaluations = runtime.mutantHitCount() - before;
-        if (limitReached && !limitReported) {
-            limitReported = true;
-            report({ outside: true, timeout: true, message: "the mutant was evaluated past the hit limit outside any test" });
-        }
-        if (evaluations > LEFT_RUNNING_EVALUATIONS)
-            report({
-                outside: true,
-                timeout: true,
-                message: `the mutant was evaluated ${evaluations} times in ${Math.round(monotonicNow() - started)} ms after the tests ended`,
-            });
-    }
     // A worker process whose channel to Vitest closed (the mutant
     // disconnected it) cannot tell Vitest its file ended: it did not.
     report({ done: true, at: realNow(), channelLost: Boolean(process.send) && !process.connected && isMainThread });
     if (assignment.mutant)
         runtime.clearActiveMutant();
-});
+}
+// Vitest before 4.1 has the suite in a module of its own.
+const suiteModule = "vitest/suite";
+const { getCurrentSuite } = vitest.TestRunner ?? await import(/* @vite-ignore */ suiteModule);
+follow(vitest, getCurrentSuite(), { starts: testStarts, ends: testEnds, settles: fileSettles, over: fileEnds });

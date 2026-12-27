@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cpp_evidence::Program;
+use crate::cpp_judge::judge;
 use crate::cpp_project::{State, discover_cpp_files};
 use crate::cpp_run::{InCopy, digests_of, state_of};
 use crate::fault_fs as fs;
@@ -232,20 +233,4 @@ fn prepared(
     ran.state.forget_evidence(root);
     let again = ran.state.json(AGAIN);
     Ok((ran.workspace, ran.state, again))
-}
-
-#[cfg(unix)]
-use crate::cpp_judge::judge;
-
-/// Not yet on Windows, where nothing is measured either.
-#[cfg(not(unix))]
-fn judge(
-    _pass: &StrongPass,
-    _workspace: &Path,
-    _state: &State,
-    _programs: &[Program],
-    _work: &[Work],
-    _results: &Results,
-) -> Result<usize, String> {
-    Err("Supercov does not run the mutants of C and C++ on this system yet".into())
 }

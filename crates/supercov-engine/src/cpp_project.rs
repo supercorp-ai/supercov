@@ -163,7 +163,7 @@ pub struct CppFiles {
     pub dependency_files: Vec<PathBuf>,
     pub configuration_files: Vec<PathBuf>,
     pub excluded: Vec<(String, &'static str)>,
-    /// The directories CMake configured a build in: an empty path is the
+    /// The directories CMake or Meson set a build up in: an empty path is the
     /// project's own directory.
     pub builds: Vec<String>,
     /// Those of other build systems, and CMake's own beside the sources.
@@ -314,10 +314,10 @@ impl Tree {
             }
             if matches!(name.as_str(), "CMakeFiles" | "_deps" | "Testing" | ".libs") {
                 self.products.push(path);
-            } else if at.join(&name).join("CMakeCache.txt").is_file() {
+            } else if at.join(&name).join("CMakeCache.txt").is_file()
+                || crate::cpp_build::is_of_meson(&at.join(&name))
+            {
                 self.builds.push(path);
-            } else if at.join(&name).join("meson-private").is_dir() {
-                self.products.push(path);
             } else if !name.starts_with('.') {
                 let vendored = is_vendored(&name) || self.submodules.contains(&path);
                 let outside = outside.or(vendored.then_some(THIRD_PARTY));
