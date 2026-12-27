@@ -373,6 +373,9 @@ pub const STRONG_RUNNERS: &[&str] = &[
     "xunit",
     "nunit",
     "mstest",
+    // Swift's (`swift_judge`): a test process for each mutant.
+    "xctest",
+    "swift-testing",
     // PHP's (`php_strong`): each mutant in a fork of the loaded suite, or
     // where PHP cannot fork, in the command started again.
     "phpunit",
@@ -448,6 +451,8 @@ const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
     "xunit",
     "nunit",
     "mstest",
+    "xctest",
+    "swift-testing",
     "phpunit",
     "pest",
     "program",
@@ -491,6 +496,8 @@ pub fn drives(language: &str, runner: &str) -> bool {
         crate::ruby_mutants::RUBY => {
             matches!(runner, "rspec" | "minitest" | "test-unit" | "cucumber")
         }
+        #[cfg(unix)]
+        crate::swift_mutants::SWIFT => matches!(runner, "xctest" | "swift-testing"),
         crate::php_mutants::PHP => matches!(runner, "phpunit" | "pest"),
         _ => false,
     }
@@ -530,6 +537,7 @@ pub fn has_driver(language: &str) -> bool {
             | crate::cpp_mutants::CPP
             | crate::python_mutants::PYTHON
             | crate::ruby_mutants::RUBY
+            | crate::swift_mutants::SWIFT
             | crate::php_mutants::PHP
     )
 }
@@ -602,6 +610,7 @@ pub fn run_strong_pass(
         crate::cpp_mutants::CPP => crate::cpp_strong::run_strong_cpp(pass, diagnostics),
         crate::python_mutants::PYTHON => crate::python_strong::run_strong_python(pass, diagnostics),
         crate::ruby_mutants::RUBY => crate::ruby_run::run_strong_ruby(pass, diagnostics),
+        crate::swift_mutants::SWIFT => crate::swift_strong::run_strong_swift(pass, diagnostics),
         crate::php_mutants::PHP => crate::php_strong::run_strong_php(pass, diagnostics),
         other => Err(format!("no strong mutation driver for {other} yet")),
     }
@@ -760,6 +769,9 @@ mod tests {
         assert_eq!(platform_note("jest"), "");
         assert!(drives("go", "go-test") && !drives("javascript", "go-test"));
         assert!(drives("dart", "flutter-test") && !drives("javascript", "dart-test"));
+        assert_eq!(drives("swift", "xctest"), cfg!(unix));
+        assert_eq!(drives("swift", "swift-testing"), cfg!(unix));
+        assert!(!drives("javascript", "xctest"));
         assert!(!drives("javascript", "minitest"));
         assert!(!drives("cobol", "jest"));
         // A runner no driver knows; another language's runner.

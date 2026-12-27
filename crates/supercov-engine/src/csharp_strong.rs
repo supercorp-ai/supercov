@@ -83,15 +83,16 @@ impl PlanMutant {
     /// `<file>:<line>:<column>-<line>:<column>:<mutator>:<replacement>`.
     fn place(&self) -> Option<([u32; 4], &str, &str)> {
         let rest = self.id.strip_prefix(&self.file)?.strip_prefix(':')?;
-        let mut parts = rest.splitn(5, ':');
-        let mut next = || parts.next();
-        let (line, middle, end) = (next()?, next()?, next()?);
-        let (column, end_line) = middle.split_once('-')?;
+        let (line, rest) = rest.split_once(':')?;
+        let (column, rest) = rest.split_once('-')?;
+        let (end_line, rest) = rest.split_once(':')?;
+        let (end, rest) = rest.split_once(':')?;
+        let (mutator, replacement) = rest.split_once(':')?;
         let at = [line, column, end_line, end].map(|number| number.parse().ok());
         let [Some(line), Some(column), Some(end_line), Some(end)] = at else {
             return None;
         };
-        Some(([line, column, end_line, end], next()?, next()?))
+        Some(([line, column, end_line, end], mutator, replacement))
     }
 
     fn line(&self) -> u32 {
@@ -224,16 +225,13 @@ fn run_mutants(
 ) -> Result<(), String> {
     let started = Instant::now();
     pass.phase(Some("building the project".into()));
-    let program = match &pass.request.watchdog_program {
-        Some(program) => program.clone(),
-        None => std::env::current_exe().map_err(|error| error.to_string())?,
-    };
+    let program = pass.request.watchdog_program.clone();
     let request = DirectCSharpRunRequest {
         root: root.to_owned(),
         command: pass.request.command.clone(),
         run_id: pass.request.run_id.clone(),
         started_at: String::new(),
-        program,
+        program: program.unwrap_or_else(|| "supercov".into()),
     };
     let BuiltCopy {
         copy,
@@ -245,7 +243,7 @@ fn run_mutants(
         "compiling {mutants} mutant(s) into the project"
     )));
     let suites = suites(&builds);
-    let switched = switch(pass, &service, &copy, &builds, &suites)?;
+    let switched = switch(pass, &service, &copy, &builds, &suites);
     let _directories = Directories(suites.iter().map(Suite::own_directory).collect());
     let projects = crate::threads::parallel_map(&suites, |suite| {
         suite.tests(pass, &service, &builds, &switched)
@@ -351,7 +349,7 @@ fn suites(builds: &[Build]) -> Vec<Suite> {
             if let [only] = all[..] {
                 return Some(only);
             }
-            let there = fs::read(there).ok()?;
+            let there = fs::read(there).unwrap_or_default();
             let is_it = |build: &&usize| {
                 let made = builds[**build].map.with_file_name(&library);
                 fs::read(made).is_ok_and(|made| made == there)
@@ -491,14 +489,15 @@ fn switch(
     copy: &Path,
     builds: &[Build],
     suites: &[Suite],
-) -> Result<Switched, String> {
+) -> Switched {
     let mut rows = BTreeMap::<String, Vec<Value>>::new();
-    for (index, mutant) in pass.plan.mutants.iter().enumerate() {
+    let numbered = pass.plan.mutants.iter().enumerate();
+    numbered.for_each(|(index, mutant)| {
         if let Some(([line, column, end_line, end], mutator, replacement)) = mutant.place() {
             let row = json!([index + 1, line, column, end_line, end, mutator, replacement]);
             rows.entry(mutant.file.clone()).or_default().push(row);
         }
-    }
+    });
     let files = rows.keys().cloned().collect::<Vec<_>>();
     let places = Places::new(copy, &files);
     let used = suites.iter().flat_map(|suite| &suite.uses);
@@ -561,7 +560,7 @@ fn switch(
         let broken = numbers.into_iter().map(|number| (number, why.clone()));
         switched.broken.extend(broken);
     }
-    Ok(switched)
+    switched
 }
 
 // ---- the tests without a mutant
@@ -606,10 +605,10 @@ impl Recorded {
                 reached[*number].extend(tests);
             }
         }
-        for tests in &mut reached {
+        reached.iter_mut().for_each(|tests| {
             tests.sort_unstable();
             tests.dedup();
-        }
+        });
         reached
     }
 }
@@ -1037,8 +1036,9 @@ impl Project<'_> {
 /// A mutant that waits for the tests of one more project.
 struct Job {
     number: usize,
-    /// The projects left, the next one last.
-    projects: Vec<usize>,
+    project: usize,
+    /// The projects after that one, the next one last.
+    left: Vec<usize>,
     tests: u64,
     spent: Duration,
 }
@@ -1070,11 +1070,13 @@ impl Queue {
             let mutant = &pass.plan.mutants[number - 1];
             let of = projects.iter().enumerate();
             let of = of.filter(|(_, project)| !project.choices[number].is_none());
-            let of = of.map(|(index, _)| index).rev().collect::<Vec<_>>();
-            if switched.placed.contains(&number) && !of.is_empty() {
+            let mut left = of.map(|(index, _)| index).rev().collect::<Vec<_>>();
+            let first = left.pop();
+            if let Some(project) = first.filter(|_| switched.placed.contains(&number)) {
                 queue.add(Job {
                     number,
-                    projects: of,
+                    project,
+                    left,
                     tests: 0,
                     spent: Duration::ZERO,
                 });
@@ -1087,9 +1089,7 @@ impl Queue {
     }
 
     fn add(&self, job: Job) {
-        if let Some(project) = job.projects.last() {
-            held(&self.0)[*project].push_back(job);
-        }
+        held(&self.0)[job.project].push_back(job);
     }
 
     /// The next mutant, of `project` while it has any: its process is there.
@@ -1113,8 +1113,8 @@ impl Queue {
             let mut last = None;
             while !pass.stopped()
                 && let Some(mut job) = self.take(last)
-                && let Some(index) = job.projects.pop()
             {
+                let index = job.project;
                 if last != Some(index) {
                     place = None;
                     last = Some(index);
@@ -1127,7 +1127,10 @@ impl Queue {
                 };
                 job.tests += ran;
                 job.spent += started.elapsed();
-                if found == Found::Survived && !job.projects.is_empty() {
+                if found == Found::Survived
+                    && let Some(next) = job.left.pop()
+                {
+                    job.project = next;
                     self.add(job);
                     continue;
                 }
@@ -1148,11 +1151,8 @@ impl Queue {
             }
         };
         let first = workers().min(self.waiting());
-        let most = if std::env::var_os("SUPERCOV_STRONG_WORKERS").is_some() {
-            first
-        } else {
-            3 * first
-        };
+        let is_asked = std::env::var_os("SUPERCOV_STRONG_WORKERS").is_some();
+        let most = most_processes(first, is_asked);
         std::thread::scope(|scope| {
             let start = || crate::threads::spawn_scoped(scope, work);
             let mut running = (0..first).map(|_| start()).collect::<Vec<_>>();
@@ -1167,13 +1167,9 @@ impl Queue {
                 // is one more process for as long as they do.
                 let cores = load.take() / seen.elapsed().as_secs_f64();
                 seen = Instant::now();
-                idle = if cores + 1.2 < first as f64 {
-                    idle + 1
-                } else {
-                    0
-                };
+                idle = idle_looks(idle, cores, first);
                 running.retain(|worker| !worker.is_finished());
-                if idle >= 2 && running.len() < most && self.waiting() > running.len() {
+                if is_one_more(idle, running.len(), most, self.waiting()) {
                     running.push(start());
                     idle = 1;
                 }
@@ -1187,6 +1183,26 @@ impl Queue {
 
 /// How often it is looked at whether the machine is idle.
 const LOOK: Duration = Duration::from_secs(2);
+
+/// How many processes there are at most, of `first` to begin with: no other
+/// where somebody asked for a number.
+fn most_processes(first: usize, is_asked: bool) -> usize {
+    if is_asked { first } else { 3 * first }
+}
+
+/// For how many looks on end the machine was idle, with `cores` at work now.
+fn idle_looks(before: u32, cores: f64, first: usize) -> u32 {
+    if cores + 1.2 < first as f64 {
+        before + 1
+    } else {
+        0
+    }
+}
+
+/// Whether one more process has a mutant to try, and the machine room for it.
+fn is_one_more(idle: u32, running: usize, most: usize, waiting: usize) -> bool {
+    idle >= 2 && running < most && waiting > running
+}
 
 /// Seconds of processor time that the tests took since it was last asked.
 #[derive(Default)]
@@ -1250,9 +1266,26 @@ fn unreached(
     )
 }
 
+#[cfg(all(test, unix))]
+mod stand_in;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_machine_has_more_processes() {
+        assert_eq!([true, false].map(|asked| most_processes(4, asked)), [4, 12]);
+        assert_eq!([2.0, 3.5].map(|cores| idle_looks(1, cores, 4)), [2, 0]);
+        for (idle, running, most, waiting, expected) in [
+            (2, 4, 12, 5, true),
+            (1, 4, 12, 5, false),
+            (2, 12, 12, 20, false),
+            (2, 4, 12, 4, false),
+        ] {
+            assert_eq!(is_one_more(idle, running, most, waiting), expected);
+        }
+    }
 
     fn mutant(id: &str) -> PlanMutant {
         PlanMutant {
@@ -1275,6 +1308,9 @@ mod tests {
             "src/a.cs:7:16",
             "src/a.cs:7:16:7:21:A:b",
             "src/a.cs:7:x-7:21:A:b",
+            "src/a.cs:7",
+            "src/a.cs:7:16-7",
+            "src/a.cs:7:16-7:21",
             "src/a.cs:7:16-7:21:A",
         ] {
             assert_eq!((mutant(id).place(), mutant(id).line()), (None, 0), "{id}");
@@ -1303,6 +1339,7 @@ mod tests {
             ("net48", None),
             ("netstandard2.0", None),
             ("uap10.0", None),
+            ("net8.x", None),
         ] {
             assert_eq!(version(framework), expected, "{framework}");
         }
