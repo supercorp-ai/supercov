@@ -1529,12 +1529,13 @@ impl<'a> Linking<'a> {
         let mut tools = None;
         // fault-site: workspace.link-modules.read-dir
         for entry in sorted_entries(source).map_err(|error| io_error(source, error))? {
-            let target = entry.path();
-            if entry.file_name() == ".bin"
-                && fs::metadata(&target).is_ok_and(|metadata| metadata.is_dir())
-            {
+            let (target, name) = (entry.path(), &entry.file_name());
+            if name == ".bin" && fs::metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
                 tools = Some(target);
-            } else {
+            } else if !(is_generated(name)
+                // fault-site: workspace.link-modules.free-generated
+                && linked_directory(&target, &links.free(name)?))
+            {
                 self.entry(&entry, &mut links)?;
             }
         }
@@ -1769,6 +1770,13 @@ impl Linking<'_> {
             Err(WorkspaceError::UnsupportedEntry(target))
         }
     }
+}
+
+/// Whether `name`, in a `node_modules`, is of what a tool makes there of the
+/// project: no package's name begins so. SvelteKit 3 keeps a tsconfig in
+/// `$app` whose paths lead back to the project's files from where it lies.
+pub(crate) fn is_generated(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"$")
 }
 
 /// Whether `name`, in a `node_modules`, is a scope's: `@acme`.

@@ -25,8 +25,8 @@ use crate::source_view::{
 use crate::threads::both;
 use crate::typescript_imports::json;
 use crate::workspace::{
-    canonicalize_simplified, give_time, keep_time, pathdiff, records_of_builds, records_outside,
-    resolves_to_nothing, unfold_links_to,
+    canonicalize_simplified, give_time, is_generated, keep_time, pathdiff, records_of_builds,
+    records_outside, resolves_to_nothing, unfold_links_to,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -475,7 +475,10 @@ impl Layout<'_> {
             point(to, Path::new(&target))?;
         } else if kind.is_dir()
             && packages
-            && !(name.starts_with('@') || name == "node_modules" || is_store(OsStr::new(&*name)))
+            && !(name.starts_with('@')
+                || name == "node_modules"
+                || is_generated(OsStr::new(&*name))
+                || is_store(OsStr::new(&*name)))
         {
             // The first name is that of the tree the copy is laid out in.
             let local = path.components().skip(1).collect::<PathBuf>();
@@ -486,6 +489,7 @@ impl Layout<'_> {
                 point(to, &from)?;
             }
         } else if kind.is_dir() {
+            let packages = packages && !is_generated(OsStr::new(&*name));
             self.directory(&path, packages || name == "node_modules")?;
         } else if self.notes.contains(&*path) || name.contains("tsbuildinfo") {
             if !self.compile.wrote(&path) {

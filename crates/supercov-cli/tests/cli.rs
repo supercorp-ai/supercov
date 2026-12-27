@@ -10639,6 +10639,64 @@ fn vitest_is_measured_whichever_reporter_its_command_names() {
     );
 }
 
+/// SvelteKit 3 keeps a tsconfig in `node_modules/$app` that finds a route's
+/// types from where it lies. Both compilers find the copy's by it, or else
+/// the project's own, whose types are the same file twice.
+#[cfg(unix)]
+#[test]
+fn a_tsconfig_kept_in_node_modules_finds_the_files_of_the_copy() {
+    let project = linked_project("generated-tsconfig", &[]);
+    let modules = std::fs::canonicalize(project.root.join("node_modules")).unwrap();
+    std::fs::remove_file(project.root.join("node_modules")).unwrap();
+    std::fs::create_dir(project.root.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(
+        modules.join("typescript"),
+        project.root.join("node_modules/typescript"),
+    )
+    .unwrap();
+    for (path, text) in [
+        (
+            "package.json",
+            format!(
+                r#"{{ "name": "kit", "type": "module", "scripts": {{ "test": "{} -p . --outDir out && node --test" }} }}"#,
+                native_tsc()
+            ),
+        ),
+        (
+            "tsconfig.json",
+            r#"{ "extends": "$app/tsconfig", "include": ["src", "generated"] }"#.into(),
+        ),
+        (
+            "node_modules/$app/tsconfig.json",
+            r#"{ "compilerOptions": { "strict": true, "module": "nodenext", "types": [], "rootDir": "../..", "rootDirs": ["../..", "../../generated"], "paths": { "$lib/*": ["../../src/lib/*"] } } }"#.into(),
+        ),
+        (
+            "generated/src/routes/types.d.ts",
+            "export type Load = (key: string) => number;\n".into(),
+        ),
+        (
+            "src/routes/page.ts",
+            "import type { Load } from './types.js';\nexport const load: Load = (key) => (key ? key.length : 0);\n".into(),
+        ),
+        (
+            "test/page.test.js",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { load } from '../out/src/routes/page.js';\ntest('loads', () => assert.equal(load('ab'), 2));\n".into(),
+        ),
+    ] {
+        project.write(path, &text);
+    }
+    project.write(".gitignore", "node_modules\n.supercov\nout\n");
+    let [alone, measured] = types_alone_and_measured(&project);
+    assert_eq!(alone.0, 0, "{alone:?}");
+    assert_eq!(measured, alone);
+    let said = project
+        .supercov(&["runs", "latest", "line", "src/routes/page.ts:2", "--json"])
+        .json();
+    assert_eq!(said["data"]["covered"], true, "{said}");
+    // Again, from what the last run left.
+    assert_eq!(types_alone_and_measured(&project)[1], alone);
+}
+
 /// A module can be a file's text: Vite's `?raw`, or what a plugin makes of a
 /// query of its own, to send to a page. The text is the author's, and the
 /// file is measured where it is imported as the module it is.
