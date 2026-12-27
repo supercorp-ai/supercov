@@ -272,7 +272,8 @@ try {
   const { killed, timeout, ...others } = Object.fromEntries(Object.entries(verdicts).map(([status, ids]) => [status, ids.sort()]));
   const { timeout: endless, ...expected } = Object.fromEntries(Object.entries(known).map(([status, ids]) => [status, here(ids)]));
   assert.deepEqual(others, expected, JSON.stringify(others, null, 2));
-  // One of these can fail a test first, depending on how fast the machine is.
+  // One of these can fail a test first, or run out of stack, depending on how
+  // fast the machine is.
   assert.deepEqual(timeout.filter((id) => !endless.includes(id)), []);
   assert.ok(killed.length > 200, `${killed.length} killed`);
   // Nothing of the pass stays beside what was built.
