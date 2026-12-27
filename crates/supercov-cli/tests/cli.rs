@@ -27335,6 +27335,50 @@ fn a_python_test_whose_process_ends_during_it_is_failed_and_credited() {
     contains_all(&summary, &["Passed      1", "Failed      1"]);
 }
 
+/// A library can hand out promises that are frozen, as zod's `readonly()` does.
+/// Node adds properties to the promises it tells a hook of, and where a test
+/// waited for one of those the process ended.
+#[test]
+fn a_promise_that_nothing_can_be_added_to_is_waited_for() {
+    let body = "{ const paid = fee(3); expect(Object.isFrozen(paid)).toBe(true); expect(await paid).toBe(0); expect(await fee(1)).toBe(5); }";
+    let project = linked_project(
+        "frozen-promise",
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            (
+                "src/fee.js",
+                "export const fee = (count) => Object.freeze(Promise.resolve(count).then((given) => given > 2 ? 0 : 5));\n",
+            ),
+            (
+                "test/fee.test.mjs",
+                &format!(
+                    "import {{ expect, test }} from 'vitest';\nimport {{ fee }} from '../src/fee.js';\n\ntest('pays', async () => {body});\n"
+                ),
+            ),
+            (
+                "test/fee.spec.mjs",
+                &format!(
+                    "import {{ expect }} from 'vitest';\nimport {{ fee }} from '../src/fee.js';\n\nit('pays', async () => {body});\n"
+                ),
+            ),
+        ],
+    );
+    for command in [
+        &["npx", "vitest", "run", "test/fee.test.mjs"][..],
+        &["npx", "mocha", "test/fee.spec.mjs"],
+    ] {
+        passes_plainly(&project, command);
+        project.supercov(&[&["--"], command].concat()).succeeds();
+        let decision = project
+            .supercov(&["runs", "latest", "decision", "src/fee.js:1"])
+            .succeeds();
+        contains_all(
+            &decision,
+            &["C1 covered", "T -> T  tests=1", "F -> F  tests=1"],
+        );
+    }
+}
+
 /// Half of a surrogate pair is no character, and a test's title can hold it
 /// all the same: one that says how a serializer treats such a text does. The
 /// run is recorded, with what a terminal shows of the title, and a mutation

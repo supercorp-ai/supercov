@@ -579,10 +579,9 @@ function resolveProbeV2Epoch() {
 //   request's. All of its code is of the one it began with till then, and so
 //   is what that code left to go on later: the first probe's epoch stays. Most
 //   programs a test starts end so.
-// - "hook": an async hook of Node's. As a callback begins the epoch goes, and
-//   as it ends the one from before is back (`fast`: a callback's first probe
-//   leaves the epoch it worked out). Node calls a hook around every callback
-//   and every promise.
+// - "hook": an async hook of Node's, and V8's for promises. As a callback
+//   begins the epoch goes, and as it ends the one from before is back (`fast`:
+//   a callback's first probe leaves the epoch it worked out).
 // - "calls": in a file of Node's own test runner. It enters a context for each
 //   test, most of which end in the same call, and there can be hundreds of
 //   such files, each a process, which a hook costs more than all they record.
@@ -679,7 +678,7 @@ function installProbeV2AsyncHook() {
     const epochs = state.probeV2SavedEpochs;
     let depth = 0;
     let called = false;
-    createHook({
+    const callbacks = {
       // NaN, which no epoch equals: the callback's first probe works out
       // its context. Most callbacks a server or a test runner runs reach no
       // instrumented code, and working it out here, for every one, read the
@@ -703,7 +702,20 @@ function installProbeV2AsyncHook() {
           clock.e = epochs[depth];
         }
       }
-    }).enable();
+    };
+    const hook = createHook(callbacks);
+    // Node numbers every promise a hook is to be told of, by properties it adds
+    // to it, and the process ended where a test had frozen one. A hook can do
+    // without promises from 22.13 on, by this property of its own, and V8 tells
+    // of theirs at a third of the time, with nothing to add.
+    const symbols = Object.getOwnPropertySymbols(hook);
+    for (let at = 0; at < symbols.length; at++) {
+      if (symbols[at].description === "kNoPromiseHook") {
+        nodeModule("node:v8").promiseHooks.createHook(callbacks);
+        hook[symbols[at]] = true;
+      }
+    }
+    hook.enable();
     // Another host may make hooks it never calls: Node calls one here.
     runOutside(() => {
     });
