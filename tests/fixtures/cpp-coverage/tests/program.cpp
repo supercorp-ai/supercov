@@ -17,6 +17,6 @@ int main(int count, char **arguments)
         return larger_of(1, 2) != 2 || larger_of(2.5, 1.5) != 2.5;
     if (is("word"))
         return word_of(2) != "two" || length_of("a b") != 2;
-    const int numbers[] = {1, 13, 2};
+    const int numbers[] = {1, 13, 2, 40};
     return total_of(numbers, 3) != 3;
 }

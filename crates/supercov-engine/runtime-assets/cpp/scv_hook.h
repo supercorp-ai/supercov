@@ -128,6 +128,9 @@ const int __scv_doctest = __scv_reports(3) ? (doctest::registerReporter<ScvDocte
 extern void UnityDefaultTestRun(UnityTestFunction, const char *, const int);
 __SCV_SHARED void __scv_unity(UnityTestFunction test, const char *name, const int line) {
     const UNITY_COUNTER_TYPE failures = Unity.TestFailures, ignores = Unity.TestIgnores;
+#ifdef __SCV_MUTANTS
+    if (!__scv_chosen(name)) return;
+#endif
     __scv_reports(4);
     __scv_outside("");
     __scv_begins(Unity.TestFile, name);
