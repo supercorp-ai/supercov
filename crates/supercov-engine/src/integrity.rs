@@ -1393,6 +1393,11 @@ mod tests {
         assert!(dirty.dirty);
         assert!(!not_a_change(&root, "?"));
         assert!(!not_a_change(&root, "? empty/"));
+        // What CMake builds in, by any name.
+        fs::create_dir_all(root.join("out")).unwrap();
+        assert!(!not_a_change(&root, "? out"));
+        fs::write(root.join("out/CMakeCache.txt"), "").unwrap();
+        assert!(not_a_change(&root, "? out"));
         // Composer's packages are where composer.json says, by any name.
         fs::create_dir_all(root.join("libraries/composer")).unwrap();
         fs::write(root.join("libraries/autoload.php"), "").unwrap();
