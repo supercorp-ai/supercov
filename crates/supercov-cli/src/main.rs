@@ -99,7 +99,7 @@ Inspect a run with small, paginated answers:
   supercov runs <id> --help            every run query
   supercov runs <run-id> [resource]    query one immutable run
 
-Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python, PHP; Go and Ruby in preview):
+Test the tests with mutants (every language but C#):
   supercov mutants                     which mutants the tests kill, run by run
   supercov mutants --diff main         only the mutants on changed lines
 
@@ -4159,7 +4159,7 @@ fn has_mutants(output: &PublicQueryOutput) -> bool {
                     if summary
                         .source_scope
                         .as_ref()
-                        .is_none_or(|scope| !matches!(scope.language.as_str(), "cpp" | "csharp"))
+                        .is_none_or(|scope| scope.language != "csharp")
             )
     )
 }
