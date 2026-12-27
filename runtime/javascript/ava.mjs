@@ -16,6 +16,9 @@ const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).h
 const { beginBufferedServerEvidence, flushBufferedServerEvidence, takeNodeAssertionPhases, withCoverageCarrier } = part("./runtime.mjs");
 const { runnerExecutionScope, stackAsWritten, writeRunnerEvidence } = part("./runnerEvidence.cjs");
 const { strongJob } = part("./strongJob.cjs");
+// AVA tells of a test while the next one runs, which may have a stand-in for
+// it.
+const { apply } = Reflect;
 
 // The installed ava package the entrypoint belongs to.
 function avaRoot(entrypoint) {
@@ -81,7 +84,7 @@ export async function adaptAva(entrypoint) {
         const finish = (status) => writeRunnerEvidence(identity, status, scope, evidenceDirectory, takeNodeAssertionPhases(scope), flushBufferedServerEvidence(scope, true));
         let settled;
         try {
-            settled = Promise.resolve(withCoverageCarrier({ version: 1, scope }, () => Reflect.apply(runTest, this, [task, contextRef])));
+            settled = Promise.resolve(withCoverageCarrier({ version: 1, scope }, () => apply(runTest, this, [task, contextRef])));
         }
         catch (error) {
             finish("failed");
@@ -111,7 +114,7 @@ export async function adaptAva(entrypoint) {
         Runner.prototype.emit = function supercovAvaEmit(name, data, ...rest) {
             if (name === "stateChange" && data?.err)
                 asWritten(data.err);
-            return Reflect.apply(emit, this, [name, data, ...rest]);
+            return apply(emit, this, [name, data, ...rest]);
         };
     // A skipped or todo test never reaches runTest; AVA announces it.
     const start = Runner.prototype.start;
@@ -124,6 +127,6 @@ export async function adaptAva(entrypoint) {
                 const identity = { runner: "ava", file: this.file, name: state.title };
                 writeRunnerEvidence(identity, "skipped", runnerExecutionScope(identity), evidenceDirectory);
             });
-            return Reflect.apply(start, this, args);
+            return apply(start, this, args);
         };
 }

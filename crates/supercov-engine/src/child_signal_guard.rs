@@ -297,7 +297,7 @@ pub(crate) fn kill_tree(child: &mut std::process::Child) {
 
 /// Ends `child` and every process of its group.
 #[cfg(unix)]
-fn kill_group(child: &mut std::process::Child) {
+pub(crate) fn kill_group(child: &mut std::process::Child) {
     // SAFETY: kill(2) with a negative pid signals a process group: the
     // child's own, made for it at its start.
     unsafe {
@@ -306,7 +306,7 @@ fn kill_group(child: &mut std::process::Child) {
 }
 
 #[cfg(not(unix))]
-fn kill_group(child: &mut std::process::Child) {
+pub(crate) fn kill_group(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 

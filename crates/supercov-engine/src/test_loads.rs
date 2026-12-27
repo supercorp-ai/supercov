@@ -480,8 +480,8 @@ impl Imports {
         }
         let mut known = self.dart.borrow_mut();
         let read = known.entry(file.to_owned()).or_insert_with(|| {
-            let source = fs::read_to_string(self.root.join(file)).ok()?;
-            crate::dart_outline::loads(&source)
+            let source = fs::read_to_string(self.root.join(file)).ok();
+            source.and_then(|source| crate::dart_outline::loads(&source))
         });
         let Some(read) = read else {
             loads

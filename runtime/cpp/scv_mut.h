@@ -8,12 +8,97 @@
 #ifndef __SCV_MUT_H
 #define __SCV_MUT_H
 
+/* A number no place of the copy has: nothing here says what mutants there are
+   but which of its `#if`s the compiler kept. */
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__cplusplus)
+__SCV_MARK(4294967295)
+#endif
+
 #if defined(__STDC_HOSTED__) && !__STDC_HOSTED__
-static __attribute__((unused)) int __scv_m = -1;
+static __SCV_UNUSED int __scv_m = -1;
 #else
 #ifdef __cplusplus
 extern "C" {
 #endif
+#ifdef _WIN32
+__declspec(dllimport) void *__stdcall GetCurrentProcess(void);
+__declspec(dllimport) int __stdcall TerminateProcess(void *, unsigned);
+__declspec(dllimport) void *__stdcall GetProcessHeap(void);
+__declspec(dllimport) void *__stdcall HeapAlloc(void *, unsigned long, __scv_size);
+__declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned, unsigned long, const __scv_letter *, int, char *, int, const char *, int *);
+__declspec(dllimport) __scv_letter *__stdcall GetEnvironmentStringsW(void);
+__declspec(dllimport) void *__stdcall GetStdHandle(unsigned long);
+__declspec(dllimport) unsigned long __stdcall GetFileType(void *);
+/* As below. A library has its own, and reads them itself. */
+__declspec(selectany) int __scv_m = -1;
+__declspec(selectany) char *__scv_w = 0;
+__declspec(selectany) char *__scv_u = 0;
+#if defined(_DEBUG) && defined(_MSC_VER)
+/* The C library for debugging asks in a window what to do about a failure. */
+#ifdef _DLL
+__declspec(dllimport)
+#endif
+int __cdecl _CrtSetReportMode(int, int);
+#endif
+
+/* A setting, in UTF-8, or none. */
+__SCV_SHARED char *__scv_setting(const char *called) {
+    __scv_letter name[64], *wide;
+    unsigned long length;
+    char *text;
+    int size;
+    __scv_letters(name, 0, called);
+    length = GetEnvironmentVariableW(name, 0, 0);
+    if (!length) return 0;
+    wide = (__scv_letter *)HeapAlloc(GetProcessHeap(), 0, (__scv_size)length * 2);
+    if (!wide || !GetEnvironmentVariableW(name, wide, length)) return 0;
+    size = WideCharToMultiByte(65001, 0, wide, -1, 0, 0, 0, 0);
+    text = (char *)HeapAlloc(GetProcessHeap(), 0, (__scv_size)size + 1);
+    if (text && !WideCharToMultiByte(65001, 0, wide, -1, text, size, 0, 0)) return 0;
+    return text;
+}
+/* Which mutant is on, by its number, and where to say what runs. */
+__SCV_SHARED void __scv_switch(void) {
+    __scv_letter name[64], path[4096];
+    const char *value = __scv_setting("SUPERCOV_CPP_MUTANT");
+    void *file, *memory;
+    unsigned long length;
+    __scv_u = __scv_setting("SUPERCOV_CPP_TESTS");
+    if (value) {
+        __scv_m = 0;
+        while (*value >= '0' && *value <= '9') __scv_m = __scv_m * 10 + (*value++ - '0');
+    }
+    __scv_letters(name, 0, "SUPERCOV_CPP_TEST");
+    length = GetEnvironmentVariableW(name, path, 4096);
+    if (!length || length >= 4096) return;
+#if defined(_DEBUG) && defined(_MSC_VER)
+    _CrtSetReportMode(0, 0);
+    _CrtSetReportMode(1, 0);
+    _CrtSetReportMode(2, 0);
+#endif
+    file = CreateFileW(path, 0xC0000000ul, 7, 0, 3, 0x80, 0);
+    if (file == (void *)~(__scv_size)0) return;
+    memory = CreateFileMappingW(file, 0, 4, 0, 4096, 0);
+    CloseHandle(file);
+    if (memory) __scv_w = (char *)MapViewOfFile(memory, 6, 0, 0, 4096);
+}
+__SCV_SHARED void __scv_exit(int status) { TerminateProcess(GetCurrentProcess(), (unsigned)status); }
+/* What it takes to run this process again: its environment, and whether
+   someone else reads what it writes or writes what it reads. */
+__SCV_SHARED void __scv_again(char **nothing) {
+    const __scv_letter *all = GetEnvironmentStringsW();
+    unsigned length = 0;
+    int stream;
+    (void)nothing;
+    while (all && (all[length] || all[length + 1])) length++;
+    __scv_flush(12, (const char *)all, length * 2);
+    for (stream = 0; stream < 2; stream++) {
+        /* A file or a pipe, and nothing says whose. */
+        const unsigned long kind = GetFileType(GetStdHandle((unsigned long)(-10 - stream)));
+        if (kind == 1 || kind == 3) __scv_flush(9, stream ? "1|" : "0|", 2);
+    }
+}
+#else
 /* The mutant that is on, or none. */
 __SCV_SHARED int __scv_m = -1;
 /* Where the test that runs is written for whoever waits: how many began, `r`
@@ -52,6 +137,7 @@ __SCV_SHARED void __scv_switch(void) {
     if ((long)__scv_w == -1) __scv_w = 0;
     __scv_close(file);
 }
+#endif
 __SCV_SHARED void __scv_told(const char *file, const char *test) {
     unsigned at = 5;
     if (!__scv_w) return;
@@ -80,6 +166,7 @@ __SCV_SHARED int __scv_chosen(const char *test) {
     }
     return !__scv_u;
 }
+#ifndef _WIN32
 /* What it takes to run this process again: its environment, and whether
    someone else reads what it writes or writes what it reads. */
 __SCV_SHARED void __scv_again(char **environment) {
@@ -131,11 +218,30 @@ __SCV_SHARED void __scv_again(char **environment) {
         __scv_flush(9, path, (unsigned)length);
     }
 }
+#endif
 #ifdef __cplusplus
 }
 #endif
 #endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
+/* In C the compiler refuses to multiply a pointer, and what it refuses is
+   taken out. In C++ a template that is used has a variable with its number. */
+#ifndef __cplusplus
+#define __SCV_M(n) (__scv_m == (n))
+#define __SCV_MA(n, a) (__scv_m == (n) && sizeof(1 * (a)))
+#define __SCV_MB(n, a, b) (__scv_m == (n) && sizeof(1 * (a)) && sizeof(1 * (b)))
+#define __SCV_IN(n, count) (__scv_m >= (n) && __scv_m < (n) + (count))
+#endif
+#define __SCV_K(n) (__scv_m == (n))
+#define __SCV_O(op, other, a, b) ((a)other(b))
+#else
+#if defined(_WIN32)
+/* A symbol with no more than a name: an assembler for Windows has no way back
+   from another section. */
+#define __SCV_SITE(n) __asm__ __volatile__(".set scv%c0, 1" : : "i"(n))
+#define __SCV_SITE_IF(n, is) __asm__ __volatile__(".if %c1\n.set scv%c0, 1\n.endif" : : "i"(n), "i"(is))
+#else
 #if defined(__APPLE__)
 #define __SCV_OBJECT ".pushsection __DATA,__scv,regular,no_dead_strip\n"
 #elif defined(__arm__)
@@ -144,14 +250,14 @@ __SCV_SHARED void __scv_again(char **environment) {
 #define __SCV_OBJECT ".pushsection .scv,\"\",@progbits\n"
 #endif
 #define __SCV_SITE(n) __asm__ __volatile__(__SCV_OBJECT ".long %c0\n.popsection" : : "i"(n))
-/* The same unless `with` is a pointer. */
-#define __SCV_SITE_OF(n, with) \
-    __asm__ __volatile__(__SCV_OBJECT ".if %c1\n.long %c0\n.endif\n.popsection" : : "i"(n), "i"(__builtin_classify_type(with) != 5))
+#define __SCV_SITE_IF(n, is) __asm__ __volatile__(__SCV_OBJECT ".if %c1\n.long %c0\n.endif\n.popsection" : : "i"(n), "i"(is))
+#endif
 
 /* In C: whether mutant `n` is on, the first of its place, and any other. */
 #define __SCV_M(n) __extension__({ __SCV_SITE(n); __scv_m == (n); })
-#define __SCV_MA(n, a) __extension__({ __SCV_SITE_OF(n, a); __scv_m == (n); })
-#define __SCV_MB(n, a, b) __extension__({ __asm__ __volatile__(__SCV_OBJECT ".if %c1\n.long %c0\n.endif\n.popsection" : : "i"(n), "i"(__builtin_classify_type(a) != 5 && __builtin_classify_type(b) != 5)); __scv_m == (n); })
+/* The same unless what it is with is a pointer. */
+#define __SCV_MA(n, a) __extension__({ __SCV_SITE_IF(n, __builtin_classify_type(a) != 5); __scv_m == (n); })
+#define __SCV_MB(n, a, b) __extension__({ __SCV_SITE_IF(n, __builtin_classify_type(a) != 5 && __builtin_classify_type(b) != 5); __scv_m == (n); })
 #define __SCV_K(n) (__scv_m == (n))
 /* `count` mutants from `n` on are in one place. */
 #define __SCV_IN(n, count) __extension__({ __SCV_SITE(n); __scv_m >= (n) && __scv_m < (n) + (count); })
@@ -166,23 +272,33 @@ template <class __scv_T> inline long __scv_number(__scv_T *) { return 1; }
 #endif
 /* What `other` makes of the operands of `op`, as the type of that. */
 #define __SCV_O(op, other, a, b) ((__typeof__((a)op(b)))(__SCV_NUMBER(a) other __SCV_NUMBER(b)))
+#endif
 
 #ifdef __cplusplus
 extern "C++" {
 namespace __scv {
-#if __cplusplus >= 201103L
-#define __SCV_CX constexpr inline __attribute__((always_inline))
+#if __SCV_CPP >= 201103L
+#define __SCV_CX constexpr __SCV_ALWAYS
 #else
-#define __SCV_CX inline __attribute__((always_inline))
+#define __SCV_CX __SCV_ALWAYS
 #endif
-template <int __scv_I> inline __attribute__((always_inline)) bool live() {
+#if defined(_MSC_VER) && !defined(__clang__)
+template <int __scv_I> struct site { static int number; };
+template <int __scv_I> int site<__scv_I>::number = __scv_I;
+template <int __scv_I> __SCV_ALWAYS bool live() { return __scv_m == site<__scv_I>::number; }
+template <int __scv_I, int __scv_N> __SCV_ALWAYS bool lives() {
+    return __scv_m >= site<__scv_I>::number && __scv_m < __scv_I + __scv_N;
+}
+#else
+template <int __scv_I> __SCV_ALWAYS bool live() {
     __SCV_SITE(__scv_I);
     return __scv_m == __scv_I;
 }
-template <int __scv_I, int __scv_N> inline __attribute__((always_inline)) bool lives() {
+template <int __scv_I, int __scv_N> __SCV_ALWAYS bool lives() {
     __SCV_SITE(__scv_I);
     return __scv_m >= __scv_I && __scv_m < __scv_I + __scv_N;
 }
+#endif
 /* Whether a mutant is on. None is for the compiler. */
 template <int __scv_I> __SCV_CX bool on() { return __SCV_CONSTANT ? false : live<__scv_I>(); }
 template <int __scv_I, int __scv_N> __SCV_CX bool in() { return __SCV_CONSTANT ? false : lives<__scv_I, __scv_N>(); }
@@ -197,7 +313,7 @@ template <class __scv_T> struct bare<const __scv_T> : bare<__scv_T> {};
 template <class __scv_T> struct bare<volatile __scv_T> : bare<__scv_T> {};
 template <class __scv_T> struct bare<const volatile __scv_T> : bare<__scv_T> {};
 
-#if __cplusplus >= 201103L
+#if __SCV_CPP >= 201103L
 template <class __scv_T> struct bare<__scv_T &&> : bare<__scv_T> {};
 /* 0 a class, 1 a pointer, 2 an array, a function or nullptr, 3 a number, 4 an enum, 5 a bool. */
 template <class __scv_T> struct sort { enum { v = __is_class(__scv_T) || __is_union(__scv_T) ? 0 : __is_enum(__scv_T) ? 4 : 3 }; };

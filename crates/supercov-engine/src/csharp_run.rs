@@ -30,7 +30,7 @@ use crate::lifecycle::{
     recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
 };
 use crate::orchestration::{
-    ExecutionPhase, ExecutionPlan, ExecutionResult, PhaseKind, execute_plan,
+    ExecutionPhase, ExecutionPlan, ExecutionResult, OrchestrationError, PhaseKind, execute_plan,
 };
 use crate::owned_evidence::{OwnedRunInputs, build_frontend_run};
 use crate::process_supervision::{CommandSpec, SupervisionOptions};
@@ -343,11 +343,9 @@ pub(crate) fn built_copy(
     let mut plan = planned(request, root, &copy, run, environment, diagnostics);
     plan.test.command.captured_output = Some(run.join("test.log"));
     let execution = SupervisionOptions::from_environment()
+        .map_err(OrchestrationError::from)
+        .and_then(|options| execute_plan(&plan, options, diagnostics, |_, _| Ok(())))
         .map_err(|error| error.to_string())
-        .and_then(|options| {
-            execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
-                .map_err(|error| error.to_string())
-        })
         .and_then(uninterrupted)?;
     let builds = read_builds(run)?;
     if execution.exit_code == 0 {

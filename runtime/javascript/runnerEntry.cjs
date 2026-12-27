@@ -72,6 +72,23 @@ function useGeneratedVitestConfig(entrypoint) {
         process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG = originalConfig;
     }
     process.argv.push("--config", generatedVitestConfig);
+    // Reporters named here take the place of all a config has, and with them
+    // went Supercov's own, which sets up the projects a config lists, says how
+    // each test ended and runs a strong pass: nothing else prints in that one.
+    const strong = Boolean(process.env.SUPERCOV_STRONG_PLAN);
+    let reporters = 0;
+    for (let index = 2; index < process.argv.length; index += 1) {
+        const [option, value] = process.argv[index].split("=", 2);
+        if (option !== "--reporter")
+            continue;
+        reporters += 1;
+        if (strong) {
+            process.argv.splice(index, value === undefined ? 2 : 1);
+            index -= 1;
+        }
+    }
+    if (reporters > 0 && !strong)
+        process.argv.push("--reporter", resolve(__dirname, "vitestReporter.mjs"));
     // A strong pass's job runs one test file: Vitest's file filter keeps it
     // from collecting the others (its adapter would skip their tests).
     const job = process.env.SUPERCOV_STRONG_JOB;
@@ -221,6 +238,9 @@ function useGeneratedJestConfig() {
             require("./coverageTools.cjs").noteSkippedCoverageThresholds("Jest");
         }
     }
+    // Those named here take the place of all a configuration has.
+    if (process.argv.some((argument) => /^--reporters(?:=|$)/.test(argument)))
+        process.argv.push("--reporters", resolve(__dirname, "jestReporter.mjs"));
     process.argv.push("--config", generatedJestConfig, ...operands);
 }
 

@@ -51,6 +51,36 @@ function contexts(t, scenario, options = []) {
   return { made, told: each(told.map(([name, attempt, phase]) => [name, attempt, phase])), recorded: each(events.map(({ id, scope, phaseId }) => [id, scope?.attemptId ?? null, phaseId ?? null])) };
 }
 
+// Node adds properties to each promise it tells a hook of, and could not to one
+// that a test had frozen, as a library that hands out what can't be changed
+// does: the process ended there. This is a runner with no hook of its own.
+test("a frozen promise is waited for, and what follows is of the context that waits", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "supercov-frozen-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const program = `
+    import { coverageHit, withCoverageCarrier } from ${JSON.stringify(new URL("runtime.mjs", runtime).href)};
+    const pause = () => new Promise((done) => setTimeout(done, 2));
+    await Promise.all(["one", "two"].map((name) => {
+      const scope = { version: 1, runId: "frozen", workerId: "worker", testId: name, testKey: name, retry: 0, attemptId: name };
+      return withCoverageCarrier({ version: 1, scope }, async () => {
+        coverageHit("begins");
+        for (const promise of [pause(), Promise.resolve().then(pause)])
+          await Object.freeze(promise.then(() => coverageHit("frozen")));
+        coverageHit("goes on");
+      });
+    }));
+    coverageHit("ends");
+  `;
+  const { status, stderr } = spawnSync(process.execPath, ["--require", preload, "--input-type=module", "--eval", program], {
+    env: { ...env, SUPERCOV_RUN_ID: "frozen", SUPERCOV_SERVER_EVIDENCE_ROOT: root },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  assert.equal(status, 0, stderr);
+  const recorded = ["attempts", "background"].flatMap((kind) => listed(join(root, "frozen", kind)).flatMap(journalEvents)).filter(({ type }) => type === "hit").map(({ id, scope }) => `${scope?.attemptId ?? "none"}: ${id}`);
+  assert.deepEqual([...new Set(recorded)].sort(), ["none: ends", ...["one", "two"].flatMap((name) => ["begins", "frozen", "goes on"].map((id) => `${name}: ${id}`))]);
+});
+
 const once = ["_http_common", "async_hooks", "inspector", "vm"].map((name) => `node:${name}`);
 for (const [scenario, hooks] of Object.entries({
   calls: 0,
