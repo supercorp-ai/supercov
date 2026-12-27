@@ -15,7 +15,8 @@ pub struct Found {
     pub command: Vec<String>,
     /// The files that decided it, for the line that says what was chosen.
     pub because: String,
-    /// npm passes words after `npm test` to itself unless a `--` comes first.
+    /// npm and Composer pass options after `npm test` to themselves unless a
+    /// `--` comes first.
     separate_extra: bool,
 }
 
@@ -56,7 +57,7 @@ const GRADLE_WRAPPER: &str = "./gradlew";
 pub fn discover(root: &Path) -> Result<Found, NotFound> {
     let mut commands = Vec::new();
     let mut doubts = Vec::new();
-    for answer in [javascript, rust, go, java, python, ruby]
+    for answer in [javascript, rust, go, java, python, ruby, php, dotnet, dart]
         .into_iter()
         .filter_map(|language| language(root))
     {
@@ -297,5 +298,133 @@ fn ruby(root: &Path) -> Option<Result<Found, String>> {
             found(&run(&["rake", "test"]), "test/ and a Rakefile".into())
         }
         _ => None,
+    }
+}
+
+/// The files that say which Flutter a project is to be run with, by FVM.
+const FVM: [&str; 2] = [".fvm/fvm_config.json", ".fvmrc"];
+
+fn dart(root: &Path) -> Option<Result<Found, String>> {
+    let manifest = read(root, "pubspec.yaml").unwrap_or_default();
+    // A repository of many packages has scripts that run through them all.
+    for (file, text, path) in [
+        (
+            "melos.yaml",
+            read(root, "melos.yaml"),
+            &["scripts", "test"][..],
+        ),
+        (
+            "pubspec.yaml",
+            Some(manifest.clone()),
+            &["melos", "scripts", "test"],
+        ),
+    ] {
+        if crate::dart_project::value_at(&text.unwrap_or_default(), path).is_some() {
+            return found(
+                &["melos", "run", "test"],
+                format!("the test script in {file}"),
+            );
+        }
+    }
+    if manifest.is_empty() || !root.join("test").is_dir() {
+        return None;
+    }
+    let flutter = crate::dart_project::Pubspec::read(&manifest).flutter;
+    let program = if flutter { "flutter" } else { "dart" };
+    let because = if flutter {
+        "pubspec.yaml, which depends on flutter"
+    } else {
+        "pubspec.yaml and test/"
+    };
+    match FVM.into_iter().find(|file| exists(root, file)) {
+        Some(file) => found(&["fvm", program, "test"], format!("{because}, and {file}")),
+        None => found(&[program, "test"], because.into()),
+    }
+}
+
+/// The packages that run PHP tests, and the program each brings with the words
+/// that make it run them all.
+type PhpRunner = (&'static str, &'static [&'static str]);
+
+/// Those that run PHPUnit's tests. Pest runs them beside its own.
+const PHPUNIT_RUNNERS: [PhpRunner; 3] = [
+    ("pestphp/pest", &["pest"]),
+    ("phpunit/phpunit", &["phpunit"]),
+    ("symfony/phpunit-bridge", &["simple-phpunit"]),
+];
+
+const OTHER_PHP_RUNNERS: [PhpRunner; 4] = [
+    ("behat/behat", &["behat"]),
+    ("codeception/codeception", &["codecept", "run"]),
+    ("kahlan/kahlan", &["kahlan"]),
+    ("phpspec/phpspec", &["phpspec", "run"]),
+];
+
+fn php(root: &Path) -> Option<Result<Found, String>> {
+    let manifest = crate::php_project::json_of(&root.join("composer.json"));
+    if !manifest["scripts"]["test"].is_null() {
+        return Some(Ok(Found {
+            command: words(&["composer", "test"]),
+            because: "the test script in composer.json".into(),
+            separate_extra: true,
+        }));
+    }
+    // Laravel's and Symfony's applications each bring a program for it.
+    if exists(root, "artisan") {
+        return found(&["php", "artisan", "test"], "artisan".into());
+    }
+    if root.join("bin/phpunit").is_file() {
+        return found(&["php", "bin/phpunit"], "bin/phpunit".into());
+    }
+    let required = |runners: &[PhpRunner]| {
+        let required = |(package, _): &&PhpRunner| {
+            ["require-dev", "require"]
+                .iter()
+                .any(|section| !manifest[section][*package].is_null())
+        };
+        runners.iter().find(required).copied()
+    };
+    let (package, program) = match (required(&PHPUNIT_RUNNERS), required(&OTHER_PHP_RUNNERS)) {
+        (Some((one, _)), Some((other, _))) => {
+            return Some(Err(format!(
+                "composer.json requires {one} and {other}, so either could run the suite"
+            )));
+        }
+        (one, other) => match one.or(other) {
+            Some(runner) => runner,
+            None => {
+                let configuration = crate::php_project::CONFIGURATIONS
+                    .into_iter()
+                    .find(|file| exists(root, file))?;
+                return found(&["phpunit"], configuration.into());
+            }
+        },
+    };
+    let set = |name: &str| manifest["config"][name].as_str();
+    let programs = set("bin-dir").map_or_else(
+        || format!("{}/bin", set("vendor-dir").unwrap_or("vendor")),
+        str::to_owned,
+    );
+    let installed = format!("{programs}/{}", program[0]);
+    let command = [&[installed.as_str()], &program[1..]].concat();
+    found(&command, format!("composer.json, which requires {package}"))
+}
+
+/// `dotnet test` takes the solution or the project in the directory, where
+/// there is one: a solution and a project of the same name are one too.
+fn dotnet(root: &Path) -> Option<Result<Found, String>> {
+    let (solutions, projects) = crate::csharp_project::solutions_and_projects(root);
+    let stem = |name: &String| Path::new(name).with_extension("");
+    match (solutions.as_slice(), projects.as_slice()) {
+        ([], []) => None,
+        ([one], []) | ([], [one]) => found(&["dotnet", "test"], one.clone()),
+        ([solution], [project]) if stem(solution) == stem(project) => {
+            found(&["dotnet", "test"], solution.clone())
+        }
+        ([solution], _) => found(&["dotnet", "test", solution], solution.clone()),
+        _ => Some(Err(format!(
+            "dotnet test takes one solution or project, and there are several here: {}",
+            [solutions, projects].concat().join(", ")
+        ))),
     }
 }

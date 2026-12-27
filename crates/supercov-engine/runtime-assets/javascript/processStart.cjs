@@ -159,6 +159,17 @@ function sizesOf(file) {
     }
     return rewritten[low] === file && low * 2 < sizes.length ? { code: sizes[low * 2], whole: sizes[low * 2 + 1] } : undefined;
 }
+/**
+ * Whether the copy has such a file as Supercov wrote it. A command can make a
+ * source again before it tests it (`node gen.mjs && tsc`): from then on the file
+ * is what the command made of it, and what its author had written is out of date.
+ */
+function isRewritten(file) {
+    if (!measuredFiles().has(file))
+        return false;
+    const sizes = sizesOf(file);
+    return sizes === undefined || statSync(resolve(__dirname, "../..", file), { throwIfNoEntry: false })?.size === sizes.whole;
+}
 
 // ---- The copies' source maps ----------------------------------------------
 
@@ -318,9 +329,17 @@ function beforeCall(name, first) {
 // `require` and `process.getBuiltinModule` ask for a module here, `import` in
 // the resolve hook register.mjs has.
 function supercovStartLoad(request, parent, isMain, options = undefined) {
-    if (typeof request === "string")
-        askBuiltin(request);
-    return Reflect.apply(load, this, [request, parent, isMain, options]);
+    if (typeof request !== "string")
+        return Reflect.apply(load, this, [request, parent, isMain, options]);
+    askBuiltin(request);
+    return required(request, parent, Reflect.apply(load, this, [request, parent, isMain, options]));
+}
+/** What `parent` gets for a module it requires: ts-node and ts-jest have a TypeScript that reads files as written (typeChecks.cjs). */
+function required(request, parent, exports) {
+    return request.includes("typescript") && typeof exports?.createLanguageService === "function" &&
+        /[\\/](?:ts-node|ts-jest)[\\/]dist[\\/]/.test(parent?.filename)
+        ? part("./typeChecks.cjs").forTypeChecks(exports)
+        : exports;
 }
 /** The `Module._load` for register.mjs to wrap: the program's, if it has one. */
 function programLoad() {
@@ -722,6 +741,7 @@ module.exports = {
     instanceToken,
     isMeasured,
     isNpm,
+    isRewritten,
     leaveAtOnce,
     localFile,
     makeDirectory,
@@ -740,6 +760,7 @@ module.exports = {
     recordExecution,
     registerHooks,
     relativePath,
+    required,
     sizesOf,
     safeArgument,
     setRuntime,

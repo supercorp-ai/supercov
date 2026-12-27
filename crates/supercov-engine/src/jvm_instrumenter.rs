@@ -195,6 +195,7 @@ impl Collector<'_> {
         (start.row + 1, start.column + 1)
     }
 
+    /// The first line of `node`, which is enough to name a statement.
     fn text(&self, node: Node) -> String {
         self.source[node.byte_range()]
             .lines()
@@ -202,6 +203,13 @@ impl Collector<'_> {
             .unwrap_or("")
             .trim()
             .to_owned()
+    }
+
+    /// All of `node`, however many lines it takes: what a decision is
+    /// declared with. The runs that would show each of its conditions are
+    /// read from it (`decision_shape`), operators and all.
+    fn whole_text(&self, node: Node) -> String {
+        self.source[node.byte_range()].trim().to_owned()
     }
 
     /// A probe in statement position. Java needs the semicolon; Kotlin's
@@ -275,13 +283,45 @@ impl Collector<'_> {
 
     /// `add_branch` with an id suffix of its own for each outcome's label.
     fn add_branch_named(&mut self, node: Node, kind: &str, labels: &[(&str, &str)]) -> Vec<u64> {
-        let (line, column) = self.position(node);
         let id = self.id(node, "branch");
+        let source = self.text(node);
+        self.declare_branch(node, id, ".", kind, source, labels)
+    }
+
+    /// The branch `condition` decides, true or false: `node`'s, or, where the
+    /// condition is compound, its decision's outcome. That one is named
+    /// `<decision id>:outcome` and placed at the decision, as in every other
+    /// language: the report makes a branch of that name for a decision
+    /// declared without one, and would count both outcomes twice.
+    fn add_outcomes(&mut self, node: Node, condition: Node, kind: &str) -> Vec<u64> {
+        let mut leaves = Vec::new();
+        condition_nodes(condition, self.source, &mut leaves);
+        if leaves.len() < 2 {
+            return self.add_branch(node, kind, &["true", "false"]);
+        }
+        let id = format!("{}:outcome", self.id(condition, "decision"));
+        let source = self.whole_text(condition);
+        let labels = [("true", "true"), ("false", "false")];
+        self.declare_branch(condition, id, ":", kind, source, &labels)
+    }
+
+    /// Declares the branch `id` at `node`, with an alternative and a probe
+    /// for each outcome: `id`, `joint` and the outcome's suffix is its name.
+    fn declare_branch(
+        &mut self,
+        node: Node,
+        id: String,
+        joint: &str,
+        kind: &str,
+        source: String,
+        labels: &[(&str, &str)],
+    ) -> Vec<u64> {
+        let (line, column) = self.position(node);
         let mut probes = Vec::new();
         let alternatives = labels
             .iter()
             .map(|(suffix, label)| {
-                let alternative = format!("{id}.{suffix}");
+                let alternative = format!("{id}{joint}{suffix}");
                 probes.push(self.probe(
                     GoProbeTarget::Alternative {
                         branch: id.clone(),
@@ -301,7 +341,7 @@ impl Collector<'_> {
             file: self.file.to_owned(),
             line,
             column,
-            source: self.text(node),
+            source,
             alternatives,
         });
         probes
@@ -354,7 +394,7 @@ impl Collector<'_> {
             file: self.file.to_owned(),
             line,
             column,
-            source: self.text(node),
+            source: self.whole_text(node),
             conditions,
             kind: kind.to_owned(),
         });
@@ -933,7 +973,7 @@ fn walk(collector: &mut Collector, node: Node) {
                     "reason": "the compiler reads an operand of this value to narrow a type in the operands after it, so observing them would stop the code compiling; it carries no condition vectors",
                 }));
             } else if collector.branches_measured {
-                let probes = collector.add_branch(node, "value", &["true", "false"]);
+                let probes = collector.add_outcomes(node, node, "value");
                 // `&&` or `||` has two operands, each a condition at least.
                 let index = collector
                     .add_decision(node, "value", &probes)
@@ -1004,7 +1044,7 @@ fn walk(collector: &mut Collector, node: Node) {
                             "reason": "the compiler reads this loop condition to narrow a type in the body below it, so observing its operands would stop the code compiling; the loop carries no branch obligation and its body is measured by its statements",
                         }));
                     } else if collector.branches_measured {
-                        let probes = collector.add_branch(node, "loop", &["true", "false"]);
+                        let probes = collector.add_outcomes(node, inner, "loop");
                         match collector.add_decision(inner, "loop", &probes) {
                             Some(index) => wrap_decision(collector, inner, &probes, index),
                             None => wrap_condition(collector, inner, &probes),
@@ -1071,10 +1111,15 @@ fn if_node(collector: &mut Collector, node: Node) -> Option<()> {
     let language = collector.language;
     let condition = condition_of(node, language);
     let measured = collector.branches_measured;
-    let probes = if measured {
+    let narrows = narrows_a_type(condition, collector.source, language);
+    let probes = if !measured {
+        Vec::new()
+    } else if narrows {
+        // Recorded from its arms and declared no decision, so the branch is
+        // the `if`'s own however many conditions it has.
         collector.add_branch(node, "if", &["true", "false"])
     } else {
-        Vec::new()
+        collector.add_outcomes(node, condition, "if")
     };
     // An arm written without braces has nowhere to record itself.
     let (consequence, alternative) = arms(node, language);
@@ -1083,7 +1128,7 @@ fn if_node(collector: &mut Collector, node: Node) -> Option<()> {
         .into_iter()
         .flatten()
         .for_each(|arm| collector.ensure_block(arm));
-    if narrows_a_type(condition, collector.source, language) {
+    if narrows {
         // The condition stays exactly as written, and the branch is
         // recorded from inside the arms instead. Which way it went
         // is still measured; only the vectors are lost, because
@@ -2128,6 +2173,59 @@ class Outer {
         );
         // A labelled loop and one without braces have nowhere for the flag.
         assert_eq!(obligations.manifest.limitations.len(), 2);
+    }
+
+    /// A compound condition's branch is its decision's outcome, with the
+    /// condition's whole text however many lines it takes; a single condition
+    /// is no decision, and its branch is the statement's. So is the branch of
+    /// an `if` that narrows a type, which is recorded from its arms: however
+    /// many conditions it has, it declares no decision.
+    #[test]
+    fn a_compound_condition_s_branch_is_its_decision_s_outcome() {
+        use crate::go_instrumenter::tests::branches_and_whose;
+        let (java, _) = java(
+            "class X {\n    boolean f(boolean a, boolean b, int n, Object o) {\n        if (a\n                && (b || n > 1)) {\n            n++;\n        }\n        while (n > 0 && b) {\n            n--;\n        }\n        do {\n            n++;\n        } while (n < 5 || n == 7);\n        if (a) {\n            n++;\n        }\n        while (n < 9) {\n            n++;\n        }\n        if (o instanceof String s && !s.isEmpty()) {\n            n++;\n        }\n        return a\n            || b;\n    }\n}\n",
+        );
+        assert_eq!(
+            branches_and_whose(&java.manifest),
+            [
+                ("if 3:13 a\n                && (b || n > 1)", true),
+                ("loop 7:16 n > 0 && b", true),
+                ("loop 12:18 n < 5 || n == 7", true),
+                ("if 13:9 if (a) {", false),
+                ("loop 16:9 while (n < 9) {", false),
+                (
+                    "if 19:9 if (o instanceof String s && !s.isEmpty()) {",
+                    false
+                ),
+                ("value 22:16 a\n            || b", true),
+            ]
+            .map(|(branch, outcome)| (branch.to_owned(), outcome))
+        );
+        // A statement is still named by its first line.
+        assert!(
+            java.manifest
+                .points
+                .iter()
+                .any(|point| point.line == 22 && point.source == "return a"),
+            "{:?}",
+            java.manifest.points
+        );
+        let (kotlin, _) = kotlin(
+            "fun f(a: Boolean, b: Boolean, m: Int, o: Any): Boolean {\n    var n = m\n    if (a &&\n        (b || n > 1)) {\n        n++\n    }\n    while (n > 0 && b) {\n        n--\n    }\n    if (a) {\n        n++\n    }\n    while (n < 9) {\n        n++\n    }\n    if (o is String && o.isNotEmpty()) {\n        n++\n    }\n    return a ||\n        b\n}\n",
+        );
+        assert_eq!(
+            branches_and_whose(&kotlin.manifest),
+            [
+                ("if 3:9 a &&\n        (b || n > 1)", true),
+                ("loop 7:12 n > 0 && b", true),
+                ("if 10:5 if (a) {", false),
+                ("loop 13:5 while (n < 9) {", false),
+                ("if 16:5 if (o is String && o.isNotEmpty()) {", false),
+                ("value 19:12 a ||\n        b", true),
+            ]
+            .map(|(branch, outcome)| (branch.to_owned(), outcome))
+        );
     }
 
     #[test]

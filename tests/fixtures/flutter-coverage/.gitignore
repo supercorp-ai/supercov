@@ -1,0 +1,6 @@
+.dart_tool/
+.flutter-plugins*
+.supercov/
+build/
+coverage/
+pubspec.lock

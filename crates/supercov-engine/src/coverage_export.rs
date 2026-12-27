@@ -282,7 +282,7 @@ enum Columns {
     Utf16FromOne,
     /// Python, Ruby and Rust: from 0, in bytes.
     BytesFromZero,
-    /// Go, Java and Kotlin: from 1, in bytes.
+    /// Go, Java, Kotlin, PHP, C# and Dart: from 1, in bytes.
     BytesFromOne,
 }
 
@@ -290,7 +290,9 @@ enum Columns {
 fn columns_of(file: &str) -> Columns {
     match file.rsplit_once('.').map_or("", |(_, extension)| extension) {
         "py" | "pyi" | "rb" | "rs" => Columns::BytesFromZero,
-        "go" | "java" | "kt" => Columns::BytesFromOne,
+        "go" | "java" | "kt" | "php" | "inc" | "module" | "phtml" | "cs" | "dart" => {
+            Columns::BytesFromOne
+        }
         _ => Columns::Utf16FromOne,
     }
 }
@@ -996,8 +998,11 @@ mod tests {
         assert_eq!(columns_of("lib/a.rb"), Columns::BytesFromZero);
         assert_eq!(columns_of("src/lib.rs"), Columns::BytesFromZero);
         assert_eq!(columns_of("calc.go"), Columns::BytesFromOne);
+        assert_eq!(columns_of("src/Calc.php"), Columns::BytesFromOne);
+        assert_eq!(columns_of("lib/calc.dart"), Columns::BytesFromOne);
         assert_eq!(columns_of("src/main/java/A.java"), Columns::BytesFromOne);
         assert_eq!(columns_of("src/main/kotlin/A.kt"), Columns::BytesFromOne);
+        assert_eq!(columns_of("src/A.cs"), Columns::BytesFromOne);
         assert_eq!(columns_of("src/a.tsx"), Columns::Utf16FromOne);
         assert_eq!(columns_of("Makefile"), Columns::Utf16FromOne);
     }

@@ -1165,6 +1165,8 @@ fn run_javascript(
             workspace.display().to_string(),
         ),
         ("SUPERCOV_RUN_ID".into(), run_id.clone()),
+        // Before any file was read for the copy.
+        ("SUPERCOV_STARTED_AT".into(), nonce.to_string()),
         (
             "SUPERCOV_SERVER_EVIDENCE_ROOT".into(),
             server_evidence_root.display().to_string(),
@@ -1292,6 +1294,14 @@ fn run_javascript(
         overrides.insert(
             crate::support_reach::DIRECTORY_VARIABLE.into(),
             support_directory.display().to_string(),
+        );
+    }
+    // What TypeScript's own command starts its native compiler with
+    // (native_typescript.rs).
+    if let Some(binary) = crate::source_tools::launching_binary() {
+        overrides.insert(
+            "SUPERCOV_EXECUTABLE".into(),
+            binary.to_string_lossy().into_owned(),
         );
     }
     // A tool that judges source as text, started without a package manager

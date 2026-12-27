@@ -37,7 +37,7 @@
   "interface": {
     "displayName": "Supercov",
     "shortDescription": "Test coverage for coding agents",
-    "longDescription": "Runs your project's existing tests, measures line, branch and MC/DC coverage, runs the tests against mutants to check they would catch bugs, and hands the agent the untested code to test next. Finds risky lines and code smells file by file, on the whole repository or only on the change. JavaScript, TypeScript, Python, Ruby, Rust, Go, Java and Kotlin.",
+    "longDescription": "Runs your project's existing tests, measures line, branch and MC/DC coverage, runs the tests against mutants to check they would catch bugs, and hands the agent the untested code to test next. Finds risky lines and code smells file by file, on the whole repository or only on the change. JavaScript, TypeScript, Python, Ruby, Rust, Go, Java, Kotlin, PHP, C# and Dart.",
     "developerName": "Supercorp",
     "category": "Developer Tools",
     "capabilities": [

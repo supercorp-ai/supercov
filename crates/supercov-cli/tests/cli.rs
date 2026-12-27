@@ -2541,6 +2541,136 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
             vec!["spec/a.spec.js"],
             Err("No test command found here"),
         ),
+        // Dart: Melos's script where a repository has many packages, and the
+        // Flutter that FVM says.
+        (
+            "a Dart package",
+            vec!["pubspec.yaml=name: a", "test/a_test.dart"],
+            Ok(("dart test", "from pubspec.yaml and test/")),
+        ),
+        (
+            "a Flutter app",
+            vec![
+                "pubspec.yaml=dependencies:\n  flutter:\n    sdk: flutter",
+                "test/a_test.dart",
+            ],
+            Ok(("flutter test", "which depends on flutter")),
+        ),
+        (
+            "a Flutter app with FVM",
+            vec![
+                "pubspec.yaml=dev_dependencies:\n  flutter_test:\n    sdk: flutter",
+                ".fvmrc",
+                "test/a_test.dart",
+            ],
+            Ok(("fvm flutter test", "and .fvmrc")),
+        ),
+        (
+            "Melos",
+            vec!["melos.yaml=scripts:\n  # All.\n  test: melos exec -- dart test"],
+            Ok(("melos run test", "from the test script in melos.yaml")),
+        ),
+        (
+            "Melos in pubspec.yaml",
+            vec![
+                "pubspec.yaml=melos:\n  scripts:\n    test:\n      run: dart test",
+                "test/a",
+            ],
+            Ok(("melos run test", "from the test script in pubspec.yaml")),
+        ),
+        (
+            "a Dart package without tests",
+            vec!["pubspec.yaml=name: a"],
+            Err("No test command found here"),
+        ),
+        // PHP: the project's own script, then the program its framework or
+        // Composer installs.
+        (
+            "Composer's test script",
+            vec![
+                r#"composer.json={"scripts":{"test":["@lint","@php artisan test"]}}"#,
+                "artisan",
+            ],
+            Ok(("composer test", "from the test script in composer.json")),
+        ),
+        (
+            "Laravel",
+            vec![
+                r#"composer.json={"require-dev":{"phpunit/phpunit":"^11"}}"#,
+                "artisan",
+            ],
+            Ok(("php artisan test", "from artisan")),
+        ),
+        (
+            "Symfony",
+            vec!["composer.json", "bin/phpunit", "phpunit.dist.xml"],
+            Ok(("php bin/phpunit", "from bin/phpunit")),
+        ),
+        (
+            "PHPUnit",
+            vec![r#"composer.json={"require-dev":{"phpunit/phpunit":"^11"}}"#],
+            Ok(("vendor/bin/phpunit", "which requires phpunit/phpunit")),
+        ),
+        (
+            "Pest, which runs PHPUnit's tests too",
+            vec![r#"composer.json={"require-dev":{"phpunit/phpunit":"^12","pestphp/pest":"^4"}}"#],
+            Ok(("vendor/bin/pest", "which requires pestphp/pest")),
+        ),
+        (
+            "Symfony's PHPUnit, with the packages elsewhere",
+            vec![
+                r#"composer.json={"require-dev":{"symfony/phpunit-bridge":"^7"},"config":{"vendor-dir":"libs"}}"#,
+            ],
+            Ok(("libs/bin/simple-phpunit", "requires symfony/phpunit-bridge")),
+        ),
+        (
+            "Codeception, with its programs elsewhere",
+            vec![
+                r#"composer.json={"require":{"codeception/codeception":"^5"},"config":{"bin-dir":"tools"}}"#,
+            ],
+            Ok(("tools/codecept run", "requires codeception/codeception")),
+        ),
+        (
+            "PHPUnit that Composer did not install",
+            vec!["phpunit.xml.dist"],
+            Ok(("phpunit", "from phpunit.xml.dist")),
+        ),
+        (
+            "PHPUnit and Behat",
+            vec![r#"composer.json={"require-dev":{"phpunit/phpunit":"^11","behat/behat":"^3"}}"#],
+            Err("composer.json requires phpunit/phpunit and behat/behat"),
+        ),
+        (
+            "a PHP project that says nothing of tests",
+            vec![r#"composer.json={"require":{"php":"^8.4"}}"#],
+            Err("No test command found here"),
+        ),
+        // .NET: the solution, or the project where there is none.
+        (
+            "a .NET solution",
+            vec!["Shop.sln", "src/Shop/Shop.csproj", "tests/Tests.csproj"],
+            Ok(("dotnet test", "from Shop.sln")),
+        ),
+        (
+            "a .NET project",
+            vec!["Shop.Tests.csproj"],
+            Ok(("dotnet test", "from Shop.Tests.csproj")),
+        ),
+        (
+            "a .NET solution of one project",
+            vec!["Shop.slnx", "Shop.csproj"],
+            Ok(("dotnet test", "from Shop.slnx")),
+        ),
+        (
+            "a .NET solution beside another project",
+            vec!["Shop.sln", "Build.csproj"],
+            Ok(("dotnet test Shop.sln", "from Shop.sln")),
+        ),
+        (
+            "two .NET solutions",
+            vec!["Shop.sln", "Tools.sln", "Shop.csproj"],
+            Err("there are several here: Shop.sln, Tools.sln, Shop.csproj"),
+        ),
         // Several languages, or one and a doubt: none is chosen.
         (
             "JavaScript and Go",
@@ -3077,16 +3207,16 @@ fn a_command_supercov_cannot_measure_is_refused_with_the_reason() {
         "{unknown}"
     );
 
-    let runner = empty.supercov(&["--", "phpunit"]).exits(2);
+    let runner = empty.supercov(&["--", "swift", "test"]).exits(2);
     assert!(
-        runner.contains("This looks like a PHP test run (the test command runs `phpunit`)"),
+        runner.contains("This looks like a Swift test run (the test command runs `swift`)"),
         "{runner}"
     );
 
-    empty.write("composer.json", "{}");
+    empty.write("Package.swift", "");
     let project = empty.supercov(&["--", "make", "test"]).exits(2);
     assert!(
-        project.contains("This looks like a PHP project (composer.json is present)"),
+        project.contains("This looks like a Swift project (Package.swift is present)"),
         "{project}"
     );
 
@@ -6265,7 +6395,7 @@ fn printed_commands_name_the_way_supercov_was_started() {
     let run = project.measure(&[]);
     let root = project.root.to_string_lossy().into_owned();
     // The PyPI, Ruby and Rust packages run the binary itself; npm sets the
-    // package root; the Go launcher says so, and the Gradle and Maven plugins
+    // package root; the Go and Composer launchers say so, and the Gradle and Maven plugins
     // give the command.
     for (env, command) in [
         (vec![], "supercov"),
@@ -6281,6 +6411,10 @@ fn printed_commands_name_the_way_supercov_was_started() {
         (
             vec![("SUPERCOV_LAUNCHER", "go")],
             "go run github.com/supercorp-ai/supercov/cmd/supercov@latest",
+        ),
+        (
+            vec![("SUPERCOV_LAUNCHER", "composer")],
+            "vendor/bin/supercov",
         ),
     ] {
         let summary = project.supercov_with(&["runs", "latest"], &env).succeeds();
@@ -10645,6 +10779,161 @@ fn typescript_tests_compiled_into_another_directory_run_and_are_measured() {
     assert!(line.contains("small orders pay ["), "{line}");
 }
 
+/// The repository's TypeScript, whose `tsc` starts a native program, as a
+/// command names it.
+fn native_tsc() -> String {
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    let tsc = repository.join("node_modules/typescript/bin/tsc");
+    format!("node {}", tsc.to_str().unwrap().replace('\\', "/"))
+}
+
+/// What `npm test` says of types in `project`, how it ends and how many tests
+/// it ran: alone, and under Supercov.
+fn types_alone_and_measured(project: &Project) -> [(i32, Vec<String>, String); 2] {
+    let told = |code: i32, said: &str| {
+        let errors = said.lines().filter(|line| line.contains("error TS"));
+        let tests = said.lines().find_map(|line| line.split_once(" tests "));
+        (
+            code,
+            errors.map(str::to_owned).collect(),
+            tests.map_or(String::new(), |(_, tests)| tests.to_owned()),
+        )
+    };
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let alone = std::process::Command::new(npm)
+        .arg("test")
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&alone.stdout);
+    let alone = told(alone.status.code().unwrap(), &said);
+    let measured = project.supercov(&["--", "npm", "test"]);
+    // The view the compiler had is gone: a runner started in the project
+    // would find each of its tests in there once more.
+    let views = project.root.join(".supercov/workspaces/types");
+    assert!(!views.exists(), "{}", measured.stderr());
+    [alone, told(measured.code(), &measured.stdout())]
+}
+
+/// TypeScript's compiler from 7 on reads the files itself. It says of them
+/// what it says without Supercov, and what it builds is measured.
+#[test]
+fn a_native_typescript_compiler_checks_what_the_author_wrote() {
+    let project = Project::empty("native-tsc");
+    project.write(".gitignore", "dist\n.supercov\n*.tsbuildinfo\n");
+    project.write(
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "module": "commonjs", "target": "es2022", "outDir": "dist", "rootDir": "src", "strict": true, "declaration": true, "types": [] }, "include": ["src"] }"#,
+    );
+    let right = "export function fee(sum: number): number {\n  return sum > 100 ? 0 : 5;\n}\n";
+    project.write(
+        "test/fee.test.js",
+        "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { fee } = require('../dist/fee.js');\ntest('small orders pay', () => equal(fee(1), 5));\n",
+    );
+    project.write("src/fee.ts", right);
+    project.write("package.json", "{}");
+    project.git(&["init", "-q"]);
+    project.commit("native-tsc");
+    let tsc = native_tsc();
+    for build in [
+        format!("{tsc} -p . --noEmit && {tsc} -p ."),
+        format!("{tsc} -b"),
+        format!("{tsc} -p ."),
+    ] {
+        let test = format!("{build} && node --test test/fee.test.js");
+        project.write(
+            "package.json",
+            &serde_json::json!({ "name": "native-tsc", "scripts": { "test": test } }).to_string(),
+        );
+        // A type error stops the command before a test runs.
+        project.edit("src/fee.ts", "0 : 5", "\"0\" : 5");
+        let [alone, measured] = types_alone_and_measured(&project);
+        assert_eq!((alone.1.len(), &*alone.2), (1, ""), "{build}: {alone:?}");
+        assert_ne!(alone.0, 0, "{build}");
+        assert_eq!(measured, alone, "{build}");
+        project.edit("src/fee.ts", "\"0\" : 5", "0 : 5");
+        let [alone, measured] = types_alone_and_measured(&project);
+        assert_eq!(measured, alone, "{build}");
+        assert_eq!((alone.0, &*alone.2), (0, "1"), "{build}: {alone:?}");
+    }
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/fee.ts:2"])
+        .succeeds();
+    assert!(line.contains("small orders pay"), "{line}");
+}
+
+/// Projects that refer to each other, with their notes among the packages, as
+/// Vite's template has them. What one declares to the other is what its author
+/// wrote: by the types of the instrumented files the second had errors it has
+/// not. The notes stay the project's own.
+#[test]
+fn projects_that_refer_to_each_other_are_built_by_a_native_typescript_compiler() {
+    let project = Project::empty("native-references");
+    project.write(".gitignore", "dist\nnode_modules\n.supercov\n");
+    project.write(
+        "package.json",
+        &serde_json::json!({
+            "name": "native-references",
+            "scripts": { "test": format!("{} -b && node --test test/fee.test.js", native_tsc()) },
+        })
+        .to_string(),
+    );
+    let config = |name: &str, more: &str| {
+        format!(
+            r#"{{ "compilerOptions": {{ "composite": true, "module": "commonjs", "target": "es2022", "strict": true, "types": [], "rootDir": ".", "outDir": "../dist/{name}", "tsBuildInfoFile": "../node_modules/.tmp/{name}.tsbuildinfo" }}, "include": ["*.ts"]{more} }}"#
+        )
+    };
+    project.write(
+        "tsconfig.json",
+        r#"{ "files": [], "references": [{ "path": "app" }] }"#,
+    );
+    project.write("core/tsconfig.json", &config("core", ""));
+    project.write(
+        "app/tsconfig.json",
+        &config("app", r#", "references": [{ "path": "../core" }]"#),
+    );
+    project.write(
+        "core/rate.ts",
+        "export function rate(sum: number) {\n  return sum > 100 ? { free: true as const } : { free: false as const, fee: 5 };\n}\n",
+    );
+    project.write(
+        "app/fee.ts",
+        "import { rate } from \"../core/rate\";\nexport function fee(sum: number): number {\n  const rated = rate(sum);\n  return rated.free ? 0 : rated.fee;\n}\n",
+    );
+    project.write(
+        "test/fee.test.js",
+        "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { fee } = require('../dist/app/fee.js');\ntest('small orders pay', () => equal(fee(1), 5));\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("native-references");
+    let notes = || {
+        ["core", "app"].map(|name| project.read(&format!("node_modules/.tmp/{name}.tsbuildinfo")))
+    };
+    // The first run has the notes of a build alone beside it, and the second
+    // those of its own.
+    for _ in 0..2 {
+        let [alone, measured] = types_alone_and_measured(&project);
+        assert_eq!(measured, alone);
+        assert_eq!((alone.0, &*alone.2), (0, "1"), "{alone:?}");
+        let built = notes();
+        project.supercov(&["--", "npm", "test"]).succeeds();
+        assert_eq!(notes(), built);
+    }
+    for line in ["core/rate.ts:2", "app/fee.ts:4"] {
+        let line = project
+            .supercov(&["runs", "latest", "line", line])
+            .succeeds();
+        assert!(line.contains("small orders pay"), "{line}");
+    }
+    project.edit("core/rate.ts", "fee: 5", "fee: \"5\"");
+    let [alone, measured] = types_alone_and_measured(&project);
+    assert_eq!(measured, alone);
+    assert_eq!((alone.1.len(), &*alone.2), (1, ""), "{alone:?}");
+}
+
 /// A command that builds its TypeScript with `tsc` and then tests the
 /// build, end to end: the strong pass builds the switched copy once, and
 /// every job runs the tests against that build. The switches keep the types
@@ -11112,6 +11401,10 @@ fn a_tool_that_judges_source_reads_it_as_it_was_written() {
         .supercov(&["runs", "latest", "line", "src/fee.js:2"])
         .succeeds();
     assert!(line.contains("small orders pay"), "{line}");
+    // What it read is gone. Left in the project, Vitest and Jest found each
+    // test in it once more when they ran without Supercov.
+    let views = project.root.join(".supercov/workspaces/source");
+    assert!(!views.exists());
 
     // The same tool installed for the whole machine, and started without a
     // package manager, is found through PATH.
@@ -11663,6 +11956,27 @@ fn a_workspace_packages_own_tool_reads_source_as_it_was_written() {
             .read("packages/app/node_modules/.bin/oxlint")
             .starts_with("#!/bin/sh\nif grep"),
     );
+}
+
+/// A run in one package of a repository has the rest of that around its copy,
+/// and a tool that judges the package finds it there too: the configuration
+/// they share.
+#[cfg(unix)]
+#[test]
+fn a_tool_that_judges_a_package_of_a_repository_reads_it_as_it_was_written() {
+    let (repository, project) = Project::cart_below("judged-below", "packages/cart");
+    repository.write("lint.json", "{}");
+    project.write(
+        "package.json",
+        r#"{ "name": "cart", "type": "module", "scripts": { "test": "oxlint && node --test" } }"#,
+    );
+    project.write_script(
+        "node_modules/.bin/oxlint",
+        "#!/bin/sh\nif grep -rl supercov src; then exit 3; fi\ntest -f ../../lint.json || exit 4\ngrep -c '' src/cart.js > lint-report.txt\n",
+    );
+    project.supercov(&["--", "npm", "test"]).succeeds();
+    let lines = project.read("src/cart.js").lines().count();
+    assert_eq!(project.read("lint-report.txt"), format!("{lines}\n"));
 }
 
 #[cfg(windows)]
@@ -13239,6 +13553,67 @@ fn a_go_run_names_the_tests_it_could_not_claim_and_the_files_it_could_not_read()
             "coverage not attributable to this test; it ran alongside others",
         ],
     );
+}
+
+/// Go and Java: each outcome of a compound condition is counted and named
+/// once, and a condition written over two lines says which values would show
+/// each part of it, as one on a single line does.
+#[test]
+fn a_compound_condition_s_outcomes_are_counted_and_named_once() {
+    // `if` on `a` with either `b` or `c`, over two lines, and `if` on `a`
+    // alone: four outcomes. The test is `true` for both, so each has never
+    // been false.
+    let check = |project: &Project, command: &[&str], file: &str| {
+        project.git(&["init", "-q"]);
+        project.commit("fixture");
+        project.supercov(&[&["--"], command].concat()).succeeds();
+        let summary = project.supercov(&["runs", "latest"]).succeeds();
+        assert!(summary.contains("Branches   50.00% (2/4)"), "{summary}");
+        let shown = project
+            .supercov(&["runs", "latest", "file", file])
+            .succeeds();
+        contains_all(
+            &shown,
+            &[
+                "Branch outcomes not taken       2",
+                "`a` was never false; needs `a` false, decision false",
+                "`b` was never false; needs `a` true, `b` false, `c` false, decision false",
+            ],
+        );
+        assert_eq!(shown.matches("decision never false").count(), 2, "{shown}");
+    };
+
+    if let Some(go) = go() {
+        let project = Project::empty("go-outcomes");
+        project.write("go.mod", "module example.com/w\n\ngo 1.22\n");
+        project.write(
+            "w.go",
+            "package w\n\nfunc Open(a, b, c bool) int {\n\tn := 0\n\tif a &&\n\t\t(b || c) {\n\t\tn++\n\t}\n\tif a {\n\t\tn++\n\t}\n\treturn n\n}\n",
+        );
+        project.write(
+            "w_test.go",
+            "package w\n\nimport \"testing\"\n\nfunc TestOpen(t *testing.T) {\n\tif got := Open(true, true, false); got != 2 {\n\t\tt.Fatal(got)\n\t}\n}\n",
+        );
+        check(&project, &[go, "test", "./..."], "w.go");
+    }
+
+    let maven = std::process::Command::new("mvn")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if maven {
+        let project = Project::empty("java-outcomes");
+        small_maven_project(&project);
+        project.write(
+            "src/main/java/w/W.java",
+            "package w;\n\npublic class W {\n    public static int open(boolean a, boolean b, boolean c) {\n        int n = 0;\n        if (a\n                && (b || c)) {\n            n++;\n        }\n        if (a) {\n            n++;\n        }\n        return n;\n    }\n}\n",
+        );
+        project.write(
+            "src/test/java/w/WTest.java",
+            "package w;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass WTest {\n    @Test\n    void open() {\n        assertEquals(2, W.open(true, true, false));\n    }\n}\n",
+        );
+        check(&project, &["mvn", "-q", "test"], "src/main/java/w/W.java");
+    }
 }
 
 #[test]
@@ -19096,7 +19471,7 @@ fn tests_without_evidence_are_explained_by_what_they_load() {
 fn line_queries_and_commands_at_their_edges() {
     // A command that only mentions another language's runner, and runs node.
     let project = Project::cart("command-edges");
-    let ran = project.supercov(&["--", "sh", "-c", "echo phpunit && node --test"]);
+    let ran = project.supercov(&["--", "sh", "-c", "echo swift test && node --test"]);
     assert_eq!(ran.code(), 0, "{}", ran.stderr());
     // Several lines from past their end: none, and none failed.
     let lines = project
@@ -19629,7 +20004,7 @@ fn a_tools_change_to_a_file_edited_while_the_command_ran_is_kept_back() {
     let project = Project::empty("kept-back");
     project.write(
         "package.json",
-        r#"{ "name": "kept-back", "scripts": { "test": "oxlint --fix src && node edit.cjs && node --test test/fee.test.js" } }"#,
+        r#"{ "name": "kept-back", "scripts": { "test": "oxlint --fix src && oxlint --fix src && node edit.cjs && node --test test/fee.test.js" } }"#,
     );
     project.write(".gitignore", "node_modules\n.supercov\n");
     project.write(
@@ -19695,11 +20070,11 @@ fn a_tools_change_to_a_file_edited_while_the_command_ran_is_kept_back() {
             "the source changes the command's tools made could not be applied",
         ),
         (
-            "fs.read_dir entry#source-tools.refresh-directory.sorted-entries-1",
+            "fs.read_dir entry#source-view.mirror.of",
             "reads the instrumented files",
         ),
         (
-            "fs.read_dir entry#source-tools.refresh-directory.sorted-entries-2",
+            "fs.read_dir entry#source-view.mirror.beyond",
             "reads the instrumented files",
         ),
         (
@@ -37482,7 +37857,7 @@ fn mutants_test_names_each_mistake_in_its_options_before_it_reads_a_run() {
     let overview = project.supercov(&["--help"]).succeeds();
     assert!(
         overview.contains(
-            "Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python; Go and Ruby in preview)"
+            "Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python, PHP; Go and Ruby in preview)"
         ),
         "{overview}"
     );

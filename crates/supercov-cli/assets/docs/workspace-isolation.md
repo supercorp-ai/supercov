@@ -32,11 +32,21 @@ and evidence work.
 Some tools a test command runs read or measure the code instead of running it,
 and the instrumented copy is not what you wrote:
 
-- Linters, formatters and `tsc --noEmit` (ESLint, Prettier, standard, xo and
-  the like) read each file as you wrote it, and don't see `.supercov`.
-- The type check `next build` runs reads each file as you wrote it too, while
-  the build itself compiles the instrumented copy. So does ts-jest, which
-  fails a suite for a type error in your files as it does without Supercov.
+- Linters and formatters (ESLint, Prettier, standard, xo and the like),
+  type-coverage and dependency-cruiser read each file as you wrote it, and
+  don't see `.supercov`.
+- Types are checked in each file as you wrote it too, by `tsc` in a build or
+  with `--noEmit`, by the check `next build` runs, and by ts-node and ts-jest
+  as they compile: a type error in your files stops the command as it does
+  without Supercov. The code they write or run is compiled from the
+  instrumented copy. The notes `tsc` takes on a build (`.tsbuildinfo`) stay in
+  that copy with what it built. Those on a check are kept in `.supercov` for the
+  next run. Your project's own are left alone.
+  TypeScript 7's `tsc` is a native program: it runs in a view of the copy that
+  holds every file in its original text, and what it builds is compiled once
+  more, unchecked, from the instrumented copy. In a container it has the
+  instrumented copy alone, and an error in a file Supercov measures goes
+  unreported.
 - Biome, oxlint, dprint, cspell and knip run on your source as you wrote it:
   the copy's `node_modules/.bin` starts each of them in a view of the copy
   that holds every file in its original text. A file the tool writes there
