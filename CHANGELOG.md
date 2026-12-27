@@ -45,6 +45,7 @@
 - **TypeScript: a type error in your code stops the command as it does without Supercov**, with ts-node, `tsc`, `vue-tsc` and TypeScript 7. A build with `checkJs` no longer fails on errors your files do not have.
 - Biome, oxlint, dprint, cspell, knip, type-coverage and dependency-cruiser read your source as you wrote it, in a monorepo's packages too, and leave no copy behind that Vitest or Jest would run.
 - A source file that your command generates before it checks it (`node gen.mjs && biome check`) is read as it is by then.
+- **Rust: a module for another system (`#[cfg(windows)] mod registry;`) is left out of the numbers**, as a function for one already was, and `supercov runs latest check` can judge a project that has one.
 - Rust: a run no longer fails where rustup still has part of the toolchain to install, nor on a `match` with an arm for another system. On macOS and Windows a file you edit during a build is always compiled again.
 - JavaScript, Python and PHP: a test title that is not valid text no longer makes the run unreadable.
 - Go, Java and Kotlin: a skipped test is no longer listed as one that left no evidence.

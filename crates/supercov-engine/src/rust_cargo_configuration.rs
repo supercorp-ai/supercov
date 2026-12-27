@@ -645,7 +645,9 @@ struct KeptAnswers {
 /// The compiler's own words for a target it knows by name: `rustc`, with no
 /// wrapper, which could be asked to say something else.
 fn cfg_question(target: &str) -> Vec<OsString> {
-    ["rustc", "--print", "cfg", "--target", target]
+    // Cargo's own default is named so: with its extension on Windows.
+    let rustc = format!("rustc{}", std::env::consts::EXE_SUFFIX);
+    [rustc.as_str(), "--print", "cfg", "--target", target]
         .map(OsString::from)
         .to_vec()
 }

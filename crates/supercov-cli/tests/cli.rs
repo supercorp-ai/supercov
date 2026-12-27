@@ -14460,6 +14460,38 @@ fn a_module_added_since_the_last_run_is_measured() {
     }
 }
 
+/// Code for another system is no gap and nothing left unmeasured: a floor of
+/// everything is judged of what this one compiles.
+#[test]
+fn a_module_for_another_system_does_not_keep_a_floor_from_being_judged() {
+    let project = Project::empty("rust-other-system");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "#[cfg(target_os = \"none\")]\npub mod board;\npub fn one() -> u32 {\n    1\n}\n#[test]\nfn is_one() {\n    assert_eq!(one(), 1);\n}\n",
+    );
+    project.write(
+        "src/board.rs",
+        "pub fn led(on: bool) -> u32 {\n    if on { 1 } else { 0 }\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("a board");
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    let files = project
+        .supercov(&["runs", "latest", "scope", "--files"])
+        .succeeds();
+    assert!(
+        files.contains("EXCLUDED  src/board.rs  not compiled by this build"),
+        "{files}"
+    );
+    project
+        .supercov(&["runs", "latest", "check", "--min-lines", "100"])
+        .succeeds();
+}
+
 /// A linked worktree inside the project (`git worktree add`, as an agent's
 /// `.claude/worktrees`) is another checkout, left out of the instrumented
 /// copy; a submodule is the project's and is copied.
