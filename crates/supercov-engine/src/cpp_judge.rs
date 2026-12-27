@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::cpp_build::environment;
 use crate::cpp_evidence::{Case, Program};
-use crate::cpp_limits::{Ended, Watch};
+use crate::cpp_limits::{Ended, Limits, Watch};
 use crate::cpp_project::State;
 use crate::cpp_strong::{Results, Work, verdict};
 use crate::cpp_yard::Yard;
@@ -321,7 +321,8 @@ thread_local! {
 
 impl Judge<'_> {
     /// Runs these tests in this way, the shortest once more if they take too
-    /// long: that may be from filling the memory a mutant asks for.
+    /// long: that may be from filling the memory a mutant asks for, or from a
+    /// machine that is busy with something else.
     fn execute(&self, at: usize, chosen: &Chosen, way: usize, on: On) -> Ran {
         let took = self.programs[at].took(chosen);
         let ran = self.once(at, chosen, way, on, false);
@@ -358,15 +359,17 @@ impl Judge<'_> {
                     .env("SUPERCOV_CPP_MUTANT", number.to_string())
                     .env(crate::strong_driver::ACTIVE_MUTANT, name);
             }
-            let mut processor = limit(runnable.took(chosen), way);
+            let mut limits = Limits::of(limit(runnable.took(chosen), way), way == PRIVATE);
             if patient {
                 let mut set = command.get_envs();
                 if set.any(|(name, value)| name == TUNABLES && value == Some(FILLS.as_ref())) {
                     command.env_remove(TUNABLES);
                 }
-                processor *= 3;
+                limits.processor *= 3;
+                // Without a mutant it ends, whenever it does.
+                limits.wall *= if on.is_some() { 3 } else { 15 };
             }
-            let ended = self.watch.run(command, processor, way == PRIVATE);
+            let ended = self.watch.run(command, limits);
             // fault-site: cpp-judge.page
             let told = fs::read(&page).unwrap_or_default();
             yard.restore();

@@ -38,9 +38,24 @@ const MEMORY: u64 = 4 << 30;
 #[derive(Default)]
 pub(crate) struct Watch(Mutex<HashMap<u32, (Instant, Tree)>>);
 
-/// How long a run may take in all.
-fn wall(processor: Duration) -> Duration {
-    (processor * 2).max(Duration::from_secs(2))
+/// What a run may take.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) processor: Duration,
+    /// In all, waiting included.
+    pub(crate) wall: Duration,
+    /// Whether its memory has a limit too.
+    pub(crate) memory: bool,
+}
+
+impl Limits {
+    pub(crate) fn of(processor: Duration, memory: bool) -> Self {
+        Self {
+            processor,
+            wall: (processor * 2).max(Duration::from_secs(2)),
+            memory,
+        }
+    }
 }
 
 impl Watch {
@@ -71,9 +86,13 @@ impl Tree {
 
 #[cfg(unix)]
 impl Watch {
-    /// Runs `command`, which may take this much of a `processor`, with a limit
-    /// on its memory if it is `limited`.
-    pub(crate) fn run(&self, mut command: Command, processor: Duration, limited: bool) -> Ended {
+    /// Runs `command` within its limits.
+    pub(crate) fn run(&self, mut command: Command, limits: Limits) -> Ended {
+        let Limits {
+            processor,
+            wall,
+            memory: limited,
+        } = limits;
         use std::os::unix::process::{CommandExt, ExitStatusExt};
 
         let timer = libc::itimerval {
@@ -121,7 +140,7 @@ impl Watch {
         let leader = child.id().cast_signed();
         let registered = crate::child_signal_guard::register_group(&child);
         let running = || self.0.lock().expect("what runs");
-        running().insert(child.id(), (Instant::now() + wall(processor), Tree(leader)));
+        running().insert(child.id(), (Instant::now() + wall, Tree(leader)));
         // SAFETY: waits for this process without reaping it, so that its
         // number, and its group's, stay its own until what it left is ended.
         unsafe {
@@ -171,9 +190,13 @@ const OVER: [i32; 3] = [
 
 #[cfg(windows)]
 impl Watch {
-    /// Runs `command`, which may take this much of a `processor`, with a limit
-    /// on its memory if it is `limited`.
-    pub(crate) fn run(&self, mut command: Command, processor: Duration, limited: bool) -> Ended {
+    /// Runs `command` within its limits.
+    pub(crate) fn run(&self, mut command: Command, limits: Limits) -> Ended {
+        let Limits {
+            processor,
+            wall,
+            memory: limited,
+        } = limits;
         let memory = limited.then_some(MEMORY);
         let job = match crate::process_supervision::JobHandle::limited(processor, memory) {
             Ok(job) => std::sync::Arc::new(job),
@@ -189,7 +212,7 @@ impl Watch {
             return failed_or_passed(child.wait());
         }
         let running = || self.0.lock().expect("what runs");
-        let watched = (Instant::now() + wall(processor), Tree(job.clone()));
+        let watched = (Instant::now() + wall, Tree(job.clone()));
         running().insert(child.id(), watched);
         let status = child.wait();
         running().remove(&child.id());
