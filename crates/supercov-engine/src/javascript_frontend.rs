@@ -2602,7 +2602,7 @@ const RUNTIME_DECLARATIONS_HEAD: &str = concat!(
     "export declare function valueV2<T>(site: string, value: T): T;\n",
     "export declare function trackV2<T>(file: unknown, base: number, keys: string[], value: T): T;\n",
     "export declare function resumeV2<T>(file: unknown, value: T): T;\n",
-    "export declare function strongSlot(file: string): { a: number; h(): void };\n",
+    "export declare function strongSlot(file: string, made: object): { a: number; h(): void };\n",
 );
 
 #[cfg(test)]

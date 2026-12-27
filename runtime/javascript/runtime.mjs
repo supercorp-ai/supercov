@@ -4,13 +4,13 @@
 // and `Map` in turn, one of XState's has `Date.now` throw. It must not fail
 // where the application does not, and what it calls for itself is no call that
 // a test's spy counts.
-const { Array, BigInt, Boolean, Date, Error, Int32Array, Map, Math, Number, Object, Promise, Proxy, Set, String, Symbol, Uint32Array, Uint8Array, WeakMap, WeakSet } = globalThis;
+const { Array, BigInt, Boolean, Date, Error, Int32Array, Map, Math, Number, Object, Promise, Proxy, RegExp, Set, String, Symbol, Uint32Array, Uint8Array, WeakMap, WeakSet } = globalThis;
 // A copy of what these two hold, which a test can replace one by one.
 const [JSON, Reflect] = [globalThis.JSON, globalThis.Reflect].map((holder) => Object.defineProperties({}, Object.getOwnPropertyDescriptors(holder)));
 var capturedBuffer = typeof Buffer === "undefined" ? void 0 : Buffer;
 var stringify = JSON.stringify;
 // None of these asks what it is called on.
-const { now: timeNow } = Date, { floor, random: systemRandom, trunc } = Math, { isSafeInteger } = Number;
+const { now: timeNow } = Date, { floor, random: systemRandom, trunc } = Math, { isSafeInteger } = Number, { apply } = Reflect;
 
 // dist/transport.js
 var COVERAGE_SCOPE_HEADER = "x-supercov-scope";
@@ -155,7 +155,11 @@ var builtinSetAdd = Set.prototype.add;
 var builtinSetHas = Set.prototype.has;
 var builtinWeakMapGet = WeakMap.prototype.get;
 var builtinWeakMapSet = WeakMap.prototype.set;
+var builtinWeakSetAdd = WeakSet.prototype.add;
+var builtinWeakSetHas = WeakSet.prototype.has;
 var builtinStartsWith = String.prototype.startsWith;
+var builtinIncludes = String.prototype.includes;
+var builtinReplace = String.prototype.replace;
 const promiseOf = Promise.resolve.bind(Promise);
 const builtinQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : void 0;
 var runtimeGlobal = globalThis;
@@ -164,7 +168,7 @@ var runtimeGlobal = globalThis;
 // add (Mocha's --check-leaks) lists the global object's enumerable keys, so
 // each is made here, before any test, and never enumerable. One that is there
 // keeps its value.
-const { defineProperty } = Object;
+const { defineProperty, getPrototypeOf } = Object;
 const unlisted = { writable: true, configurable: true, enumerable: false };
 for (const name of [
   "__SUPERCOV_ACTIVATE_PROBE_CONTEXT__",
@@ -3125,8 +3129,103 @@ function moduleDecisionName(module, decision) {
 function moduleVectors(module, decision) {
   return module.wideVectors[decision] || (module.wideVectors[decision] = mapIn(state.vectors, `${moduleDecisionName(module, decision)}\0${module.widths[decision]}`));
 }
+// A function's text is code for somewhere else: a worker or a page made of
+// it, another process. No probe has its name there, and Vite's workers and
+// tests of the AI SDK's failed on "__scH10 is not defined". A measured
+// function tells its text without them. A probe that is a statement of its
+// own is left out; any other name of Supercov's becomes what gives back what
+// the helper does. Each begins as the name did, with a word: after a line
+// without its semicolon a parenthesis would call what that line ends with.
+// Two functions of the same text tell the same text. What runs from it is
+// not measured.
+function rewritesOfTexts() {
+  const all = (pattern) => new RegExp(pattern, "g");
+  const end = "\\d*(?:_[0-9a-f]{8})?(?![\\w$])";
+  const file = `__scF${end}`;
+  const giving = (parameters, value) => `Object((${parameters})=>${value})`;
+  const nothing = giving("", "0"), second = giving("f,v", "v"), third = giving("f,i,v", "v"), fourth = giving("f,i,k,v", "v");
+  const naming = giving("f,i,v,n", "n&&!v.name?Object.defineProperty(v,'name',{value:n,configurable:true}):v");
+  const helpers = {
+    __proto__: null,
+    // No property of theirs is there: no mutant is on, no probe is new.
+    C: "Reflect", S: "Reflect", Strong: "Reflect", F: "0",
+    H: nothing, K: nothing, E: nothing, DE: nothing, CH: nothing, SelectNextV: nothing, McdcBegin: nothing,
+    ParenthesizedAssignmentValue: giving("v", "v"), WithRequestPhase: giving("v", "v"),
+    McdcEnd: second, SelectPathV: second, ValueV: second, ResumeV: second, MethodV: second,
+    McdcCondition: third, AssignV: third, McdcEndV: fourth, TrackV: fourth,
+    DS: naming, SelectNamedRightV: naming,
+    CompareV: giving("f,l,r,o", "o===4?l:o===0?l<r:o===1?l<=r:o===2?l>r:l>=r"),
+    ArithV: giving("f,l,r,o", `(${probeArithmetic})(l,r,o)`)
+  };
+  const helper = (name, short, long) => helpers[short || long] || name;
+  const thirds = (_, short, long) => `${helpers[short || long] || third}(0,0`;
+  const text = "'[^'\\\\]*'|\"[^\"\\\\]*\"";
+  return [
+    // hit(1);  last === now || hit(1);  frame && end(0, 1);
+    [all(`([;{}]|\\*/|//[^\\n]*\\n)(\\s*)(?:(?:(?:1|_scF${end})\\s*&&\\s*|__scS${end}\\[\\d+\\]\\s*===\\s*__scC${end}\\.e\\s*\\|\\|\\s*)?__sc(?:H|K|E|DE|SE)${end}\\([^()]*\\);(\\s*))+`),
+      (found, before, space, after, at, whole) => before + (whole[at + found.length] === "}" ? after : space)],
+    // if (!entered) hit("case:0"); entered = true; hit(1);
+    [all(`if\\s*\\(!(_scSw${end})\\)\\s*__scCH${end}\\([^()]*\\);\\s*\\1\\s*=\\s*true;\\s*(?:__scH${end}\\(\\d+\\);\\s*)*`), ""],
+    // ((void end(0, 1)), value)
+    [all(`\\(\\(?void __scE${end}\\([^()]*\\)\\)?,\\s*`), "("],
+    [all(`__(?:sc(?:H|K|E|DE|CH)|supercov(?:SelectNextV|McdcBegin))${end}\\([^()]*\\)`), "0"],
+    // A value without parentheses of its own stands alone.
+    [all(`__(?:scOS|supercovSelect(?:Short|Right)V)${end}\\(\\s*${file},\\s*\\d+,\\s*((?!yield\\b)[\\w$.]+|${text})(?:,\\s*\\d+)*\\s*\\)`), "$1"],
+    [all(`__scDS${end}\\(\\s*${file},\\s*\\d+,\\s*((?:[^()[\\]{},;\`'"/]|${text})+?|\\{\\s*\\}|\\[\\s*\\])\\s*\\)`), "$1"],
+    [all(`${file}\\.none\\b`), "[]"],
+    [all(`__supercovStrong${end}\\.a\\s*===\\s*\\d+`), "Reflect.a===0"],
+    [all(`__(?:sc(OS|OCE|SE|RV|DS)|supercov(SelectShortV|SelectRightV|SelectNamedRightV|SelectAssignEndV))${end}\\(\\s*${file},\\s*\\d+`), thirds],
+    [all(`__supercov()(CompareV|ArithV|AssignV|MethodV|ValueV)${end}\\(\\s*(?:\`[^\`]*\`|${text})`), (name, short, long) => `${helpers[long]}(0`],
+    [all(`__(?:sc([A-Z]{1,3})|supercov([A-Z][A-Za-z]*))${end}`), helper]
+  ];
+}
+let textRewrites;
+function withoutProbes(text) {
+  if (textRewrites === void 0)
+    textRewrites = rewritesOfTexts();
+  for (let index = 0; index < textRewrites.length; index += 1)
+    text = builtinReplace.call(text, textRewrites[index][0], textRewrites[index][1]);
+  // Supercov's variables, some of a parameter's or a field's declared around
+  // the function: a property of an object that is everywhere stands for one.
+  let declared = ",", count = 0;
+  builtinReplace.call(text, /\b(?:let|var)\s([^;=(){}]*)/g, (_, names) => {
+    declared += `${builtinReplace.call(names, /\s/g, "")},`;
+  });
+  const names = { __proto__: null };
+  return builtinReplace.call(text, /\b_sc(?:Sel|AR|F|V|R|Try|Loop|Sw|Call)\d*(?:_[0-9a-f]{8})?(?![\w$])/g, (name) =>
+    names[name] || (names[name] = `${builtinIncludes.call(declared, `,${name},`) ? "" : "Reflect."}_sc${count++}`));
+}
+const toldTexts = /* @__PURE__ */ new WeakMap();
+const tellingRealms = /* @__PURE__ */ new WeakSet();
+// `made` is an object of the realm whose code is loading: this one, or that
+// of a Jest test, a page or an edge function in this process.
+function tellTexts(made) {
+  try {
+    const functions = getPrototypeOf(getPrototypeOf(made).constructor);
+    if (builtinWeakSetHas.call(tellingRealms, functions))
+      return;
+    builtinWeakSetAdd.call(tellingRealms, functions);
+    const native = functions.toString;
+    const { toString } = {
+      toString() {
+        const text = apply(native, this === toString ? native : this, []);
+        if (!builtinIncludes.call(text, "__s"))
+          return text;
+        let told = builtinWeakMapGet.call(toldTexts, this);
+        if (told === void 0) {
+          told = withoutProbes(text);
+          builtinWeakMapSet.call(toldTexts, this, told);
+        }
+        return told;
+      }
+    };
+    defineProperty(functions, "toString", { __proto__: null, value: toString, writable: true, enumerable: false, configurable: true });
+  } catch {
+  }
+}
 function registerProbeV2(definition) {
   var _a8, _b;
+  tellTexts(definition);
   const module = moduleOf(definition);
   // One for each evaluation, with what its code reads.
   const file = {
@@ -3607,8 +3706,8 @@ function wrapStructuredClone(reads) {
 }
 // Strong mutation (mutant schemata). A file instrumented in strong mode has
 // every listed mutant behind a switch and reads one record from here when
-// it loads, `strongSlot(file)`, with `file` its path from the project root
-// as mutants.json keys it. Each switch reads the record's `a`, the index of
+// it loads, `strongSlot(file, {})`, with `file` its path from the project root
+// as mutants.json keys it and an object of its realm (`tellTexts`). Each switch reads the record's `a`, the index of
 // the active mutant in the file's list (-1 for none), every time it is
 // evaluated, and the active mutant's branch calls `h()`, which counts its
 // evaluations and throws MutantTimeoutError past the limit, so a loop the
@@ -3812,7 +3911,8 @@ function noteEverywhereHit(strong) {
   } catch (e) {
   }
 }
-function strongSlot(file) {
+function strongSlot(file, made) {
+  tellTexts(made);
   const strong = strongState();
   let slot = strong.slots.get(file);
   if (slot === void 0) {

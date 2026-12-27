@@ -27338,6 +27338,7 @@ fn a_python_test_whose_process_ends_during_it_is_failed_and_credited() {
 /// A library can hand out promises that are frozen, as zod's `readonly()` does.
 /// Node adds properties to the promises it tells a hook of, and where a test
 /// waited for one of those the process ended.
+#[cfg(unix)]
 #[test]
 fn a_promise_that_nothing_can_be_added_to_is_waited_for() {
     let body = "{ const paid = fee(3); expect(Object.isFrozen(paid)).toBe(true); expect(await paid).toBe(0); expect(await fee(1)).toBe(5); }";
@@ -27377,6 +27378,121 @@ fn a_promise_that_nothing_can_be_added_to_is_waited_for() {
             &["C1 covered", "T -> T  tests=1", "F -> F  tests=1"],
         );
     }
+}
+
+/// A function's text is code for somewhere else: a worker or a page made of
+/// it, another process. A measured function tells it without the probes, which
+/// are not there: every form gives what it gives as it is, whichever compiler
+/// printed it.
+#[cfg(unix)]
+#[test]
+fn a_measured_functions_text_runs_where_it_is_sent() {
+    let functions = include_str!("function_texts/functions.js");
+    let project = linked_project(
+        "function-texts",
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            ("src/functions.js", functions),
+            ("src/typed.ts", functions),
+            ("test/check.mjs", include_str!("function_texts/check.mjs")),
+            (
+                "test/node.test.mjs",
+                r#"
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+import * as esbuild from 'esbuild';
+import { rolldown } from 'rolldown';
+import * as functions from '../src/functions.js';
+import { check } from './check.mjs';
+
+const as_it_was = async (functions, again) => {
+  const { compared, wrong } = await check(functions, again);
+  assert.deepEqual(wrong, []);
+  assert.ok(compared > 20_000, `${compared} calls`);
+};
+test('here', () => as_it_was(functions));
+test('in another realm', () => as_it_was(functions, (text) => vm.runInNewContext(`(${text})`)));
+
+const printed = async (name, code) => {
+  mkdirSync('out', { recursive: true });
+  writeFileSync(`out/${name}.mjs`, code);
+  const { Box, Deep, methods, counts, later, ...lowered } = await import(`../out/${name}.mjs`);
+  // esbuild gives an old target's classes and generators helpers of its own.
+  await as_it_was(name.startsWith('old') ? lowered : { ...lowered, Box, Deep, methods, counts, later });
+};
+for (const [name, options] of Object.entries({
+  'esbuild': {}, 'esbuild-short': { minifySyntax: true, minifyWhitespace: true }, 'old-esbuild': { target: 'es2017' },
+})) test(name, async () => {
+  const { outputFiles: [{ text }] } = await esbuild.build({ entryPoints: ['src/functions.js'], format: 'esm', logLevel: 'silent', write: false, ...options });
+  await printed(name, text);
+});
+test('rolldown', async () => {
+  const { output: [{ code }] } = await (await rolldown({ input: 'src/functions.js', logLevel: 'silent' })).generate({ format: 'esm' });
+  await printed('rolldown', code);
+});
+"#,
+            ),
+            (
+                "test/typed.test.ts",
+                "import { expect, test } from 'vitest';\nimport * as functions from '../src/typed';\nimport { check } from './check.mjs';\n\ntest('typed', async () => { expect((await check(functions)).wrong).toEqual([]); });\n",
+            ),
+        ],
+    );
+    for command in [
+        &["node", "--test", "test/node.test.mjs"][..],
+        &["npx", "vitest", "run", "test/typed.test.ts"],
+    ] {
+        passes_plainly(&project, command);
+        project.supercov(&[&["--"], command].concat()).succeeds();
+    }
+}
+
+/// The same in the realm Jest makes for a test file, and in a mutation pass,
+/// which measures nothing: the text is the author's code whichever mutant is
+/// on, so each that changes what the function gives is told from it.
+#[cfg(unix)]
+#[test]
+fn a_functions_text_is_the_authors_in_jest_and_while_a_mutant_is_on() {
+    let elsewhere = "const { half } = require('../src/half.cjs');\nconst elsewhere = (f, ...given) => JSON.parse(require('node:child_process').execFileSync(process.execPath, ['--eval', `${f}\\nconsole.log(JSON.stringify(${f.name}(...${JSON.stringify(given)})))`], { encoding: 'utf8' }));\nconst given = [[4], [1], [0, 3], [9, 3]];\n";
+    let project = linked_project(
+        "function-text-elsewhere",
+        &[
+            ("package.json", r#"{"type":"commonjs"}"#),
+            (
+                "src/half.cjs",
+                "exports.half = function half(count, by = 2) { return count > 1 ? count / by : count || by; };\n",
+            ),
+            (
+                "jest.config.cjs",
+                "module.exports = { testMatch: ['**/*.spec.cjs'], transform: {} };\n",
+            ),
+            (
+                "test/half.spec.cjs",
+                &format!(
+                    "{elsewhere}\ntest('half', () => {{ for (const some of given) expect(elsewhere(half, ...some)).toBe(half(...some)); }});\n"
+                ),
+            ),
+            (
+                "test/half.test.cjs",
+                &format!(
+                    "{elsewhere}const assert = require('node:assert/strict');\nconst test = require('node:test');\n\ntest('half', () => {{ for (const some of given) assert.equal(elsewhere(half, ...some), half(...some)); }});\n"
+                ),
+            ),
+        ],
+    );
+    passes_plainly(&project, &["npx", "jest"]);
+    project.supercov(&["--", "npx", "jest"]).succeeds();
+    project
+        .supercov(&["mutants", "--", "node", "--test", "test/half.test.cjs"])
+        .succeeds();
+    let statuses = strong_statuses(&project);
+    assert_eq!(statuses.len(), 9, "{statuses:#?}");
+    assert!(
+        statuses.values().all(|status| status == "killed"),
+        "{statuses:#?}"
+    );
 }
 
 /// Half of a surrogate pair is no character, and a test's title can hold it
