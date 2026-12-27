@@ -12424,13 +12424,14 @@ fn a_package_that_its_tests_load_through_others_is_the_same_one_everywhere() {
             }
         }
     }
-    // What fails in the helper fails, and names the file its author has.
+    // What fails in the helper fails, and names the file its author has. The
+    // reporter is named: what a Node before 23 prints to no terminal is TAP.
     project.edit(
         "src/money.js",
         "this.cents = cents",
         "this.cents = cents + 1",
     );
-    let failed = project.supercov(&["--", "npm", "test"]);
+    let failed = project.supercov(&["--", "node", "--test", "--test-reporter=spec"]);
     assert_eq!(failed.code(), 1, "{}", failed.stdout());
     let said = failed.stdout();
     let frame = repository.root.join("packages/helper/index.js:5");
@@ -12767,7 +12768,7 @@ fn a_failure_beside_the_project_reads_as_it_does_without_supercov() {
     for command in [
         "npx mocha mocha.js",
         "npx ava ava.js",
-        "node --test node.js",
+        "node --test --test-reporter=spec node.js",
     ] {
         let words = command.split(' ').collect::<Vec<_>>();
         let mut plain = std::process::Command::new(words[0]);
