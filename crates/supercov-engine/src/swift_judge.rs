@@ -581,9 +581,10 @@ fn bundle_at(path: &Path) -> Option<Bundle> {
 /// has no others in it.
 #[cfg(not(target_os = "macos"))]
 fn for_xctest(program: &Path) -> Vec<OsString> {
-    match program.extension() {
-        Some(name) if name == "xctest" => Vec::new(),
-        _ => words(&["--testing-library", "xctest"]),
+    if program.extension() == Some(OsStr::new("xctest")) {
+        Vec::new()
+    } else {
+        words(&["--testing-library", "xctest"])
     }
 }
 
@@ -1174,9 +1175,11 @@ pub(crate) fn watched(
     };
     let _registered = register_group(&child);
     let (tell, told) = mpsc::channel();
+    let (at_end, end) = mpsc::channel::<()>();
     let heard = Arc::new(Mutex::new(Heard::default()));
     let hears = heard.clone();
     crate::threads::background(move || {
+        let _at_end = at_end;
         let mut read = BufReader::new(read);
         let mut line = Vec::new();
         while read
@@ -1228,7 +1231,7 @@ pub(crate) fn watched(
     }
     // What a process that is gone left in such a group is nowhere to be found,
     // and is not waited for.
-    while told.recv_timeout(LEFT).is_ok() {}
+    let _ = end.recv_timeout(LEFT);
     let heard = std::mem::take(&mut *heard.lock().expect("no thread panics"));
     let ended = match (heard.failure, late, status) {
         (Some((line, running)), ..) => Ended::Failed(line, running),
