@@ -671,9 +671,16 @@ fn a_package_that_cannot_be_readied_is_built_as_it_is() {
         assert_eq!(ran.code(), 1, "{fault}: {said}");
         said
     };
+    // A compiler that does not list what it answers to `#if` is asked by what
+    // the two source files have, and those reads may fail.
+    let lists = std::process::Command::new("swiftc")
+        .args(["-frontend", "-print-static-build-config"])
+        .output()
+        .unwrap();
+    let manifest = if lists.status.success() { 2 } else { 4 };
     for fault in [
         "fs.read#swift-build.bytes",
-        "fs.read#swift-build.bytes@2",
+        &format!("fs.read#swift-build.bytes@{manifest}"),
         "fs.read#swift-build.rewritten",
         "fs.create_dir_all#swift-build.write",
         "fs.create_dir_all#swift-build.write@2",
@@ -1331,10 +1338,10 @@ final class StockTests: XCTestCase {
     @Test func lastOfTwo() { #expect(last([1, 2]) == 2) }
     @Test func lastOfOne() { #expect(last([1]) == 1) }
     @Test func inBackground() async {
-        let counted = await withCheckedContinuation { (told: CheckedContinuation<Bool, Never>) in
+        let isCounted = await withCheckedContinuation { (told: CheckedContinuation<Bool, Never>) in
             DispatchQueue.global().async { told.resume(returning: counted(3)) }
         }
-        #expect(counted)
+        #expect(isCounted)
     }
 }
 "#;

@@ -523,12 +523,12 @@ fn environment_of_tests(toolchain: &Toolchain) -> Vec<(OsString, OsString)> {
     #[cfg(target_os = "macos")]
     {
         let platform = developer(toolchain).join("Platforms/MacOSX.platform/Developer");
-        for (name, place) in [
-            ("DYLD_FRAMEWORK_PATH", "Library/Frameworks"),
-            ("DYLD_LIBRARY_PATH", "usr/lib"),
-        ] {
-            environment.push((name.into(), platform.join(place).into()));
-        }
+        // Xcode 26 has a part of XCTest among the private ones.
+        let mut frameworks = platform.join("Library/Frameworks").into_os_string();
+        frameworks.push(":");
+        frameworks.push(platform.join("Library/PrivateFrameworks"));
+        environment.push(("DYLD_FRAMEWORK_PATH".into(), frameworks));
+        environment.push(("DYLD_LIBRARY_PATH".into(), platform.join("usr/lib").into()));
     }
     environment
 }
