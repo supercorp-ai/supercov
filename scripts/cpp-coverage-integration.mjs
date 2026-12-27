@@ -7,7 +7,8 @@
 //
 // Each suite tests the same things. What they leave out (GAPS below), and no
 // more, has to read as uncovered, and each line has to name the tests that
-// ran it. Then: tests that fail, are skipped, or end their process; tests
+// ran it. Each mutant has to live or die as the suite says (LIVE below).
+// Then: tests that fail, are skipped, or end their process; tests
 // that ctest starts one by one; a makefile; and a file whose probes the
 // compiler refuses.
 import assert from 'node:assert/strict';
@@ -38,16 +39,27 @@ const WORDS = {
 const PLAIN = ['inside', 'larger', 'negative', 'positive', 'total', 'word'];
 const SUITE = [...PLAIN, 'length'].sort();
 
+// The mutants no scenario can tell from the source: each changes what happens
+// at a limit that no test is at. Where a suite tests zero, some die.
+const LIVE = {
+  larger: 'include/words.hpp one < other -> one <= other',
+  positive: 'src/number.c number > 0 -> number >= 0',
+  negative: 'src/number.c number < 0 -> number <= 0',
+  low: 'src/number.c number >= low -> number > low',
+  high: 'src/number.c number <= high -> number < high',
+};
+const { larger, positive, negative, low, high } = LIVE;
+
 // `named` is how a framework names the test of a scenario, `more` the tests
 // a suite has besides them, and `zero` and `empty` whether those reach what
 // the scenarios do not.
 const FRAMEWORKS = [
-  { name: 'GoogleTest', option: 'googletest', runner: 'googletest', named: (name) => `Numbers.${name}`, more: ['NumbersDeathTest.ends'], zero: 'NumbersDeathTest.ends', skips: 1 },
-  { name: 'GoogleTest 1.8', option: 'googletest', settings: ['-DGOOGLETEST_VERSION=release-1.8.1', '-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'googletest', named: (name) => `Numbers.${name}`, more: ['NumbersDeathTest.ends'], zero: 'NumbersDeathTest.ends', skips: 0 },
-  { name: 'Catch2 3', option: 'catch2', runner: 'catch2', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', skips: 1 },
-  { name: 'Catch2 2', option: 'catch2-v2', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'catch2', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', skips: 0 },
-  { name: 'doctest', option: 'doctest', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'doctest', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', skips: 0 },
-  { name: 'Unity', option: 'unity', runner: 'unity', named: (name) => `test_${name}`, scenarios: ['inside', 'negative', 'positive', 'total'], more: [], skips: 1 },
+  { name: 'GoogleTest', option: 'googletest', runner: 'googletest', named: (name) => `Numbers.${name}`, more: ['NumbersDeathTest.ends'], zero: 'NumbersDeathTest.ends', live: [larger, positive, low, high], skips: 1 },
+  { name: 'GoogleTest 1.8', option: 'googletest', settings: ['-DGOOGLETEST_VERSION=release-1.8.1', '-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'googletest', named: (name) => `Numbers.${name}`, more: ['NumbersDeathTest.ends'], zero: 'NumbersDeathTest.ends', live: [larger, positive, low, high], skips: 0 },
+  { name: 'Catch2 3', option: 'catch2', runner: 'catch2', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', live: [larger, low, high], skips: 1 },
+  { name: 'Catch2 2', option: 'catch2-v2', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'catch2', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', live: [larger, low, high], skips: 0 },
+  { name: 'doctest', option: 'doctest', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'doctest', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', live: [larger, low, high], skips: 0 },
+  { name: 'Unity', option: 'unity', runner: 'unity', named: (name) => `test_${name}`, scenarios: ['inside', 'negative', 'positive', 'total'], more: [], live: [positive, low, high, negative], skips: 1 },
 ].filter(({ name }) => asked(name));
 
 function run(program, args, cwd) {
@@ -89,6 +101,24 @@ const gapsOf = (project, file) =>
     .filter(({ kind }) => kind !== 'line')
     .map((each) => `${each.line} ${each.kind} ${each.neededVector ?? each.missing ?? each.source}`);
 
+/** Mutation-tests with `command`: these mutants live and all others die. */
+function assertMutants(project, command, live) {
+  const result = supercov(project, ['mutants', '--', ...command]);
+  assert.equal(result.status, 0, `mutants ${command.join(' ')}\n${result.stdout}\n${result.stderr}`);
+  const { mutants } = query(project, ['mutants', '--limit', '0']);
+  const of = (wanted) =>
+    mutants
+      .filter(({ strong }) => wanted.includes(strong?.status))
+      .map(({ file, original, replacement }) => `${file} ${original} -> ${replacement}`)
+      .sort();
+  assert.deepEqual(of(['survived']), [...live].sort(), JSON.stringify(mutants, null, 1));
+  const died = of(['killed', 'timeout']).length;
+  const ran = mutants.filter(({ strong }) => strong?.status !== 'no-coverage');
+  assert.equal(died + live.length, ran.length, JSON.stringify(ran.filter(({ strong }) => !strong), null, 1));
+  assert.ok(died >= 10, JSON.stringify(mutants));
+  return result;
+}
+
 /** The fixture in a repository of its own, configured as somebody would. */
 function configured(name, settings) {
   const project = resolve(temporary, name.toLowerCase().replaceAll(' ', '-'));
@@ -124,7 +154,7 @@ function assertScenarios(project, { named = (name) => name, scenarios = SUITE, z
 
 try {
   for (const framework of FRAMEWORKS) {
-    const { name, option, settings = [], runner, named, scenarios = SUITE, more, zero, skips } = framework;
+    const { name, option, settings = [], runner, named, scenarios = SUITE, more, zero, live, skips } = framework;
     const project = configured(name, [`-DFRAMEWORK=${option}`, ...settings]);
     const ctest = ['ctest', '--test-dir', 'build', '--output-on-failure'];
     const told = measured(project, ctest);
@@ -133,6 +163,8 @@ try {
     assert.deepEqual(outcomes(project), { passed: count, failed: 0, skipped: 0 });
     assertScenarios(project, framework);
     assert.match(supercov(project, ['runs', 'latest', 'runners']).stdout, new RegExp(`^${runner}\\s+${count} test\\(s\\)`, 'u'));
+
+    if (!windows) assertMutants(project, ctest, live);
 
     // A test that failed ran what it ran and proves nothing by it; one that
     // was skipped ran nothing.
@@ -153,6 +185,7 @@ try {
       assert.deepEqual(outcomes(project), { passed: count, failed: 0, skipped: 0 });
       assertScenarios(project, framework);
       assert.ok(zero);
+      if (!windows) assertMutants(project, ctest, live);
       console.log(`[cpp-coverage] ${name}: the same with a process for each test`);
     }
   }
@@ -174,11 +207,19 @@ function withoutAFramework() {
   assert.doesNotMatch(`${again.stdout}${again.stderr}`, /Building C/u);
   assertScenarios(project, { scenarios: PLAIN });
 
+  if (!windows) {
+    assertMutants(project, ['ctest', '--test-dir', 'build'], Object.values(LIVE));
+    // The copy has the programs of a run without mutants by then: they are
+    // built once more.
+    measured(project, ['ctest', '--test-dir', 'build']);
+  }
+
   // What a makefile builds and runs, and none of CMake's.
   if (!windows) {
     measured(project, ['make', 'check']);
     assert.deepEqual(outcomes(project), { passed: 6, failed: 0, skipped: 0 });
     assertScenarios(project, { scenarios: PLAIN, named: (name) => `program ${name}` });
+    assertMutants(project, ['make', 'check'], Object.values(LIVE));
   }
   console.log('[cpp-coverage] a program with no framework: the same by ctest and by make');
 
