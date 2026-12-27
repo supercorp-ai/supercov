@@ -685,7 +685,7 @@ impl Trial<'_> {
     fn asked(&self, mutant: &Judged, by_suite: bool) -> Said {
         let mut unclear = false;
         for start in self.starts_of(&mutant.tests, by_suite) {
-            match self.one(&start, mutant.number) {
+            match self.twice_late(&start, mutant.number) {
                 Ended::Passed => {}
                 Ended::Short => unclear = true,
                 _ if !self.passes(&start) => unclear = true,
@@ -700,6 +700,15 @@ impl Trial<'_> {
             Said::Unclear
         } else {
             Said::Survived
+        }
+    }
+
+    /// How tests end with a mutant, late only where they are so twice: a
+    /// machine that is busy with something else can hold them up once.
+    pub(crate) fn twice_late(&self, start: &Start, mutant: u32) -> Ended {
+        match self.one(start, mutant) {
+            Ended::Late(_) => self.one(start, mutant),
+            ended => ended,
         }
     }
 

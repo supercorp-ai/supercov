@@ -17,14 +17,20 @@ namespace SupercovHooks
 
         static readonly Dictionary<string, int> numbers = new Dictionary<string, int>();
 
+        /// <summary>A test's name with its class before it, as most frameworks write it.</summary>
+        public static string Full(string type, string display)
+        {
+            return string.IsNullOrEmpty(type) || display.StartsWith(type + ".", StringComparison.Ordinal) ? display : type + "." + display;
+        }
+
         /// <summary>
-        /// A test's name with its class before it, as most frameworks write it. Tests whose names read the same (rows of data that
+        /// The same, where no other test has it. Tests whose names read the same (rows of data that
         /// print alike) are numbered in the order they first ran in. `id` tells which of them this is, where a framework tries a test
         /// again under the same one: null, and every test is another.
         /// </summary>
         public static string Name(string type, string display, string id)
         {
-            var name = string.IsNullOrEmpty(type) || display.StartsWith(type + ".", StringComparison.Ordinal) ? display : type + "." + display;
+            var name = Full(type, display);
             var key = id == null ? null : name + "\n" + id;
             int number;
             lock (numbers)
@@ -37,6 +43,14 @@ namespace SupercovHooks
                 }
             }
             return number == 1 ? name : name + " [" + number + "]";
+        }
+
+        /// <summary>Why a test failed, in one line: what was thrown, what it says and where it was.</summary>
+        public static string Why(string[] types, string[] messages, string[] traces)
+        {
+            var where = traces == null || traces.Length == 0 || traces[0] == null ? "" : traces[0].Trim().Split('\n')[0].Trim();
+            var why = string.Join(" ", types ?? new string[0]) + ": " + string.Join(" ", messages ?? new string[0]) + " " + where;
+            return why.Length > 600 ? why.Substring(0, 600) : why;
         }
 
         /// <summary>A category by itself, and any other trait with its name.</summary>

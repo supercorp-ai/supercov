@@ -24,7 +24,7 @@ namespace SupercovHooks
         }
     }
 
-    sealed class Executor : XunitTestFrameworkExecutor
+    sealed partial class Executor : XunitTestFrameworkExecutor
     {
         public Executor(AssemblyName name, ISourceInformationProvider source, IMessageSink sink) : base(name, source, sink) { }
 
@@ -34,7 +34,7 @@ namespace SupercovHooks
         }
     }
 
-    sealed class Runner : XunitTestAssemblyRunner
+    sealed partial class Runner : XunitTestAssemblyRunner
     {
         public Runner(ITestAssembly assembly, IEnumerable<IXunitTestCase> cases, IMessageSink diagnostics, IMessageSink sink, ITestFrameworkExecutionOptions options)
             : base(assembly, cases, diagnostics, sink, options) { }

@@ -184,8 +184,10 @@ node-tap, `bun:test` and Vitest Browser Mode; cargo-mutants for Rust, under
 `cargo test` and cargo-nextest; PIT for Java and Kotlin, under JUnit 5,
 JUnit 4, Kotest, Spock and TestNG with Maven, Gradle and Ant; mutmut for
 Python, under pytest and `python -m unittest`; Gremlins for Go, under `go
-test`; mutant for Ruby, under RSpec, Minitest, test-unit and Cucumber; and
-Infection for PHP, under PHPUnit, Pest and ParaTest. The run already knows which tests reach
+test`; mutant for Ruby, under RSpec, Minitest, test-unit and Cucumber;
+Infection for PHP, under PHPUnit, Pest and ParaTest; Stryker.NET for C#, under
+xUnit, NUnit and MSTest; and Muter for Swift, under XCTest and Swift Testing.
+The run already knows which tests reach
 each mutant and which never change its value, so a mutant no test reaches or
 infects is decided without running anything, and the rest run only against
 the tests that can kill them. A plain run costs nothing more. See
@@ -357,7 +359,7 @@ Supercov uses exact per-test attribution where an adapter is available. For othe
 | `go test` | Exact per test | Gremlins' mutants |
 | JUnit 5, JUnit 4, Kotest, Spock and TestNG | Exact per test | PIT's mutants |
 | PHPUnit, Pest and ParaTest | Exact per test | Infection's mutants |
-| xUnit, NUnit and MSTest | Exact per test, tests that run at the same time included | Not yet |
+| xUnit, NUnit and MSTest | Exact per test, tests that run at the same time included | Stryker.NET's mutants |
 | GoogleTest, Catch2, doctest and Unity | Exact per test | Mull's mutants |
 | `ctest`, or any C or C++ program that is a test | Exact per program | Mull's mutants |
 | XCTest and Swift Testing | Exact per test, tests that run at the same time included | Muter's mutants |
