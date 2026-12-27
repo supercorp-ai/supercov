@@ -1,1 +1,11 @@
 * text=auto eol=lf
+
+# Composer installs an archive of the whole repository. These are only for
+# work on Supercov itself.
+/benchmarks export-ignore
+/evals export-ignore
+/spikes export-ignore
+/tests export-ignore
+/crates/supercov-cli/tests export-ignore
+/crates/supercov-engine/tests export-ignore
+/supercov.jpg export-ignore
