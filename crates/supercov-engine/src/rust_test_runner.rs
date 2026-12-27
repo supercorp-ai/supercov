@@ -10,6 +10,7 @@
 
 use crate::fault_fs as fs;
 use crate::fault_process::Launch;
+use crate::hits::Hits;
 use crate::interned::{FastMap, FastSet};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -59,7 +60,7 @@ fn result_path(index: usize) -> String {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RustEventRuns<'a> {
-    hits: &'a [String],
+    hits: &'a Hits,
     comparisons: &'a [crate::coverage_report::ComparisonSnapshot],
     event_runs: RustEventData<'a>,
 }
@@ -128,7 +129,7 @@ fn rust_event_runs<'a>(
         .hits
         .iter()
         .enumerate()
-        .map(|(i, id)| (id.as_str(), i as i64))
+        .map(|(i, id)| (id, i as i64))
         .collect();
     let mut phases = FastMap::default();
     let mut previous = 0;
@@ -1682,12 +1683,13 @@ fn retain_measured(
     if !witnessed.is_empty() {
         let mut kept = 0;
         let mut numbers = Vec::new();
-        snapshot.hits.retain(|id| {
+        let mut keep = |id: &String| {
             let include = !dropped.contains(id);
             numbers.push(include.then_some(kept));
             kept += i64::from(include);
             include
-        });
+        };
+        snapshot.hits.edit(|hits| hits.retain(&mut keep));
         witnessed.retain_mut(|EventRef { reference, .. }| {
             if *reference < 0 {
                 return true;
@@ -1699,7 +1701,9 @@ fn retain_measured(
             false
         });
     } else {
-        snapshot.hits.retain(|id| !dropped.contains(id));
+        snapshot
+            .hits
+            .edit(|hits| hits.retain(|id| !dropped.contains(id)));
     }
     snapshot
         .events
@@ -1724,6 +1728,7 @@ fn expand_events(snapshot: &mut RuntimeSnapshot, phases: &[CoveragePhase], event
         .iter()
         .flat_map(|d| d.vectors.iter().map(|v| (&d.id, v)))
         .collect::<Vec<_>>();
+    let hits = snapshot.hits.iter().collect::<Vec<_>>();
     snapshot.events.extend(events.into_iter().map(
         |EventRef {
              phase: at,
@@ -1734,7 +1739,7 @@ fn expand_events(snapshot: &mut RuntimeSnapshot, phases: &[CoveragePhase], event
                 let (id, v) = vectors[(!reference) as usize];
                 (id.clone(), Some(v.clone()), "decision")
             } else {
-                (snapshot.hits[reference as usize].clone(), None, "hit")
+                (hits[reference as usize].to_owned(), None, "hit")
             };
             RuntimeEvent {
                 event_type: event_type.into(),
@@ -1889,7 +1894,7 @@ fn dense_regions(
         .collect();
     let mut snapshot = RuntimeSnapshot {
         decisions: decision_snapshots,
-        hits: distinct,
+        hits: distinct.into(),
         logicals: Vec::new(),
         comparisons: values
             .into_iter()
@@ -5505,7 +5510,7 @@ mod tests {
             environment: "server".into(),
         };
         let mut snapshot = RuntimeSnapshot {
-            hits: vec!["a:missed".into(), "b:missed".into()],
+            hits: vec!["a:missed".into(), "b:missed".into()].into(),
             events: vec![
                 event("hit", "a:missed"),
                 event("hit", "b:missed"),
@@ -5516,7 +5521,7 @@ mod tests {
         // Nothing settled away: nothing to look at.
         drop_settled_alternatives(&mut [], &mut Default::default(), &measured, &measured);
         drop_settled_alternatives(&mut [], &mut Default::default(), &measured, &settled);
-        snapshot.hits.insert(0, "0:missed".into());
+        snapshot.hits.edit(|hits| hits.insert(0, "0:missed".into()));
         let row = |sequence, reference| EventRef {
             phase: 0,
             sequence,

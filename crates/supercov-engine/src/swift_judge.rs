@@ -50,6 +50,11 @@ const TOGETHER: usize = 1000;
 /// How often a failure has to come back that has also come without a mutant.
 const TIMES: usize = 5;
 
+/// How many times the tests of a mutant are run with it and without it, where
+/// they fail now and then, and how many of those have to fail for it to count.
+const TRIED: usize = 10;
+const OFTEN: usize = TIMES - 2;
+
 /// How often a test process is looked at.
 const LOOK: Duration = Duration::from_millis(5);
 
@@ -644,11 +649,12 @@ impl Trial<'_> {
         for (mutant, line) in alone {
             let started = Instant::now();
             let mut said = self.tried(mutant);
-            // Where no test fails by itself, they are to each time they run.
-            if let Said::Killed { by, .. } = &said
-                && !self.again(mutant, *by)
-            {
-                said = self.not_each_time(mutant).unwrap_or(said);
+            let compares = match &said {
+                Said::Killed { by, .. } => !self.again(mutant, *by),
+                said => *said == Said::Survived && !line.is_empty(),
+            };
+            if compares {
+                said = self.compared(mutant, false);
             }
             if !line.is_empty() && !matches!(said, Said::Killed { .. }) {
                 self.noise
@@ -676,9 +682,7 @@ impl Trial<'_> {
             }
             doubts += 1;
             let started = Instant::now();
-            if let Some(said) = self.not_each_time(mutant) {
-                self.record(mutant, &said, started);
-            }
+            self.record(mutant, &self.compared(mutant, true), started);
         }
         doubts
     }
@@ -691,10 +695,29 @@ impl Trial<'_> {
         ended.any(|ended| matches!(ended, Ended::Late(_)))
     }
 
-    /// What is said of a mutant whose tests failed twice, once they do not.
-    fn not_each_time(&self, mutant: &Judged) -> Option<Said> {
-        let mut said = (2..TIMES).map(|_| self.tried(mutant));
-        said.find(|said| !matches!(said, Said::Killed { .. } | Said::Late(_)))
+    /// What is said of a mutant whose tests may have failed by chance. What
+    /// they do can hang on chance with it, as the order of a set does, and it
+    /// is what makes them fail then: so they are to fail several times with it
+    /// and never without it, unless they failed `each_time` and still do.
+    fn compared(&self, mutant: &Judged, each_time: bool) -> Said {
+        let (mut noticed, mut other) = (Vec::new(), Vec::new());
+        while noticed.len() < OFTEN && other.len() <= TRIED - OFTEN {
+            match self.tried(mutant) {
+                said @ (Said::Killed { .. } | Said::Late(_)) => noticed.push(said),
+                said => other.push(said),
+            }
+        }
+        let without = Judged {
+            id: mutant.id,
+            number: NONE,
+            tests: mutant.tests.clone(),
+            outside: mutant.outside,
+        };
+        let is_its_own = noticed.len() == OFTEN
+            && (each_time && other.is_empty()
+                || (0..TRIED).all(|_| self.tried(&without) == Said::Survived));
+        let said = if is_its_own { noticed } else { other };
+        said.into_iter().next_back().unwrap_or(Said::Survived)
     }
 
     pub(crate) fn record(&self, mutant: &Judged, said: &Said, started: Instant) {

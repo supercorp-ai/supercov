@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { columnarEvents, eventsOfColumns, expandSnapshot, mergeSnapshots } from "../../runtime/javascript/snapshots.mjs";
+import { modulesOf } from "../../scripts/speed/log-records.mjs";
 import { unpacked } from "../../scripts/speed/snapshot-events.mjs";
 import { tell } from "./fixtures/clock.mjs";
 import { inPage } from "./fixtures/snapshots.mjs";
@@ -188,7 +189,7 @@ test("a test's own snapshot is a log of numbers, which reads as its events, its 
     runtime.compareV2("site", 1, 2, 0);
     const { log, ...rest } = runtime.runtimeSnapshot();
     assert.deepEqual(rest, { comparisons: [{ id: "site", outcomes: ["lt"] }] });
-    assert.deepEqual(log.modules.map(([key]) => key), ["ref"]);
+    assert.deepEqual(modulesOf(log.modules).map(([key]) => key), ["ref"]);
     assert.deepEqual(log.contexts, [{ phaseId: "t-0:before" }, { phaseId: "t-0:after" }]);
     assert.deepEqual(log.marks.map(([, ...mark]) => mark), [[0, 1000], [0, 5], [1, 0], [1, 5]]);
     assert.deepEqual(log.probes.map(({ type, id }) => [type, id]), [["decision", "~dref.2"]]);
@@ -213,7 +214,7 @@ test("a test's own snapshot is a log of numbers, which reads as its events, its 
     assert.deepEqual(seen.events, [...events("t-0:before", 1000), ...events("t-0:after", 1005)]);
     // The next test's is its own.
     runtime.resetCoverage("next");
-    assert.deepEqual(runtime.runtimeSnapshot(), { log: { modules: [], probes: [], contexts: [], marks: [], ids: [] } });
+    assert.deepEqual(runtime.runtimeSnapshot(), { log: { modules: "", probes: [], contexts: [], marks: [], ids: "" } });
   } finally {
     tell();
     runtime.resetCoverage();

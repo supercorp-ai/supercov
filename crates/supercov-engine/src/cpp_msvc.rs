@@ -114,8 +114,9 @@ impl Asked {
                 continue;
             };
             let apart = WITH_A_VALUE.contains(&option);
-            let value = |name: &str| {
-                let joined = option.strip_prefix(name)?;
+            // What the two letters of an option are followed by.
+            let value = || {
+                let joined = &option[2..];
                 let joined = joined.strip_prefix(':').unwrap_or(joined);
                 let next = arguments.get(index + 1).filter(|_| apart);
                 Some(next.map_or(joined.to_owned(), |next| {
@@ -132,8 +133,8 @@ impl Asked {
                 _ if option.starts_with("Tc") || option.starts_with("Tp") => {
                     asked.sources.push(index + usize::from(apart));
                 }
-                _ if option.starts_with("Fo") => asked.objects = value("Fo"),
-                _ if option.starts_with("Fp") => header = value("Fp"),
+                _ if option.starts_with("Fo") => asked.objects = value(),
+                _ if option.starts_with("Fp") => header = value(),
                 _ if option.starts_with("Yc") => keeps_header = true,
                 _ => {}
             }
@@ -295,10 +296,9 @@ pub(crate) fn as_gcc(said: &str) -> String {
 }
 
 fn one_as_gcc(line: &str) -> Option<String> {
-    let (at, _) = line
+    let (at, (file, row, column)) = line
         .match_indices("): ")
-        .find(|(at, _)| place(&line[..*at]).is_some())?;
-    let (file, row, column) = place(&line[..at])?;
+        .find_map(|(at, _)| Some((at, place(&line[..at])?)))?;
     let said = &line[at + 3..];
     let kind = ["fatal error", "error", "warning", "note"]
         .into_iter()
@@ -440,7 +440,7 @@ mod tests {
             Asked::of(&given("/Fo: out a.cpp")).object("a.cpp"),
             Path::new("out.obj")
         );
-        for apart in ["/Tc odd", "/Tcodd"] {
+        for apart in ["/Tc odd", "/Tcodd", "/Tpodd"] {
             assert_eq!(Asked::of(&given(apart)).sources.len(), 1);
         }
         assert_eq!(
@@ -455,6 +455,19 @@ mod tests {
         );
         for other in ["/E a.c", "/scanDependencies- a.c", "a.obj /link b.c", "/?"] {
             assert!(!Asked::of(&given(other)).compiles, "{other}");
+        }
+        for (line, loses) in [
+            ("a.c b.c", true),
+            ("a.c x/a.c", false),
+            ("a.c /Foa.obj", false),
+            ("a.c /c", false),
+            ("a.c -c", false),
+            ("a.obj", false),
+            ("", false),
+        ] {
+            let arguments = given(line);
+            let asked = Asked::of(&arguments);
+            assert_eq!(asked.loses_its_objects(&arguments), loses, "{line}");
         }
     }
 
@@ -494,6 +507,7 @@ mod tests {
         assert_eq!(command_line("t"), ["t"]);
         let odd = [r"a\", "b c", r#"q"r\"s"#, ""].map(OsString::from);
         assert_eq!(given(&decoded(&response(&odd))), odd);
+        assert_eq!(decoded(&response(&[])), "");
         assert_eq!(decoded(b"\xef\xbb\xbfa"), "a");
         assert_eq!(decoded(b"a"), "a");
     }
@@ -504,6 +518,14 @@ mod tests {
         assert_eq!(
             as_gcc(said),
             "bad.cpp\nC:\\a (1)\\bad.cpp:1:16: error: C2065: 'nope': undeclared\nC:\\b.h:7:1: note: see reference to it requested here\nx.c:2:3: fatal error: C1003: too many\ny.c:4:5: error: use of it\nz(1): other\n"
+        );
+        for said in ["a): error", "a(x): error", "a(1,x): error"] {
+            assert_eq!(as_gcc(said), format!("{said}\n"));
+        }
+        assert_eq!(as_gcc(""), "");
+        assert_eq!(
+            as_gcc("a.h(7): note: the template instantiation context is"),
+            "a.h:7:1: note: the template instantiation context is requested here\n"
         );
         let told =
             "a.c\nNote: including file:  D:\\w\\a.h\nRemarque : inclusion du fichier : C:/x.h\n";
@@ -522,19 +544,24 @@ mod tests {
             ("?number@?$site@$0BAA@@__scv@@2HA", Some(256)),
             ("?number@?$site@$0BZ@@__scv@@2HA", None),
             ("?number@?$site@H@other@@2HA", None),
+            ("?number@?$site@$0", None),
+            ("?number@?$site@$0@__scv@@2HA", None),
+            ("?number@?$site@$0PPPPPPPPP@@__scv@@2HA", None),
             ("main", None),
         ] {
             assert_eq!(site(symbol.as_bytes()), expected, "{symbol}");
         }
+        assert_eq!(site(b"scv\xff"), None);
     }
 
     #[test]
     fn marks_are_read_from_what_the_linker_is_told() {
-        let text = b"   /DEFAULTLIB:\"MSVCRTD\" /FAILIFMISMATCH:\"_MSC_VER=1900\" /FAILIFMISMATCH:\"scv12=1\" /FAILIFMISMATCH:scv7=1\0/FAIL /failifmismatch:scvx";
+        let text = b"   /DEFAULTLIB:\"MSVCRTD\" /FAILIFMISMATCH:\"_MSC_VER=1900\" /FAILIFMISMATCH:\"scv12=1\" /FAILIFMISMATCH:scv7=1\0/FAIL /failifmismatch:scvx /x";
         let marks = marks(text);
         let numbers = marks.iter().map(|(number, _)| *number).collect::<Vec<_>>();
         assert_eq!(numbers, [12, 7]);
         assert_eq!(&text[marks[0].1.clone()], b"/FAILIFMISMATCH:\"scv12=1\"");
         assert_eq!(&text[marks[1].1.clone()], b"/FAILIFMISMATCH:scv7=1");
+        assert!(super::marks(b"").is_empty());
     }
 }

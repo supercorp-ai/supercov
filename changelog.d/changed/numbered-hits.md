@@ -1,0 +1,1 @@
+- Ruby: what a suite records is read while it runs, so less is left to do when the tests are done. i18n's run ends about 30 ms sooner, and Supercov takes a quarter less memory for it.

@@ -3283,7 +3283,7 @@ mod tests {
             runtime: if observed {
                 vec![RuntimeSnapshot {
                     decisions: vec![],
-                    hits: vec!["h".into()],
+                    hits: vec!["h".into()].into(),
                     events: vec![],
                     logicals: vec![],
                     ..Default::default()

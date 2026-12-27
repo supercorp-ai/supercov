@@ -108,11 +108,18 @@ such mutant behind a switch reading `Supercov.on(file, index)`
 - **Java** calls typed helpers wherever an operator is replaced
   (`Supercov.lt(f, k, a, b)`, `Supercov.add(f, k, a, b)`), so each operand
   is evaluated once and overload resolution keeps javac's numeric promotion.
-  A negated condition is `Supercov.n(f, k, c)`; a returned value
-  `Supercov.rZ(f, k, v)` and the like; a removed call `{ if (!on) call(); }`;
+  A negated condition is `Supercov.n(f, k, c)`, but an `instanceof` that
+  binds a name stays as written, since the compiler reads the name's scope
+  from it, and the value it tests is switched instead:
+  `Supercov.n(f, k, x, String.class) instanceof String s`. With the mutant on
+  an instance is not matched and another value fails the cast to the name, as
+  in PIT's negated bytecode. Null stays unmatched: the bytecode goes on with
+  the name null, which no pattern can bind, so a test that gives only null
+  cannot tell this mutant. A returned value is
+  `Supercov.rZI(f, k, v)` and the like; a removed call `{ if (!on) call(); }`;
   an increment or compound assignment both forms behind a conditional,
   through `Supercov.v(...)` where Java requires a statement expression (a
-  `for` update).
+  `for` update), and `Supercov.body(...)` in a lambda, which may be either.
 - **Kotlin** has no implicit widening for overloads to follow, so an
   operator's switch binds its operands with `let` and applies the operator
   itself: `(a).let { l -> (b).let { r -> if (on) l <= r else l < r } }`. A
@@ -120,7 +127,17 @@ such mutant behind a switch reading `Supercov.on(file, index)`
   says what the condition says, so the smart casts the condition made still
   compile (`if (x != null) x.length`); with the mutant on the branch runs
   without them and fails where it relies on them, as PIT's negated jump
-  does.
+  does. Kotlin before 2 takes less from a contract: an equality with a
+  constant (`x == "a"`, `x?.length == 2`) names what it leaves not null as
+  well, `supercovNegate(f, k, x, "", c)`.
+
+A returned value's helper is named for the type the source writes (`rZJ` for
+a `long`, `rZC` for a Kotlin `Char`), because a value may have its type from
+where it goes: `return 5` of a `Long`, `return Json.decode(text)` of a
+`List<Int>`. Given to an overloaded helper such a value has no type. Where no
+type is written the value has its own, and the overload of it is the helper.
+What never ends with a value (`fun fail(): Nothing`, `x ?: error("no x")`'s
+right side) has no return the compiler writes, and no mutant.
 
 **The copy's static checks.** A Maven build that checks every source
 file (Checkstyle, PMD, SpotBugs, Spotless, Apache RAT's license headers)
@@ -134,10 +151,19 @@ the test framework.
 **Unviable mutants.** A switch the compiler refuses (a `+` that was a
 string's after all, an operator a Kotlin type does not have) is reported by
 the build at a position inside its region. The pass maps the compiler's
-errors (Maven's and Gradle's javac, kotlinc's old and new formats) to the
+errors (javac's and kotlinc's, as Maven, Gradle and Ant print them) to the
 innermost switch there, drops those mutants as `unviable`, writes the files
-again and builds again. An error outside every switch stops the pass. A
-pass builds once where nothing is refused, twice where something is.
+again and builds again. A pass builds once where nothing is refused, twice
+where something is.
+
+**An error beside a switch.** A switch can also change what the code around
+it means to the compiler (`find(<switch>)` whose `find` it no longer knows),
+which is reported where no switch is. Where no switch was refused, the
+mutants of the innermost code around the error that holds one get the
+verdict `error`, with the place in the file as written and the compiler's
+message, and the pass builds again without them; a file with such an error
+in a third build loses all of its. Only errors in files with no switch left
+stop the pass.
 
 ## The driver
 
@@ -305,8 +331,7 @@ Kotlin probe is not placed around an expression that ends in one.
 ## Reach that is not where the code is
 
 A lambda's body runs when the lambda is called. An expression lambda (and a
-Kotlin lambda a function that is not `inline` keeps) has no statement point
-of its own, so the statement around it records only that the lambda was
+Kotlin lambda on one line) has no statement point of its own, so the statement around it records only that the lambda was
 made: `map.put(Character.class, s -> …)` runs once, as the class loads, and
 the tests that convert a character later run the body. A mutant in such a
 body is linked to no point: every test is its candidate, unless its value

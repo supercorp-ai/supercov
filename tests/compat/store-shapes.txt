@@ -649,11 +649,11 @@ type PointSite, read = {
 }
 
 type ProbeLog, read = closed {
-  modules: [(string, uint, uint, uint, uint)]
+  modules: TextOrList
   probes: [ServerProbe]
   contexts: [LogContext]
   marks: [(uint, uint, int)]
-  ids: [uint]
+  ids: TextOrList2
 }
 
 type ProbeTableIds, written and read = closed {
@@ -967,6 +967,10 @@ type TestTime, written and read = closed {
   name: string
   durationMs?: uint | null
 }
+
+type TextOrList, read = string | [(string, uint, uint, uint, uint)]
+
+type TextOrList2, read = string | [uint]
 
 type Unit, written and read = closed {
   path: string

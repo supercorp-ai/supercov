@@ -2827,10 +2827,10 @@ impl<'a> CoverageIndex<'a> {
         self.readable("summary")?;
         let descriptor = self.section(SECTION_VIEW_SUMMARIES);
         let mut found = None;
-        for index in 0..descriptor.count {
+        (0..descriptor.count).try_for_each(|index| {
             let record = self.index.record(SECTION_VIEW_SUMMARIES, index)?;
             if CoverageViewId::try_from(record[0])? != view {
-                continue;
+                return Ok(());
             }
             if record[3] != 0 || record[12..16].iter().any(|byte| *byte != 0) {
                 return Err(CoverageIndexError::InvalidRecord("summary reserved bytes"));
@@ -2890,7 +2890,8 @@ impl<'a> CoverageIndex<'a> {
             if found.replace(summary).is_some() {
                 return Err(CoverageIndexError::InvalidRecord("duplicate coverage view"));
             }
-        }
+            Ok(())
+        })?;
         found.ok_or(CoverageIndexError::InvalidRecord("missing coverage view"))
     }
 
@@ -5196,7 +5197,7 @@ mod tests {
                             outcome: false,
                         }],
                     }],
-                    hits: vec!["point".into()],
+                    hits: vec!["point".into()].into(),
                     events: Vec::new(),
                     logicals: Vec::new(),
                     ..Default::default()

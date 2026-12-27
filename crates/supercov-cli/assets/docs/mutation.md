@@ -1061,7 +1061,9 @@ start, that runs only the tests that reach it and ends at the first failure.
 
 A failure counts when the test that failed fails again by itself and the same
 tests pass without the mutant. A failure that also comes without a mutant now
-and then has to come back five times. Tests that only pass together with the
+and then has to come back five times. One that does not come back each time
+counts when it comes in three of ten tries and in none of ten without the
+mutant: what a mutant breaks can hang on the order of a `Set`. Tests that only pass together with the
 rest of their suite run with it, and tests that need everything run as your own
 command runs them. A mutant is late
 when its tests are twice and are not without it.
