@@ -188,6 +188,10 @@ fn name_the_copy(root: &Path, workspace: &Path) {
     let same = crate::workspace::canonicalize_simplified(Path::new(&shell));
     let from = [shell.as_str(), &from].map(|name| name.trim_end_matches('/').to_owned());
     let from = &from[usize::from(same.is_ok_and(|same| same != root))..];
+    let to = workspace.to_string_lossy();
+    let names = from.iter().filter(|name| !name.is_empty());
+    let names = names.flat_map(|name| spellings(name, &to));
+    let names = names.collect::<Vec<_>>();
     let committed = committed(root);
     let mut files = Vec::new();
     files_below(workspace, workspace, &mut files);
@@ -196,14 +200,14 @@ fn name_the_copy(root: &Path, workspace: &Path) {
         let path = workspace.join(file);
         // fault-site: cpp-run.name-the-copy
         let bytes = fs::read(&path).unwrap_or_default();
-        let mut from_it = from.iter().filter(|name| !name.is_empty());
-        if !from_it.any(|name| memchr::memmem::find(&bytes, name.as_bytes()).is_some()) {
+        let is_in = |name: &str| memchr::memmem::find(&bytes, name.as_bytes()).is_some();
+        if !names.iter().any(|(name, _)| is_in(name)) {
             return;
         }
         let Ok(text) = String::from_utf8(bytes) else {
             return;
         };
-        let named = named(&text, from, &workspace.to_string_lossy());
+        let named = named(&text, &names);
         if named != text && !named.contains('\0') {
             // A build is not to take it for one that was edited.
             let time = fs::metadata(&path).and_then(|metadata| metadata.modified());
@@ -213,17 +217,30 @@ fn name_the_copy(root: &Path, workspace: &Path) {
     });
 }
 
-/// `text` with the directory `to` for any of `from`, but where that is only
-/// how the name of another begins, or names the copy already.
-fn named(text: &str, from: &[String], to: &str) -> String {
+/// How what builds a project may write the directory `from`, each with how it
+/// writes `to`: on Windows make has `C:/a`, and a string in a file `C:\\a`.
+fn spellings(from: &str, to: &str) -> Vec<(String, String)> {
+    let mut all = vec![(from.to_owned(), to.to_owned())];
+    if from.contains('\\') {
+        all.extend(["/", r"\\"].map(|between| {
+            let to = to.replace('/', r"\");
+            (from.replace('\\', between), to.replace('\\', between))
+        }));
+    }
+    all
+}
+
+/// `text` with the second of each of `names` for the first, but where that is
+/// only how the name of another begins, or names the copy already.
+fn named(text: &str, names: &[(String, String)]) -> String {
     let mut named = String::new();
     let mut rest = text;
     let next = |rest: &str| {
-        let found = from.iter().filter(|name| !name.is_empty());
-        let found = found.filter_map(|name| Some((rest.find(name.as_str())?, name.len())));
-        found.min_by_key(|(at, length)| (*at, usize::MAX - length))
+        let found = names.iter();
+        let found = found.filter_map(|(name, to)| Some((rest.find(name)?, name.len(), to)));
+        found.min_by_key(|(at, length, _)| (*at, usize::MAX - length))
     };
-    while let Some((at, length)) = next(rest) {
+    while let Some((at, length, to)) = next(rest) {
         let (before, after) = (&rest[..at], &rest[at + length..]);
         let goes_on = |next: char| next.is_alphanumeric() || "-_.".contains(next);
         named.push_str(before);
@@ -821,23 +838,25 @@ mod tests {
 
     #[test]
     fn what_names_the_project_names_the_copy() {
-        let from = ["/tmp/p".to_owned(), "/private/tmp/p".to_owned()];
+        let names = ["/tmp/p", "/private/tmp/p"].map(|from| (from.to_owned(), "/c".to_owned()));
         let text = "a = /private/tmp/p\nb = /tmp/p/x:/tmp/p-2:/tmp/p.old /tmp/q /tmp/pq";
         let expected = "a = /c\nb = /c/x:/tmp/p-2:/tmp/p.old /tmp/q /tmp/pq";
-        assert_eq!(named(text, &from, "/c"), expected);
-        assert_eq!(named(text, &[String::new()], "/c"), text);
+        assert_eq!(named(text, &names), expected);
+        assert_eq!(named(text, &[]), text);
         let copy = "/tmp/p/.supercov/workspaces/workspace/p";
-        assert_eq!(named(copy, &from, copy), copy);
-        // As Windows and CMake write it, and as a string in a file does.
-        let from = [r"C:\p".to_owned()];
-        for copy in [
-            r"C:\p\.supercov/workspaces\workspace\p",
-            r"C:\p\.supercov\workspaces\workspace\p",
-            r"C:\p\\.supercov\\workspaces\\workspace\\p",
+        assert_eq!(named(copy, &names), copy);
+        assert_eq!(spellings("/tmp/p", copy).len(), 1);
+        // As Windows, make and a string in a file write it.
+        let names = spellings(r"C:\p", r"C:\p\.supercov/workspaces\c");
+        for (text, expected) in [
+            (r"C:\p\a", r"C:\p\.supercov/workspaces\c\a"),
+            ("C:/p/a", "C:/p/.supercov/workspaces/c/a"),
+            (r"C:\\p\\a", r"C:\\p\\.supercov\\workspaces\\c\\a"),
+            (r"C:\pq C:/p-2", r"C:\pq C:/p-2"),
         ] {
-            assert_eq!(named(copy, &from, r"C:\c"), copy);
+            assert_eq!(named(text, &names), expected);
+            assert_eq!(named(expected, &names), expected);
         }
-        assert_eq!(named(r"C:\p\a", &from, r"C:\c"), r"C:\c\a");
     }
 
     #[test]

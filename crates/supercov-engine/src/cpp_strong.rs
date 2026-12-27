@@ -127,6 +127,14 @@ pub(crate) struct Results {
 }
 
 impl Results {
+    /// Those a pass writes to `file`, which is at `path`.
+    pub(crate) fn to(file: std::fs::File, path: &Path) -> Self {
+        Self {
+            file: Mutex::new(file),
+            stop: path.with_file_name(crate::strong_driver::STOPPED_AT),
+        }
+    }
+
     pub(crate) fn stopped(&self) -> bool {
         self.stop.exists()
     }
@@ -181,10 +189,7 @@ pub fn run_strong_cpp(pass: &StrongPass, diagnostics: &mut dyn Write) -> Result<
     let mut options = std::fs::OpenOptions::new();
     // fault-site: cpp-strong.open
     let file = fs::open_with(options.create(true).append(true), results).map_err(said(results))?;
-    let results = Results {
-        file: Mutex::new(file),
-        stop: results.with_file_name(crate::strong_driver::STOPPED_AT),
-    };
+    let results = Results::to(file, results);
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let now = format!("unix-ms-{}", now.map_or(0, |since| since.as_millis()));
@@ -283,10 +288,7 @@ mod tests {
     fn a_plan_s_mutants_are_run_where_the_build_has_them() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("results");
-        let results = Results {
-            file: Mutex::new(std::fs::File::create(&path).unwrap()),
-            stop: directory.path().join("stop"),
-        };
+        let results = Results::to(std::fs::File::create(&path).unwrap(), &path);
         let plan = json!({
             "tests": [{"id": "b"}, {"id": "a"}],
             "mutants": [
@@ -305,7 +307,7 @@ mod tests {
         let read = || std::fs::read_to_string(&path).unwrap();
         assert_eq!(read().matches("the build has no such mutant").count(), 3);
         // What a stop cut short says nothing.
-        std::fs::write(directory.path().join("stop"), "").unwrap();
+        std::fs::write(&results.stop, "").unwrap();
         let before = read();
         results.record("a.c:1:2", &verdict("survived", ""));
         assert_eq!(read(), before);

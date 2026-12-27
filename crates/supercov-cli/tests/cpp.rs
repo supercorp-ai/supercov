@@ -980,7 +980,7 @@ fn a_build_beside_the_sources_goes_on() {
         &[
             (
                 "Makefile",
-                "include config.mk\ncheck: t\n\t$(top)/t\nt: w.o w_test.o\n\t$(CC) -o $@ w.o w_test.o\n\tln -sf $@ t.link\n\
+                "include config.mk\ncheck: t\n\t$(top)/t\nt: w.o w_test.o\n\t$(CC) -o $@ w.o w_test.o\n\t-ln -sf $@ t.link\n\
                  w.o: src/w.c config.h\n\t$(CC) -c -o $@ src/w.c\n\
                  w_test.o: tests/w_test.c\n\t$(CC) -c -o $@ tests/w_test.c\n\
                  config.h: a.in\n\techo configured; touch $@\n\
