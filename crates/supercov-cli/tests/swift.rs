@@ -686,6 +686,9 @@ fn a_package_that_cannot_be_readied_is_built_as_it_is() {
         "fs.create_dir_all#swift-build.write@2",
         "fs.create_dir_all#swift-build.write@3",
         "fs.create_dir_all#swift-build.write@4",
+        // The manifest as it was, and with Supercov's part in it.
+        "fs.create_dir_all#swift-build.write@11",
+        "fs.create_dir_all#swift-build.write@12",
         // The toolchain, a question about the package, and the rewriter.
         "spawn#swift-tools.run@1",
         "spawn#swift-tools.run@3",
@@ -724,9 +727,14 @@ fn a_swift_run_refuses_what_it_cannot_use() {
         return;
     }
     let project = project("swift-refuses", &[]);
+    let outside = Project::empty("swift-elsewhere");
+    let outside = format!("Sources,{}", outside.root.display());
+    std::os::unix::fs::symlink("Sources", project.root.join("linked")).unwrap();
     let cases = [
         ("SUPERCOV_SOURCE_ROOTS", "missing", "missing"),
         ("SUPERCOV_SOURCE_ROOTS", "../elsewhere", "elsewhere"),
+        ("SUPERCOV_SOURCE_ROOTS", &outside, "outside the project"),
+        ("SUPERCOV_SOURCE_ROOTS", "linked", "linked"),
         (
             "SUPERCOV_COMMAND_TIMEOUT_MS",
             "soon",
@@ -1012,6 +1020,9 @@ public func fresh() -> Bool {
 public func even(_ n: Int) -> Bool {
     n % 2 == 0
 }
+public func rare() -> Bool {
+    true
+}
 "#,
             ),
             (
@@ -1025,6 +1036,10 @@ final class StockTests: XCTestCase {
     func testAFirst() { Self.isReady = true }
     func testBReady() { XCTAssertTrue(Self.isReady && ready()) }
     func testLast() { XCTAssertEqual(last([1, 2]), 2) }
+    func testLastOfOne() { XCTAssertEqual(last([1]), 1) }
+    func testRare() {
+        if ProcessInfo.processInfo.environment["PASS"] == "" { XCTAssertTrue(rare()) }
+    }
     func testRounds() { XCTAssertEqual(rounds(3), 3) }
     func testInTime() {
         let told = expectation(description: "told")
@@ -1058,9 +1073,10 @@ final class CFreshTests: XCTestCase {
         ],
     );
     // What the first time decided the second leaves as it is.
-    let twice = ["mutants", "--", "sh", "-c", "swift test && swift test"];
+    let command = "export PASS=$SUPERCOV_SWIFT_PASS; swift test && swift test --filter StockTests";
+    let twice = ["mutants", "--", "sh", "-c", command];
     let said = project.supercov(&twice).succeeds();
-    contains_all(&said, &["mutation score 76.9%", "unviable      1"]);
+    contains_all(&said, &["mutation score 71.4%", "unviable      1"]);
     assert_eq!(
         fared(&project),
         [
@@ -1078,10 +1094,11 @@ final class CFreshTests: XCTestCase {
             "24 SwapBooleanLiteral: killed",
             "27 SwapBooleanLiteral: killed",
             "30 RelationalOperatorReplacement: killed",
+            "33 SwapBooleanLiteral: survived",
         ]
     );
     let summary = summary(&project);
-    contains_all(&summary, &["weak score — ", "mutation score 76.9%"]);
+    contains_all(&summary, &["weak score — ", "mutation score 71.4%"]);
     // One that a crash showed names the test that ran.
     let last = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
     let last = last.json()["data"]["mutants"].to_string();
@@ -1142,9 +1159,12 @@ final class ShopTests: XCTestCase {
     let said = pass("FAIL", "yes");
     contains_all(&said, &["the command (exit 3) did not get to its tests: "]);
     assert_eq!(fared(&project), errors);
+    let said = pass("SUPERCOV_COMMAND_TIMEOUT_MS", "soon");
+    contains_all(&said, &["SUPERCOV_COMMAND_TIMEOUT_MS"]);
     // One of the pass's own ends it without a verdict.
     for (fault, judges) in [
         ("fs.canonicalize#swift-strong.root", false),
+        ("store-ignore", false),
         ("fs.read_dir#swift-project.walk.read-dir", false),
         ("fs.read_dir#workspace.recover-cached-workspace", false),
         ("spawn", false),
@@ -1163,6 +1183,11 @@ final class ShopTests: XCTestCase {
         let fared = fared(&project).concat();
         assert!(!fared.contains("killed"), "{fault}: {fared}");
     }
+
+    // Supercov's part is there from the run before, unless it was cleared.
+    std::fs::remove_dir_all(project.root.join(".supercov/cache/swift")).unwrap();
+    let said = pass("SUPERCOV_TEST_FAULT", "fs.write#swift-tools.home");
+    assert!(fired_at(&said, "swift-tools.home"), "{said}");
 
     // Now it runs as the command, and then for the one that lives it fails,
     // passes without the mutant, passes again, fails once more with nothing
@@ -1197,7 +1222,7 @@ fn a_swift_mutant_is_not_judged_by_chance() {
             ("Package.swift", manifest),
             (
                 "Sources/Shop/Price.swift",
-                "public func first(_ n: Int) -> Bool {\n    n == 1\n}\n\npublic func five(_ n: Int) -> Bool {\n    n == 5\n}\n\npublic func warm(_ n: Int) -> Bool {\n    n > 0\n}\n\npublic func half(_ n: Int) -> Bool {\n    n == 2\n}\n\npublic func ends(_ n: Int) -> Bool {\n    n == 7\n}\n",
+                "public func first(_ n: Int) -> Bool {\n    n == 1\n}\n\npublic func five(_ n: Int) -> Bool {\n    n == 5\n}\n\npublic func warm(_ n: Int) -> Bool {\n    n > 0\n}\n\npublic func half(_ n: Int) -> Bool {\n    n == 2\n}\n\npublic func ends(_ n: Int) -> Bool {\n    n == 7\n}\n\npublic func odd(_ n: Int) -> Bool {\n    n == 9\n}\n",
             ),
             ("Sources/checks/main.swift", ""),
             (
@@ -1223,6 +1248,10 @@ final class ShopTests: XCTestCase {
         let isHalf = half(2)
         let isSteady = ProcessInfo.processInfo.environment["STEADY"] != nil
         if try tried("half") % 4 > 1 || isSteady { XCTAssertTrue(isHalf) }
+    }
+    func testOdd() throws {
+        _ = odd(9)
+        XCTAssertFalse([2, 6, 7, 8, 9].contains(try tried("odd")))
     }
     func testIsWarm() throws {
         let tries = try tried("warm")
@@ -1267,8 +1296,13 @@ import Testing
         "10 RelationalOperatorReplacement: killed",
         "14 RelationalOperatorReplacement: killed",
         "18 RelationalOperatorReplacement: killed",
+        "22 RelationalOperatorReplacement: survived",
     ];
     assert_eq!(fared(&project), judged, "{said}");
+    // After the same two: it fails, passes without its mutant, passes by
+    // itself and once more, fails three times, and then without its mutant.
+    let odd = format!("{tries}odd");
+    assert_eq!(std::fs::read_to_string(&odd).unwrap().len(), 10);
     // After the same two: it fails, passes without its mutant, passes by
     // itself and once more, fails three of the next five, and passes the ten
     // times without its mutant.
@@ -1296,6 +1330,65 @@ import Testing
     let listed = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
     let mutants = listed.json()["data"]["mutants"].to_string();
     assert!(!mutants.contains("ShopTests/test"), "{mutants}");
+}
+
+/// Tests that are late without a mutant too, with nothing beside them, say
+/// nothing of it; those that are late with it alone do.
+#[test]
+fn a_swift_test_that_is_late_without_its_mutant_too_proves_nothing() {
+    if !swift_is_here() {
+        return;
+    }
+    let manifest = "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Shop\", targets: [.target(name: \"Shop\"), .testTarget(name: \"ShopTests\", dependencies: [\"Shop\"])])\n";
+    let project = project(
+        "swift-late",
+        &[
+            ("Package.swift", manifest),
+            (
+                "Sources/Shop/Price.swift",
+                "public func one(_ n: Int) -> Bool {\n    n == 1\n}\n\npublic func two(_ n: Int) -> Bool {\n    n == 2\n}\n",
+            ),
+            ("Sources/checks/main.swift", ""),
+            (
+                "Tests/ShopTests/ShopTests.swift",
+                r#"import XCTest
+import Shop
+
+final class ShopTests: XCTestCase {
+    func testBoth() throws {
+        XCTAssertTrue(one(1) || two(2))
+        XCTAssertTrue(two(2) || one(1))
+        guard let mutant = ProcessInfo.processInfo.environment["SUPERCOV_SWIFT_MUTANT"] else { return }
+        // Without a mutant it is late for the second, third and fifth time.
+        if mutant == "4294967295" {
+            let file = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRIES"]!)
+            let tries = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            try (tries + "x").write(to: file, atomically: true, encoding: .utf8)
+            if ![1, 2, 4].contains(tries.count) { return }
+        }
+        sleep(60)
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let tries = Project::empty("swift-lates");
+    let tries = tries.root.join("tries").display().to_string();
+    let environment = [("TRIES", &*tries), ("SUPERCOV_STRONG_WORKERS", "1")];
+    let ran = project.supercov_with(&["mutants", "--", "swift", "test"], &environment);
+    // The first is late alone, and not without its mutant; the second is
+    // late without it once more.
+    let fared = fared(&project);
+    assert_eq!(
+        fared,
+        [
+            "2 RelationalOperatorReplacement: timeout",
+            "6 RelationalOperatorReplacement: survived",
+        ],
+        "{}",
+        all(&ran)
+    );
 }
 
 /// Tests that say nothing of a mutant, each in its own way: `ROLE` is what a

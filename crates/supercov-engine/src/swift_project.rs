@@ -66,6 +66,15 @@ pub(crate) fn beside(file: &str) -> Option<&'static str> {
 
 const TEST: &str = "test file";
 
+/// What the names of files end in that say how a package or project is built.
+const CONFIGURATION: [&str; 5] = [
+    ".swift-version",
+    ".xctestplan",
+    ".pbxproj",
+    ".xcconfig",
+    ".xcscheme",
+];
+
 impl SwiftFiles {
     fn walk(&mut self, root: &Path, directory: &str) -> Result<(), String> {
         let at = root.join(directory);
@@ -105,12 +114,7 @@ impl SwiftFiles {
     fn add(&mut self, path: String, name: &str) {
         if is_manifest(name) || name == "Package.resolved" {
             self.dependency_files.push(path.into());
-        } else if name == ".swift-version"
-            || name.ends_with(".xctestplan")
-            || name.ends_with(".pbxproj")
-            || name.ends_with(".xcconfig")
-            || name.ends_with(".xcscheme")
-        {
+        } else if CONFIGURATION.iter().any(|end| name.ends_with(end)) {
             self.configuration_files.push(path.into());
         } else if name.ends_with(".swift") {
             match beside(&path) {

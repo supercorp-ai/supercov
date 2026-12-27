@@ -653,6 +653,10 @@ impl Trial<'_> {
         for (mutant, line) in alone {
             let started = Instant::now();
             let mut said = self.tried(mutant);
+            // Late with nothing beside it, and late without the mutant too.
+            if matches!(said, Said::Late(_)) && self.held_up(mutant) {
+                said = Said::Survived;
+            }
             let compares = match &said {
                 Said::Killed { by, .. } => !self.again(mutant, *by),
                 said => *said == Said::Survived && !line.is_empty(),
@@ -709,10 +713,13 @@ impl Trial<'_> {
     /// and never without it, unless they failed `each_time` and still do.
     fn compared(&self, mutant: &Judged, each_time: bool) -> Said {
         let (mut noticed, mut other) = (Vec::new(), Vec::new());
-        while noticed.len() < OFTEN && other.len() <= TRIED - OFTEN {
+        loop {
             match self.tried(mutant) {
                 said @ (Said::Killed { .. } | Said::Late(_)) => noticed.push(said),
                 said => other.push(said),
+            }
+            if noticed.len() == OFTEN || other.len() > TRIED - OFTEN {
+                break;
             }
         }
         let without = Judged {
@@ -722,7 +729,7 @@ impl Trial<'_> {
             outside: mutant.outside,
         };
         let is_its_own = noticed.len() == OFTEN
-            && (each_time && other.is_empty()
+            && (other.len() < usize::from(each_time)
                 || (0..TRIED).all(|_| self.tried(&without) == Said::Survived));
         let said = if is_its_own { noticed } else { other };
         said.into_iter().next_back().unwrap_or(Said::Survived)
