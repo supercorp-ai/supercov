@@ -294,11 +294,15 @@ fn tested(label: &str, framework: &str) -> Project {
             ),
             (
                 "tests/Checks/Checks.csproj",
-                "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>FRAMEWORK</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.12.0\" />\n    <PackageReference Include=\"NUnit\" Version=\"4.3.2\" />\n    <PackageReference Include=\"NUnit3TestAdapter\" Version=\"4.6.0\" />\n    <ProjectReference Include=\"../../src/Shop/Shop.csproj\" />\n  </ItemGroup>\n</Project>\n",
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>FRAMEWORK</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.12.0\" />\n    <PackageReference Include=\"NUnit\" Version=\"4.3.2\" />\n    <PackageReference Include=\"NUnit3TestAdapter\" Version=\"4.6.0\" />\n    <ProjectReference Include=\"../../src/Shop/Shop.csproj\" />\n    <Compile Include=\"../../src/Shop/Tax.cs\" Link=\"Tax.cs\" />\n  </ItemGroup>\n</Project>\n",
+            ),
+            (
+                "src/Shop/Tax.cs",
+                "namespace Shop;\n\ninternal static class Tax\n{\n    public static int Of(int n) => n / 5;\n}\n",
             ),
             (
                 "tests/Checks/Program.cs",
-                "using System.Threading;\nusing NUnit.Framework;\nusing Shop;\n\nnamespace Checks;\n\npublic class PriceTests\n{\n    [Test] public void Doubles() => Assert.That(Price.Double(4), Is.EqualTo(8));\n    [TestCase(1)]\n    [TestCase(2)]\n    public void Notices(int n) => Assert.That(Price.Unnoticed(n), Is.GreaterThan(-9));\n    [Test] public void Sums() => Assert.That(Price.Sum(4), Is.EqualTo(6));\n    [Test]\n    public void Opens()\n    {\n        using var gate = new ManualResetEventSlim();\n        Price.Open(gate);\n        gate.Wait();\n    }\n    [Test] public void Leaves() => Price.Leave(1);\n    [Test] public void Once() => Price.Once();\n    [Test] public void Names() => Assert.That(Price.Name(\"a\"), Is.EqualTo(\"a\"));\n}\n",
+                "using System.Threading;\nusing NUnit.Framework;\nusing Shop;\n\nnamespace Checks;\n\npublic class PriceTests\n{\n    [Test] public void Doubles() => Assert.That(Price.Double(4), Is.EqualTo(8));\n    [TestCase(1)]\n    [TestCase(2)]\n    public void Notices(int n) => Assert.That(Price.Unnoticed(n), Is.GreaterThan(-9));\n    [Test] public void Sums() => Assert.That(Price.Sum(4), Is.EqualTo(6));\n    [Test]\n    public void Opens()\n    {\n        using var gate = new ManualResetEventSlim();\n        Price.Open(gate);\n        gate.Wait();\n    }\n    [Test] public void Leaves() => Price.Leave(1);\n    [Test] public void Once() => Price.Once();\n    [Test] public void Taxes() => Assert.That(Tax.Of(10), Is.EqualTo(2));\n    [Test] public void Names() => Assert.That(Price.Name(\"a\"), Is.EqualTo(\"a\"));\n}\n",
             ),
         ],
     );
@@ -367,6 +371,12 @@ fn a_csharp_run_s_mutants_are_tried() {
             "the process of its tests ended: ",
         ),
         ("27:34-27:45:EqualityOperator:!=", "survived", ""),
+        // The library's file as the tests' own project has it.
+        (
+            "src/Shop/Tax.cs:5:36-5:41:ArithmeticOperator:*",
+            "killed",
+            "",
+        ),
         (
             "28:84-28:93:StringLiteral:empty",
             "survived",
@@ -390,6 +400,8 @@ fn a_csharp_run_s_mutants_are_tried() {
     };
     assert_eq!(statuses(&verdicts(&project)), statuses(&judged));
 
+    let mutant = "src/Shop/Price.cs:12:43-12:48:ArithmeticOperator:-";
+    let one = [&PASS[..], &["--mutant", mutant]].concat();
     // Where a step of the pass fails, it says which. Its mutants are errors,
     // not survivors, where only the tests of one project cannot be tried.
     for (fault, code) in [
@@ -405,7 +417,9 @@ fn a_csharp_run_s_mutants_are_tried() {
         ("fs.open_with#csharp-worker.start.log", 2),
         ("spawn#csharp-worker.start", 2),
     ] {
-        let pass = project.supercov_with(&PASS, &[("SUPERCOV_TEST_FAULT", fault)]);
+        // A run whose mutants are judged has nothing left to try.
+        project.supercov(&TESTS).succeeds();
+        let pass = project.supercov_with(&one, &[("SUPERCOV_TEST_FAULT", fault)]);
         let said = pass.stderr();
         let (_, name) = fault.split_once('#').unwrap();
         assert!(fired_at(&said, name), "{fault}: {said}");

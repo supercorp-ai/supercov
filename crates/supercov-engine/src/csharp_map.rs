@@ -675,10 +675,21 @@ pub(crate) fn measured(
     let places = Places::new(copy, &files.sources);
     let counted = counted(builds, reached);
     let mut found = BTreeMap::<&str, Obligations>::new();
-    for build in counted.iter().filter(|build| !build.tests || files.alone) {
+    let is_test = |build: &&&Build| build.tests && !files.alone;
+    for build in counted.iter().filter(|build| !is_test(build)) {
         for file in &build.files {
             if let Some(source) = places.source(&file.path) {
                 let obligations = found.entry(source).or_default();
+                obligations.add(&build.framework, file);
+            }
+        }
+    }
+    // Tests can have files of the code they test compiled into their own
+    // project: they run those, not the library's.
+    for build in counted.iter().filter(is_test) {
+        for file in &build.files {
+            let source = places.source(&file.path);
+            if let Some(obligations) = source.and_then(|source| found.get_mut(source)) {
                 obligations.add(&build.framework, file);
             }
         }
@@ -1185,6 +1196,28 @@ mod tests {
         let measured = measure(&copy, &builds, &[], files);
         assert_eq!(measured.sources, ["Bowling.cs"]);
         assert_eq!(measured.manifest.points.len(), 1);
+    }
+
+    /// A file of the library that the tests compile into their own project is
+    /// measured in both. One that only tests have is theirs.
+    #[test]
+    fn a_library_s_file_in_the_tests_project_is_measured_there_too() {
+        let copy = copy(&[("A.cs", b"class A { }\n"), ("Help.cs", b"class H { }\n")]);
+        let code = |name: &str, probe: u32| {
+            let functions = json!({"functions": [[probe, 0, 5, null]]});
+            file(&copy.join(name), functions)
+        };
+        let library = json!({"files": [code("A.cs", 0)]});
+        let tests = json!({"tests": true, "files": [code("A.cs", 1), code("Help.cs", 2)]});
+        let builds = [
+            build(&copy, "src/Shop.csproj", "net8.0", library),
+            build(&copy, "tests/Tests.csproj", "net8.0", tests),
+        ];
+        let measured = measure(&copy, &builds, &[], sources(&["A.cs", "Help.cs"]));
+        assert_eq!(measured.sources, ["A.cs"]);
+        assert_eq!(measured.manifest.points.len(), 1);
+        let proved = [0, 1, 2].map(|probe| measured.probes.contains_key(&probe));
+        assert_eq!(proved, [true, true, false]);
     }
 
     /// What a project has from somewhere else is not the copy's, and one may
