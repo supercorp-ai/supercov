@@ -970,6 +970,13 @@ with its line and why it was left alone. A source file the parser cannot read
 is declared there too, so a hole in the denominator stays visible after the
 build log is gone.
 
+Where the build stops at a compile error in a file that holds Supercov's
+probes, it runs again with that file as you wrote it. If that was why, the run
+goes on without the file, names it, and declares it in the same way; an error of
+your own is there again, and the run fails as your build does. On Windows, a run
+on a terminal does not see the build's errors and fails as before: redirect its
+output, as CI does.
+
 ```sh
 npx supercov -- mvn test
 npx supercov -- ./gradlew test
@@ -1288,7 +1295,7 @@ npx supercov -- flutter test
 | Swift Testing, with `swift test` | Exact per test, tests that run at the same time included | Swift 6.2 or newer | Yes |
 | XCTest, with `swift test` | Exact per test, `--parallel` included | Swift 6.2 or newer | Yes |
 | A program of a package, with `swift run` | Aggregate: its coverage counts run-wide | Swift 6.2 or newer | No: it has no tests to run |
-| `xcodebuild test`, simulators and devices | Not measured yet | — | Not yet |
+| Swift Testing and XCTest, with `xcodebuild test` | Exact per test, tests that run at the same time included | Xcode 26.3 or newer; the Mac and simulators | Not yet |
 
 Swift is measured on Linux and macOS, and not on Windows yet.
 
@@ -1327,6 +1334,26 @@ default argument, where no probe can stand, and code given to a macro. In a
 result builder, a SwiftUI `body` for example, a `for` has no branch for having
 nothing to go through.
 
+### Xcode projects
+
+`xcodebuild test` is measured with the scheme, destination and settings that
+you give it, for the Mac, Mac Catalyst and every simulator. So are
+`build-for-testing` and the `test-without-building` after it, in one command of
+yours. Supercov asks Xcode what it would build, for that destination, and
+measures the Swift of every target of yours in it: apps, frameworks, extensions
+and the packages in your project's own directory. Test bundles, `Pods`,
+`Carthage` and packages from elsewhere are left out. Your project file is not
+touched, and the copy signs what it builds as your project does.
+
+- An app that is kept in the Mac's sandbox gets one more permission in the copy:
+  to write to the directory that its coverage goes to.
+- Tests on a physical device run and are not measured: an app there cannot write
+  to your Mac.
+- UI tests start the app as a program of its own, so what they reach counts for
+  the run and for no test.
+- `archive`, `analyze` and an `xcodebuild` that only builds are not touched.
+- `supercov test` does not choose a scheme for you: give it the command.
+
 A few things to know:
 
 - `swift test` in a script, a Makefile or `sh -c` is measured too. For a package
@@ -1342,6 +1369,8 @@ npx supercov -- swift test
 npx supercov -- swift test --parallel
 npx supercov -- swift test --filter ParserTests
 npx supercov mutants -- swift test
+npx supercov -- xcodebuild test -scheme Shop -destination 'platform=macOS'
+npx supercov -- xcodebuild test -scheme Shop -destination 'platform=iOS Simulator,name=iPhone 17'
 ```
 
 ## Containers, VMs, and remote execution
@@ -1375,9 +1404,16 @@ and include the exact command and runner output when opening an issue.
 | GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2019, or newer | Yes |
 | Catch2 2 and 3 | Exact per test case; its sections count together | — | Yes |
 | doctest 2.4 or newer | Exact per test case; its subcases count together | — | Yes |
+| Boost.Test 1.59 or newer | Exact per test case, each of its types its own, and from 1.62 each of its data | — | Yes |
+| CppUTest 3.8 or newer | Exact per test | — | Yes |
 | Unity | Exact per test | — | Yes |
 | Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Yes |
+| Any other program, or a script, that Automake's `make check` runs | Exact per test of `TESTS` | Automake 1.12 or newer | Yes |
 | Any other program your command runs | Exact per program | — | Yes |
+
+A program of Qt Test, CppUnit, cmocka, Criterion or Check is one test, or as
+many as `ctest` has for it: these frameworks tell nobody which test runs, or
+Supercov does not listen to them yet.
 
 Linux, macOS and Windows: there with Visual Studio's `cl`, clang-cl and MinGW's
 GCC, through Ninja, `make` or CMake's Visual Studio generator. Visual Studio
@@ -1397,10 +1433,17 @@ How the copy is built depends on your command:
   copy with everything your own cache says, and built. One you never
   configured is configured with the defaults, so configure it first where the
   tests need an option (`-DBUILD_TESTING=ON`).
+- With Meson (`meson test -C build`, `ninja -C build test`), the build directory
+  is set up again in the copy with the options and the compiler you gave it.
 - A command that builds by itself (`make test`, `cmake -B build && …`) does so
   in the copy. The compiler it calls, `cc`, `g++-14`, `clang++` or what `CC`
   and `CXX` name, is called through Supercov.
+- With Autotools, `make check` goes on from what your own build made, in the
+  source directory or one beside it, and does not run `configure` again.
+  `./configure && make check` as one command works too.
 - What CMake's `FetchContent` has downloaded is used again and not measured.
+- Precompiled headers are made in the copy as the build makes them, and what
+  they hold of the project's is measured.
 
 A second run compiles only what changed since the last.
 
@@ -1423,9 +1466,35 @@ A few places allow no probe, and the run names each:
   What ran in it is not observed, and the run says so.
 
 Not measured yet: C++20 modules, builds that call a compiler by its full path
-from a hand-written makefile, and builds by Bazel, Meson or a Visual Studio
-project that CMake did not make. A test
-that compares the text of your source files sees the probes.
+from a hand-written makefile, and builds by Bazel or a Visual Studio project
+that CMake did not make. A test that compares the text of your source files
+sees the probes.
+
+What it says agrees with what the compilers' own coverage says. On 24 public
+projects built with Clang 22, 80,402 statements have the same answer from both
+and 108 another (0.1%), such as those after an exception or in a header that is
+compiled in two ways. On 29 built with GCC 15, 89,934 lines are as gcov has them
+and 90 are not.
+
+What it costs beside them, in seconds, on 4 CPUs of one machine for each row
+(2026-12-27; from nothing once, with nothing to build the median of three;
+"gcov" is GCC 13's with gcovr, "Clang's" is the source-based coverage of Clang
+18 with `llvm-cov`, both with branches and neither with the tests that ran each
+line):
+
+| Project | From nothing: plain | Its tool | Supercov | Nothing to build: plain | Its tool | Supercov |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fmt, gcov | 43.2 | 51.1 | 46.5 | 0.24 | 6.42 | 0.47 |
+| yaml-cpp, gcov | 24.1 | 33.7 | 25.8 | 1.01 | 3.28 | 1.61 |
+| CLI11, gcov | 37.0 | 52.0 | 38.3 | 0.30 | 5.54 | 0.55 |
+| cJSON, gcov | 2.8 | 3.3 | 4.8 | 0.12 | 1.12 | 0.26 |
+| fmt, Clang's | 55.5 | 64.0 | 66.3 | 0.43 | 0.97 | 0.76 |
+| yaml-cpp, Clang's | 14.9 | 17.4 | 17.4 | 0.68 | 0.80 | 1.03 |
+| CLI11, Clang's | 51.5 | 54.8 | 52.5 | 0.34 | 0.60 | 0.67 |
+| cJSON, Clang's | 1.8 | 1.7 | 4.5 | 0.09 | 0.14 | 0.18 |
+
+Where the tests take less than a second, Clang's own coverage can be the
+quicker of the two by some tenths of one.
 
 `supercov mutants -- ctest --test-dir build` runs Mull's mutants, and a few
 more, in the programs that run built. See [Mutation testing](mutation.md#c-and-c).

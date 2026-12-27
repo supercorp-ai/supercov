@@ -1868,7 +1868,7 @@ pub(crate) fn run_plan(
         .map(|plan| (plan, planned.file_wall_ms))
         .ok_or_else(|| {
             format!(
-                "run {} listed no mutants and measured no source to list them from: supercov mutants reads JavaScript, TypeScript, Python, Ruby, Go, Rust, Java, Kotlin and PHP",
+                "run {} listed no mutants and measured no source to list them from: supercov mutants reads JavaScript, TypeScript, Python, Ruby, Go, Rust, Java, Kotlin, PHP, Dart and Swift packages, but no Xcode projects yet",
                 run.id
             )
         })
@@ -2736,29 +2736,33 @@ fn survivors(
     };
     // Shown as the listing shows them, where the run's index reads; else
     // only counted.
-    let listed = crate::open_query_index_for(run, None)
-        .ok()
-        .and_then(|container| {
-            supercov_engine::coverage_index::CoverageIndex::new(&container)
+    let listed = crate::open_query_index_for(
+        run,
+        None,
+        supercov_engine::coverage_index::CoverageViewId::All,
+    )
+    .ok()
+    .and_then(|container| {
+        supercov_engine::coverage_index::CoverageIndex::new(&container)
+            .ok()
+            .and_then(|index| {
+                supercov_engine::mutants_query::coverage_mutants_query(
+                    &index,
+                    supercov_engine::mutants_query::CoverageMutantsQueryOptions {
+                        run: &run.id,
+                        file: None,
+                        line: None,
+                        options: &options,
+                        diff: None,
+                        offset: 0,
+                        limit: usize::MAX,
+                    },
+                )
                 .ok()
-                .and_then(|index| {
-                    supercov_engine::mutants_query::coverage_mutants_query(
-                        &index,
-                        supercov_engine::mutants_query::CoverageMutantsQueryOptions {
-                            run: &run.id,
-                            file: None,
-                            line: None,
-                            options: &options,
-                            diff: None,
-                            offset: 0,
-                            limit: usize::MAX,
-                        },
-                    )
-                    .ok()
-                })
-        })
-        .map(|(data, _)| data.mutants)
-        .unwrap_or_default();
+            })
+    })
+    .map(|(data, _)| data.mutants)
+    .unwrap_or_default();
     let mut listed_survivors = listed
         .iter()
         .filter(|mutant| survived.contains(mutant.id.as_str()))

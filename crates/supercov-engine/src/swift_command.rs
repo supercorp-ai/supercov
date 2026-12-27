@@ -2,6 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+use crate::xcode_command::Xcode;
+
 /// Options of `swift test` that `swift build` does not have, each with a
 /// value.
 const TESTS_VALUED: [&str; 15] = [
@@ -97,6 +100,9 @@ pub(crate) struct Launch {
     pub(crate) compiler: Vec<String>,
     /// Where the command itself has its tests' events written.
     pub(crate) events: Option<PathBuf>,
+    /// Set for an `xcodebuild`, which has none of the rest but `tests`.
+    #[cfg(target_os = "macos")]
+    pub(crate) project: Option<Xcode>,
 }
 
 /// Which of a package's traits are on.

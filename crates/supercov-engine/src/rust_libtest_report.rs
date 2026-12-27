@@ -86,7 +86,7 @@ fn failure_detail(stdout: &str) -> Option<&str> {
 
 /// Text without what a terminal reads as colour: on one, libtest writes
 /// `ok` as `ESC[32mokESC(BESC[m`.
-fn plain(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn plain(text: &str) -> std::borrow::Cow<'_, str> {
     let Some(mut at) = text.find('\u{1b}') else {
         return text.into();
     };

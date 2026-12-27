@@ -21,7 +21,7 @@ counts and verdicts can be compared with that tool's:
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
-| C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Unity, `ctest` and any test program |
+| C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity, `ctest` and any test program |
 | Swift | Muter 17, all eight operators | Full, under XCTest and Swift Testing with `swift test`, on Linux and macOS |
 
 Each language was validated against its tool on public projects (see
@@ -621,7 +621,7 @@ no mutants shows none of this.
 | Ruby | RSpec, Minitest, test-unit, Cucumber |
 | PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
 | Dart | `dart test`, `flutter test` |
-| C, C++ | GoogleTest, Catch2, doctest, Unity, `ctest`, any other test program |
+| C, C++ | GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity, `ctest`, any other test program |
 | Swift | XCTest, Swift Testing; `swift test` |
 
 ### JavaScript and TypeScript
@@ -1042,7 +1042,9 @@ file.
   memory.
 - **`ctest`'s own rules** hold: a test with `PASS_REGULAR_EXPRESSION`,
   `WILL_FAIL` or `SKIP_RETURN_CODE` is run and judged by `ctest`, and a script
-  test runs whole.
+  test runs whole. So does a script of Automake's `TESTS`. Elsewhere, a program
+  whose output something else reads has its mutants judged by your whole
+  command.
 
 Limits: arithmetic between objects of a class, pointer minus integer and
 operators given as a macro's argument are not mutated, nor is what a macro's
@@ -1077,6 +1079,7 @@ the processors, since most test processes keep more than one busy.
 
 Limits:
 
+- An Xcode project's run lists no mutants yet, and `supercov mutants` says so.
 - The first value of a stored property, a default argument, an enum's raw value
   and code at a file's top level have no mutants: no choice can be made there
   while the program runs.
@@ -1461,6 +1464,56 @@ FluentValidation's are.
 
 Where the tests of a web application cannot be set up twice in one process,
 Supercov takes longer than Stryker.NET: 1.4x as long on eShopOnWeb.
+
+### C and C++, against Mull 0.40.0
+
+Each project in one job on GitHub's `ubuntu-26.04` runner (4 CPUs),
+2026-12-27, the tools taking turns: Mull with Clang 22 and its default
+mutators, Supercov with Clang 22 and with GCC 15. A time is the median of
+three from a checkout to the last verdict, the project's configuration and
+builds included (`benchmarks/mutation-cpp/compare.py`). Mull needs its
+compiler plugin and flags in the build, a configuration file, and a call of
+`mull-runner` for each test program, and works with Clang only:
+
+| Project | Mutants: Mull / Supercov | Mull | Supercov, Clang | | Supercov, GCC |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| cJSON c859b25 | 670 / 1,061 | 13.1 s | 11.0 s | 1.2x | 10.5 s |
+| CLI11 cbd58a3 | 1,242 / 2,635 | 102.2 s | 70.9 s | 1.4x | 85.2 s |
+| fmt 208219d | 1,785 / 3,097 | 148.9 s | 97.2 s | 1.5x | 102.4 s |
+| yaml-cpp 56e3bb5 | 894 / 1,954 | 453.6 s | 95.6 s | 4.7x | 102.2 s |
+| leveldb 2946558 | 1,494 / 2,648 | 1,251.8 s | 507.1 s | 2.5x | 514.7 s |
+
+The unnamed column is how many times as long Mull took as Supercov with Clang,
+which ran about twice as many mutants. leveldb was timed once, without its
+slowest tests for either tool.
+
+What the two say of the mutants both make, Supercov with Clang. A mutant that
+no test reaches survived, as Mull has it:
+
+| Project | Same verdict | Opposite | Not in Supercov |
+| --- | ---: | ---: | ---: |
+| cJSON | 670 | 0 | 0 |
+| CLI11 | 1,219 | 0 | 23 |
+| fmt | 1,757 | 9 | 19 |
+| yaml-cpp | 859 | 0 | 35 |
+| leveldb | 1,276 | 11 | 207 |
+
+We looked at the 20 opposite verdicts, and changed the code by hand where that
+could settle one:
+
+- **fmt**: four that Mull calls detected pass all of fmt's tests when changed by
+  hand. Four that only Supercov detects fail those tests, write past an array
+  or have other undefined behaviour, and so has the ninth.
+- **leveldb**: seven are detected by Supercov only. Changed by hand, six of them
+  fail leveldb's tests or never end; we did not look into the seventh. Four are
+  detected by Mull only, and all four have undefined behaviour or read out of
+  range, so what a test sees is up to the build.
+
+Almost all that are not in Supercov are operators inside `assert(…)` or in
+what another macro is given, which it does not change: all 207 of leveldb's
+are in an `assert`. These verdicts of Mull's are from one more run that no
+time counts, with every mutant in every program: as it is timed above, it
+passes over some that the tests reach.
 
 ## Cost, and turning it off
 

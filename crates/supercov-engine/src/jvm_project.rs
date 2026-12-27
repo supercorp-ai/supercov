@@ -585,15 +585,38 @@ fn unparseable_limitation(file: &str, reason: &str) -> serde_json::Value {
     })
 }
 
+/// A file whose instrumented copy the project's build refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The file stays as written. Otherwise it goes without its mutants'
+    /// value probes only.
+    pub whole: bool,
+    /// The line and what the build said there.
+    pub said: String,
+}
+
+/// The files a measured run's build refused, by name.
+pub type Refused = BTreeMap<String, Refusal>;
+
 pub fn prepare_jvm_project(
     root: &Path,
     command: &[String],
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
 ) -> Result<PreparedJvmProject, String> {
+    prepare_jvm_project_without(root, command, roots, &Refused::new())
+}
+
+/// [`prepare_jvm_project`], leaving out what an earlier build `refused`.
+pub fn prepare_jvm_project_without(
+    root: &Path,
+    command: &[String],
+    roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
+    refused: &Refused,
+) -> Result<PreparedJvmProject, String> {
     // A run that lists its mutants places a value probe at each mutant that
     // can take one, and keeps the list.
     let listing = std::env::var("SUPERCOV_MUTANTS").is_ok_and(|value| value == "1");
-    prepare_listing(root, command, roots, listing)
+    prepare_listing(root, command, roots, listing, refused)
 }
 
 /// [`prepare_jvm_project`], listing the mutants where `listing`.
@@ -602,6 +625,7 @@ fn prepare_listing(
     command: &[String],
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     listing: bool,
+    refused: &Refused,
 ) -> Result<PreparedJvmProject, String> {
     let mut files = discover_jvm_files(root, command)?;
     if let Some(roots) = roots {
@@ -660,6 +684,13 @@ fn prepare_listing(
         Some(crate::jvm_instrumenter::parse(text, *language))
     });
     for (((relative, language), (text, _)), tree) in files.sources.iter().zip(&texts).zip(trees) {
+        let refusal = refused.get(relative);
+        if let Some(refusal) = refusal.filter(|refusal| refusal.whole) {
+            manifest
+                .limitations
+                .push(refused_limitation(relative, &refusal.said));
+            continue;
+        }
         let (Some(source), Some(tree)) = (text, tree) else {
             let reason = "file could not be read as UTF-8";
             manifest
@@ -689,7 +720,10 @@ fn prepare_listing(
                 let mut edits = obligations.edits;
                 let mut plain = false;
                 if let (Some(index), Some(mutants)) = (&index, &mut mutants) {
-                    let found = crate::jvm_mutants::enumerate(source, &tree, *language, index);
+                    let mut found = crate::jvm_mutants::enumerate(source, &tree, *language, index);
+                    if refusal.is_some() {
+                        found.iter_mut().for_each(|mutant| mutant.probe = None);
+                    }
                     let mut listed = found
                         .iter()
                         .map(|mutant| {
@@ -733,54 +767,62 @@ fn prepare_listing(
             }
         }
     }
-    let scope =
-        match roots {
-            Some(roots) => {
-                let kept = files
+    let scope = match roots {
+        Some(roots) => {
+            let kept = files
+                .sources
+                .iter()
+                .map(|(file, _)| file.clone())
+                .collect::<Vec<_>>();
+            roots
+                .scope(&kept, &files.excluded)
+                .map_err(|error| error.to_string())?
+        }
+        None => {
+            let left_out = |file: &String| {
+                if unparseable.iter().any(|(path, _)| path == file) {
+                    return Some("could not be parsed");
+                }
+                refused
+                    .get(file)
+                    .filter(|refusal| refusal.whole)
+                    .map(|_| "did not compile with Supercov's probes")
+            };
+            let named = |language: &JvmLanguage| match language {
+                JvmLanguage::Java => "Java",
+                JvmLanguage::Kotlin => "Kotlin",
+            };
+            crate::source_discovery::automatic_scope(
+                files
                     .sources
                     .iter()
-                    .map(|(file, _)| file.clone())
-                    .collect::<Vec<_>>();
-                roots
-                    .scope(&kept, &files.excluded)
-                    .map_err(|error| error.to_string())?
-            }
-            None => {
-                let unread = |file: &String| unparseable.iter().any(|(path, _)| path == file);
-                let named = |language: &JvmLanguage| match language {
-                    JvmLanguage::Java => "Java",
-                    JvmLanguage::Kotlin => "Kotlin",
-                };
-                crate::source_discovery::automatic_scope(
-                    files.sources.iter().filter(|(file, _)| !unread(file)).map(
-                        |(file, language)| {
-                            (
-                                file.clone(),
-                                format!("{} application source", named(language)),
-                            )
-                        },
-                    ),
-                    files
-                        .sources
-                        .iter()
-                        .filter(|(file, _)| unread(file))
-                        .map(|(file, _)| (file.clone(), "could not be parsed".to_owned()))
-                        .chain(
-                            files
-                                .tests
-                                .iter()
-                                .map(|(file, _)| (file.clone(), "test file".to_owned())),
+                    .filter(|(file, _)| left_out(file).is_none())
+                    .map(|(file, language)| {
+                        (
+                            file.clone(),
+                            format!("{} application source", named(language)),
                         )
-                        .chain(
-                            files
-                                .excluded
-                                .iter()
-                                .filter(|(file, _)| language_of(file).is_some())
-                                .map(|(file, reason)| (file.clone(), (*reason).to_owned())),
-                        ),
-                )
-            }
-        };
+                    }),
+                files
+                    .sources
+                    .iter()
+                    .filter_map(|(file, _)| Some((file.clone(), left_out(file)?.to_owned())))
+                    .chain(
+                        files
+                            .tests
+                            .iter()
+                            .map(|(file, _)| (file.clone(), "test file".to_owned())),
+                    )
+                    .chain(
+                        files
+                            .excluded
+                            .iter()
+                            .filter(|(file, _)| language_of(file).is_some())
+                            .map(|(file, reason)| (file.clone(), (*reason).to_owned())),
+                    ),
+            )
+        }
+    };
     manifest.scope = Some(serde_json::to_value(scope).expect("plain data serializes"));
     Ok(PreparedJvmProject {
         root: root.to_owned(),
@@ -792,6 +834,22 @@ fn prepare_listing(
         unparseable,
         mutants,
         value_sites,
+    })
+}
+
+/// A file the build refused with Supercov's probes in it, named in the
+/// manifest as one that does not parse is.
+fn refused_limitation(file: &str, said: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": crate::go_instrumenter::stable_obligation_id(LANGUAGE, file, "refused", 0, 0),
+        "kind": "file-does-not-compile-instrumented",
+        "file": file,
+        "source": file,
+        "line": 1,
+        "column": 1,
+        "reason": format!(
+            "the build refused it with Supercov's probes ({said}), so the run used it as written; the file carries no obligations and nothing in it counts towards this run"
+        ),
     })
 }
 
@@ -1249,7 +1307,7 @@ mod tests {
             "src/main/java/app/Half.java",
             "package app;\n\nclass Half { static int half(int n) { return n / 2; } }\n",
         );
-        let project = prepare_listing(&root, &[], None, true).unwrap();
+        let project = prepare_listing(&root, &[], None, true, &Refused::new()).unwrap();
         let rewritten = |file: &str| {
             project
                 .instrumented
@@ -1273,8 +1331,32 @@ mod tests {
                 .as_deref()
                 .is_some_and(|probe| probe.ends_with("#reach"))
         }));
+        // A file its build refused goes without its value probes, its mutants
+        // still listed; refused again, it is as written and named.
+        let half = "src/main/java/app/Half.java";
+        assert!(listed[half].iter().any(|mutant| mutant.probe.is_some()));
+        let refusal = |whole| {
+            Refused::from([(
+                half.to_owned(),
+                Refusal {
+                    whole,
+                    said: "line 3: no".into(),
+                },
+            )])
+        };
+        let without = prepare_listing(&root, &[], None, true, &refusal(false)).unwrap();
+        assert!(without.instrumented.iter().any(|(file, _)| file == half));
+        let left = &without.mutants.unwrap()[half];
+        assert_eq!(left.len(), listed[half].len());
+        assert!(left.iter().all(|mutant| mutant.probe.is_none()));
+        let without = prepare_listing(&root, &[], None, true, &refusal(true)).unwrap();
+        assert!(without.instrumented.iter().all(|(file, _)| file != half));
+        assert!(!without.mutants.unwrap().contains_key(half));
+        assert!(without.manifest.limitations.iter().any(|limitation| {
+            limitation["kind"] == "file-does-not-compile-instrumented" && limitation["file"] == half
+        }));
         // Not listing: no mutants, no reach probe.
-        let plain = prepare_listing(&root, &[], None, false).unwrap();
+        let plain = prepare_listing(&root, &[], None, false, &Refused::new()).unwrap();
         assert!(plain.mutants.is_none());
         fs::remove_dir_all(root).unwrap();
     }

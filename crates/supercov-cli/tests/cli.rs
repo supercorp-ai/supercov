@@ -1091,7 +1091,8 @@ fn a_package_run_leaves_no_way_to_its_repositorys_other_packages() {
     for fault in [
         "fs.read_dir#workspace.clear-around.read-dir",
         "fs.read_dir entry#workspace.clear-around.read-dir",
-        "fs.symlink_metadata#workspace.clear-around.symlink-metadata",
+        "fs.file_type#workspace.clear-around.file-type",
+        "fs.remove_file#workspace.clear-around.remove",
     ] {
         let ran =
             project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
@@ -4537,6 +4538,25 @@ fn a_no_run_build_that_fails_says_so() {
         failed.stderr()
     );
     assert!(!project.root.join(".supercov/runs").exists());
+}
+
+/// A match arm another system has stops no run, and the arm before it is
+/// still the last one here: it can be reached, and never skipped.
+#[test]
+fn a_match_arm_of_another_target_is_not_passed_over() {
+    let project = Project::empty("target-arm");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"arms\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "pub fn kind(n: u32) -> &'static str {\n    match n {\n        #[cfg(target_os = \"none\")]\n        0 => \"none\",\n        1 => \"one\",\n        #[cfg(not(target_os = \"none\"))]\n        _ => \"other\",\n        #[cfg(target_os = \"none\")]\n        _ => \"bare\",\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn each() {\n        assert_eq!(super::kind(1), \"one\");\n        assert_eq!(super::kind(2), \"other\");\n    }\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(summary.contains("Branches   100.00% (3/3)"), "{summary}");
 }
 
 #[test]
@@ -9741,21 +9761,14 @@ test('adds', () => {
         let inventory = run_store::discover_runs(&project.root).unwrap();
         let stored = run_store::select_run(&inventory, Some(id)).unwrap();
         let report = run_store::analyze_stored_run(stored).unwrap();
-        let sections = coverage_index::coverage_index_sections(&report).unwrap();
-        // A caller can also supply one full view at a time. It should
-        // produce the same coverage sections, before any mutation data.
         use coverage_index::{CoverageIndexError, CoverageViewId};
-        let streamed = coverage_index::coverage_index_sections_with_whole_passed(
-            [
-                (CoverageViewId::All, &report.view),
-                (CoverageViewId::Passed, &report.filters.passed),
-                (CoverageViewId::Failed, &report.filters.failed),
-            ]
-            .map(Ok::<_, CoverageIndexError>),
-            report.passed_is_whole,
-        )
-        .unwrap();
-        assert!(!streamed.is_empty() && sections.starts_with(&streamed));
+        let mut sections =
+            coverage_index::coverage_index_sections_from([Ok::<_, CoverageIndexError>((
+                CoverageViewId::All,
+                &report.view,
+            ))])
+            .unwrap();
+        sections.extend(coverage_index::mutation_sections(report.mutation.as_ref()).unwrap());
         let identity = run_store::query_index_identity(stored).unwrap();
         let full = index.with_file_name("full-report.bin");
         query_index::write_query_index(&sections, &identity, &full).unwrap();
@@ -10641,6 +10654,99 @@ fn vitest_is_measured_whichever_reporter_its_command_names() {
         !statuses.is_empty() && statuses.values().all(|status| status == "killed"),
         "{statuses:?}"
     );
+}
+
+/// SvelteKit 3 keeps a tsconfig in `node_modules/$app` that finds a route's
+/// types from where it lies. Both compilers find the copy's by it, or else
+/// the project's own, whose types are the same file twice.
+#[cfg(unix)]
+#[test]
+fn a_tsconfig_kept_in_node_modules_finds_the_files_of_the_copy() {
+    let project = linked_project("generated-tsconfig", &[]);
+    let modules = std::fs::canonicalize(project.root.join("node_modules")).unwrap();
+    std::fs::remove_file(project.root.join("node_modules")).unwrap();
+    std::fs::create_dir(project.root.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(
+        modules.join("typescript"),
+        project.root.join("node_modules/typescript"),
+    )
+    .unwrap();
+    for (path, text) in [
+        (
+            "package.json",
+            format!(
+                r#"{{ "name": "kit", "type": "module", "scripts": {{ "test": "{} -p . --outDir out && node --test" }} }}"#,
+                native_tsc()
+            ),
+        ),
+        (
+            "tsconfig.json",
+            r#"{ "extends": "$app/tsconfig", "include": ["src", "generated"] }"#.into(),
+        ),
+        (
+            "node_modules/$app/tsconfig.json",
+            r#"{ "compilerOptions": { "strict": true, "module": "nodenext", "types": [], "rootDir": "../..", "rootDirs": ["../..", "../../generated"], "paths": { "$lib/*": ["../../src/lib/*"] } } }"#.into(),
+        ),
+        (
+            "generated/src/routes/types.d.ts",
+            "export type Load = (key: string) => number;\n".into(),
+        ),
+        (
+            "src/routes/page.ts",
+            "import type { Load } from './types.js';\nexport const load: Load = (key) => (key ? key.length : 0);\n".into(),
+        ),
+        (
+            "test/page.test.js",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { load } from '../out/src/routes/page.js';\ntest('loads', () => assert.equal(load('ab'), 2));\n".into(),
+        ),
+    ] {
+        project.write(path, &text);
+    }
+    project.write(".gitignore", "node_modules\n.supercov\nout\n");
+    let [alone, measured] = types_alone_and_measured(&project);
+    assert_eq!(alone.0, 0, "{alone:?}");
+    assert_eq!(measured, alone);
+    let said = project
+        .supercov(&["runs", "latest", "line", "src/routes/page.ts:2", "--json"])
+        .json();
+    assert_eq!(said["data"]["covered"], true, "{said}");
+    // Again, from what the last run left.
+    assert_eq!(types_alone_and_measured(&project)[1], alone);
+}
+
+/// A module can be a file's text: Vite's `?raw`, or what a plugin makes of a
+/// query of its own, to send to a page. The text is the author's, and the
+/// file is measured where it is imported as the module it is.
+#[cfg(unix)]
+#[test]
+fn a_module_that_is_a_files_text_has_what_its_author_wrote() {
+    let project = linked_project(
+        "vitest-text-modules",
+        &[
+            ("package.json", r#"{ "name": "texts", "type": "module" }"#),
+            (
+                "vitest.config.js",
+                "const script = { name: 'script', enforce: 'pre', transform(code, id) {\n  if (id.endsWith('?script')) return `export default ${JSON.stringify(code.replace('export default ', '').trim())}`;\n} };\nexport default { plugins: [script] };\n",
+            ),
+            (
+                "src/restore.js",
+                "export default function restore(key) {\n  if (key) {\n    return key.length;\n  }\n  return 0;\n}\n",
+            ),
+            (
+                "test/restore.test.js",
+                "import { readFileSync } from 'node:fs';\nimport { expect, test } from 'vitest';\nimport restore from '../src/restore.js';\nimport raw from '../src/restore.js?raw';\nimport script from '../src/restore.js?script';\ntest('runs', () => expect(restore('ab')).toBe(2));\ntest('is the file', () => expect(raw).toBe(readFileSync('src/restore.js', 'utf8')));\ntest('runs elsewhere', () => {\n  expect(new Function(`return (${script})('abc')`)()).toBe(3);\n  expect(script).not.toContain('__supercov');\n});\n",
+            ),
+        ],
+    );
+    passes_plainly(&project, &["npx", "vitest", "run"]);
+    project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
+    for (line, covered) in [(3, true), (5, false)] {
+        let place = format!("src/restore.js:{line}");
+        let said = project
+            .supercov(&["runs", "latest", "line", &place, "--json"])
+            .json();
+        assert_eq!(said["data"]["covered"], covered, "{said}");
+    }
 }
 
 /// Jest's `--reporters` and Playwright's `--reporter` do the same: how each
@@ -12228,6 +12334,474 @@ fn a_workspace_packages_own_tool_reads_source_as_it_was_written() {
             .read("packages/app/node_modules/.bin/oxlint")
             .starts_with("#!/bin/sh\nif grep"),
     );
+}
+
+/// A repository installed as pnpm does it, whose package `money` is tested
+/// with two others that use it: `helper`, beside it, and `third`, from npm.
+#[cfg(unix)]
+fn money_and_its_users(label: &str) -> (Project, Project) {
+    let repository = Project::empty(label);
+    let third = "node_modules/.pnpm/third@1.0.0/node_modules";
+    for (file, contents) in [
+        (".gitignore", "node_modules\n.supercov\ndist\n"),
+        (
+            "package.json",
+            r#"{ "name": "all", "private": true, "scripts": { "test": "node --test" } }"#,
+        ),
+        (
+            "packages/money/package.json",
+            r#"{ "name": "money", "type": "module", "exports": "./src/money.js", "scripts": { "test": "node --test" } }"#,
+        ),
+        (
+            "packages/money/src/money.js",
+            "export class Money {\n  constructor(cents) {\n    this.cents = cents;\n  }\n}\nexport function add(left, right) {\n  if (!(right instanceof Money)) return left;\n  return new Money(left.cents + right.cents);\n}\n",
+        ),
+        (
+            "packages/money/test/money.test.js",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add, Money } from '../src/money.js';\nimport { euro, check } from 'helper';\nimport { twice } from 'third';\ntest('helper', () => assert.equal(add(new Money(1), euro).cents, 101));\ntest('third', () => assert.equal(twice(new Money(2)).cents, 4));\ntest('check', () => check(euro));\n",
+        ),
+        (
+            "packages/helper/package.json",
+            r#"{ "name": "helper", "type": "module", "exports": "./index.js" }"#,
+        ),
+        (
+            "packages/helper/index.js",
+            "import assert from 'node:assert/strict';\nimport { Money } from 'money';\nexport const euro = new Money(100);\nexport function check(money) {\n  assert.equal(money.cents, 100);\n}\n",
+        ),
+        (
+            &format!("{third}/third/package.json"),
+            r#"{ "name": "third", "type": "module", "exports": "./index.js" }"#,
+        ),
+        (
+            &format!("{third}/third/index.js"),
+            "import { add } from 'money';\nexport const twice = (money) => add(money, money);\n",
+        ),
+    ] {
+        repository.write(file, contents);
+    }
+    for (link, to) in [
+        (
+            format!("{third}/money"),
+            "../../../../packages/money".into(),
+        ),
+        (
+            "packages/helper/node_modules/money".into(),
+            "../../money".into(),
+        ),
+        (
+            "packages/money/node_modules/helper".into(),
+            "../../helper".into(),
+        ),
+        (
+            "packages/money/node_modules/third".into(),
+            format!("../../../{third}/third"),
+        ),
+        ("node_modules/money".into(), "../packages/money".into()),
+    ] {
+        let link = repository.root.join(link);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink::<String, _>(to, link).unwrap();
+    }
+    repository.git(&["init", "-q"]);
+    repository.commit("money");
+    let project = Project {
+        root: repository.root.join("packages/money"),
+    };
+    (repository, project)
+}
+
+/// A package of a repository is loaded by others that its tests use: by a
+/// helper beside it and by one from npm. They found the checkout's, a second
+/// one beside the copy's: two classes `Money` where there is one, code that ran
+/// unmeasured, and a test that passed where it fails.
+#[cfg(unix)]
+#[test]
+fn a_package_that_its_tests_load_through_others_is_the_same_one_everywhere() {
+    let (repository, project) = money_and_its_users("own-users");
+    for (place, file) in [
+        (&project, "src/money.js"),
+        (&repository, "packages/money/src/money.js"),
+    ] {
+        place.supercov(&["--", "npm", "test"]).succeeds();
+        let line = |line: usize| {
+            let line = format!("{file}:{line}");
+            let args = ["runs", "latest", "line", &line];
+            place.supercov(&args).succeeds()
+        };
+        contains_all(&line(8), &["helper [", "third ["]);
+    }
+    // Nothing is left of the others in the project, to be found twice.
+    let mut directories = vec![project.root.join(".supercov/workspaces/workspace")];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap().flatten() {
+            let helper = entry.file_name() == "helper" && entry.path().exists();
+            assert!(!helper, "{}", entry.path().display());
+            if entry.file_type().unwrap().is_dir() {
+                directories.push(entry.path());
+            }
+        }
+    }
+    // What fails in the helper fails, and names the file its author has. The
+    // reporter is named: what a Node before 23 prints to no terminal is TAP.
+    project.edit(
+        "src/money.js",
+        "this.cents = cents",
+        "this.cents = cents + 1",
+    );
+    let failed = project.supercov(&["--", "node", "--test", "--test-reporter=spec"]);
+    assert_eq!(failed.code(), 1, "{}", failed.stdout());
+    let said = failed.stdout();
+    let frame = repository.root.join("packages/helper/index.js:5");
+    assert!(said.contains(frame.to_str().unwrap()), "{said}");
+    assert!(!said.contains(".supercov/workspaces"), "{said}");
+}
+
+/// The links to what is installed stay from one run to the next: of a
+/// thousand packages they took longer to make than a small package's tests.
+/// Each run has them as the checkout has them now, after one that was killed
+/// too.
+#[cfg(unix)]
+#[test]
+fn the_links_to_what_is_installed_are_kept_and_right_in_every_run() {
+    use std::os::unix::fs::MetadataExt;
+    let (repository, project) = money_and_its_users("kept-links");
+    let other = "node_modules/.pnpm/other@1.0.0";
+    for (file, contents) in [
+        (
+            &*format!("{other}/node_modules/other/package.json"),
+            r#"{ "name": "other", "type": "module", "exports": "./index.js" }"#,
+        ),
+        (&format!("{other}/node_modules/other/index.js"), ""),
+        (
+            "packages/money/test/other.test.js",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\nimport 'other';\ntest('nothing is left', () => {\n  for (const left of ['../../left', '../../../node_modules/.cache']) {\n    assert(!existsSync(new URL(left, import.meta.url)), left);\n  }\n});\n",
+        ),
+        (
+            "packages/money/stay.mjs",
+            "import { mkdirSync, writeFileSync } from 'node:fs';\nfor (const left of ['../left', '../../node_modules/.cache']) {\n  mkdirSync(new URL(left, import.meta.url));\n}\nconst started = process.ppid;\nwriteFileSync(process.env.READY, '');\nsetInterval(() => started === process.ppid || process.exit(), 20);\n",
+        ),
+    ] {
+        repository.write(file, contents);
+    }
+    let link = project.root.join("node_modules/other");
+    let to = format!("../../../{other}/node_modules/other");
+    std::os::unix::fs::symlink(to, &link).unwrap();
+    repository.commit("other");
+    let copy = std::path::Path::new(".supercov/workspaces/workspace")
+        .join(repository.root.file_name().unwrap());
+    for (place, stay) in [
+        (&project, "stay.mjs"),
+        (&repository, "packages/money/stay.mjs"),
+    ] {
+        let made = || {
+            let link = place.root.join(&copy).join(other);
+            let there = std::fs::symlink_metadata(link).unwrap();
+            assert!(there.is_symlink());
+            (there.ino(), there.ctime(), there.ctime_nsec())
+        };
+        place.supercov(&["--", "npm", "test"]).succeeds();
+        let first = made();
+        place.supercov(&["--", "npm", "test"]).succeeds();
+        assert_eq!(made(), first);
+        let ready = place.root.join(".supercov/ready");
+        let mut killed = place.supercov_command(&["--", "node", stay]);
+        let mut killed = killed.env("READY", &ready).spawn().unwrap();
+        while !ready.exists() {
+            assert!(killed.try_wait().unwrap().is_none(), "it stays");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        killed.kill().unwrap();
+        killed.wait().unwrap();
+        place.supercov(&["--", "npm", "test"]).succeeds();
+        assert_eq!(made(), first);
+    }
+    // One that is no longer installed is not found.
+    std::fs::remove_file(link).unwrap();
+    std::fs::remove_dir_all(repository.root.join(other)).unwrap();
+    for place in [&project, &repository] {
+        let ran = place.supercov(&["--", "npm", "test"]);
+        assert_eq!(ran.code(), 1, "{}", ran.stderr());
+        contains_all(&ran.stdout(), &["Cannot find package 'other'"]);
+    }
+}
+
+/// What is around a package's copy is laid out before the copy is made. A run
+/// that ends before it has one leaves nothing of it, for the project's own
+/// runner to find its tests in twice.
+#[cfg(unix)]
+#[test]
+fn a_run_that_ends_before_its_copy_is_there_leaves_nothing_beside_it() {
+    let (repository, project) = money_and_its_users("stopped-early");
+    let around = project.root.join(".supercov/workspaces/workspace");
+    let around = around.join(repository.root.file_name().unwrap());
+    let beside = || {
+        let mut found = Vec::new();
+        for level in [&around, &around.join("packages")] {
+            for entry in std::fs::read_dir(level).into_iter().flatten().flatten() {
+                found.push(entry.file_name().into_string().unwrap());
+            }
+        }
+        found.retain(|name| !["packages", "money", "node_modules"].contains(&&**name));
+        found
+    };
+    for (variable, value, said) in [
+        ("SUPERCOV_SOURCE_ROOTS", "nowhere", "nowhere"),
+        (
+            "SUPERCOV_TEST_FAULT",
+            "fs.rename#workspace.dependencies.place",
+            "node_modules: injected fault",
+        ),
+        (
+            "SUPERCOV_TEST_FAULT",
+            "fs.write#dependents.leave-in.write",
+            "injected fault",
+        ),
+    ] {
+        let ran = project.supercov_with(&["--", "npm", "test"], &[(variable, value)]);
+        assert_eq!(ran.code(), 1, "{value}: {}", ran.stderr());
+        contains_all(&ran.stderr(), &[said]);
+        assert!(around.join("node_modules").is_dir(), "it was laid out");
+        assert_eq!(beside(), [""; 0], "{value}");
+    }
+    project.supercov(&["--", "npm", "test"]).succeeds();
+    assert_eq!(beside(), [""; 0]);
+}
+
+/// A package entered by its build is the copy's for those that use it where
+/// the command makes that build. Where it does not, they have the one the
+/// checkout has.
+#[cfg(unix)]
+#[test]
+fn a_package_entered_by_its_build_is_found_by_its_users() {
+    let (repository, project) = money_and_its_users("own-build");
+    project.write(
+        "build.mjs",
+        "import { cpSync } from 'node:fs';\ncpSync('src', 'dist', { recursive: true });\n",
+    );
+    project.write(
+        "package.json",
+        r#"{ "name": "money", "type": "module", "exports": "./dist/money.js", "scripts": { "pretest": "npm run build", "build": "node build.mjs", "test": "node --test" } }"#,
+    );
+    let test = project.read("test/money.test.js");
+    project.write("test/money.test.js", &test.replace("../src/", "../dist/"));
+    repository.commit("built");
+    // As the checkout is cloned, and once it has been built.
+    for built in [false, true] {
+        assert_eq!(project.root.join("dist").exists(), built);
+        let ran = project.supercov(&["--", "npm", "test"]);
+        let said = ran.stderr();
+        assert_eq!(ran.code(), 0, "{built}: {}{said}", ran.stdout());
+        // The command builds before it tests, so nothing says it does not.
+        assert!(!said.contains("npm run build"), "{built}: {said}");
+        let line = project.supercov(&["runs", "latest", "line", "src/money.js:8"]);
+        contains_all(&line.succeeds(), &["helper [", "third ["]);
+        let mut build = std::process::Command::new("node");
+        build.arg("build.mjs").current_dir(&project.root);
+        assert!(build.status().unwrap().success());
+    }
+}
+
+/// What a command writes in a package beside the project is that package's,
+/// though it runs on a copy of it.
+#[cfg(unix)]
+#[test]
+fn what_a_command_writes_in_a_package_beside_the_project_is_brought_there() {
+    let (repository, project) = money_and_its_users("own-outputs");
+    repository.write("packages/helper/old.txt", "old\n");
+    repository.write("packages/helper/notes.txt", "as it was\n");
+    repository.commit("notes");
+    project.write(
+        "write.mjs",
+        "import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';\nimport { euro } from 'helper';\nmkdirSync('../helper/dist', { recursive: true });\nwriteFileSync('../helper/report.txt', `${euro.cents} in ${process.cwd()}\\n`);\ncopyFileSync('src/money.js', '../helper/dist/money.js');\nrmSync('../helper/old.txt');\n",
+    );
+    let ran = project.supercov(&["--", "node", "write.mjs"]);
+    let said = ran.stderr();
+    assert_eq!(ran.code(), 0, "{said}");
+    let report = repository.read("packages/helper/report.txt");
+    let place = std::fs::canonicalize(&project.root).unwrap();
+    assert_eq!(report, format!("100 in {}\n", place.display()));
+    // Code with probes in it stays, as it does of the project's own.
+    assert!(
+        !repository
+            .root
+            .join("packages/helper/dist/money.js")
+            .exists()
+    );
+    assert_eq!(repository.read("packages/helper/notes.txt"), "as it was\n");
+    assert_eq!(repository.read("packages/helper/old.txt"), "old\n");
+    contains_all(&said, &["../helper/ 1"]);
+}
+
+/// The packages of a repository share a configuration, which names what is in
+/// them by where it is itself: in the checkout. So does the setup file it
+/// names. Both led to the checkout's package, a second one beside the copy's,
+/// and where Vitest's tests run as in a page it refused to read the setup
+/// file: no test ran.
+#[cfg(unix)]
+#[test]
+fn a_package_is_the_same_one_from_what_its_repository_shares() {
+    let repository = linked_project(
+        "shared-setup",
+        &[
+            // Vite reads files of the whole workspace, and of no other place.
+            (
+                "package.json",
+                r#"{ "name": "all", "private": true, "workspaces": ["packages/*"] }"#,
+            ),
+            (
+                "vitest.shared.mjs",
+                "import { fileURLToPath } from 'node:url';\nimport { defineConfig } from 'vitest/config';\nconst at = (path) => fileURLToPath(new URL(path, import.meta.url));\nexport default defineConfig({\n  test: {\n    include: ['test/*.test.mjs'],\n    environment: process.env.PAGE ? at('./tools/page.mjs') : 'node',\n    setupFiles: [at('./tools/setup.mjs')],\n    alias: { money: at('./packages/money/src/money.mjs') },\n  },\n});\n",
+            ),
+            (
+                "jest.shared.cjs",
+                "const { join } = require('node:path');\nmodule.exports = {\n  testMatch: ['<rootDir>/test/*.test.cjs'],\n  setupFiles: [join(__dirname, 'tools/setup.cjs')],\n  moduleNameMapper: { '^coins$': join(__dirname, 'packages/money/src/coins.cjs') },\n};\n",
+            ),
+            // An environment that Vitest runs as a page's, without a page.
+            (
+                "tools/page.mjs",
+                "export default { name: 'page', viteEnvironment: 'client', setup: () => ({ teardown() {} }) };\n",
+            ),
+            (
+                "tools/setup.mjs",
+                "import { started } from '../packages/money/src/money.mjs';\nstarted.push('setup');\n",
+            ),
+            (
+                "tools/setup.cjs",
+                "require('../packages/money/src/coins.cjs').started.push('setup');\n",
+            ),
+            ("rules.mjs", "export const rules = [];\n"),
+            ("packages/money/package.json", r#"{ "name": "money" }"#),
+            (
+                "packages/money/vitest.config.mjs",
+                "export { default } from '../../vitest.shared.mjs';\n",
+            ),
+            (
+                "packages/money/jest.config.cjs",
+                "module.exports = require('../../jest.shared.cjs');\n",
+            ),
+            (
+                "packages/money/src/money.mjs",
+                "export const started = [];\nexport class Money {}\nexport function starts() {\n  return started.length;\n}\n",
+            ),
+            (
+                "packages/money/src/coins.cjs",
+                "exports.started = [];\nexports.Coin = class {};\nexports.starts = () => {\n  return exports.started.length;\n};\n",
+            ),
+            (
+                "packages/money/test/money.test.mjs",
+                "import { expect, test } from 'vitest';\nimport { Money } from 'money';\nimport { Money as Same, starts } from '../src/money.mjs';\nimport { rules } from '../rules.mjs';\ntest('same', () => expect(Money).toBe(Same));\ntest('started', () => expect(starts() + rules.length).toBe(1));\n",
+            ),
+            (
+                "packages/money/test/coins.test.cjs",
+                "const { Coin } = require('coins');\nconst { Coin: Same, starts } = require('../src/coins.cjs');\ntest('same', () => expect(Coin).toBe(Same));\ntest('started', () => expect(starts()).toBe(1));\n",
+            ),
+        ],
+    );
+    let project = Project {
+        root: repository.root.join("packages/money"),
+    };
+    std::os::unix::fs::symlink("../../rules.mjs", project.root.join("rules.mjs")).unwrap();
+    repository.commit("rules");
+    for (command, page, line) in [
+        ("vitest run", "", "src/money.mjs:4"),
+        ("vitest run", "1", "src/money.mjs:4"),
+        ("jest", "", "src/coins.cjs:4"),
+    ] {
+        let mut args = vec!["--", "npx"];
+        args.extend(command.split(' '));
+        let ran = project.supercov_with(&args, &[("PAGE", page)]);
+        assert_eq!(ran.code(), 0, "{command}: {}{}", ran.stdout(), ran.stderr());
+        let line = project.supercov(&["runs", "latest", "line", line]);
+        contains_all(&line.succeeds(), &["started ["]);
+    }
+}
+
+/// What fails in a package beside the project is said to fail there, as each
+/// runner says it without Supercov: the copy of that package has another path,
+/// and Mocha, AVA and node:test each shorten a path in their own way, or not.
+#[cfg(unix)]
+#[test]
+fn a_failure_beside_the_project_reads_as_it_does_without_supercov() {
+    let repository = linked_project(
+        "failed-beside",
+        &[
+            ("package.json", r#"{ "name": "all", "private": true }"#),
+            (
+                "packages/own/package.json",
+                r#"{ "name": "own", "type": "module", "main": "index.js", "dependencies": { "helper": "*" } }"#,
+            ),
+            (
+                "packages/own/index.js",
+                "export const own = (n) => {\n  if (n > 1) throw new Error(`own ${n}`);\n  return n;\n};\n",
+            ),
+            (
+                "packages/helper/package.json",
+                r#"{ "name": "helper", "type": "module", "main": "index.js", "dependencies": { "own": "*" } }"#,
+            ),
+            (
+                "packages/helper/index.js",
+                "import { own } from 'own';\n\nexport const help = (n) => {\n  return own(n);\n};\n\nexport const refuse = () => {\n  throw new TypeError('refused');\n};\n",
+            ),
+            (
+                "packages/own/mocha.js",
+                "import { help, refuse } from 'helper';\n\nit('helps', () => help(2));\nit('refuses', () => refuse());\n",
+            ),
+            (
+                "packages/own/ava.js",
+                "import test from 'ava';\nimport { help, refuse } from 'helper';\n\ntest('helps', (t) => t.is(help(2), 2));\ntest('refuses', () => refuse());\n",
+            ),
+            (
+                "packages/own/node.js",
+                "import { test } from 'node:test';\nimport { help, refuse } from 'helper';\n\ntest('helps', () => help(2));\ntest('refuses', () => refuse());\n",
+            ),
+        ],
+    );
+    let project = Project {
+        root: repository.root.join("packages/own"),
+    };
+    for (link, to) in [
+        ("own/node_modules/helper", "../../helper"),
+        ("helper/node_modules/own", "../../own"),
+    ] {
+        let link = repository.root.join("packages").join(link);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(to, link).unwrap();
+    }
+    // Without what differs from run to run, or is Supercov's to say.
+    let said = |ran: &std::process::Output| {
+        let said = [&ran.stdout, &ran.stderr].map(|text| String::from_utf8_lossy(text));
+        let lines = said.iter().flat_map(|text| text.lines());
+        let lines = lines.filter(|line| {
+            !["[supercov]", "[coverage]", "duration_ms"]
+                .iter()
+                .any(|not| line.contains(not))
+        });
+        let word = |word: &&str| !word.trim_matches(['(', ')']).ends_with("ms");
+        let lines = lines.map(|line| line.split(' ').filter(word).collect::<Vec<_>>().join(" "));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let place = repository.root.canonicalize().unwrap();
+    let place = place.join("packages/helper/index.js:8:");
+    for command in [
+        "npx mocha mocha.js",
+        "npx ava ava.js",
+        "node --test --test-reporter=spec node.js",
+    ] {
+        let words = command.split(' ').collect::<Vec<_>>();
+        let mut plain = std::process::Command::new(words[0]);
+        plain.args(&words[1..]).current_dir(&project.root);
+        let plain = plain.output().unwrap();
+        assert!(!plain.status.success(), "{command}");
+        assert!(
+            said(&plain).contains(place.to_str().unwrap()),
+            "{}",
+            said(&plain)
+        );
+        let args = [&["--"], words.as_slice()].concat();
+        let measured = project.supercov_command(&args).output().unwrap();
+        assert_eq!(measured.status.code(), plain.status.code(), "{command}");
+        assert_eq!(said(&measured), said(&plain), "{command}");
+    }
 }
 
 /// A run in one package of a repository has the rest of that around its copy,
@@ -24256,11 +24830,7 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         // A listing's first entry unreadable: the copy's tree, the
         // project's dependencies, their tools, a scope, the outputs.
         ("fs.read_dir entry", "workspace.walk.read-dir", ""),
-        (
-            "fs.read_dir entry",
-            "workspace.link-dependencies.read-dir",
-            "",
-        ),
+        ("fs.read_dir entry", "workspace.link-modules.read-dir", ""),
         ("fs.read_dir entry", "workspace.link-tools.read-dir", ""),
         ("fs.read_dir entry", "workspace.link-package.read-dir", ""),
         (
@@ -24271,7 +24841,7 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         ("fs.read_dir", "workspace.walk.read-dir", ""),
         (
             "fs.read_dir",
-            "workspace.link-dependencies.read-dir",
+            "workspace.link-modules.read-dir",
             "/node_modules: injected",
         ),
         (
@@ -24291,17 +24861,17 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         ),
         (
             "fs.create_dir_all",
-            "workspace.link-dependencies.create-dir-all",
+            "workspace.link-modules.directory",
             ".dependencies: injected",
         ),
         (
             "fs.create_dir_all",
-            "workspace.link-tools.create-dir-all",
+            "workspace.link-modules.tools",
             ".dependencies/.bin: injected",
         ),
         (
             "fs.create_dir_all",
-            "workspace.link-package.create-dir-all",
+            "workspace.link-package.scope",
             ".dependencies/@scope: injected",
         ),
         (
@@ -24337,7 +24907,7 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         ),
         (
             "fs.create_dir_all",
-            "workspace.link-tools.create-dir-all@2",
+            "workspace.link-nested-node-modules.tools",
             "/.bin: injected",
         ),
         (

@@ -119,6 +119,100 @@ struct ScvDoctest : doctest::IReporter {
 };
 const int __scv_doctest = __scv_reports(3) ? (doctest::registerReporter<ScvDoctest>("supercov", 1, false), 1) : 0;
 }
+
+#elif defined(BOOST_AUTO_TEST_SUITE)
+#include <boost/version.hpp>
+#if BOOST_VERSION >= 105900
+#include <boost/test/framework.hpp>
+#include <boost/test/results_collector.hpp>
+#include <boost/test/tree/observer.hpp>
+#include <boost/test/tree/test_unit.hpp>
+#include <string>
+namespace {
+struct ScvBoost : boost::unit_test::test_observer {
+    static void begins(boost::unit_test::test_unit const &t) {
+        const boost::unit_test::const_string file = t.p_file_name;
+        const ::std::string path(file.begin(), file.end()), name = t.full_name();
+        __scv_outside("");
+        __scv_begins(path.c_str(), name.c_str());
+    }
+    void test_unit_start(boost::unit_test::test_unit const &t) override {
+        if (t.p_type == boost::unit_test::TUT_CASE) begins(t);
+    }
+    void test_unit_finish(boost::unit_test::test_unit const &t, unsigned long) override {
+        if (t.p_type != boost::unit_test::TUT_CASE) return;
+        __scv_ends(boost::unit_test::results_collector.results(t.p_id).passed() ? 'p' : 'f');
+    }
+    /* What the test asks for before it runs is not there. */
+    void test_unit_skipped(boost::unit_test::test_unit const &t, boost::unit_test::const_string) override {
+        if (t.p_type != boost::unit_test::TUT_CASE) return;
+        begins(t);
+        __scv_ends('s');
+    }
+};
+ScvBoost __scv_boost_observer;
+const int __scv_boost = __scv_reports(5) ? (boost::unit_test::framework::register_observer(__scv_boost_observer), 1) : 0;
+}
+#endif
+
+#elif defined(TEST_GROUP_BASE)
+#include "CppUTest/TestPlugin.h"
+#include "CppUTest/TestRegistry.h"
+#include "CppUTest/TestResult.h"
+namespace {
+/* Nothing here allocates while a test runs: it would be the test's leak. */
+struct ScvCppUTest : TestPlugin {
+    size_t failures;
+    ScvCppUTest() : TestPlugin("supercov"), failures(0) {}
+    void preTestAction(UtestShell &t, TestResult &result) override {
+        char name[2048];
+        size_t at = 0;
+        {
+            const SimpleString group = t.getGroup(), test = t.getName();
+            for (const char *from = group.asCharString(); *from && at < 1024;) name[at++] = *from++;
+            name[at++] = '.';
+            for (const char *from = test.asCharString(); *from && at < sizeof name - 1;) name[at++] = *from++;
+            name[at] = 0;
+        }
+        const SimpleString file = t.getFile();
+        failures = result.getFailureCount();
+        __scv_outside("");
+        __scv_begins(file.asCharString(), name);
+    }
+    void postTestAction(UtestShell &, TestResult &result) override {
+        __scv_ends(result.getFailureCount() != failures ? 'f' : 'p');
+    }
+};
+/* The plugin that came last hears last how a test went, after those that look
+   for leaks and for calls that were never made. A program adds its own before
+   it runs its tests, so this one comes as they run, from the registry. */
+struct ScvRegistry : TestRegistry {
+    ScvCppUTest plugin;
+    bool added;
+    ScvRegistry() : added(false) {}
+    void runAllTests(TestResult &result) override {
+        if (!added) installPlugin(&plugin);
+        added = true;
+        TestRegistry::runAllTests(result);
+    }
+};
+/* A registry takes a test in front of those it has: twice is in order. */
+void __scv_moves(TestRegistry &from, TestRegistry &to) {
+    for (UtestShell *test = from.getFirstTest(), *next; test; test = next) {
+        next = test->getNext();
+        to.addTest(test);
+    }
+}
+int __scv_listens() {
+    static ScvRegistry registry;
+    TestRegistry &before = *TestRegistry::getCurrentRegistry(), turned;
+    __scv_moves(before, turned);
+    __scv_moves(turned, registry);
+    registry.setCurrentRegistry(&registry);
+    return 1;
+}
+const int __scv_cpputest = __scv_reports(6) && __scv_listens();
+}
 #endif
 #endif
 

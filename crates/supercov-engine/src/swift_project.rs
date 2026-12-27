@@ -30,6 +30,9 @@ pub struct SwiftFiles {
 pub(crate) fn is_output(directory: &Path) -> bool {
     directory.join("workspace-state.json").is_file()
         || directory.file_name() == Some(".build".as_ref())
+        // Where an `xcodebuild -derivedDataPath` has it.
+        || directory.join("Build/Products").is_dir()
+            && directory.join("Logs").is_dir()
 }
 
 fn is_manifest(name: &str) -> bool {
@@ -37,7 +40,7 @@ fn is_manifest(name: &str) -> bool {
 }
 
 /// What a file is by the directories it is in.
-fn beside(file: &str) -> Option<&'static str> {
+pub(crate) fn beside(file: &str) -> Option<&'static str> {
     if let Some(reason) = crate::source_discovery::beside_the_product(file) {
         return Some(reason);
     }
@@ -49,6 +52,7 @@ fn beside(file: &str) -> Option<&'static str> {
             "Sources" | "Source" | "src" | "srcs" => return None,
             "Plugins" => return Some("package plugin"),
             "Snippets" => return Some("example"),
+            "Carthage" | "Pods" | "SourcePackages" => return Some("dependency"),
             _ if directory == "tests"
                 || ["Test", "Tests"].iter().any(|end| directory.ends_with(end)) =>
             {
@@ -101,7 +105,12 @@ impl SwiftFiles {
     fn add(&mut self, path: String, name: &str) {
         if is_manifest(name) || name == "Package.resolved" {
             self.dependency_files.push(path.into());
-        } else if name == ".swift-version" || name.ends_with(".xctestplan") {
+        } else if name == ".swift-version"
+            || name.ends_with(".xctestplan")
+            || name.ends_with(".pbxproj")
+            || name.ends_with(".xcconfig")
+            || name.ends_with(".xcscheme")
+        {
             self.configuration_files.push(path.into());
         } else if name.ends_with(".swift") {
             match beside(&path) {
@@ -124,9 +133,13 @@ pub fn discover_swift_files(root: &Path) -> Result<SwiftFiles, String> {
     Ok(files)
 }
 
-/// Whether a Swift package is here, for a command that does not say what it
+/// Whether a Swift package or an Xcode project is here, for a command that does not say what it
 /// runs.
 pub(crate) fn is_here(root: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::xcode_command::is_here(root) {
+        return true;
+    }
     root.join(MANIFEST).is_file()
 }
 

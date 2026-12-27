@@ -45,6 +45,7 @@ pub mod cpp_natives;
 mod cpp_outline;
 pub mod cpp_project;
 pub mod cpp_run;
+mod cpp_streams;
 mod cpp_strong;
 mod cpp_writer;
 mod cpp_yard;
@@ -71,6 +72,9 @@ mod dart_runners;
 pub mod dart_strong;
 pub mod dart_workspace;
 pub mod decision_shape;
+// Windows links each dependency to where it is installed.
+#[cfg_attr(windows, allow(dead_code))]
+mod dependents;
 #[cfg(unix)]
 pub mod docker_proxy;
 pub mod evidence_archive;
@@ -116,6 +120,7 @@ pub mod jvm_strong;
 mod kotlin_conditions;
 mod kotlin_grammar;
 pub mod lifecycle;
+mod links;
 pub mod metric_selection;
 pub mod mutant_list;
 pub mod mutants_query;
@@ -224,6 +229,14 @@ pub mod test_loads;
 pub mod threads;
 mod typescript_imports;
 pub mod workspace;
+#[cfg(target_os = "macos")]
+mod xcode_build;
+#[cfg(target_os = "macos")]
+mod xcode_command;
+#[cfg(target_os = "macos")]
+mod xcode_plan;
+#[cfg(target_os = "macos")]
+mod xcode_results;
 
 pub use supercov_contracts::CONTRACT_VERSION;
 

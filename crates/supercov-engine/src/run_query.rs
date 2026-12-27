@@ -10,7 +10,7 @@ use crate::{
     coverage_query::CoverageQueryFilters,
     run_store::{
         RawEvidenceMetadata, RunIntegrity, RunInventory, RunTimings, StoredRun,
-        compare_with_checkout, open_or_rebuild_query_index,
+        compare_with_checkout, open_or_build_view_index,
     },
 };
 
@@ -66,7 +66,7 @@ pub fn run_list_query(
         .take(limit)
         .map(|run| {
             // A run whose index cannot be read is listed with the error.
-            let summary = open_or_rebuild_query_index(run).and_then(|container| {
+            let summary = open_or_build_view_index(run, None, view).and_then(|container| {
                 let index = CoverageIndex::new(&container)?;
                 Ok((
                     // fault-site: run-query.run-list-query.summary

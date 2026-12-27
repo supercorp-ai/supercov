@@ -1,6 +1,6 @@
 //! What each number a Ruby probe stores proves.
 //!
-//! The runtime only notes which numbers a phase stored ([`RUBY_HIT_TABLE`]) and
+//! The runtime only notes which numbers a phase stored ([`stored`]) and
 //! writes them as they are. The plan it ran says what each number means, so the
 //! ids, decision vectors and everything they imply are worked out here, once
 //! per key and run rather than once per test in the measured process.
@@ -12,9 +12,37 @@ use crate::ruby_instrumenter::{
     ConditionTree, DerivedLogical, ImpliedPlan, ProbeTarget, RubyProbePlan,
 };
 
-/// The global Hash a probe that only says "this happened" stores into: one
-/// instruction and no call, where a method took a frame and its lookups.
-pub const RUBY_HIT_TABLE: &str = "$__supercov_hit";
+/// The numbers of one block share an array in the runtime, a slot each: what a
+/// probe has already said in a phase is one array read, which finds the slot
+/// filled. The runtime's `BLOCK_BITS`.
+pub const RUBY_BLOCK: u64 = 1 << 14;
+
+/// The global a probe hands its number to the first time a phase has it, whose
+/// answer fills the slot. One statement and no call: a method took a frame
+/// and its lookups, for each statement of each test.
+pub const RUBY_HITS: &str = "$__supercov_hits";
+
+const STORED_OPENS: &str = "(::Supercov::P";
+const STORED_ENDS: &str = "; true))";
+
+/// Record what `number` says, as an expression that is true.
+pub fn stored(number: u64) -> String {
+    let slot = format!(
+        "::Supercov::P{}[{}]",
+        number / RUBY_BLOCK,
+        number % RUBY_BLOCK
+    );
+    format!("({slot} || ({slot} = {RUBY_HITS} << {number}{STORED_ENDS}")
+}
+
+/// The first store of `text` as [`stored`] writes it: what comes before it,
+/// its number, and what comes after.
+pub fn split_stored(text: &str) -> Option<(&str, &str, &str)> {
+    let (before, rest) = text.split_once(STORED_OPENS)?;
+    let (_, rest) = rest.split_once(&format!("{RUBY_HITS} << "))?;
+    let (number, after) = rest.split_once(STORED_ENDS)?;
+    Some((before, number, after))
+}
 
 /// The global Hash of the loops under way, by probe: whether each has entered
 /// its body since it was last reached.
@@ -45,6 +73,26 @@ impl Stored {
             .map(|digit| matches!(digit, b'0'..=b'2').then(|| digit - b'0'))
             .collect::<Option<Vec<_>>>()?;
         Some(Self::Evaluation(key, digits, outcome == "1"))
+    }
+
+    /// The evaluation the runtime keeps as one number: the decision's own in
+    /// the low 32 bits, its outcome above that, then two bits a condition.
+    pub fn numbered_evaluation(number: u64) -> Option<Self> {
+        let mut conditions = number >> 33;
+        let mut digits = Vec::new();
+        while conditions != 0 || digits.is_empty() {
+            let digit = (conditions & 3) as u8;
+            if digit == 3 {
+                return None;
+            }
+            digits.push(digit);
+            conditions >>= 2;
+        }
+        Some(Self::Evaluation(
+            number & u64::from(u32::MAX),
+            digits,
+            number >> 32 & 1 == 1,
+        ))
     }
 }
 
