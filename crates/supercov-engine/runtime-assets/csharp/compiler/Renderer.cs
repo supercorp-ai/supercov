@@ -153,7 +153,7 @@ abstract class Renderer(SyntaxTree tree, SemanticModel model)
     };
 
     /// <summary>Attributes, default parameter values, enum values and constants have no code that runs.</summary>
-    protected static bool HasNoCode(SyntaxNode n) =>
+    public static bool HasNoCode(SyntaxNode n) =>
         n is AttributeListSyntax or ParameterListSyntax or BracketedParameterListSyntax or EnumDeclarationSyntax or UsingDirectiveSyntax || IsConst(n);
 
     protected static SyntaxList<AttributeListSyntax> Attributes(SyntaxNode n) => n switch
@@ -165,9 +165,9 @@ abstract class Renderer(SyntaxTree tree, SemanticModel model)
     };
 
     /// <summary>Whether `[ExcludeFromCodeCoverage]` is on it, or on another part of the same type.</summary>
-    protected bool IsExcluded(SyntaxNode n) =>
+    public static bool IsExcluded(SyntaxNode n, SemanticModel model) =>
         Attributes(n) is { Count: > 0 } lists && lists.Any(l => l.Attributes.Any(a => a.Name.ToString().Split('.')[^1] is "ExcludeFromCodeCoverage" or "ExcludeFromCodeCoverageAttribute"))
-        || n is TypeDeclarationSyntax t && t.Modifiers.Any(SyntaxKind.PartialKeyword) && Model.GetDeclaredSymbol(t) is { } type && Excludes(type);
+        || n is TypeDeclarationSyntax t && t.Modifiers.Any(SyntaxKind.PartialKeyword) && model.GetDeclaredSymbol(t) is { } type && Excludes(type);
 
     public static bool Excludes(ISymbol symbol) => symbol.GetAttributes().Any(a => a.AttributeClass?.Name == "ExcludeFromCodeCoverageAttribute");
 

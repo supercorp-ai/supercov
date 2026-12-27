@@ -37777,10 +37777,9 @@ fn mutants_test_names_each_mistake_in_its_options_before_it_reads_a_run() {
             &project.supercov(help).succeeds(),
             &[
                 "Usage: supercov mutants [options] [-- <test command>]",
-                // Every language with mutants is named, with its tool, and
-                // the ones in preview say so.
+                // Every language with mutants is named, with its tool.
                 "StrykerJS",
-                "in preview",
+                "Mull for C and C++",
                 "mutmut",
                 "cargo-mutants",
                 "Gremlins",
@@ -37804,18 +37803,15 @@ fn mutants_test_names_each_mistake_in_its_options_before_it_reads_a_run() {
     contains_all(
         &weak_help,
         &[
-            "in preview",
             "cargo-mutants",
             "PIT for\nJava and Kotlin",
             "Gremlins",
-            "mutant for Ruby",
+            "mutant\nfor Ruby",
         ],
     );
     let overview = project.supercov(&["--help"]).succeeds();
     assert!(
-        overview.contains(
-            "Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python, PHP; Go and Ruby in preview)"
-        ),
+        overview.contains("Test the tests with mutants (every language but C#):"),
         "{overview}"
     );
 
