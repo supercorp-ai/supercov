@@ -105,7 +105,17 @@ fn cpp(root: &Path) -> Option<Result<Found, String>> {
                 }
             };
             let build = if build.is_empty() { "." } else { build };
-            return found(&["ctest", "--test-dir", build], "CMakeLists.txt".into());
+            let mut command = vec!["ctest", "--test-dir", build];
+            let cache = read(&root.join(build), "CMakeCache.txt");
+            let configuration = match &cache {
+                Some(cache) => crate::cpp_build::one_of_several(cache),
+                // Visual Studio's are what CMake writes there unasked.
+                None => cfg!(windows).then_some("Debug"),
+            };
+            if let Some(configuration) = configuration {
+                command.extend(["-C", configuration]);
+            }
+            return found(&command, "CMakeLists.txt".into());
         }
     }
     crate::cpp_build::MAKEFILES.into_iter().find_map(|file| {

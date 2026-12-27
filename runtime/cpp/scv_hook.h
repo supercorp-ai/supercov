@@ -126,7 +126,13 @@ const int __scv_doctest = __scv_reports(3) ? (doctest::registerReporter<ScvDocte
 /* The file began by calling Unity's runner by the name of this one. */
 #undef UnityDefaultTestRun
 extern void UnityDefaultTestRun(UnityTestFunction, const char *, const int);
-__SCV_SHARED void __scv_unity(UnityTestFunction test, const char *name, const int line) {
+#if defined(_WIN32) && defined(__GNUC__) && !defined(__clang__)
+/* `unity.h` declared it already, and not as this file's own. */
+__attribute__((weak))
+#else
+__SCV_SHARED
+#endif
+void __scv_unity(UnityTestFunction test, const char *name, const int line) {
     const UNITY_COUNTER_TYPE failures = Unity.TestFailures, ignores = Unity.TestIgnores;
 #ifdef __SCV_MUTANTS
     if (!__scv_chosen(name)) return;
