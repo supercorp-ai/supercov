@@ -4251,19 +4251,6 @@ fn known_method_type(object: Option<&str>, name: &str) -> Option<Ty> {
 
 // --- Kotlin ------------------------------------------------------------------------
 
-/// Whether `node` is the receiver of the call, navigation or index chain
-/// around it.
-fn kotlin_chain_receiver(node: Node) -> bool {
-    node.parent().is_some_and(|parent| {
-        matches!(
-            parent.kind(),
-            "call_expression" | "navigation_expression" | "index_expression"
-        ) && named_children(parent)
-            .next()
-            .is_some_and(|first| first.id() == node.id())
-    })
-}
-
 /// Whether `name`, declared by `declaration`, is read in a lambda among the
 /// statements after it.
 fn kotlin_read_in_a_later_lambda(declaration: Node, name: &str, source: &str) -> bool {
@@ -5203,7 +5190,7 @@ impl Enumerator<'_> {
             }
             "call_expression" => {
                 self.note_kotlin_logging(node);
-                if context == Context::Condition || self.kotlin_negated_chain(node) {
+                if context == Context::Condition {
                     self.negate(node);
                 }
                 if let Some(condition) = self.kotlin_checked_compound(node) {
@@ -5222,7 +5209,7 @@ impl Enumerator<'_> {
             }
             "navigation_expression" => {
                 let safe = children(node).any(|child| child.kind() == "?.");
-                if (context == Context::Condition && !safe) || self.kotlin_negated_chain(node) {
+                if context == Context::Condition && !safe {
                     self.negate(node);
                 }
                 let receiver = named_children(node)
@@ -5231,7 +5218,7 @@ impl Enumerator<'_> {
                 self.kotlin_node(receiver, Context::Value);
             }
             "index_expression" | "as_expression" | "this_expression" => {
-                if context == Context::Condition || self.kotlin_negated_chain(node) {
+                if context == Context::Condition {
                     self.negate(node);
                 }
                 self.kotlin_children(node, Context::Value);
@@ -5456,29 +5443,6 @@ impl Enumerator<'_> {
         self.kotlin_node(right, Context::Value);
     }
 
-    /// A call, navigation or index chain the grammar leads with a `!`
-    /// (`!name.isEmpty()`): Kotlin negates the whole chain, one jump to
-    /// negate wherever the chain stands, the outermost chain only.
-    fn kotlin_negated_chain(&self, node: Node) -> bool {
-        if kotlin_chain_receiver(node) {
-            return false;
-        }
-        let mut lead = node;
-        while matches!(
-            lead.kind(),
-            "call_expression" | "navigation_expression" | "index_expression"
-        ) {
-            lead = named_children(lead)
-                .next()
-                .expect("the grammar leads a call, navigation or index with an expression");
-        }
-        lead.id() != node.id()
-            && lead.kind() == "unary_expression"
-            && lead
-                .child_by_field_name("operator")
-                .is_some_and(|op| text(op, self.source) == "!")
-    }
-
     fn kotlin_unary(&mut self, node: Node, context: Context) {
         let operator = node
             .child_by_field_name("operator")
@@ -5488,9 +5452,6 @@ impl Enumerator<'_> {
             .child_by_field_name("argument")
             .expect("the grammar gives a unary expression its operand");
         match operator.as_str() {
-            // `!a.b()` is `!(a.b())`, which the grammar reads as `(!a).b()`:
-            // the chain holds the jump, and `a` is its receiver.
-            "!" if kotlin_chain_receiver(node) => self.kotlin_node(operand, Context::Value),
             "!" => self.kotlin_node(operand, Context::Condition),
             "-" => {
                 if self.kotlin_constant_value(node).is_none()
@@ -5511,7 +5472,13 @@ impl Enumerator<'_> {
                 }
                 self.kotlin_node(operand, Context::Value);
             }
-            "!!" => self.kotlin_node(operand, context),
+            // `a` itself may be null, which no condition is.
+            "!!" => {
+                if context == Context::Condition {
+                    self.negate(node);
+                }
+                self.kotlin_node(operand, Context::Value);
+            }
             _ => self.kotlin_node(operand, Context::Value),
         }
     }
@@ -7312,12 +7279,24 @@ class Local(private val helper: Helper) {
             for (marker, mutants) in expected {
                 assert_eq!(on(&listed, source, marker), mutants, "{marker}: {listed:?}");
             }
-            // A safe call branched on (through `!!`) lists no negation of
-            // its own today: the `?.` is the compiler's null check. PIT may
-            // still negate the `ifeq` on the value `!!` unboxes.
+            // The `ifeq` on the value `!!` unboxes.
             assert_eq!(
                 on(&listed, source, "gauge?.ready"),
-                ["VoidMethodCall:removed"]
+                ["NegateConditionals:negated", "VoidMethodCall:removed"]
+            );
+            // `!` negates the whole of what follows it, once.
+            let source = "package a\n\nfun f(n: Node?) {\n    if (!n!!.has(1)) log()\n    if (!n.a().b) log()\n}\n";
+            let negated = kotlin_mutants("a/Not.kt", source)
+                .into_iter()
+                .filter(|mutant| mutant.mutator == Mutator::NegateConditionals)
+                .map(|mutant| (mutant.start, mutant.original))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                negated,
+                [
+                    ((4, 10), "n!!.has(1)".to_owned()),
+                    ((5, 10), "n.a().b".to_owned())
+                ]
             );
             assert!(kotlin_mutants("a/Empty.kt", "").is_empty());
         }

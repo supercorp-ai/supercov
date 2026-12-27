@@ -14,8 +14,10 @@ const PREC = {
   ADD: 10,
   MULTIPLY: 11,
   AS: 12,
-  CALL: 13,
-  UNARY: 14,
+  // `!a.b()` is `!(a.b())`, and `-a!!.b` is `-((a!!).b)`.
+  PREFIX: 13,
+  CALL: 14,
+  POSTFIX: 15,
 };
 
 module.exports = grammar({
@@ -28,6 +30,7 @@ module.exports = grammar({
     [$.if_expression, $.parenthesized_expression],
 
     [$.binary_expression, $.call_expression],
+    [$.unary_expression, $.binary_expression, $.call_expression],
     [$.binary_expression, $.in_expression, $.call_expression],
     [$.binary_expression, $.infix_expression, $.call_expression],
     [$.binary_expression, $.range_expression, $.call_expression],
@@ -103,6 +106,7 @@ module.exports = grammar({
     '$',
     // between a property's accessors when an annotation starts the second
     $._accessor_semi,
+    $._not_in,
   ],
 
   inline: $ => [
@@ -699,16 +703,16 @@ module.exports = grammar({
       $.anonymous_function,
     ),
 
-    unary_expression: $ => prec.left(PREC.UNARY, choice(
-      seq(
+    unary_expression: $ => choice(
+      prec.left(PREC.PREFIX, seq(
         field('operator', choice('++', '--', '+', '-', '!')),
         field('argument', $.expression),
-      ),
-      seq(
+      )),
+      prec.left(PREC.POSTFIX, seq(
         field('argument', $.expression),
         field('operator', choice('++', '--', '!!')),
-      ),
-    )),
+      )),
+    ),
 
     // A declaration under annotations and an annotated expression are both valid readings of
     // `@A @B class X { ... }` and `@A annotation class X`; without a preference the parser picked
@@ -759,7 +763,7 @@ module.exports = grammar({
 
     in_expression: $ => prec.left(PREC.IN, seq(
       field('left', $.expression),
-      choice('in', '!in'),
+      choice('in', alias($._not_in, '!in')),
       field('right', $.expression),
     )),
 
@@ -931,7 +935,7 @@ module.exports = grammar({
     ),
 
     range_test: $ => seq(
-      choice(alias($._in, 'in'), '!in'),
+      choice(alias($._in, 'in'), alias($._not_in, '!in')),
       $.expression,
     ),
 

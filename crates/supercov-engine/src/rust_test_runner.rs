@@ -375,7 +375,7 @@ fn shown_without_capture(line: &[u8]) -> bool {
 /// A command line split the way POSIX `sh` splits a script's: quotes group,
 /// `''` and `""` are an empty word, and inside double quotes a backslash
 /// escapes only `$`, `` ` ``, `"`, `\` and a newline.
-fn shell_words(value: &str) -> Result<Vec<String>, RustTestRunnerError> {
+pub(crate) fn shell_words(value: &str) -> Result<Vec<String>, RustTestRunnerError> {
     let mut words = Vec::new();
     let mut current = String::new();
     // A word can be empty (`''`), so whether one has begun is its own fact.
