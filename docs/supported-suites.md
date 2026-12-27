@@ -1237,7 +1237,7 @@ counts for that test. What code hands to another thread or to a dispatch queue
 counts for the run and for no test. So does a program that a test starts on
 macOS, and a Swift Testing exit test there; on Linux both are credited to the
 test. A tag of Swift Testing stays a tag, so `--tag slow` picks the tests with
-`.tags(.slow)`.
+`.tags(.slow)`, from Swift 6.3 on: 6.2 tells nobody of a test's tags.
 
 What counts as source is the Swift of the targets the package describes, tests
 excluded. The C, C++ and Objective-C in a package is not measured, nor are
