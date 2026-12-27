@@ -59,6 +59,221 @@ fn project(label: &str, files: &[(&str, &str)]) -> Project {
     project
 }
 
+/// Does what Meson does of a project of one test.
+#[cfg(unix)]
+const MESON: &str = r#"#!/bin/sh
+case $1 in
+setup)
+    [ $# = 3 ] || { [ "$2" = -Dmode=fast ] && [ "$CC" = cc ] || exit 3; shift; }
+    mkdir -p "$2/meson-private"
+    echo "$3" > "$2/meson-private/coredata.dat" ;;
+compile)
+    from=$(cat "$3/meson-private/coredata.dat")
+    cc -o "$3/w_test" "$from/src/w.c" "$from/tests/w_test.c" ;;
+test)
+    "$3/w_test" ;;
+esac
+"#;
+
+/// A build that Meson set up is set up in the copy with the same options and
+/// compiler, and one that is not there yet as Meson would.
+#[cfg(unix)]
+#[test]
+fn a_build_of_meson_is_set_up_again_in_the_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-meson",
+        &[
+            ("meson.build", "project('w', 'c')\n"),
+            (".gitignore", "build/\n"),
+            ("tools/meson", MESON),
+        ],
+    );
+    let meson = project.root.join("tools/meson");
+    std::fs::set_permissions(&meson, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![project.root.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let paths = std::env::join_paths(paths).unwrap().into_string().unwrap();
+    let measures = |variables: &[(&str, &str)]| {
+        let mut settings = vec![("PATH", paths.as_str())];
+        settings.extend(variables);
+        let ran = project.supercov_with(&["--", "meson", "test", "-C", "build"], &settings);
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        let said = ran.stderr();
+        assert!(said.contains("coverage: 1 test(s) across 1"), "{said}");
+    };
+    measures(&[]);
+    project.write(
+        "build/meson-private/cmd_line.txt",
+        "[options]\nmode = fast\n",
+    );
+    project.write(
+        "build/meson-info/intro-compilers.json",
+        r#"{"host": {"c": {"exelist": ["ccache", "cc"]}}}"#,
+    );
+    measures(&[]);
+    // Set up already, and with a compiler somebody named.
+    measures(&[("CC", "cc")]);
+}
+
+/// A compiler with the options of Visual Studio's, for the systems it is not
+/// for.
+#[cfg(unix)]
+const CL: &str = r##"#!/bin/sh
+# Takes the options of cl and says what it does as cl would, with cc for the
+# work. A line with `REFUSED` is an error for as long as a probe is in it: at
+# its first letter, in the column and so many lines below that `REFUSED@9+2`
+# says. `NOTED` is one that only a note says the place of, and with `NEVER` no
+# file is taken that has any of Supercov's.
+set -e
+objects= object= program= stops= checks= includes= flags= sources=
+while [ $# -gt 0 ]; do
+    case $1 in
+    /c) stops=1 ;;
+    /Zs) checks=1 ;;
+    /showIncludes) includes=1 ;;
+    /Fo*) object=${1#/Fo} ;;
+    /Fe*) program=${1#/Fe} ;;
+    /I) flags="$flags -I$2"; shift ;;
+    /I*) flags="$flags -I${1#/I}" ;;
+    /D*) flags="$flags -D${1#/D}" ;;
+    *.c) sources="$sources $1" ;;
+    *.obj) objects="$objects $1" ;;
+    /*.c) sources="$sources $1" ;;
+    esac
+    shift
+done
+failed=0
+for source in $sources; do
+    echo "${source##*/}"
+    [ -z "$includes" ] || echo 'Note: including file: C:/sdk/stdio.h'
+    awk -v file="$source" '
+        /^#line [0-9]+/ { row = $2 - 1; next }
+        { row++ }
+        /REFUSED|NOTED/ && /__scv|__SCV/ {
+            column = 1
+            below = 0
+            if (match($0, /@[0-9]+/)) column = substr($0, RSTART + 1, RLENGTH - 1)
+            if (match($0, /@[0-9]+[+][0-9]+/)) below = substr($0, RSTART + index(substr($0, RSTART), "+"), 1)
+            place = file "(" row + below "," column "): "
+            if (/NOTED/) print "C:/sdk/stdio.h(1): fatal error C1000: refused\n" place "note: by this"
+            else print place "error C2000: refused"
+            bad = 1
+        }
+        /NEVER/ { never = row }
+        /scv_rt[.]h/ { ours = 1 }
+        END {
+            if (never && ours) { print file "(" never "): error C3000: never"; bad = 1 }
+            exit bad
+        }' "$source" || { failed=2; continue; }
+    [ -z "$checks" ] || continue
+    name=${source##*/}
+    case $object in
+    '') to=${name%.c}.obj ;;
+    */) to=$object${name%.c}.obj ;;
+    *) to=$object ;;
+    esac
+    cc -w $flags -c -o "$to" "$source" 2> cl.err || { sed 's/^\([^:]*\):\([0-9]*\):\([0-9]*\): error:/\1(\2,\3): error C1000:/' cl.err; failed=2; continue; }
+    # What the linker would be told.
+    if objcopy -O binary --only-section=.scv --set-section-flags .scv=alloc "$to" cl.scv 2> cl.err; then
+        od -An -v -tu4 -w4 cl.scv | awk '{ printf " /FAILIFMISMATCH:\"scv%d=1\"", $1 }' > cl.told
+        objcopy --remove-section=.scv --add-section .drectve=cl.told "$to"
+    fi
+    objects="$objects $to"
+done
+[ $failed = 0 ] && [ -z "$stops$checks" ] && cc -o "${program:-a.out}" $objects
+exit $failed
+"##;
+
+/// Every way an error can point at a probe: into it, by a note, on its line,
+/// and near it.
+#[cfg(unix)]
+const REFUSED: &str = r##"#include "w.h"
+int doubled(int n)
+{
+    if (n > 7) return 7;   /* REFUSED@16 */
+
+    if (n > 8) {
+        n -= 8;            /* NOTED@9 */
+    }
+
+    if (n > 9) return 9;   /* REFUSED@70 */
+
+
+
+    if (n > 10) return 10; /* REFUSED@1+2 */
+#ifdef ELSEWHERE
+    return 3;
+#endif
+    return n * 2;
+}
+"##;
+
+/// Where the compiler has Visual Studio's options, what it refuses is taken
+/// out by the errors it writes, one file at a time; and a file it takes no
+/// probe in is compiled as it is.
+#[cfg(unix)]
+#[test]
+fn what_a_compiler_like_visual_studio_s_refuses_is_taken_out() {
+    use std::os::unix::fs::PermissionsExt;
+    if !has(&MAKE) {
+        return;
+    }
+    // What Microsoft's own leaves in an object is put there by a tool that
+    // macOS does not have.
+    let microsoft = cfg!(target_os = "linux").then_some("cl");
+    for name in std::iter::once("clang-cl").chain(microsoft) {
+        let tool = format!("tools/{name}");
+        let project = project(
+            name,
+            &[
+                (
+                    "Makefile",
+                    "test: w_test\n\t./w_test\n\nw_test: src/w.c tests/w_test.c\n\t$(CC) /nologo /I src /c src/w.c tests/w_test.c\n\t$(CC) /nologo /Few_test w.obj w_test.obj\n",
+                ),
+                (".gitignore", "cl.*\n"),
+                ("src/w.h", "int doubled(int n);\n"),
+                ("src/w.c", REFUSED),
+                (&tool, CL),
+            ],
+        );
+        let compiler = project.root.join(&tool);
+        std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut paths = vec![project.root.join("tools")];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let paths = std::env::join_paths(paths).unwrap().into_string().unwrap();
+        let measures = || {
+            let compiler = format!("CC={name}");
+            let command = ["--", "make", "test", &compiler];
+            let ran = project.supercov_with(&command, &[("PATH", &paths)]);
+            assert_eq!(ran.code(), 0, "{}", ran.stderr());
+            let file = ["runs", "latest", "file", "src/w.c", "--limit", "0"];
+            project.supercov(&file).succeeds()
+        };
+        let said = measures();
+        contains_all(
+            &said,
+            &["the compiler refuses a probe in 4 statement(s) or function(s) of this file"],
+        );
+        // What it took says what ran.
+        assert!(!said.contains("return n * 2"), "{said}");
+        edit_later(
+            &project,
+            "src/w.c",
+            "return n * 2;",
+            "return n * 2; // NEVER",
+        );
+        let said = measures();
+        contains_all(
+            &said,
+            &["Not measured: the compiler refused this file with probes in it"],
+        );
+    }
+}
+
 /// Whether the run made to fail at `place` did: a fault nothing reaches
 /// would leave the run to pass for any reason.
 fn fired_at(stderr: &str, place: &str) -> bool {
@@ -701,6 +916,47 @@ fn mutants_run_the_way_their_tests_can() {
     is("run", "killed");
 }
 
+/// A project that was configured and built where it is, as Autotools does:
+/// nothing is configured again, the objects without probes are not taken for
+/// those with them, and a second run compiles nothing.
+#[test]
+fn a_build_beside_the_sources_goes_on() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-beside",
+        &[
+            (
+                "Makefile",
+                "include config.mk\ncheck: t\n\t$(top)/t\nt: w.o w_test.o\n\t$(CC) -o $@ w.o w_test.o\n\
+                 w.o: src/w.c config.h\n\t$(CC) -c -o $@ src/w.c\n\
+                 w_test.o: tests/w_test.c\n\t$(CC) -c -o $@ tests/w_test.c\n\
+                 config.h: a.in\n\techo configured; touch $@\n\
+                 config.mk: config.h\n\techo configured; echo top = $(CURDIR) > $@\n.PHONY: check\n",
+            ),
+            ("a.in", ""),
+            ("src/w.c", "int two(int n) { return n == 2; }\n"),
+            (
+                "tests/w_test.c",
+                "int two(int);\nint main(void) { return !two(2); }\n",
+            ),
+        ],
+    );
+    let built = std::process::Command::new(MAKE[0])
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    for (compiled, at) in [(true, "first"), (false, "second")] {
+        let ran = project.supercov(&["--", "make", "check"]);
+        let said = ran.succeeds();
+        assert!(!said.contains("configured"), "{at}: {said}");
+        assert_eq!(said.contains("src/w.c"), compiled, "{at}: {said}");
+        contains_all(&ran.stderr(), &["1 test(s) across 1 source file(s)"]);
+    }
+}
+
 /// What a makefile writes a program's output to may be what is tested.
 #[test]
 fn a_command_that_reads_what_a_program_said_judges_its_mutants() {
@@ -725,6 +981,65 @@ fn a_command_that_reads_what_a_program_said_judges_its_mutants() {
     let said = verdicts(&project);
     let expected = ["src/w.c:1 n == 2 -> n != 2: killed"];
     assert_eq!(said, expected, "{} {}", ran.stdout(), ran.stderr());
+}
+
+/// What Automake runs is a test each: a script by what it returns, whatever
+/// its programs write and whoever reads it, as only `test-driver` knows.
+#[cfg(unix)]
+#[test]
+fn a_test_of_automake_is_one_and_judges_its_mutants() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-automake",
+        &[
+            (
+                "Makefile",
+                "check: tool\n\tcd tests && for t in said.sh kept.sh skipped.sh; do \\\n\t  sh ../config/test-driver \\\n\t    --test-name $$t --log-file $$t.log --trs-file $$t.trs --color-tests no -- ./$$t; \\\n\tdone; ! grep FAIL *.trs\ntool: src/w.c src/main.c\n\t$(CC) -o $@ $^\n.PHONY: check\n",
+            ),
+            (
+                "config/test-driver",
+                "log=$4 trs=$6\nshift 9\n\"$@\" > $log 2>&1\ncase $? in 0) r=PASS;; 77) r=SKIP;; *) r=FAIL;; esac\necho \":test-result: $r\" > $trs\n",
+            ),
+            (
+                "src/w.c",
+                "int two(int n) { return n == 2; }\nint more(int n) { return n > 2; }\n",
+            ),
+            (
+                "src/main.c",
+                "#include <stdio.h>\n#include <stdlib.h>\nint two(int);\nint more(int);\nint main(int count, char **words) {\n  int n = atoi(words[1]);\n  (void)count;\n  puts(two(n) ? \"two\" : more(n) ? \"more\" : \"less\");\n  return 0;\n}\n",
+            ),
+            (
+                "tests/said.sh",
+                "#!/bin/sh\ntest \"$(../tool 2)\" = two && ../tool 1 | grep less\n",
+            ),
+            (
+                "tests/kept.sh",
+                "#!/bin/sh\n../tool 3 > kept.txt\ngrep more kept.txt\n",
+            ),
+            ("tests/skipped.sh", "#!/bin/sh\n../tool 5\nexit 77\n"),
+        ],
+    );
+    for script in ["said.sh", "kept.sh", "skipped.sh"] {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(project.root.join("tests").join(script), mode).unwrap();
+    }
+    let ran = project.supercov(&["mutants", "--file", "src/w.c", "--", "make", "check"]);
+    contains_all(&ran.stderr(), &["3 test(s) across 2 source file(s)"]);
+    let said = verdicts(&project);
+    let expected = [
+        "src/main.c:8 puts(two(n) ? \"two\" : more(n) ? \"more\" : \"less\") -> removed: not run",
+        "src/w.c:1 n == 2 -> n != 2: killed",
+        "src/w.c:2 n > 2 -> n <= 2: killed",
+        "src/w.c:2 n > 2 -> n >= 2: survived",
+    ];
+    assert_eq!(said, expected, "{} {}", ran.stdout(), ran.stderr());
+    let found = project.supercov(&["runs", "latest", "line", "src/w.c:1"]);
+    contains_all(
+        &found.stdout(),
+        &["tests/said.sh", "tests/kept.sh", "tests/skipped.sh"],
+    );
 }
 
 /// A pass that cannot read its plan or write what it found, or whose build

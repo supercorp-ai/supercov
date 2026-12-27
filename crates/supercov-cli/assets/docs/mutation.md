@@ -21,7 +21,7 @@ counts and verdicts can be compared with that tool's:
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
-| C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Unity, `ctest` and any test program |
+| C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity, `ctest` and any test program |
 | Swift | Muter 17, all eight operators | Full, under XCTest and Swift Testing with `swift test`, on Linux and macOS |
 
 Each language was validated against its tool on public projects (see
@@ -621,7 +621,7 @@ no mutants shows none of this.
 | Ruby | RSpec, Minitest, test-unit, Cucumber |
 | PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
 | Dart | `dart test`, `flutter test` |
-| C, C++ | GoogleTest, Catch2, doctest, Unity, `ctest`, any other test program |
+| C, C++ | GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity, `ctest`, any other test program |
 | Swift | XCTest, Swift Testing; `swift test` |
 
 ### JavaScript and TypeScript
@@ -1042,7 +1042,9 @@ file.
   memory.
 - **`ctest`'s own rules** hold: a test with `PASS_REGULAR_EXPRESSION`,
   `WILL_FAIL` or `SKIP_RETURN_CODE` is run and judged by `ctest`, and a script
-  test runs whole.
+  test runs whole. So does a script of Automake's `TESTS`. Elsewhere, a program
+  whose output something else reads has its mutants judged by your whole
+  command.
 
 Limits: arithmetic between objects of a class, pointer minus integer and
 operators given as a macro's argument are not mutated, nor is what a macro's

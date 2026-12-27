@@ -486,13 +486,16 @@ impl Relays {
             relays.push(relay_terminal(terminal, names.clone()));
         }
         if let Some((pipe, to)) = targets.both {
+            crate::cpp_streams::given(&pipe);
             relays.push(relay(pipe, to, names.clone()));
             return Self(relays);
         }
         if let (Some(pipe), Some(to)) = (child.stdout.take(), targets.stdout) {
+            crate::cpp_streams::given(&pipe);
             relays.push(relay(pipe, to, names.clone()));
         }
         if let (Some(pipe), Some(to)) = (child.stderr.take(), targets.stderr) {
+            crate::cpp_streams::given(&pipe);
             relays.push(relay(pipe, to, names.clone()));
         }
         Self(relays)

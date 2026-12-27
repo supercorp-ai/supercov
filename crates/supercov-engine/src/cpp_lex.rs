@@ -243,6 +243,15 @@ impl<'a> Lexed<'a> {
     }
 
     /// The text of token `index`, empty where there is none.
+    /// `text`, which has these tokens, as it is to be parsed: nothing where it
+    /// declares nothing. A list of numbers that a file includes is one long
+    /// mistake to the parser, which then takes seconds.
+    pub(crate) fn to_parse<'t>(&self, text: &'t [u8]) -> &'t [u8] {
+        let mut tokens = 0..self.tokens.len();
+        let declares = tokens.any(|index| matches!(self.text(index), b"{" | b";"));
+        if declares { text } else { &[] }
+    }
+
     pub(crate) fn text(&self, index: usize) -> &'a [u8] {
         let token = self.tokens.get(index);
         token.map_or(b"", |token| &self.bytes[token.start..token.end])
@@ -305,6 +314,18 @@ mod tests {
             (token.kind, text)
         });
         texts.collect()
+    }
+
+    #[test]
+    fn a_list_that_declares_nothing_is_not_parsed() {
+        for (text, parsed) in [
+            ("0144, ';', \"{\", // ;\n", false),
+            ("int a;", true),
+            ("f {}", true),
+        ] {
+            let text = text.as_bytes();
+            assert_eq!(!Lexed::of(text).to_parse(text).is_empty(), parsed);
+        }
     }
 
     #[test]
