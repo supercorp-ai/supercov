@@ -1689,12 +1689,23 @@ pub(crate) fn replace_cached_workspace(
     root: &Path,
     lock: &ProjectLock,
 ) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
+    replace_workspace_as_asked(root, lock, &BTreeSet::new(), Asked::default())
+}
+
+/// [`replace_cached_workspace`] with what a language's copy has otherwise,
+/// and without the project's own files and directories in `left`.
+pub(crate) fn replace_workspace_as_asked(
+    root: &Path,
+    lock: &ProjectLock,
+    left: &BTreeSet<String>,
+    asked: Asked<'_>,
+) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
     swap_in_copy(
         root,
         lock,
         &[],
-        &BTreeSet::new(),
-        Asked::default(),
+        left,
+        asked,
         None,
         &mut SystemWorkspaceOperations,
     )
@@ -1728,6 +1739,12 @@ pub(crate) fn keep_times(replaced: &Path, workspace: &Path) {
             Some(kind) if kind.is_dir() && !ours => keep_times(&before, &now),
             Some(kind) if kind.is_file() && same_bytes(&before, &now) => {
                 let _ = keep_time(&before, &now);
+            }
+            // The copies of macOS and Windows have the project's times, and
+            // an edit made while the last run was building is older there
+            // than what that run built without it.
+            Some(kind) if kind.is_file() => {
+                let _ = give_time(&now, SystemTime::now());
             }
             _ => {}
         }
@@ -2202,6 +2219,18 @@ fn copy_and_project(root: &Path, workspace: &Path) -> Vec<(String, String)> {
     places
 }
 
+/// The same places in small letters too: a test report of .NET's names what
+/// was tested so (the `storage` of a `.trx` file's tests).
+fn with_small_letters(mut places: Vec<(String, String)>) -> Vec<(String, String)> {
+    let small = places
+        .iter()
+        .map(|(copy, project)| (copy.to_lowercase(), project.to_lowercase()))
+        .collect::<Vec<_>>();
+    places.extend(small);
+    places.sort_by_key(|(copy, _)| std::cmp::Reverse(copy.len()));
+    places
+}
+
 /// The text of a file the command wrote, with the copy's directory replaced
 /// by the project's, when the file is text that names the copy.
 ///
@@ -2324,9 +2353,11 @@ pub fn sync_command_outputs(
 /// Maven and Gradle compile into the tree, `target/` and `build/`, and what
 /// they compile there is the copy's: only the reports they write beside it
 /// are the command's own. Cargo builds outside the copy. PHP compiles
-/// nothing into the tree, but a tool may pack the sources there are.
+/// nothing into the tree, but a tool may pack the sources there are. .NET
+/// builds into the tree too, and what it builds holds the runtime's library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandOutputs {
+    CSharp,
     JavaScript,
     Go,
     Jvm,
@@ -2490,12 +2521,16 @@ pub fn sync_outputs_of(
     // files of which a handful imported the runtime; the others (chunks with
     // probes, manifests naming workspace paths) were copied, and a later
     // `next start` in the project would have served an instrumented build.
-    let places = copy_and_project(root, workspace);
+    let mut places = copy_and_project(root, workspace);
+    if kind == CommandOutputs::CSharp {
+        places = with_small_letters(places);
+    }
     let mut changed = Vec::new();
     let mut built = BTreeSet::new();
     let mut built_directories = BuiltDirectories::new(root);
     let mut cargo_targets = CargoTargets::new(workspace);
     let mut gradle_projects = BTreeMap::new();
+    let mut dotnet_builds = crate::csharp_project::Builds::of(workspace);
     for (relative, state) in &current {
         if baseline.entries.get(relative) == Some(state)
             || run_state(relative)
@@ -2531,6 +2566,11 @@ pub fn sync_outputs_of(
                         // module that records coverage.
                         built.insert(relative.clone());
                         built_directories.add(relative);
+                    }
+                }
+                CommandOutputs::CSharp => {
+                    if dotnet_builds.made(relative) {
+                        built.insert(relative.clone());
                     }
                 }
                 CommandOutputs::Go => {
@@ -3929,9 +3969,10 @@ mod tests {
 
     use super::*;
 
-    /// A new copy's files are all newer than the last build. What did not
-    /// change takes its old time back; what did, or is new, keeps its own,
-    /// and so does what is no source of a build.
+    /// A new copy's files are all newer than the last build, or as old as the
+    /// project's. What did not change takes its old time back, and what did
+    /// has the time of now; what is new, or no source of a build, keeps its
+    /// own.
     #[test]
     fn only_what_a_new_copy_holds_unchanged_keeps_its_time() {
         let base = std::env::temp_dir().join(format!("supercov-keep-times-{}", unique()));
@@ -3953,6 +3994,9 @@ mod tests {
                 .set_modified(old)
                 .unwrap();
         }
+        // Edited while the last run was building, in a copy that has the
+        // project's times.
+        give_time(&workspace.join("grown/b.rs"), old).unwrap();
         #[cfg(unix)]
         for directory in ["same", "grown"] {
             fs::open_with(OpenOptions::new().read(true), replaced.join(directory))
