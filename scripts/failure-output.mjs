@@ -1,7 +1,7 @@
 // What a failing test prints is what it prints without Supercov: the same
 // file, line and column under every failure, and no frame of Supercov's.
 //
-//   node scripts/failure-output.mjs python ruby go rust php csharp dart cpp node ava tap
+//   node scripts/failure-output.mjs python ruby go rust php csharp dart cpp swift node ava tap
 //
 // Each language gets the same small project: a function that refuses a short
 // key, a test that meets the refusal, and a test whose comparison fails. Its
@@ -359,8 +359,32 @@ languages.cpp = () => {
     'tests/crypto_test.cpp': '#include <cassert>\n#include <string>\n\nint seal(const char *key, int body);\n\nint main(int, char **words)\n{\n    const std::string which = words[1];\n    if (which == "refuses")\n        return seal("ab", 1);\n    if (which == "throws")\n        return seal("abcd", 10);\n    assert(seal("abcd", 1) == 3);\n}\n',
   });
   compare('assert', root, 'make', ['-k', 'test'], {
+    // On Windows it says the name it was started by, which has its ending.
+    tidy: (line) => line.replace(/^make\.EXE: /u, 'make: '),
     expects: [/\bcrypto\.cpp.*\b7\b/u, /\bcrypto_test\.cpp.*\b13\b/u, /src\/crypto\.cpp$/u],
   });
+};
+
+// XCTest's failures and Swift Testing's, and an error that a test throws. A
+// condition of two parts and a loop stand before the lines the tests name.
+languages.swift = () => {
+  const root = project({
+    'Package.swift': '// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(\n    name: "Shop",\n    platforms: [.macOS(.v13)],\n    targets: [\n        .target(name: "Shop"),\n        .testTarget(name: "ShopTests", dependencies: ["Shop"]),\n    ]\n)\n',
+    'Sources/Shop/Crypto.swift': 'public struct ShortKey: Error {}\n\nfunc kind(_ key: String) -> Int {\n    for length in [0, 4] {\n        if key.count == length || length > 4 && key != "" { return length }\n    }\n    return 2\n}\n\npublic func seal(_ key: String, _ body: String) throws -> String {\n    if key.count < 4 { throw ShortKey() }\n    return kind(key) == 4 ? body.uppercased() : body\n}\n\npublic func sealLater(_ key: String?) async throws -> String {\n    try await Task.sleep(nanoseconds: 1_000_000)\n    return try seal(key ?? "", "b")\n}\n',
+    'Tests/ShopTests/CryptoTests.swift': 'import XCTest\n\n@testable import Shop\n\nfinal class CryptoTests: XCTestCase {\n    func testCompares() throws {\n        XCTAssertEqual(try seal("abcd", "y"), "Z")\n    }\n\n    func testFailsLater() async throws {\n        let sealed = try await sealLater(nil)\n        XCTAssertEqual(sealed, "B")\n    }\n\n    func testRefusesAShortKey() throws {\n        XCTAssertEqual(try seal("ab", "x"), "X")\n    }\n}\n',
+    'Tests/ShopTests/SealTests.swift': 'import Testing\n\n@testable import Shop\n\n@Suite(.serialized) struct SealTests {\n    @Test func compares() throws {\n        #expect(try seal("abcd", "y") == "Z")\n    }\n\n    @Test func failsLater() async throws {\n        let sealed = try await sealLater(nil)\n        #expect(sealed == "B")\n    }\n}\n',
+  });
+  compare('XCTest and Swift Testing', root, 'swift', ['test'], {
+    // How far the build is and how long things took. Swift Testing starts its
+    // lines with a sign that says how it can draw.
+    tidy: (line) =>
+      /^\[(?:\d+\s?\/\s?\d+\]|[A-Z][\w-]* [^\]]*\]$)|^(?:Building for|Build complete|Compiling|Fetching|warning: 'shop')/u.test(line)
+        ? ''
+        : line.replaceAll(/\d{4}-\d\d-\d\d (?:at )?\d\d:\d\d:\d\d\.\d+|\(?\d+[.,]\d+\)? (?:\(\d+[.,]\d+\) )?sec(?:onds|s)?|0x[0-9a-f]+/gu, ''),
+    expects: [/Tests[\\/]ShopTests[\\/]CryptoTests\.swift:7: error: /u, /: error: .*testFailsLater.*ShortKey/u, / at SealTests\.swift:7:9: /u],
+  });
+  const run = spawnSync(binary, ['runs', 'latest', '--json'], { cwd: root, encoding: 'utf8' });
+  assert.equal(JSON.parse(run.stdout).data.testOutcomes.failed, 5, `each test is told apart\n${run.stdout}`);
 };
 
 const moduleSource = 'export function seal(key, body) {\n  if (key.length < 4) {\n    throw new Error("key too short");\n  }\n  return { key, body: body.toUpperCase() };\n}\n';

@@ -1,0 +1,1192 @@
+//! Which of a Swift package's mutants its tests notice.
+//!
+//! The package was built once with every mutant in it (`crate::swift_build`).
+//! Its tests first run as the user's command has them run, with no mutant on,
+//! which says what each test reaches and how long it takes. Then every mutant
+//! gets test processes of its own, with it switched on from their start, that
+//! run only the tests that reach it and stop at the first failure.
+//!
+//! One failure is no proof where tests share a file or a port with those that
+//! run beside them, or fail now and then. So the test that failed has to fail
+//! again, the same tests have to pass where no mutant is on, and what has also
+//! failed without a mutant has to come back five times.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead as _, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::child_signal_guard::{
+    ChildSignalGuard, kill_group, process_group, register_group, status,
+};
+use crate::fault_fs as fs;
+use crate::fault_process::Launch as _;
+use crate::strong_driver::{PHASE, STOPPED_AT};
+use crate::strong_plan::Verdict;
+use crate::swift_build::{Built, Package};
+use crate::swift_evidence::{Recorded, XCTEST, read_swift_evidence};
+use crate::swift_map::Text;
+use crate::swift_mutants::candidate;
+use crate::swift_tools::{MUTANT_VARIABLE, Toolchain, found};
+
+/// The number that no mutant has: a process gets it that is to run without
+/// one, and leaves no evidence behind.
+const NONE: u32 = u32::MAX;
+
+/// What a set of tests may take beside a multiple of what it took.
+const SPARE: Duration = Duration::from_secs(10);
+
+/// How many tests one process is asked for by name.
+const TOGETHER: usize = 1000;
+
+/// How often a failure has to come back that has also come without a mutant.
+const TIMES: usize = 5;
+
+/// How often a test process is looked at.
+const LOOK: Duration = Duration::from_millis(5);
+
+/// The verdicts, as they are reached.
+pub(crate) struct Results {
+    path: PathBuf,
+    file: Mutex<std::fs::File>,
+}
+
+impl Results {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        // fault-site: swift-judge.results
+        let file = fs::open_with(&options, path);
+        let file = file.map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            file: Mutex::new(file),
+        })
+    }
+
+    /// Whether the pass was told to stop: what that cut short says nothing.
+    fn stopped(&self) -> bool {
+        self.path.with_file_name(STOPPED_AT).exists()
+    }
+
+    fn record(&self, id: &str, verdict: &Verdict) {
+        let mut line = serde_json::to_value(verdict).expect("plain data serializes");
+        line["id"] = id.into();
+        self.line(&line);
+    }
+
+    fn line(&self, line: &Value) {
+        if self.stopped() {
+            return;
+        }
+        let mut file = self.file.lock().expect("no thread panics with it");
+        // One that cannot be written is one without a verdict.
+        let _ = fs::write_all(&mut file, format!("{line}\n").as_bytes());
+    }
+
+    /// How each mutant fared so far, by its id.
+    fn known(&self) -> BTreeMap<String, String> {
+        let lines = fs::read_to_string(&self.path).unwrap_or_default();
+        let lines = lines
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        lines
+            .filter_map(|line| {
+                Some((
+                    line["id"].as_str()?.to_owned(),
+                    line["status"].as_str()?.to_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    /// Gives `verdict` to every mutant of the plan that has none.
+    pub(crate) fn record_rest(&self, plan: &Path, verdict: &Verdict) -> Result<(), String> {
+        let known = self.known();
+        let plan = Plan::read(plan)?;
+        let rest = plan.mutants.iter().filter(|mutant| mutant.is_open());
+        rest.filter(|mutant| !known.contains_key(&mutant.id))
+            .for_each(|mutant| self.record(&mutant.id, verdict));
+        Ok(())
+    }
+}
+
+/// A verdict that no test gave.
+pub(crate) fn verdict(status: &str, reason: Option<String>) -> Verdict {
+    Verdict {
+        status: status.into(),
+        killed_by: None,
+        tests: 0,
+        duration_ms: 0,
+        reason,
+    }
+}
+
+/// What the pass is to do, as every driver is told.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Plan {
+    tests: Vec<PlanTest>,
+    mutants: Vec<PlanMutant>,
+    #[serde(default = "three")]
+    timeout_factor: f64,
+}
+
+fn three() -> f64 {
+    3.0
+}
+
+#[derive(Deserialize)]
+struct PlanTest {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct PlanMutant {
+    id: String,
+    file: String,
+    #[serde(default)]
+    decided: Option<Value>,
+    candidates: Vec<PlanCandidate>,
+}
+
+#[derive(Deserialize)]
+struct PlanCandidate {
+    test: usize,
+}
+
+impl PlanMutant {
+    fn is_open(&self) -> bool {
+        self.decided.is_none()
+    }
+}
+
+impl Plan {
+    fn read(path: &Path) -> Result<Self, String> {
+        // fault-site: swift-judge.plan
+        let plan = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        serde_json::from_slice(&plan).map_err(|error| format!("{}: {error}", path.display()))
+    }
+}
+
+/// A test that passed without a mutant.
+struct Test {
+    name: String,
+    id: String,
+    is_xctest: bool,
+    milliseconds: u64,
+    place: Option<(String, usize)>,
+}
+
+/// A mutant to be judged.
+struct Judged<'a> {
+    id: &'a str,
+    number: u32,
+    /// The tests that reach it, by their place in [`Trial::tests`].
+    tests: Vec<usize>,
+    /// Whether code that ran for no test reached it too.
+    outside: bool,
+}
+
+/// What starts some tests, and how many it starts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Start {
+    program: PathBuf,
+    arguments: Vec<OsString>,
+    tests: Vec<usize>,
+}
+
+/// How a test process ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ended {
+    Passed,
+    /// With the line that says so, and the test of XCTest that was running.
+    Failed(String, Option<String>),
+    /// It ended well, without having run all that it was asked for.
+    Short,
+    Late(String),
+}
+
+/// What a mutant's tests say of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Said {
+    Survived,
+    Killed {
+        line: String,
+        by: Option<usize>,
+    },
+    Late(String),
+    /// They fail or end early with no mutant on too, and others passed.
+    Unclear,
+}
+
+/// A bundle of tests, by the name of its module.
+#[derive(Debug, PartialEq, Eq)]
+struct Bundle {
+    name: String,
+    path: PathBuf,
+}
+
+struct Trial<'a> {
+    built: &'a Built,
+    /// The user's own `swift test`.
+    arguments: &'a [OsString],
+    results: &'a Results,
+    directory: PathBuf,
+    environment: Vec<(OsString, OsString)>,
+    bundles: Vec<Bundle>,
+    tests: Vec<Test>,
+    factor: f64,
+    /// How long all tests took, and whether they passed.
+    whole: Duration,
+    sound: bool,
+    memory: u64,
+    /// Whether each set of tests passes by itself.
+    proved: Mutex<HashMap<Start, Arc<OnceLock<bool>>>>,
+    /// What fails now and then with no mutant on, by the line that says so.
+    noise: Mutex<BTreeSet<String>>,
+    /// Two of the user's commands at once would wait for each other.
+    turn: Mutex<()>,
+    starts: AtomicUsize,
+}
+
+/// Runs the user's `swift test` on what was `built`, and then every mutant of
+/// the plan beside `results`. Returns what the command itself exits with.
+pub(crate) fn judge(built: Built, results: &Path, arguments: &[OsString]) -> i32 {
+    let _guard = ChildSignalGuard::install();
+    let phase = results.with_file_name(PHASE);
+    let judged = run(built, results, arguments, &phase);
+    let _ = fs::remove_file(&phase);
+    judged.unwrap_or_else(|why| {
+        eprintln!("[supercov] the mutants of this package are not judged: {why}");
+        1
+    })
+}
+
+fn run(
+    mut built: Built,
+    results: &Path,
+    arguments: &[OsString],
+    phase: &Path,
+) -> Result<i32, String> {
+    let plan = Plan::read(&results.with_file_name("plan.json"))?;
+    let results = Results::open(results)?;
+    let _ = fs::write(phase, "running the tests without a mutant");
+    let started = Instant::now();
+    let mut command = command_of(&built.toolchain, arguments);
+    command.current_dir(&built.from);
+    let ended = status(&mut command).map_err(|error| format!("swift: {error}"))?;
+    let whole = started.elapsed();
+    let packages = [(built.place.clone(), std::mem::take(&mut built.package))];
+    let recorded = read_swift_evidence(&built.copy, &packages, &[0])?;
+    let [(_, package)] = packages;
+    built.package = package;
+    let _ = fs::remove_file(phase);
+
+    let known = results.known();
+    let open = plan.mutants.iter().filter(|mutant| {
+        // One command may test the same code more than once.
+        mutant.is_open()
+            && !matches!(
+                known.get(&mutant.id).map(String::as_str),
+                Some("killed" | "timeout" | "unviable")
+            )
+    });
+    let open = open.map(|mutant| (mutant.id.as_str(), mutant));
+    let open = open.collect::<BTreeMap<_, _>>();
+    let (tests, places) = tests_of(&recorded, &plan);
+    let mut judged = Vec::new();
+    let mut found_in_build = BTreeSet::new();
+    for (file, source) in &built.package.files {
+        if source.mutants.is_empty() {
+            continue;
+        }
+        let path = built.place.join("authored").join(file);
+        // fault-site: swift-judge.authored
+        let text = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let text = Text::new(&text);
+        for (index, mutant) in source.mutants.iter().enumerate() {
+            let id = candidate(file, &text, mutant).id;
+            let Some((id, planned)) = open.get_key_value(id.as_str()) else {
+                continue;
+            };
+            found_in_build.insert(*id);
+            if !mutant.placed {
+                results.record(id, &not_placed(&built.package, file, mutant));
+                continue;
+            }
+            let reached = (source.base + mutant.by) as usize;
+            let chosen = planned.candidates.iter();
+            let chosen = chosen.filter_map(|candidate| places.get(&candidate.test).copied());
+            let chosen = chosen
+                .filter(|test| recorded.tests[&tests[*test].name].probes.contains(&reached))
+                .collect::<Vec<_>>();
+            let outside = recorded.outside.contains(&reached);
+            if chosen.is_empty() && !outside {
+                if !known.contains_key(*id) {
+                    let why = "no test reached it when the tests ran for this pass";
+                    results.record(id, &verdict("survived", Some(why.into())));
+                }
+                continue;
+            }
+            judged.push(Judged {
+                id,
+                number: source.base + index as u32,
+                tests: chosen,
+                outside,
+            });
+        }
+    }
+    for (id, mutant) in &open {
+        if built.package.files.contains_key(&mutant.file) && !found_in_build.contains(id) {
+            let why = "its file has changed since the run: measure it again";
+            results.record(id, &verdict("error", Some(why.into())));
+        }
+    }
+    let environment = environment_of_tests(&built.toolchain);
+    let workers = workers();
+    let trial = Trial {
+        bundles: bundles_of(&built),
+        directory: built.from.join(&built.launch.package),
+        environment,
+        arguments,
+        results: &results,
+        tests,
+        factor: plan.timeout_factor,
+        whole,
+        sound: ended.success(),
+        memory: memory_of_one(workers),
+        proved: Mutex::default(),
+        noise: Mutex::default(),
+        turn: Mutex::default(),
+        starts: AtomicUsize::new(0),
+        built: &built,
+    };
+    let judging = Instant::now();
+    let doubts = trial.judge_all(&judged, workers);
+    results.line(&json!({
+        "summary": true,
+        "driver": "swift",
+        "mutants": judged.len(),
+        "workers": workers,
+        "baselineMs": whole.as_millis() as u64,
+        "mutantsMs": judging.elapsed().as_millis() as u64,
+        "processes": trial.starts.load(Ordering::Relaxed),
+        "doubts": doubts,
+    }));
+    Ok(ended.code().unwrap_or(1))
+}
+
+fn command_of(toolchain: &Toolchain, arguments: &[OsString]) -> Command {
+    let mut command = Command::new(found(&toolchain.environment, "swift"));
+    let environment = toolchain.environment.iter();
+    command
+        .args(arguments)
+        .env_clear()
+        .envs(environment.map(|(name, value)| (name, value)));
+    command
+}
+
+/// Why a mutant is not in the build.
+fn not_placed(package: &Package, file: &str, mutant: &crate::swift_build::Mutant) -> Verdict {
+    match package.said_of(file, mutant) {
+        Some(said) => verdict("unviable", Some(format!("the compiler refused it: {said}"))),
+        None => verdict(
+            "error",
+            Some("the compiler takes no choice between two versions of this code".into()),
+        ),
+    }
+}
+
+/// The tests that passed, each with the plan's number of it.
+fn tests_of(recorded: &Recorded, plan: &Plan) -> (Vec<Test>, HashMap<usize, usize>) {
+    let (mut tests, mut places) = (Vec::new(), HashMap::new());
+    for (number, test) in plan.tests.iter().enumerate() {
+        let Some(record) = recorded.tests.get(&test.name) else {
+            continue;
+        };
+        if record.status == "passed" {
+            places.insert(number, tests.len());
+            tests.push(Test {
+                name: test.name.clone(),
+                id: test.id.clone(),
+                is_xctest: record.runner == XCTEST,
+                milliseconds: record.milliseconds.unwrap_or_default(),
+                place: record.place.clone(),
+            });
+        }
+    }
+    (tests, places)
+}
+
+/// How many mutants are run at once: `SUPERCOV_STRONG_WORKERS`, or half the
+/// machine's processors, for most test processes keep more than one busy.
+fn workers() -> usize {
+    let asked = std::env::var("SUPERCOV_STRONG_WORKERS").ok();
+    let asked = asked.and_then(|asked| asked.parse::<usize>().ok());
+    asked.filter(|workers| *workers > 0).unwrap_or_else(|| {
+        let processors = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+        (processors / 2).max(1)
+    })
+}
+
+/// How much memory one test process may take before it is taken for one that
+/// does not end: its part of the machine's, and no less than one gigabyte.
+#[cfg(unix)]
+fn memory_of_one(workers: usize) -> u64 {
+    // SAFETY: `sysconf` reads no memory of this program's.
+    let (pages, size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    let whole = u64::try_from(pages).unwrap_or_default() * u64::try_from(size).unwrap_or_default();
+    (whole / (workers as u64 + 1)).max(1 << 30)
+}
+
+/// Swift is not measured where this is not known.
+#[cfg(not(unix))]
+fn memory_of_one(_workers: usize) -> u64 {
+    u64::MAX
+}
+
+/// How much memory a process has, where the system says it.
+#[cfg(target_os = "macos")]
+fn memory_of(pid: u32) -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::zeroed();
+    // SAFETY: the call fills a structure of the version that it is told.
+    let failed = unsafe {
+        libc::proc_pid_rusage(
+            pid.cast_signed(),
+            libc::RUSAGE_INFO_V0,
+            usage.as_mut_ptr().cast(),
+        )
+    };
+    // SAFETY: it is filled, and was all zeros before.
+    (failed == 0).then(|| unsafe { usage.assume_init() }.ri_phys_footprint)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn memory_of(pid: u32) -> Option<u64> {
+    let said = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let pages = said.split(' ').nth(1)?.parse::<u64>().ok()?;
+    // SAFETY: `sysconf` reads no memory of this program's.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(pages * u64::try_from(size).ok()?)
+}
+
+#[cfg(not(unix))]
+fn memory_of(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// The environment that `swift test` gives the tests it starts, as far as they
+/// need it, without what costs time when a test crashes.
+fn environment_of_tests(toolchain: &Toolchain) -> Vec<(OsString, OsString)> {
+    let mut environment = toolchain.environment.clone();
+    environment.push(("SWIFT_BACKTRACE".into(), "enable=no".into()));
+    // A build with `--enable-code-coverage` writes a file for each process.
+    environment.push(("LLVM_PROFILE_FILE".into(), "/dev/null".into()));
+    if cfg!(target_os = "macos") {
+        let platform = developer(toolchain).join("Platforms/MacOSX.platform/Developer");
+        for (name, place) in [
+            ("DYLD_FRAMEWORK_PATH", "Library/Frameworks"),
+            ("DYLD_LIBRARY_PATH", "usr/lib"),
+        ] {
+            environment.push((name.into(), platform.join(place).into()));
+        }
+    }
+    environment
+}
+
+/// Where Xcode keeps its programs.
+fn developer(toolchain: &Toolchain) -> PathBuf {
+    let said = toolchain.run("xcode-select", &["-p"], None);
+    let said = said.map(|said| String::from_utf8_lossy(&said.stdout).trim().to_owned());
+    said.unwrap_or_default().into()
+}
+
+/// The bundles of tests that the build made.
+fn bundles_of(built: &Built) -> Vec<Bundle> {
+    let mut words = vec!["build", "--show-bin-path"];
+    words.extend(built.launch.options.iter().map(String::as_str));
+    let said = built.toolchain.run("swift", &words, Some(&built.from));
+    let said = said.map(|said| String::from_utf8_lossy(&said.stdout).trim().to_owned());
+    // Without any, only the user's own command can run the tests.
+    let entries = said.ok().and_then(|place| fs::read_dir(place).ok());
+    let mut bundles = entries
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| bundle_at(&entry.ok()?.path()))
+        .collect::<Vec<_>>();
+    bundles.sort_by(|one, other| one.name.cmp(&other.name));
+    bundles
+}
+
+/// A Mac has a directory for each; elsewhere it is a program.
+fn bundle_at(path: &Path) -> Option<Bundle> {
+    let name = path.file_name()?.to_str()?;
+    let name = if cfg!(target_os = "macos") {
+        name.strip_suffix(".xctest")?
+    } else {
+        let name = name
+            .strip_suffix("-test-runner")
+            .or_else(|| name.strip_suffix(".xctest"))?;
+        path.is_file().then_some(name)?
+    };
+    Some(Bundle {
+        name: name.to_owned(),
+        path: path.to_owned(),
+    })
+}
+
+/// `text` with nothing in it that a pattern reads as anything but itself.
+fn escaped(text: &str) -> String {
+    let mut pattern = String::new();
+    for letter in text.chars() {
+        if letter.is_ascii_punctuation() && letter != '_' && letter != '`' && letter != '/' {
+            pattern.push('\\');
+        }
+        pattern.push(letter);
+    }
+    pattern
+}
+
+/// How long some tests may take.
+fn limit(factor: f64, took: Duration) -> Duration {
+    SPARE + took.mul_f64(factor.max(1.0))
+}
+
+impl Trial<'_> {
+    /// Judges every mutant, and says how many verdicts were in doubt.
+    fn judge_all(&self, judged: &[Judged], workers: usize) -> usize {
+        // Those whose failure did not come again are looked at with nothing
+        // else running.
+        let alone = Mutex::new(Vec::new());
+        let killed = Mutex::new(Vec::new());
+        crate::threads::parallel_map_up_to(judged, workers, |mutant| {
+            if self.results.stopped() {
+                return;
+            }
+            let started = Instant::now();
+            let said = self.tried(mutant);
+            let Said::Killed { line, by } = &said else {
+                self.record(mutant, &said, started);
+                return;
+            };
+            if self.again(mutant, *by) {
+                self.record(mutant, &said, started);
+                killed
+                    .lock()
+                    .expect("no thread panics")
+                    .push((mutant, line.clone()));
+            } else {
+                alone
+                    .lock()
+                    .expect("no thread panics")
+                    .push((mutant, line.clone()));
+            }
+        });
+        let alone = alone.into_inner().expect("no thread panics");
+        let mut doubts = alone.len();
+        for (mutant, line) in alone {
+            let started = Instant::now();
+            let said = self.tried(mutant);
+            if !matches!(said, Said::Killed { .. }) {
+                self.noise
+                    .lock()
+                    .expect("no thread panics")
+                    .insert(shape(&line));
+            }
+            self.record(mutant, &said, started);
+            if matches!(said, Said::Killed { .. }) {
+                killed
+                    .lock()
+                    .expect("no thread panics")
+                    .push((mutant, line));
+            }
+        }
+        // A failure that comes without a mutant too can come twice by chance.
+        for (mutant, line) in killed.into_inner().expect("no thread panics") {
+            if !self
+                .noise
+                .lock()
+                .expect("no thread panics")
+                .contains(&shape(&line))
+            {
+                continue;
+            }
+            doubts += 1;
+            let started = Instant::now();
+            let said = (2..TIMES).map(|_| self.tried(mutant));
+            let mut said = said.filter(|said| !matches!(said, Said::Killed { .. } | Said::Late(_)));
+            if let Some(said) = said.next() {
+                self.record(mutant, &said, started);
+            }
+        }
+        doubts
+    }
+
+    fn record(&self, mutant: &Judged, said: &Said, started: Instant) {
+        let (status, by, reason) = match said {
+            Said::Survived => ("survived", None, None),
+            Said::Killed { by, .. } => ("killed", *by, None),
+            Said::Late(why) => ("timeout", None, Some(why.clone())),
+            Said::Unclear => {
+                let why = "the tests that reach it fail without a mutant too when they run by themselves, and so does the command";
+                ("error", None, Some(why.to_owned()))
+            }
+        };
+        let verdict = Verdict {
+            status: status.into(),
+            killed_by: by.map(|test| self.tests[test].id.clone()),
+            tests: mutant.tests.len() as u64,
+            duration_ms: started.elapsed().as_millis() as u64,
+            reason,
+        };
+        self.results.record(mutant.id, &verdict);
+    }
+
+    /// What the tests that reach `mutant` say of it.
+    fn tried(&self, mutant: &Judged) -> Said {
+        let mut said = Said::Survived;
+        if !mutant.tests.is_empty() {
+            said = self.asked(mutant, false);
+            if said == Said::Unclear {
+                // Tests that share something across suites can fail in a
+                // selection that never runs like that: suite by suite then.
+                said = self.asked(mutant, true);
+            }
+        }
+        // Where something outside of every test reached it as well, such as a
+        // program that a test started, only all of the command can tell.
+        match said {
+            Said::Survived if !mutant.outside => said,
+            Said::Survived | Said::Unclear => self.everything(mutant.number),
+            said => said,
+        }
+    }
+
+    fn asked(&self, mutant: &Judged, by_suite: bool) -> Said {
+        let mut unclear = false;
+        for start in self.starts_of(&mutant.tests, by_suite) {
+            match self.twice_late(&start, mutant.number) {
+                Ended::Passed => {}
+                Ended::Short => unclear = true,
+                _ if !self.passes(&start) => unclear = true,
+                Ended::Late(why) => return Said::Late(why),
+                Ended::Failed(line, running) => {
+                    let by = self.culprit(&line, running.as_deref(), &start.tests);
+                    return Said::Killed { line, by };
+                }
+            }
+        }
+        if unclear {
+            Said::Unclear
+        } else {
+            Said::Survived
+        }
+    }
+
+    /// How tests end with a mutant, late only where they are so twice: a
+    /// machine that is busy with something else can hold them up once.
+    pub(crate) fn twice_late(&self, start: &Start, mutant: u32) -> Ended {
+        match self.one(start, mutant) {
+            Ended::Late(_) => self.one(start, mutant),
+            ended => ended,
+        }
+    }
+
+    /// Whether the same tests pass with no mutant on, asked once and only
+    /// after they failed with one.
+    fn passes(&self, start: &Start) -> bool {
+        let answer = {
+            let mut proved = self.proved.lock().expect("no thread panics");
+            proved.entry(start.clone()).or_default().clone()
+        };
+        *answer.get_or_init(|| match self.one(start, NONE) {
+            Ended::Passed => true,
+            Ended::Failed(line, _) => {
+                self.noise
+                    .lock()
+                    .expect("no thread panics")
+                    .insert(shape(&line));
+                false
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether `by` fails again with the mutant on, by itself.
+    fn again(&self, mutant: &Judged, by: Option<usize>) -> bool {
+        by.is_some_and(|test| {
+            let starts = self.starts_of(&[test], false);
+            let mut ended = starts.iter().map(|start| self.one(start, mutant.number));
+            ended.any(|ended| matches!(ended, Ended::Failed(..) | Ended::Late(_)))
+        })
+    }
+
+    /// What starts `tests`: a process for each library and bundle, or for each
+    /// suite of theirs, those that took the least first.
+    fn starts_of(&self, tests: &[usize], by_suite: bool) -> Vec<Start> {
+        let mut groups = BTreeMap::<_, Vec<usize>>::new();
+        for test in tests {
+            let one = &self.tests[*test];
+            let suite = one
+                .name
+                .rsplit_once('/')
+                .map_or(&*one.name, |(suite, _)| suite);
+            let suite = if by_suite { suite } else { "" };
+            let module = one.name.split('.').next().unwrap_or_default();
+            groups
+                .entry((module, one.is_xctest, suite))
+                .or_default()
+                .push(*test);
+        }
+        let mut groups = groups.into_iter().collect::<Vec<_>>();
+        groups.sort_by_key(|(_, tests)| self.took(tests));
+        let starts = groups.iter().flat_map(|((module, is_xctest, _), tests)| {
+            let bundle = self.bundle_of(module);
+            let parts = tests.chunks(TOGETHER);
+            parts.filter_map(move |tests| Some(self.start(bundle?, *is_xctest, tests)))
+        });
+        starts.collect()
+    }
+
+    /// The bundle that a module's tests are in: its own, or the package's one.
+    fn bundle_of(&self, module: &str) -> Option<&Bundle> {
+        let is = |bundle: &&Bundle| {
+            let letters = bundle.name.chars();
+            let name = letters.map(|letter| {
+                if letter.is_alphanumeric() {
+                    letter
+                } else {
+                    '_'
+                }
+            });
+            name.eq(module.chars())
+        };
+        match self.bundles.as_slice() {
+            [only] => Some(only),
+            bundles => bundles.iter().find(is),
+        }
+    }
+
+    fn start(&self, bundle: &Bundle, is_xctest: bool, tests: &[usize]) -> Start {
+        let names = tests.iter().map(|test| self.tests[*test].name.as_str());
+        let words = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        let list = || names.clone().collect::<Vec<_>>().join(",");
+        let filters = || {
+            names.clone().flat_map(|name| {
+                let name = name.split('(').next().unwrap_or_default();
+                ["--filter".into(), format!("^{}\\(", escaped(name)).into()]
+            })
+        };
+        let path = &bundle.path;
+        let (program, arguments) = if cfg!(target_os = "macos") {
+            if is_xctest {
+                let agent = "Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest";
+                let mut arguments = words(&["-XCTest", &list()]);
+                arguments.push(path.into());
+                (self.developer().join(agent), arguments)
+            } else {
+                let binary = path.join("Contents/MacOS").join(&bundle.name);
+                let helper = "libexec/swift/pm/swiftpm-testing-helper";
+                // `usr/lib/swift/host` is where the toolchain's libraries are.
+                let toolchain = self.built.toolchain.host.ancestors().nth(3);
+                let mut arguments = words(&["--test-bundle-path"]);
+                arguments.extend([binary.clone().into(), binary.into()]);
+                arguments.extend(words(&["--testing-library", "swift-testing"]));
+                arguments.extend(filters());
+                (toolchain.unwrap_or(Path::new("/")).join(helper), arguments)
+            }
+        } else if is_xctest {
+            let mut arguments = Vec::new();
+            if path.extension() != Some(OsStr::new("xctest")) {
+                arguments = words(&["--testing-library", "xctest"]);
+            }
+            arguments.push(list().into());
+            (path.clone(), arguments)
+        } else {
+            let mut arguments = words(&["--testing-library", "swift-testing"]);
+            arguments.extend(filters());
+            (path.clone(), arguments)
+        };
+        Start {
+            program,
+            arguments,
+            tests: tests.to_vec(),
+        }
+    }
+
+    /// Xcode's directory, as the environment of the tests has it.
+    fn developer(&self) -> PathBuf {
+        let mut frameworks = self.environment.iter().rev();
+        let frameworks = frameworks.find(|(name, _)| name == "DYLD_LIBRARY_PATH");
+        let platform = frameworks.map(|(_, place)| Path::new(place));
+        let developer = platform.and_then(|place| place.ancestors().nth(5));
+        developer.unwrap_or(Path::new("/")).to_owned()
+    }
+
+    fn took(&self, tests: &[usize]) -> Duration {
+        let took = tests.iter().map(|test| self.tests[*test].milliseconds);
+        Duration::from_millis(took.sum())
+    }
+
+    /// Runs one test process with the mutant of that number on.
+    fn one(&self, start: &Start, mutant: u32) -> Ended {
+        let mut command = Command::new(&start.program);
+        command
+            .args(&start.arguments)
+            .current_dir(&self.directory)
+            .env_clear()
+            .envs(self.environment.iter().map(|(name, value)| (name, value)))
+            .env(MUTANT_VARIABLE, mutant.to_string());
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        let limit = limit(self.factor, self.took(&start.tests));
+        let (ended, ran) = watched(&mut command, limit, self.memory, true);
+        match ended {
+            Ended::Passed if ran < start.tests.len() => Ended::Short,
+            ended => ended,
+        }
+    }
+
+    /// Runs the user's own command with the mutant of that number on.
+    fn everything(&self, mutant: u32) -> Said {
+        if !self.sound {
+            return Said::Unclear;
+        }
+        let _turn = self.turn.lock().expect("no thread panics");
+        let mut late = None;
+        // It has to fail twice, as a single test has to.
+        for _ in 0..2 {
+            let mut command = command_of(&self.built.toolchain, self.arguments);
+            command
+                .current_dir(&self.built.from)
+                .env(MUTANT_VARIABLE, mutant.to_string());
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            let limit = limit(self.factor, self.whole);
+            match watched(&mut command, limit, u64::MAX, false).0 {
+                Ended::Passed | Ended::Short => return Said::Survived,
+                Ended::Late(why) => {
+                    late = Some(why);
+                    break;
+                }
+                Ended::Failed(..) => {}
+            }
+        }
+        match late {
+            Some(why) => Said::Late(why),
+            None => Said::Killed {
+                line: String::new(),
+                by: None,
+            },
+        }
+    }
+
+    /// The test, of those that were started, that a line says has failed.
+    fn culprit(&self, line: &str, running: Option<&str>, tests: &[usize]) -> Option<usize> {
+        if let [only] = tests {
+            return Some(*only);
+        }
+        let named = |name: &str| {
+            let mut tests = tests.iter().copied();
+            tests.find(|test| self.tests[*test].name.ends_with(name))
+        };
+        if let Some(name) = running {
+            return named(name);
+        }
+        // Where it failed is in the test itself more often than not: the last
+        // of that file's that begins above it.
+        let (file, at) = place_of(line)?;
+        let begins = tests.iter().filter_map(|test| {
+            let (of, begins) = self.tests[*test].place.as_ref()?;
+            (*of == file && *begins <= at).then_some((*begins, *test))
+        });
+        begins.max().map(|(_, test)| test)
+    }
+}
+
+/// The file and the line of ` at PricesTests.swift:12:3`.
+fn place_of(line: &str) -> Option<(String, usize)> {
+    line.match_indices(" at ").find_map(|(at, mark)| {
+        let mut parts = line[at + mark.len()..].split(':');
+        let (file, line) = (parts.next()?, parts.next()?);
+        let line = line.parse().ok()?;
+        file.ends_with(".swift").then(|| (file.to_owned(), line))
+    })
+}
+
+/// A line without what differs from one time to the next, such as times and
+/// addresses, but with the place it names.
+fn shape(line: &str) -> String {
+    let mut shape = String::new();
+    let mut before = ' ';
+    let mut in_place = false;
+    for letter in line.chars() {
+        if letter.is_ascii_digit() {
+            if !before.is_ascii_digit() {
+                in_place = before == ':';
+            }
+            if in_place || before != '0' {
+                shape.push(if in_place { letter } else { '0' });
+            }
+            before = if in_place { letter } else { '0' };
+            continue;
+        }
+        shape.push(letter);
+        before = letter;
+    }
+    shape
+}
+
+/// Whether a line says that a test failed.
+fn says_failed(line: &str) -> bool {
+    [": error: ", " recorded an issue ", "Fatal error"]
+        .iter()
+        .any(|mark| line.contains(mark))
+        || line.contains(" failed after ") && line.contains("Test ")
+}
+
+/// `Class/test` of `Test Case '-[Module.Class test]' started.` on a Mac, or of
+/// `Test Case 'Class.test' started at …`.
+fn started_in(line: &str) -> Option<String> {
+    let (name, rest) = line.split_once("Test Case '")?.1.split_once('\'')?;
+    if !rest.starts_with(" started") {
+        return None;
+    }
+    let name = name.trim_start_matches("-[").trim_end_matches(']');
+    let (class, method) = name.rsplit_once([' ', '.'])?;
+    let class = class.rsplit('.').next()?;
+    Some(format!(".{class}/{method}"))
+}
+
+/// How many tests a line says have run: `Executed 3 tests, with 0 failures`
+/// or `Test run with 3 tests in 1 suite passed`.
+fn ran_in(line: &str) -> Option<usize> {
+    let rest = line
+        .split_once("Executed ")
+        .or_else(|| line.split_once("Test run with "))?
+        .1;
+    let (number, rest) = rest.split_once(' ')?;
+    rest.starts_with("test").then(|| number.parse().ok())?
+}
+
+/// What a test process said of itself.
+#[derive(Default)]
+struct Heard {
+    failure: Option<(String, Option<String>)>,
+    ran: usize,
+}
+
+/// Starts `command`, and ends it at the first failure it reports, or once it
+/// has taken too long or too much: how it ended, and how many tests it says it
+/// ran. The user's own command runs to its end, which is what counts for it.
+fn watched(command: &mut Command, limit: Duration, memory: u64, stops: bool) -> (Ended, usize) {
+    let failed = |line: String| (Ended::Failed(line, None), 0);
+    let Ok((read, write)) = std::io::pipe() else {
+        return failed("no pipe could be made".into());
+    };
+    let Ok(other) = write.try_clone() else {
+        return failed("no pipe could be made".into());
+    };
+    command.stdin(Stdio::null()).stdout(write).stderr(other);
+    process_group(command);
+    let started = Instant::now();
+    // fault-site: swift-judge.start
+    let launched = command.launch();
+    // The ends that it writes to are its own from here on.
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = match launched {
+        Ok(child) => child,
+        Err(error) => return failed(error.to_string()),
+    };
+    let _registered = register_group(&child);
+    let (tell, told) = mpsc::channel();
+    let heard = crate::threads::spawn(move || {
+        let mut heard = Heard::default();
+        let mut running = None;
+        let mut read = BufReader::new(read);
+        let mut line = Vec::new();
+        while read
+            .read_until(b'\n', &mut line)
+            .is_ok_and(|count| count > 0)
+        {
+            let text = String::from_utf8_lossy(&line);
+            running = started_in(&text).or(running);
+            heard.ran = heard.ran.max(ran_in(&text).unwrap_or_default());
+            if stops && heard.failure.is_none() && says_failed(&text) {
+                let text = text.trim().chars().take(300).collect();
+                heard.failure = Some((text, running.clone()));
+                let _ = tell.send(());
+            }
+            line.clear();
+        }
+        heard
+    });
+    let mut late = None;
+    let status = loop {
+        match told.recv_timeout(LOOK) {
+            Ok(()) => break None,
+            // It closed what it writes to, and has yet to end.
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(LOOK),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            break Some(status);
+        }
+        if started.elapsed() > limit {
+            late = Some(format!("no end after {:.0} s", limit.as_secs_f64()));
+        } else if memory_of(child.id()).is_some_and(|has| has > memory) {
+            late = Some(format!("no end at {} MB of memory", memory >> 20));
+        }
+        if late.is_some() {
+            break None;
+        }
+    };
+    // What it started and left behind would keep the pipe open.
+    kill_group(&mut child);
+    if status.is_none() {
+        let _ = child.wait();
+    }
+    let heard = heard.join().unwrap_or_default();
+    let ended = match (heard.failure, late, status) {
+        (Some((line, running)), ..) => Ended::Failed(line, running),
+        (None, Some(why), _) => Ended::Late(why),
+        (None, None, Some(status)) if status.success() => Ended::Passed,
+        (None, None, status) => {
+            let how = status.map(|status| status.to_string());
+            Ended::Failed(how.unwrap_or_default(), None)
+        }
+    };
+    (ended, heard.ran)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_names_where_it_is() {
+        let said = "✘ Test sum() recorded an issue at PricesTests.swift:12:3: no";
+        assert_eq!(place_of(said), Some(("PricesTests.swift".into(), 12)));
+        for said in [
+            "at 12:3",
+            "looked at 12:3",
+            "looked at A.swift",
+            "at A.swift:b:c",
+        ] {
+            assert_eq!(place_of(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_failure_is_the_same_one_at_another_time() {
+        for (one, other) in [
+            ("failed after 0.123 seconds", "failed after 12.4 seconds"),
+            (
+                "object 0x1f3 at A.swift:12:3",
+                "object 0x7f9 at A.swift:12:3",
+            ),
+        ] {
+            assert_eq!(shape(one), shape(other), "{one}");
+        }
+        assert_ne!(shape("A.swift:12:3"), shape("A.swift:13:3"));
+    }
+
+    #[test]
+    fn what_test_libraries_write_is_read() {
+        for (line, failed) in [
+            (
+                "/a/B.swift:3: error: -[M.C test] : XCTAssertEqual failed",
+                true,
+            ),
+            ("✘ Test a() recorded an issue at B.swift:3:1", true),
+            ("B.swift:3: Fatal error: Index out of range", true),
+            ("✘ Test a() failed after 0.001 seconds with 1 issue.", true),
+            ("the download failed after 3 tries", false),
+            ("Test a() passed after 0.001 seconds.", false),
+        ] {
+            assert_eq!(says_failed(line), failed, "{line}");
+        }
+        for (line, running) in [
+            ("Test Case '-[M.C test]' started.", Some(".C/test")),
+            ("Test Case 'C.test' started at 2026-12-27", Some(".C/test")),
+            ("Test Case '-[M.C test]' passed (0.001 seconds).", None),
+            ("Test Suite 'All tests' started.", None),
+            ("Test Case 'x' started", None),
+            ("Test Case 'x", None),
+        ] {
+            assert_eq!(started_in(line).as_deref(), running, "{line}");
+        }
+        for (line, ran) in [
+            ("\t Executed 3 tests, with 0 failures", Some(3)),
+            ("Test run with 1 test in 1 suite passed", Some(1)),
+            ("Executed 3 statements", None),
+            ("Executed many tests", None),
+            ("Executed", None),
+            ("Executed 3", None),
+        ] {
+            assert_eq!(ran_in(line), ran, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_filter_finds_only_the_test_it_names() {
+        assert_eq!(escaped("Shop.A/`a+b`"), "Shop\\.A/`a\\+b`");
+        assert_eq!(escaped("Shop.a_b/é"), "Shop\\.a_b/é");
+    }
+
+    #[test]
+    fn tests_may_take_a_multiple_of_what_they_took() {
+        let took = Duration::from_secs(4);
+        assert_eq!(limit(2.0, took), Duration::from_secs(18));
+        assert_eq!(limit(0.1, took), Duration::from_secs(14));
+        assert!(memory_of_one(1 << 20) >= 1 << 30);
+        assert!(memory_of(std::process::id()).is_some_and(|has| has > 1 << 20));
+        assert_eq!(memory_of(u32::MAX >> 1), None);
+    }
+
+    fn sh(script: &str, seconds: u64, memory: u64, stops: bool) -> (Ended, usize) {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        watched(&mut command, Duration::from_secs(seconds), memory, stops)
+    }
+
+    #[test]
+    fn a_test_process_is_ended_once_it_has_said_enough() {
+        let most = u64::MAX;
+        let passed = "echo 'Executed 2 tests, with 0 failures'";
+        assert_eq!(sh(passed, 9, most, true), (Ended::Passed, 2));
+        // What closed its output has not ended.
+        let quiet = "exec >&- 2>&-; sleep 0.1";
+        assert_eq!(sh(quiet, 9, most, true), (Ended::Passed, 0));
+        let failing = "echo \"Test Case 'C.test' started\"; echo 'a.swift:1: error: no'; sleep 60";
+        assert_eq!(
+            sh(failing, 50, most, true).0,
+            Ended::Failed("a.swift:1: error: no".into(), Some(".C/test".into()))
+        );
+        // A command of the user's ends as it does, whatever it says.
+        assert_eq!(sh("echo 'a: error: no'", 9, most, false).0, Ended::Passed);
+        let ended = sh("exit 3", 9, most, true).0;
+        assert_eq!(ended, Ended::Failed("exit status: 3".into(), None));
+        let late = |why: &str| Ended::Late(why.into());
+        assert_eq!(sh("sleep 60", 0, most, true).0, late("no end after 0 s"));
+        assert_eq!(
+            sh("sleep 60", 50, 1024, true).0,
+            late("no end at 0 MB of memory")
+        );
+        let mut nothing = Command::new("/nowhere/at/all");
+        let (ended, _) = watched(&mut nothing, Duration::from_secs(1), most, true);
+        assert!(matches!(ended, Ended::Failed(..)), "{ended:?}");
+    }
+}

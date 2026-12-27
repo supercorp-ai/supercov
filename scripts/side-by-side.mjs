@@ -1,7 +1,7 @@
 // Runs of one project started at the same moment each have a copy of the
 // project to themselves, and all of them are recorded.
 //
-//   node scripts/side-by-side.mjs python ruby go rust php csharp dart cpp node jvm
+//   node scripts/side-by-side.mjs python ruby go rust php csharp dart cpp swift node jvm
 //
 // Each language gets one small project with a test that takes a moment, and
 // three measured runs of it are started together, twice: once with nothing
@@ -159,6 +159,14 @@ const PROJECTS = {
       'Makefile': 'price_test: tests/price_test.c src/price.c\n\t$(CC) -o $@ $^\n\ntest: price_test\n\t./price_test\n\n.PHONY: test\n',
       'src/price.c': 'int half(int price)\n{\n    if (price < 0) {\n        return 0;\n    }\n    return price / 2;\n}\n',
       'tests/price_test.c': '#include <unistd.h>\n\nint half(int price);\n\nint main(void)\n{\n    usleep(500000);\n    return half(10) == 5 ? 0 : 1;\n}\n',
+    },
+  },
+  swift: {
+    command: ['swift', 'test'],
+    files: {
+      'Package.swift': '// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(\n    name: "Shop",\n    targets: [\n        .target(name: "Shop"),\n        .testTarget(name: "ShopTests", dependencies: ["Shop"]),\n    ]\n)\n',
+      'Sources/Shop/Price.swift': 'public func half(_ price: Int) -> Int {\n    if price < 0 {\n        return 0\n    }\n    return price / 2\n}\n',
+      'Tests/ShopTests/PriceTests.swift': 'import XCTest\n\n@testable import Shop\n\nfinal class PriceTests: XCTestCase {\n    func testHalf() {\n        Thread.sleep(forTimeInterval: 0.5)\n        XCTAssertEqual(half(10), 5)\n    }\n}\n',
     },
   },
   jvm: {

@@ -4783,6 +4783,22 @@ pub struct MutantCounts {
 }
 
 impl MutantCounts {
+    /// The infected of all that a run can tell of, and of those it reached.
+    /// Neither is known of a run that recorded no values.
+    pub fn scores(&self) -> (Option<f64>, Option<f64>) {
+        let of = |total: usize| {
+            (total > 0).then(|| (self.infected as f64 / total as f64 * 10_000.0).round() / 10_000.0)
+        };
+        let reached = self.infected + self.not_infected;
+        let is_told = reached > 0 || self.unknown == 0;
+        let all = if is_told {
+            reached + self.not_reached
+        } else {
+            0
+        };
+        (of(all), of(reached))
+    }
+
     pub fn add(&mut self, status: MutantStatus) {
         *self.slot(status) += 1;
     }

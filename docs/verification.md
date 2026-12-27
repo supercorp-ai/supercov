@@ -74,13 +74,13 @@ it.
 
 Release checks cover program behavior before and after instrumentation, line and
 branch results, decision vectors and MC/DC, supported JavaScript, TypeScript,
-Rust, Python, Ruby, PHP, C#, Dart, C, and C++ runner contracts, Chromium, Firefox, and WebKit
+Rust, Python, Ruby, PHP, C#, Dart, C, C++, and Swift runner contracts, Chromium, Firefox, and WebKit
 execution, clean installation, interrupted-run recovery, and isolated
 publication.
 
 JavaScript behavior is exercised against a pinned TC39 Test262 corpus. MC/DC
 cases are also compared with an independent LLVM implementation so a
-self-consistent calculation error does not pass unnoticed. Python, Ruby, PHP, C#, Dart, C and C++
+self-consistent calculation error does not pass unnoticed. Python, Ruby, PHP, C#, Dart, C, C++ and Swift
 gates run real suites through their supported runners and assert the resulting
 coverage totals, test identity, and measurement limits.
 

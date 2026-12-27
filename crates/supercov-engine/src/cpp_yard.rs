@@ -6,11 +6,13 @@
 //! that `../data` is where it was, and an empty temporary directory. What the
 //! tests wrote there before is a real copy, so that nothing writes through a
 //! link into what others read. After a run all is as it was.
+//!
+//! Windows lets few make a symbolic link. There a file is one by another name,
+//! a hard link, and a directory is a junction.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -48,9 +50,20 @@ const BEHIND: Duration = Duration::from_millis(20);
 
 /// Whether a file changed since. No program can set this time: some give what
 /// they write the time of what they read.
+#[cfg(unix)]
 fn changed(about: &Metadata, since: SystemTime) -> bool {
+    use std::os::unix::fs::MetadataExt;
     let at = Duration::new(about.ctime().cast_unsigned(), about.ctime_nsec() as u32);
     SystemTime::UNIX_EPOCH + at >= since
+}
+
+/// Whether a file changed or was made since. What a program copies has the
+/// time of what it is of, and the time it was made.
+#[cfg(windows)]
+fn changed(about: &Metadata, since: SystemTime) -> bool {
+    [about.modified(), about.created()]
+        .into_iter()
+        .any(|at| at.is_ok_and(|at| at >= since))
 }
 
 fn entries(directory: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
@@ -95,7 +108,9 @@ impl Yard {
     /// `/a/b` or `NAME=/a/b`, in the private copy.
     pub(crate) fn path(&mut self, value: &str, within: &Path) -> String {
         let (name, path) = match value.split_once('=') {
-            Some((name, path)) if path.starts_with('/') => (format!("{name}="), Path::new(path)),
+            Some((name, path)) if Path::new(path).is_absolute() => {
+                (format!("{name}="), Path::new(path))
+            }
             _ => (String::new(), Path::new(value)),
         };
         if !path.is_absolute() {
@@ -107,7 +122,8 @@ impl Yard {
             (path.parent(), path.file_name())
         };
         // One place has several names: with `..` in them, or through a link.
-        let directory = directory.and_then(|directory| directory.canonicalize().ok());
+        let directory = directory
+            .and_then(|directory| crate::workspace::canonicalize_simplified(directory).ok());
         let Some(directory) = directory.filter(|directory| directory.starts_with(within)) else {
             return value.to_owned();
         };
@@ -136,14 +152,14 @@ impl Yard {
         if let Some((private, _)) = self.known.get(directory) {
             return private.clone();
         }
-        let names = directory.components();
-        let names = names.filter_map(|part| match part {
-            Component::Normal(name) => Some(name.to_owned()),
-            _ => None,
-        });
+        // `/`, or a drive and that.
+        let (root, names) = directory
+            .components()
+            .partition::<Vec<_>, _>(|part| !matches!(part, Component::Normal(_)));
+        let names = names.iter().map(|name| name.as_os_str().to_owned());
         let names = names.collect::<Vec<_>>();
         let above = names.len().saturating_sub(LEVELS);
-        let mut original = PathBuf::from("/");
+        let mut original = root.iter().collect::<PathBuf>();
         original.extend(&names[..above]);
         let mut private = self.root.join(self.known.len().to_string());
         let mut levels = Vec::new();
@@ -201,7 +217,7 @@ impl Yard {
         let mut seen = BTreeSet::new();
         for entry in entries(&level.private) {
             let name = entry.file_name();
-            let is_a_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+            let is_a_link = self.is_a_link(&entry);
             if level.copied.contains(&name) {
                 self.reset(&level.original.join(&name), &entry.path());
             } else if !level.entries.contains(&name) || !is_a_link && Some(&name) != inner.as_ref()
@@ -221,6 +237,17 @@ impl Yard {
                 );
             }
         }
+    }
+
+    /// Whether this is what [`Self::place`] put there for a link.
+    fn is_a_link(&self, entry: &std::fs::DirEntry) -> bool {
+        let Ok(about) = entry.metadata() else {
+            return false;
+        };
+        // Nothing tells a file from another name of it, but one that a run put
+        // there is new.
+        let named = cfg!(windows) && about.is_file() && !changed(&about, self.began);
+        about.is_symlink() || named
     }
 
     /// A link to the original, or a real copy with its times.
@@ -243,9 +270,7 @@ impl Yard {
                     let _ = file.set_modified(time);
                 }
             }
-            _ => {
-                let _ = std::os::unix::fs::symlink(original, private);
-            }
+            _ => link(original, private),
         }
     }
 
@@ -280,11 +305,25 @@ impl Yard {
     }
 }
 
+fn link(original: &Path, private: &Path) {
+    if cfg!(windows) && original.is_file() {
+        // Another drive has no names for it.
+        let _ = std::fs::hard_link(original, private)
+            .or_else(|_| fs::copy(original, private).map(drop));
+        return;
+    }
+    let _ = crate::workspace::create_link(original, private, original.is_dir());
+}
+
 /// Never what a link leads to.
 fn remove(path: &Path) {
+    let about = about(path);
     // fault-site: cpp-yard.remove
-    let _ = if about(path).is_some_and(|about| about.is_dir()) {
+    let _ = if about.as_ref().is_some_and(|about| about.is_dir()) {
         fs::remove_dir_all(path)
+    } else if cfg!(windows) && about.is_some_and(|about| about.is_symlink()) {
+        // A junction goes as a directory does.
+        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
     } else {
         fs::remove_file(path)
     };
@@ -311,7 +350,7 @@ mod tests {
         std::fs::create_dir_all(root_of.join("tests/out")).unwrap();
         std::fs::write(root_of.join("tests/out/log"), "first").unwrap();
         std::fs::write(root_of.join("tests/last"), "first").unwrap();
-        let directory = root_of.join("tests").canonicalize().unwrap();
+        let directory = crate::workspace::canonicalize_simplified(root_of.join("tests")).unwrap();
         let mut yard = Yard::new(root.join("yard"), first);
         let private = yard.enter(&directory);
         assert_eq!(
@@ -327,7 +366,7 @@ mod tests {
             std::fs::write(private.join("out/more"), "mutant").unwrap();
             std::fs::write(private.join("core"), "mutant").unwrap();
             std::fs::write(yard.temporary().join("t"), "mutant").unwrap();
-            std::fs::remove_file(private.join("data")).unwrap();
+            remove(&private.join("data"));
             yard.restore();
             let read = |name: &str| std::fs::read_to_string(private.join(name)).ok();
             assert_eq!(read("last").as_deref(), Some("first"));

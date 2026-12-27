@@ -155,6 +155,21 @@ impl Asked {
         asked
     }
 
+    /// Whether Clang takes the objects away once they are linked: it keeps
+    /// them only where it is told a place for them. Two of one name would be
+    /// one there.
+    pub(crate) fn loses_its_objects(&self, arguments: &[OsString]) -> bool {
+        let sources = self.sources.iter().map(|index| &arguments[*index]);
+        let names = sources.map(|source| self.object(&source.to_string_lossy()));
+        let names = names.collect::<std::collections::BTreeSet<_>>();
+        self.compiles
+            && self.objects.is_none()
+            && names.len() == self.sources.len()
+            && !arguments
+                .iter()
+                .any(|argument| argument == "/c" || argument == "-c")
+    }
+
     /// The object of a source, from the directory the compiler runs in.
     pub(crate) fn object(&self, source: &str) -> PathBuf {
         // `/Tcfile.c`, where the option is one word with the file.
@@ -347,6 +362,29 @@ pub(crate) fn marks(directives: &[u8]) -> Vec<(u32, std::ops::Range<usize>)> {
     marks
 }
 
+/// What an object says that has no names for its mutants.
+pub(crate) const BY_REGION: u32 = u32::MAX;
+
+/// The mutants' place that a symbol is there for: `scv12`, or Microsoft's
+/// `?number@?$site@$0M@@__scv@@2HA`.
+pub(crate) fn site(symbol: &[u8]) -> Option<u32> {
+    if let Some(digits) = symbol.strip_prefix(b"scv") {
+        return std::str::from_utf8(digits).ok()?.parse().ok();
+    }
+    let number = symbol.strip_prefix(b"?number@?$site@$0")?;
+    let number = &number[..memchr::memmem::find(number, b"@__scv@@")?];
+    match number {
+        // One to ten are a digit each.
+        [digit @ b'0'..=b'9'] => Some(u32::from(digit - b'0') + 1),
+        // The others are in base 16 with letters for digits, and end in `@`.
+        [letters @ .., b'@'] => letters.iter().try_fold(0_u32, |value, letter| {
+            let digit = letter.checked_sub(b'A').filter(|digit| *digit < 16)?;
+            value.checked_mul(16)?.checked_add(digit.into())
+        }),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +508,24 @@ mod tests {
         let told =
             "a.c\nNote: including file:  D:\\w\\a.h\nRemarque : inclusion du fichier : C:/x.h\n";
         assert_eq!(included(told).collect::<Vec<_>>(), ["D:\\w\\a.h", "C:/x.h"]);
+    }
+
+    #[test]
+    fn a_symbol_may_be_there_for_a_mutant() {
+        for (symbol, expected) in [
+            ("scv12", Some(12)),
+            ("scvx", None),
+            ("?number@?$site@$0A@@__scv@@2HA", Some(0)),
+            ("?number@?$site@$00@__scv@@2HA", Some(1)),
+            ("?number@?$site@$09@__scv@@2HA", Some(10)),
+            ("?number@?$site@$0L@@__scv@@2HA", Some(11)),
+            ("?number@?$site@$0BAA@@__scv@@2HA", Some(256)),
+            ("?number@?$site@$0BZ@@__scv@@2HA", None),
+            ("?number@?$site@H@other@@2HA", None),
+            ("main", None),
+        ] {
+            assert_eq!(site(symbol.as_bytes()), expected, "{symbol}");
+        }
     }
 
     #[test]

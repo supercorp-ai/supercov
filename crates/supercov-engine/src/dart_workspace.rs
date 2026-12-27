@@ -103,7 +103,7 @@ pub(crate) fn not_copied(root: &Path, project: &PreparedDartProject) -> BTreeSet
     let written = project.written.iter().map(|(file, _)| file.clone());
     let mut left = written.collect::<BTreeSet<_>>();
     left.insert(FVM.to_owned());
-    for package in packages.keys() {
+    packages.keys().for_each(|package| {
         let built = BUILT.iter().map(|name| inside(package, name));
         // One can be a package itself, as `build` is.
         left.extend(built.filter(|path| !packages.contains_key(path)));
@@ -114,7 +114,7 @@ pub(crate) fn not_copied(root: &Path, project: &PreparedDartProject) -> BTreeSet
             let others = names(&tools.join(directory)).filter(|name| name != runner);
             left.extend(others.map(|name| inside(package, &format!("{TOOLS}/{directory}/{name}"))));
         }
-    }
+    });
     left
 }
 
@@ -123,7 +123,7 @@ pub(crate) fn not_copied(root: &Path, project: &PreparedDartProject) -> BTreeSet
 pub(crate) fn kept(root: &Path, workspace: &Path, project: &PreparedDartProject) -> Vec<PathBuf> {
     let packages = &project.files.packages;
     let mut kept = Vec::new();
-    for package in packages.keys() {
+    packages.keys().for_each(|package| {
         let last = workspace.join(package);
         let build = inside(package, "build");
         if last.join("build").is_dir() && !packages.contains_key(&build) {
@@ -138,7 +138,7 @@ pub(crate) fn kept(root: &Path, workspace: &Path, project: &PreparedDartProject)
             let missing = compiled.filter(|path| !root.join(package).join(path).exists());
             kept.extend(missing.map(|path| inside(package, &path)));
         }
-    }
+    });
     kept.into_iter().map(PathBuf::from).collect()
 }
 
@@ -226,10 +226,11 @@ fn bring_resolution(root: &Path, workspace: &Path) -> Result<(), String> {
     let runner = "dartdev/bin/test";
     let compiled = (!copy.join("dartdev").exists()).then_some(runner);
     let resolved = RESOLVED.iter().filter(|name| **name != "dartdev");
-    for name in resolved.copied().chain(compiled) {
-        at(&copy, copy_with_time(&tools.join(name), &copy.join(name)))?;
-    }
-    Ok(())
+    let mut names = resolved.copied().chain(compiled);
+    at(
+        &copy,
+        names.try_for_each(|name| copy_with_time(&tools.join(name), &copy.join(name))),
+    )
 }
 
 /// Copies a file, or a directory and all in it, each with the time it has.
@@ -241,20 +242,21 @@ fn copy_with_time(from: &Path, to: &Path) -> io::Result<()> {
         // fault-site: dart-workspace.copy-with-time.create-dir-all
         fs::create_dir_all(to)?;
         // fault-site: dart-workspace.copy-with-time.read-dir
-        for entry in fs::read_dir(from)? {
+        let mut entries = fs::read_dir(from)?;
+        return entries.try_for_each(|entry| {
             let name = entry?.file_name();
-            copy_with_time(&from.join(&name), &to.join(&name))?;
-        }
-        return Ok(());
+            copy_with_time(&from.join(&name), &to.join(&name))
+        });
     }
     let directory = to.parent().expect("it is in a directory");
     // fault-site: dart-workspace.copy-with-time.create-parent
     fs::create_dir_all(directory)?;
     // fault-site: dart-workspace.copy-with-time.copy
     fs::copy(from, to)?;
-    let time = metadata.modified()?;
     // fault-site: dart-workspace.copy-with-time.open
-    fs::open_with(std::fs::OpenOptions::new().write(true), to)?.set_modified(time)
+    let copied = fs::open_with(std::fs::OpenOptions::new().write(true), to)?;
+    let time = metadata.modified();
+    time.and_then(|time| copied.set_modified(time))
 }
 
 #[cfg(test)]
@@ -486,5 +488,82 @@ mod tests {
         fs::write(tools.join(resolved), "4").unwrap();
         bring_resolution(&root, &workspace).unwrap();
         assert_eq!(read(resolved), "2");
+    }
+
+    /// Every step that fails says which file it was at.
+    #[test]
+    fn a_step_that_fails_names_the_file() {
+        for (fault, file) in [
+            (
+                "fs.create_dir_all#dart-workspace.furnish.create-dir-all",
+                "tree/a/.supercov/dart/evidence",
+            ),
+            ("fs.write#dart-workspace.furnish.write", ""),
+            (
+                "fs.set_permissions#dart-workspace.furnish.set-permissions",
+                "tree/a/lib/a.dart",
+            ),
+            (
+                "fs.symlink#dart-workspace.furnish.create-link",
+                "tree/a/.fvm",
+            ),
+            (
+                "fs.remove_file#dart-workspace.bring-resolution.remove-file",
+                "tree/.dart_tool",
+            ),
+            (
+                "fs.create_dir_all#dart-workspace.copy-with-time.create-parent",
+                "tree/.dart_tool",
+            ),
+            (
+                "fs.copy#dart-workspace.copy-with-time.copy",
+                "tree/.dart_tool",
+            ),
+            (
+                "fs.open_with#dart-workspace.copy-with-time.open",
+                "tree/.dart_tool",
+            ),
+            (
+                "fs.create_dir_all#dart-workspace.copy-with-time.create-dir-all",
+                "tree/.dart_tool",
+            ),
+            (
+                "fs.read_dir#dart-workspace.copy-with-time.read-dir",
+                "tree/.dart_tool",
+            ),
+            (
+                "fs.read_dir entry#dart-workspace.copy-with-time.read-dir",
+                "tree/.dart_tool",
+            ),
+        ] {
+            // Another call makes links there, and one that is not removed as a
+            // file is removed as a directory.
+            let of_a_link = fault.contains("symlink") || fault.contains("remove-file");
+            if cfg!(windows) && of_a_link {
+                continue;
+            }
+            let outer = directory(&[
+                ("tree/.dart_tool/package_config.json", "1"),
+                ("tree/.dart_tool/pub/bin/a", "a"),
+                ("tree/a/pubspec.yaml", PACKAGE.1),
+                ("tree/a/lib/a.dart", SOURCE.1),
+                ("tree/a/.fvm/flutter_sdk/bin/flutter", ""),
+                ("copy/tree/a/lib/b.dart", ""),
+            ]);
+            let (tools, ours) = (".dart_tool", "copy/tree/.dart_tool");
+            create_link(&outer.join("tree").join(tools), &outer.join(ours), true).unwrap();
+            let (root, workspace) = (outer.join("tree/a"), outer.join("copy/tree/a"));
+            let source = root.join("lib/a.dart").metadata().unwrap();
+            let mut copy = copy(&workspace);
+            copy.left_out.insert("lib/a.dart".to_owned(), source);
+            let project = prepared(&root);
+            let failed = crate::fault::during(fault, || furnish(&root, &copy, None, &project));
+            let Err(error) = failed else {
+                panic!("{fault}");
+            };
+            let named = outer.join("copy").join(file).display().to_string();
+            let as_one = |path: &str| path.replace('\\', "/");
+            assert!(as_one(&error).contains(&as_one(&named)), "{fault}: {error}");
+        }
     }
 }
