@@ -1220,16 +1220,19 @@ mod tests {
         assert_eq!(limit(2.0, took), Duration::from_secs(18));
         assert_eq!(limit(0.1, took), Duration::from_secs(14));
         assert!(memory_of_one(1 << 20) >= 1 << 30);
+        #[cfg(unix)]
         assert!(memory_of(std::process::id()).is_some_and(|has| has > 1 << 20));
         assert_eq!(memory_of(u32::MAX >> 1), None);
     }
 
+    #[cfg(unix)]
     fn sh(script: &str, seconds: u64, memory: u64, stops: bool) -> (Ended, usize) {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
         watched(&mut command, Duration::from_secs(seconds), memory, stops)
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_test_process_is_ended_once_it_has_said_enough() {
         let most = u64::MAX;
