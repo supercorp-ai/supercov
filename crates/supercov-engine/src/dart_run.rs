@@ -7,7 +7,7 @@
 //! Each isolate writes what it reached to a file of its own, and the run puts
 //! them together once the command has ended.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -244,9 +244,23 @@ pub fn run_direct_dart(
         validate_frontend_report_request(&run.declaration, &run.request)
             .map_err(|error| error.to_string())?;
         let archive_path = work_directory.join("evidence.raw.gz");
+        let mut entries = run.archive_entries();
+        // As `supercov mutants` measures: the run's mutants, which a later
+        // pass then plans from without measuring again.
+        if crate::go_run::mutants_requested() {
+            let mut points = BTreeMap::<String, BTreeSet<String>>::new();
+            for point in &project.manifest.points {
+                let of_file = points.entry(point.file.clone()).or_default();
+                of_file.insert(point.id.clone());
+            }
+            let listed = crate::dart_mutants::list_mutants(&root, &points);
+            entries.push(crate::evidence_archive::EvidenceArchiveEntry {
+                path: "mutants.json".into(),
+                contents: serde_json::to_vec(&listed.mutants).expect("plain data serializes"),
+            });
+        }
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
-        let (raw, archived) =
-            crate::lifecycle::archive_entries(run.archive_entries(), inputs, &archive_path)?;
+        let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
         let metadata = RunMetadata {
             id: request.run_id.clone(),
             started_at: request.started_at.clone(),
