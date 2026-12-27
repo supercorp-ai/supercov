@@ -1135,7 +1135,10 @@ mod tests {
         crate::threads::parallel_map_up_to(&cases, cases.len(), |(name, script, said)| {
             // Those that leave a test out are run with all of them then.
             let tests = if name.starts_with("leaves") { 2 } else { 1 };
-            let mut all = judged_with(name, &[(script, &[])], (1, tests), false);
+            // One that took long is not run for longer before it is known to
+            // take that long without the mutant.
+            let took = if *name == "waits" { 25 } else { 1 };
+            let mut all = judged_with(name, &[(script, &[])], (took, tests), false);
             // The other mutant is judged beside it.
             all.retain(|line| line.starts_with("a.c:0"));
             assert_eq!(all, *said, "{name}");

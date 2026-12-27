@@ -363,7 +363,7 @@ Supercov uses exact per-test attribution where an adapter is available. For othe
 | xUnit, NUnit and MSTest | Exact per test, tests that run at the same time included | Stryker.NET's mutants |
 | GoogleTest, Catch2, doctest, Boost.Test, CppUTest and Unity | Exact per test | Mull's mutants |
 | `ctest`, or any C or C++ program that is a test | Exact per program | Mull's mutants |
-| XCTest and Swift Testing | Exact per test, tests that run at the same time included | Muter's mutants, in a Swift package |
+| XCTest and Swift Testing | Exact per test, tests that run at the same time included | Muter's mutants |
 | RSpec | Exact example and before/example/after phase identity | mutant's mutants |
 | Minitest and test-unit | Exact test and setup/test/teardown identity | mutant's mutants |
 | Cucumber | Exact scenario and hook-phase identity | mutant's mutants |
