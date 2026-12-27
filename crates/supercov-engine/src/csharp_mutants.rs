@@ -243,13 +243,11 @@ fn listed_in(root: &Path, copy: &Path, recorded: &Points) -> Result<Mutants, Str
 pub(crate) fn list_mutants(root: &Path, recorded: &Points) -> ListedMutants {
     let mut left = recorded.clone();
     let mut mutants = Mutants::new();
-    // The builds noted whole paths, and on Windows a directory can have a
-    // short name too.
-    let whole = crate::workspace::canonicalize_simplified(root);
-    let root = whole.unwrap_or_else(|_| root.to_owned());
-    for copy in crate::workspace::copies(&root) {
+    for copy in crate::workspace::copies(root) {
+        // As the builds noted it.
+        let copy = crate::csharp_tools::joined_one_way(&copy);
         // One that cannot be read is no copy of the run's.
-        let listed = listed_in(&root, &copy, &left).unwrap_or_default();
+        let listed = listed_in(root, &copy, &left).unwrap_or_default();
         left.retain(|file, _| !listed.contains_key(file));
         mutants.extend(listed);
     }
