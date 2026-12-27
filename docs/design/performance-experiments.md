@@ -187,6 +187,10 @@ On small suites (jinja, cobra, rack) this fixed cost is what keeps Go, Python an
 | Build the merged run's index during the merge | −6 s, but peak memory 8.3 → 11.5 GB | Dropped |
 | Decision slots by position instead of id strings | Excalidraw index build −4%; evidence step jinja 2.06–2.11 → 1.97–1.99 s, rack 0.72 → 0.70 s, cobra unchanged; answers identical (jinja within its own run-to-run noise) | Kept |
 | A run's hits kept as places in one shared list until they are written, not as a copy of each id | i18n: Supercov's own instructions −15%, peak memory 166 → 122 MB, the step after the tests 52 → 47 ms; urfave/cli −7 ms, cobra and semver level; answers identical. An id that holds a quote or a backslash is still written by name: its place would put it into the evidence unescaped | Kept |
+| Go, Python, Ruby, Java, Rust: ask git when a run starts, take its answer as the tests start | cobra after an edit: setup 17 → 4 ms (macOS); the git state recorded is the same | Kept |
+| A test's hits and decisions written straight into a sized buffer, not value by value through the JSON writer | i18n 2,085 → 1,743 million instructions, jinja 6,880 → 6,319; the same bytes | Kept |
+| Python: a transport's records checked and parsed side by side; ids marked in a bitmap, not sorted | jinja's evidence step 98 → 74 ms (macOS); all 14 views and the evidence equal | Kept |
+| Go and the languages on its evidence format: a test's probes made into a map at once, claimed probes counted in an array | cobra's evidence step 13.5 → 9 ms (macOS) | Kept |
 | Unfiltered diff through a reader of its own that also skips decisions' vectors and tests | diff 10.0 → 0.32 s | Dropped: a second set of readers to keep exact and covered; the shared readers give 2.1 s |
 | Merged run's index built after the archive is written, entries dropped as parsed | merge + first query 35.8 → 25.6 s, peak 8.2 → 11.0 GB | Dropped: memory |
 | Merge writes its parts side by side on threads | part of the 7.8 → 5.2 s | Dropped: a part that cannot be kept must fail the merge, and test faults are per thread; parts are written one after another |
@@ -280,10 +284,6 @@ GitHub-hosted runners, about 43 jobs at once for the account; no added runner sp
 | Main's full Self Coverage (the map) every three hours, not on every merge (#400) | 127 job-minutes per merge before; about 105 saved per merge at two merges an hour | Kept |
 | Cancel the queue's superseded runs (queue-sweep.yml) | Twelve superseded runs held about 110 jobs at once before | Kept |
 | More concurrent queue groups (`max_entries_to_build` above 3) | Runners saturated (43 running, 121 waiting): more groups only add waiting jobs | Not done |
-| Go, Python, Ruby, Java, Rust: ask git when a run starts, take its answer as the tests start | cobra after an edit: setup 17 → 4 ms (macOS); the git state recorded is the same | Kept |
-| A test's hits and decisions written straight into a sized buffer, not value by value through the JSON writer | i18n 2,085 → 1,743 million instructions, jinja 6,880 → 6,319; the same bytes | Kept |
-| Python: a transport's records checked and parsed side by side; ids marked in a bitmap, not sorted | jinja's evidence step 98 → 74 ms (macOS); all 14 views and the evidence equal | Kept |
-| Go and the languages on its evidence format: a test's probes made into a map at once, claimed probes counted in an array | cobra's evidence step 13.5 → 9 ms (macOS) | Kept |
 
 ## Ideas not yet tried
 
