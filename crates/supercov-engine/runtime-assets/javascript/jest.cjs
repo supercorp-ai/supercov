@@ -11,7 +11,7 @@
 // ESM flag, and the runtime it needs is already on the sandbox global.
 const { createHash, randomUUID } = require("node:crypto");
 const { appendFileSync, chmodSync, closeSync, fsyncSync, mkdirSync, openSync, statSync, writeFileSync } = require("node:fs");
-const { relative, resolve, sep } = require("node:path");
+const { isAbsolute, relative, resolve, sep } = require("node:path");
 const { Buffer } = require("node:buffer");
 
 // jest-environment-node exposes the outer process's own globals to the sandbox
@@ -28,8 +28,13 @@ runtime?.registerWasmRealm?.(globalThis);
 function digest(value) {
     return createHash("sha256").update(value).digest("hex").slice(0, 24);
 }
+const projectRoot = process.env.SUPERCOV_PROJECT_ROOT;
+// Mirrors provenance.cjs, `testFileName`: from the project's root, not from
+// the package Jest was started in.
 function localFile(path) {
-    return relative(process.cwd(), path).split(sep).join("/");
+    const local = projectRoot && isAbsolute(path) ? relative(projectRoot, path) : "..";
+    const outside = local === ".." || local.startsWith(`..${sep}`) || isAbsolute(local);
+    return (outside ? relative(process.cwd(), path) : local).split(sep).join("/");
 }
 // The Jest project this file runs in, where the run has several
 // (jest.config.mjs): the same file can run in each.

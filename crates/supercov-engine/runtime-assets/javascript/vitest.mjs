@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { relative, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import * as vitest from "vitest";
 const { afterAll } = vitest;
 // Supercov's own files as this process has them, past Node's loader. For an
@@ -8,7 +8,7 @@ const { afterAll } = vitest;
 // place on the page's server, or a name that is not there: so not in one piece.
 const here = import.meta.url;
 const { part } = process[Symbol.for(`supercov ${new URL("./", here).href}`)] ?? { part: createRequire(here) };
-const { inferTestProvenance, testTags } = part("./provenance.cjs");
+const { inferTestProvenance, testFileName, testTags, vitestId } = part("./provenance.cjs");
 const { strongJob } = part("./strongJob.cjs");
 const { appendEvidenceRecord, ownCrypto } = part("./atomic.cjs");
 const { installCompileCache, saveCompileCache, useViteFiles } = part("./vitestCache.cjs");
@@ -67,9 +67,9 @@ function writeFileWork(file, id, title) {
     const snapshot = runtime.runtimeSnapshot();
     if (!snapshot.log.ids.length)
         return;
-    const testFile = localFile(file);
+    const testFile = testFileName(file.filepath);
     writeEvidence({
-        testId: `vitest:${file.id}:${id}`,
+        testId: vitestId(`${file.id}:${id}`),
         test: `${testFile} > ${title}`,
         testFile,
         title,
@@ -87,23 +87,20 @@ function writeFileWork(file, id, title) {
         server: [],
     });
 }
-function localFile(file) {
-    return relative(process.cwd(), file.filepath).split(sep).join("/");
-}
 // How many attempts of tests this file has started.
 let started = 0;
 function testStarts(task, context) {
     // A strong pass's job (strongJobs.mjs, where the run also had browser
     // tests): its own tests, none after its first failure.
     const job = strongJob();
-    if (job && (job.stopped || !job.selects(task.file.filepath, `vitest:${task.id}`)))
+    if (job && (job.stopped || !job.selects(task.file.filepath, vitestId(task.id))))
         context.skip();
     if (started === 0)
         writeFileWork(task.file, "setup", "module setup");
     else
         writeFileWork(task.file, `between:${started}`, "between tests");
     started += 1;
-    const testId = `vitest:${task.id}`;
+    const testId = vitestId(task.id);
     const retry = attempts.get(testId) ?? 0;
     attempts.set(testId, retry + 1);
     const testKey = createHash("sha256").update(testId).digest("hex").slice(0, 24);
@@ -125,7 +122,7 @@ function testStarts(task, context) {
 function testEnds(task, { scope, began }, state) {
     if (state === "fail")
         strongJob()?.fail();
-    const testFile = localFile(task.file);
+    const testFile = testFileName(task.file.filepath);
     const payload = {
         testId: scope.testId,
         scope,
@@ -150,7 +147,7 @@ function testEnds(task, { scope, began }, state) {
     writeEvidence(payload);
     runtime.activateCoverageScope();
     // What runs from here to the next test is the file's (writeFileWork).
-    runtime.resetCoverage(`vitest:${task.file.id}:between`);
+    runtime.resetCoverage(vitestId(`${task.file.id}:between`));
 }
 function fileEnds(file) {
     if (started === 0)
