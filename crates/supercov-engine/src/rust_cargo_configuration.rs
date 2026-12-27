@@ -650,23 +650,25 @@ fn cfg_question(target: &str) -> Vec<OsString> {
         .to_vec()
 }
 
+/// What rustc printed, which is text.
+fn said(answer: &Output) -> String {
+    String::from_utf8_lossy(&answer.stdout).into_owned()
+}
+
 fn answers_of_this_compiler() -> Option<KeptAnswers> {
     let answers = answers();
     let version = answers.get(&["rustc", "-vV"].map(OsString::from)[..])?;
     let cfg = answers
         .iter()
         .filter_map(|(question, answer)| {
-            let target = question.last()?.to_str()?;
-            let named = *question == cfg_question(target) && !target.ends_with(".json");
-            Some((
-                target.to_owned(),
-                String::from_utf8(answer.stdout.clone()).ok()?,
-            ))
-            .filter(|_| named)
+            let target = question.last().map(|last| last.to_string_lossy());
+            target
+                .filter(|target| *question == cfg_question(target) && !target.ends_with(".json"))
+                .map(|target| (target.into_owned(), said(answer)))
         })
         .collect();
     Some(KeptAnswers {
-        version: String::from_utf8(version.stdout.clone()).ok()?,
+        version: said(version),
         bootstrap: std::env::var_os("RUSTC_BOOTSTRAP"),
         cfg,
     })
@@ -1236,9 +1238,6 @@ mod tests {
         root
     }
 
-    /// A runner path is relative to the workspace when inside it, absolute
-    /// when outside -- `..` read where it leads -- a name to search for when
-    /// bare, and refused when it is the workspace itself or left relative.
     /// What rustc said of a target is the next run's, of the same rustc alone.
     #[test]
     fn answers_are_kept_for_the_same_compiler() {
@@ -1288,13 +1287,17 @@ mod tests {
         keep("supercov-three", |kept| {
             kept.bootstrap = Some("other".into())
         });
+        keep("supercov-none", |kept| kept.cfg.clear());
         keep("supercov-four", |kept| kept.version.push('+'));
-        for target in ["supercov-three", "supercov-four"] {
+        for target in ["supercov-three", "supercov-none", "supercov-four"] {
             assert_eq!(ask(&cfg_question(target), "asked").stdout, b"asked");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A runner path is relative to the workspace when inside it, absolute
+    /// when outside -- `..` read where it leads -- a name to search for when
+    /// bare, and refused when it is the workspace itself or left relative.
     #[test]
     fn a_runner_path_is_read_against_the_workspace() {
         use crate::test_directory::native;
