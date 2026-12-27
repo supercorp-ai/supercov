@@ -324,6 +324,20 @@ fn a_csharp_run_refuses_what_it_cannot_use() {
     assert_eq!(runs["data"]["runs"].as_array().map(Vec::len), Some(0));
 }
 
+/// Builds start Supercov's own program in the compiler's place. A run that
+/// cannot find it says so before it starts anything of .NET's.
+#[test]
+fn a_csharp_run_that_cannot_find_its_own_program_says_so() {
+    let project = Project::empty("csharp-own-program");
+    let ran = project.supercov_with(
+        &["--", "dotnet", "test"],
+        &[("SUPERCOV_TEST_FAULT", "current-exe")],
+    );
+    assert_eq!(ran.code(), 1, "{}", ran.stderr());
+    assert!(fired_at(&ran.stderr(), "current-exe"), "{}", ran.stderr());
+    contains_all(&ran.stderr(), &["could not find Supercov's own program"]);
+}
+
 /// What is not measured is said before anything runs: F# and Visual Basic,
 /// and a repository of tests alone that names no source.
 #[test]

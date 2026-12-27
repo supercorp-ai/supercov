@@ -2780,13 +2780,10 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
         };
     }
     if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::CSharp] {
-        let program = match std::env::current_exe() {
-            Ok(program) => program,
-            Err(error) => {
-                let error = format!("could not find Supercov's own program: {error}");
-                eprintln!("[supercov] {error}");
-                return could_not_measure(&error);
-            }
+        let Some(program) = supercov_engine::source_tools::launching_binary() else {
+            let error = "could not find Supercov's own program";
+            eprintln!("[supercov] {error}");
+            return could_not_measure(error);
         };
         let request = supercov_engine::csharp_run::DirectCSharpRunRequest {
             root: root.clone(),
