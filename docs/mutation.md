@@ -1079,6 +1079,7 @@ the processors, since most test processes keep more than one busy.
 
 Limits:
 
+- An Xcode project's run lists no mutants yet, and `supercov mutants` says so.
 - The first value of a stored property, a default argument, an enum's raw value
   and code at a file's top level have no mutants: no choice can be made there
   while the program runs.

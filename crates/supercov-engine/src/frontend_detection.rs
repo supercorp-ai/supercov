@@ -123,6 +123,14 @@ fn supported_by_command(
         ));
     }
 
+    #[cfg(target_os = "macos")]
+    if crate::xcode_command::runs_tests(command_tokens) {
+        launched.push((
+            FrontendLanguage::Swift,
+            "the expanded test command launches Xcode's test pipeline",
+        ));
+    }
+
     if has_sequence(command_tokens, &["swift", "test"]) {
         launched.push((
             FrontendLanguage::Swift,
@@ -340,7 +348,7 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
             (
                 FrontendLanguage::Swift,
                 swift,
-                "Package.swift exists and the test command is opaque",
+                "a Swift package or an Xcode project exists and the test command is opaque",
             ),
             (
                 FrontendLanguage::JavaScript,

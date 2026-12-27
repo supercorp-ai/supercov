@@ -8,8 +8,9 @@
 //!
 //! One failure is no proof where tests share a file or a port with those that
 //! run beside them, or fail now and then. So the test that failed has to fail
-//! again, the same tests have to pass where no mutant is on, and what has also
-//! failed without a mutant has to come back five times.
+//! again, the same tests have to pass where no mutant is on, and where it does
+//! not fail by itself, or has also failed without a mutant, the failure has to
+//! come back five times.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -600,7 +601,13 @@ impl Trial<'_> {
         let mut doubts = alone.len();
         for (mutant, line) in alone {
             let started = Instant::now();
-            let said = self.tried(mutant);
+            let mut said = self.tried(mutant);
+            // Where no test fails by itself, they are to each time they run.
+            if let Said::Killed { by, .. } = &said
+                && !self.again(mutant, *by)
+            {
+                said = self.not_each_time(mutant).unwrap_or(said);
+            }
             if !matches!(said, Said::Killed { .. }) {
                 self.noise
                     .lock()
@@ -627,13 +634,17 @@ impl Trial<'_> {
             }
             doubts += 1;
             let started = Instant::now();
-            let said = (2..TIMES).map(|_| self.tried(mutant));
-            let mut said = said.filter(|said| !matches!(said, Said::Killed { .. } | Said::Late(_)));
-            if let Some(said) = said.next() {
+            if let Some(said) = self.not_each_time(mutant) {
                 self.record(mutant, &said, started);
             }
         }
         doubts
+    }
+
+    /// What is said of a mutant whose tests failed twice, once they do not.
+    fn not_each_time(&self, mutant: &Judged) -> Option<Said> {
+        let mut said = (2..TIMES).map(|_| self.tried(mutant));
+        said.find(|said| !matches!(said, Said::Killed { .. } | Said::Late(_)))
     }
 
     fn record(&self, mutant: &Judged, said: &Said, started: Instant) {
@@ -837,9 +848,11 @@ impl Trial<'_> {
         developer.unwrap_or(Path::new("/")).to_owned()
     }
 
+    /// How long `tests` took: no longer than the whole command, though each
+    /// that ran beside others waited for them too.
     fn took(&self, tests: &[usize]) -> Duration {
         let took = tests.iter().map(|test| self.tests[*test].milliseconds);
-        Duration::from_millis(took.sum())
+        Duration::from_millis(took.sum()).min(self.whole)
     }
 
     /// Runs one test process with the mutant of that number on.
@@ -1152,16 +1165,19 @@ mod tests {
         assert_eq!(limit(2.0, took), Duration::from_secs(18));
         assert_eq!(limit(0.1, took), Duration::from_secs(14));
         assert!(memory_of_one(1 << 20) >= 1 << 30);
+        #[cfg(unix)]
         assert!(memory_of(std::process::id()).is_some_and(|has| has > 1 << 20));
         assert_eq!(memory_of(u32::MAX >> 1), None);
     }
 
+    #[cfg(unix)]
     fn sh(script: &str, seconds: u64, memory: u64, stops: bool) -> (Ended, usize) {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
         watched(&mut command, Duration::from_secs(seconds), memory, stops)
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_test_process_is_ended_once_it_has_said_enough() {
         let most = u64::MAX;

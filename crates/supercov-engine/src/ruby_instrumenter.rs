@@ -35,10 +35,10 @@ use crate::{
     coverage_report::{
         BranchAlternativeMeta, BranchMeta, CoverageManifest, DecisionMeta, PointMeta,
     },
-    ruby_probes::{RUBY_HIT_TABLE, RUBY_LOOP_TABLE, condition_ends, numbers},
+    ruby_probes::{RUBY_LOOP_TABLE, condition_ends, numbers, split_stored, stored},
 };
 
-pub const RUBY_PROBE_PLAN_VERSION: u32 = 2;
+pub const RUBY_PROBE_PLAN_VERSION: u32 = 3;
 /// Global the runtime binds its probe receiver to. Chosen to be unpronounceable
 /// in application code.
 pub const RUBY_PROBE_RECEIVER: &str = "$__supercov";
@@ -404,7 +404,8 @@ fn probe_obligations_of(probes: &BTreeMap<u64, ProbeTarget>) -> Vec<String> {
 /// `<receiver>.<name>(<number>` and `<table>[<number>]`.
 fn probe_numbers_in(text: &str) -> Vec<u64> {
     let mut keys = Vec::new();
-    let mut rest = text;
+    let text = stores_as_calls(text);
+    let mut rest = text.as_str();
     while let Some(position) = rest.find(RUBY_PROBE_RECEIVER) {
         rest = &rest[position + RUBY_PROBE_RECEIVER.len()..];
         let Some(open) = rest.find(['(', '[']) else {
@@ -419,11 +420,6 @@ fn probe_numbers_in(text: &str) -> Vec<u64> {
     keys
 }
 
-/// Record what `number` says.
-fn stored(number: u64) -> String {
-    format!("{RUBY_HIT_TABLE}[{number}] = true")
-}
-
 /// Record whether the loop of `key` is inside its body.
 fn looping(key: u64, inside: bool) -> String {
     format!("{RUBY_LOOP_TABLE}[{key}] = {inside}")
@@ -436,28 +432,24 @@ fn looping(key: u64, inside: bool) -> String {
 fn stores_as_calls(text: &str) -> String {
     let mut called = String::new();
     let mut rest = text;
-    while let Some((before, method, after)) = [(RUBY_HIT_TABLE, "t"), (RUBY_LOOP_TABLE, "lp")]
-        .into_iter()
-        .filter_map(|(table, method)| {
-            let (before, after) = rest.split_once(table)?;
-            Some((before, method, after))
-        })
-        .min_by_key(|(before, _, _)| before.len())
-    {
-        // `[<number>] = <true or false>`, as `stored` and `looping` write it.
-        let (key, after) = after[1..]
+    while let Some((before, number, after)) = split_stored(rest) {
+        called.push_str(before);
+        called.push_str(&format!("{RUBY_PROBE_RECEIVER}.t({number}, true)"));
+        rest = after;
+    }
+    called.push_str(rest);
+    // `[<number>] = <true or false>`, as `looping` writes it.
+    let mut parts = called.split(RUBY_LOOP_TABLE);
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (key, after) = part[1..]
             .split_once("] = ")
             .expect("a table is only stored into");
-        let value = if after.starts_with("true") {
-            "true"
-        } else {
-            "false"
-        };
-        called.push_str(before);
-        called.push_str(&format!("{RUBY_PROBE_RECEIVER}.{method}({key}, {value})"));
-        rest = &after[value.len()..];
+        let inside = after.starts_with("true");
+        let after = &after[inside.to_string().len()..];
+        text.push_str(&format!("{RUBY_PROBE_RECEIVER}.lp({key}, {inside}){after}"));
     }
-    called + rest
+    text
 }
 
 /// What Prism gives a `case`'s conditions, and a `case ... in`'s.
@@ -3970,7 +3962,9 @@ end
             String::from_utf8(apply_edits(SOURCE.as_bytes(), &obligations.plan.edits)).unwrap();
         assert_eq!(transformed.lines().count(), SOURCE.lines().count());
         assert!(
-            transformed.contains("if ((a) || !($__supercov_hit[8] = true)) && (((b) && ($__supercov_hit[9] = true)) || ((c) ? ($__supercov_hit[11] = true) : !($__supercov_hit[10] = true)))"),
+            shown(&transformed).contains(
+                "if ((a) || !(HIT[8])) && (((b) && (HIT[9])) || ((c) ? (HIT[11]) : !(HIT[10])))"
+            ),
             "{transformed}"
         );
         assert!(transformed.contains("$__supercov.z("), "{transformed}");
@@ -3986,7 +3980,7 @@ end
         // The second statement on the `y = ...; z = ...` line gets a probe.
         let shared = SOURCE.lines().position(|line| line.contains("; z = "));
         let line = transformed.lines().nth(shared.unwrap()).unwrap();
-        assert!(line.contains("; $__supercov_hit["), "{line}");
+        assert!(shown(line).contains("; HIT["), "{line}");
     }
 
     #[test]
@@ -4000,7 +3994,7 @@ end
         let transformed =
             String::from_utf8(apply_edits(source.as_bytes(), &obligations.plan.edits)).unwrap();
         assert!(
-            transformed.contains("def inc(x) = ($__supercov_hit[3] = true; x + 1)"),
+            shown(&transformed).contains("def inc(x) = (HIT[3]; x + 1)"),
             "{transformed}"
         );
         assert!(
@@ -4214,7 +4208,7 @@ end
             "modifier body implied by its outcome"
         );
         assert!(
-            transformed.contains("return 0 if ((a) ? ($__supercov_hit["),
+            shown(&transformed).contains("return 0 if ((a) ? (HIT["),
             "{transformed}"
         );
         // `a&.size`: the receiver is probed.
@@ -4222,9 +4216,9 @@ end
         // `case` without `else` gets an else of its own; the one-line `when`
         // body is a probed statement.
         assert!(transformed.contains("else $__supercov.hs("));
-        assert!(transformed.contains("when 1 then $__supercov_hit["));
+        assert!(shown(&transformed).contains("when 1 then HIT["));
         // Endless and empty methods.
-        assert!(transformed.contains("def short = ($__supercov_hit["));
+        assert!(shown(&transformed).contains("def short = (HIT["));
         assert!(transformed.contains("def empty; $__supercov.hs("));
         // A file that loads without its probes declares what no line implies.
         let probed = &plan.probed;
@@ -4250,11 +4244,7 @@ end
             "no probe inside the Ractor block: {block_line}"
         );
         assert!(
-            transformed
-                .lines()
-                .nth(5)
-                .unwrap()
-                .contains("((a) ? ($__supercov_hit["),
+            shown(transformed.lines().nth(5).unwrap()).contains("((a) ? (HIT["),
             "the ternary outside is probed"
         );
         let inside = manifest.decisions.iter().find(|d| d.line == 2).unwrap();
@@ -4373,6 +4363,14 @@ end
             build_ruby_obligations("m.rb", b"def x(\n", &mut probe),
             Err(RubyInstrumenterError::Parse(_))
         ));
+    }
+
+    /// `text` with each store of a number written `HIT[<number>]`.
+    fn shown(text: &str) -> String {
+        match split_stored(text) {
+            Some((before, number, after)) => format!("{before}HIT[{number}]{}", shown(after)),
+            None => text.to_owned(),
+        }
     }
 
     fn probed(source: &str) -> (RubyFileObligations, String) {
@@ -4503,13 +4501,16 @@ end
             // `redo` has no value: the probe goes before it.
             (
                 "    xs.each do\n      begin\n        redo\n      rescue StandardError\n        nil\n      end\n    end",
-                &["$__supercov.ok0(9); $__supercov_hit[12] = true; redo"],
+                &["$__supercov.ok0(9); HIT[12]; redo"],
             ),
         ];
         for (body, fragments) in cases {
             let (obligations, transformed) = probed(&wrapped(body));
             for fragment in fragments {
-                assert!(transformed.contains(fragment), "{fragment}\n{transformed}");
+                assert!(
+                    shown(&transformed).contains(fragment),
+                    "{fragment}\n{transformed}"
+                );
             }
             assert!(obligations.manifest.unmeasured.is_empty(), "{transformed}");
         }
@@ -4628,7 +4629,7 @@ end
             "{transformed}"
         );
         assert!(
-            transformed.contains("$__supercov.h(2, 0); $__supercov_hit[6] = true; 2"),
+            shown(&transformed).contains("$__supercov.h(2, 0); HIT[6]; 2"),
             "{transformed}"
         );
     }
@@ -4660,7 +4661,7 @@ end
     }
 
     /// Stands in for the runtime: every probe passes its value through.
-    const STUB_RUNTIME: &str = "$__supercov_hit = {}\n$__supercov_loop = {}\n$__supercov = Object.new\nclass << $__supercov\n  def c(_k, _i, v) = v\n  %i[d w u f l n ok hm].each { |m| define_method(m) { |_k, v| v } }\n  %i[pre es hs h hm0 p ok0 z].each { |m| define_method(m) { |*| nil } }\nend\n";
+    const STUB_RUNTIME: &str = "module Supercov; def self.const_missing(name) = const_set(name, []); end\n$__supercov_hits = []\n$__supercov_loop = {}\n$__supercov = Object.new\nclass << $__supercov\n  def c(_k, _i, v) = v\n  %i[d w u f l n ok hm].each { |m| define_method(m) { |_k, v| v } }\n  %i[pre es hs h hm0 p ok0 z].each { |m| define_method(m) { |*| nil } }\nend\n";
 
     fn ruby_prints(program: &str) -> String {
         use std::io::Write as _;
@@ -4699,9 +4700,7 @@ end
         // A block whose body is a `begin` without the keyword is entered at
         // its first statement.
         assert!(
-            transformed.contains(
-                "$__supercov_hit[24] = true; $__supercov_hit[29] = true; $__supercov.ok("
-            ),
+            shown(&transformed).contains("HIT[24]; HIT[29]; $__supercov.ok("),
             "{transformed}"
         );
         let conditions = obligations

@@ -33,7 +33,7 @@ use crate::{
     evidence_archive::EvidenceArchiveEntry,
 };
 
-pub const RUBY_EVIDENCE_VERSION: u32 = 1;
+pub const RUBY_EVIDENCE_VERSION: u32 = 2;
 pub const RUBY_FRONTEND_VERSION: &str = "ruby-coverage-v1";
 pub const RSPEC_RUNNER: &str = "rspec";
 pub const MINITEST_RUNNER: &str = "minitest";
@@ -48,10 +48,6 @@ const TRANSPORT_VERSION_FNV: u32 = 1;
 const TRANSPORT_HEADER_SIZE: usize = 64;
 const TRANSPORT_RECORD_HEADER_SIZE: usize = 16;
 const TRANSPORT_MAX_RECORD_SIZE: usize = 4 * 1024 * 1024;
-
-fn default_runner() -> String {
-    RSPEC_RUNNER.into()
-}
 
 fn ruby_runner(runner: &str) -> bool {
     matches!(
@@ -93,22 +89,19 @@ enum Record {
     Lines {
         mode: String,
     },
-    Phase {
-        ctx: u64,
-        at: i64,
+    /// A test attempt, which boundaries and outcomes name by its number from
+    /// here on: they follow each other from 0 in each file.
+    Test {
+        n: usize,
         worker: String,
         test: String,
         retry: usize,
-        phase: String,
     },
+    /// How each phase of an attempt ended: its outcome, and whether it was
+    /// expected to fail.
     Outcome {
-        worker: String,
-        test: String,
-        retry: usize,
-        phase: String,
-        outcome: String,
-        xfail: bool,
-        #[serde(default = "default_runner")]
+        n: usize,
+        phases: Vec<(String, String, bool)>,
         runner: String,
         /// Where the runner says the test is defined. Absent for adapters or
         /// synthesised methods that cannot name a file.
@@ -129,8 +122,8 @@ enum Record {
         first: usize,
         names: Vec<String>,
     },
-    /// The evaluations one context saw condition by condition since the last
-    /// boundary ([`Stored::read_evaluation`]).
+    /// Evaluations one context saw condition by condition, of decisions too
+    /// long for a boundary's numbers ([`Stored::read_evaluation`]).
     Evaluations {
         ctx: u64,
         k: Vec<String>,
@@ -148,11 +141,6 @@ enum Record {
         ctx: u64,
         n: Vec<usize>,
         o: Vec<u8>,
-    },
-    /// The first assertion of a call phase: what the context recorded before
-    /// this record is the assertion's evidence too.
-    Assert {
-        ctx: u64,
     },
     Limitation {
         id: String,
@@ -360,6 +348,8 @@ struct Reading<'a> {
     numbers: Vec<u32>,
     numbered: Vec<Noted>,
     ids: FastMap<String, Noted>,
+    /// By [`Stored::numbered_evaluation`].
+    evaluations: FastMap<u64, Noted>,
 }
 
 impl<'a> Reading<'a> {
@@ -369,6 +359,7 @@ impl<'a> Reading<'a> {
             numbers: Vec::new(),
             numbered: Vec::new(),
             ids: FastMap::default(),
+            evaluations: FastMap::default(),
         }
     }
 
@@ -385,6 +376,16 @@ impl<'a> Reading<'a> {
             self.numbers[number] = self.numbered.len() as u32;
         }
         Some(&self.numbered[self.numbers[number] as usize - 1])
+    }
+
+    /// What the evaluation `number` stands for proves; `None` when no
+    /// decision has it.
+    fn evaluation(&mut self, number: u64, evidence: &mut Evidence) -> Option<&Noted> {
+        if !self.evaluations.contains_key(&number) {
+            let noted = self.proven(&Stored::numbered_evaluation(number)?, evidence)?;
+            self.evaluations.insert(number, noted);
+        }
+        Some(&self.evaluations[&number])
     }
 
     /// What storing `stored` proves; `None` when no probe stores it.
@@ -542,9 +543,70 @@ fn checked_u64(bytes: &[u8], offset: usize) -> u64 {
     transport_u64(bytes, offset).expect("the header was checked to hold this field")
 }
 
-/// The kind of a record that holds the numbers a context's probes stored,
-/// rather than JSON.
-const NUMBERS: u8 = 1;
+/// The kind of a record that holds a [`Boundary`] rather than JSON.
+const BOUNDARY: u8 = 1;
+
+/// What a context stored since its last boundary, and what ended it.
+struct Boundary<'a> {
+    context: u64,
+    /// The phase that starts here: its context (0 for none), when, the
+    /// attempt it belongs to and which of its phases it is.
+    starting: u64,
+    at: i64,
+    attempt: usize,
+    phase: u32,
+    /// Whether it is the context's first assertion that ends it: what the
+    /// context stored up to here is the assertion's evidence too.
+    asserted: bool,
+    /// Eight bytes each ([`Stored::numbered_evaluation`]).
+    evaluations: &'a [u8],
+    /// The probes' numbers, as [`next_number`] reads them.
+    numbers: &'a [u8],
+}
+
+impl<'a> Boundary<'a> {
+    fn read(payload: &'a [u8]) -> Option<Self> {
+        let (fields, rest) = payload.split_first_chunk::<36>()?;
+        let marks = checked_u32(fields, 28);
+        let evaluations = (checked_u32(fields, 32) as usize).checked_mul(8)?;
+        let (evaluations, numbers) = rest.split_at_checked(evaluations)?;
+        Some(Self {
+            context: checked_u64(fields, 0),
+            starting: checked_u64(fields, 8),
+            at: checked_u64(fields, 16) as i64,
+            attempt: checked_u32(fields, 24) as usize,
+            phase: marks & 3,
+            asserted: marks & 4 != 0,
+            evaluations,
+            numbers,
+        })
+    }
+}
+
+/// Take the next of the numbers Ruby's `pack("U*")` wrote: UTF-8's form, in
+/// its first definition, whose six bytes hold 31 bits.
+fn next_number(bytes: &mut &[u8]) -> Option<u32> {
+    let (&first, rest) = bytes.split_first()?;
+    let more = match first {
+        0..=0x7f => {
+            *bytes = rest;
+            return Some(u32::from(first));
+        }
+        0xc0..=0xdf => 1,
+        0xe0..=0xef => 2,
+        0xf0..=0xf7 => 3,
+        0xf8..=0xfb => 4,
+        0xfc..=0xfd => 5,
+        _ => return None,
+    };
+    let (followed, rest) = rest.split_at_checked(more)?;
+    let first = u32::from(first) & (0x3f >> more);
+    let number = followed.iter().try_fold(first, |number, byte| {
+        (byte & 0xc0 == 0x80).then(|| number << 6 | u32::from(byte & 0x3f))
+    })?;
+    *bytes = rest;
+    Some(number)
+}
 
 fn read_evidence_file(
     name: &str,
@@ -590,6 +652,8 @@ fn read_evidence_file(
     // marker moves it to the phase's assertion identity.
     let mut before_assertion = BTreeMap::<u64, Observations>::new();
     let mut process_worker: Option<String> = None;
+    // The attempts the file named, by number.
+    let mut attempts = Vec::<(String, String, usize)>::new();
     // The process's id names, by the number its `hits` records use.
     let mut interned = Vec::<String>::new();
     let mut process_started = false;
@@ -613,7 +677,7 @@ fn read_evidence_file(
         };
         let kind = contents[cursor + 1];
         if commit != 1
-            || kind > NUMBERS
+            || kind > BOUNDARY
             || contents[cursor + 2..cursor + 4] != [0, 0]
             || contents[cursor + 12..cursor + 16] != [0, 0, 0, 0]
         {
@@ -662,25 +726,97 @@ fn read_evidence_file(
             )?);
             Ok::<_, RubyEvidenceError>(())
         };
-        if kind == NUMBERS {
-            // Eight bytes of context, then four a number.
-            let (ctx, numbers) = payload
-                .split_first_chunk::<8>()
-                .filter(|(_, numbers)| numbers.len() % 4 == 0)
-                .ok_or_else(|| invalid("the numbers a context stored are cut short"))?;
+        if kind == BOUNDARY {
+            let boundary =
+                Boundary::read(payload).ok_or_else(|| invalid("a boundary is cut short"))?;
+            let ctx = boundary.context;
             let mut seen = Observations::default();
-            for number in numbers.chunks_exact(4) {
+            for evaluation in boundary.evaluations.chunks_exact(8) {
                 reading
-                    .number(checked_u32(number, 0), evidence)
+                    .evaluation(checked_u64(evaluation, 0), evidence)
+                    .ok_or_else(|| invalid("an evaluation cannot be read"))?
+                    .add_to(&mut seen);
+            }
+            let mut numbers = boundary.numbers;
+            while !numbers.is_empty() {
+                next_number(&mut numbers)
+                    .and_then(|number| reading.number(number, evidence))
                     .ok_or_else(|| invalid("a number names no probe of the plan"))?
                     .add_to(&mut seen);
             }
-            note(
-                u64::from_le_bytes(*ctx),
-                seen,
-                evidence,
-                &mut before_assertion,
-            )?;
+            // A context that stored nothing is no phase of the evidence.
+            let nothing = boundary.evaluations.is_empty() && boundary.numbers.is_empty();
+            if !nothing || ctx != 0 && !contexts.contains_key(&ctx) {
+                note(ctx, seen, evidence, &mut before_assertion)?;
+            }
+            // Only a call phase's first assertion moves anything; a later
+            // one, or one outside a call phase, is inert.
+            if boundary.asserted
+                && let Some(before) = before_assertion.remove(&ctx)
+            {
+                // A call phase's context is known from where it started.
+                let identity = &contexts[&ctx];
+                let asserted = evidence
+                    .per_identity
+                    .entry(Identity {
+                        phase: "assertion".into(),
+                        ..identity.clone()
+                    })
+                    .or_default();
+                before.move_to(asserted);
+            }
+            if boundary.starting != 0 {
+                let phase = match boundary.phase {
+                    1 => "setup",
+                    2 => "call",
+                    3 => "teardown",
+                    _ => return Err(invalid("unknown test phase")),
+                };
+                let (worker, test, retry) = attempts
+                    .get(boundary.attempt)
+                    .cloned()
+                    .ok_or_else(|| invalid("a phase belongs to no test named before it"))?;
+                // A request is numbered within its process, which its
+                // transport names.
+                let worker = if worker == REQUEST_WORKER {
+                    format!("{REQUEST_WORKER}:{name}")
+                } else {
+                    worker
+                };
+                let identity = Identity {
+                    worker,
+                    test,
+                    retry,
+                    phase: phase.into(),
+                };
+                if identity.worker.starts_with(REQUEST_WORKER) {
+                    evidence.requests.push((
+                        identity.clone(),
+                        boundary.at,
+                        line_number,
+                        name.to_owned(),
+                        process_worker.as_deref().unwrap_or("main").to_owned(),
+                    ));
+                } else {
+                    if identity.phase == "call" {
+                        before_assertion.insert(boundary.starting, Observations::default());
+                    }
+                    let attempt = (
+                        identity.worker.clone(),
+                        identity.test.clone(),
+                        identity.retry,
+                    );
+                    evidence
+                        .phase_starts
+                        .push((name.to_owned(), line_number, attempt.clone()));
+                    evidence
+                        .served_by
+                        .entry(name.to_owned())
+                        .or_default()
+                        .insert(attempt);
+                }
+                contexts.insert(boundary.starting, identity);
+            }
             cursor = next_cursor;
             continue;
         }
@@ -735,84 +871,40 @@ fn read_evidence_file(
                     evidence.first_sighting = true;
                 }
             }
-            Record::Phase {
-                ctx,
-                at,
+            Record::Test {
+                n,
                 worker,
                 test,
                 retry,
-                phase,
             } => {
-                if ctx == 0 {
-                    return Err(invalid("phase context 0 is reserved for background"));
-                }
-                if !matches!(phase.as_str(), "setup" | "call" | "teardown") {
-                    return Err(invalid("unknown test phase"));
+                if n != attempts.len() {
+                    return Err(invalid(
+                        "tests must be numbered in the order they are named",
+                    ));
                 }
                 if test.trim().is_empty() || worker.trim().is_empty() {
                     return Err(invalid("phase identity must name a worker and test"));
                 }
-                // A request is numbered within its process, which its
-                // transport names.
-                let worker = if worker == REQUEST_WORKER {
-                    format!("{REQUEST_WORKER}:{name}")
-                } else {
-                    worker
-                };
-                let identity = Identity {
-                    worker,
-                    test,
-                    retry,
-                    phase,
-                };
-                if identity.worker.starts_with(REQUEST_WORKER) {
-                    evidence.requests.push((
-                        identity.clone(),
-                        at,
-                        line_number,
-                        name.to_owned(),
-                        process_worker.as_deref().unwrap_or("main").to_owned(),
-                    ));
-                } else {
-                    if identity.phase == "call" {
-                        before_assertion.insert(ctx, Observations::default());
-                    }
-                    let attempt = (
-                        identity.worker.clone(),
-                        identity.test.clone(),
-                        identity.retry,
-                    );
-                    evidence
-                        .phase_starts
-                        .push((name.to_owned(), line_number, attempt.clone()));
-                    evidence
-                        .served_by
-                        .entry(name.to_owned())
-                        .or_default()
-                        .insert(attempt);
-                }
-                contexts.insert(ctx, identity);
+                attempts.push((worker, test, retry));
             }
             Record::Outcome {
-                worker,
-                test,
-                retry,
-                phase,
-                outcome,
-                xfail,
+                n,
+                phases,
                 runner,
                 file,
                 tags,
                 title,
             } => {
-                if !matches!(phase.as_str(), "setup" | "call" | "teardown") {
-                    return Err(invalid("unknown test outcome phase"));
-                }
-                if !matches!(
-                    outcome.as_str(),
-                    "passed" | "failed" | "skipped" | "rerun" | "error"
-                ) {
-                    return Err(invalid("unknown test outcome"));
+                for (phase, outcome, _) in &phases {
+                    if !matches!(phase.as_str(), "setup" | "call" | "teardown") {
+                        return Err(invalid("unknown test outcome phase"));
+                    }
+                    if !matches!(
+                        outcome.as_str(),
+                        "passed" | "failed" | "skipped" | "rerun" | "error"
+                    ) {
+                        return Err(invalid("unknown test outcome"));
+                    }
                 }
                 if !matches!(
                     runner.as_str(),
@@ -820,7 +912,10 @@ fn read_evidence_file(
                 ) {
                     return Err(invalid("unknown Ruby test runner"));
                 }
-                let key = (worker, test, retry);
+                let key = attempts
+                    .get(n)
+                    .cloned()
+                    .ok_or_else(|| invalid("an outcome belongs to no test named before it"))?;
                 if let Some(previous) = evidence.runners.get(&key)
                     && previous != &runner
                 {
@@ -839,12 +934,10 @@ fn read_evidence_file(
                         known.push(tag);
                     }
                 });
-                fold_outcome(
-                    evidence.outcomes.entry(key).or_default(),
-                    phase,
-                    outcome,
-                    xfail,
-                );
+                let outcomes = evidence.outcomes.entry(key).or_default();
+                for (phase, outcome, xfail) in phases {
+                    fold_outcome(outcomes, phase, outcome, xfail);
+                }
             }
             Record::Evaluations { ctx, k } => {
                 let mut seen = Observations::default();
@@ -907,22 +1000,6 @@ fn read_evidence_file(
                 .values;
                 for (id, outcome) in outcomes {
                     values.entry(id).or_default().insert(outcome);
-                }
-            }
-            Record::Assert { ctx } => {
-                // Only the first marker of a call phase moves anything; a
-                // later one, or one outside a call phase, is inert.
-                if let Some(before) = before_assertion.remove(&ctx) {
-                    // A call phase's context is known from its phase record.
-                    let identity = &contexts[&ctx];
-                    let asserted = evidence
-                        .per_identity
-                        .entry(Identity {
-                            phase: "assertion".into(),
-                            ..identity.clone()
-                        })
-                        .or_default();
-                    before.move_to(asserted);
                 }
             }
             Record::Limitation {
@@ -1499,8 +1576,8 @@ fn build_from_evidence(
         .for_each(|((worker, test, retry), mut outcomes)| {
             let runner = runners
                 .get(&(worker.clone(), test.clone(), retry))
-                .cloned()
-                .unwrap_or_else(default_runner);
+                .expect("an outcome names its runner")
+                .clone();
             let attempt_identities = identities_by_attempt
                 .remove(&(worker.clone(), test.clone(), retry))
                 .unwrap_or_default();
@@ -1672,7 +1749,7 @@ fn build_from_evidence(
         .iter()
         .next()
         .cloned()
-        .unwrap_or_else(default_runner);
+        .unwrap_or_else(|| RSPEC_RUNNER.into());
     for ((worker, test, retry), identities) in identities_by_attempt {
         let runner = default_observed.clone();
         let mut phases = Vec::new();
@@ -1963,16 +2040,6 @@ pub(crate) mod tests {
         assert!(outcome_severity("skipped") > outcome_severity("passed"));
     }
 
-    /// An outcome written before records named their runner is RSpec's.
-    #[test]
-    fn an_outcome_that_names_no_runner_is_rspecs() {
-        let record = serde_json::from_str::<Record>(
-            r#"{"t":"outcome","worker":"w","test":"t","retry":0,"phase":"call","outcome":"passed","xfail":false}"#,
-        )
-        .unwrap();
-        assert!(matches!(record, Record::Outcome { runner, .. } if runner == RSPEC_RUNNER));
-    }
-
     use super::*;
     use crate::{
         coverage_analysis::PointKind, frontend_protocol::validate_frontend_report_request,
@@ -2024,11 +2091,53 @@ pub(crate) mod tests {
         transport_of(true, records)
     }
 
-    /// A transport checksummed with CRC-32 (version 2) or FNV-1a (1).
+    /// A boundary's payload.
+    fn boundary(
+        [context, starting, at]: [u64; 3],
+        [attempt, marks]: [u32; 2],
+        evaluations: &[u64],
+        numbers: &[u8],
+    ) -> Vec<u8> {
+        let mut payload = [context, starting, at].map(u64::to_le_bytes).concat();
+        payload.extend(
+            [attempt, marks, evaluations.len() as u32]
+                .map(u32::to_le_bytes)
+                .concat(),
+        );
+        payload.extend(evaluations.iter().flat_map(|one| one.to_le_bytes()));
+        payload.extend(numbers);
+        payload
+    }
+
+    /// `numbers` as Ruby's `pack("U*")` writes them.
+    fn packed(numbers: impl IntoIterator<Item = u32>) -> Vec<u8> {
+        numbers
+            .into_iter()
+            .flat_map(|number| char::from_u32(number).unwrap().to_string().into_bytes())
+            .collect()
+    }
+
+    /// A transport checksummed with CRC-32 (version 2) or FNV-1a (1). A phase
+    /// (`phase`) and an outcome (`outcome`) name their test themselves here;
+    /// an assertion (`assert`) and a context's numbers (`numbers`) are
+    /// boundaries of their own.
     fn transport_of(crc32: bool, records: &[serde_json::Value]) -> Vec<u8> {
         let mut body = Vec::new();
         let mut named = 0;
+        let mut attempts = 0;
+        let mut attempt = |record: &serde_json::Value, body: &mut Vec<u8>| {
+            let test = json!({"t":"test","n":attempts,"worker":record["worker"],"test":record["test"],"retry":record["retry"]});
+            body.extend(frame(crc32, test.to_string().as_bytes()));
+            attempts += 1;
+            attempts - 1
+        };
+        let bounded = |payload: Vec<u8>| {
+            let mut frame = frame(crc32, &payload);
+            frame[1] = BOUNDARY;
+            frame
+        };
         for record in records {
+            let ctx = record["ctx"].as_u64().unwrap_or_default();
             named += record["names"].as_array().map_or(0, Vec::len);
             match record["t"].as_str() {
                 // An id hit, named as it is.
@@ -2039,15 +2148,39 @@ pub(crate) mod tests {
                     body.extend(frame(crc32, ids.to_string().as_bytes()));
                     body.extend(frame(crc32, hits.to_string().as_bytes()));
                 }
-                // Probes' numbers, which are not JSON.
                 Some("numbers") => {
-                    let mut payload = record["ctx"].as_u64().unwrap().to_le_bytes().to_vec();
-                    for number in record["n"].as_array().unwrap() {
-                        payload.extend((number.as_u64().unwrap() as u32).to_le_bytes());
+                    let numbers = record["n"].as_array().unwrap();
+                    let numbers = packed(numbers.iter().map(|n| n.as_u64().unwrap() as u32));
+                    body.extend(bounded(boundary([ctx, 0, 0], [0, 0], &[], &numbers)));
+                }
+                // A boundary as it is.
+                Some("boundary") => {
+                    let bytes = serde_json::from_value::<Vec<u8>>(record["bytes"].clone());
+                    body.extend(bounded(bytes.unwrap()));
+                }
+                Some("assert") => {
+                    body.extend(bounded(boundary([ctx, 0, 0], [0, 4], &[], &[])));
+                }
+                Some("phase") => {
+                    let number = attempt(record, &mut body);
+                    let phase = ["setup", "call", "teardown"]
+                        .iter()
+                        .position(|phase| record["phase"] == *phase)
+                        .map_or(0, |at| at as u32 + 1);
+                    let at = record["at"].as_u64().unwrap_or_default();
+                    body.extend(bounded(boundary([0, ctx, at], [number, phase], &[], &[])));
+                }
+                Some("outcome") if record["n"].is_null() => {
+                    let mut outcome = record.clone();
+                    let fields = outcome.as_object_mut().unwrap();
+                    fields.insert("n".into(), attempt(record, &mut body).into());
+                    for name in ["worker", "test", "retry"] {
+                        fields.remove(name);
                     }
-                    let mut frame = frame(crc32, &payload);
-                    frame[1] = NUMBERS;
-                    body.extend(frame);
+                    let [phase, ended, xfail] = ["phase", "outcome", "xfail"]
+                        .map(|name| fields.remove(name).unwrap_or_default());
+                    fields.insert("phases".into(), json!([[phase, ended, xfail]]));
+                    body.extend(frame(crc32, outcome.to_string().as_bytes()));
                 }
                 _ => body.extend(frame(crc32, record.to_string().as_bytes())),
             }
@@ -2072,7 +2205,7 @@ pub(crate) mod tests {
     fn a_damaged_transport_is_refused_with_what_is_wrong() {
         // A killed interpreter, a full disk or another process writing into
         // the evidence directory each leave a transport like one of these.
-        let process = serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["x.rb"]});
+        let process = serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["x.rb"]});
         let exit = serde_json::json!({"t":"exit","at":9});
         let valid = transport(&[process.clone(), exit.clone()]);
         // A runtime that could not load zlib checksums with FNV-1a, and says
@@ -2106,10 +2239,10 @@ pub(crate) mod tests {
         let mut truncated = valid[..payload_end].to_vec();
         truncated[16..24].copy_from_slice(&(payload_end as u64).to_le_bytes());
         let other_owner = transport(&[
-            serde_json::json!({"t":"process","v":1,"run":"run-1","pid":8,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["x.rb"]}),
+            serde_json::json!({"t":"process","v":2,"run":"run-1","pid":8,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["x.rb"]}),
         ]);
         let other_run = transport(&[
-            serde_json::json!({"t":"process","v":1,"run":"run-2","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["x.rb"]}),
+            serde_json::json!({"t":"process","v":2,"run":"run-2","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["x.rb"]}),
         ]);
         for (bytes, reason) in [
             (set(0, b"X"), "header or version does not match"),
@@ -2168,22 +2301,18 @@ pub(crate) mod tests {
             Ok(()) => "accepted".to_owned(),
             Err(error) => error.to_string(),
         };
-        let ok = process("3.4.1", 1);
+        let ok = process("3.4.1", 2);
         assert_eq!(read(std::slice::from_ref(&ok)), "accepted");
         let phase = |ctx: u64, phase: &str, worker: &str, test: &str| json!({"t":"phase","ctx":ctx,"at":1,"worker":worker,"test":test,"retry":0,"phase":phase});
         let outcome = |phase: &str, outcome: &str, runner: &str| json!({"t":"outcome","worker":"main","test":"T","retry":0,"phase":phase,"outcome":outcome,"xfail":false,"runner":runner});
         for (records, said) in [
             (
-                vec![process("3.4.1", 2)],
-                "unsupported Ruby evidence version 2",
+                vec![process("3.4.1", 1)],
+                "unsupported Ruby evidence version 1",
             ),
-            (vec![process("3.2.9", 1)], "the test command ran Ruby 3.2.9"),
-            (vec![process("3", 1)], "the test command ran Ruby 3"),
-            (vec![process("x.y", 1)], "the test command ran Ruby x.y"),
-            (
-                vec![ok.clone(), phase(0, "call", "main", "T")],
-                "phase context 0 is reserved",
-            ),
+            (vec![process("3.2.9", 2)], "the test command ran Ruby 3.2.9"),
+            (vec![process("3", 2)], "the test command ran Ruby 3"),
+            (vec![process("x.y", 2)], "the test command ran Ruby x.y"),
             (
                 vec![ok.clone(), phase(1, "before", "main", "T")],
                 "unknown test phase",
@@ -2271,6 +2400,47 @@ pub(crate) mod tests {
             let got = read(&records);
             assert!(got.contains(said), "{said}: {got}");
         }
+        let raw = |bytes: Vec<u8>| json!({"t":"boundary","bytes":bytes});
+        let named = json!({"t":"test","n":0,"worker":"main","test":"T","retry":0});
+        for (records, said) in [
+            (
+                vec![json!({"t":"test","n":1,"worker":"main","test":"T","retry":0})],
+                "tests must be numbered in the order they are named",
+            ),
+            (
+                vec![json!({"t":"outcome","n":0,"phases":[],"runner":"rspec"})],
+                "an outcome belongs to no test named before it",
+            ),
+            (
+                vec![raw(boundary([0, 1, 5], [0, 2], &[], &[]))],
+                "a phase belongs to no test named before it",
+            ),
+            (
+                vec![named.clone(), raw(boundary([0, 1, 5], [0, 0], &[], &[]))],
+                "unknown test phase",
+            ),
+            (
+                vec![raw(boundary([0, 0, 0], [0, 0], &[], &[])[..35].to_vec())],
+                "a boundary is cut short",
+            ),
+            (
+                vec![raw(boundary([0, 0, 0], [0, 0], &[7], &[])[..43].to_vec())],
+                "a boundary is cut short",
+            ),
+            // An evaluation of a decision the plan does not have, and one
+            // whose condition was neither true, false nor left out.
+            (
+                vec![raw(boundary([0, 0, 0], [0, 0], &[7], &[]))],
+                "an evaluation cannot be read",
+            ),
+            (
+                vec![raw(boundary([0, 0, 0], [0, 0], &[3 << 33], &[]))],
+                "an evaluation cannot be read",
+            ),
+        ] {
+            let got = read(&[vec![ok.clone()], records].concat());
+            assert!(got.contains(said), "{said}: {got}");
+        }
         // The same runner reporting an attempt twice is one attempt.
         assert_eq!(
             read(&[
@@ -2283,9 +2453,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn numbers_are_read_as_ruby_packs_them() {
+        // `[0, 0x7f, 0x80, ...].pack("U*")`.
+        let packed = b"\x00\x7f\xc2\x80\xe0\xa0\x80\xf0\x90\x80\x80\xf8\x88\x80\x80\x80\xfc\x84\x80\x80\x80\x80\xfd\xbf\xbf\xbf\xbf\xbf";
+        let mut rest = packed.as_slice();
+        let read = std::iter::from_fn(|| next_number(&mut rest)).collect::<Vec<_>>();
+        assert_eq!(
+            read,
+            [
+                0,
+                0x7f,
+                0x80,
+                0x800,
+                0x1_0000,
+                0x20_0000,
+                0x400_0000,
+                0x7fff_ffff
+            ]
+        );
+        assert!(rest.is_empty());
+        // One that starts inside another, or as none does, or is cut short,
+        // or goes on as none does.
+        for bytes in [b"\x80".as_slice(), b"\xfe\x80", b"\xe0\xa0", b"\xc2\x41"] {
+            assert_eq!(next_number(&mut &*bytes), None, "{bytes:?}");
+        }
+    }
+
+    #[test]
     fn a_transport_too_short_or_with_bad_frame_bytes_is_refused() {
         let valid = transport(&[
-            serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["x.rb"]}),
+            serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["x.rb"]}),
         ]);
         let read = |bytes: &[u8]| match read_evidence_file(
             "main.7.a.mmap",
@@ -2321,10 +2518,7 @@ pub(crate) mod tests {
                 "declared capacity is outside the mapped file",
             ),
             (set(65, &[2]), "commit marker or reserved bytes are invalid"),
-            (
-                set(65, &[NUMBERS]),
-                "the numbers a context stored are cut short",
-            ),
+            (set(65, &[BOUNDARY]), "a boundary is cut short"),
             (set(66, &[1]), "commit marker or reserved bytes are invalid"),
             (set(76, &[1]), "commit marker or reserved bytes are invalid"),
             (
@@ -2348,7 +2542,7 @@ pub(crate) mod tests {
             read_evidence_directory(&directory, "run-1", &RubyProbePlan::default())
         };
         let head = [
-            json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["x.rb"]}),
+            json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["x.rb"]}),
             json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"T#test_a","retry":0,"phase":"call"}),
             json!({"t":"ids","first":0,"names":["a.rb:1:1-1:2#nil","a.rb:1:1-1:2#true"]}),
         ];
@@ -2473,7 +2667,7 @@ pub(crate) mod tests {
             .find(|point| point.kind == PointKind::Statement)
             .unwrap();
         let base = [
-            serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["child.rb"]}),
+            serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["child.rb"]}),
             serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"MTest#test_x","retry":0,"phase":"call"}),
             serde_json::json!({"t":"hit","ctx":1,"id":statement.id}),
             serde_json::json!({"t":"outcome","worker":"main","test":"MTest#test_x","retry":0,"phase":"call","outcome":"passed","xfail":false,"runner":"minitest"}),
@@ -2560,7 +2754,7 @@ pub(crate) mod tests {
             outcome["file"] = serde_json::json!(file);
         }
         let mut records = vec![
-            serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["test.rb"]}),
+            serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["test.rb"]}),
             serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"MTest#test_x","retry":0,"phase":"call"}),
             serde_json::json!({"t":"assert","ctx":1}),
         ];
@@ -2638,7 +2832,7 @@ pub(crate) mod tests {
                                "phase":"call","outcome":outcome,"xfail":false,"runner":"minitest"})
         };
         let records = [
-            serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["test.rb"]}),
+            serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["test.rb"]}),
             serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"MTest#test_x","retry":0,"phase":"call"}),
             serde_json::json!({"t":"hit","ctx":1,"id":statement.id}),
             again("passed"),
@@ -2682,7 +2876,7 @@ pub(crate) mod tests {
             .map(|point| point.id.clone())
             .collect();
         let records = [
-            serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["test.rb"]}),
+            serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["test.rb"]}),
             serde_json::json!({"t":"ids","first":0,"names":[statements[0], statements[1]]}),
             serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"MTest#test_x","retry":0,"phase":"call"}),
             serde_json::json!({"t":"hits","ctx":1,"n":[0, 0]}),
@@ -2744,7 +2938,7 @@ pub(crate) mod tests {
         let (before, after) = (&statements[0].id, &statements[1].id);
         let run_with = |name: &str, outcome: &str| {
             let records = [
-                serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["test.rb"]}),
+                serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["test.rb"]}),
                 serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"MTest#test_x","retry":0,"phase":"call"}),
                 serde_json::json!({"t":"hit","ctx":1,"id":before}),
                 serde_json::json!({"t":"assert","ctx":1}),
@@ -2836,7 +3030,7 @@ pub(crate) mod tests {
             .unwrap();
         let directory = temporary("join");
         let records = [
-            serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["rspec"]}),
+            serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["rspec"]}),
             serde_json::json!({"t":"hit","ctx":0,"id":statement.id}),
             serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"spec/m_spec.rb[1:1]","retry":0,"phase":"call"}),
             evaluated(&obligations, 1, "22", 1),
@@ -2898,7 +3092,7 @@ pub(crate) mod tests {
         let run_with = |label: &str, extra: &[serde_json::Value]| {
             let directory = temporary(label);
             let mut records = vec![
-                serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["rspec"]}),
+                serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["rspec"]}),
                 serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"spec/m_spec.rb[1:1]","retry":0,"phase":"call"}),
                 serde_json::json!({"t":"outcome","worker":"main","test":"spec/m_spec.rb[1:1]","retry":0,"phase":"call","outcome":"failed","xfail":true,"runner":"rspec"}),
                 serde_json::json!({"t":"phase","ctx":2,"at":6,"worker":"main","test":"spec/m_spec.rb[1:2]","retry":0,"phase":"call"}),
@@ -2974,7 +3168,7 @@ pub(crate) mod tests {
         let directory = temporary("tags");
         let outcome = |phase: &str| serde_json::json!({"t":"outcome","worker":"main","test":"spec/m_spec.rb[1:1]","retry":0,"phase":phase,"outcome":"passed","xfail":false,"runner":"rspec","tags":["api","e2e"],"title":"M pays a member"});
         let records = [
-            serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.10","executable":"ruby","argv":["rspec"]}),
+            serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.10","executable":"ruby","argv":["rspec"]}),
             serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"spec/m_spec.rb[1:1]","retry":0,"phase":"call"}),
             outcome("setup"),
             outcome("call"),
@@ -3131,7 +3325,7 @@ pub(crate) mod tests {
             .clone();
         let test = "spec/m_spec.rb[1:1]";
         let records = vec![
-            serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["rspec"],"lines":"exact"}),
+            serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["rspec"],"lines":"exact"}),
             serde_json::json!({"t":"lines","mode":"exact"}),
             serde_json::json!({"t":"ids","first":0,"names":[statement]}),
             serde_json::json!({"t":"hits","ctx":0,"n":[0]}),
@@ -3191,7 +3385,7 @@ pub(crate) mod tests {
     fn an_unknown_obligation_in_any_phase_refuses_the_run() {
         let obligations = build_ruby_obligations("lib/m.rb", b"def f\n  1\nend\n", &mut 0).unwrap();
         let test = "spec/m_spec.rb[1:1]";
-        let process = serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["rspec"],"lines":"exact"});
+        let process = serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["rspec"],"lines":"exact"});
         let phase = |ctx: u64, phase: &str| serde_json::json!({"t":"phase","ctx":ctx,"at":5,"worker":"main","test":test,"retry":0,"phase":phase});
         let outcome = |phase: &str| serde_json::json!({"t":"outcome","worker":"main","test":test,"retry":0,"phase":phase,"outcome":"passed","xfail":false,"runner":"rspec"});
         let unknown = |ctx: u64| serde_json::json!({"t":"hit","ctx":ctx,"id":"rb:unknown"});
@@ -3290,7 +3484,7 @@ pub(crate) mod tests {
         let run = |label: &str, background: serde_json::Value| {
             let directory = temporary(label);
             let records = [
-                serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["rspec"],"lines":"exact"}),
+                serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["rspec"],"lines":"exact"}),
                 // Every file stays probed test by test.
                 serde_json::json!({"t":"lines","mode":"exact"}),
                 serde_json::json!({"t":"ids","first":0,"names":[statement.id]}),
@@ -3381,7 +3575,7 @@ pub(crate) mod tests {
         fs::write(
             directory.join("main.7.a.mmap"),
             transport(&[
-                serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"3.3.6","executable":"ruby","argv":["rspec"]}),
+                serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.3.6","executable":"ruby","argv":["rspec"]}),
                 serde_json::json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"spec/m_spec.rb[1:1]","retry":0,"phase":"call"}),
                 serde_json::json!({"t":"phase","ctx":2,"at":6,"worker":REQUEST_WORKER,"test":"1","retry":0,"phase":"call"}),
                 serde_json::json!({"t":"hit","ctx":2,"id":statement}),
@@ -3414,7 +3608,7 @@ pub(crate) mod tests {
         fs::write(
             directory.join("main.7.a.mmap"),
             transport(&[
-                serde_json::json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"3.3.6","executable":"ruby","argv":["puma"]}),
+                serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.3.6","executable":"ruby","argv":["puma"]}),
                 serde_json::json!({"t":"phase","ctx":1,"at":150,"worker":REQUEST_WORKER,"test":"1","retry":0,"phase":"call"}),
                 serde_json::json!({"t":"hit","ctx":1,"id":statement}),
                 serde_json::json!({"t":"exit","at":300}),
@@ -3552,7 +3746,7 @@ pub(crate) mod tests {
         fs::write(
             directory.join("main.7.a.mmap"),
             transport(&[
-                json!({"t":"process","v":1,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["x.rb"]}),
+                json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["x.rb"]}),
                 json!({"t":"worker","worker":"w1"}),
                 json!({"t":"phase","ctx":1,"at":1,"worker":"w1","test":"T#test_a","retry":0,"phase":"call"}),
                 json!({"t":"hit","ctx":1,"id":statement.id}),

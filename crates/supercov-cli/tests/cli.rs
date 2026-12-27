@@ -4540,6 +4540,25 @@ fn a_no_run_build_that_fails_says_so() {
     assert!(!project.root.join(".supercov/runs").exists());
 }
 
+/// A match arm another system has stops no run, and the arm before it is
+/// still the last one here: it can be reached, and never skipped.
+#[test]
+fn a_match_arm_of_another_target_is_not_passed_over() {
+    let project = Project::empty("target-arm");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"arms\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "pub fn kind(n: u32) -> &'static str {\n    match n {\n        #[cfg(target_os = \"none\")]\n        0 => \"none\",\n        1 => \"one\",\n        #[cfg(not(target_os = \"none\"))]\n        _ => \"other\",\n        #[cfg(target_os = \"none\")]\n        _ => \"bare\",\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn each() {\n        assert_eq!(super::kind(1), \"one\");\n        assert_eq!(super::kind(2), \"other\");\n    }\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(summary.contains("Branches   100.00% (3/3)"), "{summary}");
+}
+
 #[test]
 fn a_closure_in_a_static_is_measured_and_a_const_block_is_declined_in_a_counted_file() {
     let project = Project::empty("const-contexts");

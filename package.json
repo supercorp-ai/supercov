@@ -131,7 +131,7 @@
     "test:go": "node scripts/go-recorder-tests.mjs && cargo test --no-fail-fast -p supercov-engine --test go_frontend --test go_run && cargo build -p supercov && node scripts/failure-output.mjs go && node scripts/side-by-side.mjs go",
     "test:jvm": "cargo test --no-fail-fast -p supercov-engine --test jvm_frontend --test jvm_run -- --include-ignored --test-threads=1 && cargo build -p supercov && node scripts/side-by-side.mjs jvm",
     "test:csharp": "cargo test -p supercov --test csharp && cargo build -p supercov && node scripts/csharp-coverage-integration.mjs && node scripts/failure-output.mjs csharp && node scripts/side-by-side.mjs csharp",
-    "test:swift": "cargo test -p supercov --test swift && cargo build -p supercov && node scripts/swift-coverage-integration.mjs && node scripts/failure-output.mjs swift && node scripts/side-by-side.mjs swift",
+    "test:swift": "cargo test -p supercov --no-fail-fast --test swift --test xcode && cargo build -p supercov && node scripts/swift-coverage-integration.mjs && node scripts/failure-output.mjs swift && node scripts/side-by-side.mjs swift",
     "test:rust-public-cargo": "cargo build -p supercov && node scripts/rust-public-cargo-integration.mjs && node scripts/failure-output.mjs rust && node scripts/side-by-side.mjs rust",
     "test:assertions": "cargo build -p supercov && node scripts/assertions-integration.mjs",
     "docs:sync": "node scripts/sync-docs.mjs",
