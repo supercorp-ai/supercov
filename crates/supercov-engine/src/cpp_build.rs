@@ -709,7 +709,8 @@ mod tests {
             let found = found.into_iter().find(|(one, _)| one == name);
             found.unwrap().1.into_string().unwrap()
         };
-        let launcher = format!("/s/tools/supercov-compiler{}", std::env::consts::EXE_SUFFIX);
+        let launcher = format!("supercov-compiler{}", std::env::consts::EXE_SUFFIX);
+        let launcher = state.tools().join(launcher).display().to_string();
         assert_eq!(of("CC", "gcc-14"), "gcc-14");
         assert_eq!(of("CMAKE_C_COMPILER_LAUNCHER", "ccache"), launcher);
         #[cfg(unix)]

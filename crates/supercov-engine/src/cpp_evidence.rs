@@ -514,7 +514,7 @@ impl Naming<'_> {
     /// A test's file, which a compiler may have been given by a path from
     /// where it ran.
     fn file(&self, path: &str) -> Option<String> {
-        if Path::new(path).is_absolute() {
+        if Path::new(path).has_root() {
             return self.local(Path::new(path));
         }
         let path = path.trim_start_matches("./").trim_start_matches("../");

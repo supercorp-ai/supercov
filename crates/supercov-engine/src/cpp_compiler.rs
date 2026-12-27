@@ -99,8 +99,7 @@ fn name_of(program: &Path) -> String {
 
 /// Every name in `PATH` that is a compiler's or runs one.
 fn compiler_names(paths: &OsStr) -> BTreeSet<String> {
-    let of_windows = OF_WINDOWS.iter().filter(|_| cfg!(windows));
-    let known = COMPILERS.iter().chain(&LAUNCHERS).chain(of_windows);
+    let known = COMPILERS.iter().chain(&LAUNCHERS).chain(&OF_WINDOWS);
     let mut names = known
         .map(|name| (*name).to_owned())
         .collect::<BTreeSet<_>>();
@@ -1342,7 +1341,12 @@ mod tests {
         let odd = names.iter().filter(|name| name.contains('-'));
         assert_eq!(
             odd.collect::<Vec<_>>(),
-            ["arm-none-eabi-gcc-9.2", "gcc-14", "x86_64-linux-gnu-g++"]
+            [
+                "arm-none-eabi-gcc-9.2",
+                "clang-cl",
+                "gcc-14",
+                "x86_64-linux-gnu-g++"
+            ]
         );
         assert!(names.contains("c++") && names.contains("ccache"));
     }
