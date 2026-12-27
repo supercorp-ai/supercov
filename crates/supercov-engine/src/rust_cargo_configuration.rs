@@ -10,11 +10,12 @@
 use crate::fault_fs as fs;
 use crate::fault_process::Launch;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
     str::FromStr,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use cargo_config2::cargo_home_with_cwd;
@@ -621,16 +622,126 @@ fn compiler_command_plan(
     })
 }
 
+/// What this process has asked the compiler, and been told.
+static ANSWERS: Mutex<BTreeMap<Vec<OsString>, Output>> = Mutex::new(BTreeMap::new());
+
+fn answers() -> MutexGuard<'static, BTreeMap<Vec<OsString>, Output>> {
+    ANSWERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+const KEPT_ANSWERS: &str = ".supercov/cache/rustc-cfg";
+
+/// The `cfg` of each target the last run asked for.
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+struct KeptAnswers {
+    /// Of the compiler that was asked, as `rustc -vV` says it.
+    version: String,
+    /// It lets a stable compiler name what only a nightly one does.
+    bootstrap: Option<OsString>,
+    /// By target.
+    cfg: BTreeMap<String, String>,
+}
+
+/// The compiler's own words for a target it knows by name: `rustc`, with no
+/// wrapper, which could be asked to say something else.
+fn cfg_question(target: &str) -> Vec<OsString> {
+    ["rustc", "--print", "cfg", "--target", target]
+        .map(OsString::from)
+        .to_vec()
+}
+
+fn answers_of_this_compiler() -> Option<KeptAnswers> {
+    let answers = answers();
+    let version = answers.get(&["rustc", "-vV"].map(OsString::from)[..])?;
+    let cfg = answers
+        .iter()
+        .filter_map(|(question, answer)| {
+            let target = question.last()?.to_str()?;
+            let named = *question == cfg_question(target) && !target.ends_with(".json");
+            Some((
+                target.to_owned(),
+                String::from_utf8(answer.stdout.clone()).ok()?,
+            ))
+            .filter(|_| named)
+        })
+        .collect();
+    Some(KeptAnswers {
+        version: String::from_utf8(version.stdout.clone()).ok()?,
+        bootstrap: std::env::var_os("RUSTC_BOOTSTRAP"),
+        cfg,
+    })
+}
+
+fn kept_answers(root: &Path) -> Option<KeptAnswers> {
+    let path = root.join(KEPT_ANSWERS);
+    let kept = crate::fault::aside(|| crate::rust_build_cache::read_checked(root, &path))?;
+    serde_json::from_slice(&kept).ok()
+}
+
+/// Take what the last run of `root` was told as told to this one, where the
+/// compiler, whose version was just asked, is the same.
+pub(crate) fn recall_answers(root: &Path) {
+    let Some((now, kept)) = answers_of_this_compiler().zip(kept_answers(root)) else {
+        return;
+    };
+    if (&kept.version, &kept.bootstrap) != (&now.version, &now.bootstrap) {
+        return;
+    }
+    let mut answers = answers();
+    for (target, cfg) in kept.cfg {
+        answers.entry(cfg_question(&target)).or_insert(Output {
+            status: Default::default(),
+            stdout: cfg.into_bytes(),
+            stderr: Vec::new(),
+        });
+    }
+}
+
+/// Keep what this run was told for the next one of `root`.
+pub(crate) fn keep_answers(root: &Path) {
+    let Some(now) = answers_of_this_compiler().filter(|now| !now.cfg.is_empty()) else {
+        return;
+    };
+    if kept_answers(root).as_ref() != Some(&now) {
+        let kept = serde_json::to_vec(&now).expect("plain data serializes");
+        let path = root.join(KEPT_ANSWERS);
+        crate::fault::aside(|| crate::rust_build_cache::write_checked(root, &path, &kept));
+    }
+}
+
+/// What `ask` returns for `command`, one that asks the compiler something:
+/// its answer is the same for as long as this process runs. A run asked for
+/// its compiler's host and `cfg` before it instrumented, before it built and
+/// after, 15 ms or more each time.
+pub(crate) fn asked_once(
+    mut command: Command,
+    ask: impl FnOnce(&mut Command) -> std::io::Result<Output>,
+) -> std::io::Result<Output> {
+    let question = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if let Some(answer) = answers().get(&question) {
+        return Ok(answer.clone());
+    }
+    let answer = ask(&mut command)?;
+    if answer.status.success() {
+        answers().insert(question, answer.clone());
+    }
+    Ok(answer)
+}
+
 fn compiler_host(
     root: &Path,
     compiler: &RustCargoCompilerCommandPlan,
 ) -> Result<String, RustCargoConfigurationError> {
-    let output = compiler
-        .command(root)
-        .arg("-vV")
+    let mut command = compiler.command(root);
+    command.arg("-vV");
+    let output = asked_once(command, |command| {
         // fault-site: rust-cargo-configuration.compiler-host
-        .launch_output()
-        .map_err(|error| io_error(&compiler.rustc.resolve(root), error))?;
+        command.launch_output()
+    })
+    .map_err(|error| io_error(&compiler.rustc.resolve(root), error))?;
     if !output.status.success() {
         return Err(RustCargoConfigurationError::Invalid(format!(
             "Cargo's configured compiler command failed while resolving its host with status {}: {}",
@@ -688,13 +799,15 @@ fn target_cfg(
             )
         }
     };
-    let output = compiler
-        .command(execution_root)
+    let mut command = compiler.command(execution_root);
+    command
         .args(["--print", "cfg", "--target"])
-        .arg(&target_argument)
+        .arg(&target_argument);
+    let output = asked_once(command, |command| {
         // fault-site: rust-cargo-configuration.target-cfg
-        .launch_output()
-        .map_err(|error| io_error(&compiler.rustc.resolve(execution_root), error))?;
+        command.launch_output()
+    })
+    .map_err(|error| io_error(&compiler.rustc.resolve(execution_root), error))?;
     if !output.status.success() {
         return Err(RustCargoConfigurationError::Invalid(format!(
             "Cargo's configured compiler command failed while resolving cfg values for target {} with status {}: {}",
@@ -1126,6 +1239,62 @@ mod tests {
     /// A runner path is relative to the workspace when inside it, absolute
     /// when outside -- `..` read where it leads -- a name to search for when
     /// bare, and refused when it is the workspace itself or left relative.
+    /// What rustc said of a target is the next run's, of the same rustc alone.
+    #[test]
+    fn answers_are_kept_for_the_same_compiler() {
+        let root = std::env::temp_dir().join(format!(
+            "supercov-rustc-cfg-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(root.join(".supercov/cache")).unwrap();
+        let ask = |question: &[OsString], answer: &str| {
+            let mut command = Command::new(&question[0]);
+            command.args(&question[1..]);
+            asked_once(command, |command| {
+                assert_ne!(answer, "", "{question:?} was asked again");
+                if answer == "itself" {
+                    return command.launch_output();
+                }
+                Ok(Output {
+                    status: Default::default(),
+                    stdout: answer.into(),
+                    stderr: Vec::new(),
+                })
+            })
+            .unwrap()
+        };
+        ask(&["rustc", "-vV"].map(OsString::from), "itself");
+        ask(&cfg_question("supercov-one"), "one");
+        ask(&cfg_question("supercov.json"), "a file's");
+        keep_answers(&root);
+        let mut kept = kept_answers(&root).unwrap();
+        assert_eq!(kept.cfg["supercov-one"], "one");
+        assert!(!kept.cfg.contains_key("supercov.json"));
+        let mut keep = |target: &str, change: fn(&mut KeptAnswers)| {
+            kept.cfg = BTreeMap::from([(target.to_owned(), target.to_owned())]);
+            change(&mut kept);
+            let data = serde_json::to_vec(&kept).unwrap();
+            crate::rust_build_cache::write_checked(&root, &root.join(KEPT_ANSWERS), &data);
+            recall_answers(&root);
+        };
+        keep("supercov-two", |_| ());
+        assert_eq!(
+            ask(&cfg_question("supercov-two"), "").stdout,
+            b"supercov-two"
+        );
+        let ours = std::env::var_os("RUSTC_BOOTSTRAP");
+        assert_eq!(kept_answers(&root).unwrap().bootstrap, ours);
+        keep("supercov-three", |kept| {
+            kept.bootstrap = Some("other".into())
+        });
+        keep("supercov-four", |kept| kept.version.push('+'));
+        for target in ["supercov-three", "supercov-four"] {
+            assert_eq!(ask(&cfg_question(target), "asked").stdout, b"asked");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_runner_path_is_read_against_the_workspace() {
         use crate::test_directory::native;

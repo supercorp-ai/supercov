@@ -3847,6 +3847,23 @@ fn rust_recorder_stays_embedded_when_the_target_query_fails() {
         .join(".supercov/workspaces/workspace")
         .join(project.root.file_name().unwrap());
     assert!(!workspace.join(".supercov/recorder").exists());
+    // Asked again later in that run, and answered: the next one knows.
+    let source = std::fs::read_to_string(project.root.join("src/lib.rs")).unwrap();
+    project.write("src/lib.rs", &format!("{source}\n// Edited.\n"));
+    let next = project.supercov_with(
+        &["--", "cargo", "test", "--lib"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "spawn#rust-cargo-configuration.target-cfg",
+        )],
+    );
+    next.succeeds();
+    let log = next.stderr();
+    assert!(
+        !fired_at(&log, "rust-cargo-configuration.target-cfg"),
+        "{log}"
+    );
+    assert!(workspace.join(".supercov/recorder").exists(), "{log}");
 }
 
 #[test]
@@ -23673,7 +23690,6 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // nextest's version, rustc after initial source discovery,
                 // the test list, Cargo's metadata, the run.
                 "spawn#rust-owned-nextest.run-nextest.launch-output-1 => rust-owned-nextest.run-nextest.launch-output-1",
-                "spawn#rust-cargo-configuration.compiler-host@2 => rust-cargo-configuration.compiler-host",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-2 => rust-owned-nextest.run-nextest.launch-output-2",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-3 => rust-owned-nextest.run-nextest.launch-output-3",
                 "spawn#child-signal-guard.status => child-signal-guard.status",
@@ -23683,6 +23699,24 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 "__nextest-runner/fs.read@1",
                 "__nextest-runner/fs.create_dir@1",
                 "__nextest-runner/fs.write@1",
+            ],
+        );
+        // The host of a compiler with a wrapper is not known from rustc's
+        // version. An answer is kept, a failure is not: each asking fails.
+        #[cfg(unix)]
+        each_step_of_a_run_fails_in(
+            share,
+            "own-step-nextest-host",
+            |project| {
+                small_crate(project);
+                project.write(
+                    ".cargo/config.toml",
+                    "[build]\nrustc-wrapper = \"env\"\n[target.'cfg(unix)']\nrunner = \"env\"\n",
+                );
+            },
+            &["--", "cargo", "nextest", "run"],
+            &[
+                "spawn#rust-cargo-configuration.compiler-host=9 => rust-cargo-configuration.compiler-host",
             ],
         );
     }

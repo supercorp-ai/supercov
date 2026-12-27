@@ -1,0 +1,1 @@
+- Saving a run is faster, most of all for a suite of many small tests. What each test hit is written as runs of small numbers, Ruby's results are built on every core, and the process ends without first giving its memory back piece by piece. What a run says is unchanged. Rust: the compiler is asked about its target once, not three times in every run.

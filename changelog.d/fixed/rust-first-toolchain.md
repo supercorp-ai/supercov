@@ -1,0 +1,1 @@
+- Rust: a run no longer fails where rustup still has part of the toolchain to install, as `rust-toolchain.toml` names it. Supercov asked `rustc` and `cargo` at the same time, and their two installs failed each other ("cargo metadata failed").
