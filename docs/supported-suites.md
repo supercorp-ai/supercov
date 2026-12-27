@@ -1240,7 +1240,7 @@ and include the exact command and runner output when opening an issue.
 
 | Tests | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14 or Apple Clang 15, or newer | Not yet |
+| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14 or Apple Clang 16, or newer | Not yet |
 | Catch2 2 and 3 | Exact per test case; its sections count together | — | Not yet |
 | doctest 2.4 or newer | Exact per test case; its subcases count together | — | Not yet |
 | Unity | Exact per test | — | Not yet |

@@ -164,7 +164,7 @@ if anything is missing.
 - for Ruby, Ruby 3.3 or newer with RSpec, Minitest, test-unit or Cucumber;
 - for PHP, PHP 7.4 or newer with PHPUnit or Pest;
 - for C#, the .NET 8 SDK or newer, with xUnit, NUnit or MSTest.
-- for C and C++, Linux or macOS with GCC 9, Clang 14 or Apple Clang 15, or
+- for C and C++, Linux or macOS with GCC 9, Clang 14 or Apple Clang 16, or
   newer, and CMake or a makefile.
 
 The CLI is a native binary. `npx supercov` picks the build for your operating
