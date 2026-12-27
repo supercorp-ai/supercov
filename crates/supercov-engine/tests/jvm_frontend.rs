@@ -396,7 +396,7 @@ class CalculatorTest {
     @Test
     @DisplayName("same name")
     void first() {
-        assertEquals("small", Calculator.size(2, false));
+        assertEquals("zero", Calculator.size(0, false));
     }
 
     @Test
