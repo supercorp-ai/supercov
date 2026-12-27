@@ -1269,7 +1269,7 @@ npx supercov -- flutter test
 | Swift Testing, with `swift test` | Exact per test, tests that run at the same time included | Swift 6.2 or newer | Yes |
 | XCTest, with `swift test` | Exact per test, `--parallel` included | Swift 6.2 or newer | Yes |
 | A program of a package, with `swift run` | Aggregate: its coverage counts run-wide | Swift 6.2 or newer | No: it has no tests to run |
-| `xcodebuild test`, simulators and devices | Not measured yet | — | Not yet |
+| Swift Testing and XCTest, with `xcodebuild test` | Exact per test, tests that run at the same time included | Xcode 26.3 or newer; the Mac and simulators | Not yet |
 
 Swift is measured on Linux and macOS, and not on Windows yet.
 
@@ -1308,6 +1308,26 @@ default argument, where no probe can stand, and code given to a macro. In a
 result builder, a SwiftUI `body` for example, a `for` has no branch for having
 nothing to go through.
 
+### Xcode projects
+
+`xcodebuild test` is measured with the scheme, destination and settings that
+you give it, for the Mac, Mac Catalyst and every simulator. So are
+`build-for-testing` and the `test-without-building` after it, in one command of
+yours. Supercov asks Xcode what it would build, for that destination, and
+measures the Swift of every target of yours in it: apps, frameworks, extensions
+and the packages in your project's own directory. Test bundles, `Pods`,
+`Carthage` and packages from elsewhere are left out. Your project file is not
+touched, and the copy signs what it builds as your project does.
+
+- An app that is kept in the Mac's sandbox gets one more permission in the copy:
+  to write to the directory that its coverage goes to.
+- Tests on a physical device run and are not measured: an app there cannot write
+  to your Mac.
+- UI tests start the app as a program of its own, so what they reach counts for
+  the run and for no test.
+- `archive`, `analyze` and an `xcodebuild` that only builds are not touched.
+- `supercov test` does not choose a scheme for you: give it the command.
+
 A few things to know:
 
 - `swift test` in a script, a Makefile or `sh -c` is measured too. For a package
@@ -1323,6 +1343,8 @@ npx supercov -- swift test
 npx supercov -- swift test --parallel
 npx supercov -- swift test --filter ParserTests
 npx supercov mutants -- swift test
+npx supercov -- xcodebuild test -scheme Shop -destination 'platform=macOS'
+npx supercov -- xcodebuild test -scheme Shop -destination 'platform=iOS Simulator,name=iPhone 17'
 ```
 
 ## Containers, VMs, and remote execution

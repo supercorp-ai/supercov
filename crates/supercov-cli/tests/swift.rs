@@ -1050,7 +1050,7 @@ final class ShopTests: XCTestCase {
         let file = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRIES"]!)
         let tries = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
         try (tries + "x").write(to: file, atomically: true, encoding: .utf8)
-        XCTAssertTrue(warm(5) && tries.count != 2)
+        XCTAssertTrue(warm(5) && ![2, 7].contains(tries.count))
     }
 }
 "#,
@@ -1094,9 +1094,10 @@ final class ShopTests: XCTestCase {
     }
 
     // Now it runs as the command, and then for the one that lives it fails,
-    // passes without the mutant, passes again, and once more with nothing
-    // beside it; and for the other it fails, by itself again, and three times
-    // more, for it has the look of what comes and goes.
+    // passes without the mutant, passes again, fails once more with nothing
+    // beside it, passes by itself, and passes; and for the other it fails, by
+    // itself again, and three times more, for it has the look of what comes
+    // and goes.
     std::fs::write(&tries, "x").unwrap();
     pass("AGAIN", "yes");
     assert_eq!(
@@ -1106,7 +1107,7 @@ final class ShopTests: XCTestCase {
             "2 RelationalOperatorReplacement: killed",
         ]
     );
-    assert_eq!(std::fs::read_to_string(&tries).unwrap().len(), 11);
+    assert_eq!(std::fs::read_to_string(&tries).unwrap().len(), 13);
 }
 
 /// Supercov's own program stands in for `swift`, first on the path: a run that
@@ -1141,6 +1142,6 @@ fn a_stand_in_without_a_run_is_swift_itself() {
     let tools = Project::empty("swift-stand-in-tools");
     tools.write_script("swift", "#!/bin/sh\necho \"swift was asked: $*\"\n");
     let path = format!("{}:/usr/bin:/bin", tools.root.display());
-    let ran = project.supercov_with(&["__swift", "test", "-v"], &[("PATH", &path)]);
+    let ran = project.supercov_with(&["__swift", "swift", "test", "-v"], &[("PATH", &path)]);
     assert_eq!(ran.succeeds(), "swift was asked: test -v\n");
 }

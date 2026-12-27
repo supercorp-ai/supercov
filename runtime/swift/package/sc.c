@@ -156,7 +156,10 @@ __asm__(".text\n.globl __sc_find_keep\n.hidden __sc_find_keep\n.type __sc_find_k
         "leaq -64(%rbp), %rsp\npopq %r10\npopq %r9\npopq %r8\npopq %rdi\npopq %rsi\npopq %rdx\npopq %rcx\npopq %rax\npopq %rbp\nleaq 128(%rsp), %rsp\njmpq *%r10\n");
 #endif
 
-#ifdef __APPLE__
+#if __has_include("include/sc_library.h")
+// The library for the tests, which Xcode links only into bundles of them, starts itself.
+static void install(void) {}
+#elif defined(__APPLE__)
 #include <mach-o/dyld.h>
 static void hook(void) {
   void (*with)(void) = (void (*)(void))dlsym(RTLD_SELF, "__sc_install");
