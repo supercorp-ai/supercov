@@ -477,6 +477,19 @@ try {
     assert.deepEqual(said, notObserved[path], `${path}: what is said not to be observed`);
     console.log(path, JSON.stringify(counts));
   }
+  // With a switch at each mutant everything still compiles, and reads the same.
+  if (process.platform !== 'win32') {
+    run(binary, ['mutants', '--', 'make', 'both']);
+    for (const path of measured) {
+      const missing = file(path).gapLines.flatMap(({ obligations }) => obligations);
+      assert.deepEqual(missing, [], `${path}: nothing is left with mutants\n${JSON.stringify(missing, null, 1)}`);
+    }
+    const { mutants, summary } = JSON.parse(run(binary, ['runs', 'latest', 'mutants', '--limit', '0', '--json'])).data;
+    const { killed = 0, timeout = 0, survived = 0, ...others } = summary.strong;
+    console.log(JSON.stringify(summary.strong));
+    assert.deepEqual(others, {}, JSON.stringify(mutants.filter(({ strong }) => !['killed', 'timeout', 'survived'].includes(strong?.status)), null, 1));
+    assert.ok(killed + timeout > 3 * survived);
+  }
   console.log('[cpp-syntax-zoo] every construct the C and C++ instrumenter rewrites reads as its programs drove it');
 } finally {
   rmSync(temporary, { recursive: true, force: true });

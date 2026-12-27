@@ -7,8 +7,10 @@
 //! ended itself (`runtime/cpp/scv_rt.h`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use supercov_contracts::{
     ExecutionModel, FrontendLimitation, FrontendLimitationScope, FrontendRunDeclaration,
     FrontendRunnerDeclaration, LANGUAGE_FRONTEND_PROTOCOL_VERSION, StructuralSource,
@@ -119,6 +121,11 @@ pub(crate) struct Process {
     rest: BTreeSet<u32>,
     /// The file its `main` is in.
     file: Option<String>,
+    /// What it takes to run it again, where the run says so: its environment,
+    /// and whether something else reads what it writes or writes what it
+    /// reads.
+    environment: Vec<String>,
+    redirected: bool,
 }
 
 struct Record<'a> {
@@ -225,6 +232,16 @@ fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
                 process.finished = true;
                 process.exit = String::from_utf8_lossy(record.name).parse().ok();
             }
+            8 => {
+                let words = record.name.split(|byte| *byte == 0);
+                let words = words.filter(|word| !word.is_empty());
+                let words = words.map(|word| String::from_utf8_lossy(word).into_owned());
+                process.environment.extend(words);
+            }
+            9 => {
+                let place = record.name.get(1..).unwrap_or_default();
+                process.redirected |= !place.is_empty() && !place.starts_with(b"/dev/");
+            }
             7 => {
                 let file = String::from_utf8_lossy(record.name).replace('\\', "/");
                 process.file.get_or_insert(file);
@@ -290,12 +307,11 @@ pub(crate) struct Listed {
     pub(crate) name: String,
     pub(crate) command: Vec<String>,
     pub(crate) directory: PathBuf,
-    /// The build file it is declared in.
-    pub(crate) file: Option<PathBuf>,
+    pub(crate) told: Declared,
     pub(crate) status: String,
     pub(crate) milliseconds: Option<u64>,
-    /// The exit code that says it was skipped.
-    pub(crate) skipping: Option<i32>,
+    /// The directory ctest ran it from.
+    pub(crate) build: PathBuf,
 }
 
 /// The words of a command as ctest writes it: each in quotes.
@@ -376,24 +392,38 @@ fn properties(line: &str) -> Option<(String, &str)> {
     Some((name.to_owned(), rest))
 }
 
-/// Where each test in the text of a `CTestTestfile.cmake` is declared.
-pub(crate) fn declared(text: &str) -> BTreeMap<String, PathBuf> {
-    let one = |line: &str| {
-        let (name, rest) = properties(line)?;
-        let (_, places) = rest.split_once("_BACKTRACE_TRIPLES \"")?;
-        let (file, _) = places.split_once(';')?;
-        Some((name, PathBuf::from(file)))
-    };
-    text.lines().filter_map(one).collect()
+/// Properties of ctest's by which a program that exits well may have failed.
+const JUDGING: [&str; 5] = [
+    "FAIL_REGULAR_EXPRESSION",
+    "PASS_REGULAR_EXPRESSION",
+    "SKIP_REGULAR_EXPRESSION",
+    "SKIP_RETURN_CODE",
+    "WILL_FAIL",
+];
+
+/// What a `CTestTestfile.cmake` says of a test.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Declared {
+    /// The build file it is declared in.
+    pub(crate) file: Option<PathBuf>,
+    /// The exit code that says it was skipped: ctest's log has it as passed.
+    pub(crate) skipping: Option<i32>,
+    /// Whether ctest has to say how it went.
+    pub(crate) judged: bool,
 }
 
-/// The exit codes by which tests say that they were skipped. ctest's log has
-/// them as passed.
-pub(crate) fn skipping(text: &str) -> BTreeMap<String, i32> {
+/// The tests in the text of a `CTestTestfile.cmake` that it says more of.
+pub(crate) fn declared(text: &str) -> BTreeMap<String, Declared> {
     let one = |line: &str| {
         let (name, rest) = properties(line)?;
-        let (_, code) = rest.split_once("SKIP_RETURN_CODE \"")?;
-        Some((name, code.split_once('"')?.0.parse().ok()?))
+        let of = |property: &str| Some(rest.split_once(property)?.1.split_once('"')?.0);
+        let place = of("_BACKTRACE_TRIPLES \"").and_then(|place| Some(place.split_once(';')?.0));
+        let told = Declared {
+            file: place.map(PathBuf::from),
+            skipping: of("SKIP_RETURN_CODE \"").and_then(|code| code.parse().ok()),
+            judged: JUDGING.iter().any(|property| rest.contains(property)),
+        };
+        Some((name, told))
     };
     text.lines().filter_map(one).collect()
 }
@@ -491,7 +521,7 @@ impl Listed {
     /// the product, or where it is declared.
     fn file(&self, naming: &Naming, process: Option<&Process>) -> Option<String> {
         let program = process.and_then(|process| naming.file(process.file.as_ref()?));
-        let declared = || naming.local(self.file.as_ref()?);
+        let declared = || naming.local(self.told.file.as_ref()?);
         let is_a_test = |file: &String| naming.files[..naming.tests].contains(file);
         program
             .clone()
@@ -525,6 +555,82 @@ fn parents(processes: &[Process]) -> Vec<Option<usize>> {
 pub(crate) struct CppRecorded {
     pub(crate) evidence: OwnedEvidence,
     pub(crate) outcomes: Vec<OwnedTestOutcome>,
+    /// The programs whose tests they are.
+    pub(crate) programs: Vec<Program>,
+}
+
+/// What of a process's environment is not as `command` was given it: `NAME` for
+/// one it has not. Only this is written down, as the rest may hold secrets.
+pub(crate) fn changes(environment: &[String], command: &[(OsString, OsString)]) -> Vec<String> {
+    let same = command.iter().map(|(name, value)| {
+        let (name, value) = (name.to_string_lossy(), value.to_string_lossy());
+        (name.into_owned(), value.into_owned())
+    });
+    let mut given = same.collect::<BTreeMap<_, _>>();
+    let mut out = Vec::new();
+    for word in environment {
+        let (name, value) = word.split_once('=').unwrap_or((word, ""));
+        if given.remove(name).as_deref() != Some(value) {
+            out.push(word.clone());
+        }
+    }
+    out.extend(given.into_keys());
+    out
+}
+
+/// A program the command ran tests with, and what it takes to run it again.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(crate) struct Program {
+    pub(crate) arguments: Vec<String>,
+    pub(crate) directory: PathBuf,
+    /// As `changes` has it, once it is kept.
+    pub(crate) environment: Vec<String>,
+    /// By the number its framework reports as.
+    pub(crate) framework: usize,
+    /// ctest's name for it and where ctest runs, where only ctest knows how
+    /// it went.
+    pub(crate) judged: Option<(String, PathBuf)>,
+    pub(crate) redirected: bool,
+    pub(crate) milliseconds: u64,
+    /// When, in nanoseconds since 1970.
+    pub(crate) began: u64,
+    pub(crate) cases: Vec<Case>,
+}
+
+/// One of its tests.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(crate) struct Case {
+    /// What the run calls it.
+    pub(crate) id: String,
+    /// What its framework does.
+    pub(crate) name: String,
+    pub(crate) microseconds: u64,
+}
+
+impl Program {
+    fn of(process: &Process) -> Self {
+        Self {
+            arguments: process.arguments.clone(),
+            directory: process.directory.clone(),
+            environment: process.environment.clone(),
+            framework: process.framework,
+            judged: None,
+            redirected: process.redirected,
+            milliseconds: process.ended.saturating_sub(process.began) / 1_000_000,
+            began: process.began,
+            cases: Vec::new(),
+        }
+    }
+
+    fn with(mut self, package: &str, name: &str, milliseconds: Option<u64>) -> Self {
+        self.milliseconds = milliseconds.unwrap_or(self.milliseconds);
+        self.cases.push(Case {
+            id: format!("{package}::{name}"),
+            name: name.to_owned(),
+            microseconds: self.milliseconds * 1000,
+        });
+        self
+    }
 }
 
 /// Credits each test with what it reached: `listed` are the tests ctest ran,
@@ -564,6 +670,8 @@ pub(crate) fn credit(
         }
     };
     let mut told = vec![false; listed.len()];
+    let mut programs = Vec::new();
+    let mut again = BTreeSet::new();
     let last = roots.iter().map(|process| process.began).max();
     let runs = |test: &Listed, words: &[String]| words == test.command.as_slice();
     for process in roots {
@@ -576,13 +684,27 @@ pub(crate) fn credit(
                 ancestors.any(|words| runs(test, words)) || runs(test, &process.arguments)
             })
         });
+        let own = own.or_else(|| only_wraps(&listed, &process));
         if let Some(own) = own.filter(|_| process.framework > 0) {
             // Its own tests say more than ctest does of all of them.
             told[own] = true;
         }
         if process.framework > 0 {
             let program = naming.program(&process);
+            let mut ran = Program::of(&process);
+            // ctest reads what every test prints, to show it.
+            ran.redirected &= !own.is_some_and(|own| runs(&listed[own], &ran.arguments));
+            if let Some(own) = own.filter(|_| ran.redirected) {
+                // What reads it is a script that ctest runs.
+                let test = &listed[own];
+                ran.judged = Some((test.name.clone(), test.build.clone()));
+            }
             for test in process.tests {
+                ran.cases.push(Case {
+                    id: format!("{program}::{}", test.name),
+                    name: test.name.clone(),
+                    microseconds: test.ended.saturating_sub(test.began).min(1 << 50) / 1000,
+                });
                 let crashed = test.status.is_empty();
                 let time = test.ended.saturating_sub(test.began) / 1_000_000;
                 let entry = Entry {
@@ -599,6 +721,7 @@ pub(crate) fn credit(
                 };
                 add(&program, test.name, entry);
             }
+            programs.push(ran);
             if !process.rest.is_empty() {
                 let entry = Entry {
                     runner: process.framework,
@@ -614,7 +737,20 @@ pub(crate) fn credit(
         if let Some(own) = own {
             told[own] = true;
             let test = &listed[own];
-            let skipped = test.skipping.is_some() && test.skipping == process.exit;
+            // A script may have run many.
+            if again.insert(own) {
+                programs.push(Program {
+                    arguments: test.command.clone(),
+                    directory: test.directory.clone(),
+                    judged: test
+                        .told
+                        .judged
+                        .then(|| (test.name.clone(), test.build.clone())),
+                    redirected: false,
+                    ..Program::of(&process).with(".", &test.name, test.milliseconds)
+                });
+            }
+            let skipped = test.told.skipping.is_some() && test.told.skipping == process.exit;
             let entry = Entry {
                 file: test.file(naming, Some(&process)),
                 runner: CTEST,
@@ -649,6 +785,7 @@ pub(crate) fn credit(
             Some(exit) => exit == 0,
             None => process.finished && Some(process.began) != last,
         };
+        programs.push(Program::of(&process).with(".", &command, None));
         let entry = Entry {
             file: process.file.as_ref().and_then(|file| naming.file(file)),
             status: if ended_well { "passed" } else { "failed" }.into(),
@@ -660,6 +797,19 @@ pub(crate) fn credit(
     }
     for (test, told) in listed.into_iter().zip(told) {
         if !told {
+            if test.status == "passed" {
+                // Which program is this test's is not known, so a mutant that
+                // no test is known to reach may be one it reaches.
+                let judged = test.told.judged;
+                let program = Program {
+                    arguments: test.command.clone(),
+                    directory: test.directory.clone(),
+                    judged: judged.then(|| (test.name.clone(), test.build.clone())),
+                    milliseconds: test.milliseconds.unwrap_or(0),
+                    ..Program::default()
+                };
+                programs.push(program.with(".", &test.name, test.milliseconds));
+            }
             let entry = Entry {
                 file: test.file(naming, None),
                 runner: CTEST,
@@ -682,7 +832,20 @@ pub(crate) fn credit(
             decision_vectors: Vec::new(),
         },
         outcomes,
+        programs,
     }
+}
+
+/// The one test whose command ends in the command of this process, or of one
+/// that started it: `env NAME=value program`, or a script that becomes what it
+/// is given.
+fn only_wraps(listed: &[Listed], process: &Process) -> Option<usize> {
+    let wraps = |test: &Listed| {
+        let mut words = process.ancestors.iter().chain([&process.arguments]);
+        words.any(|words| !words.is_empty() && test.command.ends_with(words))
+    };
+    let mut found = (0..listed.len()).filter(|at| wraps(&listed[*at]));
+    found.next().filter(|_| found.next().is_none())
 }
 
 fn written(
@@ -883,6 +1046,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_test_may_only_wrap_its_program() {
+        let test = |name: &str, command: &str| Listed {
+            name: name.to_owned(),
+            command: command.split(' ').map(str::to_owned).collect(),
+            directory: "/w".into(),
+            told: Declared::default(),
+            status: "passed".into(),
+            milliseconds: Some(5),
+            build: "/w".into(),
+        };
+        let tests = vec![
+            test("run", "/bin/bash run.sh /w/all"),
+            test("env", "/usr/bin/env A=b sh x.sh"),
+            test("once", "/bin/x /w/many"),
+            test("again", "/bin/y /w/many"),
+        ];
+        // `run.sh` became the program, and `env` the shell.
+        let run = process(7, &started(1, 10, &["/w/all"]), &[1]);
+        let mut script = started(5, 20, &["./tool"]);
+        script.extend(record(2, 0, 20, "sh\0x.sh\0", &[]));
+        let env = process(8, &script, &[0, 1]);
+        let many = process(9, &started(1, 30, &["/w/many"]), &[0, 0, 1]);
+        let naming = Naming {
+            workspace: Path::new("/w"),
+            builds: &[],
+            files: &[],
+            tests: 0,
+        };
+        let recorded = credit(vec![run, env, many], tests, &naming, &measured(), 0);
+        let programs = recorded.programs.iter();
+        let programs = programs.map(|program| {
+            let seen = if program.began > 0 {
+                "seen"
+            } else {
+                "not seen"
+            };
+            format!("{} {seen}", program.cases[0].name)
+        });
+        assert_eq!(
+            programs.collect::<Vec<_>>(),
+            ["run seen", "env seen", "once not seen", "again not seen"]
+        );
+    }
+
+    #[test]
+    fn only_what_the_command_was_not_given_is_kept() {
+        let given = ["A=secret", "B=1", "C=2"].map(|word| {
+            let (name, value) = word.split_once('=').unwrap();
+            (name.into(), value.into())
+        });
+        let had = ["A=secret", "B=other", "D=4"].map(str::to_owned);
+        assert_eq!(changes(&had, &given), ["B=other", "D=4", "C"]);
+    }
+
     /// The words are ctest 3.29's own, for a test of each kind.
     #[test]
     fn what_ctest_makes_of_a_program_is_how_it_went() {
@@ -906,8 +1124,9 @@ mod tests {
         assert_eq!(how(&skipped), "skipped");
         let text = "set_tests_properties(t PROPERTIES  SKIP_RETURN_CODE \"77\" TIMEOUT \"6\")\n\
             set_tests_properties(u PROPERTIES  TIMEOUT \"6\")\n";
-        let skipping = skipping(text);
-        assert_eq!(skipping, BTreeMap::from([("t".to_owned(), 77)]));
+        let told = declared(text);
+        assert_eq!(told["t"].skipping, Some(77));
+        assert_eq!(told["u"], Declared::default());
         let ended = |exit: &str| {
             let mut log = started(1, 10, &["/w/t"]);
             log.extend(record(6, 0, 20, exit, &[]));
@@ -915,7 +1134,7 @@ mod tests {
                 name: "t".into(),
                 command: vec!["/w/t".into()],
                 status: "passed".into(),
-                skipping: Some(77),
+                told: told["t"].clone(),
                 ..Listed::default()
             };
             credited(vec![process(1, &log, &[])], vec![test], 0)
@@ -935,7 +1154,7 @@ mod tests {
             "set_tests_properties(three PROPERTIES  TIMEOUT \"6\")\n",
         );
         let places = declared(text);
-        assert_eq!(places.len(), 2);
+        assert_eq!(places.len(), 3);
         let files = ["tests/a_test.cc".to_owned(), "src/tool.c".to_owned()];
         let naming = Naming {
             workspace: Path::new("/w"),
@@ -947,7 +1166,7 @@ mod tests {
             let mut log = started(1, 10, &["all"]);
             log.extend(record(7, 0, 10, std::str::from_utf8(program).unwrap(), &[]));
             let test = Listed {
-                file: places.get(test).cloned(),
+                told: places.get(test).cloned().unwrap_or_default(),
                 ..Listed::default()
             };
             test.file(&naming, Some(&process(7, &log, &[])))
