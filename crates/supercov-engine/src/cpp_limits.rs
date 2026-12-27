@@ -160,9 +160,14 @@ impl Tree {
 }
 
 /// What Windows ends a process with that took more processor time than its job
-/// may, and what [`Tree::stop`] does.
+/// may, by its own name for it and by the kernel's where the process had only
+/// begun, and what [`Tree::stop`] does.
 #[cfg(windows)]
-const OVER: [i32; 2] = [1816, crate::process_supervision::JOB_ENDED];
+const OVER: [i32; 3] = [
+    1816,
+    0xc000_0044_u32.cast_signed(),
+    crate::process_supervision::JOB_ENDED,
+];
 
 #[cfg(windows)]
 impl Watch {

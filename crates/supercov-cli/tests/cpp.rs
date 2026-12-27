@@ -696,7 +696,7 @@ fn mutants_run_the_way_their_tests_can() {
     is("wrote", "killed");
     is("once", "error (`");
     let once = said.iter().find(|said| said.contains("once.c")).unwrap();
-    let why = "also fails without a mutant (exit status: 3)";
+    let why = "also fails without a mutant (exit ";
     assert!(once.contains(why), "{once}");
     is("run", "killed");
 }
@@ -721,8 +721,10 @@ fn a_command_that_reads_what_a_program_said_judges_its_mutants() {
             ),
         ],
     );
-    project.supercov(&["mutants", "--", "make", "test"]);
-    assert_eq!(verdicts(&project), ["src/w.c:1 n == 2 -> n != 2: killed"]);
+    let ran = project.supercov(&["mutants", "--", "make", "test"]);
+    let said = verdicts(&project);
+    let expected = ["src/w.c:1 n == 2 -> n != 2: killed"];
+    assert_eq!(said, expected, "{} {}", ran.stdout(), ran.stderr());
 }
 
 /// A pass that cannot read its plan or write what it found, or whose build
