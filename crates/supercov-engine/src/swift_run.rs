@@ -119,7 +119,7 @@ pub(crate) fn copied(
         linked: &[],
         kept: &kept.into_iter().collect::<Vec<_>>(),
     };
-    let (workspace, replaced) = replace_workspace_as_asked(root, lock, &files.outputs, asked)
+    let (workspace, replaced) = replace_workspace_as_asked(root, lock, &[], &files.outputs, asked)
         .map_err(|error| error.to_string())?;
     let purpose = format!("{purpose:?}");
     // fault-site: swift-run.purpose
@@ -187,11 +187,10 @@ pub fn run_direct_swift(
     request: &DirectSwiftRunRequest,
     diagnostics: &mut dyn Write,
 ) -> Result<DirectSwiftRunResult, String> {
-    if request.command.is_empty() {
-        return Err("test command must not be empty".into());
-    }
-    if cfg!(windows) {
-        return Err("Supercov measures Swift on macOS and on Linux, and not on Windows yet".into());
+    let is_empty = request.command.is_empty();
+    let refused = is_empty.then_some("test command must not be empty");
+    if let Some(why) = refused.or(NOT_HERE) {
+        return Err(why.into());
     }
     let total_started = Instant::now();
     let root = canonicalize_simplified(&request.root)
@@ -395,6 +394,13 @@ pub fn run_direct_swift(
     let release = lock.release().map_err(|error| error.to_string());
     result.and_then(|result| release.map(|()| result))
 }
+
+/// Why no Swift is measured on this system.
+#[cfg(windows)]
+const NOT_HERE: Option<&str> =
+    Some("Supercov measures Swift on macOS and on Linux, and not on Windows yet");
+#[cfg(not(windows))]
+const NOT_HERE: Option<&str> = None;
 
 const NOTHING_TO_MEASURE: &str = "no Swift source files were found to measure: every one here is a test, a manifest or beside the product. Name the directories that hold your own code in SUPERCOV_SOURCE_ROOTS";
 

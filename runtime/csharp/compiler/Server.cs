@@ -22,8 +22,16 @@ static class Server
         Console.SetOut(Console.Error);
         Answer(output, 0, Library.Build(home));
         Start(() => Sample.Run(home, run));
-        while (Read(input) is (var number, var parts)) Start(() => Answer(output, number, new Compile(home, copy, parts).Run()));
+        while (Read(input) is (var number, var parts)) Start(() => Answer(output, number, Work(home, copy, parts)));
         return 0;
+    }
+
+    /// <summary>A project to compile, or `mutants` and where to list those of one that was.</summary>
+    static (int, string) Work(string home, string copy, List<string> parts)
+    {
+        if (parts[0] != "mutants") return new Compile(home, copy, parts).Run();
+        var project = new Compile(home, copy, parts[2..]);
+        return project.Try(() => project.List(parts[1]));
     }
 
     /// <summary>With room for code nested as deep as generated code is.</summary>

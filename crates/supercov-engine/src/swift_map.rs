@@ -426,5 +426,54 @@ mod tests {
             joined.split_whitespace().collect::<Vec<_>>(),
             ["a", "&&", "b", "&&", "c"]
         );
+        assert_eq!(text.joined((0, 14), &[]), "a  &&");
+    }
+
+    /// A file may have limits and nothing else, a decision no way through it,
+    /// and a package no file.
+    #[test]
+    fn what_a_file_does_not_have_is_not_in_the_report() {
+        let name = format!("supercov-swift-map-{}", std::process::id());
+        let place = std::env::temp_dir().join(name);
+        let file = place.join("authored/a.swift");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "let a = b && c\n").unwrap();
+        let limit = |kind: &str| json!({ "kind": kind, "start": 0, "end": 5, "reason": "so" });
+        let records = json!({
+            "functions": [], "statements": [], "branches": [],
+            "decisions": [{
+                "kind": "if", "start": 8, "end": 14, "conditions": [[8, 9], [13, 14]],
+                "ends": [], "yes": [], "no": [],
+            }],
+            "limits": [limit("swift-initial-value"), limit("swift-other")],
+        });
+        let mut package = Package::default();
+        let source = json!({
+            "base": 0, "room": 0, "slots": 0, "records": records, "mutants": [],
+            "groups": [], "places": [], "of": "",
+        });
+        package
+            .files
+            .insert("a.swift".into(), serde_json::from_value(source).unwrap());
+        let files = SwiftFiles {
+            sources: vec!["a.swift".into()],
+            ..SwiftFiles::default()
+        };
+        let packages = [
+            (place.clone(), package),
+            (place.clone(), Package::default()),
+        ];
+        let measured = measured(&packages, files, None).unwrap();
+        let blocking = measured.manifest.limitations.iter();
+        let blocking = blocking.map(|limit| (limit["kind"].as_str(), limit["blocking"].as_bool()));
+        assert_eq!(
+            blocking.collect::<Vec<_>>(),
+            [
+                (Some("swift-initial-value"), Some(false)),
+                (Some("swift-other"), None)
+            ]
+        );
+        assert_eq!(measured.manifest.decisions[0].conditions, ["b", "c"]);
+        fs::remove_dir_all(&place).unwrap();
     }
 }

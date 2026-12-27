@@ -39,7 +39,7 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
 
     string? Chosen(SyntaxNode n)
     {
-        if (HasNoCode(n) || IsExcluded(n)) return Quiet(n);
+        if (HasNoCode(n) || IsExcluded(n, Model)) return Quiet(n);
         if (IsExpressionTree(n))
         {
             map.Limitations[(n.Span, "csharp-expression-tree")] = "the code is data for a query provider, which must find it as it is written";
@@ -91,7 +91,7 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
 
     string Listed(StatementSyntax s, string before = "")
     {
-        if (HasNoCode(s) || IsExcluded(s)) return Lead(s) + before + Strip(s, Quiet(s)) + Trail(s);
+        if (HasNoCode(s) || IsExcluded(s, Model)) return Lead(s) + before + Strip(s, Quiet(s)) + Trail(s);
         return Lead(s) + before + Probe(s) + Strip(s, Inner(s)) + Trail(s);
     }
 

@@ -23,6 +23,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -57,7 +58,7 @@ macro_rules! sources {
 }
 
 /// Supercov's part of a C# build, as it lies on the user's machine.
-const SOURCES: [(&str, &str); 19] = sources![
+const SOURCES: [(&str, &str); 20] = sources![
     "supercov.targets",
     "runtime/Supercov.cs",
     "runtime/Netstandard.cs",
@@ -73,6 +74,7 @@ const SOURCES: [(&str, &str); 19] = sources![
     "compiler/Generators.cs",
     "compiler/Hooks.cs",
     "compiler/Library.cs",
+    "compiler/Mutants.cs",
     "compiler/Program.cs",
     "compiler/Renderer.cs",
     "compiler/Sample.cs",
@@ -154,6 +156,14 @@ pub(crate) fn home(root: &Path) -> Result<PathBuf, String> {
         })
     })?;
     Ok(home)
+}
+
+/// A directory for what the compiler part keeps while it works outside a run.
+pub(crate) fn own_directory(root: &Path) -> Result<PathBuf, String> {
+    let directory = home(root)?.join(format!("work-{}", unique()));
+    // fault-site: csharp-tools.own-directory
+    fs::create_dir_all(&directory).map_err(|error| failed(&directory, error))?;
+    Ok(directory)
 }
 
 // ---- the SDK
@@ -616,7 +626,12 @@ impl Shared {
         let answer = attempt(Self::common).or_else(|_| attempt(Self::start));
         let why = match answer {
             Ok((NOT_MEASURED, why)) | Err(why) => why,
-            Ok(answer) => return answer,
+            Ok(answer) => {
+                if answer.0 == 0 {
+                    Asked::keep(targets, host, request);
+                }
+                return answer;
+            }
         };
         let project = request.get(1).cloned().unwrap_or_default();
         let why = format!("it is not measured, and was compiled as it is: {why}");
@@ -651,6 +666,56 @@ impl Shared {
     fn serve_whole(&self, connection: &TcpStream) {
         let _ = self.serve(connection);
         let _ = connection.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+/// What a build asked of the compiler for one project, kept beside its map:
+/// asked again, the compiler has the project as that build did, with no build.
+#[derive(Debug, Serialize, Deserialize)]
+struct Asked {
+    targets: String,
+    host: String,
+    request: Vec<String>,
+}
+
+impl Asked {
+    /// Where that of the project with this map is.
+    fn beside(map: &Path) -> PathBuf {
+        map.with_extension("asked.json")
+    }
+
+    /// Keeps it. Best effort: without it the project's mutants cannot be
+    /// listed until it is compiled again.
+    fn keep(targets: &str, host: &str, request: &[String]) {
+        let [directory, _, _, _, _, map, arguments @ ..] = request else {
+            return;
+        };
+        let directory = Path::new(directory);
+        let map = directory.join(map);
+        // MSBuild has most of it in a file that it deletes afterwards.
+        let kept = arguments.iter().enumerate().map(|(index, argument)| {
+            let Some(list) = argument.strip_prefix('@') else {
+                return Ok(argument.clone());
+            };
+            let own = map.with_extension(format!("{index}.rsp"));
+            fs::copy(directory.join(list.trim_matches('"')), &own)
+                .map(|_| format!("@{}", own.display()))
+        });
+        let kept = kept.collect::<io::Result<Vec<_>>>();
+        let _ = kept.and_then(|kept| {
+            let asked = Self {
+                targets: targets.to_owned(),
+                host: host.to_owned(),
+                request: [&request[..6], &kept].concat(),
+            };
+            let asked = serde_json::to_vec(&asked).expect("plain data serializes");
+            fs::write(Self::beside(&map), asked)
+        });
+    }
+
+    fn of(map: &Path) -> Option<Self> {
+        let bytes = fs::read(Self::beside(map)).ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 }
 
@@ -707,6 +772,20 @@ impl Service {
     /// How a build reaches it.
     pub(crate) fn name(&self) -> String {
         format!("{}:{}", self.address.port(), self.shared.token)
+    }
+
+    /// Has the compiler do `work` with the project of `map`, as its last
+    /// build asked it to compile it.
+    pub(crate) fn again(&self, map: &Path, work: &[String]) -> Result<(), String> {
+        let asked = Asked::of(map).ok_or("what its build asked of the compiler is not kept")?;
+        let request = [work, &asked.request].concat();
+        let roslyn = self.shared.roslyn(&asked.targets, &asked.host);
+        let compiler = roslyn.and_then(|roslyn| self.shared.common(&roslyn))?;
+        match compiler.compile(&request) {
+            Some((0, _)) => Ok(()),
+            Some((_, why)) => Err(why),
+            None => Err(compiler.last_words()),
+        }
     }
 
     /// The project files that the SDK's own compiler had to compile, and why.
@@ -1089,12 +1168,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_compiler_that_ends_is_started_again() {
-        const ANSWERS: &str = r"printf '\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000\003\000\000\000\002\000\000\000ok'; cat > /dev/null";
+        // Its library is there, and so are the answers to its first requests.
+        let says = |code: u8| {
+            let number = |of: u8| format!(r"\{of:03o}\000\000\000");
+            let ready = number(0).repeat(3);
+            let answers = (1..=4).map(|of| [number(of), number(code), number(2)].concat() + "ok");
+            let answers = answers.collect::<String>();
+            format!("printf '{ready}{answers}'; cat > /dev/null")
+        };
         let root = directory();
         let run = root.join("run");
         let service = Service::start(&root, &root.join("copy"), &run).unwrap();
         let shared = &service.shared;
-        let answers = sdk(&root.join("answers"), "exit 0", ANSWERS);
+        let answers = sdk(&root.join("answers"), "exit 0", &says(3));
         let targets = |of: &str| root.join(of).join("sdk/10.0.100/Roslyn");
         let targets = |of: &str| targets(of).to_string_lossy().into_owned();
         let asked = ["directory".to_owned(), "Shop.csproj".to_owned()];
@@ -1130,6 +1216,45 @@ mod tests {
         );
         let (code, why) = shared.library(&targets("refuses"), "");
         assert!(code == 1 && why.ends_with("error CS1: no"), "{why}");
+        // What a build asked is asked again, and says why where it has no
+        // answer. What was asked with a file that is gone is not kept.
+        sdk(&root.join("zero"), "exit 0", &says(0));
+        assert_eq!(shared.compile(&targets("zero"), "", &asked).0, 0);
+        let map = root.join("supercov.json");
+        let work = ["mutants".to_owned()];
+        let whole = |last: &str| {
+            let place = root.display().to_string();
+            let named = [
+                &place,
+                "Shop.csproj",
+                "net10.0",
+                "",
+                "",
+                "supercov.json",
+                last,
+            ];
+            named.map(str::to_owned)
+        };
+        shared.compile(&targets("zero"), "", &whole("@gone.rsp"));
+        let why = service.again(&map, &work).unwrap_err();
+        assert_eq!(why, "what its build asked of the compiler is not kept");
+        shared.compile(&targets("zero"), "", &whole("Price.cs"));
+        assert_eq!(service.again(&map, &work), Ok(()));
+        let asks = |of: &str| {
+            let (targets, host) = (targets(of), String::new());
+            let request = asked.to_vec();
+            let asked = Asked {
+                targets,
+                host,
+                request,
+            };
+            let asked = serde_json::to_string(&asked).unwrap();
+            file(&Asked::beside(&map), &asked);
+            service.again(&map, &work).unwrap_err()
+        };
+        assert_eq!(asks("answers"), "ok");
+        assert_eq!(asks("ends"), "no memory");
+        assert!(asks("refuses").ends_with("error CS1: no"));
         // One that starts as the run ends goes with it.
         shared.over.store(true, Ordering::SeqCst);
         let late = shared.start(&answers).unwrap();

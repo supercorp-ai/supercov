@@ -20,13 +20,15 @@ counts and verdicts can be compared with that tool's:
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
+| C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Unity, `ctest` and any test program, on Linux and macOS |
 | Swift | Muter 17, all eight operators | Full, under XCTest and Swift Testing with `swift test`, on Linux and macOS, and with `xcodebuild test` |
 
 Each language was validated against its tool on public projects (see
 [Compared with the established tools](#compared-with-the-established-tools)).
 On Windows, Python's and Ruby's mutants are listed and the weak report reads them, but
 the strong pass does not run them: their drivers fork the loaded suite, which
-Windows cannot, so each is counted "not run" under its runner.
+Windows cannot, so each is counted "not run" under its runner. C and C++ are not measured
+on Windows yet.
 
 ```sh supercov-example
 npx supercov mutants -- npm test
@@ -618,6 +620,7 @@ no mutants shows none of this.
 | Ruby | RSpec, Minitest, test-unit, Cucumber |
 | PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
 | Dart | `dart test`, `flutter test` |
+| C, C++ | GoogleTest, Catch2, doctest, Unity, `ctest`, any other test program |
 | Swift | XCTest, Swift Testing; `swift test`, `xcodebuild test` |
 
 ### JavaScript and TypeScript
@@ -998,6 +1001,38 @@ need a browser or a device have their mutants recorded `error`. Dart records
 no values during a measured run, so the weak report tells reached from
 not reached and no more.
 
+### C and C++
+
+The mutants are Mull's default ones, arithmetic (`a + b` to `a - b`),
+comparisons (`a < b` to `a <= b` and `a >= b`) and `++` to `--`, and five
+kinds Mull leaves off or does not have: `&&` to `||` and back, `+=` to `-=`, a
+removed unary `-`, a removed `!`, and a removed call whose result nobody uses
+(`docs/design/cpp-mutation.md`).
+
+One build holds every mutant, each behind a switch. It is the build that
+measured the run, so nothing is compiled again: each mutant runs in the test
+programs that reached it, with only the tests that did, and stops at the first
+that fails. It works with GCC as with Clang, and needs no change to a build
+file.
+
+- **A kill is checked**: it counts only if the same tests pass in the same
+  place without the mutant.
+- **A folder of its own**: several mutants run at once, each in a folder that
+  shows the project's files, so a file one leaves behind is not another's. A
+  program that fails there without a mutant runs in the copy itself, one
+  mutant at a time.
+- **Limits**: ten times the processor time the tests take, at least 200 ms,
+  past which the mutant is a `timeout`; and, on Linux, 4 GB of memory.
+- **`ctest`'s own rules** hold: a test with `PASS_REGULAR_EXPRESSION`,
+  `WILL_FAIL` or `SKIP_RETURN_CODE` is run and judged by `ctest`, and a script
+  test runs whole.
+
+Limits: arithmetic between objects of a class, pointer minus integer and
+operators given as a macro's argument are not mutated, nor is what a macro's
+definition says, nor a global's initializer. C++98 sources have no mutant but
+removed `!` and calls. A mutant in code this build did not compile
+(`#ifdef _WIN32`) is not listed.
+
 ### Swift
 
 A package is built once with every mutant in it, in a copy of its own that the
@@ -1312,6 +1347,81 @@ mutant has no test-unit or Cucumber integration; on ostruct 0.6.3 (test-unit,
 824 mutants run) and json_test_data 1.2.0 (Cucumber, 1,313, checked in eight
 shares, one a runner) every mutant the pass ran was run again by hand with
 the whole suite, with no disagreement.
+
+### Dart and Flutter, against mutant 0.1.0, dart_mutant 0.2.2 and mutation_test 1.8.1
+
+On GitHub's `ubuntu-latest` runners (4 CPUs, Dart 3.14.4 and Flutter 3.50.4),
+2026-12-26 and 27, every tool of a row on the same machine. The first time is a
+clean checkout, the second a run of one file after an edit to it. Supercov's
+includes its measured run:
+
+| Project | Supercov | mutant | mutant, `-j 4` | dart_mutant | mutation_test |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bloc | 20.7 / 14.4 s | 925.5 / 345.9 s | | 486.8 / 219.4 s | |
+| shelf | 14.4 / 7.3 s | 1,150.5 / 291.5 s | | | |
+| flutter_bloc | 36.6 / 19.7 s | 139.5 / 45.7 s | 117.7 / 41.3 s | | 718.3 / 173.6 s |
+| fl_chart, 3 files | 92.5 / 36.8 s | 374.4 / 87.1 s | 435.6 / 86.5 s | 717.8 / 160.5 s | |
+| dio, 3 files | 116.0 / 33.2 s | | | 318.2 / 67.4 s | |
+
+An empty cell was not measured on that machine. The tools make different
+mutants, so the times are for each tool's own set. Supercov follows mutant's
+rules, and these are the mutants both make:
+
+| Project | mutant's mutants | Joined | Same verdict | Invalid in mutant alone |
+| --- | ---: | ---: | ---: | ---: |
+| bloc | 101 | 99 | 98 | 1 |
+| shelf | 225 | 216 | 199 | 17 |
+| flutter_bloc | 91 | 83 | 83 | 0 |
+| fl_chart, 3 files | 242 | 237 | 237 | 0 |
+
+None is a soundness violation. A test catches each of the 18 in the last
+column; mutant could not load its wrapper around shelf's tests for those of
+shelf. The rest of mutant's are mostly return values and calls Supercov leaves
+out or changes differently.
+
+dart_mutant changes other things, so fewer of its mutants are the same change.
+Of bloc's 63 and dio's 56 every verdict agrees. Of fl_chart's 186, 178 agree,
+and `pie_chart_painter_test.dart` catches the other 8 here: dart_mutant was
+given the test file that belongs to each source file, as its plan is meant to
+be used, and that one belongs to another.
+
+### PHP, against Infection 0.35.16 and Pest
+
+On GitHub's `ubuntu-latest` runners (4 CPUs, PHP 8.5, PCOV for the other
+tools' coverage, 4 threads for each tool), 2026-12-27, medians of three rounds
+with the order of the tools turned each round
+(`.github/workflows/mutation-php.yml`). The times hold the measured run and
+every mutant:
+
+| Project | Joined | The same | Infection | Supercov | |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| guzzle/psr7 (PHPUnit) | 3,733 | 3,695 | 204.4 s | 82.1 s | 2.5x |
+| nikic/PHP-Parser (PHPUnit) | 6,514 | 6,493 | 372.7 s | 85.6 s | 4.4x |
+| laravel/pennant (PHPUnit) | 654 | 653 | 182.7 s | 72.5 s | 2.5x |
+
+| Project | `pest --mutate` | with `--parallel` | Supercov | |
+| --- | ---: | ---: | ---: | ---: |
+| spatie/period | 333.3 s | 133.4 s | 51.5 s | 2.6x |
+| nunomaduro/termwind | 230.8 s | 86.2 s | 23.3 s | 3.7x |
+
+The last column is how many times as long the other tool took, for Pest with
+`--parallel`. Pest makes a smaller set of mutants, and names none it caught, so
+its verdicts are not joined.
+
+Every mutant was also put into a plain copy of its project by hand, and the
+project's own command run with it. Supercov's verdict is the same in all but
+four of 12,980 places, and those four are explained in the
+[design record](design/php-mutation.md#validation). Infection's differ mostly
+because it runs only the tests whose `@covers` names the class: a mutant
+another test catches is `escaped`, as nearly all of psr7's 38 are. One of
+Pennant's is caught only with the tests in another order.
+
+sebastian/diff is not in the table. PHPUnit itself uses that package, and
+Infection let through 505 of 847 mutants there that fail the project's own
+command by hand, among them mutants of `Chunk` under `Chunk`'s own tests: what
+ran was not the mutated file. Supercov's verdicts there are those by hand. It
+took 40 minutes, since nearly 4,000 tests reach the innermost loop and a mutant
+that survives there runs them all.
 
 ## Cost, and turning it off
 

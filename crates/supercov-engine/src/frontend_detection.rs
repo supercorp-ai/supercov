@@ -17,6 +17,7 @@ use crate::project_discovery::expanded_command;
 pub enum FrontendLanguage {
     CSharp,
     Dart,
+    Cpp,
     Go,
     Jvm,
     JavaScript,
@@ -212,6 +213,19 @@ fn supported_by_command(
         ));
     }
 
+    let cpp_command = command_tokens.iter().any(|token| token == "ctest")
+        || has_sequence(command_tokens, &["meson", "test"])
+        || has_sequence(command_tokens, &["cmake", "--build"])
+            && ["test", "check"]
+                .iter()
+                .any(|target| has_sequence(command_tokens, &["--target", target]));
+    if cpp_command {
+        launched.push((
+            FrontendLanguage::Cpp,
+            "the expanded test command launches the tests of a C or C++ build",
+        ));
+    }
+
     let javascript_command = command_tokens.iter().any(|token| {
         matches!(
             token.as_str(),
@@ -356,6 +370,13 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
                     reason: reason.into(),
                 });
             });
+    }
+    if selected.is_empty() && crate::cpp_project::has_a_build(root) {
+        selected.insert(FrontendLanguage::Cpp);
+        evidence.push(FrontendEvidence {
+            language: FrontendLanguage::Cpp,
+            reason: "a C or C++ build exists and the test command is opaque".into(),
+        });
     }
     if selected.is_empty() && regular_file(&root.join("composer.json")) {
         selected.insert(FrontendLanguage::Php);

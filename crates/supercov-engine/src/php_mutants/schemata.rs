@@ -44,6 +44,10 @@ const TURN: &str = "--\\PHPUnit_Supercov::$n||\\PHPUnit_Supercov::hang();";
 /// in a long array each would hold all the others.
 const LONGEST: usize = 100_000;
 
+/// How many switches a line has before one question for them all is asked
+/// first. A loop that runs millions of times would look at each every time.
+const WORTH_ASKING: usize = 3;
+
 /// What may stand where an expression does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -732,6 +736,7 @@ impl FileMutants {
         let mut next = first;
         let mut written = Vec::new();
         let mut bodies = Vec::new();
+        let mut lines = BTreeMap::<usize, (u32, u32, usize)>::new();
         for (place, copies) in placed {
             let site = &sites[nested.order[place]];
             if copies.iter().map(|(_, code)| code.len()).sum::<usize>() > LONGEST {
@@ -739,12 +744,29 @@ impl FileMutants {
                 own.extend(edits.map(|(index, _)| (index, self.mutants[index].edited())));
                 continue;
             }
-            let active = if site.body.is_some() { LOCAL } else { ACTIVE };
+            let active = site.active();
             bodies.extend(site.body);
-            written.push((site.range, site.switch(active, next, &copies)));
+            written.push((site.range, 2, site.switch(active, next, &copies)));
             let count = copies.len() as u32;
+            if let Some(line) = nested.line(&sites, &self.text, place) {
+                let line = lines.entry(line).or_insert((next, next, 0));
+                *line = (line.0, next + count - 1, line.2 + 1);
+            }
             numbers.extend(copies.into_iter().map(|(index, _)| index).zip(next..));
             next += count;
+        }
+        for (place, (from, to, switches)) in lines {
+            let site = &sites[nested.order[place]];
+            let nothing = Edit {
+                range: (site.range.0, site.range.0),
+                text: Text::new(),
+            };
+            let pieces = kept(&fixed, site.range, &nothing);
+            let plain = on_one_line(&composed(&self.text, site.range, pieces, None));
+            if let (true, Some(plain)) = (switches >= WORTH_ASKING, plain) {
+                bodies.extend(site.body);
+                written.push((site.range, 1, site.asked_once(from, to, &plain)));
+            }
         }
         bodies.sort_unstable();
         bodies.dedup();
@@ -755,8 +777,8 @@ impl FileMutants {
             order: (1, std::cmp::Reverse(0), 0),
             text: local.as_bytes(),
         }));
-        for (range, (open, close)) in &written {
-            pieces.extend(around(*range, 1, open, close));
+        for (range, depth, (open, close)) in &written {
+            pieces.extend(around(*range, *depth, open, close));
         }
         Switched {
             code: composed(&self.text, (0, self.text.len()), pieces, None),
@@ -800,6 +822,24 @@ impl Mutant {
 }
 
 impl Site {
+    fn active(&self) -> &'static str {
+        if self.body.is_some() { LOCAL } else { ACTIVE }
+    }
+
+    /// What goes before and after the code here so that its switches, which
+    /// have the numbers `first` to `last`, are looked at only for one of
+    /// those: for any other mutant the code is `plain`.
+    fn asked_once(&self, first: u32, last: u32, plain: &[u8]) -> (Text, Text) {
+        let active = self.active();
+        let any = format!("{active}>={first}&&{active}<={last}");
+        let (open, between, close) = match self.statement {
+            true => (format!("{{if({any}){{"), "}else{", "}}"),
+            false => (format!("({any}?("), "):(", "))"),
+        };
+        let close = [between.as_bytes(), plain, close.as_bytes()].concat();
+        (open.into_bytes(), close)
+    }
+
     /// What goes before and after the code here to have each of `copies` in
     /// its place where its number is on, counted from `first`.
     fn switch(&self, active: &str, first: u32, copies: &[(usize, Text)]) -> (Text, Text) {
@@ -865,6 +905,19 @@ impl Nested {
         });
         let outer = outer.collect();
         Self { order, outer }
+    }
+
+    /// The largest site around one that is written on the same line and can
+    /// be there twice.
+    fn line(&self, sites: &[Site], text: &[u8], place: usize) -> Option<usize> {
+        let fits = |place: &usize| {
+            let site = &sites[self.order[*place]];
+            let (start, end) = site.range;
+            !site.once && !text[start..end].contains(&b'\n')
+        };
+        std::iter::successors(Some(place), |place| self.outer[*place])
+            .filter(fits)
+            .last()
     }
 
     /// The smallest site that holds all of what is changed, and still has
