@@ -7695,6 +7695,10 @@ mod tests {
         let baseline = workspace_output_baseline(&workspace).unwrap();
         fs::write(root.join("same.g.dart"), "1").unwrap();
         fs::write(root.join("same.bin"), b"\xff").unwrap();
+        // One that says where it is.
+        let place = |at: &Path| format!("sdk={}\n", at.join("sdk").display());
+        fs::write(root.join("same.properties"), place(&root)).unwrap();
+        fs::write(workspace.join("same.properties"), place(&workspace)).unwrap();
         for (file, text) in [
             ("a/pubspec.yaml", b"name: a".as_slice()),
             ("a/pubspec.lock", b"1"),
