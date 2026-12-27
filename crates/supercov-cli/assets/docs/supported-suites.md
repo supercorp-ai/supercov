@@ -1207,6 +1207,28 @@ others are named in the run as measurement limits: a `const` constructor that
 branches, and a decision of more than 24 conditions, which keeps its outcome
 and has no MC/DC.
 
+What it costs, in seconds, beside the same command alone and with Dart's own
+`--coverage`: each project on one GitHub `ubuntu-latest` runner, everything
+compiled once before, 2026-12-26:
+
+| Project | Alone | Supercov | `--coverage` |
+| --- | ---: | ---: | ---: |
+| bloc | 4.6 | 4.7 | 4.9 |
+| shelf | 2.1 | 2.3 | 3.1 |
+| riverpod | 12.1 | 14.7 | 17.4 |
+| petitparser | 9.9 | 11.2 | 16.4 |
+| yaml | 4.9 | 7.1 | 5.7 |
+| markdown | 4.4 | 5.9 | 5.7 |
+| flutter_bloc | 7.2 | 7.8 | 10.7 |
+| fl_chart | 22.7 | 24.2 | 42.0 |
+| go_router | 31.5 | 33.4 | 42.1 |
+
+Of 23 projects timed this way, yaml and markdown are the two where
+`--coverage` is quicker: they spend their time in tight loops of small
+statements. Of the 16,092 lines both count in flutter_riverpod, flutter-quill
+and flame, 37 differ, where a call was skipped or a closure was made and never
+called.
+
 A few things to know:
 
 - Run `dart pub get` or `flutter pub get` once before you measure. Without it
@@ -1251,14 +1273,18 @@ and include the exact command and runner output when opening an issue.
 
 | Tests | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14 or Apple Clang 16, or newer | Yes |
+| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2026, or newer | Yes |
 | Catch2 2 and 3 | Exact per test case; its sections count together | — | Yes |
 | doctest 2.4 or newer | Exact per test case; its subcases count together | — | Yes |
 | Unity | Exact per test | — | Yes |
 | Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Yes |
 | Any other program your command runs | Exact per program | — | Yes |
 
-Linux and macOS. Windows is not supported yet.
+Linux, macOS and Windows: there with Visual Studio's `cl`, clang-cl and MinGW's
+GCC, through Ninja, `make` or CMake's Visual Studio generator. Visual Studio
+builds are of several configurations: name yours as you would without Supercov
+(`supercov -- ctest --test-dir build -C Debug`). Its ClangCL toolset is not
+measured: use clang-cl with Ninja. Mutation testing runs on Linux and macOS.
 
 Run the command you test with: `supercov -- ctest --test-dir build`,
 `supercov -- ./build/tests/all`, `supercov -- make test`, or a script of your
@@ -1298,7 +1324,8 @@ A few places allow no probe, and the run names each:
   What ran in it is not observed, and the run says so.
 
 Not measured yet: C++20 modules, builds that call a compiler by its full path
-from a hand-written makefile, and builds by Bazel, Meson or MSBuild. A test
+from a hand-written makefile, and builds by Bazel, Meson or a Visual Studio
+project that CMake did not make. A test
 that compares the text of your source files sees the probes.
 
 `supercov mutants -- ctest --test-dir build` runs Mull's mutants, and a few
