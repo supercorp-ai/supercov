@@ -5337,7 +5337,7 @@ mod tests {
             let recovered = crate::fault::during(fault, || recover_cached_workspace(&root, &lock));
             assert!(recovered.is_err(), "{fault} {keep_copy}: {recovered:?}");
             lock.release().unwrap();
-            let _ = crate::lifecycle::sweep_trash(&root);
+            crate::lifecycle::sweep_trash(&root).unwrap();
             fs::remove_dir_all(root).unwrap();
         }
     }
@@ -6857,7 +6857,7 @@ mod tests {
                 "instrumented"
             );
             lock.release().unwrap();
-            let _ = crate::lifecycle::sweep_trash(&root);
+            crate::lifecycle::sweep_trash(&root).unwrap();
             fs::remove_dir_all(root).unwrap();
         }
     }
