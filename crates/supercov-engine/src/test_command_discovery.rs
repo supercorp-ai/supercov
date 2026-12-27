@@ -57,7 +57,7 @@ const GRADLE_WRAPPER: &str = "./gradlew";
 pub fn discover(root: &Path) -> Result<Found, NotFound> {
     let mut commands = Vec::new();
     let mut doubts = Vec::new();
-    for answer in [javascript, rust, go, java, python, ruby, php, dotnet]
+    for answer in [javascript, rust, go, java, python, ruby, php, dotnet, swift]
         .into_iter()
         .filter_map(|language| language(root))
     {
@@ -367,6 +367,11 @@ fn php(root: &Path) -> Option<Result<Found, String>> {
     let installed = format!("{programs}/{}", program[0]);
     let command = [&[installed.as_str()], &program[1..]].concat();
     found(&command, format!("composer.json, which requires {package}"))
+}
+
+fn swift(root: &Path) -> Option<Result<Found, String>> {
+    let manifest = crate::swift_project::MANIFEST;
+    exists(root, manifest).then(|| found(&["swift", "test"], manifest.into()))?
 }
 
 /// `dotnet test` takes the solution or the project in the directory, where

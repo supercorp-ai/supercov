@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, php, rust, go, jvm, csharp, released). Empty runs every job except released."
+        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, php, rust, go, jvm, csharp, swift, released). Empty runs every job except released."
         default: ""
         type: string
       os:
@@ -697,6 +697,53 @@ jobs:
         timeout-minutes: 18
         env:
           SUPERCOV_REQUIRE_DOTNET: "1"
+      # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  swift:
+    needs: plan
+    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',swift,')) && fromJSON(needs.plan.outputs.jobs)['swift'].run }}
+    name: Swift ${{ matrix.swift }} (${{ matrix.os }})
+    # The Mac that has the newest Xcode is one of its own.
+    runs-on: ${{ (matrix.os == 'macos-latest' && matrix.swift == '6.4.4') && 'xcode-27' || matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).swift.os }}
+        # Supercov reads the source with the parser that each of them brings.
+        swift: ["6.2.4", "6.3.3", "6.4.4"]
+        exclude:
+          # Macs are the scarcest: the oldest and the newest there.
+          - { os: macos-latest, swift: "6.3.3" }
+          - { os: ubuntu-24.04-arm, swift: "6.2.4" }
+          - { os: ubuntu-24.04-arm, swift: "6.3.3" }
+          # Swift is not measured on Windows.
+          - { os: windows-latest }
+          - { os: windows-11-arm }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/stable-rust
+      # The Compatibility jobs' Rust cache, kept by main; restored only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compatibility
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/npm-ci
+      - run: cargo test --no-run -p supercov --test swift && cargo build -p supercov
+        timeout-minutes: 25
+      - uses: ./.github/actions/swift-toolchain
+        with:
+          version: ${{ matrix.swift }}
+      - run: npm run test:swift
+        timeout-minutes: 18
+        env:
+          SUPERCOV_REQUIRE_SWIFT: "1"
       # A failure here ends this commit's other runs too: no waiting on them.
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure

@@ -2629,6 +2629,11 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
             vec!["Shop.sln", "Tools.sln", "Shop.csproj"],
             Err("there are several here: Shop.sln, Tools.sln, Shop.csproj"),
         ),
+        (
+            "a Swift package",
+            vec!["Package.swift"],
+            Ok(("swift test", "from Package.swift")),
+        ),
         // Several languages, or one and a doubt: none is chosen.
         (
             "JavaScript and Go",

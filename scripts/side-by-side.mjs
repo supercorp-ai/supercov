@@ -1,7 +1,7 @@
 // Runs of one project started at the same moment each have a copy of the
 // project to themselves, and all of them are recorded.
 //
-//   node scripts/side-by-side.mjs python ruby go rust php csharp node jvm
+//   node scripts/side-by-side.mjs python ruby go rust php csharp swift node jvm
 //
 // Each language gets one small project with a test that takes a moment, and
 // three measured runs of it are started together, twice: once with nothing
@@ -143,6 +143,14 @@ const PROJECTS = {
         'tests/Shop.Tests/Shop.Tests.csproj': `<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>${framework}</TargetFramework></PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />\n    <PackageReference Include="xunit" Version="2.9.3" />\n    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />\n    <ProjectReference Include="../../src/Shop/Shop.csproj" />\n  </ItemGroup>\n</Project>\n`,
         'tests/Shop.Tests/PriceTests.cs': 'using Xunit;\n\npublic class PriceTests\n{\n    [Fact]\n    public void Halves()\n    {\n        System.Threading.Thread.Sleep(500);\n        Assert.Equal(5, Shop.Price.Half(10));\n    }\n}\n',
       };
+    },
+  },
+  swift: {
+    command: ['swift', 'test'],
+    files: {
+      'Package.swift': '// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(\n    name: "Shop",\n    targets: [\n        .target(name: "Shop"),\n        .testTarget(name: "ShopTests", dependencies: ["Shop"]),\n    ]\n)\n',
+      'Sources/Shop/Price.swift': 'public func half(_ price: Int) -> Int {\n    if price < 0 {\n        return 0\n    }\n    return price / 2\n}\n',
+      'Tests/ShopTests/PriceTests.swift': 'import XCTest\n\n@testable import Shop\n\nfinal class PriceTests: XCTestCase {\n    func testHalf() {\n        Thread.sleep(forTimeInterval: 0.5)\n        XCTAssertEqual(half(10), 5)\n    }\n}\n',
     },
   },
   jvm: {

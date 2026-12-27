@@ -467,6 +467,11 @@ const WORKFLOWS = {
       gates: ['csharp_coverage', 'failure_output_csharp', 'side_by_side_csharp'],
       testFiles: ['crates/supercov-cli/tests/csharp.rs'],
     },
+    swift: {
+      os: ['ubuntu-latest', 'ubuntu-24.04-arm', 'macos-latest'],
+      gates: ['swift_coverage', 'failure_output_swift', 'side_by_side_swift'],
+      testFiles: ['crates/supercov-cli/tests/swift.rs'],
+    },
   },
   next: { application: { gates: ['next_playwright'], paths: ['tests/fixtures/next-playwright/**', 'scripts/jev-stand-in.mjs'] } },
   react: { focused: { gates: ['react_hydration', 'rust_vitest_projects'], paths: ['examples/react-verification/**'] } },
