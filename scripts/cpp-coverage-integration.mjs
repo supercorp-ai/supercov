@@ -164,7 +164,7 @@ try {
     assertScenarios(project, framework);
     assert.match(supercov(project, ['runs', 'latest', 'runners']).stdout, new RegExp(`^${runner}\\s+${count} test\\(s\\)`, 'u'));
 
-    if (!windows) assertMutants(project, ctest, live);
+    assertMutants(project, ctest, live);
 
     // A test that failed ran what it ran and proves nothing by it; one that
     // was skipped ran nothing.
@@ -185,7 +185,7 @@ try {
       assert.deepEqual(outcomes(project), { passed: count, failed: 0, skipped: 0 });
       assertScenarios(project, framework);
       assert.ok(zero);
-      if (!windows) assertMutants(project, ctest, live);
+      assertMutants(project, ctest, live);
       console.log(`[cpp-coverage] ${name}: the same with a process for each test`);
     }
   }
@@ -210,12 +210,10 @@ function withoutAFramework() {
   assert.doesNotMatch(`${again.stdout}${again.stderr}`, several ? /number\.c\b/u : /Building C/u);
   assertScenarios(project, { scenarios: PLAIN });
 
-  if (!windows) {
-    assertMutants(project, ctest, Object.values(LIVE));
-    // The copy has the programs of a run without mutants by then: they are
-    // built once more.
-    measured(project, ctest);
-  }
+  assertMutants(project, ctest, Object.values(LIVE));
+  // The copy has the programs of a run without mutants by then: they are
+  // built once more.
+  measured(project, ctest);
 
   // What a makefile builds and runs, and none of CMake's.
   if (!windows) {
