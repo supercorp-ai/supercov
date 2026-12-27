@@ -523,12 +523,12 @@ fn environment_of_tests(toolchain: &Toolchain) -> Vec<(OsString, OsString)> {
     #[cfg(target_os = "macos")]
     {
         let platform = developer(toolchain).join("Platforms/MacOSX.platform/Developer");
-        for (name, place) in [
-            ("DYLD_FRAMEWORK_PATH", "Library/Frameworks"),
-            ("DYLD_LIBRARY_PATH", "usr/lib"),
-        ] {
-            environment.push((name.into(), platform.join(place).into()));
-        }
+        // Xcode 26 has a part of XCTest among the private ones.
+        let mut frameworks = platform.join("Library/Frameworks").into_os_string();
+        frameworks.push(":");
+        frameworks.push(platform.join("Library/PrivateFrameworks"));
+        environment.push(("DYLD_FRAMEWORK_PATH".into(), frameworks));
+        environment.push(("DYLD_LIBRARY_PATH".into(), platform.join("usr/lib").into()));
     }
     environment
 }
@@ -625,7 +625,7 @@ impl Trial<'_> {
             let started = Instant::now();
             let said = self.tried(mutant);
             let Said::Killed { line, by } = &said else {
-                if matches!(said, Said::Late(_)) && self.held_up(mutant) {
+                if matches!(said, Said::Late(_)) && self.held_up(mutant, 2) {
                     alone
                         .lock()
                         .expect("no thread panics")
@@ -653,6 +653,10 @@ impl Trial<'_> {
         for (mutant, line) in alone {
             let started = Instant::now();
             let mut said = self.tried(mutant);
+            // Late with nothing beside it, and late without the mutant too.
+            if matches!(said, Said::Late(_)) && self.held_up(mutant, 1) {
+                said = Said::Survived;
+            }
             let compares = match &said {
                 Said::Killed { by, .. } => !self.again(mutant, *by),
                 said => *said == Said::Survived && !line.is_empty(),
@@ -695,12 +699,16 @@ impl Trial<'_> {
         doubts
     }
 
-    /// Whether the tests of a mutant that is late are so without it too: the
-    /// machine is held up then, and says nothing of the mutant.
-    fn held_up(&self, mutant: &Judged) -> bool {
+    /// Whether the tests of a mutant that is late take that `part` of their
+    /// limit without it too, or more: the machine is held up then, and says
+    /// nothing of the mutant.
+    fn held_up(&self, mutant: &Judged, part: u32) -> bool {
         let starts = self.starts_of(&mutant.tests, false);
-        let mut ended = starts.iter().map(|start| self.one(start, NONE));
-        ended.any(|ended| matches!(ended, Ended::Late(_)))
+        starts.iter().any(|start| {
+            let started = Instant::now();
+            self.one(start, NONE);
+            started.elapsed() > limit(self.factor, self.took(&start.tests)) / part
+        })
     }
 
     /// What is said of a mutant whose tests may have failed by chance. What
@@ -709,10 +717,13 @@ impl Trial<'_> {
     /// and never without it, unless they failed `each_time` and still do.
     fn compared(&self, mutant: &Judged, each_time: bool) -> Said {
         let (mut noticed, mut other) = (Vec::new(), Vec::new());
-        while noticed.len() < OFTEN && other.len() <= TRIED - OFTEN {
+        loop {
             match self.tried(mutant) {
                 said @ (Said::Killed { .. } | Said::Late(_)) => noticed.push(said),
                 said => other.push(said),
+            }
+            if noticed.len() == OFTEN || other.len() > TRIED - OFTEN {
+                break;
             }
         }
         let without = Judged {
@@ -722,7 +733,7 @@ impl Trial<'_> {
             outside: mutant.outside,
         };
         let is_its_own = noticed.len() == OFTEN
-            && (each_time && other.is_empty()
+            && (other.len() < usize::from(each_time)
                 || (0..TRIED).all(|_| self.tried(&without) == Said::Survived));
         let said = if is_its_own { noticed } else { other };
         said.into_iter().next_back().unwrap_or(Said::Survived)
