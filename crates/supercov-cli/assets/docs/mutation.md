@@ -1279,7 +1279,6 @@ every mutant:
 | guzzle/psr7 (PHPUnit) | 3,733 | 3,695 | 204.4 s | 82.1 s | 2.5x |
 | nikic/PHP-Parser (PHPUnit) | 6,514 | 6,493 | 372.7 s | 85.6 s | 4.4x |
 | laravel/pennant (PHPUnit) | 654 | 653 | 182.7 s | 72.5 s | 2.5x |
-@DIFF@
 
 | Project | `pest --mutate` | with `--parallel` | Supercov | |
 | --- | ---: | ---: | ---: | ---: |
@@ -1293,15 +1292,17 @@ its verdicts are not joined.
 Every mutant was also put into a plain copy of its project by hand, and the
 project's own command run with it. Supercov's verdict is the same in all but
 four of 12,980 places, and those four are explained in the
-[design record](design/php-mutation.md#validation). Infection's differ for
-three reasons:
+[design record](design/php-mutation.md#validation). Infection's differ mostly
+because it runs only the tests whose `@covers` names the class: a mutant
+another test catches is `escaped`, as nearly all of psr7's 38 are. One of
+Pennant's is caught only with the tests in another order.
 
-- It runs only the tests whose `@covers` names the class, so a mutant another
-  test catches is `escaped`: nearly all of psr7's 38.
-- It stops a mutant's tests after 10 seconds and counts that as caught.
-  Supercov gives the tests the time they need, and calls a loop without an end
-  a `timeout`.
-- One of Pennant's is caught only with the tests in another order.
+sebastian/diff is not in the table. PHPUnit itself uses that package, and
+Infection let through 505 of 847 mutants there that fail the project's own
+command by hand, among them mutants of `Chunk` under `Chunk`'s own tests: what
+ran was not the mutated file. Supercov's verdicts there are those by hand. It
+took 40 minutes, since nearly 4,000 tests reach the innermost loop and a mutant
+that survives there runs them all.
 
 ## Cost, and turning it off
 
