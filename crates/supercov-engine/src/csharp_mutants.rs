@@ -190,8 +190,8 @@ pub(crate) fn list(
             };
             if !mutants.contains_key(file) {
                 // fault-site: csharp-mutants.list.source
-                let bytes =
-                    fs::read(copy.join(file)).map_err(|error| format!("{file}: {error}"))?;
+                let bytes = fs::read(copy.join(file));
+                let bytes = bytes.map_err(|error| format!("{file}: {error}"))?;
                 mutants.insert(file, (Text::read(&bytes), BTreeMap::new()));
             }
             let (text, known) = mutants.get_mut(file).expect("just put there");
