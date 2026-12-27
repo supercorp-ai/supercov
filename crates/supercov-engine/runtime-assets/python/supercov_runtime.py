@@ -2144,6 +2144,18 @@ def runtime() -> Runtime | None:
     return _RUNTIME
 
 
+def _wait_for_the_plan() -> None:
+    """Wait, in a process Supercov started while it was still reading the
+    project (`early_start.rs`), until the plan is there."""
+    gate = os.environ.pop("SUPERCOV_GATE", None)
+    if gate is None:
+        return
+    with open(int(gate), "rb") as told:
+        if not told.read(1):
+            # The run ended before its command was to start.
+            os._exit(1)
+
+
 def install() -> Runtime | None:
     global _RUNTIME, _INSTALL_ERROR
     if _RUNTIME is not None or _INSTALL_ERROR is not None:
@@ -2153,6 +2165,7 @@ def install() -> Runtime | None:
     run_id = os.environ.get(RUN_ID_ENV)
     if not plan_path or not evidence_dir or not run_id:
         return None
+    _wait_for_the_plan()
     if sys.version_info < (3, 9):
         _INSTALL_ERROR = f"Supercov requires CPython 3.9 or newer, found {sys.version.split()[0]}"
         sys.stderr.write(f"[supercov] {_INSTALL_ERROR}\n")

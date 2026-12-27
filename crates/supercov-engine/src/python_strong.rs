@@ -231,7 +231,7 @@ pub fn run_strong_python(
         },
     };
     let execution =
-        crate::python_run::run_supervised(&plan, diagnostics, "this pass saved no verdicts")?;
+        crate::python_run::run_supervised(&plan, None, diagnostics, "this pass saved no verdicts")?;
     Ok(execution.exit_code)
 }
 

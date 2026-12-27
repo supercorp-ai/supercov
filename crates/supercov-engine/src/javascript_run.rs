@@ -701,7 +701,7 @@ fn start_early(
                 // fault-site: javascript-run.start-early.wait
                 crate::lifecycle::atomic_cache_write(&project, &wait, WAIT.as_bytes()).ok()?;
             }
-            crate::early_start::EarlyStart::begin(
+            crate::early_start::EarlyStart::node(
                 &command,
                 &workspace,
                 environment_with(BTreeMap::new()),

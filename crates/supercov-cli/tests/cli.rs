@@ -24035,7 +24035,7 @@ fn a_ruby_run_whose_own_step_fails_says_so() {
         &[
             "fs.canonicalize@1",
             "fs.create_dir_all@3",
-            "fs.create_dir_all@4",
+            "fs.create_dir_all@5",
             "fs.create_dir_all@6",
             "fs.write@2",
             "fs.write@8",
@@ -31213,6 +31213,65 @@ console.log("seen=" + JSON.stringify({
     );
     assert_eq!(failed.code(), 1, "{}", failed.stderr());
     assert!(!failed.stdout().contains("seen="), "{}", failed.stdout());
+}
+
+/// Python and Ruby start while the project is read, and wait for the plan: the
+/// run is the same as one whose command started afterwards, and a run that
+/// fails before its command has run nothing of it.
+#[cfg(unix)]
+#[test]
+fn python_and_ruby_start_while_the_project_is_read() {
+    // Not a version manager's script, which is not known to start Python.
+    let real = "import os, sys; print(os.path.realpath(sys.executable), end='')";
+    let python = std::process::Command::new("python3")
+        .args(["-c", real])
+        .output()
+        .unwrap();
+    let python = String::from_utf8(python.stdout).unwrap();
+    let projects = [
+        Some({
+            let project = Project::empty("early-python");
+            project.write("w.py", "def double(n):\n    return n * 2 if n > 1 else n\n");
+            project.write(
+                "test_w.py",
+                "import os, unittest, w\nclass W(unittest.TestCase):\n    def test_double(self):\n        print('gate', os.environ.get('SUPERCOV_GATE'))\n        self.assertEqual(w.double(2), 4)\n",
+            );
+            (project, vec![python, "-m".into(), "unittest".into()])
+        }),
+        ruby().map(|ruby| {
+            let project = Project::empty("early-ruby");
+            ruby_project(&project);
+            let test = format!(
+                "puts \"gate #{{ENV['SUPERCOV_GATE'].inspect}}\"\n{}",
+                project.read("test/w_test.rb")
+            );
+            project.write("test/w_test.rb", &test);
+            (project, vec![ruby, "-Ilib".into(), "test/w_test.rb".into()])
+        }),
+    ];
+    for (project, command) in projects.into_iter().flatten() {
+        let command = std::iter::once("--").chain(command.iter().map(String::as_str));
+        let command = command.collect::<Vec<_>>();
+        project.git(&["init", "-q"]);
+        project.commit("fixture");
+        let summary = |fault: &str| {
+            let ran = project.supercov_with(&command, &[("SUPERCOV_TEST_FAULT", fault)]);
+            assert_eq!(ran.code(), 0, "{fault}: {}", ran.stderr());
+            let waited = ran.stdout().contains("gate None") || ran.stdout().contains("gate nil");
+            assert!(waited, "the test sees no gate: {}", ran.stdout());
+            // The gate is made only where the command is one that waits.
+            assert_eq!(
+                ran.stderr().contains("test fault at early-gate"),
+                !fault.is_empty()
+            );
+            project.supercov(&["runs", "latest", "--json"]).json()["data"]["coverage"].clone()
+        };
+        let early = summary("");
+        assert_eq!(early, summary("early-gate"));
+        let failed = project.supercov_with(&command, &[("SUPERCOV_SOURCE_ROOTS", "nowhere")]);
+        assert_eq!(failed.code(), 1, "{}", failed.stderr());
+        assert!(!failed.stdout().contains("gate"), "{}", failed.stdout());
+    }
 }
 
 /// Modern Node copies NODE_OPTIONS onto test workers' command lines. Programs

@@ -26,7 +26,7 @@ use crate::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
         recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
     },
-    orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan},
+    orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan, execute_plan_started},
     process_supervision::{CommandSpec, SupervisionOptions},
     ruby_evidence::{Followed, RubyFrontendRun, build_ruby_frontend_run},
     ruby_instrumenter::RubyProbePlan,
@@ -314,6 +314,37 @@ fn run_direct_ruby_in(
         }
 
         let adapter_started = Instant::now();
+        let ruby_directory = work_directory.join("ruby");
+        let runtime_directory = ruby_directory.join("runtime");
+        let evidence_directory = ruby_directory.join("evidence");
+        // The plan is Marshal rather than JSON: the runtime is required
+        // through `RUBYOPT` before Bundler runs, and loading the `json`
+        // default gem there would clash with the version an application's
+        // Gemfile pins.
+        let plan_path = ruby_directory.join("plan.marshal");
+        write_runtime(&runtime_directory)?;
+        let mut variables = environment(
+            std::env::vars_os().collect(),
+            &root,
+            &request.run_id,
+            &runtime_directory,
+            &plan_path,
+            &evidence_directory,
+        );
+        let compiled = root.join(COMPILED_STORE);
+        if crate::go_tools::ran_before(&compiled) {
+            variables.push((COMPILED_ENV.into(), compiled.as_os_str().to_owned()));
+        }
+        let command = CommandSpec {
+            program: request.command[0].clone().into(),
+            arguments: request.command[1..].iter().map(OsString::from).collect(),
+            cwd: root.clone(),
+            environment: Some(variables),
+            captured_output: None,
+            keep_failed_output: false,
+            console: None,
+        };
+        let early = crate::early_start::Beside::of(&command, "ruby");
         let roots = crate::source_discovery::ExplicitSourceRoots::from_environment(&root, ambient)
             .map_err(|error| error.to_string())?;
         let project: PreparedRubyProject = prepare_ruby_project(&root, roots.as_ref())?;
@@ -334,15 +365,6 @@ fn run_direct_ruby_in(
             "ruby",
             ruby_integrity_inputs(&project.files, &request.command).assertion_paths(),
         )?;
-        let ruby_directory = work_directory.join("ruby");
-        let runtime_directory = ruby_directory.join("runtime");
-        let evidence_directory = ruby_directory.join("evidence");
-        // The plan is Marshal rather than JSON: the runtime is required
-        // through `RUBYOPT` before Bundler runs, and loading the `json`
-        // default gem there would clash with the version an application's
-        // Gemfile pins.
-        let plan_path = ruby_directory.join("plan.marshal");
-        write_runtime(&runtime_directory)?;
         fs::create_dir_all(&evidence_directory).map_err(|error| error.to_string())?;
         fs::write(&plan_path, runtime_plan(&project.plan, &project.plan.root))
             .map_err(|error| format!("{}: {error}", plan_path.display()))?;
@@ -360,18 +382,6 @@ fn run_direct_ruby_in(
         let adapter_setup_ms = elapsed_ms(adapter_started);
 
         let source_inputs = source_inputs.manifest_beside_tests(&root);
-        let mut variables = environment(
-            std::env::vars_os().collect(),
-            &root,
-            &request.run_id,
-            &runtime_directory,
-            &plan_path,
-            &evidence_directory,
-        );
-        let compiled = root.join(COMPILED_STORE);
-        if crate::go_tools::ran_before(&compiled) {
-            variables.push((COMPILED_ENV.into(), compiled.as_os_str().to_owned()));
-        }
         let test_started = Instant::now();
         let tests_began = SystemTime::now();
         let plan = ExecutionPlan {
@@ -379,15 +389,7 @@ fn run_direct_ruby_in(
             test: ExecutionPhase {
                 name: "test".into(),
                 kind: PhaseKind::Test,
-                command: CommandSpec {
-                    program: request.command[0].clone().into(),
-                    arguments: request.command[1..].iter().map(OsString::from).collect(),
-                    cwd: root.clone(),
-                    environment: Some(variables),
-                    captured_output: None,
-                    keep_failed_output: false,
-                    console: None,
-                },
+                command,
             },
         };
         let options = SupervisionOptions::from_environment().map_err(|error| error.to_string())?;
@@ -397,7 +399,7 @@ fn run_direct_ruby_in(
             let following = crate::threads::spawn_scoped(scope, move || {
                 Followed::follow(evidence, &request.run_id, plan_read, ended)
             });
-            let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()));
+            let execution = execute_plan_started(&plan, Some(early), options, diagnostics);
             drop(running);
             let followed = following.join().unwrap_or_else(crate::threads::rethrow);
             (execution, followed)

@@ -2490,6 +2490,15 @@ module Supercov
     @runtime
   end
 
+  # Waits, in a process Supercov started while it was still reading the
+  # project (`early_start.rs`), until the plan is there.
+  def self.wait_for_the_plan
+    gate = ENV.delete("SUPERCOV_GATE") or return
+    told = IO.open(gate.to_i, "rb") { |file| file.read(1) }
+    # The run ended before its command was to start.
+    exit!(1) unless told
+  end
+
   def self.install
     return @runtime if @runtime
 
@@ -2498,6 +2507,7 @@ module Supercov
     run_id = ENV[RUN_ID_ENV]
     return nil if plan_path.to_s.empty? || evidence_dir.to_s.empty? || run_id.to_s.empty?
 
+    wait_for_the_plan
     worker = ENV[WORKER_ENV].to_s
     if worker.empty?
       number = ENV["TEST_ENV_NUMBER"].to_s
