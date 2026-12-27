@@ -1106,3 +1106,39 @@ final class ShopTests: XCTestCase {
     );
     assert_eq!(std::fs::read_to_string(&tries).unwrap().len(), 11);
 }
+
+/// Supercov's own program stands in for `swift`, first on the path: a run that
+/// cannot find it, or whose path nothing can go on a PATH, says so.
+#[cfg(unix)]
+#[test]
+fn a_swift_run_that_cannot_put_its_own_program_first_says_so() {
+    for (label, fault, why) in [
+        (
+            "swift-program",
+            "current-exe",
+            "could not find Supercov's own program",
+        ),
+        ("swift:colon", "", "separator"),
+    ] {
+        let project = Project::empty(label);
+        project.write("Package.swift", MANIFEST);
+        project.write("Sources/Shop/Price.swift", PRICE);
+        let test = ["--", "swift", "test"];
+        let ran = project.supercov_with(&test, &[("SUPERCOV_TEST_FAULT", fault)]);
+        let said = ran.stderr();
+        assert_eq!(ran.code(), 1, "{label}: {said}");
+        assert!(said.contains(why), "{label}: {said}");
+    }
+}
+
+/// The stand-in is Swift itself for whoever starts it outside of a run.
+#[cfg(unix)]
+#[test]
+fn a_stand_in_without_a_run_is_swift_itself() {
+    let project = Project::empty("swift-stand-in");
+    let tools = Project::empty("swift-stand-in-tools");
+    tools.write_script("swift", "#!/bin/sh\necho \"swift was asked: $*\"\n");
+    let path = format!("{}:/usr/bin:/bin", tools.root.display());
+    let ran = project.supercov_with(&["__swift", "test", "-v"], &[("PATH", &path)]);
+    assert_eq!(ran.succeeds(), "swift was asked: test -v\n");
+}

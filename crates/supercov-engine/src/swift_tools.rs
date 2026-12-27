@@ -54,18 +54,23 @@ const SOURCES: [(&str, &str); 9] = sources![
 const STAND_IN: &str = "#!/bin/sh\nexec \"$SUPERCOV_SWIFT_CLIENT\" __swift \"$@\"\n";
 
 /// On a Mac many start it by `xcrun swift`, which looks at no path.
+#[cfg(target_os = "macos")]
 const XCRUN: &str = "#!/bin/sh\nif [ \"$1\" = swift ]; then shift; exec \"$SUPERCOV_SWIFT_CLIENT\" __swift \"$@\"; fi\nexec /usr/bin/xcrun \"$@\"\n";
+
+#[cfg(target_os = "macos")]
+const STAND_INS: &[(&str, &str)] = &[("bin/swift", STAND_IN), ("bin/xcrun", XCRUN)];
+#[cfg(not(target_os = "macos"))]
+const STAND_INS: &[(&str, &str)] = &[("bin/swift", STAND_IN)];
 
 /// What two versions of that part differ by.
 pub(crate) fn version() -> String {
     let mut digest = Sha256::new();
-    let stand_ins = [("bin/swift", STAND_IN), ("bin/xcrun", XCRUN)];
-    for (path, text) in SOURCES.into_iter().chain(stand_ins) {
+    SOURCES.iter().chain(STAND_INS).for_each(|(path, text)| {
         digest.update(path);
         digest.update([0]);
         digest.update(text);
         digest.update([0]);
-    }
+    });
     short(digest)
 }
 
@@ -74,11 +79,9 @@ pub(crate) fn version() -> String {
 pub(crate) fn home(root: &Path) -> Result<PathBuf, String> {
     let home = root.join(CACHE).join(version());
     made_whole(&home, |making| {
-        let stand_ins = [("bin/swift", STAND_IN), ("bin/xcrun", XCRUN)];
-        let stand_ins = &stand_ins[..if cfg!(target_os = "macos") { 2 } else { 1 }];
         SOURCES
             .iter()
-            .chain(stand_ins)
+            .chain(STAND_INS)
             .try_for_each(|(path, text)| {
                 let file = making.join(path);
                 // Each path is a name in a directory.
@@ -323,5 +326,20 @@ mod tests {
         assert_eq!(found(&[], "swift"), Path::new("swift"));
         let path = [("PATH".into(), "/nowhere".into())];
         assert_eq!(found(&path, "swift"), Path::new("swift"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_compiler_that_does_not_say_what_it_is_is_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let name = format!("supercov-swift-compiler-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(&root).unwrap();
+        let compiler = root.join("swiftc");
+        fs::write(&compiler, "#!/bin/sh\necho hello\n").unwrap();
+        fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let why = Toolchain::of(vec![("PATH".into(), root.clone().into())]).unwrap_err();
+        assert!(why.starts_with("swiftc -print-target-info: "), "{why}");
+        fs::remove_dir_all(&root).unwrap();
     }
 }
