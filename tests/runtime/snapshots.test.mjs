@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { columnarEvents, eventsOfColumns, expandSnapshot, mergeSnapshots } from "../../runtime/javascript/snapshots.mjs";
 import { unpacked } from "../../scripts/speed/snapshot-events.mjs";
+import { tell } from "./fixtures/clock.mjs";
 import { inPage } from "./fixtures/snapshots.mjs";
 
 // What every event's JSON names once, in first-seen order: the merge as it
@@ -169,9 +170,8 @@ test("a test's own snapshot is a log of numbers, which reads as its events, its 
     file: "src/ref.js", key: "ref", points: 4, selectionPoints: [0, 1], pointAliases: [1, 0, 3, 2], decisionWidths: [2, 1, 30], decisionAliases: [],
   });
   const scope = { version: 1, runId: "run", workerId: "w", testId: "t", testKey: "t", retry: 0, attemptId: "t-0" };
-  const now = Date.now;
   let clock = 1000;
-  Date.now = () => clock;
+  tell(() => clock);
   try {
     for (const phaseId of ["t-0:before", "t-0:after"]) {
       runtime.withCoverageCarrier({ scope, phaseId }, () => {
@@ -215,7 +215,7 @@ test("a test's own snapshot is a log of numbers, which reads as its events, its 
     runtime.resetCoverage("next");
     assert.deepEqual(runtime.runtimeSnapshot(), { log: { modules: [], probes: [], contexts: [], marks: [], ids: [] } });
   } finally {
-    Date.now = now;
+    tell();
     runtime.resetCoverage();
   }
 });

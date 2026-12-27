@@ -197,7 +197,7 @@ fn a_program_that_fails_proves_nothing() {
     );
     edit_later(&project, "src/w.c", "return n ?", "return m ?");
     let ran = project.supercov(&["--", "make", "test"]);
-    let said = format!("{}{}", ran.stdout(), ran.stderr());
+    let said = format!("{}{}", ran.stdout(), ran.stderr()).replace('\\', "/");
     assert_eq!(ran.code(), 1, "{said}");
     contains_all(
         &said,
@@ -495,7 +495,6 @@ fn a_test_went_as_ctest_says_it_did() {
 
 /// The mutants of the latest run by what they are, `9 < to <=`, and how each
 /// went; and what `supercov mutants` printed.
-#[cfg(unix)]
 fn verdicts(project: &Project) -> Vec<String> {
     let listed = project.supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"]);
     let listed = serde_json::from_str::<serde_json::Value>(&listed.succeeds()).unwrap();
@@ -523,7 +522,7 @@ fn verdicts(project: &Project) -> Vec<String> {
 const MUTATED: &str = "#include <stdlib.h>\n\
     int less(int a, int b) { return a<b; }\n\
     int sum(int n) {\n\
-    int i, all = 0;\n\
+    int all = 0; long long i;\n\
     for (i = 0; i < n; i++)\n\
     all += i;\n\
     return all;\n\
@@ -548,7 +547,6 @@ const TESTED: &str = "#include <stdlib.h>\n\
 
 /// Every mutant in one build, run in the program that build made with the
 /// tests that reached it, and said to be what it is.
-#[cfg(unix)]
 #[test]
 fn the_mutants_of_a_build_run_in_its_programs() {
     if !has(&CMAKE) {
@@ -617,7 +615,6 @@ fn the_mutants_of_a_build_run_in_its_programs() {
 
 /// Where the program alone does not say how a test went, or cannot run in a
 /// directory of its own, a mutant's tests run as the command had them.
-#[cfg(unix)]
 #[test]
 fn mutants_run_the_way_their_tests_can() {
     if !has(&CMAKE) {
@@ -698,11 +695,13 @@ fn mutants_run_the_way_their_tests_can() {
     is("here", "killed");
     is("wrote", "killed");
     is("once", "error (`");
+    let once = said.iter().find(|said| said.contains("once.c")).unwrap();
+    let why = "also fails without a mutant (exit ";
+    assert!(once.contains(why), "{once}");
     is("run", "killed");
 }
 
 /// What a makefile writes a program's output to may be what is tested.
-#[cfg(unix)]
 #[test]
 fn a_command_that_reads_what_a_program_said_judges_its_mutants() {
     if !has(&MAKE) {
@@ -722,13 +721,14 @@ fn a_command_that_reads_what_a_program_said_judges_its_mutants() {
             ),
         ],
     );
-    project.supercov(&["mutants", "--", "make", "test"]);
-    assert_eq!(verdicts(&project), ["src/w.c:1 n == 2 -> n != 2: killed"]);
+    let ran = project.supercov(&["mutants", "--", "make", "test"]);
+    let said = verdicts(&project);
+    let expected = ["src/w.c:1 n == 2 -> n != 2: killed"];
+    assert_eq!(said, expected, "{} {}", ran.stdout(), ran.stderr());
 }
 
 /// A pass that cannot read its plan or write what it found, or whose build
 /// fails, says so; what it only tidies up may fail.
-#[cfg(unix)]
 #[test]
 fn a_cpp_pass_whose_own_step_fails_says_so() {
     if !has(&MAKE) {

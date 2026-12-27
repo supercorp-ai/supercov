@@ -803,7 +803,7 @@ impl Service {
     }
 
     /// As it is where the project has no .NET SDK.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn without_an_sdk(&self) {
         assert!(self.shared.expected.set(None).is_ok());
     }

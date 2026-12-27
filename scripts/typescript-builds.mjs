@@ -8,7 +8,8 @@
 //     where the command alone stops: the copy says `@ts-nocheck`;
 //   - JavaScript checked by its JSDoc types (`checkJs`) had errors it has not:
 //     the types of a parameter are lost in the copy;
-//   - a declaration could name a type otherwise than the author's file does.
+//   - a declaration could name a type otherwise than the author's file does;
+//   - a test that asks TypeScript itself for the sources' errors was given none.
 //
 // A build of the authors' files keeps notes that say nothing of the copy its
 // output is in. They must not reach the project, whose next build would find
@@ -66,6 +67,19 @@ try {
     'test("small orders pay", () => equal(total({ sum: 10 }), 15));',
     'test("big orders ship free", () => equal(total({ sum: 150 }), 150));',
     'test("no coupon", () => equal(shown({ sum: 1 }), "none"));',
+    '',
+  ].join('\n'));
+  write('test/types.test.js', [
+    'const { test } = require("node:test");',
+    'const { equal } = require("node:assert/strict");',
+    'const ts = require("typescript");',
+    'test("the sources have no type errors", () => {',
+    '  const { config } = ts.readConfigFile("tsconfig.json", ts.sys.readFile);',
+    '  const { fileNames, options } = ts.parseJsonConfigFileContent(config, ts.sys, ".");',
+    '  const errors = ts.getPreEmitDiagnostics(ts.createProgram(fileNames, options));',
+    '  console.log(ts.formatDiagnostics(errors, { getCanonicalFileName: (name) => name, getCurrentDirectory: () => process.cwd(), getNewLine: () => "\\n" }));',
+    '  equal(errors.length, 0);',
+    '});',
     '',
   ].join('\n'));
   write('tsconfig.json', options({ outDir: 'dist', rootDir: 'src', declaration: true, sourceMap: true }).replace(/\}$/u, ', "include": ["src"] }'));
@@ -183,6 +197,12 @@ try {
       write('src/fee.ts', RIGHT);
       clean();
       assert.equal(same(`${version}: ${name}, mended`, [command]).plain.status, 0);
+    }
+    // A test that asks for the errors itself, of a TypeScript it can ask.
+    for (const [text, errors] of version.startsWith('7') ? [] : [[WRONG, 1], [RIGHT, 0]]) {
+      write('src/fee.ts', text);
+      const { plain } = same(`${version}: a test of the types`, [['--test', 'test/types.test.js']]);
+      assert.deepEqual([plain.status, plain.errors.length, plain.tests], [errors, errors, '1'], plain.all);
     }
     // A source that the command makes first is built as it is then.
     for (const supercov of [false, true]) {

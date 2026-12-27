@@ -245,6 +245,15 @@ fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
             }
             10 => process.directory = PathBuf::from(letters(record.name)),
             11 => process.arguments = command_line(&letters(record.name)),
+            12 => {
+                let letters = letters(record.name);
+                // Windows keeps the directory of each drive as `=C:=C:\a`.
+                let words = letters.split('\0').filter(|word| {
+                    let named = word.find('=');
+                    named.is_some_and(|at| at > 0)
+                });
+                process.environment.extend(words.map(str::to_owned));
+            }
             7 => {
                 let file = String::from_utf8_lossy(record.name).replace('\\', "/");
                 process.file.get_or_insert(file);

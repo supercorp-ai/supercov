@@ -340,6 +340,7 @@ fn every_mutant_of_a_build_is_judged_by_the_tests_that_have_it() {
         mutant(5, &[]),
         mutant(6, &[1]),
         mutant(7, &[0]),
+        mutant(8, &[0]),
     ]);
     let stage = stage(&["sh", "-c", BUILD], &tests, &mutants);
     let library = |framework: &str| json!({ "framework": framework });
@@ -360,23 +361,24 @@ fn every_mutant_of_a_build_is_judged_by_the_tests_that_have_it() {
     });
     stage.builds("4", &old, &[("out/Old.dll", "")]);
     let refused = json!([[3, "CS1: no"]]);
-    stage.reports(1, &[1, 2, 3, 4, 5, 6], &refused);
+    stage.reports(1, &[1, 2, 3, 4, 5, 6, 8], &refused);
     // The builds that share a name are told apart where they are read again.
     for build in [2, 3, 4] {
         stage.reports(build, &[], &json!([]));
     }
     let failed = json!({ "failed": ["T.1"] });
-    let own = recorded(&[&[1, 2], &[]], &failed);
-    stage.records(&own, &recorded(&[&[1, 2], &[]], &failed));
+    let own = recorded(&[&[1, 2, 8], &[]], &failed);
+    stage.records(&own, &own);
     stage.process(
-        r#"*'"mutant":2,'*) echo '{"ran":1,"killer":"T.0","why":"not equal","sure":"yes"}' ;;"#,
+        r#"*'"mutant":2,'*) echo '{"ran":1,"killer":"T.0","why":"not equal","sure":"yes"}' ;;
+*'"mutant":8,'*) echo '{"ran":1,"killer":"T.0","sure":"no"}' ;;"#,
     );
     let (ran, said) = stage.run();
     assert_eq!(ran, Ok(0), "{said}");
     for expected in [
         "Old: its tests do not run with mutants: they are built for net48, and mutants run on .NET 5 and later",
         "Checks: 1 test(s) that passed in the run fail in this pass without a mutant, and find none, such as T.1",
-        "strong pass: 7 mutant(s) in one build",
+        "strong pass: 8 mutant(s) in one build",
     ] {
         assert!(said.contains(expected), "{said}");
     }
@@ -389,6 +391,11 @@ fn every_mutant_of_a_build_is_judged_by_the_tests_that_have_it() {
         ("5", "survived", "no test evaluates it"),
         ("6", "error", "its tests fail in this pass without it too"),
         ("7", "error", GONE),
+        (
+            "8",
+            "error",
+            "its tests fail with it and without it, T.0 the last of them",
+        ),
     ]);
 }
 
@@ -787,8 +794,8 @@ fn a_mutant_is_named_by_the_test_that_found_it() {
 
     let ids = [
         "Checks::T.0",
-        "Checks::T.1(a: 1)",
         "Checks::T.10",
+        "Checks::T.1(a: 1)",
         "Checks::T.2 [1]",
     ];
     let tests = ids.map(|id| json!({ "id": id }));
