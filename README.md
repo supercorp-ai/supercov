@@ -186,7 +186,8 @@ JUnit 4, Kotest, Spock and TestNG with Maven, Gradle and Ant; mutmut for
 Python, under pytest and `python -m unittest`; Gremlins for Go, under `go
 test`; mutant for Ruby, under RSpec, Minitest, test-unit and Cucumber;
 Infection for PHP, under PHPUnit, Pest and ParaTest; Stryker.NET for C#, under
-xUnit, NUnit and MSTest; and Muter for Swift, under XCTest and Swift Testing.
+xUnit, NUnit and MSTest; Muter for Swift, under XCTest and Swift Testing; and
+Mull for C and C++, under GoogleTest, Catch2 and Unity.
 The run already knows which tests reach
 each mutant and which never change its value, so a mutant no test reaches or
 infects is decided without running anything, and the rest run only against
