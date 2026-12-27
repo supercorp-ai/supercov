@@ -1,0 +1,7 @@
+{
+  "swift-log": {"repo": "apple/swift-log", "commit": "acdb8eccda14f4f882d57983b1db6a18377d1519", "edit": "Sources/Logging/LogHandler.swift", "mutate": ["Sources/Logging", "Sources/InMemoryLogging"]},
+  "swift-algorithms": {"repo": "apple/swift-algorithms", "commit": "c7ad20f895b0b5548a79cb80013dfb669de8a40f", "edit": "Sources/Algorithms/Chunked.swift", "mutate": ["Sources/Algorithms"]},
+  "swift-argument-parser": {"repo": "apple/swift-argument-parser", "commit": "56a2bc5f22e05cce8d3dfddda6112bd7aca01141", "edit": "Sources/ArgumentParser/Parsing/ArgumentSet.swift", "mutate": ["Sources/ArgumentParser/Parsing", "Sources/ArgumentParser/Usage"]},
+  "swift-collections": {"repo": "apple/swift-collections", "commit": "c423e344e9d88520855da70b8e51c38624895e8b", "edit": "Sources/DequeModule/_DequeSlot.swift", "mutate": ["Sources/DequeModule"], "tests": ["--filter", "DequeTests"]},
+  "vapor": {"repo": "vapor/vapor", "commit": "7bb6ad2c83fd7e9b2f68306c2255dd0e5e14f7f0", "edit": "Sources/Vapor/Utilities/URI.swift", "mutate": ["Sources/Vapor/Utilities"]}
+}

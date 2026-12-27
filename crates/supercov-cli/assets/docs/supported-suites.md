@@ -1354,6 +1354,44 @@ touched, and the copy signs what it builds as your project does.
 - `archive`, `analyze` and an `xcodebuild` that only builds are not touched.
 - `supercov test` does not choose a scheme for you: give it the command.
 
+### Against Swift's own coverage
+
+Five public packages on GitHub's `ubuntu-24.04` runners (4 CPUs) with Swift
+6.4.4, 2026-12-27, their whole `swift test` each time, and each package's
+times on one machine
+(`.github/workflows/mutation-swift.yml`). Medians, in seconds, plain /
+`swift test --enable-code-coverage` / Supercov:
+
+| Package | Tests | First run | Run again | After an edit |
+| --- | ---: | ---: | ---: | ---: |
+| swift-log | 177 | 16.8 / 16.1 / 27.0 | 1.5 / 1.6 / 2.0 | 9.4 / 9.6 / 12.4 |
+| swift-algorithms | 224 | 12.3 / 11.9 / 23.2 | 3.5 / 3.4 / 3.8 | 8.3 / 8.4 / 9.6 |
+| swift-argument-parser | 268 | 40.9 / 40.3 / 51.2 | 3.7 / 4.0 / 5.4 | 27.8 / 26.7 / 31.4 |
+| Vapor | 584 | 386 / 405 / 417 | 14.0 / 25.9 / 24.6 | 74.7 / 85.5 / 70.0 |
+| swift-collections | 286 | 306 / 315 / 336 | 265 / 271 / 277 | 283 / 290 / 298 |
+
+Supercov's times include branches, MC/DC and each test's own coverage, which
+Swift's coverage does not have. Vapor's tests take a different time each run,
+and crashed in three of nine plain ones.
+
+Of the 30,431 lines that both measure, 30,296 (99.6%) read the same. The rest
+are these:
+
+- `else { return nil }`, `case .none: return 0` and other code on a line with
+  what was looked at before it: Swift's coverage counts the line as run,
+  Supercov only once that code did. `else { fatalError() }` is one of them.
+- Lines that a test reached in a process that then crashed, as an exit test's
+  does: Swift's coverage loses them.
+- Lines that ran and that Swift's coverage has as never run: some that follow
+  an untested `if` in a result builder, some in generic code, and some in
+  programs that the tests start.
+- Lines that run in some runs and not in others, in packages whose tests run in
+  parallel or on random data.
+
+In two of the packages a marker was written on the lines that differ and the
+tests were run. In all 37 places that do the same in each run, the marker
+agreed with Supercov.
+
 A few things to know:
 
 - `swift test` in a script, a Makefile or `sh -c` is measured too. For a package
