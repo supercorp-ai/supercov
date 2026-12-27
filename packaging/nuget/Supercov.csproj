@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The .NET tool `supercov`. Its version is given where it is packed:
+       `dotnet pack packaging/nuget -p:Version=<version>`. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <!-- A machine with only a newer .NET runs it too. -->
+    <RollForward>Major</RollForward>
+    <RootNamespace>Supercov</RootNamespace>
+    <AssemblyName>supercov</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>supercov</ToolCommandName>
+    <PackageId>supercov</PackageId>
+    <Authors>supercorp-ai</Authors>
+    <Description>Test coverage, test by test, and mutation testing for xUnit, NUnit and MSTest suites: lines, branches and MC/DC, and which test reached each.</Description>
+    <PackageTags>coverage;code-coverage;mutation-testing;mcdc;testing;xunit;nunit;mstest</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://supercov.com/docs/csharp</PackageProjectUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/supercorp-ai/supercov</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+</Project>
