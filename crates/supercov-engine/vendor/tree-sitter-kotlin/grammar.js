@@ -29,6 +29,8 @@ module.exports = grammar({
     // `when`-entry guards: `if (guard)` is locally ambiguous with if_expression
     [$.if_expression, $.parenthesized_expression],
 
+    [$.primary_expression, $.call_expression],
+    [$._simple_user_type, $.primary_expression, $.call_expression],
     [$.binary_expression, $.call_expression],
     [$.unary_expression, $.binary_expression, $.call_expression],
     [$.binary_expression, $.in_expression, $.call_expression],
@@ -795,18 +797,20 @@ module.exports = grammar({
     )),
 
     call_expression: $ => {
-      const call = (/** @type {RuleOrLiteral[]} */ ...callee) => prec.left(PREC.CALL, seq(
-        ...callee,
-        choice(
-          $.value_arguments,
-          seq(optional($.value_arguments), $.annotated_lambda),
-        ),
-      ));
+      const passed = choice(
+        $.value_arguments,
+        seq(optional($.value_arguments), $.annotated_lambda),
+      );
       return choice(
-        call($.expression),
+        prec.left(PREC.CALL, seq($.expression, passed)),
         // `listOf<A>(b)` reads as two comparisons as well, which no Kotlin
-        // compiler takes it for.
-        prec.dynamic(3, call($.expression, $.type_arguments)),
+        // compiler takes it for. Only a name takes type arguments: `!a.b<C>()`
+        // is no call of `!a.b`. The name has no precedence, so that `a < b`
+        // stays open until what follows decides it.
+        prec.dynamic(3, seq(
+          choice($._identifier, $.navigation_expression),
+          prec.left(PREC.CALL, seq($.type_arguments, passed)),
+        )),
       );
     },
 
