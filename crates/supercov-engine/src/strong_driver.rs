@@ -477,10 +477,16 @@ pub fn drives(language: &str, runner: &str) -> bool {
         crate::go_mutants::GO => runner == "go-test",
         crate::csharp_mutants::CSHARP => matches!(runner, "xunit" | "nunit" | "mstest"),
         crate::dart_mutants::DART => matches!(runner, "dart-test" | "flutter-test"),
-        #[cfg(unix)]
         crate::cpp_mutants::CPP => matches!(
             runner,
-            "program" | "googletest" | "catch2" | "doctest" | "unity" | "ctest"
+            "program"
+                | "googletest"
+                | "catch2"
+                | "doctest"
+                | "unity"
+                | "boost-test"
+                | "cpputest"
+                | "ctest"
         ),
         // Python's and Ruby's drivers fork the loaded suite for each job,
         // which Windows cannot: there their mutants are not run.
@@ -763,6 +769,7 @@ mod tests {
         assert_eq!(platform_note("jest"), "");
         assert!(drives("go", "go-test") && !drives("javascript", "go-test"));
         assert!(drives("dart", "flutter-test") && !drives("javascript", "dart-test"));
+        assert!(!drives("dart", "go-test"));
         assert_eq!(drives("swift", "xctest"), cfg!(unix));
         assert_eq!(drives("swift", "swift-testing"), cfg!(unix));
         assert!(!drives("javascript", "xctest"));

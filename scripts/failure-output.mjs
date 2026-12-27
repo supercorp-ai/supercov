@@ -359,6 +359,8 @@ languages.cpp = () => {
     'tests/crypto_test.cpp': '#include <cassert>\n#include <string>\n\nint seal(const char *key, int body);\n\nint main(int, char **words)\n{\n    const std::string which = words[1];\n    if (which == "refuses")\n        return seal("ab", 1);\n    if (which == "throws")\n        return seal("abcd", 10);\n    assert(seal("abcd", 1) == 3);\n}\n',
   });
   compare('assert', root, 'make', ['-k', 'test'], {
+    // On Windows it says the name it was started by, which has its ending.
+    tidy: (line) => line.replace(/^make\.EXE: /u, 'make: '),
     expects: [/\bcrypto\.cpp.*\b7\b/u, /\bcrypto_test\.cpp.*\b13\b/u, /src\/crypto\.cpp$/u],
   });
 };

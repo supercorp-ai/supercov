@@ -46,11 +46,9 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
 that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go, Ruby,
-PHP, Dart, C and C++ are fully supported (the strong pass of Python, Ruby, C and
-C++ on Linux and macOS), each validated against its tool on public projects. The
-PHP, Dart and Swift are fully supported (Python's and Ruby's strong pass on Linux and
-Mutation testing column of
-each runner table below says whether that runner's tests run against mutants.
+PHP, C#, Dart, Swift, C and C++ are fully supported (the strong pass of Python,
+Ruby and Swift on Linux and macOS), each validated against its tool on public
+projects. The Mutation testing column of each runner table below says whether that runner's tests run against mutants.
 A runner without a strong driver still gets the mutants list and the weak
 report, from its coverage; its mutants are `error` in a strong pass, counted
 per runner. See
@@ -1377,18 +1375,25 @@ and include the exact command and runner output when opening an issue.
 
 | Tests | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2026, or newer | Yes |
+| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2019, or newer | Yes |
 | Catch2 2 and 3 | Exact per test case; its sections count together | — | Yes |
 | doctest 2.4 or newer | Exact per test case; its subcases count together | — | Yes |
+| Boost.Test 1.59 or newer | Exact per test case, each of its types its own, and from 1.62 each of its data | — | Yes |
+| CppUTest 3.8 or newer | Exact per test | — | Yes |
 | Unity | Exact per test | — | Yes |
 | Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Yes |
+| Any other program, or a script, that Automake's `make check` runs | Exact per test of `TESTS` | Automake 1.12 or newer | Yes |
 | Any other program your command runs | Exact per program | — | Yes |
+
+A program of Qt Test, CppUnit, cmocka, Criterion or Check is one test, or as
+many as `ctest` has for it: these frameworks tell nobody which test runs, or
+Supercov does not listen to them yet.
 
 Linux, macOS and Windows: there with Visual Studio's `cl`, clang-cl and MinGW's
 GCC, through Ninja, `make` or CMake's Visual Studio generator. Visual Studio
 builds are of several configurations: name yours as you would without Supercov
 (`supercov -- ctest --test-dir build -C Debug`). Its ClangCL toolset is not
-measured: use clang-cl with Ninja. Mutation testing runs on Linux and macOS.
+measured: use clang-cl with Ninja.
 
 Run the command you test with: `supercov -- ctest --test-dir build`,
 `supercov -- ./build/tests/all`, `supercov -- make test`, or a script of your
@@ -1402,10 +1407,17 @@ How the copy is built depends on your command:
   copy with everything your own cache says, and built. One you never
   configured is configured with the defaults, so configure it first where the
   tests need an option (`-DBUILD_TESTING=ON`).
+- With Meson (`meson test -C build`, `ninja -C build test`), the build directory
+  is set up again in the copy with the options and the compiler you gave it.
 - A command that builds by itself (`make test`, `cmake -B build && …`) does so
   in the copy. The compiler it calls, `cc`, `g++-14`, `clang++` or what `CC`
   and `CXX` name, is called through Supercov.
+- With Autotools, `make check` goes on from what your own build made, in the
+  source directory or one beside it, and does not run `configure` again.
+  `./configure && make check` as one command works too.
 - What CMake's `FetchContent` has downloaded is used again and not measured.
+- Precompiled headers are made in the copy as the build makes them, and what
+  they hold of the project's is measured.
 
 A second run compiles only what changed since the last.
 
@@ -1428,9 +1440,9 @@ A few places allow no probe, and the run names each:
   What ran in it is not observed, and the run says so.
 
 Not measured yet: C++20 modules, builds that call a compiler by its full path
-from a hand-written makefile, and builds by Bazel, Meson or a Visual Studio
-project that CMake did not make. A test
-that compares the text of your source files sees the probes.
+from a hand-written makefile, and builds by Bazel or a Visual Studio project
+that CMake did not make. A test that compares the text of your source files
+sees the probes.
 
 `supercov mutants -- ctest --test-dir build` runs Mull's mutants, and a few
 more, in the programs that run built. See [Mutation testing](mutation.md#c-and-c).

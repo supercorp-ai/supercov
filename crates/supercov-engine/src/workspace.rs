@@ -1777,7 +1777,32 @@ pub(crate) fn replace_workspace_as_asked(
     asked: Asked<'_>,
 ) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
     let mut operations = SystemWorkspaceOperations;
-    swap_in_copy(root, lock, reuse_paths, left, asked, None, &mut operations)
+    replace_workspace_by(root, lock, reuse_paths, left, asked, &mut operations)
+}
+
+/// [`replace_workspace_as_asked`], each file with the time it has in the
+/// project: `make` would run `configure`, and what makes it, again in a copy
+/// where they are of one time.
+pub(crate) fn replace_workspace_with_times(
+    root: &Path,
+    lock: &ProjectLock,
+    reuse_paths: &[PathBuf],
+    left: &BTreeSet<String>,
+    asked: Asked<'_>,
+) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
+    let mut operations = TimedOperations { newest: UNIX_EPOCH };
+    replace_workspace_by(root, lock, reuse_paths, left, asked, &mut operations)
+}
+
+fn replace_workspace_by<Operations: WorkspaceOperations>(
+    root: &Path,
+    lock: &ProjectLock,
+    reuse_paths: &[PathBuf],
+    left: &BTreeSet<String>,
+    asked: Asked<'_>,
+    operations: &mut Operations,
+) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
+    swap_in_copy(root, lock, reuse_paths, left, asked, None, operations)
         .inspect(|copy| let_copy_be_scanned(&copy.workspace))
         .map(|copy| (copy.workspace, copy.replaced))
 }
@@ -7683,6 +7708,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(root.join("latin1.txt")).unwrap(), b"caf\xe9");
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// What Dart's and Flutter's tools keep for themselves stays in the copy,
+    /// and so does what is in the project already. A report somebody writes to
+    /// `build` does not, nor what is in the `build` of something else.
+    #[test]
+    fn what_dart_s_tools_keep_stays_in_the_copy() {
+        let (root, workspace) = writeback_fixture("dart");
+        let baseline = workspace_output_baseline(&workspace).unwrap();
+        fs::write(root.join("same.g.dart"), "1").unwrap();
+        fs::write(root.join("same.bin"), b"\xff").unwrap();
+        // One that says where it is.
+        let place = |at: &Path| format!("sdk={}\n", at.join("sdk").display());
+        fs::write(root.join("same.properties"), place(&root)).unwrap();
+        fs::write(workspace.join("same.properties"), place(&workspace)).unwrap();
+        for (file, text) in [
+            ("a/pubspec.yaml", b"name: a".as_slice()),
+            ("a/pubspec.lock", b"1"),
+            ("a/.dart_tool/kept", b"1"),
+            ("a/build/app/kept", b"1"),
+            ("a/build/.last_build_id", b"1"),
+            ("a/build/some/a.dill", b"1"),
+            ("a/build/report/kept.html", b"1"),
+            ("b/build/app/other", b"1"),
+            ("same.g.dart", b"1"),
+            ("same.bin", b"\xff"),
+        ] {
+            let path = workspace.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let none = BTreeSet::new();
+        let kind = CommandOutputs::Dart;
+        let sync = sync_outputs_of(kind, &root, &workspace, &baseline, &none).unwrap();
+        let synced = [
+            "a/build/report/kept.html",
+            "a/pubspec.yaml",
+            "b/build/app/other",
+        ];
+        assert_eq!(sync.synced_paths, synced.map(PathBuf::from));
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 

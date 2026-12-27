@@ -228,18 +228,13 @@ fn parse_records_in_order<R: Sync, T: Send>(
     parsed.into_iter().map(|(_, result)| result).collect()
 }
 
-fn javascript_archive_entries(
-    mut entries: Vec<EvidenceArchiveEntry>,
-    limitations: &[String],
-    run_id: &str,
-    exit_code: i32,
-) -> Result<(Vec<EvidenceArchiveEntry>, Vec<CheckedTestResult>), String> {
-    // Every record in archive order, then checked on every core: one after
-    // another on the run's own thread, a large Vitest run's records were
-    // most of its evidence step. The first record in order that fails is
-    // the error, as when they were read in turn.
+/// Every test's record in archive order, then checked on every core: one after
+/// another on the run's own thread, a large Vitest run's records were most of
+/// its evidence step. The first record in order that fails is the error, as
+/// when they were read in turn.
+fn test_results(entries: &[EvidenceArchiveEntry]) -> Result<Vec<CheckedTestResult>, String> {
     let mut records = Vec::<(&[u8], &str, Option<usize>)>::new();
-    for entry in &entries {
+    for entry in entries {
         if entry.path == "mcdc.json" || entry.path.ends_with("/mcdc.json") {
             records.push((&entry.contents, &entry.path, None));
         } else if entry.path == "mcdc.jsonl" || entry.path.ends_with(".mcdc.jsonl") {
@@ -263,12 +258,26 @@ fn javascript_archive_entries(
             }
         }
     }
-    let mut results = parse_records_in_order(&records, |(bytes, path, line)| {
+    parse_records_in_order(&records, |(bytes, path, line)| {
         serde_json::from_slice::<CheckedTestResult>(bytes).map_err(|error| match line {
             None => format!("invalid {path}: {error}"),
             Some(line) => format!("invalid {path} record at line {line}: {error}"),
         })
-    })?;
+    })
+}
+
+fn javascript_archive_entries(
+    mut entries: Vec<EvidenceArchiveEntry>,
+    limitations: &[String],
+    run_id: &str,
+    exit_code: i32,
+) -> Result<(Vec<EvidenceArchiveEntry>, Vec<CheckedTestResult>), String> {
+    let mend = |entry: &mut EvidenceArchiveEntry| crate::recorded_json::mend(&mut entry.contents);
+    let mut results = match test_results(&entries) {
+        // The archive has what can be read of a test's title.
+        Err(_) if entries.iter_mut().map(mend).fold(false, |a, b| a | b) => test_results(&entries),
+        results => results,
+    }?;
     if results.is_empty() {
         let status = match exit_code {
             0 => "passed",

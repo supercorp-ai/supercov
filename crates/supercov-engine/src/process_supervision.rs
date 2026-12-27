@@ -486,13 +486,16 @@ impl Relays {
             relays.push(relay_terminal(terminal, names.clone()));
         }
         if let Some((pipe, to)) = targets.both {
+            crate::cpp_streams::given(&pipe);
             relays.push(relay(pipe, to, names.clone()));
             return Self(relays);
         }
         if let (Some(pipe), Some(to)) = (child.stdout.take(), targets.stdout) {
+            crate::cpp_streams::given(&pipe);
             relays.push(relay(pipe, to, names.clone()));
         }
         if let (Some(pipe), Some(to)) = (child.stderr.take(), targets.stderr) {
+            crate::cpp_streams::given(&pipe);
             relays.push(relay(pipe, to, names.clone()));
         }
         Self(relays)
@@ -1337,6 +1340,10 @@ unsafe extern "system" fn record_console_signal(control: u32) -> i32 {
     }
 }
 
+/// The exit code of what [`JobHandle::end`] ends, which no program has.
+#[cfg(windows)]
+pub(crate) const JOB_ENDED: i32 = 0x5C0F;
+
 #[cfg(windows)]
 pub(crate) struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
 
@@ -1355,6 +1362,36 @@ unsafe impl Sync for JobHandle {}
 #[cfg(windows)]
 impl JobHandle {
     pub(crate) fn new() -> Result<Self, SupervisionError> {
+        Self::of(|_| {})
+    }
+
+    /// A job that may take only so much of a processor, and of memory.
+    pub(crate) fn limited(
+        processor: Duration,
+        memory: Option<u64>,
+    ) -> Result<Self, SupervisionError> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+            JOB_OBJECT_LIMIT_JOB_TIME,
+        };
+        Self::of(|limits| {
+            let basic = &mut limits.BasicLimitInformation;
+            basic.LimitFlags |=
+                JOB_OBJECT_LIMIT_JOB_TIME | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+            // In tenths of a microsecond.
+            basic.PerJobUserTimeLimit = (processor.as_nanos() / 100) as i64;
+            if let Some(memory) = memory.and_then(|memory| usize::try_from(memory).ok()) {
+                basic.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                limits.JobMemoryLimit = memory;
+            }
+        })
+    }
+
+    fn of(
+        more: impl FnOnce(
+            &mut windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        ),
+    ) -> Result<Self, SupervisionError> {
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -1372,6 +1409,7 @@ impl JobHandle {
         let job = Self(handle);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        more(&mut limits);
         // SAFETY: the buffer is a live value of the exact information class
         // and length requested by SetInformationJobObject.
         if unsafe {
@@ -1407,10 +1445,15 @@ impl JobHandle {
     }
 
     pub(crate) fn terminate(&self) {
+        self.end(1);
+    }
+
+    /// Ends all that is in the job with this exit code.
+    pub(crate) fn end(&self, code: i32) {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
         // SAFETY: the handle owns this invocation's process tree. Failure can
         // only mean the tree has already exited, so termination is best effort.
-        let _ = unsafe { TerminateJobObject(self.0, 1) };
+        let _ = unsafe { TerminateJobObject(self.0, code.cast_unsigned()) };
     }
 }
 

@@ -110,7 +110,8 @@ pub(crate) fn outline(source: &str, cpp: bool) -> Outline {
     let mut found = Vec::new();
     let mut strings = Vec::new();
     let mut at = 0;
-    for token in &Lexed::of(bytes).tokens {
+    let lexed = Lexed::of(bytes);
+    for token in &lexed.tokens {
         comments(source, at, token.start, &mut found);
         if bytes[token.start..token.end].contains(&b'"') {
             strings.push((token.start, token.end));
@@ -131,7 +132,7 @@ pub(crate) fn outline(source: &str, cpp: bool) -> Outline {
     };
     let language = parser.set_language(&grammar.into());
     language.expect("the grammar is of this parser's version");
-    let tree = parser.parse(&masked.text, None);
+    let tree = parser.parse(lexed.to_parse(&masked.text), None);
     let tree = tree.expect("a parser with a language and no limit parses");
 
     let mut declarations = Vec::new();
