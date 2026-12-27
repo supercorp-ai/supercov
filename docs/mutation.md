@@ -1499,8 +1499,8 @@ We looked at the 20 opposite verdicts, and changed the code by hand where that
 could settle one:
 
 - **fmt**: four that Mull calls detected pass all of fmt's tests when changed by
-  hand. Four that only Supercov detects fail those tests or write past an
-  array. One has undefined behaviour.
+  hand. Four that only Supercov detects fail those tests, write past an array
+  or have other undefined behaviour, and so has the ninth.
 - **leveldb**: seven are detected by Supercov only. Changed by hand, six of them
   fail leveldb's tests or never end; we did not look into the seventh. Four are
   detected by Mull only, and all four have undefined behaviour or read out of
