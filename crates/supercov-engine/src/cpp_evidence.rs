@@ -294,6 +294,8 @@ pub(crate) struct Listed {
     pub(crate) file: Option<PathBuf>,
     pub(crate) status: String,
     pub(crate) milliseconds: Option<u64>,
+    /// The exit code that says it was skipped.
+    pub(crate) skipping: Option<i32>,
 }
 
 /// The words of a command as ctest writes it: each in quotes.
@@ -349,26 +351,49 @@ pub(crate) fn listed(text: &str) -> Vec<Listed> {
                 .map(|seconds| (seconds * 1000.0).round() as u64);
         } else if line == "Output:" {
             printed = true;
-        } else if line.starts_with("Test Passed.") {
-            test.status = "passed".into();
-        } else if line.starts_with("Test Skipped.") || line.starts_with("Test Not Run") {
+        } else if line == "Test Passed." || line == "Test Pass Reason:" {
+            // It says so of one it did not run too, which has no command.
+            let ran = test
+                .command
+                .first()
+                .is_some_and(|program| !program.is_empty());
+            test.status = if ran { "passed" } else { "skipped" }.into();
+        } else if line.starts_with("Skip regular expression found") {
             test.status = "skipped".into();
         }
     }
     tests
 }
 
+/// The name of the test a line of a `CTestTestfile.cmake` is of, and the
+/// properties it gives that.
+fn properties(line: &str) -> Option<(String, &str)> {
+    let rest = line.strip_prefix("set_tests_properties(")?;
+    let (name, rest) = rest.split_once(" PROPERTIES ")?;
+    // `[=[a name]=]`, or as it is.
+    let name = name.trim_start_matches(['[', '=']);
+    let name = name.trim_end_matches([']', '=']).trim_matches('"');
+    Some((name.to_owned(), rest))
+}
+
 /// Where each test in the text of a `CTestTestfile.cmake` is declared.
 pub(crate) fn declared(text: &str) -> BTreeMap<String, PathBuf> {
     let one = |line: &str| {
-        let rest = line.strip_prefix("set_tests_properties(")?;
-        let (name, rest) = rest.split_once(" PROPERTIES ")?;
+        let (name, rest) = properties(line)?;
         let (_, places) = rest.split_once("_BACKTRACE_TRIPLES \"")?;
-        // `[=[a name]=]`, or as it is.
-        let name = name.trim_start_matches(['[', '=']);
-        let name = name.trim_end_matches([']', '=']).trim_matches('"');
         let (file, _) = places.split_once(';')?;
-        Some((name.to_owned(), PathBuf::from(file)))
+        Some((name, PathBuf::from(file)))
+    };
+    text.lines().filter_map(one).collect()
+}
+
+/// The exit codes by which tests say that they were skipped. ctest's log has
+/// them as passed.
+pub(crate) fn skipping(text: &str) -> BTreeMap<String, i32> {
+    let one = |line: &str| {
+        let (name, rest) = properties(line)?;
+        let (_, code) = rest.split_once("SKIP_RETURN_CODE \"")?;
+        Some((name, code.split_once('"')?.0.parse().ok()?))
     };
     text.lines().filter_map(one).collect()
 }
@@ -589,10 +614,15 @@ pub(crate) fn credit(
         if let Some(own) = own {
             told[own] = true;
             let test = &listed[own];
+            let skipped = test.skipping.is_some() && test.skipping == process.exit;
             let entry = Entry {
                 file: test.file(naming, Some(&process)),
                 runner: CTEST,
-                status: test.status.clone(),
+                status: if skipped {
+                    "skipped".into()
+                } else {
+                    test.status.clone()
+                },
                 milliseconds: test.milliseconds,
                 reached: process.rest,
                 ..Entry::default()
@@ -829,8 +859,8 @@ mod tests {
             "9/9 Test: printed\n<end of output>\nTest time =   0.25 sec\nTest Passed.\n",
             "2/3 Testing: two\n2/3 Test: two\nCommand: \"/bin/sh\" \"run.sh\"\n",
             "Directory: /w/build\nOutput:\n<end of output>\nTest time =   1.00 sec\nTest Failed.\n",
-            "3/3 Testing: three\n3/3 Test: three\nCommand: \"/w/build/none\"\n",
-            "Directory: /w/build\nOutput:\n<end of output>\nTest time =   0.00 sec\nTest Skipped.\n",
+            "3/3 Testing: three\n3/3 Test: three\nCommand: \"\"\n",
+            "Directory: /w/build\nOutput:\n<end of output>\nTest time =   0.00 sec\nTest Passed.\n",
         );
         let tests = listed(text);
         assert_eq!(tests.len(), 3);
@@ -851,6 +881,47 @@ mod tests {
                 "./two failed: 1",
             ]
         );
+    }
+
+    /// The words are ctest 3.29's own, for a test of each kind.
+    #[test]
+    fn what_ctest_makes_of_a_program_is_how_it_went() {
+        let how = |why: &str| {
+            let text = format!(
+                "1/1 Test: t\nCommand: \"/w/t\"\nDirectory: /w\nOutput:\n<end of output>\nTest time =   0.01 sec\n{why}\n"
+            );
+            listed(&text)[0].status.clone()
+        };
+        assert_eq!(how("Test Passed."), "passed");
+        assert_eq!(how("Test Failed."), "failed");
+        let because = |how: &str, why: &str| format!("Test {how} Reason:\n{why} Regex=[yes]");
+        let required = "Required regular expression";
+        assert_eq!(
+            how(&because("Pass", &format!("{required} found."))),
+            "passed"
+        );
+        let missed = because("Fail", &format!("{required} not found."));
+        assert_eq!(how(&missed), "failed");
+        let skipped = because("Pass", "Skip regular expression found in output.");
+        assert_eq!(how(&skipped), "skipped");
+        let text = "set_tests_properties(t PROPERTIES  SKIP_RETURN_CODE \"77\" TIMEOUT \"6\")\n\
+            set_tests_properties(u PROPERTIES  TIMEOUT \"6\")\n";
+        let skipping = skipping(text);
+        assert_eq!(skipping, BTreeMap::from([("t".to_owned(), 77)]));
+        let ended = |exit: &str| {
+            let mut log = started(1, 10, &["/w/t"]);
+            log.extend(record(6, 0, 20, exit, &[]));
+            let test = Listed {
+                name: "t".into(),
+                command: vec!["/w/t".into()],
+                status: "passed".into(),
+                skipping: Some(77),
+                ..Listed::default()
+            };
+            credited(vec![process(1, &log, &[])], vec![test], 0)
+        };
+        assert_eq!(ended("77"), ["./t skipped: "]);
+        assert_eq!(ended("0"), ["./t passed: "]);
     }
 
     #[test]

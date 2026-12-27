@@ -15,7 +15,7 @@ use crate::cpp_build::{Says, builds, configured_in, environment, is_built, recor
 use crate::cpp_compiler::{Place, make_tools};
 use crate::cpp_evidence::{
     Naming, cpp_coverage_model, cpp_declaration, credit, declared, everything, listed, name_kinds,
-    read_processes,
+    read_processes, skipping,
 };
 use crate::cpp_manifest::{compiled, measure};
 use crate::cpp_project::{
@@ -387,9 +387,10 @@ pub fn run_direct_cpp(
                 // fault-site: cpp-run.last-test-log
                 let text = fs::read(&log).map_err(said)?;
                 let mut ran = listed(&String::from_utf8_lossy(&text));
-                let places = places_of_tests(&workspace.join(build));
+                let (places, skipping) = places_of_tests(&workspace.join(build));
                 for test in &mut ran {
                     test.file = places.get(&test.name).cloned();
+                    test.skipping = skipping.get(&test.name).copied();
                 }
                 tests.extend(ran);
             }
@@ -500,25 +501,27 @@ pub fn run_direct_cpp(
     result.and_then(|result| release.map(|()| result))
 }
 
-/// Why a command that ran left nothing to publish.
-/// Where each of ctest's tests is declared, by what CMake wrote for ctest in
-/// `build` and the directories that names.
-fn places_of_tests(build: &Path) -> BTreeMap<String, PathBuf> {
+/// Where each of ctest's tests is declared and the exit code that skips it, by
+/// what CMake wrote for ctest in `build` and the directories that names.
+fn places_of_tests(build: &Path) -> (BTreeMap<String, PathBuf>, BTreeMap<String, i32>) {
     let mut places = BTreeMap::new();
+    let mut skips = BTreeMap::new();
     let mut left = vec![build.to_path_buf()];
     while let Some(directory) = left.pop() {
         // fault-site: cpp-run.places-of-tests
         let text = fs::read_to_string(directory.join("CTestTestfile.cmake")).unwrap_or_default();
         places.extend(declared(&text));
+        skips.extend(skipping(&text));
         let below = text.lines().filter_map(|line| {
             let name = line.strip_prefix("subdirs(")?.strip_suffix(')')?;
             Some(directory.join(name.trim_matches('"')))
         });
         left.extend(below);
     }
-    places
+    (places, skips)
 }
 
+/// Why a command that ran left nothing to publish.
 fn nothing_recorded(command: &str, exit_code: i32) -> String {
     if exit_code == 0 {
         return format!(

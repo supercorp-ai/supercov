@@ -438,3 +438,42 @@ fn a_change_reaches_the_tests_that_ran_it() {
     project.edit("tests/t.c", "b(2)", "b(3)");
     assert_eq!(affected(), format!("{of_a}{of_b}"));
 }
+
+/// A test that `ctest` judges by its properties went as `ctest` says, not as
+/// its program ended.
+#[test]
+fn a_test_went_as_ctest_says_it_did() {
+    if !has(&CMAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-ctest-judges",
+        &[
+            (
+                "tests/w_test.c",
+                "#include <stdio.h>\n#include <stdlib.h>\nint doubled(int);\nint main(int count, char **words) {\nif (count > 2) puts(words[2]);\nreturn doubled(1) == 2 ? atoi(words[1]) : 1;\n}\n",
+            ),
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.16)\nproject(w C)\nenable_testing()\n\
+                 add_executable(w src/w.c tests/w_test.c)\n\
+                 add_test(NAME said COMMAND w 3 yes)\nadd_test(NAME fails COMMAND w 3)\n\
+                 add_test(NAME skips COMMAND w 0 skip)\nadd_test(NAME off COMMAND w 1)\n\
+                 set_tests_properties(said PROPERTIES PASS_REGULAR_EXPRESSION yes)\n\
+                 set_tests_properties(skips PROPERTIES SKIP_REGULAR_EXPRESSION skip)\n\
+                 set_tests_properties(fails PROPERTIES WILL_FAIL TRUE)\n\
+                 set_tests_properties(off PROPERTIES DISABLED TRUE)\n",
+            ),
+        ],
+    );
+    project
+        .supercov(&["--", "ctest", "--test-dir", "build"])
+        .succeeds();
+    let summary = project.supercov(&["runs", "latest", "--json"]).json();
+    let outcomes = &summary["data"]["testOutcomes"];
+    assert_eq!(
+        (&outcomes["passed"], &outcomes["skipped"]),
+        (&2.into(), &2.into()),
+        "{outcomes}"
+    );
+}
