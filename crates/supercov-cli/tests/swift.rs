@@ -1118,9 +1118,9 @@ final class ShopTests: XCTestCase {
 
     // Now it runs as the command, and then for the one that lives it fails,
     // passes without the mutant, passes again, fails once more with nothing
-    // beside it, passes by itself, and passes; and for the other it fails, by
-    // itself again, and three times more, for it has the look of what comes
-    // and goes.
+    // beside it, passes by itself, and passes the eight times that settle it;
+    // and for the other it fails, by itself again, and three times more, for
+    // it has the look of what comes and goes.
     std::fs::write(&tries, "x").unwrap();
     pass("AGAIN", "yes");
     assert_eq!(
@@ -1130,12 +1130,13 @@ final class ShopTests: XCTestCase {
             "2 RelationalOperatorReplacement: killed",
         ]
     );
-    assert_eq!(std::fs::read_to_string(&tries).unwrap().len(), 13);
+    assert_eq!(std::fs::read_to_string(&tries).unwrap().len(), 20);
 }
 
 /// What runs once in a process is of the test that came first, and that can be
 /// another one in the pass than in the run. And a machine that is held up makes
-/// no mutant late: its tests are late without it too.
+/// no mutant late: its tests are late without it too. What a mutant breaks only
+/// now and then is broken by it, where nothing fails without it.
 #[test]
 fn a_swift_mutant_is_not_judged_by_chance() {
     if !swift_is_here() {
@@ -1148,7 +1149,7 @@ fn a_swift_mutant_is_not_judged_by_chance() {
             ("Package.swift", manifest),
             (
                 "Sources/Shop/Price.swift",
-                "public func first(_ n: Int) -> Bool {\n    n == 1\n}\n\npublic func five(_ n: Int) -> Bool {\n    n == 5\n}\n\npublic func warm(_ n: Int) -> Bool {\n    n > 0\n}\n",
+                "public func first(_ n: Int) -> Bool {\n    n == 1\n}\n\npublic func five(_ n: Int) -> Bool {\n    n == 5\n}\n\npublic func warm(_ n: Int) -> Bool {\n    n > 0\n}\n\npublic func half(_ n: Int) -> Bool {\n    n == 2\n}\n",
             ),
             ("Sources/checks/main.swift", ""),
             (
@@ -1169,6 +1170,11 @@ final class ShopTests: XCTestCase {
     }
     func testB() throws {
         if try tried("first") != 1 { XCTAssertTrue(first(1)) }
+    }
+    func testHalf() throws {
+        let isHalf = half(2)
+        let isSteady = ProcessInfo.processInfo.environment["STEADY"] != nil
+        if try tried("half") % 4 > 1 || isSteady { XCTAssertTrue(isHalf) }
     }
     func testIsWarm() throws {
         let tries = try tried("warm")
@@ -1194,8 +1200,14 @@ final class ShopTests: XCTestCase {
         "6 RelationalOperatorReplacement: killed",
         "10 ConditionalBoundaryReplacement: survived",
         "10 RelationalOperatorReplacement: killed",
+        "14 RelationalOperatorReplacement: killed",
     ];
     assert_eq!(fared(&project), judged, "{said}");
+    // After the same two: it fails, passes without its mutant, passes by
+    // itself and once more, fails three of the next five, and passes the ten
+    // times without its mutant.
+    let half = format!("{tries}half");
+    assert_eq!(std::fs::read_to_string(&half).unwrap().len(), 21);
     // After the run and the pass's own: the first fails, passes without its
     // mutant and fails again; the second is late twice, and late without its
     // mutant; the third fails twice; and the second passes with nothing beside.
@@ -1204,6 +1216,7 @@ final class ShopTests: XCTestCase {
 
     // Tests that cannot be started by themselves are by the whole command.
     std::fs::write(format!("{tries}first"), "xx").unwrap();
+    let environment = [&environment[..], &[("STEADY", "yes")]].concat();
     let ran = project.supercov_with(&["--", "swift", "test"], &environment);
     ran.succeeds();
     let lost = ("SUPERCOV_TEST_FAULT", "fs.read_dir#swift-judge.bundles");
