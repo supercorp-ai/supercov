@@ -1,0 +1,57 @@
+name: scratch own time
+on:
+  push:
+    branches: [scratch/owntime]
+concurrency: { group: scratch-owntime, cancel-in-progress: true }
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: |
+          mkdir -p out
+          CARGO_PROFILE_MEASURE_STRIP=false cargo build -q --profile measure -p supercov && cp target/measure/supercov out/new
+      - uses: actions/upload-artifact@v4
+        with: { name: out, path: out }
+  profile:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: i18n, ruby: "3.3", repo: ruby-i18n/i18n, ref: v1.14.6, file: lib/i18n.rb, edit: '\nmodule I18n; def self.edited_@(a) a ? 1 : 0 end end', setup: "bundle config set --local path vendor/bundle && bundle install --quiet", test: "bundle exec rake test TESTOPTS=--seed=1" }
+          - { name: markdown-it, repo: markdown-it/markdown-it, ref: "14.1.0", file: lib/token.mjs, edit: '\nexport function edited_@ (a) { return a ? 1 : 0 }', setup: "npm install --silent --ignore-scripts", test: "npx mocha --ignore test/pathological.mjs --ignore test/cjs.js" }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { name: out, path: "${{ runner.temp }}/out" }
+      - if: matrix.ruby
+        uses: ruby/setup-ruby@v1
+        with: { ruby-version: "${{ matrix.ruby }}" }
+      - name: profile
+        env: { MEASURED: "${{ matrix.test }}", LC_ALL: C.UTF-8, EDIT: "${{ matrix.edit }}" }
+        run: |
+          chmod +x $RUNNER_TEMP/out/new; W=$PWD; R=$RUNNER_TEMP; mkdir -p $R/prof $R/bin
+          curl -sSfL https://github.com/mstange/samply/releases/latest/download/samply-x86_64-unknown-linux-gnu.tar.xz | tar xJ -C $R/bin --strip-components=1
+          export PATH=$R/bin:$PATH; samply --version
+          echo -1 | sudo tee /proc/sys/kernel/perf_event_paranoid; echo 65536 | sudo tee /proc/sys/kernel/perf_event_mlock_kb
+          git clone -q --depth 1 --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }} $R/p; cd $R/p
+          ${{ matrix.setup }}
+          nproc; df -T . | tail -1
+          python3 -I $W/st/edits.py 11 ${{ matrix.file }} plain $R/out/new -- $MEASURED
+          PROFILE=$R/prof/${{ matrix.name }}.json.gz python3 -I $W/st/edits.py 3 ${{ matrix.file }} $R/out/new -- $MEASURED
+          sudo apt-get install -qq strace >/dev/null
+          for i in 1 2 3 4; do
+            printf "$(echo "$EDIT" | sed "s/@/9$i/g")\n" >> ${{ matrix.file }}
+            strace -f --seccomp-bpf -ttt -T -y -s 160 -e trace=fsync,fdatasync,syncfs,rename,renameat2,execve,exit_group -o $R/prof/trace-$i.txt $R/out/new -- $MEASURED > $R/log 2>&1 || tail -20 $R/log
+            grep timings $R/log
+          done
+          ls -la $R/prof
+      - uses: actions/upload-artifact@v4
+        with: { name: "prof-${{ matrix.name }}", path: "${{ runner.temp }}/prof" }
