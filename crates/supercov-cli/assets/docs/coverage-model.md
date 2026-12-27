@@ -232,11 +232,12 @@ sets: `src/main` is source, `src/test` is tests. In a PHP project the source
 is what `phpunit.xml` includes as source, or else what `composer.json`
 autoloads. In a C# project it is what the test command's build compiles, in
 every project that has no tests of its own; samples, benchmarks and code a tool
-wrote are left out. In a Dart or Flutter project
-it is the `lib`, `bin` and `web` of each package, generated files left out. In a
-C or C++ project it is what the build compiled, headers included, less tests,
-examples, benchmarks and copies of other projects (`third_party/`, `vendor/`,
-submodules).
+wrote are left out. A source file that a test project compiles into itself too,
+as a link, counts what the tests run of either copy. In a Dart or Flutter
+project it is the `lib`, `bin` and `web` of each package, generated files left
+out. In a C or C++ project it is what the build compiled, headers included, less
+tests, examples, benchmarks and copies of other projects (`third_party/`,
+`vendor/`, submodules).
 
 Inside the roots, tests, fixtures, tool scripts and configuration files are
 still recognised by their path and left out. A root you name settles what it

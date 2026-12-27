@@ -16,13 +16,14 @@ static class Hooks
 {
     const string MSTest = "Microsoft.VisualStudio.TestTools.UnitTesting";
 
-    /// <summary>The hooks for what the project references, or, in `lost`, why there are none.</summary>
-    public static List<(string Name, SyntaxTree Tree)> For(CSharpCompilation tests, CSharpParseOptions options, string home, List<string> lost)
+    /// <summary>The hooks for what the project references, or, in `lost`, why there are none. With `toRun`, each has what runs its framework's tests in this process.</summary>
+    public static List<(string Name, SyntaxTree Tree)> For(CSharpCompilation tests, CSharpParseOptions options, string home, List<string> lost, bool toRun = false)
     {
         var hooks = new List<(string Name, SyntaxTree Tree)>();
         INamedTypeSymbol? Type(string name) => tests.GetTypeByMetadataName(name);
         void Add(string name, Func<string, string>? change = null, params string[] symbols)
         {
+            if (toRun && name is not ("Tests" or "AspNet") && !name.StartsWith("Run", StringComparison.Ordinal)) Add("Run" + name, null, symbols);
             var path = Path.Combine(home, "hooks", name + ".cs");
             var text = File.ReadAllText(path);
             if (options.LanguageVersion < LanguageVersion.CSharp8) text = text.Replace("#nullable disable", "");

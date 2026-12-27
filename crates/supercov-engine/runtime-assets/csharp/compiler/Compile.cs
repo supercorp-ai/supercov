@@ -111,7 +111,8 @@ sealed partial class Compile(string home, string copy, List<string> request)
 
     (CSharpCompilation?, string) Read()
     {
-        var paths = asked.SourceFiles.Select(f => f.Path).Distinct().ToList();
+        // One from another project's directory has `..` in it, which the compiler takes out wherever a path is read.
+        var paths = asked.SourceFiles.Select(f => Path.GetFullPath(f.Path)).Distinct().ToList();
         var trees = new SyntaxTree[paths.Count];
         var missing = new ConcurrentBag<string>();
         Parallel.For(0, paths.Count, i =>
@@ -159,11 +160,12 @@ sealed partial class Compile(string home, string copy, List<string> request)
     /// <summary>The files to measure, each with why it is compiled as it is written where it is: empty where nothing is to be said of that.</summary>
     IEnumerable<(SyntaxTree Tree, string? Left)> Own(CSharpCompilation original)
     {
-        if (isTest && !alone) yield break;
+        // A project with tests can compile files of the code it tests into itself, as links, and test those.
+        bool Counts(SyntaxTree tree) => (!isTest || alone || !IsUnder(directory, tree.FilePath)) && IsOwn(tree);
         var excluded = Renderer.Excludes(original.Assembly);
         var tests = isTest ? Tests.List(original).Select(t => t.Path).ToHashSet() : [];
         var intercepted = Generators.Intercepted(original.SyntaxTrees.Where(t => !IsUnder(copy, t.FilePath)));
-        foreach (var tree in original.SyntaxTrees.Where(t => IsOwn(t) && !tests.Contains(t.FilePath)))
+        foreach (var tree in original.SyntaxTrees.Where(t => Counts(t) && !tests.Contains(t.FilePath)))
             yield return (tree, excluded ? ""
                 : intercepted.Contains(Path.GetFileName(tree.FilePath)) ? "a generator replaces calls in the file by their place in it, so it is compiled as it is written"
                 : Numbers.Holds(tree.ToString()) ? "the file holds characters that Supercov marks its own with, so it is compiled as it is written"
@@ -392,6 +394,16 @@ sealed class Output
         Result = compilation.Emit(
             File(asked.GetOutputFilePath(name))!, embedded || !asked.EmitPdb ? null : File(asked.GetPdbFilePath(name)), File(asked.DocumentationPath), resources,
             asked.ManifestResources, options, metadataPEStream: File(asked.OutputRefFilePath));
+    }
+
+    /// <summary>The program itself, and what a debugger reads beside it.</summary>
+    public void SaveLibrary(string directory)
+    {
+        foreach (var (content, path) in files.Where((file, at) => at == 0 || file.Path.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)))
+        {
+            using var file = File.Create(Path.Combine(directory, Path.GetFileName(path)));
+            content.WriteTo(file);
+        }
     }
 
     public void Save()
