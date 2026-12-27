@@ -92,6 +92,44 @@ fn starts_with(file: &Path, bytes: &[u8]) -> bool {
     read.is_ok() && start == bytes
 }
 
+/// macOS makes no pipe that is closed on exec from the start: another thread's
+/// can be a moment old when this process is made, which then holds it too. A
+/// command's end is what gives it back otherwise, but this one waits for the
+/// copy, and the copy for what git says into such a pipe: neither ended.
+#[cfg(target_vendor = "apple")]
+pub mod leaks {
+    use std::sync::OnceLock;
+
+    /// Descriptors are given out from the lowest, and a run that begins has
+    /// far fewer open.
+    const HIGHEST: usize = 1024;
+
+    pub type Given = [bool; HIGHEST];
+
+    /// Those Supercov was started with for its command to have, such as the
+    /// job server's of make. Asked first while there is no other thread.
+    pub fn given() -> &'static Given {
+        static GIVEN: OnceLock<Given> = OnceLock::new();
+        GIVEN.get_or_init(|| {
+            std::array::from_fn(|descriptor| {
+                // SAFETY: asks for a number's flags, whether it is open or not.
+                let flags = unsafe { libc::fcntl(descriptor as i32, libc::F_GETFD) };
+                flags >= 0 && flags & libc::FD_CLOEXEC == 0
+            })
+        })
+    }
+
+    /// Has every other one closed on exec. Async-signal-safe.
+    pub(super) fn close(given: &Given) {
+        for (descriptor, given) in given.iter().enumerate().skip(3) {
+            if !given {
+                // SAFETY: as above; one that is not open stays so.
+                unsafe { libc::fcntl(descriptor as i32, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
+        }
+    }
+}
+
 pub(crate) struct EarlyStart {
     child: Option<(Child, Option<ParentDeathGuard>)>,
     gate: io::PipeWriter,
@@ -139,10 +177,14 @@ impl EarlyStart {
             .env(NODE_OPTIONS, format!("--require={wait} {node_options}"))
             .env(GATE, descriptor.to_string())
             .env(&marker, "1");
+        #[cfg(target_vendor = "apple")]
+        let given = leaks::given();
         // SAFETY: fcntl is async-signal-safe, and the descriptor is open in
         // the process that is made as it is here.
         unsafe {
             starting.pre_exec(move || {
+                #[cfg(target_vendor = "apple")]
+                leaks::close(given);
                 libc::fcntl(descriptor, libc::F_SETFD, 0);
                 Ok(())
             });
@@ -290,6 +332,40 @@ mod tests {
         assert_eq!(found("npx mocha", &["managed"]), None);
         assert_eq!(node_program(&[], &copy, None), None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// One that waits holds no pipe of another thread's open.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_pipe_made_as_it_starts_is_not_its_own() {
+        use std::{io::Read, os::fd::FromRawFd};
+        leaks::given();
+        let mut ends = [0; 2];
+        // SAFETY: the descriptors are this test's own, each owned once.
+        let (mut read, write) = unsafe {
+            assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+            (
+                io::PipeReader::from_raw_fd(ends[0]),
+                io::PipeWriter::from_raw_fd(ends[1]),
+            )
+        };
+        let mut waiting = Command::new("/bin/sleep");
+        waiting.arg("60");
+        // SAFETY: as where a command starts early.
+        unsafe {
+            let given = leaks::given();
+            waiting.pre_exec(move || {
+                leaks::close(given);
+                Ok(())
+            });
+        }
+        let mut waiting = waiting.spawn().unwrap();
+        drop(write);
+        let began = std::time::Instant::now();
+        assert_eq!(read.read(&mut [0]).unwrap(), 0);
+        assert!(began.elapsed().as_secs() < 30);
+        waiting.kill().unwrap();
+        waiting.wait().unwrap();
     }
 
     #[test]
