@@ -598,6 +598,7 @@ mod tests {
             rank: Rank::Between,
             site: 0,
             pieces,
+            over: 0,
         })];
         assert_eq!(written("ab", edits), "a<1033ab");
     }

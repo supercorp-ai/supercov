@@ -480,6 +480,9 @@ struct Switch {
     default: bool,
 }
 
+/// Where an "and" or an "or" is, whether it is an "and", and the whole of it.
+type Connective = ((usize, usize), bool, (usize, usize));
+
 struct Collector<'s> {
     file: &'s str,
     source: &'s [u8],
@@ -2544,7 +2547,7 @@ impl<'s> Collector<'s> {
         &self,
         node: Node,
         first: u32,
-        connectives: &mut Vec<((usize, usize), bool, (usize, usize))>,
+        connectives: &mut Vec<Connective>,
     ) -> Option<Vec<Piece>> {
         let inner = unparenthesized(node);
         let sides = inner

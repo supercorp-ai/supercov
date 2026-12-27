@@ -288,6 +288,9 @@ impl InCopy<'_> {
         let mut project =
             prepare_cpp_project(&workspace, &state, files, roots.as_ref(), self.mutates)?;
         if let Some(replaced) = replaced {
+            if state.json::<BTreeMap<_, _>>("digests.json") != project.digests {
+                wait_out(&state);
+            }
             keep_times(&replaced, &workspace);
             remove_scratch_tree_deferred(root, &replaced).map_err(said)?;
         }
@@ -631,6 +634,25 @@ fn places_of_tests(build: &Path) -> (BTreeMap<String, PathBuf>, BTreeSet<String>
         left.extend(below);
     }
     (places, only)
+}
+
+/// Waits for the second to end in which something was last compiled. Some
+/// builds tell what is newer by whole seconds, and would keep what they made
+/// of a source before it changed.
+fn wait_out(state: &State) {
+    let second = |time: SystemTime| {
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+    };
+    // fault-site: cpp-run.wait-out
+    let marks = fs::read_dir(state.marks()).into_iter().flatten().flatten();
+    let written = marks.filter_map(|mark| mark.metadata().ok()?.modified().ok());
+    let last = written.map(|time| second(time).as_secs()).max();
+    let now = second(SystemTime::now());
+    if last == Some(now.as_secs()) {
+        let left = 1_000_000_000 - now.subsec_nanos();
+        std::thread::sleep(std::time::Duration::from_nanos(left.into()));
+    }
 }
 
 fn nothing_recorded(command: &str, exit_code: i32) -> String {

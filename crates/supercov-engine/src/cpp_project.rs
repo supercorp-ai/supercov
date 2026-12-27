@@ -563,6 +563,8 @@ pub(crate) struct Plan {
     pub(crate) taken: u32,
     pub(crate) edits: Vec<Edit>,
     pub(crate) functions: Vec<((bool, String), usize, usize)>,
+    /// Which runtime it begins with.
+    pub(crate) runtime: String,
 }
 
 /// Where that is kept. Another version of Supercov may write other probes.
@@ -599,8 +601,11 @@ fn keep(path: &Path, text: &[u8]) -> Result<(), String> {
 }
 
 impl State {
-    pub(crate) fn runtime(&self) -> PathBuf {
-        self.0.join("include")
+    /// Where the runtime called `name` is. Its name says how it differs from
+    /// others, so a file that begins with another one has another text, and
+    /// a makefile that knows of no headers builds it again.
+    pub(crate) fn runtime(&self, name: &str) -> PathBuf {
+        self.0.join("include").join(name)
     }
     pub(crate) fn original(&self, file: &str) -> PathBuf {
         self.0.join("original").join(file)
@@ -658,7 +663,7 @@ impl State {
         let mark = b"\xef\xbb\xbf";
         let body = written.text.strip_prefix(mark).unwrap_or(&written.text);
         let shift = written.text.len() - body.len();
-        let front = self.front();
+        let front = self.front(&plan.runtime);
         let text = [front.as_bytes(), body, program(source).as_bytes()].concat();
         for mark in &mut written.marks {
             mark.start = mark.start.saturating_sub(shift);
@@ -669,23 +674,23 @@ impl State {
     }
 
     /// The runtime, for a file to begin with.
-    fn front(&self) -> String {
-        let runtime = self.runtime().join("scv_rt.h");
+    fn front(&self, runtime: &str) -> String {
+        let runtime = self.runtime(runtime).join("scv_rt.h");
         let runtime = runtime.to_string_lossy().replace('\\', "/");
         format!("#ifndef __SCV_RT_H\n#include \"{runtime}\"\n#endif\n#line 1\n")
     }
 
     /// A test's unit, with what tells the runtime of its tests.
-    fn hooked(&self, source: &[u8], cpp: bool) -> Vec<u8> {
+    fn hooked(&self, source: &[u8], cpp: bool, runtime: &str) -> Vec<u8> {
         let unity = !cpp && includes(source).any(|line| memmem::find(line, b"unity.h").is_some());
         let runs = if unity {
             "#define __SCV_UNITY\n#define UnityDefaultTestRun __scv_unity\n"
         } else {
             ""
         };
-        let hook = self.runtime().join("scv_hook.h");
+        let hook = self.runtime(runtime).join("scv_hook.h");
         let hook = hook.to_string_lossy().replace('\\', "/");
-        let front = self.front();
+        let front = self.front(runtime);
         let front = front.replacen("#line 1\n", &format!("{runs}#line 1\n"), 1);
         let source = source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source);
         let end = format!("\n#include \"{hook}\"{}", program(source));
@@ -772,10 +777,18 @@ pub(crate) fn prepare_cpp_project(
     let mut layout = state.json::<Layout>("layout.json");
     let taken = planned.iter().map(|file| file.taken);
     layout.place(&files.sources.iter().zip(taken).collect::<Vec<_>>());
+    let (threads, kind) = match files.threads {
+        true => ("#define __SCV_THREADS\n", "-threads"),
+        false => ("", ""),
+    };
+    let (switches, mutants) = match mutates {
+        true => ("#define __SCV_MUTANTS\n", "-mutants"),
+        false => ("", ""),
+    };
+    let runtime = format!("{}{kind}{mutants}", layout.size);
     let before = state.json::<Dropped>(DROPPED);
     // The numbers of a copy that has mutants are others.
-    let kind = if mutates { "+mutants" } else { "" };
-    let digests = crate::threads::parallel_map(&sources, |source| digest(source) + kind);
+    let digests = crate::threads::parallel_map(&sources, |source| digest(source) + mutants);
     let digests = files.sources.iter().cloned().zip(digests);
     let digests = digests.collect::<BTreeMap<_, _>>();
     let dropped = before.into_iter();
@@ -790,6 +803,7 @@ pub(crate) fn prepare_cpp_project(
             taken: planned.taken,
             edits: planned.edits.clone(),
             functions: planned.functions.clone(),
+            runtime: runtime.clone(),
         };
         let dropped = dropped.get(*file).map_or(&none, |(_, dropped)| dropped);
         let (written, _) = state.text(source, &plan, dropped);
@@ -818,28 +832,22 @@ pub(crate) fn prepare_cpp_project(
         }
         replace(
             &workspace.join(file),
-            &state.hooked(&source, ending(name) != "c"),
+            &state.hooked(&source, ending(name) != "c", &runtime),
         )?;
         Ok::<_, String>(Some(file.clone()))
     });
     for file in hooks {
         rewritten.extend(file?);
     }
-    let threads = if files.threads {
-        "#define __SCV_THREADS\n"
-    } else {
-        ""
-    };
-    let mutants = if mutates {
-        "#define __SCV_MUTANTS\n"
-    } else {
-        ""
-    };
-    let size = format!("#define __SCV_N {}\n{threads}{mutants}", layout.size);
-    keep(&state.runtime().join("scv_size.h"), size.as_bytes())?;
-    keep(&state.runtime().join("scv_rt.h"), RUNTIME.as_bytes())?;
-    keep(&state.runtime().join("scv_hook.h"), HOOK.as_bytes())?;
-    keep(&state.runtime().join("scv_mut.h"), SWITCHES.as_bytes())?;
+    let size = format!("#define __SCV_N {}\n{threads}{switches}", layout.size);
+    for (name, text) in [
+        ("scv_size.h", size.as_str()),
+        ("scv_rt.h", RUNTIME),
+        ("scv_hook.h", HOOK),
+        ("scv_mut.h", SWITCHES),
+    ] {
+        keep(&state.runtime(&runtime).join(name), text.as_bytes())?;
+    }
     state.keep_json("layout.json", &layout)?;
     state.keep_json(DROPPED, &dropped)?;
     let planned = files.sources.iter().zip(planned);
