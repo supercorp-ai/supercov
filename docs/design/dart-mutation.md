@@ -90,8 +90,7 @@ and every program it starts has it on.
 ## Limits
 
 - The tests run on the Dart VM. Those that need a browser or a device are not
-  usable in the pass, and neither are those that ask `dart test` itself for
-  something (`spawnHybridUri`).
+  usable in the pass.
 - No value is recorded during a measured run, so the weak report knows only
   whether a mutant was reached.
 - Without types, a call that returns nothing inside a closure
