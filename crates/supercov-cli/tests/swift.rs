@@ -1190,7 +1190,7 @@ fn a_swift_mutant_is_not_judged_by_chance() {
             ("Package.swift", manifest),
             (
                 "Sources/Shop/Price.swift",
-                "public func first(_ n: Int) -> Bool {\n    n == 1\n}\n\npublic func five(_ n: Int) -> Bool {\n    n == 5\n}\n\npublic func warm(_ n: Int) -> Bool {\n    n > 0\n}\n\npublic func half(_ n: Int) -> Bool {\n    n == 2\n}\n",
+                "public func first(_ n: Int) -> Bool {\n    n == 1\n}\n\npublic func five(_ n: Int) -> Bool {\n    n == 5\n}\n\npublic func warm(_ n: Int) -> Bool {\n    n > 0\n}\n\npublic func half(_ n: Int) -> Bool {\n    n == 2\n}\n\npublic func ends(_ n: Int) -> Bool {\n    n == 7\n}\n",
             ),
             ("Sources/checks/main.swift", ""),
             (
@@ -1225,6 +1225,21 @@ final class ShopTests: XCTestCase {
 }
 "#,
             ),
+            (
+                "Tests/ShopTests/EndsTests.swift",
+                r#"import Foundation
+import Shop
+import Testing
+
+@Test func thatEnds() throws {
+    _ = try tried("ends")
+    if !ends(7) { exit(3) }
+}
+@Test func thatDoesNot() {
+    #expect(ends(7) || true)
+}
+"#,
+            ),
         ],
     );
     let tries = Project::empty("swift-chances");
@@ -1244,6 +1259,7 @@ final class ShopTests: XCTestCase {
         "10 ConditionalBoundaryReplacement: survived",
         "10 RelationalOperatorReplacement: killed",
         "14 RelationalOperatorReplacement: killed",
+        "18 RelationalOperatorReplacement: killed",
     ];
     assert_eq!(fared(&project), judged, "{said}");
     // After the same two: it fails, passes without its mutant, passes by
@@ -1251,6 +1267,10 @@ final class ShopTests: XCTestCase {
     // times without its mutant.
     let half = format!("{tries}half");
     assert_eq!(std::fs::read_to_string(&half).unwrap().len(), 21);
+    // After the same two: it ends its process, which names no test, and passes
+    // without its mutant; and then it ends it four times more, which is enough.
+    let ends = format!("{tries}ends");
+    assert_eq!(std::fs::read_to_string(&ends).unwrap().len(), 8);
     // After the run and the pass's own: the first fails, passes without its
     // mutant and fails again; the second is late twice, and late without its
     // mutant; the third fails twice; and the second passes with nothing beside.

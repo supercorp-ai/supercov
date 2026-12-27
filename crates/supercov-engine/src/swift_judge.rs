@@ -654,7 +654,11 @@ impl Trial<'_> {
                 said => *said == Said::Survived && !line.is_empty(),
             };
             if compares {
-                said = self.compared(mutant, false);
+                // One that names no test, as a crash does not, cannot be asked
+                // again by itself, but failed both times.
+                let failed_twice =
+                    !line.is_empty() && matches!(said, Said::Killed { by: None, .. });
+                said = self.compared(mutant, failed_twice);
             }
             if !line.is_empty() && !matches!(said, Said::Killed { .. }) {
                 self.noise
@@ -1122,6 +1126,8 @@ fn ran_in(line: &str) -> Option<usize> {
 #[derive(Default)]
 struct Heard {
     failure: Option<(String, Option<String>)>,
+    /// The test of XCTest that it started last.
+    running: Option<String>,
     ran: usize,
     /// What it wrote last.
     last: String,
@@ -1167,7 +1173,6 @@ pub(crate) fn watched(
     let (tell, told) = mpsc::channel();
     let heard = crate::threads::spawn(move || {
         let mut heard = Heard::default();
-        let mut running = None;
         let mut read = BufReader::new(read);
         let mut line = Vec::new();
         while read
@@ -1175,14 +1180,14 @@ pub(crate) fn watched(
             .is_ok_and(|count| count > 0)
         {
             let text = String::from_utf8_lossy(&line);
-            running = started_in(&text).or(running);
+            heard.running = started_in(&text).or(heard.running);
             heard.ran = heard.ran.max(ran_in(&text).unwrap_or_default());
             if !text.trim().is_empty() {
                 heard.last = text.trim().chars().take(300).collect();
             }
             if stops && heard.failure.is_none() && says_failed(&text) {
                 let text = text.trim().chars().take(300).collect();
-                heard.failure = Some((text, running.clone()));
+                heard.failure = Some((text, heard.running.clone()));
                 let _ = tell.send(());
             }
             line.clear();
@@ -1222,7 +1227,7 @@ pub(crate) fn watched(
         (None, None, status) => {
             let how = status.map(|status| status.to_string());
             let how = [how.unwrap_or_default(), heard.last];
-            Ended::Failed(how.join(": "), None)
+            Ended::Failed(how.join(": "), heard.running)
         }
     };
     (ended, heard.ran)
@@ -1370,6 +1375,12 @@ mod tests {
         assert_eq!(sh("echo 'a: error: no'", 9, most, false).0, Ended::Passed);
         let ended = sh("echo no; exit 3", 9, most, true).0;
         assert_eq!(ended, Ended::Failed("exit status: 3: no".into(), None));
+        // A crash is of the test that ran.
+        let crashing = "echo \"Test Case 'C.test' started\"; exit 3";
+        let Ended::Failed(_, running) = sh(crashing, 9, most, true).0 else {
+            panic!("it failed");
+        };
+        assert_eq!(running.as_deref(), Some(".C/test"));
         let late = |why: &str| Ended::Late(why.into());
         assert_eq!(sh("sleep 60", 0, most, true).0, late("no end after 0 s"));
         assert_eq!(
