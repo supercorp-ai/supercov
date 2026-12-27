@@ -1,0 +1,23 @@
+name: scratch why a plain run takes longer
+on:
+  push:
+    branches: [scratch/why]
+concurrency: { group: scratch-why, cancel-in-progress: true }
+permissions: { actions: read, contents: read }
+jobs:
+  xstate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-new, path: out, run-id: 52021588441, github-token: "${{ github.token }}" }
+      - env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", COREPACK_ENABLE_STRICT: "0", NX_DAEMON: "false", HUSKY: "0" }
+        run: |
+          set +e
+          chmod +x out/new
+          npm install -g --silent corepack@latest; corepack enable
+          python3 -I st/why.py statelyai/xstate packages/core new=$GITHUB_WORKSPACE/out/new 2>&1 | cut -c1-400
