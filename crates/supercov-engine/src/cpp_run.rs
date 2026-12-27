@@ -15,7 +15,7 @@ use crate::cpp_build::{Says, builds, configured_in, environment, is_built, recor
 use crate::cpp_compiler::{Place, make_tools};
 use crate::cpp_evidence::{
     CppRecorded, Declared, Naming, changes, cpp_coverage_model, cpp_declaration, credit, declared,
-    everything, listed, name_kinds, read_processes,
+    everything, listed, name_kinds, of_automake, read_processes,
 };
 use crate::cpp_manifest::{Measured, compiled, measure};
 use crate::cpp_mutants::{BuiltMutants, of_the_build};
@@ -42,8 +42,9 @@ use crate::source_discovery::{
 };
 use crate::workspace::{
     Asked, CommandOutputs, cached_workspace_path, canonicalize_simplified, console_names,
-    describe_command_outputs, hide_rewritten_files, keep_times, recover_cached_workspace,
-    replace_workspace_as_asked, sync_outputs_of, workspace_output_baseline,
+    create_link, describe_command_outputs, hide_rewritten_files, keep_times,
+    recover_cached_workspace, replace_workspace_with_times, sync_outputs_of,
+    workspace_output_baseline,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,8 +120,8 @@ pub(crate) fn state_of(root: &Path, workspace: &Path) -> State {
     State(beside.join(format!(".{name}.cpp")))
 }
 
-/// Every file below `at`, by its path from `root`, but for directories a build
-/// does not write in.
+/// Every file below `at`, and every link to a file below `root`, by its path
+/// from `root`, but for directories a build does not write in.
 fn files_below(root: &Path, at: &Path, found: &mut Vec<PathBuf>) {
     // fault-site: cpp-run.files-below
     for entry in fs::read_dir(at).into_iter().flatten().flatten() {
@@ -134,12 +135,22 @@ fn files_below(root: &Path, at: &Path, found: &mut Vec<PathBuf>) {
             {
                 files_below(root, &path, found);
             }
-            Ok(kind) if kind.is_file() => {
+            // Libtool links to the libraries it makes. An environment of
+            // Python's, for one, links to what is of the system.
+            Ok(kind) if kind.is_file() || kind.is_symlink() && links_within(root, &path) => {
                 found.extend(path.strip_prefix(root).ok().map(Path::to_owned));
             }
             _ => {}
         }
     }
+}
+
+fn links_within(root: &Path, link: &Path) -> bool {
+    let target = crate::workspace::canonicalize_simplified(link);
+    let root = crate::workspace::canonicalize_simplified(root);
+    target.is_ok_and(|target| {
+        target.is_file() && root.is_ok_and(|root| target.strip_prefix(root).is_ok())
+    })
 }
 
 /// The files of the project that it was built into: in the copy they would
@@ -169,9 +180,93 @@ fn committed(root: &Path) -> BTreeSet<String> {
     files.split('\0').map(str::to_owned).collect()
 }
 
+/// Has what a build wrote into the project, and nobody committed, name the copy
+/// where it names the project: Autoconf writes the directory it was run in
+/// into its makefiles, and `make check` would test the programs there.
+fn name_the_copy(root: &Path, workspace: &Path) {
+    let from = root.to_string_lossy();
+    let shell = std::env::var("PWD").unwrap_or_default();
+    // As the shell calls it, where that is by a link.
+    let same = crate::workspace::canonicalize_simplified(Path::new(&shell));
+    let from = [shell.as_str(), &from].map(|name| name.trim_end_matches('/').to_owned());
+    let from = &from[usize::from(same.is_ok_and(|same| same != root))..];
+    let committed = committed(root);
+    let mut files = Vec::new();
+    files_below(workspace, workspace, &mut files);
+    files.retain(|file| !committed.contains(&*file.to_string_lossy().replace('\\', "/")));
+    crate::threads::parallel_map(&files, |file| {
+        let path = workspace.join(file);
+        // fault-site: cpp-run.name-the-copy
+        let bytes = fs::read(&path).unwrap_or_default();
+        let mut from_it = from.iter().filter(|name| !name.is_empty());
+        if !from_it.any(|name| memchr::memmem::find(&bytes, name.as_bytes()).is_some()) {
+            return;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            return;
+        };
+        let named = named(&text, from, &workspace.to_string_lossy());
+        if named != text && !named.contains('\0') {
+            // A build is not to take it for one that was edited.
+            let _ = fs::metadata(&path).and_then(|metadata| {
+                fs::write(&path, named)?;
+                crate::workspace::give_time(&path, metadata.modified()?)
+            });
+        }
+    });
+}
+
+/// `text` with the directory `to` for any of `from`, but where that is only
+/// how the name of another begins, or names the copy already.
+fn named(text: &str, from: &[String], to: &str) -> String {
+    let mut named = String::new();
+    let mut rest = text;
+    let next = |rest: &str| {
+        let found = from.iter().filter(|name| !name.is_empty());
+        let found = found.filter_map(|name| Some((rest.find(name.as_str())?, name.len())));
+        found.min_by_key(|(at, length)| (*at, usize::MAX - length))
+    };
+    while let Some((at, length)) = next(rest) {
+        let (before, after) = (&rest[..at], &rest[at + length..]);
+        let goes_on = |next: char| next.is_alphanumeric() || "-_.".contains(next);
+        named.push_str(before);
+        // `\.supercov/workspaces` on Windows, and `\\.supercov` in a string.
+        let below = after.trim_start_matches(['/', '\\']);
+        let ours = [".supercov/", ".supercov\\"];
+        let kept = after.starts_with(goes_on) || ours.iter().any(|ours| below.starts_with(ours));
+        named.push_str(if kept { &rest[at..at + length] } else { to });
+        rest = after;
+    }
+    named.push_str(rest);
+    named
+}
+
+/// A header that is kept compiled is for the options it was compiled with, and
+/// those of a build with mutants are others.
+fn forget_compiled_headers(workspace: &Path) {
+    let mut files = Vec::new();
+    files_below(workspace, workspace, &mut files);
+    for file in files {
+        if file
+            .extension()
+            .is_some_and(|ending| ending == "pch" || ending == "gch")
+        {
+            // fault-site: cpp-run.forget-compiled-headers
+            let _ = fs::remove_file(workspace.join(file));
+        }
+    }
+}
+
 /// What of the last copy a build goes on from: the directories CMake built in
-/// and, where the build is beside the sources, each file it made.
-fn carried(root: &Path, previous: &Path, builds: &[String], current: bool) -> Vec<PathBuf> {
+/// and, where the build is beside the sources, each file it made. `built` are
+/// those of the project's own such build.
+fn carried(
+    root: &Path,
+    previous: &Path,
+    builds: &[String],
+    current: bool,
+    built: &BTreeSet<String>,
+) -> Vec<PathBuf> {
     if !previous.is_dir() {
         return Vec::new();
     }
@@ -186,7 +281,8 @@ fn carried(root: &Path, previous: &Path, builds: &[String], current: bool) -> Ve
         !builds
             .iter()
             .any(|build| !build.is_empty() && file.starts_with(build))
-            && fs::symlink_metadata(root.join(file)).is_err()
+            && (built.contains(&file.to_string_lossy().replace('\\', "/"))
+                || fs::symlink_metadata(root.join(file)).is_err())
             && is_built(&previous.join(file))
     });
     carried.extend(made.collect::<Vec<_>>());
@@ -240,9 +336,18 @@ impl InCopy<'_> {
         let current = needed
             .iter()
             .all(|build| build.is_current(&state, root, &previous));
-        let reused = carried(root, &previous, &configured_in(&previous), current);
         // The project's own builds are of sources without probes.
         let mut left = built_files(root);
+        let mut reused = carried(root, &previous, &configured_in(&previous), current, &left);
+        // The copy a link is in is replaced: it is made again, not moved.
+        let links = reused
+            .extract_if(.., |path| previous.join(path).is_symlink())
+            .filter_map(|link| {
+                fs::read_link(previous.join(&link))
+                    .ok()
+                    .map(|to| (link, to))
+            })
+            .collect::<Vec<_>>();
         left.extend(
             files
                 .builds
@@ -276,7 +381,11 @@ impl InCopy<'_> {
             kept: &kept,
         };
         let (workspace, replaced) =
-            replace_workspace_as_asked(root, lock, &reused, &left, asked).map_err(said)?;
+            replace_workspace_with_times(root, lock, &reused, &left, asked).map_err(said)?;
+        for (link, to) in links {
+            // fault-site: cpp-run.links
+            let _ = create_link(&to, &workspace.join(link), false);
+        }
         let workspace_preparation_ms = elapsed_ms(workspace_started);
 
         let roots =
@@ -287,6 +396,7 @@ impl InCopy<'_> {
         fs::create_dir_all(&evidence).map_err(said)?;
         let mut project =
             prepare_cpp_project(&workspace, &state, files, roots.as_ref(), self.mutates)?;
+        name_the_copy(root, &workspace);
         if let Some(replaced) = replaced {
             if state.json::<BTreeMap<_, _>>("digests.json") != project.digests {
                 wait_out(&state);
@@ -302,6 +412,9 @@ impl InCopy<'_> {
             builds: needed.iter().map(|build| build.directory.clone()).collect(),
             mutates: self.mutates,
         };
+        if state.json::<Place>("place.json").mutates != self.mutates {
+            forget_compiled_headers(&workspace);
+        }
         state.keep_json("place.json", &place)?;
         let paths = std::env::var_os("PATH").unwrap_or_default();
         make_tools(&state, self.program, &paths)?;
@@ -334,10 +447,17 @@ impl InCopy<'_> {
                     .0
                     .join(format!("{}-{}.log", step.name, preparation.len()));
                 let _ = fs::remove_file(&log);
+                let mut spec = command(step.program.into(), step.arguments, Some(log));
+                let environment = spec.environment.get_or_insert_default();
+                for (name, value) in step.settings {
+                    if !environment.iter().any(|(known, _)| *known == name) {
+                        environment.push((name, value));
+                    }
+                }
                 preparation.push(ExecutionPhase {
                     name: step.name,
                     kind: PhaseKind::Build,
-                    command: command("cmake".into(), step.arguments, Some(log)),
+                    command: spec,
                 });
             }
         }
@@ -420,6 +540,7 @@ impl InCopy<'_> {
                 tests.extend(ran);
             }
         }
+        tests.extend(of_automake(&processes, &workspace));
         let ran = everything(&processes);
         let dropped = state.json::<Dropped>(DROPPED);
         let compiled = compiled(&state);
@@ -671,4 +792,30 @@ fn nothing_recorded(command: &str, exit_code: i32) -> String {
     format!(
         "`{command}` exited {exit_code} before any program with Supercov's probes ran; its own output above says why, and no run was published"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_names_the_project_names_the_copy() {
+        let from = ["/tmp/p".to_owned(), "/private/tmp/p".to_owned()];
+        let text = "a = /private/tmp/p\nb = /tmp/p/x:/tmp/p-2:/tmp/p.old /tmp/q";
+        let expected = "a = /c\nb = /c/x:/tmp/p-2:/tmp/p.old /tmp/q";
+        assert_eq!(named(text, &from, "/c"), expected);
+        assert_eq!(named(text, &[String::new()], "/c"), text);
+        let copy = "/tmp/p/.supercov/workspaces/workspace/p";
+        assert_eq!(named(copy, &from, copy), copy);
+        // As Windows and CMake write it, and as a string in a file does.
+        let from = [r"C:\p".to_owned()];
+        for copy in [
+            r"C:\p\.supercov/workspaces\workspace\p",
+            r"C:\p\.supercov\workspaces\workspace\p",
+            r"C:\p\\.supercov\\workspaces\\workspace\\p",
+        ] {
+            assert_eq!(named(copy, &from, r"C:\c"), copy);
+        }
+        assert_eq!(named(r"C:\p\a", &from, r"C:\c"), r"C:\c\a");
+    }
 }

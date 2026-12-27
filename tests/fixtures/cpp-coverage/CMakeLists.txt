@@ -10,6 +10,12 @@ target_include_directories(numbers PUBLIC include)
 target_compile_options(numbers PRIVATE
   $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Werror>)
 
+option(PRECOMPILED "Headers compiled once for all files" OFF)
+if(PRECOMPILED)
+  target_precompile_headers(numbers PUBLIC
+    $<$<COMPILE_LANGUAGE:CXX>:words.hpp> <stddef.h>)
+endif()
+
 enable_testing()
 include(FetchContent)
 
@@ -60,6 +66,18 @@ elseif(FRAMEWORK STREQUAL "doctest")
   endif()
   include_directories(${doctest_SOURCE_DIR}/doctest)
   suite(tests/doctest.cpp)
+elseif(FRAMEWORK STREQUAL "boost")
+  # Its headers alone hold all of it.
+  find_path(BOOST boost/test/included/unit_test.hpp HINTS ENV BOOST_ROOT REQUIRED)
+  include_directories(${BOOST})
+  suite(tests/boost.cpp)
+elseif(FRAMEWORK STREQUAL "cpputest")
+  set(TESTS OFF CACHE BOOL "")
+  FetchContent_Declare(cpputest
+    URL https://github.com/cpputest/cpputest/archive/refs/tags/v4.0.tar.gz)
+  FetchContent_MakeAvailable(cpputest)
+  include_directories(${cpputest_SOURCE_DIR}/include)
+  suite(tests/cpputest.cpp CppUTest)
 elseif(FRAMEWORK STREQUAL "unity")
   FetchContent_Declare(unity
     URL https://github.com/ThrowTheSwitch/Unity/archive/refs/tags/v2.6.0.tar.gz)
