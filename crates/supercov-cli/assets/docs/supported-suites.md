@@ -1361,6 +1361,10 @@ A few things to know:
   `swift test` itself.
 - A condition given to a function as an `@autoclosure` that never looks at it
   still counts as run.
+- On Linux, `swift build` itself crashes now and then in Swift 6.4.0, 6.4.1 and
+  6.4.4, with `_dispatch_event_loop_drain` in what it prints, and Supercov then
+  publishes no run. [It is Swift's own](https://github.com/swiftlang/swift-build/issues/1786):
+  use 6.4.3, or run the command again.
 - When a test crashes the process, what it ran until then is kept, and the
   tests after it do not run, as without Supercov.
 

@@ -2,8 +2,10 @@ name: Install a Swift toolchain
 description: Put one Swift on PATH, from swift.org on Linux and from an installed Xcode on macOS.
 inputs:
   version:
-    description: Swift's version, of three numbers.
-    default: "6.4.4"
+    # Not 6.4.4: `swift build` crashes now and then on Linux with it, as with
+    # 6.4.0 and 6.4.1 (swiftlang/swift-build issue 1786).
+    description: Swift's version, of three numbers. A Mac has its Xcode's, of the first two.
+    default: "6.4.3"
 runs:
   using: composite
   steps:

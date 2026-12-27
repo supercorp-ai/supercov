@@ -836,14 +836,14 @@ jobs:
     name: Swift ${{ matrix.swift }} (${{ matrix.os }})
     # The Mac that has the newest Xcode is one of its own, and swift.org has
     # the older two for no Ubuntu after 24.04.
-    runs-on: ${{ (matrix.os == 'macos-latest' && matrix.swift == '6.4.4') && 'xcode-27' || (matrix.os == 'ubuntu-latest' && matrix.swift != '6.4.4') && 'ubuntu-24.04' || matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && matrix.swift == '6.4.3') && 'xcode-27' || (matrix.os == 'ubuntu-latest' && matrix.swift != '6.4.3') && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).swift.os }}
         # Supercov reads the source with the parser that each of them brings.
-        swift: ["6.2.4", "6.3.3", "6.4.4"]
+        swift: ["6.2.4", "6.3.3", "6.4.3"]
         exclude:
           # Macs are the scarcest: the oldest and the newest there.
           - { os: macos-latest, swift: "6.3.3" }
