@@ -122,7 +122,9 @@ fn supported_by_command(
         ));
     }
 
-    if has_sequence(command_tokens, &["swift", "test"]) {
+    if has_sequence(command_tokens, &["swift", "test"])
+        || crate::xcode_command::runs_tests(command_tokens)
+    {
         launched.push((
             FrontendLanguage::Swift,
             "the expanded test command launches Swift's test pipeline",
@@ -326,7 +328,7 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
             (
                 FrontendLanguage::Swift,
                 swift,
-                "Package.swift exists and the test command is opaque",
+                "a Swift package or an Xcode project exists and the test command is opaque",
             ),
             (
                 FrontendLanguage::JavaScript,

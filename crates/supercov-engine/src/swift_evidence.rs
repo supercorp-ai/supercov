@@ -317,7 +317,7 @@ pub(crate) fn read_swift_evidence(
     bases: &[usize],
 ) -> Result<Recorded, String> {
     let mut recorded = Recorded::default();
-    for ((place, _), base) in packages.iter().zip(bases) {
+    for ((place, package), base) in packages.iter().zip(bases) {
         let directory = crate::swift_build::evidence_in(place);
         let unreadable = |error| format!("{}: {error}", directory.display());
         // fault-site: swift-evidence.read-dir
@@ -354,6 +354,34 @@ pub(crate) fn read_swift_evidence(
                     test.status = status;
                     *test.milliseconds.get_or_insert_default() += milliseconds;
                 }
+            }
+        }
+        for path in ending("results") {
+            // Where Xcode wrote none, no test ended.
+            let bundle = fs::read(&path).unwrap_or_default();
+            let bundle = PathBuf::from(&*String::from_utf8_lossy(&bundle));
+            if !bundle.exists() {
+                continue;
+            }
+            let environment = crate::swift_tools::environment_of(std::env::vars_os());
+            let ended = crate::xcode_results::read(&environment, &bundle, &package.targets)?;
+            for ended in ended {
+                let test = recorded.test(&ended.name, SWIFT_TESTING);
+                test.status = ended.status;
+                test.tags = ended.tags;
+                *test.milliseconds.get_or_insert_default() += ended.milliseconds;
+            }
+        }
+        for test in recorded.tests.values_mut().filter(|_| package.is_project) {
+            // No two files of a module have the same name.
+            let of = package
+                .targets
+                .iter()
+                .filter(|it| it.module == test.package);
+            let mut files = of.flat_map(|target| &target.sources);
+            if let (None, Some((name, _))) = (&test.file, &test.place) {
+                let is_it = |file: &&String| file.rsplit('/').next() == Some(name);
+                test.file = files.find(is_it).cloned();
             }
         }
         for path in ending("events").iter().chain(&ending("elsewhere")) {

@@ -36,7 +36,12 @@ void __sc_stop_loop(void *_Nonnull loop);
 // No call that the compiler sees: a function that had none keeps its small frame, which is most of what a probe
 // costs in debug code. Only while tests run in parallel does a probe jump away, and that code keeps every register.
 #if defined(__APPLE__) && defined(__arm64__)
+#if __has_include("sc_library.h")
+// The region is another library's.
+#define SC_LOAD(r) "adrp " r ", ___sc_region@GOTPAGE\n\tldr " r ", [" r ", ___sc_region@GOTPAGEOFF]\n\tldr " r ", [" r "]\n\t"
+#else
 #define SC_LOAD(r) "adrp " r ", ___sc_region@PAGE\n\tldr " r ", [" r ", ___sc_region@PAGEOFF]\n\t"
+#endif
 #define SC_FAST SC_LOAD("x16") "cbnz x16, 1f\n\tadr x17, 1f\n\tb ___sc_find_keep\n1:\t"
 #define SC_ASM(text) __asm__ volatile(text : : : "x16", "x17", "cc", "memory")
 // A run of bytes starts at an address that ends in 0x40, so the address is a mark by itself.

@@ -51,16 +51,25 @@ const SOURCES: [(&str, &str); 9] = sources![
     "rewriter/main.swift",
 ];
 
-const STAND_IN: &str = "#!/bin/sh\nexec \"$SUPERCOV_SWIFT_CLIENT\" __swift \"$@\"\n";
+const STAND_IN: &str = "#!/bin/sh\nexec \"$SUPERCOV_SWIFT_CLIENT\" __swift swift \"$@\"\n";
 
-/// On a Mac many start it by `xcrun swift`, which looks at no path.
-const XCRUN: &str = "#!/bin/sh\nif [ \"$1\" = swift ]; then shift; exec \"$SUPERCOV_SWIFT_CLIENT\" __swift \"$@\"; fi\nexec /usr/bin/xcrun \"$@\"\n";
+/// That for `xcodebuild`, which readies an Xcode project the same way.
+const XCODEBUILD: &str = "#!/bin/sh\nexec \"$SUPERCOV_SWIFT_CLIENT\" __swift xcodebuild \"$@\"\n";
+
+/// On a Mac many start them by `xcrun swift`, which looks at no path.
+const XCRUN: &str = "#!/bin/sh\ncase \"$1\" in swift|xcodebuild) exec \"$SUPERCOV_SWIFT_CLIENT\" __swift \"$@\";; esac\nexec /usr/bin/xcrun \"$@\"\n";
+
+/// Only a Mac has the last two.
+const STAND_INS: [(&str, &str); 3] = [
+    ("bin/swift", STAND_IN),
+    ("bin/xcodebuild", XCODEBUILD),
+    ("bin/xcrun", XCRUN),
+];
 
 /// What two versions of that part differ by.
 pub(crate) fn version() -> String {
     let mut digest = Sha256::new();
-    let stand_ins = [("bin/swift", STAND_IN), ("bin/xcrun", XCRUN)];
-    for (path, text) in SOURCES.into_iter().chain(stand_ins) {
+    for (path, text) in SOURCES.into_iter().chain(STAND_INS) {
         digest.update(path);
         digest.update([0]);
         digest.update(text);
@@ -74,8 +83,7 @@ pub(crate) fn version() -> String {
 pub(crate) fn home(root: &Path) -> Result<PathBuf, String> {
     let home = root.join(CACHE).join(version());
     made_whole(&home, |making| {
-        let stand_ins = [("bin/swift", STAND_IN), ("bin/xcrun", XCRUN)];
-        let stand_ins = &stand_ins[..if cfg!(target_os = "macos") { 2 } else { 1 }];
+        let stand_ins = &STAND_INS[..if cfg!(target_os = "macos") { 3 } else { 1 }];
         SOURCES
             .iter()
             .chain(stand_ins)
@@ -244,7 +252,7 @@ fn version_in(said: &str) -> (u32, u32) {
     )
 }
 
-fn run(
+pub(crate) fn run(
     environment: &[(OsString, OsString)],
     program: &str,
     arguments: &[&str],

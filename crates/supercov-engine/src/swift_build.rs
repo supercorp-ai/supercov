@@ -29,6 +29,7 @@ use crate::swift_tools::{
     CLIENT_VARIABLE, COPY_VARIABLE, HOME_VARIABLE, LINES_VARIABLE, PASS_VARIABLE, Toolchain,
     environment_of, found, text_of, version,
 };
+use crate::xcode_command::Xcode;
 
 /// Where the copy keeps what builds of its packages leave.
 pub(crate) const STATE: &str = ".supercov/swift";
@@ -40,6 +41,9 @@ const OURS: &str = ".supercov-swift";
 /// Said to begin what is added to a manifest.
 const ADDED: &str = "\n// Added by Supercov, in its copy of the project only.\n";
 
+/// Names the runtime for Swift.
+pub(crate) const MAP: &str = "module SupercovRuntime { header \"sc.h\" export * }\n";
+
 /// The first number a probe has: the runtime keeps those before it.
 const FIRST: u32 = 16;
 
@@ -48,15 +52,22 @@ const ATTEMPTS: usize = 40;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Package {
+    /// Whether it is an Xcode project.
+    #[serde(default)]
+    pub(crate) is_project: bool,
     /// The package's directory in the copy, `/`-separated.
     pub(crate) directory: String,
     /// The directory it was last built in, from the copy's.
     pub(crate) output: String,
     /// What the description below is of.
-    described: String,
+    pub(crate) described: String,
     /// What the last build that ended well was of.
     built: String,
-    targets: Vec<Target>,
+    /// For an Xcode project, whose build is of more than its Swift: all the
+    /// other files there, by when they were written.
+    #[serde(default)]
+    pub(crate) around: String,
+    pub(crate) targets: Vec<Target>,
     /// What the compiler said of each configuration asked for, by its words.
     facts: BTreeMap<String, Value>,
     /// The sources with probes in them, by their paths in the copy.
@@ -64,7 +75,7 @@ pub(crate) struct Package {
     /// The methods that XCTest may run, by the tests' files.
     pub(crate) cases: BTreeMap<String, Cases>,
     /// Everything that is not as the project has it, and what it was.
-    written: BTreeMap<String, Written>,
+    pub(crate) written: BTreeMap<String, Written>,
     /// The edits of each file that the compiler refused.
     refused: BTreeMap<String, Refused>,
     pub(crate) next: u32,
@@ -73,16 +84,16 @@ pub(crate) struct Package {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Target {
-    name: String,
-    module: String,
+pub(crate) struct Target {
+    pub(crate) name: String,
+    pub(crate) module: String,
     /// `library`, `executable`, `macro`, `test` and so on.
-    kind: String,
-    swift: bool,
+    pub(crate) kind: String,
+    pub(crate) swift: bool,
     /// The words that say which code of it is compiled.
-    words: Vec<String>,
+    pub(crate) words: Vec<String>,
     /// By their paths in the copy.
-    sources: Vec<String>,
+    pub(crate) sources: Vec<String>,
 }
 
 impl Target {
@@ -91,7 +102,7 @@ impl Target {
     fn is_measured(&self) -> bool {
         self.swift && matches!(self.kind.as_str(), "library" | "executable" | "macro")
     }
-    fn is_tests(&self) -> bool {
+    pub(crate) fn is_tests(&self) -> bool {
         self.swift && self.kind == "test"
     }
 }
@@ -107,7 +118,7 @@ struct Refused {
 
 /// A file in the place of the project's own, by the digests of the two.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Written {
+pub(crate) struct Written {
     from: String,
     to: String,
 }
@@ -239,12 +250,12 @@ struct Answer {
     cases: Vec<Vec<Case>>,
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(crate) fn digest(bytes: &[u8]) -> String {
     short(Sha256::new_with_prefix(bytes))
 }
 
 /// `path` without the parts that lead back.
-fn plain(path: &Path) -> PathBuf {
+pub(crate) fn plain(path: &Path) -> PathBuf {
     let mut plain = PathBuf::new();
     for part in path.components() {
         match part {
@@ -304,9 +315,6 @@ impl Outputs {
                 .written
                 .extend(package.written.keys().map(PathBuf::from));
             let directory = Path::new(&package.directory);
-            // What the dependencies of the run are read from: returned, it
-            // would make the run that wrote it stale.
-            outputs.written.insert(directory.join("Package.resolved"));
             outputs.directories.push(directory.join(OURS));
             outputs.directories.push(PathBuf::from(package.output));
         }
@@ -318,6 +326,9 @@ impl Outputs {
         // A package that was not measured is built too.
         let mut around = path.ancestors().filter(|it| !it.as_os_str().is_empty());
         self.written.contains(path)
+            // What the dependencies of the run are read from: returned, it
+            // would make the run that wrote it stale.
+            || path.file_name() == Some("Package.resolved".as_ref())
             || directories
                 .any(|directory| !directory.as_os_str().is_empty() && path.starts_with(directory))
             || around.any(|directory| crate::swift_project::is_output(&self.copy.join(directory)))
@@ -360,17 +371,17 @@ pub(crate) fn carry(replaced: &Path, copy: &Path) {
 type Said = Result<Vec<u8>, Vec<u8>>;
 
 /// A package while it is readied.
-struct Build<'a> {
-    copy: &'a Path,
-    launch: &'a Launch,
-    toolchain: &'a Toolchain,
+pub(crate) struct Build<'a> {
+    pub(crate) copy: &'a Path,
+    pub(crate) launch: &'a Launch,
+    pub(crate) toolchain: &'a Toolchain,
     home: &'a Path,
     /// Where the command runs.
-    from: &'a Path,
+    pub(crate) from: &'a Path,
     /// Where the package is kept, and where it is.
-    place: PathBuf,
+    pub(crate) place: PathBuf,
     directory: PathBuf,
-    package: Package,
+    pub(crate) package: Package,
     /// Whether to say how decisions came out, and not only what ran.
     branches: bool,
     /// Whether to put the mutants in, and no probes.
@@ -439,6 +450,9 @@ impl Build<'_> {
     /// Reads what the package is made of: from its manifest as the project has
     /// it, whose answer is kept for as long as that and its files are the same.
     fn describe(&mut self) -> Result<(), String> {
+        if let Some(project) = &self.launch.project {
+            return self.describe_project(project);
+        }
         let manifests = self.manifests();
         let mut seen = Sha256::new();
         seen.update(version());
@@ -664,6 +678,10 @@ impl Build<'_> {
         let mut found = targets
             .map(|target| target.module.clone())
             .collect::<BTreeSet<_>>();
+        if self.launch.project.is_some() {
+            found.extend(self.project_modules());
+            return found.into_iter().collect();
+        }
         let known: &[&str] = if cfg!(target_os = "macos") {
             &[
                 "AppKit",
@@ -809,9 +827,9 @@ impl Build<'_> {
         Ok(())
     }
 
-    /// The runtime, and the manifest's targets for it. The project's own
-    /// targets get no file.
-    fn furnish(&mut self) -> Result<(), String> {
+    /// The runtime's own settings, and its header with a function for each
+    /// number.
+    pub(crate) fn numbers_and_folder(&self) -> (String, String) {
         // One function for each number is in a header that everything waits
         // for: it is another only once a thousand more are needed.
         let slots = self.package.next.max(FIRST).next_multiple_of(1024);
@@ -823,12 +841,21 @@ impl Build<'_> {
             .collect::<String>();
         let folder = evidence_in(&self.place);
         let settings = format!("#define SC_SLOTS {slots}\n#define SC_FOLDER {folder:?}\n");
-        let map = "module SupercovRuntime { header \"sc.h\" export * }\n";
+        (settings, hits)
+    }
+
+    /// The runtime, and the manifest's targets for it. The project's own
+    /// targets get no file.
+    fn furnish(&mut self) -> Result<(), String> {
+        if self.launch.project.is_some() {
+            return self.furnish_project();
+        }
+        let (settings, hits) = self.numbers_and_folder();
         let ours = self.directory.join(OURS);
         for (path, text) in [
             ("Runtime/include/sc.h", text_of("sc.h")),
             ("Runtime/include/sc_hits.h", &hits),
-            ("Runtime/include/module.modulemap", map),
+            ("Runtime/include/module.modulemap", MAP),
             ("Runtime/sc.c", text_of("sc.c")),
             ("Runtime/sc_config.h", &settings),
             (
@@ -881,6 +908,7 @@ package.targets += [
     fn state(&self) -> String {
         let mut state = Sha256::new();
         state.update(&self.package.described);
+        state.update(&self.package.around);
         for source in self.package.files.values() {
             state.update(&source.of);
         }
@@ -890,20 +918,28 @@ package.targets += [
         short(state)
     }
 
+    /// The command that builds all that the user's own is about to.
+    fn build_command(&self) -> (&'static str, Vec<String>) {
+        let Some(project) = &self.launch.project else {
+            let tests = self.launch.tests.then(|| "--build-tests".to_owned());
+            let words = std::iter::once("build".to_owned()).chain(tests);
+            let words = words.chain(self.launch.options.iter().cloned());
+            return ("swift", words.collect());
+        };
+        let (_, words) = self.words_of_build(project);
+        ("xcodebuild", words)
+    }
+
     /// Builds the package and takes out what the compiler refuses, until it
     /// builds. What the build said comes back where it does not: then the
     /// project itself does not compile, or was not told how.
     fn build(&mut self) -> Result<Said, String> {
         let before = self.package.refused.clone();
         let mut errors = BTreeMap::new();
-        let mut words = vec!["build".to_owned()];
-        if self.launch.tests {
-            words.push("--build-tests".into());
-        }
-        words.extend(self.launch.options.iter().cloned());
+        let (program, words) = self.build_command();
         let words = words.iter().map(String::as_str).collect::<Vec<_>>();
         for attempt in 0.. {
-            let mut command = Command::new(found(&self.toolchain.environment, "swift"));
+            let mut command = Command::new(found(&self.toolchain.environment, program));
             let environment = self.toolchain.environment.iter();
             command
                 .args(&words)
@@ -914,7 +950,7 @@ package.targets += [
             let output = command
                 // fault-site: swift-build.build
                 .launch_output()
-                .map_err(|error| format!("swift build: {error}"))?;
+                .map_err(|error| format!("{program} build: {error}"))?;
             let said = [output.stdout, output.stderr].concat();
             if output.status.success() {
                 return Ok(Ok(said));
@@ -1003,7 +1039,7 @@ package.targets += [
     }
 
     /// The file of the copy that a tool names `path`.
-    fn named(&self, path: &str) -> Option<String> {
+    pub(crate) fn named(&self, path: &str) -> Option<String> {
         let path = Path::new(path);
         self.local(path)
             .or_else(|| self.local(&fs::canonicalize(path).ok()?))
@@ -1057,7 +1093,7 @@ package.targets += [
 }
 
 /// The words of `flags` that decide which code is compiled.
-fn telling(flags: &[String]) -> Vec<String> {
+pub(crate) fn telling(flags: &[String]) -> Vec<String> {
     let mut words = Vec::new();
     let mut flags = flags.iter().filter(|flag| *flag != "-Xfrontend");
     while let Some(flag) = flags.next() {
@@ -1079,14 +1115,14 @@ fn telling(flags: &[String]) -> Vec<String> {
     words
 }
 
-fn strings(value: &Value) -> Vec<String> {
+pub(crate) fn strings(value: &Value) -> Vec<String> {
     let values = value.as_array().into_iter().flatten();
     values
         .filter_map(|value| value.as_str().map(str::to_owned))
         .collect()
 }
 
-fn numbers(version: &str) -> Vec<u32> {
+pub(crate) fn numbers(version: &str) -> Vec<u32> {
     let numbers = version.split('.');
     numbers
         .map(|number| number.parse().unwrap_or_default())
@@ -1094,7 +1130,7 @@ fn numbers(version: &str) -> Vec<u32> {
 }
 
 /// Writes a file only where it changes: nothing is compiled again for it.
-fn write(file: &Path, text: &[u8]) -> Result<(), String> {
+pub(crate) fn write(file: &Path, text: &[u8]) -> Result<(), String> {
     if fs::read(file).is_ok_and(|before| before == text) {
         return Ok(());
     }
@@ -1105,7 +1141,7 @@ fn write(file: &Path, text: &[u8]) -> Result<(), String> {
 }
 
 /// Every file of a package that SwiftPM may look at, in order.
-fn files_below(directory: &Path, seen: &mut impl FnMut(&Path)) {
+pub(crate) fn files_below(directory: &Path, seen: &mut impl FnMut(&Path)) {
     let entries = fs::read_dir(directory).into_iter().flatten().flatten();
     let mut entries = entries.collect::<Vec<_>>();
     entries.sort_by_key(fs::DirEntry::file_name);
@@ -1159,17 +1195,33 @@ fn offset_of(bytes: &[u8], line: usize, column: usize) -> usize {
     start.unwrap_or(bytes.len()) + column.saturating_sub(1)
 }
 
-/// Stands in for `swift`: `arguments` are its own. Returns what it exits with,
-/// where it could not be started in this one's place.
+/// Stands in for the first of `arguments`, `swift` or `xcodebuild`, which the
+/// others are for. Returns what it exits with, where it could not be started in
+/// this one's place.
 pub fn stand_in(arguments: &[OsString]) -> i32 {
     let of = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let home = of(HOME_VARIABLE).unwrap_or_default();
     let environment = environment_of(std::env::vars_os());
+    let Some((program, arguments)) = arguments.split_first() else {
+        return 2;
+    };
+    let program = program.to_string_lossy();
+    let is_xcode = program == "xcodebuild";
     let mut arguments = arguments.to_vec();
     let pass = std::env::var_os(PASS_VARIABLE).map(PathBuf::from);
     if let (Some(copy), Ok(from)) = (of(COPY_VARIABLE), std::env::current_dir()) {
-        let mutants = pass.is_some();
-        match ready(&home, &copy, &from, &environment, &mut arguments, mutants) {
+        let run = Run {
+            home: &home,
+            copy: &copy,
+            from: &from,
+            environment: &environment,
+            mutants: pass.is_some(),
+        };
+        let readied = match is_xcode {
+            true => run.ready_project(&mut arguments),
+            false => run.ready(&mut arguments),
+        };
+        match readied {
             Ok(None) => {}
             Ok(Some(Ok(built))) => {
                 if let Some(results) = pass.filter(|_| built.launch.tests) {
@@ -1177,147 +1229,245 @@ pub fn stand_in(arguments: &[OsString]) -> i32 {
                 }
             }
             Ok(Some(Err(said))) => {
-                use std::io::Write as _;
-                let _ = std::io::stderr().write_all(&said);
-                return 1;
+                say(is_xcode, &said);
+                // What each exits with then.
+                return if is_xcode { 65 } else { 1 };
             }
             Err(why) => {
-                eprintln!("[supercov] this package is built as it is, and not measured: {why}");
+                let what = if is_xcode { "project" } else { "package" };
+                eprintln!("[supercov] this {what} is built as it is, and not measured: {why}");
             }
         }
     }
-    let swift = found(&environment, "swift");
-    let mut command = Command::new(&swift);
+    let program = found(&environment, &program);
+    let mut command = Command::new(&program);
     command
         .args(&arguments)
         .env_clear()
         .envs(environment.iter().map(|(name, value)| (name, value)));
-    instead(command, &swift)
+    instead(command, &program)
+}
+
+/// Says what a build said, where its program would have.
+fn say(is_xcode: bool, said: &[u8]) {
+    use std::io::Write as _;
+    let _ = match is_xcode {
+        true => std::io::stdout().write_all(said),
+        false => std::io::stderr().write_all(said),
+    };
 }
 
 /// Starts `command` in this process's place.
 #[cfg(unix)]
-fn instead(mut command: Command, swift: &Path) -> i32 {
+fn instead(mut command: Command, program: &Path) -> i32 {
     use std::os::unix::process::CommandExt as _;
-    eprintln!("{}: {}", swift.display(), command.exec());
+    eprintln!("{}: {}", program.display(), command.exec());
     127
 }
 
 #[cfg(not(unix))]
-fn instead(mut command: Command, swift: &Path) -> i32 {
+fn instead(mut command: Command, program: &Path) -> i32 {
     match command.launch_status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
-            eprintln!("{}: {error}", swift.display());
+            eprintln!("{}: {error}", program.display());
             127
         }
     }
 }
 
-/// Builds the package that `arguments` are about, with probes in it or its
-/// mutants: `None` where they are about none, and what the build said where the
-/// project does not compile.
-fn ready(
-    home: &Path,
-    copy: &Path,
-    from: &Path,
-    environment: &[(OsString, OsString)],
-    arguments: &mut Vec<OsString>,
+/// Where a stand-in was started, and what for.
+struct Run<'a> {
+    home: &'a Path,
+    copy: &'a Path,
+    from: &'a Path,
+    environment: &'a [(OsString, OsString)],
     mutants: bool,
-) -> Result<Option<Result<Built, Vec<u8>>>, String> {
-    let words = arguments.iter().map(|word| word.to_string_lossy());
-    let words = words.map(std::borrow::Cow::into_owned).collect::<Vec<_>>();
-    let Some(launch) = Launch::read(&words) else {
-        return Ok(None);
-    };
-    let mut directory = plain(&from.join(&launch.package));
-    // SwiftPM looks for the package upwards from where it is started.
-    while !directory.join(MANIFEST).is_file() && directory.starts_with(copy) && directory.pop() {}
-    let Ok(local) = directory.strip_prefix(copy) else {
-        // A package that is not of the copy, as a test may make one.
-        return Ok(None);
-    };
-    let local = local.to_string_lossy().into_owned();
-    if !directory.join(MANIFEST).is_file() {
-        return Ok(None);
-    }
-    let started = Instant::now();
-    let toolchain = Toolchain::of(environment.to_vec())?;
-    let place = place_of(copy, &local);
-    let known = fs::read(place.join("state.json")).ok();
-    let known = known.and_then(|state| serde_json::from_slice::<Package>(&state).ok());
-    let scratch = launch.scratch_in(&directory, from);
-    let mut build = Build {
-        copy,
-        launch: &launch,
-        toolchain: &toolchain,
-        home,
-        from,
-        place,
-        package: Package {
-            directory: local,
-            ..known.unwrap_or_default()
-        },
-        directory,
-        branches: std::env::var_os(LINES_VARIABLE).is_none(),
-        mutants,
-    };
-    if mutants {
-        // What an earlier `swift test` of the same command recorded.
-        let _ = fs::remove_dir_all(evidence_in(&build.place));
-    }
-    // How long the last run's took is not of this one.
-    if !evidence_in(&build.place).is_dir() {
-        build.package.took = 0;
-    }
-    build.package.output = build.local(&plain(&scratch)).unwrap_or_default();
-    fs::create_dir_all(evidence_in(&build.place)).map_err(|error| failed(&build.place, error))?;
-    let done = build.all().and_then(|done| {
-        build.package.took += started.elapsed().as_millis() as u64;
-        build.save().map(|()| done)
-    });
-    let (is_built, built) = done.inspect_err(|_| build.undo())?;
-    match built {
-        Err(said) => return Ok(Some(Err(said))),
-        Ok(said) => {
-            use std::io::Write as _;
-            let _ = std::io::stderr().write_all(&said);
+}
+
+/// `None` where a command is about nothing that is measured, and what the
+/// build said where the project does not compile.
+type Readied = Result<Option<Result<Built, Vec<u8>>>, String>;
+
+impl Run<'_> {
+    /// Builds the package that `arguments` are about, with probes in it or its
+    /// mutants.
+    fn ready(&self, arguments: &mut Vec<OsString>) -> Readied {
+        let words = words_of(arguments);
+        let Some(launch) = Launch::read(&words) else {
+            return Ok(None);
+        };
+        let mut directory = plain(&self.from.join(&launch.package));
+        // SwiftPM looks for the package upwards from where it is started.
+        while !directory.join(MANIFEST).is_file()
+            && directory.starts_with(self.copy)
+            && directory.pop()
+        {}
+        let Ok(local) = directory.strip_prefix(self.copy) else {
+            // A package that is not of the copy, as a test may make one.
+            return Ok(None);
+        };
+        if !directory.join(MANIFEST).is_file() {
+            return Ok(None);
         }
-    }
-    if launch.tests {
-        let skips = words.iter().any(|word| word == "--skip-build");
-        if !is_built && !skips {
-            arguments.insert(1, "--skip-build".into());
-        }
-        // Swift Testing says how each test ended to whoever asks for it.
-        let events = evidence_in(&build.place).join(format!("{}.events", std::process::id()));
-        match &launch.events {
-            Some(own) => {
-                let own = format!("{}", from.join(own).display());
-                write(&events.with_extension("elsewhere"), own.as_bytes())?;
+        let place = place_of(self.copy, &local.to_string_lossy());
+        let output = launch.scratch_in(&directory, self.from);
+        let events = launch.events.clone();
+        let (is_built, built) = match self.build(launch, place, directory, output)? {
+            Ok(built) => built,
+            Err(said) => return Ok(Some(Err(said))),
+        };
+        if built.launch.tests {
+            let skips = words.iter().any(|word| word == "--skip-build");
+            if !is_built && !skips {
+                arguments.insert(1, "--skip-build".into());
             }
-            None => arguments
-                .splice(
-                    1..1,
-                    [
-                        "--event-stream-output-path".into(),
-                        events.into_os_string(),
-                        "--event-stream-version".into(),
-                        "0".into(),
-                    ],
-                )
-                .for_each(drop),
+            // Swift Testing says how each test ended to whoever asks for it.
+            let file = evidence_in(&built.place).join(format!("{}.events", std::process::id()));
+            match &events {
+                Some(own) => {
+                    let own = format!("{}", self.from.join(own).display());
+                    write(&file.with_extension("elsewhere"), own.as_bytes())?;
+                }
+                None => arguments
+                    .splice(
+                        1..1,
+                        [
+                            "--event-stream-output-path".into(),
+                            file.into_os_string(),
+                            "--event-stream-version".into(),
+                            "0".into(),
+                        ],
+                    )
+                    .for_each(drop),
+            }
         }
+        Ok(Some(Ok(built)))
     }
-    let Build { place, package, .. } = build;
-    Ok(Some(Ok(Built {
-        copy: copy.to_owned(),
-        launch,
-        toolchain,
-        from: from.to_owned(),
-        place,
-        package,
-    })))
+
+    /// Builds the Xcode project that `arguments` are about, with probes in it,
+    /// and has them run what was built.
+    fn ready_project(&self, arguments: &mut Vec<OsString>) -> Readied {
+        let Some(project) = Xcode::read(&words_of(arguments)) else {
+            return Ok(None);
+        };
+        // One that only runs tests may name what was built, and no project.
+        let last = || {
+            let mut packages = packages_of(self.copy).into_iter();
+            let is_it =
+                |place: &Path, package: &Package| package.is_project && evidence_in(place).is_dir();
+            Some(packages.find(|(place, package)| is_it(place, package))?.0)
+        };
+        let file = project.file_in(self.from);
+        let file = file.filter(|file| file.starts_with(self.copy));
+        let of = |file: &PathBuf| {
+            Some(place_of(
+                self.copy,
+                file.strip_prefix(self.copy).ok()?.to_str()?,
+            ))
+        };
+        let place = match file.as_ref().and_then(of) {
+            None if project.builds() => return Ok(None),
+            Some(place) => place,
+            None => match last() {
+                Some(place) => place,
+                None => return Ok(None),
+            },
+        };
+        let launch = Launch {
+            tests: project.runs_tests(),
+            project: Some(project.clone()),
+            ..Launch::default()
+        };
+        let derived = crate::xcode_build::derived(&project, self.copy, self.from, &place);
+        let built = if let Some(file) = file.filter(|_| project.builds()) {
+            let directory = file.parent().unwrap_or(&file).to_owned();
+            match self.build(launch, place.clone(), directory, derived.clone())? {
+                Ok((_, built)) => Some(Ok(built)),
+                Err(said) => return Ok(Some(Err(said))),
+            }
+        } else if evidence_in(&place).is_dir() {
+            None
+        } else {
+            return Ok(None);
+        };
+        let ours = |end: &str| evidence_in(&place).join(format!("{}.{end}", std::process::id()));
+        let results = match &project.results {
+            Some(own) => self.from.join(own),
+            None => ours("xcresult"),
+        };
+        if project.runs_tests() {
+            write(&ours("results"), results.display().to_string().as_bytes())?;
+        }
+        let settings = crate::xcode_build::settings(&place);
+        let (derived, results) = (derived.display().to_string(), results.display().to_string());
+        let words = project.itself(built.is_some(), &derived, &results, &settings);
+        *arguments = words.into_iter().map(OsString::from).collect();
+        Ok(built)
+    }
+
+    /// Readies what `launch` is about, kept in `place`, and builds it: whether
+    /// it was built already.
+    fn build(
+        &self,
+        launch: Launch,
+        place: PathBuf,
+        directory: PathBuf,
+        output: PathBuf,
+    ) -> Result<Result<(bool, Built), Vec<u8>>, String> {
+        let started = Instant::now();
+        let toolchain = Toolchain::of(self.environment.to_vec())?;
+        let known = fs::read(place.join("state.json")).ok();
+        let known = known.and_then(|state| serde_json::from_slice::<Package>(&state).ok());
+        let mut build = Build {
+            copy: self.copy,
+            launch: &launch,
+            toolchain: &toolchain,
+            home: self.home,
+            from: self.from,
+            place,
+            package: known.unwrap_or_default(),
+            directory,
+            branches: std::env::var_os(LINES_VARIABLE).is_none(),
+            mutants: self.mutants,
+        };
+        build.package.is_project = launch.project.is_some();
+        build.package.directory = build.local(&build.directory).unwrap_or_default();
+        if self.mutants {
+            // What an earlier `swift test` of the same command recorded.
+            let _ = fs::remove_dir_all(evidence_in(&build.place));
+        }
+        // How long the last run's took is not of this one.
+        if !evidence_in(&build.place).is_dir() {
+            build.package.took = 0;
+        }
+        build.package.output = build.local(&plain(&output)).unwrap_or_default();
+        fs::create_dir_all(evidence_in(&build.place))
+            .map_err(|error| failed(&build.place, error))?;
+        let done = build.all().and_then(|done| {
+            build.package.took += started.elapsed().as_millis() as u64;
+            build.save().map(|()| done)
+        });
+        let (is_built, said) = done.inspect_err(|_| build.undo())?;
+        let Build { place, package, .. } = build;
+        Ok(said.map(|said| {
+            say(launch.project.is_some(), &said);
+            let built = Built {
+                copy: self.copy.to_owned(),
+                launch,
+                toolchain,
+                from: self.from.to_owned(),
+                place,
+                package,
+            };
+            (is_built, built)
+        }))
+    }
+}
+
+fn words_of(arguments: &[OsString]) -> Vec<String> {
+    let words = arguments.iter().map(|word| word.to_string_lossy());
+    words.map(std::borrow::Cow::into_owned).collect()
 }
 
 /// The variables that a stand-in finds its run by.

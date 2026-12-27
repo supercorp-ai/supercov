@@ -199,6 +199,10 @@ pub mod test_loads;
 pub mod threads;
 mod typescript_imports;
 pub mod workspace;
+mod xcode_build;
+mod xcode_command;
+mod xcode_plan;
+mod xcode_results;
 
 pub use supercov_contracts::CONTRACT_VERSION;
 
