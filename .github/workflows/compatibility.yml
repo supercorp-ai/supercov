@@ -818,7 +818,7 @@ jobs:
     # The Mac that has the newest Xcode is one of its own, and swift.org has
     # the older two for no Ubuntu after 24.04.
     runs-on: ${{ (matrix.os == 'macos-latest' && matrix.swift == '6.4.4') && 'xcode-27' || (matrix.os == 'ubuntu-latest' && matrix.swift != '6.4.4') && 'ubuntu-24.04' || matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -851,8 +851,9 @@ jobs:
       - uses: ./.github/actions/swift-toolchain
         with:
           version: ${{ matrix.swift }}
+      # A Mac here has three slow processors, and builds Xcode projects too.
       - run: npm run test:swift
-        timeout-minutes: 18
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 18 }}
         env:
           SUPERCOV_REQUIRE_SWIFT: "1"
       # A failure here ends this commit's other runs too: no waiting on them.
