@@ -204,7 +204,9 @@ pub(crate) fn test_result_entries(
     results: &[crate::coverage_report::RawTestResult],
 ) -> impl Iterator<Item = EvidenceArchiveEntry> {
     let ids = result_ids::repeated(manifest, results);
-    let packer = ids.as_deref().map(result_ids::Packer::new);
+    let packer = ids
+        .as_deref()
+        .map(|ids| result_ids::Packer::new(ids, results));
     ids.map(|ids| EvidenceArchiveEntry {
         path: result_ids::RESULT_IDS_ENTRY.into(),
         contents: serde_json::to_vec(&ids).expect("plain data serializes"),
@@ -212,7 +214,7 @@ pub(crate) fn test_result_entries(
     .into_iter()
     .chain(
         crate::threads::parallel_map(results, |result| match &packer {
-            Some(packer) => packer.pack(result),
+            Some(packer) => packer.pack_result(result),
             None => serde_json::to_vec(result).expect("plain data serializes"),
         })
         .into_iter()

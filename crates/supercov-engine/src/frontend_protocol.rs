@@ -479,7 +479,7 @@ mod tests {
                 }],
                 runtime: vec![RuntimeSnapshot {
                     decisions: vec![],
-                    hits: vec!["point".into()],
+                    hits: vec!["point".into()].into(),
                     events: vec![RuntimeEvent {
                         event_type: "hit".into(),
                         id: "point".into(),
@@ -775,7 +775,7 @@ mod tests {
                 "InvalidUnstartedResult",
                 Box::new(move |_, r| {
                     let mut runtime = r.raw_results[0].runtime.clone();
-                    runtime[0].hits.clear();
+                    runtime[0].hits = Default::default();
                     unstarted(&mut r.raw_results[0]);
                     r.raw_results[0].runtime = runtime;
                 }),

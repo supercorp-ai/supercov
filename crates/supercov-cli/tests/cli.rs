@@ -5472,6 +5472,22 @@ fn the_harness_commands_refuse_input_they_cannot_read() {
             "{request}"
         );
     }
+    // Minimizing reads the run's evidence itself.
+    std::fs::write(&input, query(&run, "minimize", None)).unwrap();
+    let unread = project.supercov_with(
+        &["__query-stored-run"],
+        &[
+            ("SUPERCOV_INTERNAL_INPUT_FILE", input_path),
+            (
+                "SUPERCOV_TEST_FAULT",
+                "fs.read_from#evidence-archive.read.read-from",
+            ),
+        ],
+    );
+    assert!(
+        unread.exits(2).contains("invalid coverage archive"),
+        "a run's evidence that cannot be read"
+    );
     // Each of the two indexes a stored diff opens, refused: the older run's,
     // then the newer's. Before each, the inventory opens one and reads past
     // it, so they are the second and fourth opens.

@@ -156,6 +156,8 @@ Where the time goes:
 | The same through a method (projects that start a Ractor), finding the block and the slot of a number there | csv 0.83 → 0.93 s: test-unit loads power_assert, which redefines `>>`, `&` and `[]`, so each of the four operators cost a call | One Hash read instead: 10% fewer instructions than before |
 | A file's numbers start at a multiple of 16,384, by its length in steps of 1 KB | One edit had moved the numbers of every file after it, so 44 of i18n's 46 kept files were compiled again | Kept |
 | The recorder itself loaded as Ruby compiled it | 2.5 ms of a process | Not done |
+| What the suite records read and understood while it runs, on a thread of its own, whichever of the command's processes runs the tests | i18n's step after the tests 47 → 31 ms on a Mac; together with the hits below, 941 → 911 ms for the whole run on Linux, faster in 14 of 15 paired rounds; answers identical | Kept |
+| A phase named once, by what was observed of it; the manifest indexed only for a run with a limitation; ids' digits written without the formatter | The same step 31 → 27 ms | Kept |
 
 ### Python
 
@@ -185,6 +187,7 @@ On small suites (jinja, cobra, rack) this fixed cost is what keeps Go, Python an
 | Merge reads shard archives in parallel, once each (#358) | 16-shard merge 7.8 → 5.2 s | Kept |
 | Build the merged run's index during the merge | −6 s, but peak memory 8.3 → 11.5 GB | Dropped |
 | Decision slots by position instead of id strings | Excalidraw index build −4%; evidence step jinja 2.06–2.11 → 1.97–1.99 s, rack 0.72 → 0.70 s, cobra unchanged; answers identical (jinja within its own run-to-run noise) | Kept |
+| A run's hits kept as places in one shared list until they are written, not as a copy of each id | i18n: Supercov's own instructions −15%, peak memory 166 → 122 MB, the step after the tests 52 → 47 ms; urfave/cli −7 ms, cobra and semver level; answers identical. An id that holds a quote or a backslash is still written by name: its place would put it into the evidence unescaped | Kept |
 | Unfiltered diff through a reader of its own that also skips decisions' vectors and tests | diff 10.0 → 0.32 s | Dropped: a second set of readers to keep exact and covered; the shared readers give 2.1 s |
 | Merged run's index built after the archive is written, entries dropped as parsed | merge + first query 35.8 → 25.6 s, peak 8.2 → 11.0 GB | Dropped: memory |
 | Merge writes its parts side by side on threads | part of the 7.8 → 5.2 s | Dropped: a part that cannot be kept must fail the merge, and test faults are per thread; parts are written one after another |

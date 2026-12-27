@@ -793,7 +793,7 @@ pub fn import_python_coverage_json(
         .iter()
         .flat_map(|raw| raw.runtime.iter())
         .flat_map(|snapshot| snapshot.hits.iter())
-        .cloned()
+        .map(str::to_owned)
         .collect::<BTreeSet<_>>();
     // A valid export measured a file at least.
     export

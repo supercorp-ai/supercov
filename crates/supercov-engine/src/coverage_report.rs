@@ -18,6 +18,7 @@ use crate::coverage_analysis::{
     McdcVector, PointCoverage, PointKind, analyze_core, find_witnesses_for_conditions,
 };
 use crate::evidence_archive::EvidenceArchiveEntry;
+use crate::hits::Hits;
 use crate::interned::{FastMap, Id, IdList, Interner};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -226,7 +227,7 @@ pub struct RuntimeSnapshot {
     #[serde(default)]
     pub decisions: Vec<DecisionSnapshot>,
     #[serde(default)]
-    pub hits: Vec<String>,
+    pub hits: Hits,
     #[serde(default)]
     pub events: Vec<RuntimeEvent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -566,7 +567,7 @@ impl TryFrom<RuntimeSnapshotWire> for RuntimeSnapshot {
         wire.each_packed_event(|event| events.push(event.into()))?;
         Ok(RuntimeSnapshot {
             decisions: wire.decisions,
-            hits: wire.hits,
+            hits: wire.hits.into(),
             events,
             logicals: wire.logicals,
             comparisons: wire.comparisons,
@@ -1619,7 +1620,7 @@ impl ProbeLog {
             let vector = match kept {
                 Kept::Hit => {
                     if first {
-                        snapshot.hits.push(id.to_owned());
+                        snapshot.hits.edit(|names| names.push(id.to_owned()));
                     }
                     None
                 }
@@ -3702,15 +3703,18 @@ fn ascending(values: &mut Vec<u32>, bound: usize) {
         return;
     }
     let mut marked = vec![0_u64; bound.div_ceil(64)];
-    for value in values.drain(..) {
-        marked[value as usize / 64] |= 1 << (value % 64);
-    }
-    for (index, mut word) in marked.into_iter().enumerate() {
-        while word != 0 {
-            values.push(index as u32 * 64 + word.trailing_zeros());
-            word &= word - 1;
-        }
-    }
+    values
+        .drain(..)
+        .for_each(|value| marked[value as usize / 64] |= 1 << (value % 64));
+    marked
+        .into_iter()
+        .enumerate()
+        .for_each(|(index, mut word)| {
+            while word != 0 {
+                values.push(index as u32 * 64 + word.trailing_zeros());
+                word &= word - 1;
+            }
+        });
 }
 
 impl HitIds {
@@ -4259,7 +4263,7 @@ fn build_view<'r>(
                 }
             }
             let test_hits = &mut test.hits;
-            for hit in &snapshot.hits {
+            for hit in snapshot.hits.iter() {
                 let hit = hit_ids.number(hit, ids);
                 tests_by_hit.add_number(hit, test_number);
                 test_hits.push(hit);
@@ -4362,7 +4366,7 @@ fn build_view<'r>(
                 }
                 phase.explicit_events += observed;
                 let number = phases_by_hit.number(phase_id, ids);
-                for hit in &snapshot.hits {
+                for hit in snapshot.hits.iter() {
                     let hit = hit_ids.number(hit, ids);
                     phase.hits.push(hit);
                     phases_by_hit.add_number(hit, number);
@@ -6731,15 +6735,15 @@ impl<'a> ProbePlaces<'a> {
         for snapshot in raw.runtime.iter_mut().chain(raw.browser.iter_mut()) {
             // A dropped probe's hit comes right after its leader's, where
             // the probe ran.
-            let hits = std::mem::take(&mut snapshot.hits);
-            snapshot.hits.reserve(hits.len());
-            for mut id in hits {
-                let followers = places.resolve_point(&mut id);
-                snapshot.hits.push(id);
-                snapshot
-                    .hits
-                    .extend(followers.iter().map(|follower| (*follower).to_owned()));
-            }
+            snapshot.hits.edit(|kept| {
+                let hits = std::mem::take(kept);
+                kept.reserve(hits.len());
+                for mut id in hits {
+                    let followers = places.resolve_point(&mut id);
+                    kept.push(id);
+                    kept.extend(followers.iter().map(|follower| (*follower).to_owned()));
+                }
+            });
             for decision in &mut snapshot.decisions {
                 places.decision(&mut decision.id);
             }
@@ -7899,7 +7903,7 @@ mod tests {
             phases: vec![],
             runtime: vec![RuntimeSnapshot {
                 decisions: vec![],
-                hits: hits.iter().map(|hit| (*hit).into()).collect(),
+                hits: hits.iter().map(|hit| String::from(*hit)).collect(),
                 events: vec![],
                 logicals: vec![],
                 ..Default::default()
@@ -9183,7 +9187,7 @@ mod tests {
                 id: decision.id.clone(),
                 vectors: vec![both.clone()],
             }],
-            hits: vec!["hit".into()],
+            hits: vec!["hit".into()].into(),
             events: vec![],
             logicals: vec![],
             comparisons: Vec::new(),
@@ -9191,7 +9195,7 @@ mod tests {
         });
         attempt.runtime.push(RuntimeSnapshot {
             decisions: vec![],
-            hits: vec!["hit".into()],
+            hits: vec!["hit".into()].into(),
             events: vec![],
             logicals: vec![],
             comparisons: Vec::new(),

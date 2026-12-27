@@ -26,6 +26,8 @@ use crate::coverage_report::{
     DecisionSnapshot, ExecutionScope, ExitCodeInput, PersistedCoverageModel, RawTestResult,
     RuntimeSnapshot, TestProvenance,
 };
+use crate::hits::Hits;
+use std::sync::Arc;
 
 /// The one phase an owned frontend can speak for is the test body itself, but
 /// a phase identifies itself across the whole run: two tests naming their
@@ -605,23 +607,20 @@ fn stable_id(prefix: &str, values: &[&str]) -> String {
 /// The obligation each probe answers for, by id.
 struct Obligations {
     /// Every obligation, sorted.
-    ids: Vec<String>,
+    ids: Arc<[String]>,
     /// Each probe's obligation, by its place among them. A test names what
     /// it reached in order: sorting places is quicker than sorting names.
-    of_probe: BTreeMap<u32, usize>,
+    of_probe: BTreeMap<u32, u32>,
 }
 
 impl Obligations {
-    fn reached<'p>(&self, probes: impl Iterator<Item = &'p u32>) -> Vec<String> {
+    fn reached<'p>(&self, probes: impl Iterator<Item = &'p u32>) -> Hits {
         let mut places = probes
             .filter_map(|probe| self.of_probe.get(probe).copied())
             .collect::<Vec<_>>();
         places.sort_unstable();
         places.dedup();
-        places
-            .iter()
-            .map(|place| self.ids[*place].clone())
-            .collect()
+        Hits::at(&self.ids, places)
     }
 }
 
@@ -649,10 +648,13 @@ fn obligations(probes: &BTreeMap<u64, GoProbe>) -> Obligations {
             if ids.last() != Some(obligation) {
                 ids.push(obligation.clone());
             }
-            (probe, ids.len() - 1)
+            (probe, ids.len() as u32 - 1)
         })
         .collect();
-    Obligations { ids, of_probe }
+    Obligations {
+        ids: ids.into(),
+        of_probe,
+    }
 }
 
 /// Each value probe's site, by probe id, and whether it is an operation's.
