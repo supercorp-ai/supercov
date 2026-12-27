@@ -1646,6 +1646,30 @@ fn gradle_builds(workspace: &Path, modules: &[JvmModule]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Beside Gradle's saved configuration in a copy: the copy that saved it.
+const CONFIGURATION_OWNER: &str = ".gradle/supercov-configuration";
+
+/// Leaves a Gradle build of the copy the configuration it saved itself, and
+/// none another directory did. Gradle's configuration cache holds every path
+/// in full and is taken up again wherever it is found, so with the project's
+/// own the copy's build ran the tests in the project, where nothing is
+/// measured, and took every file for up to date.
+fn keep_own_configuration(workspace: &Path, build: &str) -> Result<(), String> {
+    let directory = workspace.join(build);
+    let owner = directory.join(CONFIGURATION_OWNER);
+    let this = workspace.to_string_lossy();
+    if fs::read_to_string(&owner).is_ok_and(|owner| owner == this) {
+        return Ok(());
+    }
+    let saved = directory.join(".gradle/configuration-cache");
+    if saved.exists() {
+        // fault-site: jvm-run.keep-own-configuration.remove
+        fs::remove_dir_all(&saved).map_err(|error| format!("{}: {error}", saved.display()))?;
+    }
+    // fault-site: jvm-run.keep-own-configuration.write
+    write(&owner, &this)
+}
+
 /// The root script of one of a project's Gradle builds, as the copy has it.
 struct GradleScript {
     /// Where it is, relative to the copy.
@@ -2204,6 +2228,7 @@ fn instrument_workspace(
                 .collect::<Vec<_>>();
             gradle_builds(workspace, &modules).iter().try_for_each(
                 |build| -> Result<(), String> {
+                    keep_own_configuration(workspace, build)?;
                     let script = gradle_script(workspace, build, &tested);
                     // fault-site: jvm-run.instrument-workspace.write-3
                     write(&workspace.join(&script.name), &script.text)?;
@@ -6233,6 +6258,38 @@ mod tests {
             assert!(failed.is_err(), "{fault}");
             fs::remove_dir_all(&root).ok();
         }
+    }
+
+    /// The copy's Gradle takes up no configuration saved in the project, whose
+    /// paths would lead back to it, and keeps the one it saved itself.
+    #[test]
+    fn a_copy_keeps_only_the_configuration_it_saved() {
+        let root = temporary_root("configuration-cache");
+        write(&root.join("settings.gradle"), "include 'app'\n").unwrap();
+        write(&root.join("build.gradle"), "plugins { id 'java' }\n").unwrap();
+        java_module(&root, "app", true);
+        let entry = root.join(".gradle/configuration-cache/key/entry.bin");
+        let other = root.join(".gradle/8.12/checksums.bin");
+        write(&entry, "the project's").unwrap();
+        write(&other, "kept").unwrap();
+        let prepare =
+            || instrument_workspace(&root, &root.join("evidence"), &[], false, None, None);
+        let fault = "fs.remove_dir_all#jvm-run.keep-own-configuration.remove";
+        assert!(crate::fault::during(fault, prepare).is_err());
+        let fault = "fs.write#jvm-run.keep-own-configuration.write";
+        assert!(crate::fault::during(fault, prepare).is_err());
+        prepare().expect("instrument");
+        assert!(!entry.exists() && other.exists());
+        write(&entry, "the copy's").unwrap();
+        prepare().expect("instrument");
+        assert!(entry.exists());
+        // Carried to a copy elsewhere, it is another directory's again.
+        let elsewhere = temporary_root("configuration-elsewhere");
+        fs::remove_dir_all(&elsewhere).ok();
+        fs::rename(&root, &elsewhere).unwrap();
+        keep_own_configuration(&elsewhere, ".").unwrap();
+        assert!(!elsewhere.join(".gradle/configuration-cache").exists());
+        fs::remove_dir_all(&elsewhere).ok();
     }
 
     /// An Ant build's copy: the runtime goes into the source root holding
