@@ -22,8 +22,7 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::{
-    orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind},
-    process_supervision::CommandSpec,
+    process_supervision::SupervisionOptions,
     python_mutants::{Enumeration, enumerate},
     strong_driver::StrongPass,
 };
@@ -179,16 +178,13 @@ pub fn run_strong_python(
         .to_path_buf();
     let runtime = work.join("python-runtime");
     crate::python_run::write_runtime(&runtime)?;
-    let mut files = pass
-        .strong
-        .switched_files()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|file| {
-            crate::mutant_list::language_of_path(file) == Some(crate::python_mutants::PYTHON)
-        })
-        .collect::<Vec<_>>();
+    let mut files = pass.strong.mutated_files().unwrap_or_default();
+    files.retain(|file| {
+        crate::mutant_list::language_of_path(file) == Some(crate::python_mutants::PYTHON)
+    });
+    let mutants = files.len();
     files.sort();
+    files.dedup();
     let listed = pass.strong.switched_files_path();
     std::fs::write(
         &listed,
@@ -206,33 +202,27 @@ pub fn run_strong_python(
         "[supercov] strong pass: switches in {} Python source file(s)",
         files.len()
     );
-    let plan = ExecutionPlan {
-        preparation: Vec::new(),
-        test: ExecutionPhase {
-            name: "strong".into(),
-            kind: PhaseKind::Test,
-            command: CommandSpec {
-                program: pass.command[0].clone().into(),
-                arguments: pass.command[1..].iter().map(OsString::from).collect(),
-                cwd: pass.root.clone(),
-                environment: Some(environment(
-                    &runtime,
-                    pass,
-                    &schemata_path,
-                    std::env::vars_os(),
-                )),
-                // What the tests print is held beside the results, and
-                // shown with Supercov's diagnostics where the command fails:
-                // the pass's output is Supercov's.
-                captured_output: Some(work.join("python.log")),
-                keep_failed_output: false,
-                console: None,
-            },
-        },
+    // fault-site: python-strong.root
+    let root = crate::workspace::canonicalize_simplified(&pass.root)
+        .map_err(|error| format!("{}: {error}", pass.root.display()))?;
+    let command = crate::strong_copies::Command {
+        pass,
+        root: &root,
+        environment: environment(&runtime, pass, &schemata_path, std::env::vars_os()),
+        // What the tests print is held beside the results, and shown with
+        // Supercov's diagnostics where the command fails: the pass's output
+        // is Supercov's.
+        log: Some(work.join("python.log")),
+        mutants,
+        workers: crate::strong_copies::workers(&["SUPERCOV_STRONG_WORKERS"], |name| {
+            std::env::var(name).ok()
+        }),
+        linked: &[],
+        options: SupervisionOptions::from_environment().map_err(|error| error.to_string())?,
     };
-    let execution =
-        crate::python_run::run_supervised(&plan, diagnostics, "this pass saved no verdicts")?;
-    Ok(execution.exit_code)
+    let uninterrupted = |ran| crate::python_run::uninterrupted(ran, "this pass saved no verdicts");
+    let ran = command.run(diagnostics).and_then(uninterrupted);
+    ran.map(|ran| ran.exit_code)
 }
 
 #[cfg(test)]
@@ -335,6 +325,12 @@ mod tests {
         assert_eq!(run_strong_python(&pass, &mut said), Ok(4));
         assert!(String::from_utf8_lossy(&said).contains("printed"));
         assert!(!work.join("python.log").exists());
+        // A project that is not found ends the pass, and a supervisor that cannot
+        // listen for a stop.
+        for fault in ["fs.canonicalize#python-strong.root", "signal-install"] {
+            let refused = crate::fault::during(fault, || run_strong_python(&pass, &mut Vec::new()));
+            assert!(refused.is_err(), "{fault}");
+        }
         // Each file the pass writes that cannot be written ends it.
         for blocked in ["schemata.json", "strong-files.json"] {
             std::fs::remove_file(work.join(blocked)).unwrap();
