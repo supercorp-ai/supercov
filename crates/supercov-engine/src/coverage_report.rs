@@ -1404,8 +1404,8 @@ impl LogText<'_> {
     /// The next number, in base 32, its lowest digit first. No process has one
     /// of more than ten digits.
     fn number(&mut self) -> Option<usize> {
-        let mut number = 0;
-        for shift in (0..50).step_by(5) {
+        let (mut number, mut shift) = (0, 0);
+        while shift < 50 {
             let byte = *self.text.get(self.at)?;
             self.at += 1;
             match byte {
@@ -1413,6 +1413,7 @@ impl LogText<'_> {
                 b'#'..=b'B' => return Some(number | usize::from(byte - b'#') << shift),
                 _ => return None,
             }
+            shift += 5;
         }
         None
     }
@@ -11006,6 +11007,7 @@ mod tests {
             ("ids", json!("]]]]]]]]]]#"), ids),
             // Before the first point, and further than any goes.
             ("ids", json!("'"), ids),
+            ("ids", json!("4"), ids),
             ("ids", json!("y||||||||B"), ids),
             ("ids", json!("u||||||||Bu||||||||Bu||||||||B"), ids),
             ("ids", json!("%"), ids),
