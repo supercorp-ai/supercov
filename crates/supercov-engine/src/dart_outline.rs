@@ -165,7 +165,7 @@ pub(crate) struct DartLoads {
     pub uris: Vec<String>,
     /// Dart files its strings name.
     pub named: Vec<String>,
-    /// Whether it starts isolates from libraries.
+    /// Whether it starts isolates or programs that no string names.
     pub starts: bool,
 }
 
@@ -173,6 +173,7 @@ pub(crate) struct DartLoads {
 pub(crate) fn loads(source: &str) -> Option<DartLoads> {
     let tree = parse(source).ok()?;
     let mut loads = DartLoads::default();
+    let mut programs = false;
     let mut nodes = vec![(tree.root_node(), false)];
     while let Some((node, directive)) = nodes.pop() {
         let text = &source[node.byte_range()];
@@ -187,6 +188,7 @@ pub(crate) fn loads(source: &str) -> Option<DartLoads> {
                 continue;
             }
             "identifier" => {
+                programs |= text == "Process";
                 loads.starts |= matches!(text, "spawnUri" | "spawnHybridUri" | "spawnHybridCode");
             }
             _ => {}
@@ -201,6 +203,7 @@ pub(crate) fn loads(source: &str) -> Option<DartLoads> {
                 .map(|part| (part, directive)),
         );
     }
+    loads.starts |= programs && loads.named.is_empty();
     Some(loads)
 }
 

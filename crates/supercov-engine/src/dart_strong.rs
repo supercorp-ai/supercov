@@ -85,6 +85,40 @@ pub(crate) struct PlanCandidate {
     pub test: usize,
 }
 
+/// Takes the test files that do not load a mutant's file away from a mutant
+/// that has them all. That is one where no probe can stand, as in a constant:
+/// the run cannot tell who used it.
+fn narrow(plan: &mut Plan, root: &Path) {
+    let Plan { tests, mutants } = plan;
+    let runnable = tests.iter().filter(|test| test.runnable);
+    let all = runnable.filter_map(|test| test.file.as_deref());
+    let all = all.collect::<BTreeSet<_>>();
+    let imports = crate::test_loads::Imports::new(root);
+    let mut loads = BTreeMap::new();
+    for mutant in mutants.iter_mut().filter(|mutant| mutant.decided.is_none()) {
+        let of = |candidate: &PlanCandidate| tests.get(candidate.test)?.file.as_deref();
+        let candidates = mutant.candidates.iter().filter_map(of);
+        let whole = mutant.whole_files.iter().map(String::as_str);
+        if !all.is_subset(&candidates.chain(whole).collect()) {
+            continue;
+        }
+        let loading = all.iter().copied().filter(|file| {
+            let loads = loads.entry(*file).or_insert_with(|| imports.loads([*file]));
+            loads.open.is_some() || loads.files.contains(&mutant.file)
+        });
+        let loading = loading.collect::<BTreeSet<_>>();
+        if !loading.is_empty() {
+            let kept = |candidate: &PlanCandidate| {
+                of(candidate).is_some_and(|file| loading.contains(file))
+            };
+            mutant.candidates.retain(kept);
+            mutant
+                .whole_files
+                .retain(|file| loading.contains(file.as_str()));
+        }
+    }
+}
+
 /// An I/O failure, as the pass says it.
 fn failed(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
     move |error| format!("{}: {error}", path.display())
@@ -819,7 +853,8 @@ pub fn run_strong_dart(pass: &StrongPass, diagnostics: &mut dyn Write) -> Result
     let plan = &pass.strong.plan;
     // fault-site: dart-strong.plan
     let plan = fs::read(plan).map_err(failed(plan))?;
-    let plan = serde_json::from_slice::<Plan>(&plan).map_err(|error| error.to_string())?;
+    let mut plan = serde_json::from_slice::<Plan>(&plan).map_err(|error| error.to_string())?;
+    narrow(&mut plan, &root);
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     let results = &pass.strong.results;
@@ -1004,6 +1039,45 @@ pub fn run_strong_dart(pass: &StrongPass, diagnostics: &mut dyn Write) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mutant_no_probe_stands_at_is_for_the_tests_that_load_its_file() {
+        let root =
+            std::env::temp_dir().join(format!("supercov-dart-narrow-{}", std::process::id()));
+        for (file, text) in [
+            ("pubspec.yaml", "name: a\n"),
+            ("lib/a.dart", "const a = 1;\n"),
+            ("lib/b.dart", "const b = 1;\n"),
+            ("test/a_test.dart", "import 'package:a/a.dart';\n"),
+            ("test/b_test.dart", "import 'package:a/b.dart';\n"),
+            (
+                "test/open_test.dart",
+                "main() => Process.run('dart', ['run', 'a']);\n",
+            ),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let test = |name: &str| json!({ "id": name, "name": name, "runnable": true, "file": format!("test/{name}_test.dart") });
+        let all = json!([{ "test": 0 }, { "test": 1 }, { "test": 2 }]);
+        let mutant = |id: &str, file: &str, candidates: &Value| json!({ "id": id, "file": file, "index": 0, "candidates": candidates });
+        let mut plan = serde_json::from_value::<Plan>(json!({
+            "tests": [test("a"), test("b"), test("open")],
+            "mutants": [
+                mutant("a constant", "lib/a.dart", &all),
+                mutant("measured", "lib/a.dart", &json!([{ "test": 1 }])),
+            ],
+        }))
+        .unwrap();
+        narrow(&mut plan, &root);
+        std::fs::remove_dir_all(root).unwrap();
+        let kept = plan.mutants.iter().map(|mutant| {
+            let tests = mutant.candidates.iter().map(|candidate| candidate.test);
+            tests.collect::<Vec<_>>()
+        });
+        assert_eq!(kept.collect::<Vec<_>>(), [vec![0, 2], vec![1]]);
+    }
 
     /// The mutants of one file, each where it is.
     fn mutated(source: &str) -> Mutated {

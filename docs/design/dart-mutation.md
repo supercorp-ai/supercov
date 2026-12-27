@@ -21,7 +21,7 @@ npx supercov mutants -- flutter test
 | The processes that run tests, and the jobs that wait for them | `dart_runners.rs` |
 | Which tests run, and what they say | `dart_judge.rs` |
 | The switch every mutant asks | `runtime/dart/mutants.dart` |
-| What runs a test file's tests with one mutant on | `runtime/dart/runner.dart`, `engines.dart` |
+| What runs a test file's tests with one mutant on | `runtime/dart/runner.dart`, `engines.dart`, `hybrid.dart` |
 
 ## One program
 
@@ -70,6 +70,8 @@ each mutant:
 
 1. The tests that reached it run, those of the quickest file first, all of a
    file where they are most of it. The first failure ends the job.
+   A mutant in a constant, where no probe can stand, is for every test file
+   that imports its file, directly or not.
 2. Where none fails, the rest of those files run. A test that does not reach
    the change can still see what it left behind, as a value made on first use.
 3. A catch counts only if the same tests pass without the mutant.

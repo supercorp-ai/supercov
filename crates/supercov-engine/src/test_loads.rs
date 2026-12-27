@@ -467,8 +467,8 @@ impl Imports {
     /// that a condition may choose, and every Dart file a string of it names,
     /// which may be started as a program. A test loads the
     /// `flutter_test_config.dart` above it too. Another package's code is not
-    /// the project's; an isolate started from a library leaves the answer
-    /// open, as what is loaded there may be any.
+    /// the project's; an isolate or a program started without such a
+    /// name leaves the answer open.
     fn dart_loads(&self, file: &str, loads: &mut Loads, queue: &mut VecDeque<String>) {
         let exists = |path: Option<String>| path.filter(|path| self.root.join(path).is_file());
         let above = crate::dart_project::upwards(file)
@@ -520,7 +520,7 @@ impl Imports {
         if read.starts {
             loads
                 .open
-                .get_or_insert_with(|| format!("{file} starts an isolate from a library"));
+                .get_or_insert_with(|| format!("{file} starts code that no string of it names"));
         }
     }
 
@@ -1743,7 +1743,7 @@ fn reads() { let _ = "data.json"; }
             ]
         );
         for (file, why) in [
-            ("isolate", "starts an isolate from a library"),
+            ("isolate", "starts code that no string of it names"),
             ("broken", "could not be read"),
             ("gone", "imports 'gone.g.dart', which Supercov cannot find"),
         ] {
