@@ -207,9 +207,8 @@ impl Yard {
             let (_, levels) = &self.known[&directory];
             let inner = levels.iter().skip(1);
             let inner = inner.map(|level| level.private.file_name()).chain([None]);
-            for (level, inner) in levels.iter().zip(inner) {
-                self.put_back(level, inner.map(OsString::from));
-            }
+            let levels = levels.iter().zip(inner);
+            levels.for_each(|(level, inner)| self.put_back(level, inner.map(OsString::from)));
         }
     }
 
@@ -241,17 +240,15 @@ impl Yard {
 
     /// Whether this is what [`Self::place`] put there for a link.
     fn is_a_link(&self, entry: &std::fs::DirEntry) -> bool {
-        // fault-site: cpp-yard.is-a-link
-        let Some(about) = about(&entry.path()) else {
-            return false;
-        };
-        // Nothing tells a file from another name of it, but one that a run put
-        // there is new.
-        #[cfg(windows)]
-        if about.is_file() && !changed(&about, self.began) {
-            return true;
-        }
-        about.is_symlink()
+        about(&entry.path()).is_some_and(|about| {
+            // Nothing tells a file from another name of it, but one that a run
+            // put there is new.
+            #[cfg(windows)]
+            if about.is_file() && !changed(&about, self.began) {
+                return true;
+            }
+            about.is_symlink()
+        })
     }
 
     /// A link to the original, or a real copy with its times.
@@ -267,12 +264,9 @@ impl Yard {
             }
             Some(about) if about.is_file() && about.len() < LARGE => {
                 // fault-site: cpp-yard.place.copy
-                if fs::copy(original, private).is_ok()
-                    && let Ok(file) = std::fs::File::options().append(true).open(private)
-                    && let Ok(time) = about.modified()
-                {
-                    let _ = file.set_modified(time);
-                }
+                let _ = fs::copy(original, private)
+                    .and_then(|_| std::fs::File::options().append(true).open(private))
+                    .and_then(|file| about.modified().and_then(|time| file.set_modified(time)));
             }
             _ => link(original, private),
         }
@@ -355,7 +349,7 @@ mod tests {
             .write(true)
             .open(tests.join("large"));
         large.unwrap().set_len(LARGE).unwrap();
-        for made in ["made/deep", "empty"] {
+        for made in ["made/deep", "empty", "bare"] {
             std::fs::create_dir_all(tests.join(made)).unwrap();
         }
         for (file, text) in [
@@ -422,6 +416,12 @@ mod tests {
         yard.restore();
         assert_eq!(read("one").as_deref(), Some("one"));
         yard.reset(&tests.join("none"), &private.join("one"));
+        yard.reset(&tests.join("bare"), &private.join("bare"));
+        // What is neither a file nor a directory has no copy.
+        let (odd, kept) = (root.join("odd"), private.join("kept"));
+        link(&tests.join("one"), &odd);
+        yard.place(&odd, &kept, true);
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "one");
         yard.reset(&tests.join("one"), &private.join("none"));
         std::fs::remove_dir_all(root).unwrap();
     }

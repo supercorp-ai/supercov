@@ -92,23 +92,26 @@ fn fates(
         reached[home] |= ran(number);
     }
     // What runs was compiled, and so was what is around it.
-    for region in (0..reached.len()).rev() {
+    (0..reached.len()).rev().for_each(|region| {
         if let Some(outer) = file.regions[region].outer.filter(|_| reached[region]) {
             reached[outer] = true;
         }
-    }
+    });
     let mut fates = Vec::with_capacity(file.regions.len());
-    for (region, reached) in file.regions.iter().zip(reached) {
-        let outer = region.outer.map(|outer: usize| fates[outer]);
-        fates.push(match outer {
-            _ if reached => Fate::Compiled,
-            Some(Fate::LeftOut) => Fate::LeftOut,
-            _ if region.marked && marks.contains(&region.number) => Fate::Compiled,
-            _ if region.marked && refused.contains(&region.number) => Fate::Refused,
-            _ if region.marked => Fate::LeftOut,
-            _ => Fate::Unknown,
+    file.regions
+        .iter()
+        .zip(reached)
+        .for_each(|(region, reached)| {
+            let outer = region.outer.map(|outer: usize| fates[outer]);
+            fates.push(match outer {
+                _ if reached => Fate::Compiled,
+                Some(Fate::LeftOut) => Fate::LeftOut,
+                _ if region.marked && marks.contains(&region.number) => Fate::Compiled,
+                _ if region.marked && refused.contains(&region.number) => Fate::Refused,
+                _ if region.marked => Fate::LeftOut,
+                _ => Fate::Unknown,
+            });
         });
-    }
     fates
 }
 
@@ -196,9 +199,9 @@ impl Builder<'_> {
             if unknown || dropped.contains(&decision.first) {
                 self.out.manifest.unmeasured.push(decision.meta.id.clone());
             } else {
-                for (number, vector) in (self.first + decision.first..).zip(decision.vectors) {
-                    self.out.ways.insert(number, (index, vector));
-                }
+                let ways = (self.first + decision.first..).zip(decision.vectors);
+                let ways = ways.map(|(number, vector)| (number, (index, vector)));
+                self.out.ways.extend(ways);
             }
             self.out.manifest.decisions.push(decision.meta);
         }
@@ -338,7 +341,7 @@ pub(crate) fn measure(
         // Of a file whose whole is not known nothing is, unless some ran.
         if !fates.contains(&Fate::Compiled) && !fates.contains(&Fate::Refused) {
             // A file of declarations leaves no mark.
-            let empty = file.points.is_empty() && file.branches.is_empty();
+            let empty = file.points.is_empty();
             unread.push((path, if empty { EMPTY } else { UNREAD }));
             continue;
         }
@@ -544,6 +547,15 @@ mod tests {
         assert_eq!(
             said(planned("int a;\n"), &[], false, &[], &[], None),
             "0 points 0 decisions 0 branches 0 ways 0 unmeasured;; a.c:excluded t.c:excluded"
+        );
+        // Without probes it is known to have been compiled, whatever it holds.
+        assert_eq!(
+            said(planned("int a;\n"), &[], true, &[], &[], None),
+            "0 points 0 decisions 0 branches 0 ways 0 unmeasured; compiled-without-probes wholeFile; a.c:included t.c:excluded"
+        );
+        assert_eq!(
+            of(&[], &marks, &[]),
+            "8 points 2 decisions 2 branches 0 ways 14 unmeasured; probe-refused ; a.c:included t.c:excluded"
         );
         assert_eq!(
             said(planned("#define A 1\n"), &[], false, &[], &[], None),

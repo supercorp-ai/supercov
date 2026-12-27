@@ -525,7 +525,7 @@ impl InCopy<'_> {
         let exit_code = execution.exit_code;
         if tested.is_none() {
             return Err(format!(
-                "the project does not build in Supercov's copy of it (cmake exited {exit_code}); its own output above says why, and no run was published"
+                "the project does not build in Supercov's copy of it (exit code {exit_code}); its own output above says why, and no run was published"
             ));
         }
 

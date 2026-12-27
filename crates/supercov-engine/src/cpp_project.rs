@@ -674,10 +674,10 @@ impl State {
         let begins = &written.text[..shift];
         let front = [begins, self.front(&plan.runtime).as_bytes()].concat();
         let text = [front.as_slice(), body, program(source).as_bytes()].concat();
-        for mark in &mut written.marks {
+        written.marks.iter_mut().for_each(|mark| {
             mark.start = mark.start.saturating_sub(shift);
             mark.end = mark.end.saturating_sub(shift);
-        }
+        });
         written.text = text;
         (written, front.len())
     }
@@ -1100,6 +1100,13 @@ mod tests {
                 ("tests/t.h", "int t;\n"),
             ],
         );
+        // A file no report could name is left as it is.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"\xff.c");
+            std::fs::write(root.join(name), "int b;\n").unwrap();
+        }
         let prepared = |blocked: &[(&str, bool)]| {
             let copy = project("copied", &[]);
             let state = State(copy.join("state"));
