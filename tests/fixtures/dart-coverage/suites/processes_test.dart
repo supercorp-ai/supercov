@@ -20,7 +20,7 @@ void main() {
 
   test('a server', () async {
     final server = spawnHybridUri('server/negative.dart', message: 1);
-    expect(Shapes.size(await server.stream.first as int), 'negative');
+    expect(Shapes.kind(await server.stream.first), 'number');
   });
 
   test('here', () => expect(fibonacci(5), 5));

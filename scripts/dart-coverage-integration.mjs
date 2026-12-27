@@ -75,9 +75,9 @@ const LEFT = {
 };
 // Under the tests that start a program and an isolate, which reach less.
 const PROCESSES = {
-  killed: 11,
+  killed: 12,
   left: { 'lib/greeting.dart': ['1:43 BooleanLiteral survived'], 'lib/shapes.dart': ['21:9 EqualityOperator survived', '21:13 NumberLiteral survived'] },
-  killers: { 'lib/greeting.dart:3 ReturnValue': 'a program of the project', 'lib/shapes.dart:22 ReturnValue': 'an isolate' },
+  killers: { 'lib/greeting.dart:3 ReturnValue': 'a program of the project', 'lib/shapes.dart:22 ReturnValue': 'an isolate', 'lib/shapes.dart:33 ReturnValue': 'a server' },
 };
 const FLUTTER_LEFT = { 'lib/counter.dart': ['36:22 NumberLiteral survived', '36:27 BooleanLiteral survived'] };
 
@@ -194,7 +194,8 @@ function dart() {
   measured(project, ['dart', 'test', 'suites/processes_test.dart']);
   assert.deepEqual(outcomes(project), { passed: 4, failed: 0, skipped: 0 });
   assert.deepEqual(testsOf(project, 'bin/greet.dart:4'), ['a program of the project']);
-  assert.deepEqual(testsOf(project, 'lib/shapes.dart:22'), ['a server', 'an isolate']);
+  assert.deepEqual(testsOf(project, 'lib/shapes.dart:22'), ['an isolate']);
+  assert.deepEqual(testsOf(project, 'lib/shapes.dart:33'), ['a server']);
   assert.deepEqual(testsOf(project, 'lib/greeting.dart:6'), ['here']);
   assert.equal(query(project, []).measurement.complete, true);
 
