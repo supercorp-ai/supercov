@@ -35,7 +35,10 @@ __declspec(selectany) char *__scv_w = 0;
 __declspec(selectany) char *__scv_u = 0;
 #if defined(_DEBUG) && defined(_MSC_VER)
 /* The C library for debugging asks in a window what to do about a failure. */
-extern int __cdecl _CrtSetReportMode(int, int);
+#ifdef _DLL
+__declspec(dllimport)
+#endif
+int __cdecl _CrtSetReportMode(int, int);
 #endif
 
 /* A setting, in UTF-8, or none. */
