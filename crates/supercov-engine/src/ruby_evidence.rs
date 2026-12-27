@@ -478,12 +478,100 @@ fn read_evidence_directory(
         Err(error) => return Err(RubyEvidenceError::Io(error.to_string())),
     };
     files.sort_by_key(|entry| entry.file_name());
-    // What was followed is the first process's, whose records come first only
-    // where there is no other.
-    let mut followed = followed
-        .filter(|followed| files.len() == 1 && files[0].file_name() == *followed.file.name)
-        .unwrap_or_else(|| Followed::new(plan, String::new()));
-    for entry in files {
+    if let Some(evidence) = followed.and_then(|followed| followed.finish(&files, run_id)) {
+        return Ok(evidence);
+    }
+    let mut read = Followed::new(plan, String::new());
+    for entry in &files {
+        read.file = ProcessFile::default();
+        read.finish_file(entry, run_id)?;
+    }
+    Ok(read.evidence)
+}
+
+/// What the process that runs a suite's tests had recorded when it was last
+/// looked at.
+pub struct Followed<'a> {
+    reading: Reading<'a>,
+    evidence: Evidence,
+    file: ProcessFile,
+}
+
+/// How often a running suite's evidence is looked at.
+const FOLLOWING: std::time::Duration = std::time::Duration::from_millis(20);
+/// How much of it is taken at once.
+const FOLLOWED_AT_ONCE: u64 = 256 * 1024;
+
+impl<'a> Followed<'a> {
+    fn new(plan: &'a RubyProbePlan, name: String) -> Self {
+        Self {
+            reading: Reading::new(plan),
+            evidence: Evidence::default(),
+            file: ProcessFile::new(name),
+        }
+    }
+
+    /// Reads the records of a suite in `directory` as they come, until
+    /// `ended` hangs up, so that little is left to read once it has: those of
+    /// the process that runs its tests, which others may start (`rake`) or be
+    /// started by. None where anything is not as expected: what this does not
+    /// return is read after the suite, which then says what is wrong with it.
+    pub fn follow(
+        directory: &Path,
+        run_id: &str,
+        plan: &'a RubyProbePlan,
+        ended: std::sync::mpsc::Receiver<std::convert::Infallible>,
+    ) -> Option<Self> {
+        let mut watched = BTreeSet::new();
+        let mut following = Vec::<(Self, std::fs::File)>::new();
+        let mut found = false;
+        while ended.recv_timeout(FOLLOWING) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            if !found {
+                for entry in std::fs::read_dir(directory).ok()? {
+                    let name = entry.ok()?.file_name().into_string().ok()?;
+                    if watched.insert(name.clone()) {
+                        let file = std::fs::File::open(directory.join(&name)).ok()?;
+                        following.push((Self::new(plan, name), file));
+                    }
+                }
+            }
+            for (followed, file) in &mut following {
+                followed.take(file, run_id)?;
+            }
+            let tests = |(followed, _): &(Self, _)| !followed.file.attempts.is_empty();
+            if !found && let Some(at) = following.iter().position(tests) {
+                following = vec![following.swap_remove(at)];
+                found = true;
+            }
+        }
+        following.pop().map(|(followed, _)| followed)
+    }
+
+    /// Reads the rest, and what the suite's other processes recorded: none
+    /// where one of them ran tests too, or says something is not measured.
+    /// Those are to be read in the order of their names.
+    fn finish(mut self, files: &[std::fs::DirEntry], run_id: &str) -> Option<Evidence> {
+        let (own, others) = files
+            .iter()
+            .partition::<Vec<_>, _>(|entry| entry.file_name() == *self.file.name);
+        self.finish_file(own.first()?, run_id).ok()?;
+        let limitations = self.evidence.limitations.len();
+        for other in others {
+            self.file = ProcessFile::default();
+            self.finish_file(other, run_id).ok()?;
+            if !self.file.attempts.is_empty() || self.evidence.limitations.len() != limitations {
+                return None;
+            }
+        }
+        Some(self.evidence)
+    }
+
+    /// Reads what is left of a process's file.
+    fn finish_file(
+        &mut self,
+        entry: &std::fs::DirEntry,
+        run_id: &str,
+    ) -> Result<(), RubyEvidenceError> {
         // A listed name is one component, never `.` or `..`: it cannot
         // reach outside the directory.
         let name = entry
@@ -510,70 +598,9 @@ fn read_evidence_directory(
                 MmapOptions::new().map(&file)
             })
             .map_err(|error| RubyEvidenceError::Io(error.to_string()))?;
-        if followed.file.name != name {
-            followed.file = ProcessFile::new(name);
-        }
-        let Followed {
-            reading,
-            evidence,
-            file,
-        } = &mut followed;
-        file.read_to_end(&contents, run_id, reading, evidence)?;
-    }
-    Ok(followed.evidence)
-}
-
-/// What a suite's one process had recorded when it was last looked at.
-pub struct Followed<'a> {
-    reading: Reading<'a>,
-    evidence: Evidence,
-    file: ProcessFile,
-}
-
-/// How often a running suite's evidence is looked at.
-const FOLLOWING: std::time::Duration = std::time::Duration::from_millis(20);
-/// How much of it is taken at once.
-const FOLLOWED_AT_ONCE: u64 = 256 * 1024;
-
-impl<'a> Followed<'a> {
-    fn new(plan: &'a RubyProbePlan, name: String) -> Self {
-        Self {
-            reading: Reading::new(plan),
-            evidence: Evidence::default(),
-            file: ProcessFile::new(name),
-        }
-    }
-
-    /// Reads the records of a suite in `directory` as they come, until
-    /// `ended` hangs up, so that little is left to read once it has. Only
-    /// those of a suite of one process, and none where anything is not as
-    /// expected: what this does not return is read after the suite, which
-    /// then says what is wrong with it.
-    pub fn follow(
-        directory: &Path,
-        run_id: &str,
-        plan: &'a RubyProbePlan,
-        ended: std::sync::mpsc::Receiver<std::convert::Infallible>,
-    ) -> Option<Self> {
-        let mut following = None::<(Self, std::fs::File)>;
-        while ended.recv_timeout(FOLLOWING) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            let mut names = std::fs::read_dir(directory).ok()?;
-            let Some(first) = names.next() else { continue };
-            if names.next().is_some() {
-                return None;
-            }
-            let first = first.ok()?;
-            let (followed, file) = match &mut following {
-                Some(following) => following,
-                None => {
-                    let name = first.file_name().into_string().ok()?;
-                    let file = std::fs::File::open(first.path()).ok()?;
-                    following.insert((Self::new(plan, name), file))
-                }
-            };
-            followed.take(file, run_id)?;
-        }
-        following.map(|(followed, _)| followed)
+        self.file.name = name;
+        self.file
+            .read_to_end(&contents, run_id, &mut self.reading, &mut self.evidence)
     }
 
     /// Reads the records that are whole.
@@ -3721,11 +3748,56 @@ pub(crate) mod tests {
         }
         // Another run's records, which the reading after the suite refuses.
         assert!(follow("run-2").is_none());
-        let first = follow("run-1");
-        let other = directory.join("main.8.a.mmap");
-        std::fs::write(&other, &all).unwrap();
-        assert!(follow("run-1").is_none());
-        assert_eq!(after(first).unwrap(), after(None).unwrap());
+        // Beside a process that starts the suite's, or that it starts: it is
+        // the suite's that is followed. Not where both run tests, or the
+        // other never said it ended.
+        let other = directory.join("main.1.a.mmap");
+        let started = json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["rake"]});
+        let named = json!({"t":"ids","first":0,"names":["b","c"]});
+        let hits = json!({"t":"hits","ctx":0,"n":[1, 0]});
+        let exit = json!({"t":"exit","at":9});
+        let test = json!({"t":"test","n":0,"worker":"main","test":"T#test_other","retry":0});
+        for (records, alone) in [
+            (vec![started.clone(), named, hits, exit.clone()], true),
+            (vec![started.clone()], false),
+            (vec![started, test, exit], false),
+        ] {
+            std::fs::write(&other, transport(&records)).unwrap();
+            let mut files = std::fs::read_dir(&directory)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            files.sort_by_key(|entry| entry.file_name());
+            let followed = follow("run-1").unwrap();
+            assert!(!followed.file.attempts.is_empty());
+            assert_eq!(followed.finish(&files, "run-1").is_some(), alone);
+            let read = |followed| {
+                let evidence =
+                    read_evidence_directory(&directory, "run-1", &plan, followed).unwrap();
+                let mut hits = evidence.background["main"]
+                    .hits
+                    .iter()
+                    .map(|at| {
+                        evidence
+                            .names
+                            .places
+                            .iter()
+                            .find(|(_, place)| *place == at)
+                            .unwrap()
+                            .0
+                            .clone()
+                    })
+                    .collect::<Vec<_>>();
+                hits.sort_unstable();
+                (
+                    hits,
+                    evidence.interpreters,
+                    evidence.limitations,
+                    evidence.first_sighting,
+                )
+            };
+            assert_eq!(read(follow("run-1")), read(None));
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 
