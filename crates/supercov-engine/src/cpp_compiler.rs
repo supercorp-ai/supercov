@@ -781,8 +781,10 @@ impl Compile {
         const WITH_A_FILE: [&str; 4] = ["-MF", "-MQ", "-MT", "-o"];
         let local = |path: &str| {
             let path = absolute(Path::new(path));
-            let local = path.strip_prefix(&self.place.root).ok()?;
-            Some(local.to_string_lossy().replace('\\', "/"))
+            // The copy is in the project.
+            let local = path.strip_prefix(&self.place.workspace);
+            let local = local.or_else(|_| path.strip_prefix(&self.place.root));
+            Some(local.ok()?.to_string_lossy().replace('\\', "/"))
         };
         if self.cl.is_some() {
             // It writes nothing then but the names of what it reads.
@@ -791,16 +793,9 @@ impl Compile {
             let told = self.command(arguments).launch_output();
             let told = told.map(|output| [output.stdout, output.stderr].concat());
             let told = String::from_utf8_lossy(&told.unwrap_or_default()).into_owned();
-            let source = self.asked.source().to_string_lossy().into_owned();
-            let own = local(&source).or_else(|| {
-                let path = absolute(Path::new(&source));
-                let path = path.strip_prefix(&self.place.workspace).ok()?;
-                Some(path.to_string_lossy().replace('\\', "/"))
-            });
-            return own
-                .into_iter()
-                .chain(cpp_msvc::included(&told).filter_map(local))
-                .collect();
+            let source = self.asked.source().to_string_lossy();
+            let read = std::iter::once(&*source).chain(cpp_msvc::included(&told));
+            return read.filter_map(local).collect();
         }
         let mut arguments = Vec::new();
         let mut given = self.plain_arguments().into_iter();
