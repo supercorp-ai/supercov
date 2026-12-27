@@ -75,11 +75,11 @@ export async function launcherGate(kind, gate) {
      */
     async fetches(launch) {
       const environment = tools.user();
-      const failures = ['drop', 503];
+      const failures = [502, 503];
       tools.answer(() => failures.shift());
       const first = await launch(['--version'], environment);
       assert.deepEqual([first.status, first.stdout], [0, version], first.stderr);
-      assert.match(first.stderr, /fetching supercov-cli-\S+-9\.9\.9\.tgz\r?\nsupercov: 127\.0\.0\.1 did not answer; asking again in 0\.01 s\r?\nsupercov: 127\.0\.0\.1 answered 503; asking again in 0\.02 s\r?\n$/u);
+      assert.match(first.stderr, /fetching supercov-cli-\S+-9\.9\.9\.tgz\r?\nsupercov: 127\.0\.0\.1 answered 502; asking again in 0\.01 s\r?\nsupercov: 127\.0\.0\.1 answered 503; asking again in 0\.02 s\r?\n$/u);
       assert.match(asked.at(-2), /^\/downloads\/v9\.9\.9\/supercov-cli-\S+-9\.9\.9\.tgz$/u);
       assert.equal(tools.programs(environment.HOME).length, 1, String(tools.programs(environment.HOME)));
       return { environment, first };

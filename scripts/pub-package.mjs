@@ -20,7 +20,7 @@ await launcherGate('pub', async ({ temporary, origin, answer, fetches, runs, fai
   const source = resolve(temporary, 'source');
   cpSync(resolve(repository, 'packaging/pub'), source, { recursive: true, filter: (path) => !/[\\/]\.dart_tool$/u.test(path) });
   const { version } = JSON.parse(read('package.json'));
-  for (const file of ['pubspec.yaml', 'lib/src/version.dart']) {
+  for (const file of ['pubspec.yaml', 'CHANGELOG.md', 'lib/src/version.dart']) {
     const text = read(`packaging/pub/${file}`);
     assert.equal(text.split(`"${version}"`).length, 2, `${file} names ${version} once`);
     writeFileSync(resolve(source, file), text.replace(`"${version}"`, '"9.9.9"'));

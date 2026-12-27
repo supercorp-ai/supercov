@@ -107,9 +107,9 @@ export function replaceCargoToml(text, from, to) {
   return { text: lines.join("\n"), count };
 }
 
-/** The pub.dev package, whose two files each say the version in a line. */
+/** The pub.dev package, whose three files each say the version in a line. */
 export function replaceDartPackage(text, from, to) {
-  const line = new RegExp(`^(version: |const version = )"${escaped(from)}"(;?)$`, "gm");
+  const line = new RegExp(`^(version: |const version = |This is version )"${escaped(from)}"(;|$|\\. )`, "gm");
   return { text: text.replace(line, `$1"${to}"$2`), count: text.match(line)?.length ?? 0 };
 }
 
@@ -122,6 +122,7 @@ const FILES = [
   { name: "plugins/supercov/plugin.json", expected: 1, replace: replacePackageJson },
   { name: "plugins/supercov/.codex-plugin/plugin.json", expected: 1, replace: replacePackageJson },
   { name: "packaging/pub/pubspec.yaml", expected: 1, replace: replaceDartPackage },
+  { name: "packaging/pub/CHANGELOG.md", expected: 1, replace: replaceDartPackage },
   { name: "packaging/pub/lib/src/version.dart", expected: 1, replace: replaceDartPackage },
 ];
 
