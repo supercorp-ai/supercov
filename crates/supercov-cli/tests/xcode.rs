@@ -60,6 +60,29 @@ fn all(ran: &common::Ran) -> String {
     format!("{}{}", ran.stdout(), ran.stderr())
 }
 
+/// Each mutant of the app by the tests in it: the one of what the app shows is
+/// in code that no test runs, and the app runs as it starts.
+fn mutants_fare(project: &Project, destination: &str) {
+    let words = [&["mutants"], &tested(destination, &[])[..]].concat();
+    let said = project.supercov(&words);
+    said.succeeds();
+    contains_all(
+        &said.stdout(),
+        &[
+            "killed        2",
+            "survived      2",
+            "error         0",
+            "Shop/Price.swift:10  ConditionalBoundaryReplacement  > → >=",
+            "Shop/ShopApp.swift:7  SwapBooleanLiteral  false → true",
+        ],
+    );
+    // The app is started for many of them, and not Xcode for each.
+    let told = all(&said);
+    assert!(!told.contains("could be run"), "{told}");
+    let killed = ["runs", "latest", "mutants", "--status", "killed"];
+    contains_all(&project.supercov(&killed).succeeds(), &["Labels/few()"]);
+}
+
 /// Both test libraries, each test with its own coverage; what the second run
 /// builds; and that a change of anything is built.
 #[test]
@@ -100,9 +123,7 @@ fn an_xcode_app_is_measured_by_its_own_command() {
         .succeeds();
     contains_all(&slow, &["1"]);
 
-    let mutants = project.supercov(&["mutants"]);
-    mutants.exits(1);
-    contains_all(&all(&mutants), &["no Xcode projects yet"]);
+    mutants_fare(&project, MAC);
 
     let again = project.supercov(&tested(MAC, &[]));
     again.succeeds();
@@ -230,4 +251,5 @@ fn an_xcode_app_is_measured_in_a_simulator() {
         .supercov(&["runs", "latest", "line", "Shop/Price.swift:6"])
         .succeeds();
     contains_all(&mark, &["Labels/few()"]);
+    mutants_fare(&project, &format!("platform=iOS Simulator,id={phone}"));
 }

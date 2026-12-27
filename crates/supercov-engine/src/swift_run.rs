@@ -330,11 +330,7 @@ pub fn run_direct_swift(
         let archive_path = work_directory.join("evidence.raw.gz");
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
         let mut entries = published.archive_entries();
-        let mutants = Some(crate::swift_mutants::listed(&packages, &measured)?);
-        // Those of an Xcode project cannot be judged yet.
-        #[cfg(target_os = "macos")]
-        let mutants = mutants.filter(|_| packages.iter().any(|(_, package)| !package.is_project));
-        entries.extend(mutants);
+        entries.push(crate::swift_mutants::listed(&packages, &measured)?);
         let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
         let metadata = RunMetadata {
             id: request.run_id.clone(),

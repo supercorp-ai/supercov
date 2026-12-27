@@ -206,6 +206,8 @@ mod xcode_build;
 #[cfg(target_os = "macos")]
 mod xcode_command;
 #[cfg(target_os = "macos")]
+mod xcode_judge;
+#[cfg(target_os = "macos")]
 mod xcode_plan;
 #[cfg(target_os = "macos")]
 mod xcode_results;
