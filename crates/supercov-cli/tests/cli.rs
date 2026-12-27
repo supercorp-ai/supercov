@@ -27434,7 +27434,8 @@ fn a_title_that_is_no_whole_text_loses_no_run() {
 /// put one that throws in its place: zod's delete `Date`, `Set` and `Map` in
 /// turn, one of XState's has `Date.now` throw. Every global and every method of
 /// a built-in is taken here, for a call and for one that goes on after an
-/// `await`: the code does as it does without Supercov, and is measured.
+/// `await`: the code does as it does without Supercov, and is measured. And one
+/// that lists what `process` holds finds nothing of Supercov's.
 #[test]
 fn a_javascript_test_s_stand_ins_are_not_what_supercov_calls() {
     let project = Project::empty("no-builtins");
@@ -27487,6 +27488,8 @@ function take([, owner, key]) {
 test('nothing taken', async () => {
   assert.equal(price(2, 2, true), 4);
   assert.equal(await later(3, 1), 3);
+  const listed = ownKeys(process).filter((name) => described(process, name).enumerable);
+  assert.deepEqual(listed.map(String).filter((name) => /supercov/i.test(name)), []);
 });
 for (const one of taken) {
   test(`a call without <${one[0]}>`, () => {

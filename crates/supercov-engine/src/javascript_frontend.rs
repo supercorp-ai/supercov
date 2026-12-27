@@ -606,11 +606,13 @@ const OWN_SCRIPT: &str = "own.cjs";
 /// The global names those files read, which are parameters of the script. V8
 /// looks a global name up anew wherever one is read, until the function that
 /// reads it has run some times, and most of theirs run a few times in a
-/// process. And a test can replace any of them, or take it away.
+/// process. And a test can replace any of them, or take it away; or what one
+/// of `OWN_SCRIPT_COPIES` holds, which the script has a copy of.
 const OWN_SCRIPT_GLOBALS: &str = "Array, ArrayBuffer, Boolean, Buffer, Date, Error, Function, \
      Int32Array, JSON, Map, Math, Number, Object, Promise, Proxy, Reflect, RegExp, Set, String, \
      Symbol, TypeError, URL, URLSearchParams, Uint32Array, Uint8Array, WeakMap, WeakSet, \
      globalThis, process, queueMicrotask";
+const OWN_SCRIPT_COPIES: [&str; 3] = ["JSON", "Math", "Reflect"];
 /// CommonJS files that are loaded some other way: by Node, by an instrumented
 /// file, by Jest in its own module system, on their own for V8's coverage, or
 /// as a program.
@@ -625,10 +627,16 @@ const NOT_IN_OWN_SCRIPT: &[&str] = &[
 ];
 
 fn own_script(collector_id: &str) -> String {
+    let copies = OWN_SCRIPT_COPIES
+        .map(|name| {
+            format!("Object.defineProperties({{}}, Object.getOwnPropertyDescriptors({name}))")
+        })
+        .join(", ");
     // One build of Supercov has one such text: its own digest stands for it.
     format!(
-        "/*{} {collector_id}*/ (({OWN_SCRIPT_GLOBALS}) => ({{\n{}}}))({OWN_SCRIPT_GLOBALS})\n",
+        "/*{} {collector_id}*/ (({OWN_SCRIPT_GLOBALS}) => (({}) => ({{\n{}}}))({copies}))({OWN_SCRIPT_GLOBALS})\n",
         env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
+        OWN_SCRIPT_COPIES.join(", "),
         without_comments(&own_functions())
     )
 }

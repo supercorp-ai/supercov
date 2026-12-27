@@ -411,6 +411,11 @@ function start(npm) {
     // the runtime, which also runs where there is no such file.
     Object.defineProperty(process, Symbol.for(`supercov ${here}`), { value: module.exports, configurable: true });
     process[ON_BUILTIN] ?? Object.defineProperty(process, ON_BUILTIN, { value: onBuiltin, configurable: true });
+    // Set later, some by the adapters: here already, so that a program that
+    // lists what `process` holds sees none of them.
+    for (const name of ["__SUPERCOV_DIRECT_RUNTIME__", "__SUPERCOV_FAILURE_OUTPUT__", "__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS__",
+        "__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS_NOTED__", "__SUPERCOV_DIAGNOSTIC_REPORTER__", "__SUPERCOV_VITEST_CONFIG_LOADER__", Symbol.for("supercov.nodeTestEntry")])
+        Object.defineProperty(process, name, { value: process[name], configurable: true, writable: true, enumerable: false });
     // And for the end of the process.
     Object.defineProperty(process, Symbol.for("supercov.ending"), { value: { leaveAtOnce, noteListeners }, configurable: true });
     mayLeave(options);

@@ -4,11 +4,13 @@
 // and `Map` in turn, one of XState's has `Date.now` throw. It must not fail
 // where the application does not, and what it calls for itself is no call that
 // a test's spy counts.
-const { Array, BigInt, Boolean, Date, Error, Int32Array, JSON, Map, Math, Number, Object, Promise, Proxy, Reflect, Set, String, Symbol, Uint32Array, Uint8Array, WeakMap, WeakSet } = globalThis;
+const { Array, BigInt, Boolean, Date, Error, Int32Array, Map, Math, Number, Object, Promise, Proxy, Set, String, Symbol, Uint32Array, Uint8Array, WeakMap, WeakSet } = globalThis;
+// A copy of what these two hold, which a test can replace one by one.
+const [JSON, Reflect] = [globalThis.JSON, globalThis.Reflect].map((holder) => Object.defineProperties({}, Object.getOwnPropertyDescriptors(holder)));
 var capturedBuffer = typeof Buffer === "undefined" ? void 0 : Buffer;
 var stringify = JSON.stringify;
 // None of these asks what it is called on.
-const { now: timeNow } = Date, { floor, trunc } = Math, { isSafeInteger } = Number;
+const { now: timeNow } = Date, { floor, random: systemRandom, trunc } = Math, { isSafeInteger } = Number;
 
 // dist/transport.js
 var COVERAGE_SCOPE_HEADER = "x-supercov-scope";
@@ -1025,7 +1027,7 @@ function pushWorkerEvidence() {
     if (typeof Atomics !== "object" || typeof Atomics.wait !== "function" || runtimeGlobal.__SUPERCOV_WORKER_TOKEN__)
       return;
     try {
-      const token = `${timeNow().toString(36)}-${Math.random().toString(36).slice(2)}`;
+      const token = `${timeNow().toString(36)}-${systemRandom().toString(36).slice(2)}`;
       const url = runtimeGlobal.location ? String(runtimeGlobal.location.href) : "";
       workerEvidence = { channel: new BroadcastChannel(workerEvidenceChannelName), token, url, changed: true, pushed: false };
       runtimeGlobal.__SUPERCOV_WORKER_TOKEN__ = token;
@@ -1505,20 +1507,19 @@ function writeExclusiveBackgroundRecord(fs, runId, writer, initialSequence, payl
   }
   throw Object.assign(new Error("Could not allocate a collision-free Supercov background evidence record"), { code: "SUPERCOV_BACKGROUND_COLLISION_LIMIT" });
 }
-var systemRandom = Math.random;
 function backgroundWriterToken(clone) {
   // V8 seeds each process's `Math.random` from the system, and Node's
   // cryptography takes milliseconds to load. Clones of one process share that
   // state: a remote guest, and a writer that met one, ask the system.
   if (!clone && !process.env["SUPERCOV_EXECUTION_LOG_SHARD"])
-    return Math.floor(systemRandom() * 4294967296).toString(16);
+    return floor(systemRandom() * 4294967296).toString(16);
   try {
     const crypto = nodeModule("node:crypto");
     if (crypto)
       return crypto.randomBytes(4).toString("hex");
   } catch (e) {
   }
-  return Math.floor(Math.random() * 4294967295).toString(16);
+  return floor(systemRandom() * 4294967295).toString(16);
 }
 // Every writer says, before its first record, that it records the values its
 // comparisons, selections and probes see: a writer that does not, a runtime
@@ -1951,7 +1952,7 @@ function appendWasmRecord(attemptId, regions) {
     const directory = configuredServerEvidenceRoot() + "/wasm";
     makeEvidenceDirectory(fs, directory);
     if (!state.wasmFile)
-      state.wasmFile = directory + "/" + process.pid + "-" + Math.random().toString(36).slice(2) + ".jsonl";
+      state.wasmFile = directory + "/" + process.pid + "-" + systemRandom().toString(36).slice(2) + ".jsonl";
     fs.appendFileSync(state.wasmFile, JSON.stringify({ owner: attemptId || null, regions }) + "\n");
   } catch (e) {
   }
@@ -4328,7 +4329,7 @@ const directRuntimeApi = {
 if (globalThis.__SUPERCOV_DIRECT_RUNTIME__ == null)
   defineProperty(globalThis, "__SUPERCOV_DIRECT_RUNTIME__", { ...unlisted, value: directRuntimeApi });
 if (typeof process !== "undefined" && process.__SUPERCOV_DIRECT_RUNTIME__ == null)
-  process.__SUPERCOV_DIRECT_RUNTIME__ = directRuntimeApi;
+  defineProperty(process, "__SUPERCOV_DIRECT_RUNTIME__", { ...unlisted, value: directRuntimeApi });
 export {
   activateCoverageScope,
   beginBufferedServerEvidence,
