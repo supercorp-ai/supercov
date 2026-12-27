@@ -802,6 +802,12 @@ impl Service {
         Ok(roslyn.dotnet())
     }
 
+    /// As it is where the project has no .NET SDK.
+    #[cfg(all(test, unix))]
+    pub(crate) fn without_an_sdk(&self) {
+        assert!(self.shared.expected.set(None).is_ok());
+    }
+
     /// The project files that the SDK's own compiler had to compile, and why.
     pub(crate) fn trouble(&self) -> BTreeMap<String, String> {
         held(&self.shared.trouble).clone()

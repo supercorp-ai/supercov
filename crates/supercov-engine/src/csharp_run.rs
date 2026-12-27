@@ -29,7 +29,9 @@ use crate::lifecycle::{
     ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
     recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
 };
-use crate::orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan};
+use crate::orchestration::{
+    ExecutionPhase, ExecutionPlan, ExecutionResult, OrchestrationError, PhaseKind, execute_plan,
+};
 use crate::owned_evidence::{OwnedRunInputs, build_frontend_run};
 use crate::process_supervision::{CommandSpec, SupervisionOptions};
 use crate::run_store::{RawEvidenceMetadata, RunIntegrity, RunMetadata, RunTimings};
@@ -287,6 +289,17 @@ pub(crate) struct BuiltCopy {
     pub(crate) builds: Vec<Build>,
 }
 
+/// What came of a command, unless a signal to Supercov ended it.
+fn uninterrupted(execution: ExecutionResult) -> Result<ExecutionResult, String> {
+    match execution.interrupted_signal {
+        Some(signal) => Err(format!(
+            "the test command was interrupted by {}",
+            signal.name()
+        )),
+        None => Ok(execution),
+    }
+}
+
 /// The copy the last run left, where it is of the project as it is. Any other
 /// is made that by running the test command in it, which nothing is recorded
 /// of: only the command knows how to build what it tests.
@@ -329,15 +342,11 @@ pub(crate) fn built_copy(
     let environment = environment(request, &service, root, &copy, run, files.alone);
     let mut plan = planned(request, root, &copy, run, environment, diagnostics);
     plan.test.command.captured_output = Some(run.join("test.log"));
-    let options = SupervisionOptions::from_environment().map_err(|error| error.to_string())?;
-    let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
-        .map_err(|error| error.to_string())?;
-    if let Some(signal) = execution.interrupted_signal {
-        return Err(format!(
-            "the test command was interrupted by {}",
-            signal.name()
-        ));
-    }
+    let execution = SupervisionOptions::from_environment()
+        .map_err(OrchestrationError::from)
+        .and_then(|options| execute_plan(&plan, options, diagnostics, |_, _| Ok(())))
+        .map_err(|error| error.to_string())
+        .and_then(uninterrupted)?;
     let builds = read_builds(run)?;
     if execution.exit_code == 0 {
         // Best effort: without either the next pass builds it again.
@@ -454,12 +463,8 @@ pub fn run_direct_csharp(
         {
             let _ = writeln!(diagnostics, "{line}");
         }
-        if let Some(signal) = execution.interrupted_signal {
-            return Err(format!(
-                "the test command was interrupted by {}; no run was published",
-                signal.name()
-            ));
-        }
+        let execution =
+            uninterrupted(execution).map_err(|why| format!("{why}; no run was published"))?;
         let exit_code = execution.exit_code;
 
         let publication_started = Instant::now();
@@ -583,10 +588,10 @@ pub fn run_direct_csharp(
 /// The points of each file, which say whether a build of it is the run's.
 fn points_of(manifest: &CoverageManifest) -> BTreeMap<String, BTreeSet<String>> {
     let mut points = BTreeMap::<_, BTreeSet<_>>::new();
-    for point in &manifest.points {
+    manifest.points.iter().for_each(|point| {
         let ids = points.entry(point.file.clone()).or_default();
         ids.insert(point.id.clone());
-    }
+    });
     points
 }
 

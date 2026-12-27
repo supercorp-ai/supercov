@@ -67,6 +67,15 @@ impl Outcome {
     }
 }
 
+/// What runs jobs and says how each came out.
+pub(crate) trait Jobs: Send + Sync {
+    fn run(&self, data: Value) -> Result<Outcome, Ended>;
+    /// From now on only a few more jobs run at once than there are cores.
+    fn calm(&self);
+    /// How many processes were started.
+    fn started(&self) -> usize;
+}
+
 /// How many processes there are, and what each may do at once.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Size {
@@ -160,27 +169,43 @@ enum Listener {
 
 type Ends = (Box<dyn Read + Send>, Box<dyn Write + Send>);
 
+/// Makes what processes connect to, in a folder of its own.
+type Bind = fn(&Path) -> std::io::Result<Listener>;
+
+/// How long a process may take to read what it is told.
+const TOLD: Option<Duration> = Some(Duration::from_secs(5));
+
 impl Listener {
     #[cfg(unix)]
-    fn bind(folder: &Path) -> std::io::Result<Self> {
+    const HERE: Bind = Self::file;
+    #[cfg(not(unix))]
+    const HERE: Bind = Self::port;
+
+    #[cfg(unix)]
+    fn file(folder: &Path) -> std::io::Result<Self> {
         let file = folder.join("runner");
         let listener = std::os::unix::net::UnixListener::bind(&file)?;
-        listener.set_nonblocking(true)?;
-        Ok(Self::File(listener, file))
+        let made = listener.set_nonblocking(true);
+        made.map(|()| Self::File(listener, file))
     }
 
-    #[cfg(not(unix))]
-    fn bind(_folder: &Path) -> std::io::Result<Self> {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-        listener.set_nonblocking(true)?;
-        Ok(Self::Port(listener))
+    #[cfg_attr(unix, allow(dead_code))]
+    fn port(_folder: &Path) -> std::io::Result<Self> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0));
+        listener.and_then(|listener| {
+            let made = listener.set_nonblocking(true);
+            made.map(|()| Self::Port(listener))
+        })
     }
 
     fn address(&self) -> std::io::Result<(PathBuf, u16)> {
         match self {
             #[cfg(unix)]
             Self::File(_, file) => Ok((file.clone(), 0)),
-            Self::Port(listener) => Ok(("127.0.0.1".into(), listener.local_addr()?.port())),
+            Self::Port(listener) => {
+                let address = listener.local_addr();
+                address.map(|address| ("127.0.0.1".into(), address.port()))
+            }
         }
     }
 
@@ -190,16 +215,18 @@ impl Listener {
             #[cfg(unix)]
             Self::File(listener, _) => {
                 let (stream, _) = listener.accept()?;
-                stream.set_nonblocking(false)?;
-                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-                Ok((Box::new(stream.try_clone()?), Box::new(stream)))
+                let ready = stream.set_nonblocking(false);
+                let ready = ready.and_then(|()| stream.set_write_timeout(TOLD));
+                let read = ready.and_then(|()| stream.try_clone());
+                read.map(|read| (Box::new(read) as _, Box::new(stream) as _))
             }
             Self::Port(listener) => {
                 let (stream, _) = listener.accept()?;
-                stream.set_nonblocking(false)?;
-                stream.set_nodelay(true)?;
-                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-                Ok((Box::new(stream.try_clone()?), Box::new(stream)))
+                let ready = stream.set_nonblocking(false);
+                let ready = ready.and_then(|()| stream.set_nodelay(true));
+                let ready = ready.and_then(|()| stream.set_write_timeout(TOLD));
+                let read = ready.and_then(|()| stream.try_clone());
+                read.map(|read| (Box::new(read) as _, Box::new(stream) as _))
             }
         }
     }
@@ -241,13 +268,26 @@ const LATE: Duration = Duration::from_secs(3);
 impl Runners {
     /// Starts the processes. What they print goes to `log`.
     pub fn start(size: Size, start: Start, stop: &Path, log: &Path) -> Result<Self, String> {
-        let failed = |error: std::io::Error| format!("the connection to the tests: {error}");
+        Self::start_at(Listener::HERE, size, start, stop, log)
+    }
+
+    fn start_at(
+        bind: Bind,
+        size: Size,
+        start: Start,
+        stop: &Path,
+        log: &Path,
+    ) -> Result<Self, String> {
         let folder = tempfile::Builder::new().prefix("supercov").tempdir();
-        let folder = folder.map_err(failed)?;
-        let listener = Listener::bind(folder.path()).map_err(failed)?;
+        let made = folder.and_then(|folder| {
+            let listener = bind(folder.path())?;
+            let address = listener.address();
+            address.map(|address| (folder, listener, address))
+        });
+        let (folder, listener, address) =
+            made.map_err(|error| format!("the connection to the tests: {error}"))?;
         let mut secret = [0u8; 16];
-        let random = getrandom::fill(&mut secret);
-        random.map_err(|error| failed(std::io::Error::other(error)))?;
+        getrandom::fill(&mut secret).expect("the system has random numbers");
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 runners: BTreeMap::new(),
@@ -260,15 +300,12 @@ impl Runners {
             }),
             size,
             start,
-            address: listener.address().map_err(failed)?,
+            address,
             secret: secret.iter().map(|byte| format!("{byte:02x}")).collect(),
             stop: stop.to_path_buf(),
             log: log.to_path_buf(),
         });
-        for _ in 0..size.processes {
-            let mut state = shared.state();
-            shared.open(&mut state);
-        }
+        (0..size.processes).for_each(|_| shared.open(&mut shared.state()));
         let clock = {
             let shared = Arc::clone(&shared);
             crate::threads::spawn(move || shared.watch(&listener))
@@ -278,21 +315,6 @@ impl Runners {
             clock: Some(clock),
             _folder: folder,
         })
-    }
-
-    /// From now on only a few more jobs run at once than there are cores.
-    pub fn calm(&self) {
-        self.shared.state().calm = true;
-    }
-
-    /// How many processes were started.
-    pub fn started(&self) -> usize {
-        self.shared.state().started
-    }
-
-    /// Runs a job, and waits for how it came out.
-    pub fn run(&self, data: Value) -> Answer {
-        self.ask(data).recv().unwrap_or(Err(Ended::Stopped))
     }
 
     fn ask(&self, mut data: Value) -> Receiver<Answer> {
@@ -320,12 +342,24 @@ impl Runners {
     }
 }
 
+impl Jobs for Runners {
+    fn run(&self, data: Value) -> Answer {
+        self.ask(data).recv().unwrap_or(Err(Ended::Stopped))
+    }
+
+    fn calm(&self) {
+        self.shared.state().calm = true;
+    }
+
+    fn started(&self) -> usize {
+        self.shared.state().started
+    }
+}
+
 impl Drop for Runners {
     fn drop(&mut self) {
         self.shared.end(&mut self.shared.state(), Ended::Stopped);
-        if let Some(clock) = self.clock.take() {
-            let _ = clock.join();
-        }
+        self.clock.take().map(Thread::join);
     }
 }
 
@@ -412,7 +446,9 @@ impl Shared {
     fn watch(self: &Arc<Self>, listener: &Listener) {
         let mut readers = Vec::new();
         let mut measured = Instant::now();
-        for look in 1.. {
+        let mut look = 0;
+        loop {
+            look += 1;
             std::thread::sleep(LOOK);
             while let Ok((read, written)) = listener.accept() {
                 let shared = Arc::clone(self);
@@ -427,17 +463,21 @@ impl Shared {
                 self.end(&mut state, Ended::Stopped);
             }
             if state.ended.is_some() {
-                break;
+                drop(state);
+                for reader in readers {
+                    let _ = reader.join();
+                }
+                return;
             }
             self.replace(&mut state);
             let tick = look % TICK == 0;
-            for runner in state.runners.values_mut() {
+            state.runners.values_mut().for_each(|runner| {
                 let flying = runner.flying.iter_mut();
                 let late = flying
                     .filter(|job| job.given.elapsed() > job.wall + LATE)
                     .map(|job| job.late = true)
                     .count();
-                if late > 0 && !runner.stopped {
+                if late > 0 {
                     runner.stopped = true;
                     stop(&mut runner.child);
                 } else if let Some(socket) = runner.socket.as_mut()
@@ -447,23 +487,20 @@ impl Shared {
                     // A process cannot trust its own timers.
                     let _ = socket.write_all(b"\n");
                 }
-            }
+            });
             if look % MEASURE == 0 && self.size.most > self.size.width {
                 self.measure(&mut state, measured.elapsed());
                 measured = Instant::now();
             }
             self.next(&mut state);
         }
-        for reader in readers {
-            let _ = reader.join();
-        }
     }
 
     /// Takes away the processes that have ended, and starts others.
     fn replace(&self, state: &mut State) {
         let ended = state.runners.iter_mut().filter_map(|(number, runner)| {
-            let status = runner.child.try_wait().ok().flatten()?;
-            Some((*number, status))
+            let status = runner.child.try_wait().ok().flatten();
+            status.map(|status| (*number, status))
         });
         for (number, status) in ended.collect::<Vec<_>>() {
             let runner = state.runners.remove(&number).expect("it was just seen");
@@ -500,17 +537,19 @@ impl Shared {
         let mut system = System::new();
         let kind = ProcessRefreshKind::nothing().with_cpu();
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), false, kind);
-        let mut all = 0.0;
-        for (runner, pid) in state.runners.values_mut().zip(pids) {
-            let Some(process) = system.process(pid) else {
-                continue;
-            };
-            let used = process.accumulated_cpu_time();
-            let more = used.saturating_sub(runner.used);
-            runner.load = more as f64 / since.as_millis().max(1) as f64;
-            runner.used = used;
-            all += runner.load;
-        }
+        let runners = state.runners.values_mut().zip(pids);
+        let loads = runners.map(|(runner, pid)| {
+            // One that has just ended is as busy as it was.
+            let used = system
+                .process(pid)
+                .map(sysinfo::Process::accumulated_cpu_time);
+            let more = used.map(|used| used.saturating_sub(runner.used));
+            let load = more.map(|more| more as f64 / since.as_millis().max(1) as f64);
+            runner.load = load.unwrap_or(runner.load);
+            runner.used = used.unwrap_or(runner.used);
+            runner.load
+        });
+        let all = loads.sum::<f64>();
         let Size {
             processes,
             width,
@@ -525,17 +564,17 @@ impl Shared {
             self.size.most
         };
         let waits = !state.waiting.is_empty();
-        for runner in state.runners.values_mut() {
+        state.runners.values_mut().for_each(|runner| {
             let full = runner.flying.len() >= runner.limit && !runner.single;
             if runner.limit > most {
                 runner.limit = most;
             } else if runner.load > each * 0.95 {
                 runner.limit = width.max(runner.limit * 3 / 4);
-            } else if waits && free > 0.0 && runner.load < each * 0.75 && full {
+            } else if waits && free.min(each * 0.75 - runner.load) > 0.0 && full {
                 let more = free.min(each - runner.load) as usize;
                 runner.limit = most.min(runner.limit + more.max(1));
             }
-        }
+        });
     }
 
     /// Takes the answers of one process.
@@ -549,7 +588,8 @@ impl Shared {
             let Some(known) = number else {
                 let said = message["hello"].as_str().unwrap_or_default();
                 let said = said.strip_suffix(self.secret.as_str());
-                let said = said.and_then(|said| said.strip_suffix('-')?.parse::<usize>().ok());
+                let said = said.and_then(|said| said.strip_suffix('-'));
+                let said = said.and_then(|said| said.parse::<usize>().ok());
                 let Some(runner) = said.and_then(|number| state.runners.get_mut(&number)) else {
                     return;
                 };
@@ -561,13 +601,14 @@ impl Shared {
                 self.next(&mut state);
                 continue;
             };
-            let Some(runner) = state.runners.get_mut(&known) else {
-                return;
-            };
-            let place = runner.flying.iter().position(|job| message["id"] == job.id);
-            if let Some(place) = place {
-                let job = runner.flying.remove(place);
+            // What it did not answer for in time is asked of another.
+            let job = state.runners.get_mut(&known).and_then(|runner| {
+                let mut flying = runner.flying.iter();
+                let place = flying.position(|job| message["id"] == job.id)?;
                 runner.stopped |= runner.single;
+                Some(runner.flying.remove(place))
+            });
+            if let Some(job) = job {
                 let outcome = serde_json::from_value(message).unwrap_or_default();
                 let _ = job.answer.send(Ok(outcome));
                 self.next(&mut state);
@@ -629,5 +670,295 @@ mod tests {
         let said = [(); 6].map(|()| plain.blamed(false, true));
         assert_eq!(said, [false, false, false, false, false, true]);
         assert!(job(0, true).blamed(true, true));
+    }
+
+    /// A process that does what its jobs say, or, before that, what its own
+    /// command does. A job says how it comes out, and after how long.
+    const RUNNER: &str = r##"
+import json, os, socket, sys, threading, time
+does = sys.argv[1]
+if does == "end":
+    sys.stderr.write("no such program")
+    sys.exit(3)
+if does == "wait":
+    time.sleep(60)
+port = int(os.environ["SUPERCOV_PORT"])
+there = os.environ["SUPERCOV_SOCKET"]
+def connect():
+    if port:
+        return socket.create_connection((there, port))
+    made = socket.socket(socket.AF_UNIX)
+    made.connect(there)
+    return made
+me = os.environ["SUPERCOV_RUNNER"]
+number, secret = me.split("-")
+if does == "strangers":
+    connect().close()
+    for hello in ["no json", '{"hello": "0-wrong"}', '{"hello": "' + secret + '"}',
+                  '{"hello": "x-' + secret + '"}', '{"hello": "99-' + secret + '"}']:
+        other = connect()
+        other.sendall((hello + "\n").encode())
+        other.recv(1)
+it = connect()
+lock = threading.Lock()
+def say(what):
+    with lock:
+        it.sendall((json.dumps(what) + "\n").encode())
+say({"hello": me, "single": does == "single"})
+def do(job):
+    what = job["does"]
+    if what == "crash" or what == "crash once" and number == "0":
+        os._exit(7)
+    if what == "hang":
+        return
+    if what == "nonsense":
+        say({"id": 999, "outcome": "failed"})
+        say({"id": job["id"], "outcome": 7})
+        return
+    if what == "spin":
+        end = time.time() + job["seconds"]
+        while time.time() < end:
+            pass
+    else:
+        time.sleep(job.get("seconds", 0))
+    say({"id": job["id"], "outcome": "passed", "message": number})
+for line in it.makefile():
+    if line.strip():
+        threading.Thread(target=do, args=(json.loads(line),), daemon=True).start()
+"##;
+
+    struct Place(tempfile::TempDir);
+
+    impl Place {
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
+        }
+
+        fn stop(&self) -> PathBuf {
+            self.0.path().join("stop")
+        }
+
+        fn started(&self, bind: Bind, size: Size, does: &'static str) -> Runners {
+            let start = move || {
+                let mut command = Command::new("python3");
+                command.args(["-c", RUNNER, does]);
+                Ok(command)
+            };
+            let log = self.0.path().join("log");
+            Runners::start_at(bind, size, Box::new(start), &self.stop(), &log).unwrap()
+        }
+
+        fn one(&self, does: &'static str) -> Runners {
+            self.started(Listener::HERE, Size::ONE, does)
+        }
+    }
+
+    /// A job that `does` something with `mutant`, and may take two minutes.
+    fn job(mutant: usize, does: &str) -> Value {
+        json!({ "mutant": mutant, "does": does, "wall": 120_000 })
+    }
+
+    fn after(seconds: f64, mut job: Value) -> Value {
+        job["seconds"] = seconds.into();
+        job
+    }
+
+    fn said(answer: Answer) -> (String, String) {
+        let answer = answer.unwrap();
+        (answer.outcome, answer.message.unwrap_or_default())
+    }
+
+    fn passed_in(process: usize) -> (String, String) {
+        ("passed".into(), process.to_string())
+    }
+
+    /// What connects and is none of the processes is not listened to, and
+    /// what says nothing a job came to is passed over. A port does as well as
+    /// a socket's file: it is what there is on Windows.
+    #[test]
+    fn a_process_answers_the_jobs_it_is_given() {
+        let place = Place::new();
+        let mut binds: Vec<Bind> = vec![Listener::port];
+        if cfg!(unix) {
+            binds.push(Listener::HERE);
+        }
+        for bind in binds {
+            let runners = place.started(bind, Size::ONE, "strangers");
+            assert_eq!(said(runners.run(job(1, "pass"))), passed_in(0));
+            let odd = runners.run(job(1, "nonsense")).unwrap();
+            assert_eq!(odd, Outcome::default());
+            assert_eq!(said(runners.run(job(0, "pass"))), passed_in(0));
+            assert_eq!(runners.started(), 1);
+        }
+    }
+
+    /// One that takes a job and ends is replaced for the next.
+    #[test]
+    fn a_process_for_one_job_is_given_no_other() {
+        let size = Size {
+            most: 4,
+            ..Size::ONE
+        };
+        let place = Place::new();
+        let runners = place.started(Listener::HERE, size, "single");
+        let long = after(0.4, job(1, "pass"));
+        assert_eq!(said(runners.run(long)), passed_in(0));
+        let next = runners.ask(job(1, "pass"));
+        assert!(next.recv_timeout(Duration::from_millis(300)).is_err());
+        drop(runners);
+        assert_eq!(next.recv().unwrap(), Err(Ended::Stopped));
+    }
+
+    /// A job whose process ended with it alone did it. One that was there
+    /// beside another is tried again.
+    #[test]
+    fn a_job_that_ends_its_process_is_a_crash() {
+        let place = Place::new();
+        let runners = place.one("run");
+        let (outcome, message) = said(runners.run(job(1, "crash")));
+        assert_eq!(outcome, "crash");
+        assert!(message.starts_with("the process ended: "), "{message}");
+        assert_eq!(said(runners.run(job(1, "pass"))), passed_in(1));
+        drop(runners);
+        let two = Size {
+            width: 2,
+            most: 2,
+            ..Size::ONE
+        };
+        let runners = place.started(Listener::HERE, two, "run");
+        let beside = runners.ask(after(1.0, job(1, "pass")));
+        assert_eq!(said(runners.run(job(2, "crash once"))), passed_in(1));
+        assert_eq!(said(beside.recv().unwrap()), passed_in(1));
+    }
+
+    /// A job that does not end in its time, and whose process does not say so
+    /// either, takes its process with it, and not the job beside it.
+    #[test]
+    fn a_process_that_no_longer_answers_is_replaced() {
+        let two = Size {
+            width: 2,
+            most: 2,
+            ..Size::ONE
+        };
+        let place = Place::new();
+        let runners = place.started(Listener::HERE, two, "run");
+        let beside = runners.ask(after(30.0, job(1, "pass once")));
+        let mut late = job(2, "hang");
+        late["wall"] = 1.into();
+        assert_eq!(said(runners.run(late)).0, "late");
+        assert!(beside.try_recv().is_err());
+        assert_eq!(runners.started(), 2);
+        drop(runners);
+        assert_eq!(beside.recv().unwrap(), Err(Ended::Stopped));
+    }
+
+    /// Jobs that leave the processor idle make room for more, and those that
+    /// keep it busy for fewer. At the end only a few more run than there are
+    /// cores.
+    #[test]
+    fn a_process_that_waits_is_given_more_jobs() {
+        let size = Size {
+            most: 64,
+            cores: 2,
+            each: 2.0,
+            ..Size::ONE
+        };
+        let place = Place::new();
+        let runners = place.started(Listener::HERE, size, "run");
+        let mut asked = Vec::new();
+        reach(&runners, &mut asked, |limit| limit > 9);
+        runners.calm();
+        reach(&runners, &mut asked, |limit| limit <= 8);
+        for one in asked {
+            assert_eq!(said(one.recv().unwrap()), passed_in(0));
+        }
+        let size = Size {
+            cores: 1,
+            each: 0.1,
+            ..size
+        };
+        let place = Place::new();
+        let runners = place.started(Listener::HERE, size, "run");
+        let mut asked = Vec::new();
+        reach(&runners, &mut asked, |limit| limit >= 3);
+        asked.push(runners.ask(after(3.0, job(1, "spin"))));
+        reach(&runners, &mut asked, |limit| limit == 1);
+        for one in asked {
+            assert_eq!(said(one.recv().unwrap()).0, "passed");
+        }
+    }
+
+    /// Asks for jobs, so that some always wait, until the only process may run
+    /// as many as it is to.
+    fn reach(runners: &Runners, asked: &mut Vec<Receiver<Answer>>, enough: fn(usize) -> bool) {
+        let begun = Instant::now();
+        loop {
+            let (limit, waiting) = {
+                let state = runners.shared.state();
+                let limit = state.runners.values().map(|runner| runner.limit).max();
+                (limit.unwrap_or_default(), state.waiting.len())
+            };
+            if enough(limit) {
+                return;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(60), "{limit}");
+            (waiting..4).for_each(|_| asked.push(runners.ask(after(0.5, job(1, "pass")))));
+            std::thread::sleep(LOOK);
+        }
+    }
+
+    /// Told to stop, nothing is waited for: not what runs, not what waits, and
+    /// not what is asked for afterwards.
+    #[test]
+    fn a_stop_answers_every_job() {
+        let place = Place::new();
+        let runners = place.one("run");
+        let jobs = [(); 2].map(|()| runners.ask(job(1, "hang")));
+        std::fs::write(place.stop(), "").unwrap();
+        for one in jobs {
+            assert_eq!(one.recv().unwrap(), Err(Ended::Stopped));
+        }
+        assert_eq!(runners.run(job(1, "pass")), Err(Ended::Stopped));
+        drop(runners);
+        std::fs::remove_file(place.stop()).unwrap();
+        // One that has not connected yet.
+        let runners = place.one("wait");
+        let waits = runners.ask(job(1, "pass"));
+        drop(runners);
+        assert_eq!(waits.recv().unwrap(), Err(Ended::Stopped));
+    }
+
+    #[test]
+    fn a_program_that_does_not_start_says_why() {
+        let broken = |runners: Runners| match runners.run(job(1, "pass")) {
+            Err(Ended::Broken(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        let place = Place::new();
+        let why = broken(place.one("end"));
+        assert!(
+            why.starts_with("the tests' program does not start"),
+            "{why}"
+        );
+        assert!(why.ends_with("no such program"), "{why}");
+
+        let started = |start: Start, log: &Path| {
+            Runners::start(Size::ONE, start, &place.stop(), log).unwrap()
+        };
+        let log = place.0.path().join("log");
+        assert_eq!(broken(started(Box::new(|| Err("no".into())), &log)), "no");
+        let nothing: fn() -> Result<Command, String> = || Ok(Command::new("supercov-no-such"));
+        let why = broken(started(Box::new(nothing), &log));
+        assert!(why.starts_with("supercov-no-such: "), "{why}");
+        let nowhere = place.0.path().join("none/log");
+        let why = broken(started(Box::new(nothing), &nowhere));
+        assert!(why.starts_with(&nowhere.display().to_string()), "{why}");
+
+        let refuses: Bind = |_| Err(std::io::Error::other("full"));
+        let refused = Runners::start_at(refuses, Size::ONE, Box::new(nothing), &log, &log);
+        let why = refused.err().unwrap();
+        assert_eq!(why, "the connection to the tests: full");
+        #[cfg(unix)]
+        assert!(Listener::file(&nowhere).is_err());
     }
 }
