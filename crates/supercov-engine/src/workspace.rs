@@ -1777,7 +1777,32 @@ pub(crate) fn replace_workspace_as_asked(
     asked: Asked<'_>,
 ) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
     let mut operations = SystemWorkspaceOperations;
-    swap_in_copy(root, lock, reuse_paths, left, asked, None, &mut operations)
+    replace_workspace_by(root, lock, reuse_paths, left, asked, &mut operations)
+}
+
+/// [`replace_workspace_as_asked`], each file with the time it has in the
+/// project: `make` would run `configure`, and what makes it, again in a copy
+/// where they are of one time.
+pub(crate) fn replace_workspace_with_times(
+    root: &Path,
+    lock: &ProjectLock,
+    reuse_paths: &[PathBuf],
+    left: &BTreeSet<String>,
+    asked: Asked<'_>,
+) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
+    let mut operations = TimedOperations { newest: UNIX_EPOCH };
+    replace_workspace_by(root, lock, reuse_paths, left, asked, &mut operations)
+}
+
+fn replace_workspace_by<Operations: WorkspaceOperations>(
+    root: &Path,
+    lock: &ProjectLock,
+    reuse_paths: &[PathBuf],
+    left: &BTreeSet<String>,
+    asked: Asked<'_>,
+    operations: &mut Operations,
+) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
+    swap_in_copy(root, lock, reuse_paths, left, asked, None, operations)
         .inspect(|copy| let_copy_be_scanned(&copy.workspace))
         .map(|copy| (copy.workspace, copy.replaced))
 }

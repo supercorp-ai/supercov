@@ -43,7 +43,7 @@ use crate::source_discovery::{
 use crate::workspace::{
     Asked, CommandOutputs, cached_workspace_path, canonicalize_simplified, console_names,
     describe_command_outputs, hide_rewritten_files, keep_times, recover_cached_workspace,
-    replace_workspace_as_asked, sync_outputs_of, workspace_output_baseline,
+    replace_workspace_with_times, sync_outputs_of, workspace_output_baseline,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,8 +186,15 @@ fn forget_compiled_headers(workspace: &Path) {
 }
 
 /// What of the last copy a build goes on from: the directories CMake built in
-/// and, where the build is beside the sources, each file it made.
-fn carried(root: &Path, previous: &Path, builds: &[String], current: bool) -> Vec<PathBuf> {
+/// and, where the build is beside the sources, each file it made. `built` are
+/// those of the project's own such build.
+fn carried(
+    root: &Path,
+    previous: &Path,
+    builds: &[String],
+    current: bool,
+    built: &BTreeSet<String>,
+) -> Vec<PathBuf> {
     if !previous.is_dir() {
         return Vec::new();
     }
@@ -202,7 +209,8 @@ fn carried(root: &Path, previous: &Path, builds: &[String], current: bool) -> Ve
         !builds
             .iter()
             .any(|build| !build.is_empty() && file.starts_with(build))
-            && fs::symlink_metadata(root.join(file)).is_err()
+            && (built.contains(&file.to_string_lossy().replace('\\', "/"))
+                || fs::symlink_metadata(root.join(file)).is_err())
             && is_built(&previous.join(file))
     });
     carried.extend(made.collect::<Vec<_>>());
@@ -256,9 +264,9 @@ impl InCopy<'_> {
         let current = needed
             .iter()
             .all(|build| build.is_current(&state, root, &previous));
-        let reused = carried(root, &previous, &configured_in(&previous), current);
         // The project's own builds are of sources without probes.
         let mut left = built_files(root);
+        let reused = carried(root, &previous, &configured_in(&previous), current, &left);
         left.extend(
             files
                 .builds
@@ -292,7 +300,7 @@ impl InCopy<'_> {
             kept: &kept,
         };
         let (workspace, replaced) =
-            replace_workspace_as_asked(root, lock, &reused, &left, asked).map_err(said)?;
+            replace_workspace_with_times(root, lock, &reused, &left, asked).map_err(said)?;
         let workspace_preparation_ms = elapsed_ms(workspace_started);
 
         let roots =

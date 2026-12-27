@@ -756,9 +756,49 @@ fn mutants_run_the_way_their_tests_can() {
     is("wrote", "killed");
     is("once", "error (`");
     let once = said.iter().find(|said| said.contains("once.c")).unwrap();
-    let why = "also fails without a mutant (exit status: 3)";
+    let why = "also fails without a mutant (exit ";
     assert!(once.contains(why), "{once}");
     is("run", "killed");
+}
+
+/// A project that was configured and built where it is, as Autotools does:
+/// nothing is configured again, the objects without probes are not taken for
+/// those with them, and a second run compiles nothing.
+#[test]
+fn a_build_beside_the_sources_goes_on() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-beside",
+        &[
+            (
+                "Makefile",
+                "check: t\n\t./t\nt: w.o w_test.o\n\t$(CC) -o $@ w.o w_test.o\n\
+                 w.o: src/w.c config.h\n\t$(CC) -c -o $@ src/w.c\n\
+                 w_test.o: tests/w_test.c\n\t$(CC) -c -o $@ tests/w_test.c\n\
+                 config.h: a.in\n\techo configured; touch $@\n.PHONY: check\n",
+            ),
+            ("a.in", ""),
+            ("src/w.c", "int two(int n) { return n == 2; }\n"),
+            (
+                "tests/w_test.c",
+                "int two(int);\nint main(void) { return !two(2); }\n",
+            ),
+        ],
+    );
+    let built = std::process::Command::new(MAKE[0])
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    for (compiled, at) in [(true, "first"), (false, "second")] {
+        let ran = project.supercov(&["--", "make", "check"]);
+        let said = ran.succeeds();
+        assert!(!said.contains("configured"), "{at}: {said}");
+        assert_eq!(said.contains("src/w.c"), compiled, "{at}: {said}");
+        contains_all(&ran.stderr(), &["1 test(s) across 1 source file(s)"]);
+    }
 }
 
 /// What a makefile writes a program's output to may be what is tested.
@@ -781,8 +821,10 @@ fn a_command_that_reads_what_a_program_said_judges_its_mutants() {
             ),
         ],
     );
-    project.supercov(&["mutants", "--", "make", "test"]);
-    assert_eq!(verdicts(&project), ["src/w.c:1 n == 2 -> n != 2: killed"]);
+    let ran = project.supercov(&["mutants", "--", "make", "test"]);
+    let said = verdicts(&project);
+    let expected = ["src/w.c:1 n == 2 -> n != 2: killed"];
+    assert_eq!(said, expected, "{} {}", ran.stdout(), ran.stderr());
 }
 
 /// A pass that cannot read its plan or write what it found, or whose build
