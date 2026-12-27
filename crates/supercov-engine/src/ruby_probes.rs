@@ -80,13 +80,17 @@ impl Stored {
     pub fn numbered_evaluation(number: u64) -> Option<Self> {
         let mut conditions = number >> 33;
         let mut digits = Vec::new();
-        while conditions != 0 || digits.is_empty() {
+        // A decision has one condition at least.
+        loop {
             let digit = (conditions & 3) as u8;
             if digit == 3 {
                 return None;
             }
             digits.push(digit);
             conditions >>= 2;
+            if conditions == 0 {
+                break;
+            }
         }
         Some(Self::Evaluation(
             number & u64::from(u32::MAX),
@@ -605,6 +609,20 @@ mod tests {
         );
         for text in ["", "x:1:1", "7", "7:3:1", "7:1"] {
             assert_eq!(Stored::read_evaluation(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_store_is_found_only_as_it_is_written() {
+        let text = format!("a {}; b", stored(RUBY_BLOCK + 2));
+        let number = (RUBY_BLOCK + 2).to_string();
+        assert_eq!(split_stored(&text), Some(("a ", &*number, "; b")));
+        for text in [
+            "a; b",
+            "(::Supercov::P1[2] = nil)",
+            "(::Supercov::P1[2] = $__supercov_hits << 9",
+        ] {
+            assert_eq!(split_stored(text), None, "{text}");
         }
     }
 

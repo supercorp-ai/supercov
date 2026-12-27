@@ -137,6 +137,7 @@ pub(crate) fn copied(
         if let (Some(before), Some(replaced)) = (before, left.first()) {
             // One that cannot be kept is built again.
             let _ = fs::create_dir_all(root.join(KEPT));
+            // fault-site: swift-run.kept
             if fs::rename(replaced, kept(&before)).is_ok() {
                 left.clear();
             }
@@ -329,7 +330,7 @@ pub fn run_direct_swift(
         let archive_path = work_directory.join("evidence.raw.gz");
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
         let mut entries = published.archive_entries();
-        entries.push(crate::swift_mutants::listed(&packages, &measured)?);
+        entries.push(crate::swift_mutants::listed(&packages, &measured));
         let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
         let metadata = RunMetadata {
             id: request.run_id.clone(),
@@ -416,7 +417,7 @@ fn nothing_recorded(
         );
     }
     if packages.is_empty() {
-        return "no Swift package was built in Supercov's copy of the project, so nothing was measured, though the command passed. Supercov stands in for `swift` on the PATH: have the command start it by that name, and not by the path of one toolchain; no run was published".into();
+        return "Supercov measured no build of a Swift package or an Xcode project in its copy, though the command passed. What it says above is why, or `swift` and `xcodebuild` were not started from the PATH, where Supercov stands in for them: have the command start them by those names, and not by the path of one toolchain; no run was published".into();
     }
     if measured.sources.is_empty() {
         return "the command built a Swift package that has no source files Supercov measures; no run was published".into();

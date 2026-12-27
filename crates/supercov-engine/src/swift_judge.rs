@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::child_signal_guard::{
-    ChildSignalGuard, kill_group, process_group, register_group, status,
+    ChildSignalGuard, kill_group, kill_tree, process_group, register_group, status,
 };
 use crate::fault_fs as fs;
 use crate::fault_process::Launch as _;
@@ -50,8 +50,16 @@ const TOGETHER: usize = 1000;
 /// How often a failure has to come back that has also come without a mutant.
 const TIMES: usize = 5;
 
+/// How many times the tests of a mutant are run with it and without it, where
+/// they fail now and then, and how many of those have to fail for it to count.
+const TRIED: usize = 10;
+const OFTEN: usize = TIMES - 2;
+
 /// How often a test process is looked at.
 const LOOK: Duration = Duration::from_millis(5);
+
+/// How long what a process wrote may take to arrive once it has ended.
+const LEFT: Duration = Duration::from_secs(2);
 
 /// The verdicts, as they are reached.
 pub(crate) struct Results {
@@ -99,12 +107,7 @@ impl Results {
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok());
         lines
-            .filter_map(|line| {
-                Some((
-                    line["id"].as_str()?.to_owned(),
-                    line["status"].as_str()?.to_owned(),
-                ))
-            })
+            .filter_map(|line| line["id"].as_str().zip(line["status"].as_str()).map(owned))
             .collect()
     }
 
@@ -112,7 +115,7 @@ impl Results {
     pub(crate) fn record_rest(&self, plan: &Path, verdict: &Verdict) -> Result<(), String> {
         let known = self.known();
         let plan = Plan::read(plan)?;
-        let rest = plan.mutants.iter().filter(|mutant| mutant.is_open());
+        let rest = plan.mutants.iter();
         rest.filter(|mutant| !known.contains_key(&mutant.id))
             .for_each(|mutant| self.record(&mutant.id, verdict));
         Ok(())
@@ -136,12 +139,11 @@ pub(crate) fn verdict(status: &str, reason: Option<String>) -> Verdict {
 struct Plan {
     tests: Vec<PlanTest>,
     mutants: Vec<PlanMutant>,
-    #[serde(default = "three")]
     timeout_factor: f64,
 }
 
-fn three() -> f64 {
-    3.0
+fn owned((one, other): (&str, &str)) -> (String, String) {
+    (one.to_owned(), other.to_owned())
 }
 
 #[derive(Deserialize)]
@@ -154,20 +156,12 @@ struct PlanTest {
 struct PlanMutant {
     id: String,
     file: String,
-    #[serde(default)]
-    decided: Option<Value>,
     candidates: Vec<PlanCandidate>,
 }
 
 #[derive(Deserialize)]
 struct PlanCandidate {
     test: usize,
-}
-
-impl PlanMutant {
-    fn is_open(&self) -> bool {
-        self.decided.is_none()
-    }
 }
 
 impl Plan {
@@ -301,63 +295,74 @@ fn run(
     let known = results.known();
     let open = plan.mutants.iter().filter(|mutant| {
         // One command may test the same code more than once.
-        mutant.is_open()
-            && !matches!(
-                known.get(&mutant.id).map(String::as_str),
-                Some("killed" | "timeout" | "unviable")
-            )
+        !matches!(
+            known.get(&mutant.id).map(String::as_str),
+            Some("killed" | "timeout" | "unviable")
+        )
     });
     let open = open.map(|mutant| (mutant.id.as_str(), mutant));
     let open = open.collect::<BTreeMap<_, _>>();
     let (tests, places) = tests_of(&recorded, &plan);
     let mut judged = Vec::new();
     let mut found_in_build = BTreeSet::new();
-    for (file, source) in &built.package.files {
-        if source.mutants.is_empty() {
-            continue;
-        }
+    let files = built.package.files.iter();
+    let mut files = files.filter(|(_, source)| !source.mutants.is_empty());
+    files.try_for_each(|(file, source)| {
         let path = built.place.join("authored").join(file);
         // fault-site: swift-judge.authored
         let text = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         let text = Text::new(&text);
-        for (index, mutant) in source.mutants.iter().enumerate() {
+        let mutants = source.mutants.iter().zip(source.base..);
+        let mutants = mutants.filter_map(|(mutant, number)| {
             let id = candidate(file, &text, mutant).id;
-            let Some((id, planned)) = open.get_key_value(id.as_str()) else {
-                continue;
-            };
-            found_in_build.insert(*id);
+            let (id, planned) = open.get_key_value(id.as_str())?;
+            Some((*id, planned, mutant, number))
+        });
+        judged.extend(mutants.filter_map(|(id, planned, mutant, number)| {
+            found_in_build.insert(id);
             if !mutant.placed {
                 results.record(id, &not_placed(&built.package, file, mutant));
-                continue;
+                return None;
             }
             let reached = (source.base + mutant.by) as usize;
-            let chosen = planned.candidates.iter();
-            let chosen = chosen.filter_map(|candidate| places.get(&candidate.test).copied());
-            let chosen = chosen
+            // What runs once in a process is of the test that came first, and
+            // that can be another one than when the run was measured.
+            let mut chosen = (0..tests.len())
                 .filter(|test| recorded.tests[&tests[*test].name].probes.contains(&reached))
                 .collect::<Vec<_>>();
+            // The likeliest to notice it first, as the plan has them.
+            let likeliest = planned.candidates.iter();
+            let likeliest = likeliest.filter_map(|candidate| places.get(&candidate.test));
+            let likeliest = likeliest.copied().collect::<Vec<_>>();
+            chosen.sort_by_key(|test| {
+                let place = likeliest.iter().position(|likely| likely == test);
+                place.unwrap_or(usize::MAX)
+            });
             let outside = recorded.outside.contains(&reached);
             if chosen.is_empty() && !outside {
-                if !known.contains_key(*id) {
+                if !known.contains_key(id) {
                     let why = "no test reached it when the tests ran for this pass";
                     results.record(id, &verdict("survived", Some(why.into())));
                 }
-                continue;
+                return None;
             }
-            judged.push(Judged {
+            Some(Judged {
                 id,
-                number: source.base + index as u32,
+                number,
                 tests: chosen,
                 outside,
-            });
-        }
-    }
-    for (id, mutant) in &open {
-        if built.package.files.contains_key(&mutant.file) && !found_in_build.contains(id) {
+            })
+        }));
+        Ok::<_, String>(())
+    })?;
+    // Those of another package are not in this build.
+    let here = open.iter();
+    let here = here.filter(|(_, mutant)| built.package.files.contains_key(&mutant.file));
+    here.filter(|(id, _)| !found_in_build.contains(*id))
+        .for_each(|(id, _)| {
             let why = "its file has changed since the run: measure it again";
             results.record(id, &verdict("error", Some(why.into())));
-        }
-    }
+        });
     let environment = environment_of_tests(&built.toolchain);
     let workers = workers();
     let trial = Trial {
@@ -428,11 +433,11 @@ fn not_placed(package: &Package, file: &str, mutant: &crate::swift_build::Mutant
 /// The tests that passed, each with the plan's number of it.
 fn tests_of(recorded: &Recorded, plan: &Plan) -> (Vec<Test>, HashMap<usize, usize>) {
     let (mut tests, mut places) = (Vec::new(), HashMap::new());
-    for (number, test) in plan.tests.iter().enumerate() {
-        let Some(record) = recorded.tests.get(&test.name) else {
-            continue;
-        };
-        if record.status == "passed" {
+    let ran = plan.tests.iter().enumerate();
+    let ran =
+        ran.filter_map(|(number, test)| Some((number, test, recorded.tests.get(&test.name)?)));
+    ran.filter(|(.., record)| record.status == "passed")
+        .for_each(|(number, test, record)| {
             places.insert(number, tests.len());
             tests.push(Test {
                 name: test.name.clone(),
@@ -441,8 +446,7 @@ fn tests_of(recorded: &Recorded, plan: &Plan) -> (Vec<Test>, HashMap<usize, usiz
                 milliseconds: record.milliseconds.unwrap_or_default(),
                 place: record.place.clone(),
             });
-        }
-    }
+        });
     (tests, places)
 }
 
@@ -497,10 +501,11 @@ fn memory_of(pid: u32) -> Option<u64> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn memory_of(pid: u32) -> Option<u64> {
     let said = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    let pages = said.split(' ').nth(1)?.parse::<u64>().ok()?;
+    let pages = said.split(' ').nth(1).map(str::parse::<u64>);
     // SAFETY: `sysconf` reads no memory of this program's.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    Some(pages * u64::try_from(size).ok()?)
+    let size = u64::try_from(size).unwrap_or_default();
+    pages.and_then(Result::ok).map(|pages| pages * size)
 }
 
 #[cfg(not(unix))]
@@ -515,7 +520,8 @@ fn environment_of_tests(toolchain: &Toolchain) -> Vec<(OsString, OsString)> {
     environment.push(("SWIFT_BACKTRACE".into(), "enable=no".into()));
     // A build with `--enable-code-coverage` writes a file for each process.
     environment.push(("LLVM_PROFILE_FILE".into(), "/dev/null".into()));
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
         let platform = developer(toolchain).join("Platforms/MacOSX.platform/Developer");
         for (name, place) in [
             ("DYLD_FRAMEWORK_PATH", "Library/Frameworks"),
@@ -528,6 +534,7 @@ fn environment_of_tests(toolchain: &Toolchain) -> Vec<(OsString, OsString)> {
 }
 
 /// Where Xcode keeps its programs.
+#[cfg(target_os = "macos")]
 fn developer(toolchain: &Toolchain) -> PathBuf {
     let said = toolchain.run("xcode-select", &["-p"], None);
     let said = said.map(|said| String::from_utf8_lossy(&said.stdout).trim().to_owned());
@@ -541,11 +548,13 @@ fn bundles_of(built: &Built) -> Vec<Bundle> {
     let said = built.toolchain.run("swift", &words, Some(&built.from));
     let said = said.map(|said| String::from_utf8_lossy(&said.stdout).trim().to_owned());
     // Without any, only the user's own command can run the tests.
+    // fault-site: swift-judge.bundles
     let entries = said.ok().and_then(|place| fs::read_dir(place).ok());
     let mut bundles = entries
         .into_iter()
         .flatten()
-        .filter_map(|entry| bundle_at(&entry.ok()?.path()))
+        .flatten()
+        .filter_map(|entry| bundle_at(&entry.path()))
         .collect::<Vec<_>>();
     bundles.sort_by(|one, other| one.name.cmp(&other.name));
     bundles
@@ -553,31 +562,43 @@ fn bundles_of(built: &Built) -> Vec<Bundle> {
 
 /// A Mac has a directory for each; elsewhere it is a program.
 fn bundle_at(path: &Path) -> Option<Bundle> {
-    let name = path.file_name()?.to_str()?;
-    let name = if cfg!(target_os = "macos") {
-        name.strip_suffix(".xctest")?
-    } else {
-        let name = name
-            .strip_suffix("-test-runner")
-            .or_else(|| name.strip_suffix(".xctest"))?;
-        path.is_file().then_some(name)?
-    };
-    Some(Bundle {
+    let name = path.file_name().and_then(OsStr::to_str);
+    let name = name.and_then(|name| {
+        #[cfg(target_os = "macos")]
+        return name.strip_suffix(".xctest");
+        #[cfg(not(target_os = "macos"))]
+        name.strip_suffix("-test-runner")
+            .or_else(|| name.strip_suffix(".xctest"))
+            .filter(|_| path.is_file())
+    });
+    name.map(|name| Bundle {
         name: name.to_owned(),
         path: path.to_owned(),
     })
 }
 
+/// What a program of tests is told to run those of XCTest: nothing where it
+/// has no others in it.
+#[cfg(not(target_os = "macos"))]
+fn for_xctest(program: &Path) -> Vec<OsString> {
+    match program.extension() {
+        Some(name) if name == "xctest" => Vec::new(),
+        _ => words(&["--testing-library", "xctest"]),
+    }
+}
+
+fn words(words: &[&str]) -> Vec<OsString> {
+    words.iter().map(OsString::from).collect()
+}
+
 /// `text` with nothing in it that a pattern reads as anything but itself.
 fn escaped(text: &str) -> String {
-    let mut pattern = String::new();
-    for letter in text.chars() {
-        if letter.is_ascii_punctuation() && letter != '_' && letter != '`' && letter != '/' {
-            pattern.push('\\');
-        }
-        pattern.push(letter);
-    }
-    pattern
+    let letters = text.chars().map(|letter| match letter {
+        '_' | '`' | '/' => letter.to_string(),
+        _ if letter.is_ascii_punctuation() => format!("\\{letter}"),
+        _ => letter.to_string(),
+    });
+    letters.collect()
 }
 
 /// How long some tests may take.
@@ -592,8 +613,8 @@ impl Trial<'_> {
         let judged = self.many_at_once(judged, workers);
         #[cfg(target_os = "macos")]
         let judged = judged.as_slice();
-        // Those whose failure did not come again are looked at with nothing
-        // else running.
+        // Those whose failure did not come again, and those that were late when
+        // the machine was, are looked at with nothing else running.
         let alone = Mutex::new(Vec::new());
         let killed = Mutex::new(Vec::new());
         crate::threads::parallel_map_up_to(judged, workers, |mutant| {
@@ -603,7 +624,14 @@ impl Trial<'_> {
             let started = Instant::now();
             let said = self.tried(mutant);
             let Said::Killed { line, by } = &said else {
-                self.record(mutant, &said, started);
+                if matches!(said, Said::Late(_)) && self.held_up(mutant) {
+                    alone
+                        .lock()
+                        .expect("no thread panics")
+                        .push((mutant, String::new()));
+                } else {
+                    self.record(mutant, &said, started);
+                }
                 return;
             };
             if self.again(mutant, *by) {
@@ -624,13 +652,18 @@ impl Trial<'_> {
         for (mutant, line) in alone {
             let started = Instant::now();
             let mut said = self.tried(mutant);
-            // Where no test fails by itself, they are to each time they run.
-            if let Said::Killed { by, .. } = &said
-                && !self.again(mutant, *by)
-            {
-                said = self.not_each_time(mutant).unwrap_or(said);
+            let compares = match &said {
+                Said::Killed { by, .. } => !self.again(mutant, *by),
+                said => *said == Said::Survived && !line.is_empty(),
+            };
+            if compares {
+                // One that names no test, as a crash does not, cannot be asked
+                // again by itself, but failed both times.
+                let failed_twice =
+                    !line.is_empty() && matches!(said, Said::Killed { by: None, .. });
+                said = self.compared(mutant, failed_twice);
             }
-            if !matches!(said, Said::Killed { .. }) {
+            if !line.is_empty() && !matches!(said, Said::Killed { .. }) {
                 self.noise
                     .lock()
                     .expect("no thread panics")
@@ -656,17 +689,42 @@ impl Trial<'_> {
             }
             doubts += 1;
             let started = Instant::now();
-            if let Some(said) = self.not_each_time(mutant) {
-                self.record(mutant, &said, started);
-            }
+            self.record(mutant, &self.compared(mutant, true), started);
         }
         doubts
     }
 
-    /// What is said of a mutant whose tests failed twice, once they do not.
-    fn not_each_time(&self, mutant: &Judged) -> Option<Said> {
-        let mut said = (2..TIMES).map(|_| self.tried(mutant));
-        said.find(|said| !matches!(said, Said::Killed { .. } | Said::Late(_)))
+    /// Whether the tests of a mutant that is late are so without it too: the
+    /// machine is held up then, and says nothing of the mutant.
+    fn held_up(&self, mutant: &Judged) -> bool {
+        let starts = self.starts_of(&mutant.tests, false);
+        let mut ended = starts.iter().map(|start| self.one(start, NONE));
+        ended.any(|ended| matches!(ended, Ended::Late(_)))
+    }
+
+    /// What is said of a mutant whose tests may have failed by chance. What
+    /// they do can hang on chance with it, as the order of a set does, and it
+    /// is what makes them fail then: so they are to fail several times with it
+    /// and never without it, unless they failed `each_time` and still do.
+    fn compared(&self, mutant: &Judged, each_time: bool) -> Said {
+        let (mut noticed, mut other) = (Vec::new(), Vec::new());
+        while noticed.len() < OFTEN && other.len() <= TRIED - OFTEN {
+            match self.tried(mutant) {
+                said @ (Said::Killed { .. } | Said::Late(_)) => noticed.push(said),
+                said => other.push(said),
+            }
+        }
+        let without = Judged {
+            id: mutant.id,
+            number: NONE,
+            tests: mutant.tests.clone(),
+            outside: mutant.outside,
+        };
+        let is_its_own = noticed.len() == OFTEN
+            && (each_time && other.is_empty()
+                || (0..TRIED).all(|_| self.tried(&without) == Said::Survived));
+        let said = if is_its_own { noticed } else { other };
+        said.into_iter().next_back().unwrap_or(Said::Survived)
     }
 
     pub(crate) fn record(&self, mutant: &Judged, said: &Said, started: Instant) {
@@ -710,8 +768,11 @@ impl Trial<'_> {
     }
 
     fn asked(&self, mutant: &Judged, by_suite: bool) -> Said {
-        let mut unclear = false;
-        for start in self.starts_of(&mutant.tests, by_suite) {
+        let starts = self.starts_of(&mutant.tests, by_suite);
+        // One whose bundle is nowhere to be found cannot be started by itself.
+        let started = starts.iter().map(|start| start.tests.len()).sum::<usize>();
+        let mut unclear = started < mutant.tests.len();
+        for start in starts {
             match self.twice_late(&start, mutant.number) {
                 Ended::Passed => {}
                 Ended::Short => unclear = true,
@@ -776,7 +837,7 @@ impl Trial<'_> {
             return self.hosted_starts(tests, by_suite);
         }
         let mut groups = BTreeMap::<_, Vec<usize>>::new();
-        for test in tests {
+        tests.iter().for_each(|test| {
             let one = &self.tests[*test];
             let suite = one
                 .name
@@ -788,13 +849,15 @@ impl Trial<'_> {
                 .entry((module, one.is_xctest, suite))
                 .or_default()
                 .push(*test);
-        }
+        });
         let mut groups = groups.into_iter().collect::<Vec<_>>();
         groups.sort_by_key(|(_, tests)| self.took(tests));
         let starts = groups.iter().flat_map(|((module, is_xctest, _), tests)| {
             let bundle = self.bundle_of(module);
-            let parts = tests.chunks(TOGETHER);
-            parts.filter_map(move |tests| Some(self.start(bundle?, *is_xctest, tests)))
+            bundle.into_iter().flat_map(move |bundle| {
+                let parts = tests.chunks(TOGETHER);
+                parts.map(move |tests| self.start(bundle, *is_xctest, tests))
+            })
         });
         starts.collect()
     }
@@ -820,43 +883,14 @@ impl Trial<'_> {
 
     fn start(&self, bundle: &Bundle, is_xctest: bool, tests: &[usize]) -> Start {
         let names = tests.iter().map(|test| self.tests[*test].name.as_str());
-        let words = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
-        let list = || names.clone().collect::<Vec<_>>().join(",");
-        let filters = || {
-            names.clone().flat_map(|name| {
+        let (program, arguments) = if is_xctest {
+            self.xctest(bundle, &names.collect::<Vec<_>>().join(","))
+        } else {
+            let filters = names.flat_map(|name| {
                 let name = name.split('(').next().unwrap_or_default();
                 ["--filter".into(), format!("^{}\\(", escaped(name)).into()]
-            })
-        };
-        let path = &bundle.path;
-        let (program, arguments) = if cfg!(target_os = "macos") {
-            if is_xctest {
-                let agent = "Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest";
-                let mut arguments = words(&["-XCTest", &list()]);
-                arguments.push(path.into());
-                (self.developer().join(agent), arguments)
-            } else {
-                let binary = path.join("Contents/MacOS").join(&bundle.name);
-                let helper = "libexec/swift/pm/swiftpm-testing-helper";
-                // `usr/lib/swift/host` is where the toolchain's libraries are.
-                let toolchain = self.built.toolchain.host.ancestors().nth(3);
-                let mut arguments = words(&["--test-bundle-path"]);
-                arguments.extend([binary.clone().into(), binary.into()]);
-                arguments.extend(words(&["--testing-library", "swift-testing"]));
-                arguments.extend(filters());
-                (toolchain.unwrap_or(Path::new("/")).join(helper), arguments)
-            }
-        } else if is_xctest {
-            let mut arguments = Vec::new();
-            if path.extension() != Some(OsStr::new("xctest")) {
-                arguments = words(&["--testing-library", "xctest"]);
-            }
-            arguments.push(list().into());
-            (path.clone(), arguments)
-        } else {
-            let mut arguments = words(&["--testing-library", "swift-testing"]);
-            arguments.extend(filters());
-            (path.clone(), arguments)
+            });
+            self.swift_testing(bundle, filters)
         };
         Start {
             program,
@@ -865,7 +899,53 @@ impl Trial<'_> {
         }
     }
 
+    /// What runs the tests of XCTest in `list`.
+    #[cfg(not(target_os = "macos"))]
+    fn xctest(&self, bundle: &Bundle, list: &str) -> (PathBuf, Vec<OsString>) {
+        let mut arguments = for_xctest(&bundle.path);
+        arguments.push(list.into());
+        (bundle.path.clone(), arguments)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn xctest(&self, bundle: &Bundle, list: &str) -> (PathBuf, Vec<OsString>) {
+        let agent = "Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest";
+        let mut arguments = words(&["-XCTest", list]);
+        arguments.push((&bundle.path).into());
+        (self.developer().join(agent), arguments)
+    }
+
+    /// What runs the tests of Swift Testing that `filters` find.
+    #[cfg(not(target_os = "macos"))]
+    fn swift_testing(
+        &self,
+        bundle: &Bundle,
+        filters: impl Iterator<Item = OsString>,
+    ) -> (PathBuf, Vec<OsString>) {
+        let mut arguments = words(&["--testing-library", "swift-testing"]);
+        arguments.extend(filters);
+        (bundle.path.clone(), arguments)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn swift_testing(
+        &self,
+        bundle: &Bundle,
+        filters: impl Iterator<Item = OsString>,
+    ) -> (PathBuf, Vec<OsString>) {
+        let binary = bundle.path.join("Contents/MacOS").join(&bundle.name);
+        let helper = "libexec/swift/pm/swiftpm-testing-helper";
+        // `usr/lib/swift/host` is where the toolchain's libraries are.
+        let toolchain = self.built.toolchain.host.ancestors().nth(3);
+        let mut arguments = words(&["--test-bundle-path"]);
+        arguments.extend([binary.clone().into(), binary.into()]);
+        arguments.extend(words(&["--testing-library", "swift-testing"]));
+        arguments.extend(filters);
+        (toolchain.unwrap_or(Path::new("/")).join(helper), arguments)
+    }
+
     /// Xcode's directory, as the environment of the tests has it.
+    #[cfg(target_os = "macos")]
     fn developer(&self) -> PathBuf {
         let mut frameworks = self.environment.iter().rev();
         let frameworks = frameworks.find(|(name, _)| name == "DYLD_LIBRARY_PATH");
@@ -968,18 +1048,23 @@ impl Trial<'_> {
         // of that file's that begins above it.
         let (file, at) = place_of(line)?;
         let begins = tests.iter().filter_map(|test| {
-            let (of, begins) = self.tests[*test].place.as_ref()?;
-            (*of == file && *begins <= at).then_some((*begins, *test))
+            let place = self.tests[*test].place.as_ref();
+            place.map(|(of, begins)| (of, *begins, *test))
         });
-        begins.max().map(|(_, test)| test)
+        let begins = begins.filter(|(of, ..)| **of == file);
+        let begins = begins.map(|(_, begins, test)| (begins, test));
+        begins
+            .filter(|(begins, _)| *begins <= at)
+            .max()
+            .map(|(_, test)| test)
     }
 }
 
 /// The file and the line of ` at PricesTests.swift:12:3`.
 fn place_of(line: &str) -> Option<(String, usize)> {
     line.match_indices(" at ").find_map(|(at, mark)| {
-        let mut parts = line[at + mark.len()..].split(':');
-        let (file, line) = (parts.next()?, parts.next()?);
+        let (file, rest) = line[at + mark.len()..].split_once(':')?;
+        let line = rest.split_once(':').map_or(rest, |(line, _)| line);
         let line = line.parse().ok()?;
         file.ends_with(".swift").then(|| (file.to_owned(), line))
     })
@@ -1025,7 +1110,7 @@ fn started_in(line: &str) -> Option<String> {
     }
     let name = name.trim_start_matches("-[").trim_end_matches(']');
     let (class, method) = name.rsplit_once([' ', '.'])?;
-    let class = class.rsplit('.').next()?;
+    let class = class.rsplit_once('.').map_or(class, |(_, class)| class);
     Some(format!(".{class}/{method}"))
 }
 
@@ -1044,6 +1129,8 @@ fn ran_in(line: &str) -> Option<usize> {
 #[derive(Default)]
 struct Heard {
     failure: Option<(String, Option<String>)>,
+    /// The test of XCTest that it started last.
+    running: Option<String>,
     ran: usize,
     /// What it wrote last.
     last: String,
@@ -1059,28 +1146,37 @@ pub(crate) fn watched(
     stops: bool,
 ) -> (Ended, usize) {
     let failed = |line: String| (Ended::Failed(line, None), 0);
-    let Ok((read, write)) = std::io::pipe() else {
-        return failed("no pipe could be made".into());
-    };
-    let Ok(other) = write.try_clone() else {
-        return failed("no pipe could be made".into());
-    };
-    command.stdin(Stdio::null()).stdout(write).stderr(other);
+    let pipe = std::io::pipe();
+    let pipe = pipe.and_then(|(read, write)| write.try_clone().map(|other| (read, write, other)));
     process_group(command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: it only sets a limit of the new process.
+        unsafe {
+            command.pre_exec(|| {
+                crate::child_signal_guard::leave_no_core();
+                Ok(())
+            });
+        }
+    }
     let started = Instant::now();
-    // fault-site: swift-judge.start
-    let launched = command.launch();
+    let launched = pipe.and_then(|(read, write, other)| {
+        command.stdin(Stdio::null()).stdout(write).stderr(other);
+        // fault-site: swift-judge.start
+        command.launch().map(|child| (child, read))
+    });
     // The ends that it writes to are its own from here on.
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = match launched {
-        Ok(child) => child,
+    let (mut child, read) = match launched {
+        Ok(launched) => launched,
         Err(error) => return failed(error.to_string()),
     };
     let _registered = register_group(&child);
     let (tell, told) = mpsc::channel();
-    let heard = crate::threads::spawn(move || {
-        let mut heard = Heard::default();
-        let mut running = None;
+    let heard = Arc::new(Mutex::new(Heard::default()));
+    let hears = heard.clone();
+    crate::threads::background(move || {
         let mut read = BufReader::new(read);
         let mut line = Vec::new();
         while read
@@ -1088,19 +1184,19 @@ pub(crate) fn watched(
             .is_ok_and(|count| count > 0)
         {
             let text = String::from_utf8_lossy(&line);
-            running = started_in(&text).or(running);
+            let mut heard = hears.lock().expect("no thread panics");
+            heard.running = started_in(&text).or(heard.running.take());
             heard.ran = heard.ran.max(ran_in(&text).unwrap_or_default());
             if !text.trim().is_empty() {
                 heard.last = text.trim().chars().take(300).collect();
             }
             if stops && heard.failure.is_none() && says_failed(&text) {
                 let text = text.trim().chars().take(300).collect();
-                heard.failure = Some((text, running.clone()));
+                heard.failure = Some((text, heard.running.clone()));
                 let _ = tell.send(());
             }
             line.clear();
         }
-        heard
     });
     let mut late = None;
     let status = loop {
@@ -1122,12 +1218,18 @@ pub(crate) fn watched(
             break None;
         }
     };
-    // What it started and left behind would keep the pipe open.
-    kill_group(&mut child);
+    // What it started and left behind would keep the pipe open. On Linux
+    // `swift test` starts the tests in a group of their own.
     if status.is_none() {
+        kill_tree(&mut child);
         let _ = child.wait();
+    } else {
+        kill_group(&mut child);
     }
-    let heard = heard.join().unwrap_or_default();
+    // What a process that is gone left in such a group is nowhere to be found,
+    // and is not waited for.
+    while told.recv_timeout(LEFT).is_ok() {}
+    let heard = std::mem::take(&mut *heard.lock().expect("no thread panics"));
     let ended = match (heard.failure, late, status) {
         (Some((line, running)), ..) => Ended::Failed(line, running),
         (None, Some(why), _) => Ended::Late(why),
@@ -1135,7 +1237,7 @@ pub(crate) fn watched(
         (None, None, status) => {
             let how = status.map(|status| status.to_string());
             let how = [how.unwrap_or_default(), heard.last];
-            Ended::Failed(how.join(": "), None)
+            Ended::Failed(how.join(": "), heard.running)
         }
     };
     (ended, heard.ran)
@@ -1146,6 +1248,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_program_of_tests_is_known_by_its_name() {
+        let named = format!("supercov-swift-judge-{}", std::process::id());
+        let root = std::env::temp_dir().join(named);
+        std::fs::create_dir_all(root.join("Directory-test-runner")).unwrap();
+        for file in ["ShopTests-test-runner", "Old.xctest", "Shop.swiftmodule"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let of = |file: &str| bundle_at(&root.join(file)).map(|bundle| bundle.name);
+        assert_eq!(of("Old.xctest").as_deref(), Some("Old"));
+        let ours = (!cfg!(target_os = "macos")).then_some("ShopTests");
+        assert_eq!(of("ShopTests-test-runner").as_deref(), ours);
+        for other in ["Directory-test-runner", "Shop.swiftmodule", ".."] {
+            assert_eq!(of(other), None, "{other}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(for_xctest(Path::new("Old.xctest")).is_empty());
+            assert_eq!(for_xctest(Path::new("Shop-test-runner")).len(), 2);
+            assert_eq!(for_xctest(Path::new("runner")).len(), 2);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_failure_names_where_it_is() {
         let said = "✘ Test sum() recorded an issue at PricesTests.swift:12:3: no";
         assert_eq!(place_of(said), Some(("PricesTests.swift".into(), 12)));
@@ -1154,6 +1280,7 @@ mod tests {
             "looked at 12:3",
             "looked at A.swift",
             "at A.swift:b:c",
+            "looked at A.swift:b:c",
         ] {
             assert_eq!(place_of(said), None, "{said}");
         }
@@ -1238,8 +1365,14 @@ mod tests {
     #[test]
     fn a_test_process_is_ended_once_it_has_said_enough() {
         let most = u64::MAX;
-        let passed = "echo 'Executed 2 tests, with 0 failures'";
+        let passed = "echo; echo 'Executed 2 tests, with 0 failures'";
         assert_eq!(sh(passed, 9, most, true), (Ended::Passed, 2));
+        // A crash is over at once, whatever would keep what it leaves.
+        #[cfg(target_os = "linux")]
+        {
+            let limited = "grep -Eq 'core file size +1 +1 ' /proc/self/limits";
+            assert_eq!(sh(limited, 9, most, true).0, Ended::Passed);
+        }
         // What closed its output has not ended.
         let quiet = "exec >&- 2>&-; sleep 0.1";
         assert_eq!(sh(quiet, 9, most, true), (Ended::Passed, 0));
@@ -1252,7 +1385,41 @@ mod tests {
         assert_eq!(sh("echo 'a: error: no'", 9, most, false).0, Ended::Passed);
         let ended = sh("echo no; exit 3", 9, most, true).0;
         assert_eq!(ended, Ended::Failed("exit status: 3: no".into(), None));
+        // A crash is of the test that ran.
+        let crashing = "echo \"Test Case 'C.test' started\"; exit 3";
+        let Ended::Failed(_, running) = sh(crashing, 9, most, true).0 else {
+            panic!("it failed");
+        };
+        assert_eq!(running.as_deref(), Some(".C/test"));
         let late = |why: &str| Ended::Late(why.into());
+        // What it started in a group of its own ends with it, and holds
+        // nothing up where it is the only one that is left.
+        let apart = "perl -e 'setpgrp; sleep 60' & echo $! > \"$0\"; ";
+        let place = std::env::temp_dir().join(format!("supercov-apart-{}", std::process::id()));
+        let apart_then = |then: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", &format!("{apart}{then}")]).arg(&place);
+            let ended = watched(&mut command, Duration::from_secs(1), most, false).0;
+            let started = std::fs::read_to_string(&place).unwrap();
+            (ended, started.trim().parse::<i32>().unwrap())
+        };
+        let since = Instant::now();
+        let (ended, started) = apart_then("wait");
+        assert_eq!(ended, late("no end after 1 s"));
+        // SAFETY: signal 0 only asks whether there is such a process.
+        let is_there = |process| unsafe { libc::kill(process, 0) } == 0;
+        while is_there(started) {
+            assert!(
+                since.elapsed() < Duration::from_secs(9),
+                "it is still there"
+            );
+            std::thread::sleep(LOOK);
+        }
+        let (ended, started) = apart_then("sleep 0.3; echo no; exit 3");
+        assert_eq!(ended, Ended::Failed("exit status: 3: no".into(), None));
+        // SAFETY: it was started here.
+        unsafe { libc::kill(started, libc::SIGKILL) };
+        std::fs::remove_file(&place).unwrap();
         assert_eq!(sh("sleep 60", 0, most, true).0, late("no end after 0 s"));
         assert_eq!(
             sh("sleep 60", 50, 1024, true).0,

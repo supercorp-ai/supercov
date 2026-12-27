@@ -543,6 +543,7 @@ fn a_cpp_run_whose_own_step_fails_says_so() {
     }
     let command = ["--", "make", "test"];
     for fault in [
+        "fs.canonicalize#main.cpp-program",
         "fs.canonicalize#cpp-run.canonicalize",
         "fs.create_dir_all#lifecycle.recover-abandoned-runs",
         "fs.read_dir#cpp-project.walk.read-dir",

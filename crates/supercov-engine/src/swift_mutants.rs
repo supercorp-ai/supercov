@@ -70,12 +70,11 @@ fn of_file(file: &str, text: &Text, source: &Source) -> Vec<CandidateMutant> {
         let statements = records.statements.iter().map(|it| (it.start, it.end));
         let functions = records.functions.iter().map(|it| (it.start, it.end));
         let (statement, function) = (around(statements, mutant), around(functions, mutant));
-        let inside =
-            statement
-                .zip(function)
-                .is_some_and(|((start, end), (function, function_end))| {
-                    function <= start && end <= function_end
-                });
+        // Both are around the mutant, so one of them is around the other.
+        let inside = statement.zip(function);
+        let inside = inside.is_some_and(|(statement, function)| {
+            statement.1 - statement.0 <= function.1 - function.0
+        });
         CandidateMutant {
             statement: statement.map(|span| link("statement", span)),
             function: function.map(|span| link("function", span)),
@@ -87,10 +86,7 @@ fn of_file(file: &str, text: &Text, source: &Source) -> Vec<CandidateMutant> {
 }
 
 /// The entry of a run's archive that lists its mutants.
-pub(crate) fn listed(
-    packages: &[(PathBuf, Package)],
-    measured: &Measured,
-) -> Result<EvidenceArchiveEntry, String> {
+pub(crate) fn listed(packages: &[(PathBuf, Package)], measured: &Measured) -> EvidenceArchiveEntry {
     let files = packages.iter().flat_map(|(_, package)| &package.files);
     let files = files
         .filter_map(|(file, source)| Some((file, source, measured.sources.get(file)?)))
@@ -104,8 +100,8 @@ pub(crate) fn listed(
         MUTANT_SET,
         listed.into_iter().collect::<BTreeMap<_, _>>(),
     );
-    Ok(EvidenceArchiveEntry {
+    EvidenceArchiveEntry {
         path: "mutants.json".into(),
-        contents: serde_json::to_vec(&list).map_err(|error| error.to_string())?,
-    })
+        contents: serde_json::to_vec(&list).expect("plain data serializes"),
+    }
 }

@@ -2932,7 +2932,8 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
         };
     }
     if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::Cpp] {
-        let program = std::env::current_exe().and_then(fs::canonicalize);
+        // fault-site: main.cpp-program
+        let program = std::env::current_exe().and_then(|path| fs::canonicalize(path));
         let program = match program {
             Ok(program) => program,
             Err(error) => {
