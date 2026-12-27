@@ -397,6 +397,20 @@ fn statements(block: Node) -> Vec<Node> {
     named.filter(|node| node.kind() != "comment").collect()
 }
 
+/// Whether this label is that of a `switch` that has no braces. The grammar
+/// has none such: it reads the `switch` as an error, and all that follows in
+/// the block as this label's.
+fn is_of_a_bare_switch(label: Node) -> bool {
+    label.prev_sibling().is_some_and(|before| {
+        let begins = before.child(0).is_some_and(|word| word.kind() == "switch");
+        let bare = before.is_error() && begins && before.child_count() == 2;
+        let last = before.child_count().checked_sub(1);
+        let ends = last.and_then(|last| before.child(last));
+        let empty = before.kind() == "case_statement" && ends.is_some_and(|end| end.kind() == ":");
+        bare || empty && is_of_a_bare_switch(before)
+    })
+}
+
 fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
     children(node)
         .into_iter()
@@ -1465,6 +1479,11 @@ impl<'s> Collector<'s> {
         // `if` without braces holds.
         let labeled = matches!(node.kind(), "labeled_statement" | "case_statement");
         let mut numbers = reached;
+        if node.kind() == "case_statement" && is_of_a_bare_switch(node) {
+            // Braces around all it is read to hold would take in what follows.
+            let now = after(End::Unknown, Vec::new());
+            return (self.case(node, now), Vec::new());
+        }
         if (numbers.is_empty() || labeled || !first.is_empty())
             && node.kind() != "declaration"
             && self.stands_alone(node)
@@ -1956,6 +1975,26 @@ impl<'s> Collector<'s> {
             return End::Unknown;
         };
         let past = colon.end_byte();
+        if is_of_a_bare_switch(node) {
+            self.limitation(
+                (start, past),
+                "switch-not-observed",
+                true,
+                "which case a `switch` without braces chose is not observed, only what it runs",
+            );
+            let inner = statements(node);
+            let mut inner = inner.iter().filter(|inner| inner.start_byte() >= past);
+            let Some(only) = inner.next() else {
+                return End::Unknown;
+            };
+            self.nested(*only, Vec::new(), Vec::new());
+            let rest = inner.copied().collect::<Vec<_>>();
+            let now = after(End::Unknown, Vec::new());
+            return match self.sequence(&rest, now, only.end_byte(), node) {
+                End::Through => End::Unknown,
+                end => end,
+            };
+        }
         let number = self.numbers(start, 1);
         let mut hit = self.hit(number).to_vec();
         let mut chosen = number;
@@ -2642,6 +2681,56 @@ mod tests {
         let points = plan.points.iter();
         let of = |point: &CppPoint| (point.meta.line, point.numbers.clone());
         points.map(of).collect()
+    }
+
+    /// The source as it is compiled, without what is put in front of it.
+    fn written(source: &str) -> (String, Vec<String>) {
+        let mut macros = Macros::default();
+        macros.collect(source.as_bytes());
+        macros.classify();
+        let plan = instrument("a.c", source.as_bytes(), false, &macros);
+        let limits = plan
+            .limitations
+            .iter()
+            .map(|limit| limit.value["kind"].to_string());
+        let limits = limits.collect();
+        let written = crate::cpp_writer::write(source.as_bytes(), &plan.edits, 0, &BTreeSet::new());
+        let text = String::from_utf8(written.text).unwrap();
+        // One number is as good as another here.
+        let mut parts = text.split("__SCV_X(");
+        let mut text = parts.next().unwrap().to_owned();
+        for part in parts {
+            text.push_str("HIT ");
+            text.push_str(part.split_once(");").unwrap().1);
+        }
+        (text, limits)
+    }
+
+    #[test]
+    fn a_switch_without_braces_takes_in_nothing_that_follows() {
+        for (source, expected) in [
+            (
+                "int f(int v) { switch (v) case 1: v++; return v; }",
+                "switch (v) case 1: {HIT v++;} HIT return v; }",
+            ),
+            (
+                "int f(int v) { switch (v) case 1: case 2: v++; return v; }",
+                "switch (v) case 1: case 2: {HIT v++;} HIT return v; }",
+            ),
+            (
+                "int f(int v) { while (v) switch (v) default: v--; return v; }",
+                "switch (v) default: {HIT v--;} HIT return v; }",
+            ),
+            (
+                "int f(int v) { switch (v) case 1: ; return v; }",
+                "switch (v) case 1: {HIT ;} HIT return v; }",
+            ),
+        ] {
+            let (text, limits) = written(source);
+            assert!(text.contains(expected), "{text}");
+            assert!(limits.iter().all(|kind| kind == "\"switch-not-observed\""));
+            assert!(!limits.is_empty());
+        }
     }
 
     #[test]
