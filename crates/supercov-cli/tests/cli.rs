@@ -1091,7 +1091,8 @@ fn a_package_run_leaves_no_way_to_its_repositorys_other_packages() {
     for fault in [
         "fs.read_dir#workspace.clear-around.read-dir",
         "fs.read_dir entry#workspace.clear-around.read-dir",
-        "fs.symlink_metadata#workspace.clear-around.symlink-metadata",
+        "fs.file_type#workspace.clear-around.file-type",
+        "fs.remove_file#workspace.clear-around.remove",
     ] {
         let ran =
             project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
@@ -24311,17 +24312,17 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         ),
         (
             "fs.create_dir_all",
-            "workspace.link-dependencies.create-dir-all",
+            "workspace.link-modules.directory",
             ".dependencies: injected",
         ),
         (
             "fs.create_dir_all",
-            "workspace.link-tools.create-dir-all",
+            "workspace.link-modules.tools",
             ".dependencies/.bin: injected",
         ),
         (
             "fs.create_dir_all",
-            "workspace.link-package.create-dir-all",
+            "workspace.link-package.scope",
             ".dependencies/@scope: injected",
         ),
         (
@@ -24357,7 +24358,7 @@ fn a_run_whose_dependencies_cannot_be_linked_into_the_copy_says_so() {
         ),
         (
             "fs.create_dir_all",
-            "workspace.link-tools.create-dir-all@2",
+            "workspace.link-nested-node-modules.tools",
             "/.bin: injected",
         ),
         (

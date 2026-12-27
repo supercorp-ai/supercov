@@ -94,3 +94,147 @@ pub(crate) fn remove(root: &Path, path: &Path) -> Result<(), WorkspaceError> {
         Err(_) => Ok(()),
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    use super::*;
+
+    /// A project, and where in its store the links are.
+    fn project() -> (crate::test_directory::TestDirectory, PathBuf) {
+        let root = tempfile::tempdir().unwrap().keep();
+        let root = crate::test_directory::TestDirectory::adopt(root);
+        let at = root.join(".supercov/links");
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        (root, at)
+    }
+
+    fn corrected(root: &Path, at: &Path) -> Result<(), WorkspaceError> {
+        let mut links = Links::at(root, at.to_owned())?;
+        links.link("a".as_ref(), Path::new("/to/a"))?;
+        links.link("b".as_ref(), Path::new("/to/b"))?;
+        let mut scope = links.directory("@scope".as_ref())?;
+        scope.link("c".as_ref(), Path::new("../c"))?;
+        scope.done()?;
+        let note = links.free("note".as_ref())?;
+        fs::write(&note, "new").map_err(|error| io_error(&note, error))?;
+        links.done()
+    }
+
+    /// Each entry, by its name and what it says.
+    fn entries(at: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for directory in ["", "@scope"] {
+            for entry in fs::read_dir(at.join(directory)).unwrap() {
+                let path = entry.unwrap().path();
+                let what = match fs::read_link(&path) {
+                    Ok(to) => format!("-> {}", to.display()),
+                    Err(_) => fs::read_to_string(&path).unwrap_or("directory".into()),
+                };
+                let name = path.strip_prefix(at).unwrap().display();
+                found.push(format!("{name} {what}"));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    const RIGHT: [&str; 5] = [
+        "@scope directory",
+        "@scope/c -> ../c",
+        "a -> /to/a",
+        "b -> /to/b",
+        "note new",
+    ];
+
+    /// What a command or another run left in place of each entry, and beside
+    /// them.
+    fn spoil(at: &Path) {
+        for name in ["b", "note"] {
+            fs::remove_file(at.join(name)).unwrap();
+        }
+        symlink("/to/another", at.join("b")).unwrap();
+        fs::create_dir(at.join("note")).unwrap();
+        fs::write(at.join("note/inner"), "").unwrap();
+        fs::write(at.join("@scope/left"), "").unwrap();
+        symlink("/gone", at.join("left")).unwrap();
+        fs::create_dir(at.join(".cache")).unwrap();
+        fs::write(at.join(".cache/inner"), "").unwrap();
+    }
+
+    #[test]
+    fn what_is_as_it_is_to_be_stays_and_the_rest_is_made_anew() {
+        let (root, at) = project();
+        let is = |name: &str| {
+            let there = fs::symlink_metadata(at.join(name)).unwrap();
+            (there.ino(), there.ctime_nsec())
+        };
+        corrected(&root, &at).unwrap();
+        assert_eq!(entries(&at), RIGHT);
+        let made = [is("a"), is("@scope/c")];
+        spoil(&at);
+        assert_ne!(entries(&at), RIGHT);
+        corrected(&root, &at).unwrap();
+        assert_eq!(entries(&at), RIGHT);
+        assert_eq!([is("a"), is("@scope/c")], made);
+        // A directory of links in place of which something else is.
+        for link in [true, false] {
+            fs::remove_dir_all(&at).unwrap();
+            if link {
+                symlink("/elsewhere", &at).unwrap();
+            } else {
+                fs::write(&at, "").unwrap();
+            }
+            corrected(&root, &at).unwrap();
+            assert_eq!(entries(&at), RIGHT);
+        }
+        // A link that cannot be read is made again.
+        let read = crate::fault::during("fs.read_link", || corrected(&root, &at));
+        read.unwrap();
+        assert_eq!(entries(&at), RIGHT);
+    }
+
+    #[test]
+    fn each_step_that_fails_is_said() {
+        let unremovable = "fs.remove_file,fs.remove_dir";
+        for (fault, there) in [
+            ("fs.create_dir_all", "nothing"),
+            ("fs.symlink", "nothing"),
+            ("fs.create_dir_all@2", "nothing"),
+            ("fs.read_dir", "links"),
+            ("fs.read_dir entry", "links"),
+            (unremovable, "a file"),
+            // Another link in place of `b`.
+            (unremovable, "spoiled links"),
+            // The scope's, and what is left over.
+            ("fs.remove_file@2,fs.remove_dir@1", "spoiled links"),
+            ("fs.remove_file@3,fs.remove_dir@1", "spoiled links"),
+        ] {
+            let (root, at) = project();
+            match there {
+                "nothing" => {}
+                "a file" => fs::write(&at, "").unwrap(),
+                _ => corrected(&root, &at).unwrap(),
+            }
+            if there == "spoiled links" {
+                spoil(&at);
+            }
+            let made = crate::fault::during(fault, || corrected(&root, &at));
+            assert!(
+                matches!(made, Err(WorkspaceError::Io { .. })),
+                "{fault} with {there}"
+            );
+        }
+        // Only a directory of the project's store goes into its trash.
+        let (root, _) = project();
+        let (elsewhere, at) = project();
+        fs::create_dir(&at).unwrap();
+        assert!(matches!(
+            remove(&root, &at),
+            Err(WorkspaceError::Lifecycle(_))
+        ));
+        assert!(at.is_dir());
+        remove(&elsewhere, &elsewhere.join("nothing")).unwrap();
+    }
+}

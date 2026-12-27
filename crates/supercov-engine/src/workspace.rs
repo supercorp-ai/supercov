@@ -381,13 +381,10 @@ struct Around<'a, Operations> {
 }
 
 impl<Operations: WorkspaceOperations> Around<'_, Operations> {
-    /// Lays out what `directory` of the tree has, except the project.
+    /// Lays out what `directory` of the tree has, except the project, and
+    /// nothing else: a run that was killed has cleared nothing.
     fn level(&mut self, directory: &Path) {
-        // The last run's `node_modules`, where the checkout has none now.
-        let modules = directory.join("node_modules");
-        if fs::symlink_metadata(self.tree.join(&modules)).is_err() {
-            let _ = remove(self.root, &self.copy.join(&modules));
-        }
+        let mut there = self.left_in(directory);
         // fault-site: workspace.link-repository-around
         let entries = fs::read_dir(self.tree.join(directory))
             .into_iter()
@@ -411,11 +408,36 @@ impl<Operations: WorkspaceOperations> Around<'_, Operations> {
                         | "bun.lockb"
                 )
             );
-            let local = directory.join(name);
+            let local = directory.join(&name);
             if !left && !self.project.starts_with(&local) {
+                there.remove(&name);
                 self.entry(&local);
             }
         }
+        for name in there {
+            // fault-site: workspace.around.left
+            let _ = remove(self.root, &self.copy.join(directory).join(name));
+        }
+    }
+
+    /// The names of what is in the copy's `directory` from the last run, but
+    /// for the copy itself and what this run has beside it
+    /// ([`beside_copy`], [`transaction_path`]).
+    fn left_in(&self, directory: &Path) -> BTreeSet<std::ffi::OsString> {
+        let name = self.project.file_name().expect(NAMED).to_string_lossy();
+        let own = format!(".{name}.");
+        // fault-site: workspace.around.read-dir
+        fs::read_dir(self.copy.join(directory))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| {
+                let is_own = self.project.parent() == Some(directory)
+                    && name.to_string_lossy().starts_with(&own);
+                !is_own && !self.project.starts_with(directory.join(name))
+            })
+            .collect()
     }
 
     /// Makes the copy's `local` what it is to be, whatever the last run left
@@ -8252,6 +8274,374 @@ mod tests {
     fn text_of(link: &Path) -> String {
         let text = std::fs::read_link(link);
         text.map_or_else(|_| "no link".into(), |text| text.display().to_string())
+    }
+
+    #[cfg(unix)]
+    fn link_in(tree: &Path, at: &str, to: &str) {
+        let at = tree.join(at);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(to, at).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn file_in(tree: &Path, at: &str) {
+        let at = tree.join(at);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, "as it was").unwrap();
+    }
+
+    /// Everything in `directory`, by its path: what a link says, what a file
+    /// holds.
+    #[cfg(unix)]
+    fn laid_out(directory: &Path) -> BTreeMap<PathBuf, String> {
+        let mut found = BTreeMap::new();
+        let mut directories = vec![directory.to_owned()];
+        while let Some(at) = directories.pop() {
+            for entry in fs::read_dir(&at).unwrap() {
+                let path = entry.unwrap().path();
+                let what = if let Ok(text) = fs::read_link(&path) {
+                    format!("-> {}", text.display())
+                } else if path.is_dir() {
+                    directories.push(path.clone());
+                    "a directory".into()
+                } else {
+                    fs::read_to_string(&path).unwrap()
+                };
+                found.insert(path.strip_prefix(directory).unwrap().to_owned(), what);
+            }
+        }
+        found
+    }
+
+    /// Which file is at `path`, and when it was made: one that was made anew is
+    /// another.
+    #[cfg(unix)]
+    fn made(path: &Path) -> (u64, i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        let there = fs::symlink_metadata(path).unwrap();
+        (there.ino(), there.ctime(), there.ctime_nsec())
+    }
+
+    /// [`repository`] with every kind of entry a `node_modules` and a store
+    /// have, and what lays out copy `number` of its package `own` in it: the
+    /// tree around the copy.
+    #[cfg(unix)]
+    fn repository_of_each_kind() -> (
+        crate::test_directory::TestDirectory,
+        impl Fn(usize, &str) -> PathBuf,
+    ) {
+        let tree = repository();
+        for file in [
+            "node_modules/.modules.yaml",
+            "node_modules/@s/real/index.js",
+            "node_modules/.pnpm/node_modules/real/index.js",
+            "node_modules/.pnpm/node_modules/.bin/tool",
+            "node_modules/.bin/biome",
+        ] {
+            file_in(&tree, file);
+        }
+        link_in(
+            &tree,
+            "node_modules/@s/third",
+            "../.pnpm/third@1/node_modules/third",
+        );
+        link_in(
+            &tree,
+            "node_modules/.pnpm/node_modules/@s/fifth",
+            "../../fifth@1/node_modules/fifth",
+        );
+        let root = tree.join("packages/own");
+        let copy = move |number: usize, fault: &str| {
+            let command = ["npx", "vitest"].map(String::from);
+            // Two changes within one tick of the clock look like one.
+            let _ = fs::remove_file(root.join(".supercov/cache/own-dependents.json"));
+            let beside = Beside::of(&root, &command);
+            let container = root.join(".supercov/workspaces");
+            let around = container.join(copy_directory_name(number)).join("tree");
+            let workspace = around.join("packages/own");
+            fs::create_dir_all(&workspace).unwrap();
+            crate::fault::during(fault, || {
+                link_repository_around(&root, &workspace, &beside, &mut OrdinaryCopyOperations)
+            });
+            around
+        };
+        (tree, copy)
+    }
+
+    /// Around a package's copy the links of the last run are corrected, also
+    /// where it was killed and has cleared nothing: they end as those around a
+    /// copy that is the first one.
+    #[cfg(unix)]
+    #[test]
+    fn what_the_last_run_left_around_a_copy_is_corrected() {
+        type Change = (&'static str, fn(&Path, &Path));
+        let changes: [Change; 8] = [
+            ("nothing", |_, _| {}),
+            ("a package was installed", |tree, _| {
+                file_in(
+                    tree,
+                    "node_modules/.pnpm/sixth@1/node_modules/sixth/index.js",
+                );
+                link_in(
+                    tree,
+                    "node_modules/.pnpm/node_modules/sixth",
+                    "../sixth@1/node_modules/sixth",
+                );
+                link_in(
+                    tree,
+                    "node_modules/sixth",
+                    ".pnpm/sixth@1/node_modules/sixth",
+                );
+            }),
+            ("a package was removed", |tree, _| {
+                fs::remove_dir_all(tree.join("node_modules/.pnpm/fifth@1")).unwrap();
+                for link in [
+                    "node_modules/fifth",
+                    "node_modules/.bin/fifth",
+                    "node_modules/.pnpm/node_modules/fifth",
+                    "node_modules/.pnpm/node_modules/@s/fifth",
+                    "packages/own/node_modules/fifth",
+                ] {
+                    fs::remove_file(tree.join(link)).unwrap();
+                }
+            }),
+            ("a package has another version", |tree, _| {
+                let store = tree.join("node_modules/.pnpm");
+                fs::rename(store.join("third@1"), store.join("third@2")).unwrap();
+                for link in [
+                    "node_modules/third",
+                    "node_modules/@s/third",
+                    "packages/own/node_modules/third",
+                ] {
+                    let link = tree.join(link);
+                    let text = text_of(&link).replace("third@1", "third@2");
+                    fs::remove_file(&link).unwrap();
+                    std::os::unix::fs::symlink(text, link).unwrap();
+                }
+            }),
+            ("a test wrote in them", |_, around| {
+                for file in [
+                    "left.js",
+                    ".own.left/index.js",
+                    "node_modules/.vite/deps.js",
+                    "node_modules/@s/left.js",
+                    "node_modules/.pnpm/left/index.js",
+                    "node_modules/.pnpm/node_modules/left.js",
+                    "node_modules/.pnpm/third@2/node_modules/third/left.js",
+                    "packages/left/index.js",
+                ] {
+                    file_in(around, file);
+                }
+                fs::remove_file(around.join("node_modules/sixth")).unwrap();
+                file_in(around, "node_modules/sixth/index.js");
+                fs::remove_file(around.join("packages/other")).unwrap();
+                link_in(around, "packages/other", "own");
+            }),
+            ("only a package beside it uses it", |tree, _| {
+                fs::remove_file(tree.join("packages/own/node_modules/third")).unwrap();
+            }),
+            ("nothing uses it", |tree, _| {
+                fs::remove_file(tree.join("packages/own/node_modules/helper")).unwrap();
+            }),
+            ("nothing is installed", |tree, _| {
+                fs::remove_dir_all(tree.join("node_modules")).unwrap();
+            }),
+        ];
+        for killed in [false, true] {
+            let (tree, copy) = repository_of_each_kind();
+            let around = copy(1, "");
+            for (change, make) in changes {
+                let links = ["node_modules/.pnpm/node.txt", "node_modules/.modules.yaml"];
+                let before = links.map(|link| made(&around.join(link)));
+                make(&tree, &around);
+                if !killed {
+                    let root = tree.join("packages/own");
+                    clear_around(&root, &around.join("packages/own"));
+                    let left = laid_out(&around);
+                    let elsewhere = |path: &&PathBuf| {
+                        !path.starts_with("node_modules") && !path.starts_with("packages/own")
+                    };
+                    let left = left.keys().filter(elsewhere).collect::<Vec<_>>();
+                    assert_eq!(left, [Path::new("packages")], "{change}");
+                }
+                copy(1, "");
+                let kept = laid_out(&around);
+                let whole = kept.contains_key(Path::new("node_modules/.pnpm/node.txt"));
+                assert_eq!(
+                    whole,
+                    !change.starts_with("nothing ") && !change.starts_with("only")
+                );
+                if whole {
+                    assert_eq!(
+                        links.map(|link| made(&around.join(link))),
+                        before,
+                        "{change}"
+                    );
+                }
+                assert_eq!(kept, laid_out(&copy(2, "")), "{change}, killed: {killed}");
+                let _ =
+                    fs::remove_dir_all(tree.join("packages/own/.supercov/workspaces/workspace-2"));
+            }
+        }
+    }
+
+    /// One that cannot be corrected, as it holds what nobody may remove, is
+    /// moved away as a whole and made anew.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_of_links_that_cannot_be_corrected_is_made_anew() {
+        let (tree, copy) = repository_of_each_kind();
+        let around = copy(1, "");
+        let right = laid_out(&around);
+        for (site, spoiled) in [
+            ("link-modules.tools", ".bin"),
+            ("link-modules.done", "left"),
+            ("link-tools.free", ".bin/biome"),
+            ("link-tools.create-link", ".bin/fifth"),
+            ("link-tools.done", ".bin/left"),
+            ("link-package.scope", "@s"),
+            ("link-package.scope-done", "@s/left"),
+            ("link-package.create-link", "fifth"),
+            ("link-package.create-link-in-copy", "third"),
+            ("link-store.directory", ".pnpm"),
+            ("link-store.free", ".pnpm/third@1"),
+            ("link-store.create-link", ".pnpm/fifth@1"),
+            ("link-store.done", ".pnpm/left"),
+            ("link-shared.directory", ".pnpm/node_modules"),
+            ("link-shared.tools", ".pnpm/node_modules/.bin"),
+            ("link-shared.create-link", ".pnpm/node_modules/real"),
+            (
+                "link-shared.create-link-in-copy",
+                ".pnpm/node_modules/fifth",
+            ),
+            ("link-shared.done", ".pnpm/node_modules/left"),
+        ] {
+            copy(1, "");
+            let modules = around.join("node_modules");
+            let spoiled = modules.join(spoiled);
+            let _ = fs::remove_file(&spoiled).or_else(|_| fs::remove_dir_all(&spoiled));
+            fs::write(&spoiled, "").unwrap();
+            let before = made(&modules);
+            let fault = format!("fs.remove_file#workspace.{site},fs.remove_dir#workspace.{site}");
+            copy(1, &fault);
+            assert_ne!(made(&modules).0, before.0, "{site}");
+            assert_eq!(laid_out(&around), right, "{site}");
+        }
+        // Where that is not possible either, and for a package in place of
+        // which something is that stays, it is the checkout's.
+        for (fault, spoiled, linked) in [
+            (
+                "fs.remove_file#workspace.link-modules.done,\
+                 fs.remove_dir#workspace.link-modules.done,\
+                 fs.rename#workspace.link-modules.anew",
+                "node_modules/left",
+                "node_modules",
+            ),
+            (
+                "fs.remove_file#workspace.around.remove,\
+                 fs.remove_dir#workspace.around.remove",
+                "packages/helper",
+                "packages/helper",
+            ),
+        ] {
+            copy(1, "");
+            let spoiled = around.join(spoiled);
+            let _ = fs::remove_dir_all(&spoiled);
+            fs::write(&spoiled, "").unwrap();
+            // Written down, it goes before anything is laid out.
+            fs::remove_file(around.with_file_name(UNFOLDED_RECORD)).unwrap();
+            copy(1, fault);
+            assert_eq!(
+                text_of(&around.join(linked)),
+                tree.join(linked).display().to_string()
+            );
+            copy(1, "");
+            assert_eq!(laid_out(&around), right);
+        }
+        // What this run has beside the copy, and what cannot be listed or
+        // removed there, stays.
+        let ahead = around.join("packages/.own.runtime");
+        fs::write(&ahead, "").unwrap();
+        copy(1, "");
+        fs::remove_file(ahead).unwrap();
+        for site in [
+            "read_dir#workspace.around.read-dir",
+            "remove_file#workspace.around.left",
+        ] {
+            fs::write(around.join("packages/left"), "").unwrap();
+            copy(1, &format!("fs.{site},fs.remove_dir#workspace.around.left"));
+            assert!(around.join("packages/left").exists(), "{site}");
+        }
+        copy(1, "");
+        assert_eq!(laid_out(&around), right);
+    }
+
+    /// The `node_modules` of the copy that a run replaces becomes the new
+    /// copy's, corrected.
+    #[cfg(unix)]
+    #[test]
+    fn the_last_copys_dependencies_are_the_next_ones() {
+        let (tree, _) = repository_of_each_kind();
+        // One from npm that is not in the store and uses `own` as well.
+        file_in(&tree, "node_modules/seventh/index.js");
+        let manifest = r#"{"peerDependencies": {"own": "1"}}"#;
+        fs::write(tree.join("node_modules/seventh/package.json"), manifest).unwrap();
+        let container = tree.join(".supercov/workspaces");
+        let at = container.join(".tree.dependencies");
+        let next = |last: &str, fault: &str| {
+            let last = container.join(last).join("tree");
+            fs::create_dir_all(&last).unwrap();
+            let _ = fs::remove_file(tree.join(".supercov/cache/own-dependents.json"));
+            let beside = Beside::of(&tree, &[]);
+            let own = crate::fault::during(fault, || {
+                link_dependencies(&tree, &beside, Some(&last), &at)
+            })?
+            .unwrap();
+            let modules = last.join("node_modules");
+            let taken = !modules.exists();
+            let _ = fs::remove_dir_all(&modules);
+            fs::rename(&at, &modules).unwrap();
+            link_own_packages(&last, &own, |_| true)?;
+            Ok::<_, WorkspaceError>((modules, taken))
+        };
+        let (right, _) = next("fresh", "").unwrap();
+        let right = laid_out(&right);
+        assert_eq!(right[Path::new("own")], "-> ../packages/own");
+        assert_eq!(right[Path::new("seventh")], "a directory");
+        let (modules, _) = next("workspace", "").unwrap();
+        let link = modules.join(".modules.yaml");
+        let before = (made(&modules).0, made(&link));
+        let (_, taken) = next("workspace", "").unwrap();
+        assert!(taken);
+        assert_eq!((made(&modules).0, made(&link)), before);
+        assert_eq!(laid_out(&modules), right);
+        for (site, spoiled) in [
+            ("link-package.free-own", "own"),
+            ("link-package.free-whole", "seventh"),
+            ("link-shared.free-own", ".pnpm/node_modules/own"),
+        ] {
+            let spoiled = modules.join(spoiled);
+            let _ = fs::remove_file(&spoiled).or_else(|_| fs::remove_dir_all(&spoiled));
+            fs::write(&spoiled, "").unwrap();
+            let before = made(&modules);
+            let fault = format!("fs.remove_file#workspace.{site},fs.remove_dir#workspace.{site}");
+            next("workspace", &fault).unwrap();
+            assert_ne!(made(&modules).0, before.0, "{site}");
+            assert_eq!(laid_out(&modules), right, "{site}");
+        }
+        // One that cannot be taken stays where it is, and goes with its copy.
+        let stays = "fs.rename#workspace.link-dependencies.take-the-last";
+        let (_, taken) = next("workspace", stays).unwrap();
+        assert!(!taken);
+        assert_eq!(laid_out(&modules), right);
+        // One that can be neither corrected nor moved away stops the copy.
+        fs::write(modules.join("left"), "").unwrap();
+        let fault = [
+            "fs.remove_file#workspace.link-modules.done",
+            "fs.remove_dir#workspace.link-modules.done",
+            "fs.rename#workspace.link-modules.anew",
+        ];
+        assert!(next("workspace", &fault.join(",")).is_err());
     }
 
     /// A package that a project's tests load, and that uses the project, finds
