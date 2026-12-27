@@ -1371,7 +1371,9 @@ Linux, macOS and Windows: there with Visual Studio's `cl`, clang-cl and MinGW's
 GCC, through Ninja, `make` or CMake's Visual Studio generator. Visual Studio
 builds are of several configurations: name yours as you would without Supercov
 (`supercov -- ctest --test-dir build -C Debug`). Its ClangCL toolset is not
-measured: use clang-cl with Ninja.
+measured: use clang-cl with Ninja. MSBuild takes no path of more than 260
+characters, and the copy's are longer than your own by about 40 and the name of
+the project's folder: in a deep folder with a long name, build with Ninja.
 
 Run the command you test with: `supercov -- ctest --test-dir build`,
 `supercov -- ./build/tests/all`, `supercov -- make test`, or a script of your
