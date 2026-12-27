@@ -122,7 +122,7 @@ const int __scv_doctest = __scv_reports(3) ? (doctest::registerReporter<ScvDocte
 
 #elif defined(BOOST_AUTO_TEST_SUITE)
 #include <boost/version.hpp>
-#if BOOST_VERSION >= 106000
+#if BOOST_VERSION >= 105900
 #include <boost/test/framework.hpp>
 #include <boost/test/results_collector.hpp>
 #include <boost/test/tree/observer.hpp>

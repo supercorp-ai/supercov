@@ -1254,7 +1254,7 @@ and include the exact command and runner output when opening an issue.
 | GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2026, or newer | Yes |
 | Catch2 2 and 3 | Exact per test case; its sections count together | — | Yes |
 | doctest 2.4 or newer | Exact per test case; its subcases count together | — | Yes |
-| Boost.Test 1.60 or newer | Exact per test case, each of its data and types its own | — | Yes |
+| Boost.Test 1.59 or newer | Exact per test case, each of its types its own, and from 1.62 each of its data | — | Yes |
 | CppUTest 3.8 or newer | Exact per test | — | Yes |
 | Unity | Exact per test | — | Yes |
 | Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Yes |
