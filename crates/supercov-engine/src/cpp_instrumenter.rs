@@ -1525,10 +1525,7 @@ impl<'s> Collector<'s> {
         if node.kind() == "case_statement" {
             return (self.case_alone(node), Vec::new());
         }
-        if (numbers.is_empty() || labeled)
-            && node.kind() != "declaration"
-            && self.stands_alone(node)
-        {
+        if (numbers.is_empty() || labeled) && self.stands_alone(node) {
             numbers = self.enclose(node, first);
         }
         if self.runs_nothing(node) {
@@ -1580,17 +1577,14 @@ impl<'s> Collector<'s> {
                     });
                 End::Unknown
             }
-            "labeled_statement" | "attributed_statement" => {
+            "labeled_statement" => {
                 let inner = statements(node);
                 let colon = child_of_kind(node, ":");
-                let Some(colon) = colon else {
-                    let inner = inner.iter().rev().take(1).copied().collect::<Vec<_>>();
-                    return self.block(&inner, reached, node);
-                };
+                let colon = colon.map_or(at.1, |colon| colon.end_byte());
                 let number = self.numbers(at.0, 1);
                 let hit = self.hit(number).to_vec();
-                self.insert(colon.end_byte(), Rank::Between, number, hit);
-                let after = |inner: &&Node| inner.start_byte() >= colon.end_byte();
+                self.insert(colon, Rank::Between, number, hit);
+                let after = |inner: &&Node| inner.start_byte() >= colon;
                 let inner = inner.iter().filter(after).copied().collect::<Vec<_>>();
                 self.block(&inner, vec![number], node)
             }
@@ -2100,7 +2094,13 @@ impl<'s> Collector<'s> {
             part.then_some(from)
         });
         let from = before.last().flatten();
-        from.filter(|from| self.together(*from, case))
+        // All of a branch without braces would be the jump in front of it.
+        let begins = |from: &usize| {
+            let before = self.token_at(*from) - 1;
+            matches!(self.lexed.text(before), b";" | b"{" | b"}" | b":")
+                || self.lexed.tokens[before].kind == TokenKind::Directive
+        };
+        from.filter(|from| self.together(*from, case) && begins(from))
             .unwrap_or(case)
     }
 

@@ -527,13 +527,14 @@ impl<'a> Followed<'a> {
         let mut found = false;
         while ended.recv_timeout(FOLLOWING) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
             if !found {
-                for entry in std::fs::read_dir(directory).ok()? {
-                    let name = entry.ok()?.file_name().into_string().ok()?;
-                    if watched.insert(name.clone()) {
-                        let file = std::fs::File::open(directory.join(&name)).ok()?;
-                        following.push((Self::new(plan, name), file));
-                    }
-                }
+                // What cannot be opened is left to be read after the suite.
+                let entries = std::fs::read_dir(directory).into_iter().flatten().flatten();
+                let new = entries.filter(|entry| watched.insert(entry.file_name()));
+                following.extend(new.filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let file = std::fs::File::open(entry.path()).ok();
+                    file.map(|file| (Self::new(plan, name), file))
+                }));
             }
             for (followed, file) in &mut following {
                 followed.take(file, run_id)?;
@@ -606,9 +607,11 @@ impl<'a> Followed<'a> {
     /// Reads the records that are whole.
     fn take(&mut self, file: &mut std::fs::File, run_id: &str) -> Option<()> {
         let mut header = [0; TRANSPORT_HEADER_SIZE];
-        file.seek(SeekFrom::Start(0)).ok()?;
+        let read = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_exact(&mut header));
         // A process that has not written its header has no records yet.
-        if file.read_exact(&mut header).is_err() || checked_u64(&header, 32) == 0 {
+        if read.is_err() || checked_u64(&header, 32) == 0 {
             return Some(());
         }
         self.file.crc32 = checked_u32(&header, 8) == TRANSPORT_VERSION;
@@ -616,10 +619,10 @@ impl<'a> Followed<'a> {
         self.file.cursor = self.file.cursor.max(TRANSPORT_HEADER_SIZE);
         loop {
             let mut contents = Vec::new();
-            file.seek(SeekFrom::Start(self.file.cursor as u64)).ok()?;
-            file.take(FOLLOWED_AT_ONCE)
-                .read_to_end(&mut contents)
-                .ok()?;
+            // Of what cannot be read there is nothing whole.
+            let _ = file
+                .seek(SeekFrom::Start(self.file.cursor as u64))
+                .and_then(|_| file.take(FOLLOWED_AT_ONCE).read_to_end(&mut contents));
             contents.truncate(whole_records(&contents, self.file.crc32));
             if contents.is_empty() {
                 return Some(());
@@ -635,20 +638,23 @@ impl<'a> Followed<'a> {
 /// byte is written last, but another process may see it before the rest: one
 /// whose bytes are not all as they should be is still to come.
 fn whole_records(contents: &[u8], crc32: bool) -> usize {
-    let mut whole = 0;
-    while contents.get(whole) == Some(&1)
-        && let Some(length) = transport_u32(contents, whole + 4)
-        && let Some(expected) = transport_u32(contents, whole + 8)
-        && let start = whole + TRANSPORT_RECORD_HEADER_SIZE
-        && let Some(end) = align_transport(start + length as usize)
-        && let Some(record) = contents.get(start..end)
-        && let (payload, padding) = record.split_at(length as usize)
-        && transport_checksum(crc32, payload) == expected
-        && padding.iter().all(|byte| *byte == 0)
-    {
-        whole = end;
+    let mut rest = contents;
+    while let Some(after) = after_whole_record(rest, crc32) {
+        rest = after;
     }
-    whole
+    contents.len() - rest.len()
+}
+
+/// What follows the record that `contents` starts with, if that is whole.
+fn after_whole_record(contents: &[u8], crc32: bool) -> Option<&[u8]> {
+    let (header, rest) = contents.split_first_chunk::<TRANSPORT_RECORD_HEADER_SIZE>()?;
+    let length = checked_u32(header, 4) as usize;
+    let (record, rest) = rest.split_at_checked(length.next_multiple_of(8))?;
+    let (payload, padding) = record.split_at(length);
+    let whole = header[0] == 1
+        && transport_checksum(crc32, payload) == checked_u32(header, 8)
+        && padding.iter().all(|byte| *byte == 0);
+    whole.then_some(rest)
 }
 
 fn transport_u32(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -712,7 +718,7 @@ impl<'a> Boundary<'a> {
     fn read(payload: &'a [u8]) -> Option<Self> {
         let (fields, rest) = payload.split_first_chunk::<36>()?;
         let marks = checked_u32(fields, 28);
-        let evaluations = (checked_u32(fields, 32) as usize).checked_mul(8)?;
+        let evaluations = (checked_u32(fields, 32) as usize).saturating_mul(8);
         let (evaluations, numbers) = rest.split_at_checked(evaluations)?;
         Some(Self {
             context: checked_u64(fields, 0),
@@ -1154,9 +1160,9 @@ impl ProcessFile {
                         }
                     });
                     let outcomes = evidence.outcomes.entry(key).or_default();
-                    for (phase, outcome, xfail) in phases {
+                    phases.into_iter().for_each(|(phase, outcome, xfail)| {
                         fold_outcome(outcomes, phase, outcome, xfail);
-                    }
+                    });
                 }
                 Record::Evaluations { ctx, k } => {
                     let mut seen = Observations::default();
@@ -1342,14 +1348,14 @@ impl<'a> ManifestIndex<'a> {
             lines.insert(point.id.as_str(), (point.file.clone(), point.line));
             sources.insert(point.id.as_str(), point.source.as_str());
         });
-        for decision in &manifest.decisions {
+        manifest.decisions.iter().for_each(|decision| {
             lines.insert(decision.id.as_str(), (decision.file.clone(), decision.line));
             sources.insert(decision.id.as_str(), decision.source.as_str());
-        }
-        for branch in &manifest.branches {
+        });
+        manifest.branches.iter().for_each(|branch| {
             lines.insert(branch.id.as_str(), (branch.file.clone(), branch.line));
             sources.insert(branch.id.as_str(), branch.source.as_str());
-        }
+        });
         Self { lines, sources }
     }
 }
@@ -1974,8 +1980,8 @@ fn build_from_evidence(
     let default_observed = observed_runners
         .iter()
         .next()
-        .cloned()
-        .unwrap_or_else(|| RSPEC_RUNNER.into());
+        .map_or(RSPEC_RUNNER, String::as_str)
+        .to_owned();
     for ((worker, test, retry), identities) in identities_by_attempt {
         let runner = default_observed.clone();
         let mut phases = Vec::new();
@@ -3803,7 +3809,84 @@ pub(crate) mod tests {
             };
             assert_eq!(read(follow("run-1")), read(None));
         }
+        // Where the suite's file is gone or damaged, or another is no
+        // evidence, it is the reading after the suite that says so.
+        std::fs::remove_file(&other).unwrap();
+        let listed = || {
+            std::fs::read_dir(&directory)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(follow("run-1").unwrap().finish(&[], "run-1").is_none());
+        std::fs::write(directory.join("note.txt"), "x").unwrap();
+        let followed = follow("run-1").unwrap();
+        assert!(followed.finish(&listed(), "run-1").is_none());
+        std::fs::remove_file(directory.join("note.txt")).unwrap();
+        let mut damaged = all.clone();
+        damaged.truncate(all.len() / 2);
+        std::fs::write(&path, &damaged).unwrap();
+        let followed = follow("run-1").unwrap();
+        assert!(followed.finish(&listed(), "run-1").is_none());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Only records written to their end are read of a running suite: not one
+    /// without its header, its commit byte, its payload, or with bytes that
+    /// are not yet what they will be.
+    #[test]
+    fn a_record_is_whole_once_all_its_bytes_are_there() {
+        let record = frame(true, b"{\"t\":\"x\"}");
+        let payload = TRANSPORT_RECORD_HEADER_SIZE;
+        assert!(record.len() > payload + 9, "it is padded");
+        assert_eq!(whole_records(&record, true), record.len());
+        let twice = record.repeat(2);
+        assert_eq!(whole_records(&twice, true), twice.len());
+        assert_eq!(whole_records(&twice[..twice.len() - 1], true), record.len());
+        assert_eq!(whole_records(&record[..payload - 1], true), 0);
+        for (at, byte) in [(0, 0), (payload, 0), (record.len() - 1, 1)] {
+            let mut changed = record.clone();
+            changed[at] = byte;
+            assert_eq!(whole_records(&changed, true), 0, "{at}");
+        }
+    }
+
+    /// The same evaluation met again proves what it proved at first.
+    #[test]
+    fn an_evaluation_is_read_once_and_credited_each_time() {
+        let source = b"def f(a, b)\n  1 if a && b\nend\n";
+        let obligations = build_ruby_obligations("lib/m.rb", source, &mut 0).unwrap();
+        let record = evaluated(&obligations, 0, "22", 1);
+        let text = record["k"][0].as_str().unwrap();
+        let key = text.split(':').next().unwrap().parse::<u64>().unwrap();
+        let number = key | 1 << 32 | 0b1010 << 33;
+        let read = |evaluations: &[&[u64]]| {
+            let mut records = vec![
+                json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["x.rb"]}),
+            ];
+            records.extend(evaluations.iter().map(|evaluations| {
+                json!({"t":"boundary","bytes":boundary([0, 0, 0], [0, 0], evaluations, &[])})
+            }));
+            let plan = plan_of(&obligations);
+            let mut evidence = Evidence::default();
+            ProcessFile::new("main.7.a.mmap".into())
+                .read_to_end(
+                    &transport(&records),
+                    "run-1",
+                    &mut Reading::new(&plan),
+                    &mut evidence,
+                )
+                .unwrap();
+            let background = &evidence.background["main"];
+            let sorted = |places: Vec<u32>| BTreeSet::from_iter(places);
+            (
+                sorted(background.hits.to_vec()),
+                sorted(background.vectors.to_vec()),
+            )
+        };
+        let once = read(&[&[number]]);
+        assert!(!once.1.is_empty());
+        assert_eq!(read(&[&[number, number], &[number]]), once);
     }
 
     #[test]

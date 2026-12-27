@@ -1233,7 +1233,7 @@ fn put_in_place(path: &Path, text: &[u8]) -> Result<(), String> {
     replace(path, text)?;
     let _ = before.and_then(|before| {
         let options = std::fs::OpenOptions::new().write(true).to_owned();
-        fs::open_with(&options, path)?.set_modified(before)
+        fs::open_with(&options, path).and_then(|file| file.set_modified(before))
     });
     Ok(())
 }
