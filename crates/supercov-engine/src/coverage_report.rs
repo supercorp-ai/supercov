@@ -19,7 +19,7 @@ use crate::coverage_analysis::{
 };
 use crate::evidence_archive::EvidenceArchiveEntry;
 use crate::hits::Hits;
-use crate::interned::{FastMap, Id, Interner};
+use crate::interned::{FastMap, Id, IdList, Interner};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -2052,7 +2052,7 @@ pub struct CoverageConfidence {
     pub level: String,
     pub setup_only: bool,
     pub background_only: bool,
-    pub tests: Vec<Id>,
+    pub tests: IdList,
     pub runners: Vec<String>,
     pub kinds: Vec<String>,
     pub e2e: bool,
@@ -2062,11 +2062,11 @@ pub struct CoverageConfidence {
 #[serde(rename_all = "camelCase")]
 pub struct VectorObservation {
     pub vector: McdcVector,
-    pub tests: Vec<Id>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub phases: Vec<Id>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub explicit_phases: Vec<Id>,
+    pub tests: IdList,
+    #[serde(skip_serializing_if = "IdList::is_empty")]
+    pub phases: IdList,
+    #[serde(skip_serializing_if = "IdList::is_empty")]
+    pub explicit_phases: IdList,
     pub confidence: CoverageConfidence,
 }
 
@@ -2079,7 +2079,7 @@ pub struct ConditionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub witness: Option<[McdcVector; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub witness_tests: Option<[Vec<Id>; 2]>,
+    pub witness_tests: Option<[IdList; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2091,7 +2091,7 @@ pub struct DecisionResult {
     pub vectors: Vec<McdcVector>,
     pub vector_observations: Vec<VectorObservation>,
     pub conditions: Vec<ConditionResult>,
-    pub tests: Vec<Id>,
+    pub tests: IdList,
     pub confidence: CoverageConfidence,
 }
 
@@ -2102,8 +2102,8 @@ pub struct PointResult {
     pub covered: bool,
     #[serde(skip)]
     pub measured: bool,
-    pub tests: Vec<Id>,
-    pub phases: Vec<Id>,
+    pub tests: IdList,
+    pub phases: IdList,
     pub confidence: CoverageConfidence,
 }
 
@@ -2113,8 +2113,8 @@ pub struct AlternativeResult {
     pub id: String,
     pub label: String,
     pub covered: bool,
-    pub tests: Vec<Id>,
-    pub phases: Vec<Id>,
+    pub tests: IdList,
+    pub phases: IdList,
     pub confidence: CoverageConfidence,
 }
 
@@ -2155,12 +2155,12 @@ pub struct LineResult {
     /// publishing, and the limitation records already say why.
     #[serde(skip)]
     pub measured: bool,
-    pub tests: Vec<Id>,
+    pub tests: IdList,
     pub runners: Vec<String>,
     pub kinds: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exclusive_kind: Option<String>,
-    pub phases: Vec<Id>,
+    pub phases: IdList,
     pub confidence: CoverageConfidence,
 }
 
@@ -2484,18 +2484,6 @@ pub struct CoverageReport {
     /// never part of it.
     #[serde(skip)]
     pub mutation: Option<crate::coverage_index::MutationResults>,
-    /// Every result passed, so the passed view is the whole view
-    /// ([`passing_is_every_result`]): its query index records are the whole
-    /// view's, copied.
-    #[serde(skip)]
-    pub passed_is_whole: bool,
-}
-
-/// Whether the passing results are all of them: then they are all of them in
-/// order, and the passed view is the whole view. Publication and a query that
-/// rebuilds the index both decide by it, so both write the same bytes.
-pub fn passing_is_every_result(results: &[RawTestResult]) -> bool {
-    passing_coverage_results(results).len() == results.len()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2882,7 +2870,7 @@ struct MutableTest {
     attribution: String,
     /// Hit numbers as they arrive, repeats included: sorted and made unique
     /// once, when the view is written.
-    hits: Vec<usize>,
+    hits: Vec<u32>,
     /// By the decision's slot (`decision_indexes`): put in id order when the
     /// view is written.
     decisions: FastMap<usize, OrderedVectors>,
@@ -2903,7 +2891,7 @@ pub(crate) type PhaseRow<'a> = PhaseSummary<&'a CoveragePhase>;
 struct MutablePhase<'r> {
     phase: &'r CoveragePhase,
     test: Id,
-    hits: Vec<usize>,
+    hits: Vec<u32>,
     decisions: PhaseVectors<'r>,
     browser_events: usize,
     server_events: usize,
@@ -3523,55 +3511,86 @@ fn phase_at<'a>(ordered_phases: &[&'a CoveragePhase], timestamp_ms: i64) -> Opti
 #[derive(Default)]
 struct HitIds {
     names: Vec<Id>,
-    numbers: FastMap<String, usize>,
+    numbers: FastMap<Id, u32>,
+}
+
+/// The order of the ids that numbers stand for: numbers sort by it instead of
+/// by comparing their text.
+struct Order {
+    /// Each number's position in id order.
+    rank: Vec<u32>,
+    /// The number at each position.
+    number: Vec<u32>,
+}
+
+impl Order {
+    fn of(names: &[Id]) -> Self {
+        let mut number = (0..names.len() as u32).collect::<Vec<_>>();
+        number.sort_unstable_by(|left, right| names[*left as usize].cmp(&names[*right as usize]));
+        let mut rank = vec![0; names.len()];
+        for (position, number) in number.iter().enumerate() {
+            rank[*number as usize] = position as u32;
+        }
+        Self { rank, number }
+    }
+
+    /// Numbers, repeats included, once each in id order.
+    fn distinct(&self, mut numbers: Vec<u32>) -> Vec<u32> {
+        for number in &mut numbers {
+            *number = self.rank[*number as usize];
+        }
+        ascending(&mut numbers, self.number.len());
+        for position in &mut numbers {
+            *position = self.number[*position as usize];
+        }
+        numbers
+    }
+}
+
+/// Sorts `values`, each below `bound`, and takes out the repeats. What a test
+/// or phase gathers is a good part of all there is, most often: marking each
+/// in a map of bits and reading that once takes less than sorting them.
+fn ascending(values: &mut Vec<u32>, bound: usize) {
+    if values.is_sorted_by(|left, right| left < right) {
+        return;
+    }
+    if values.len() < bound / 64 {
+        values.sort_unstable();
+        values.dedup();
+        return;
+    }
+    let mut marked = vec![0_u64; bound.div_ceil(64)];
+    values
+        .drain(..)
+        .for_each(|value| marked[value as usize / 64] |= 1 << (value % 64));
+    marked
+        .into_iter()
+        .enumerate()
+        .for_each(|(index, mut word)| {
+            while word != 0 {
+                values.push(index as u32 * 64 + word.trailing_zeros());
+                word &= word - 1;
+            }
+        });
 }
 
 impl HitIds {
-    fn number(&mut self, name: &str, ids: &mut Interner) -> usize {
+    fn number(&mut self, name: &str, ids: &mut Interner) -> u32 {
         if let Some(number) = self.numbers.get(name) {
             return *number;
         }
-        let number = self.names.len();
-        self.names.push(ids.id(name));
-        self.numbers.insert(name.to_owned(), number);
+        let number = self.names.len() as u32;
+        let id = ids.id(name);
+        self.names.push(id.clone());
+        self.numbers.insert(id, number);
         number
     }
 
-    /// Each hit number's position in id order: hits sort by these numbers
-    /// instead of by comparing their text, per test and per phase.
-    fn ranks(&self) -> Vec<u32> {
-        let mut order = (0..self.names.len()).collect::<Vec<_>>();
-        order.sort_unstable_by(|left, right| self.names[*left].cmp(&self.names[*right]));
-        let mut rank = vec![0_u32; self.names.len()];
-        for (position, number) in order.into_iter().enumerate() {
-            rank[number] = position as u32;
-        }
-        rank
-    }
-
-    /// Hit numbers, repeats included, once each in id order, by
-    /// precomputed rank: one sort of what a test or phase gathered.
-    fn distinct_by(&self, mut numbers: Vec<usize>, rank: &[u32]) -> Vec<usize> {
-        numbers.sort_unstable_by_key(|number| rank[*number]);
-        numbers.dedup();
-        numbers
-    }
-
-    fn names_of(&self, numbers: &[usize]) -> Vec<Id> {
+    fn names_of(&self, numbers: &[u32]) -> Vec<Id> {
         numbers
             .iter()
-            .map(|number| self.names[*number].clone())
+            .map(|number| self.names[*number as usize].clone())
             .collect()
-    }
-
-    #[cfg(test)]
-    fn sorted(&self, numbers: BTreeSet<usize>) -> Vec<Id> {
-        let mut names = numbers
-            .into_iter()
-            .map(|n| self.names[n].clone())
-            .collect::<Vec<_>>();
-        names.sort_unstable();
-        names
     }
 }
 
@@ -3608,7 +3627,8 @@ impl References {
         number
     }
 
-    fn add_number(&mut self, obligation: usize, number: u32) {
+    fn add_number(&mut self, obligation: u32, number: u32) {
+        let obligation = obligation as usize;
         if self.by_obligation.len() <= obligation {
             self.by_obligation.resize_with(obligation + 1, Vec::new);
         }
@@ -3619,15 +3639,9 @@ impl References {
     }
 
     fn into_relation(self, include_names: bool) -> Relation {
-        let mut order = (0..self.names.len()).collect::<Vec<_>>();
-        order.sort_unstable_by(|left, right| self.names[*left].cmp(&self.names[*right]));
-        let mut rank = vec![0_u32; self.names.len()];
-        for (position, number) in order.into_iter().enumerate() {
-            rank[number] = position as u32;
-        }
         let mut relation = Relation {
+            order: Order::of(&self.names),
             names: self.names,
-            rank,
             by_hit: Vec::new(),
             none: Reached::default(),
         };
@@ -3644,8 +3658,7 @@ impl References {
 /// and the table its numbers index.
 struct Relation {
     names: Vec<Id>,
-    /// Each number's position in id order.
-    rank: Vec<u32>,
+    order: Order,
     /// By hit number: an obligation is looked up once by its id, not once
     /// per relation.
     by_hit: Vec<Reached>,
@@ -3655,8 +3668,8 @@ struct Relation {
 impl Relation {
     /// What reached the obligation of hit number `hit`: nothing, for one no
     /// test reached.
-    fn of(&self, hit: Option<usize>) -> &Reached {
-        hit.and_then(|hit| self.by_hit.get(hit))
+    fn of(&self, hit: Option<u32>) -> &Reached {
+        hit.and_then(|hit| self.by_hit.get(hit as usize))
             .unwrap_or(&self.none)
     }
 
@@ -3668,9 +3681,8 @@ impl Relation {
 
     // Confidence and line aggregation read numbers. Only expand them into
     // names where the report or index actually stores the identifiers.
-    fn reached_with(&self, mut numbers: Vec<u32>, include_names: bool) -> Reached {
-        numbers.sort_unstable_by_key(|number| self.rank[*number as usize]);
-        numbers.dedup();
+    fn reached_with(&self, numbers: Vec<u32>, include_names: bool) -> Reached {
+        let numbers = self.order.distinct(numbers);
         Reached {
             names: if include_names {
                 numbers
@@ -3678,7 +3690,7 @@ impl Relation {
                     .map(|number| self.names[*number as usize].clone())
                     .collect()
             } else {
-                Vec::new()
+                IdList::default()
             },
             numbers,
         }
@@ -3689,11 +3701,12 @@ impl Relation {
 /// beside each the number its relation gave it.
 #[derive(Default)]
 struct Reached {
-    names: Vec<Id>,
+    names: IdList,
     numbers: Vec<u32>,
 }
 
 /// What confidence reads of one test.
+#[derive(PartialEq)]
 struct TestTraits<'t> {
     setup: bool,
     background: bool,
@@ -3712,6 +3725,60 @@ impl<'t> TestTraits<'t> {
     }
 }
 
+/// What confidence reads of the tests a relation numbers. A run has a few
+/// kinds of test, and mentions its tests millions of times.
+struct TestGroups<'t> {
+    groups: Vec<TestTraits<'t>>,
+    /// By test number, the group the test is of.
+    of: Vec<u32>,
+}
+
+impl<'t> TestGroups<'t> {
+    fn new(tests: impl Iterator<Item = TestTraits<'t>>) -> Self {
+        let mut groups = Vec::new();
+        let of = tests
+            .map(|traits| {
+                let known = groups.iter().position(|group| *group == traits);
+                known.unwrap_or_else(|| {
+                    groups.push(traits);
+                    groups.len() - 1
+                }) as u32
+            })
+            .collect();
+        Self { groups, of }
+    }
+
+    /// The groups the tests of `numbers` are of.
+    fn among(&self, numbers: &[u32]) -> impl Iterator<Item = &TestTraits<'t>> {
+        let mut among = vec![false; self.groups.len()];
+        for number in numbers {
+            among[self.of[*number as usize] as usize] = true;
+        }
+        let groups = self.groups.iter().zip(among);
+        groups.filter_map(|(group, among)| among.then_some(group))
+    }
+}
+
+/// What confidence reads of one phase.
+#[derive(Clone, Copy, PartialEq)]
+enum PhaseTrait {
+    Action,
+    Setup,
+    Background,
+    Other,
+}
+
+impl PhaseTrait {
+    fn of(kind: &str) -> Self {
+        match kind {
+            "action" => Self::Action,
+            "setup" => Self::Setup,
+            "background" => Self::Background,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// How a point, alternative, line or vector was reached, from the tests
 /// and phases that reached it: read from per-number tables, since a run
 /// mentions its tests millions of times and a lookup per mention hashed an
@@ -3720,16 +3787,15 @@ fn confidence_from(
     tests: &Reached,
     phases: &Reached,
     has_action: bool,
-    test_traits: &[TestTraits<'_>],
-    phase_kinds: &[&str],
+    test_groups: &TestGroups<'_>,
+    phase_traits: &[PhaseTrait],
 ) -> CoverageConfidence {
     let has_test = !tests.numbers.is_empty();
     let mut setup_roles = true;
     let mut background_roles = true;
     let mut runners = BTreeSet::new();
     let mut kinds = BTreeSet::new();
-    for number in &tests.numbers {
-        let test = &test_traits[*number as usize];
+    for test in test_groups.among(&tests.numbers) {
         setup_roles &= test.setup;
         background_roles &= test.background;
         runners.insert(test.runner);
@@ -3739,9 +3805,9 @@ fn confidence_from(
     let mut setup_phases = true;
     let mut background_phases = true;
     for number in &phases.numbers {
-        let kind = phase_kinds[*number as usize];
-        setup_phases &= kind == "setup";
-        background_phases &= kind == "background";
+        let phase = phase_traits[*number as usize];
+        setup_phases &= phase == PhaseTrait::Setup;
+        background_phases &= phase == PhaseTrait::Background;
     }
     let level = if tests.names.is_empty() {
         "unexecuted"
@@ -3954,7 +4020,8 @@ fn build_view<'r>(
     // Confidence only asks whether one of them is an action. Resolve that
     // after ingesting every declaration, including repeated phase ids.
     let mut explicit_hits = Vec::<Vec<u32>>::new();
-    let mut tag_hit = |hit: usize, number: u32| {
+    let mut tag_hit = |hit: u32, number: u32| {
+        let hit = hit as usize;
         if explicit_hits.len() <= hit {
             explicit_hits.resize_with(hit + 1, Vec::new);
         }
@@ -4187,7 +4254,7 @@ fn build_view<'r>(
         // records hold every probe alive until this lookup is discarded.
         #[derive(Clone, Copy)]
         enum Registration<'r> {
-            Hit(usize),
+            Hit(u32),
             Decision(&'r str, &'r McdcVector, usize, usize),
         }
         let mut by_probe = FastMap::default();
@@ -4308,8 +4375,12 @@ fn build_view<'r>(
     });
     // A published index stores phase identifiers on lines and vectors.
     // Points and alternatives still need every phase number for confidence.
-    let tests_by_hit = tests_by_hit.into_relation(true);
-    let phases_by_hit = phases_by_hit.into_relation(rows.is_none());
+    let details = rows.is_none();
+    let (tests_by_hit, phases_by_hit) = std::thread::scope(|scope| {
+        let tests = crate::threads::spawn_scoped(scope, || tests_by_hit.into_relation(true));
+        let phases = phases_by_hit.into_relation(details);
+        (tests.join().unwrap_or_else(crate::threads::rethrow), phases)
+    });
     // A frontend may decline one outcome of a branch (a block that can never
     // be entered, a rescue that can never be reached) or the whole branch;
     // a branch whose every outcome is declined is declined itself.
@@ -4342,32 +4413,33 @@ fn build_view<'r>(
             )
         })
         .collect::<Vec<_>>();
-    let test_traits = test_roles
-        .iter()
-        .map(|(role, runner, kind)| TestTraits::of(role, runner, kind))
-        .collect::<Vec<_>>();
-    let phase_kinds = phases_by_hit
+    let test_groups = TestGroups::new(
+        test_roles
+            .iter()
+            .map(|(role, runner, kind)| TestTraits::of(role, runner, kind)),
+    );
+    let phase_traits = phases_by_hit
         .names
         .iter()
-        .map(|name| phases[phases_by_id[name.as_str()]].phase.kind.as_str())
+        .map(|name| PhaseTrait::of(&phases[phases_by_id[name.as_str()]].phase.kind))
         .collect::<Vec<_>>();
     drop(phases_by_id);
     let has_action = |numbers: &[u32]| {
         numbers
             .iter()
-            .any(|number| phase_kinds[*number as usize] == "action")
+            .any(|number| phase_traits[*number as usize] == PhaseTrait::Action)
     };
     let actions = explicit_hits
         .into_iter()
         .map(|numbers| has_action(&numbers))
         .collect::<Vec<_>>();
-    let action_at = |hit: Option<usize>| {
-        hit.and_then(|number| actions.get(number))
+    let action_at = |hit: Option<u32>| {
+        hit.and_then(|number| actions.get(number as usize))
             .copied()
             .unwrap_or(false)
     };
     let confidence = |tests: &Reached, phases: &Reached, action| {
-        confidence_from(tests, phases, action, &test_traits, &phase_kinds)
+        confidence_from(tests, phases, action, &test_groups, &phase_traits)
     };
     // A decision's two outcomes are branch outcomes. Python, Ruby and Rust
     // declare them as a branch of their own, `<decision>:outcome`; for a
@@ -4379,10 +4451,10 @@ fn build_view<'r>(
         .iter()
         .map(|branch| branch.id.as_str())
         .collect::<HashSet<_>>();
-    // Each point's hit number, and where it sits as (file rank, line): a
-    // line, test or phase gathers points by these numbers, in the order the
-    // `SourceLine`s they stand for sort in, and each point's id and file are
-    // looked up once.
+    // Each point's hit number, and where it sits as its place among the
+    // lines that have one, in the order the `SourceLine`s they stand for sort
+    // in: a line, test or phase gathers points by these numbers, and each
+    // point's id and file are looked up once.
     let mut point_files = manifest
         .points
         .iter()
@@ -4404,6 +4476,25 @@ fn build_view<'r>(
             (file_rank as u32, point.line)
         })
         .collect::<Vec<_>>();
+    let mut places = point_locations.clone();
+    places.sort_unstable();
+    places.dedup();
+    let mut place = 0;
+    let point_places = point_locations
+        .into_iter()
+        .map(|location| {
+            // A line's points arrive together, and lines in order.
+            if places[place] != location {
+                place += 1;
+            }
+            if places.get(place) != Some(&location) {
+                place = places
+                    .binary_search(&location)
+                    .expect("every line is listed");
+            }
+            place as u32
+        })
+        .collect::<Vec<_>>();
     let point_files = point_files
         .into_iter()
         .map(|file| ids.id(file))
@@ -4413,28 +4504,29 @@ fn build_view<'r>(
         .iter()
         .map(|point| hit_ids.numbers.get(point.id.as_str()).copied())
         .collect::<Vec<_>>();
-    let source_line = |(file, line): (u32, usize)| SourceLine {
-        file: point_files[file as usize].clone(),
-        line,
+    let source_line = |place: u32| {
+        let (file, line) = places[place as usize];
+        SourceLine {
+            file: point_files[file as usize].clone(),
+            line,
+        }
     };
 
-    // Where each hit sits, by hit number, as (file rank, line): a test's or
-    // phase's lines sort and deduplicate as numbers, in the order the
-    // `SourceLine`s they stand for sort in.
-    let hit_ranks = hit_ids.ranks();
-    let mut hit_locations = vec![None; hit_ids.names.len()];
-    for (hit, location) in point_hits.iter().zip(&point_locations) {
+    // Where each hit sits, by hit number.
+    let hit_order = Order::of(&hit_ids.names);
+    let mut hit_places = vec![None; hit_ids.names.len()];
+    for (hit, place) in point_hits.iter().zip(&point_places) {
         if let Some(number) = hit {
-            hit_locations[*number] = Some(*location);
+            hit_places[*number as usize] = Some(*place);
         }
     }
-    let lines_of = |hits: &[usize]| {
+    let places = &places;
+    let lines_of = |hits: &[u32]| {
         let mut located = hits
             .iter()
-            .filter_map(|hit| hit_locations[*hit])
+            .filter_map(|hit| hit_places[*hit as usize])
             .collect::<Vec<_>>();
-        located.sort_unstable();
-        located.dedup();
+        ascending(&mut located, places.len());
         located
     };
     // What each obligation, line, test and phase records is worked out in
@@ -4443,9 +4535,8 @@ fn build_view<'r>(
     // a large run's analysis, on one core.
     let (tests_by_hit, phases_by_hit) = (&tests_by_hit, &phases_by_hit);
     let (declined, declared_branches, hit_ids) = (&declined, &declared_branches, &hit_ids);
-    let hit_ranks = &hit_ranks;
+    let hit_order = &hit_order;
     let decision_indexes = &decision_indexes;
-    let details = rows.is_none();
     let decide = move || -> Result<(Vec<DecisionResult>, Vec<BranchResult>), ReportError> {
         let (mut vectors_by_decision, mut tests_by_decision) =
             (vectors_by_decision, tests_by_decision);
@@ -4650,14 +4741,10 @@ fn build_view<'r>(
         // limitation against. Only what was measured decides the line's state and
         // whether it counts. A line gathers its points' test and phase numbers,
         // which sort and deduplicate as numbers.
-        let mut line_aggregates = BTreeMap::<(u32, usize), LineAggregate>::new();
-        for ((point, location), hit) in manifest
-            .points
-            .iter()
-            .zip(&point_locations)
-            .zip(&point_hits)
-        {
-            let aggregate = line_aggregates.entry(*location).or_default();
+        let mut line_aggregates = Vec::new();
+        line_aggregates.resize_with(places.len(), LineAggregate::default);
+        for ((point, place), hit) in manifest.points.iter().zip(&point_places).zip(&point_hits) {
+            let aggregate = &mut line_aggregates[*place as usize];
             if declined.contains(&point.id) {
                 continue;
             }
@@ -4670,7 +4757,8 @@ fn build_view<'r>(
         }
         line_aggregates
             .into_iter()
-            .map(|(location, aggregate)| {
+            .zip(places)
+            .map(|(aggregate, location)| {
                 let LineAggregate {
                     covered,
                     measured,
@@ -4680,31 +4768,20 @@ fn build_view<'r>(
                 } = aggregate;
                 let tests = tests_by_hit.reached(tests);
                 let phases = phases_by_hit.reached(phases);
-                let traits = tests
-                    .numbers
-                    .iter()
-                    .map(|number| &test_traits[*number as usize])
-                    .collect::<Vec<_>>();
-                let runners = traits
-                    .iter()
-                    .map(|traits| traits.runner)
-                    .collect::<BTreeSet<_>>();
-                let kinds = traits
-                    .iter()
-                    .map(|traits| traits.kind)
-                    .collect::<BTreeSet<_>>();
+                // The runners and kinds of the tests that reached it.
+                let confidence = confidence(&tests, &phases, action);
+                let (runners, kinds) = (&confidence.runners, &confidence.kinds);
                 LineResult {
                     file: point_files[location.0 as usize].to_string(),
                     line: location.1,
                     covered,
                     measured,
-                    confidence: confidence(&tests, &phases, action),
                     tests: tests.names,
-                    runners: runners.iter().map(|runner| (*runner).to_owned()).collect(),
-                    exclusive_kind: (kinds.len() == 1)
-                        .then(|| (*kinds.first().unwrap()).to_owned()),
+                    runners: runners.clone(),
+                    exclusive_kind: (kinds.len() == 1).then(|| kinds[0].clone()),
                     phases: phases.names,
-                    kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
+                    kinds: kinds.clone(),
+                    confidence,
                 }
             })
             .collect::<Vec<_>>()
@@ -4720,7 +4797,7 @@ fn build_view<'r>(
             .map(|id| {
                 let test = tests_by_id.remove(&id).expect("test order references test");
                 let outcome = test.attempts.outcome().to_owned();
-                let hits = hit_ids.distinct_by(test.hits, hit_ranks);
+                let hits = hit_order.distinct(test.hits);
                 let located = lines_of(&hits);
                 let lines = located.iter().copied().map(source_line).collect();
                 test_locations.push(located);
@@ -4750,7 +4827,7 @@ fn build_view<'r>(
                 BTreeSet<String>,
                 BTreeSet<String>,
                 BTreeSet<String>,
-                Vec<(u32, usize)>,
+                Vec<u32>,
             ),
         >::new();
         for (test, located) in tests.iter().zip(test_locations) {
@@ -4769,8 +4846,7 @@ fn build_view<'r>(
         let test_files = test_files
             .into_iter()
             .map(|(file, (tests, runners, kinds, mut lines))| {
-                lines.sort_unstable();
-                lines.dedup();
+                ascending(&mut lines, places.len());
                 TestFileResult {
                     file,
                     tests: sorted(&tests),
@@ -4807,7 +4883,7 @@ fn build_view<'r>(
                     ],
                 });
             } else {
-                let hits = hit_ids.distinct_by(phase.hits, hit_ranks);
+                let hits = hit_order.distinct(phase.hits);
                 let lines = lines_of(&hits).into_iter().map(source_line).collect();
                 details.push(PhaseResult {
                     phase: phase.phase.clone(),
@@ -5260,10 +5336,6 @@ fn analyze_views<'a>(request: &'a CoverageReportRequest) -> Result<CoverageRepor
     // the whole view: built again, it was a second whole view's work beside
     // the first, on a large Vitest run 6.5 s of a core.
     let passing_is_all = passing.len() == all.len();
-    debug_assert_eq!(
-        passing_is_all,
-        passing_is_every_result(&request.raw_results)
-    );
     // A run whose results outside the passed view recorded nothing -- tests
     // it skipped, most often -- has a passed view that is the whole view
     // without those tests: built again, it was the work of a second whole
@@ -5316,7 +5388,6 @@ fn analyze_views<'a>(request: &'a CoverageReportRequest) -> Result<CoverageRepor
         execution,
         filters: CoverageFilters { passed, failed },
         mutation: None,
-        passed_is_whole: passing_is_all,
     })
 }
 
@@ -7515,11 +7586,7 @@ mod tests {
             .filter(|(_, reached)| !reached.numbers.is_empty())
             .map(|(hit, reached)| {
                 let obligation = hits.names[hit].to_string();
-                let names = reached
-                    .names
-                    .into_iter()
-                    .map(String::from)
-                    .collect::<Vec<_>>();
+                let names = reached.names.iter().map(Id::to_string).collect::<Vec<_>>();
                 let mut sorted_names = names.clone();
                 sorted_names.sort();
                 sorted_names.dedup();
@@ -7532,7 +7599,7 @@ mod tests {
             .collect::<HashMap<_, BTreeSet<String>>>();
         assert_eq!(numbered, direct);
         assert_eq!(
-            hits.sorted((0..hits.names.len()).collect()),
+            hits.names_of(&Order::of(&hits.names).distinct(vec![3, 0, 1, 2, 1, 0])),
             [
                 "py:statement:a",
                 "py:statement:b",
@@ -9010,11 +9077,8 @@ mod tests {
             request.manifest.metrics = metrics;
             let build = |compact| {
                 let built = views_with_phases(&request, &views, None, compact).unwrap();
-                sections_for_views(
-                    built.map(|item| Ok::<_, CoverageIndexError>(item.unwrap())),
-                    false,
-                )
-                .unwrap()
+                sections_for_views(built.map(|item| Ok::<_, CoverageIndexError>(item.unwrap())))
+                    .unwrap()
             };
             assert_eq!(build(true), build(false));
         }
@@ -9211,7 +9275,6 @@ mod tests {
             analyze_coverage_view(&request, crate::coverage_index::CoverageViewId::Passed).unwrap();
         assert_eq!(report.filters.passed, built);
         assert_ne!(report.filters.passed, report.view);
-        assert!(!report.passed_is_whole);
         assert_eq!(report.view.test_files.len(), 2);
         assert_eq!(report.filters.passed.test_files.len(), 1);
         assert_eq!(report.view.coverage_by_kind.len(), 2);

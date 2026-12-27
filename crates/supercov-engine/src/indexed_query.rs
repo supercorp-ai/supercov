@@ -418,8 +418,8 @@ const BATCH_LINE_TESTS: usize = 3;
 /// per-phase detail that a line asked alone lists in full.
 fn compact_line(mut data: CoverageCoversData) -> CoverageCoversData {
     if let CoverageCoversData::Line(line) = &mut data {
-        line.phases.clear();
-        line.confidence.tests.clear();
+        line.phases = Default::default();
+        line.confidence.tests = Default::default();
     }
     data
 }

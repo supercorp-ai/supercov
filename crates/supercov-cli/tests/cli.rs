@@ -5453,6 +5453,22 @@ fn the_harness_commands_refuse_input_they_cannot_read() {
             "{request}"
         );
     }
+    // Minimizing reads the run's evidence itself.
+    std::fs::write(&input, query(&run, "minimize", None)).unwrap();
+    let unread = project.supercov_with(
+        &["__query-stored-run"],
+        &[
+            ("SUPERCOV_INTERNAL_INPUT_FILE", input_path),
+            (
+                "SUPERCOV_TEST_FAULT",
+                "fs.read_from#evidence-archive.read.read-from",
+            ),
+        ],
+    );
+    assert!(
+        unread.exits(2).contains("invalid coverage archive"),
+        "a run's evidence that cannot be read"
+    );
     // Each of the two indexes a stored diff opens, refused: the older run's,
     // then the newer's. Before each, the inventory opens one and reads past
     // it, so they are the second and fourth opens.
@@ -9742,21 +9758,14 @@ test('adds', () => {
         let inventory = run_store::discover_runs(&project.root).unwrap();
         let stored = run_store::select_run(&inventory, Some(id)).unwrap();
         let report = run_store::analyze_stored_run(stored).unwrap();
-        let sections = coverage_index::coverage_index_sections(&report).unwrap();
-        // A caller can also supply one full view at a time. It should
-        // produce the same coverage sections, before any mutation data.
         use coverage_index::{CoverageIndexError, CoverageViewId};
-        let streamed = coverage_index::coverage_index_sections_with_whole_passed(
-            [
-                (CoverageViewId::All, &report.view),
-                (CoverageViewId::Passed, &report.filters.passed),
-                (CoverageViewId::Failed, &report.filters.failed),
-            ]
-            .map(Ok::<_, CoverageIndexError>),
-            report.passed_is_whole,
-        )
-        .unwrap();
-        assert!(!streamed.is_empty() && sections.starts_with(&streamed));
+        let mut sections =
+            coverage_index::coverage_index_sections_from([Ok::<_, CoverageIndexError>((
+                CoverageViewId::All,
+                &report.view,
+            ))])
+            .unwrap();
+        sections.extend(coverage_index::mutation_sections(report.mutation.as_ref()).unwrap());
         let identity = run_store::query_index_identity(stored).unwrap();
         let full = index.with_file_name("full-report.bin");
         query_index::write_query_index(&sections, &identity, &full).unwrap();
