@@ -65,7 +65,10 @@ Each line of the file stays where it was, so `__LINE__`, stack traces and
 tests that read them agree. What no switch can hold has a file of its own,
 which takes the original's place on disk while its mutant runs: who may call a
 method, a parameter's default, what is assigned to, and code that a
-function can have only once (a `static` declaration, a named function).
+function can have only once (a `static` declaration, a named function). So has
+a changed level of `break 2` or `continue 2`, since PHP refuses a whole file
+where the level is more than the loops there, and a `break` of a `switch`,
+since PHP warns of a `continue` there as it compiles.
 
 A test turns on the switch of each of the fixture's 1,819 mutants, and of 257
 more in `switches`, a file of the places that no switch may take. It compares
