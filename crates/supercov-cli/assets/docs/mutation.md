@@ -22,6 +22,7 @@ counts and verdicts can be compared with that tool's:
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
 | C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Unity, `ctest` and any test program |
+| Swift | Muter 17, all eight operators | Full, under XCTest and Swift Testing with `swift test`, on Linux and macOS |
 
 Each language was validated against its tool on public projects (see
 [Compared with the established tools](#compared-with-the-established-tools)).
@@ -52,7 +53,8 @@ each mutant it says how far the tests got toward killing it:
 A `not-infected` mutant is a certain survivor, and its reason says what is
 missing: `a never equal to b` for `a < b` made `a <= b` means no test tries
 the boundary. The weak score is `infected / (infected + not-infected +
-not-reached)`, with unknown and equivalent mutants left out.
+not-reached)`, with unknown and equivalent mutants left out. A run that
+recorded no values, as Dart's and Swift's do not, has none.
 
 **Strong mutation** (`mutants test`) runs the tests again with each mutant
 switched on and records what the established tools record:
@@ -64,7 +66,7 @@ switched on and records what the established tools record:
 | `timeout` | A test hit its time, evaluation or JVM heap limit with the mutant in place |
 | `no-coverage` | No test ran the mutated code |
 | `equivalent` | No test can tell it from the original, proven before running it; left out of the score |
-| `unviable` | The mutant does not compile (Rust, Go, C# and Dart); counted apart and left out of the score |
+| `unviable` | The mutant does not compile (Rust, Go, C#, Dart and Swift); counted apart and left out of the score |
 | `unplaceable` | No switch could be placed for it in the pass's build (JavaScript), so it was not run; counted apart and left out of the score |
 | `error` | The pass could not give it a verdict, with the reason; left out of the score |
 
@@ -620,6 +622,7 @@ no mutants shows none of this.
 | PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
 | Dart | `dart test`, `flutter test` |
 | C, C++ | GoogleTest, Catch2, doctest, Unity, `ctest`, any other test program |
+| Swift | XCTest, Swift Testing; `swift test` |
 
 ### JavaScript and TypeScript
 
@@ -1047,6 +1050,41 @@ definition says, nor a global's initializer. C++98 sources have no mutant but
 removed `!` and calls. A mutant in code this build did not compile
 (`#ifdef _WIN32`) is not listed.
 
+### Swift
+
+A package is built once with every mutant in it, in a copy of its own that the
+next pass builds on. Your command's tests run there without a mutant first.
+Then each mutant gets a test process of its own, with the mutant on from its
+start, that runs only the tests that reach it and ends at the first failure.
+
+A failure counts when the test that failed fails again by itself and the same
+tests pass without the mutant. A failure that also comes without a mutant now
+and then has to come back five times. Tests that only pass together with the
+rest of their suite run with it, and tests that need everything run as your own
+command runs them.
+
+The mutants are Muter's, by its names: `RelationalOperatorReplacement` (`==` to
+`!=`, `<` to `>=`), `ConditionalBoundaryReplacement` (`<` to `<=`),
+`ArithmeticOperatorReplacement` (`+` to `-`), `ChangeLogicalConnector` (`&&` to
+`||`), `SwapTernary`, `SwapBooleanLiteral`, `SwapRangeOperator` (`...` to `..<`)
+and `RemoveSideEffects` (a call whose result nobody uses). Muter leaves out what
+its index of the project cannot show to compile. Supercov needs no index: it
+builds every mutant, and what the compiler refuses is `unviable`, with what it
+said.
+
+`SUPERCOV_STRONG_WORKERS` sets how many mutants run at once. The default is half
+the processors, since most test processes keep more than one busy.
+
+Limits:
+
+- The first value of a stored property, a default argument, an enum's raw value
+  and code at a file's top level have no mutants: no choice can be made there
+  while the program runs.
+- A mutant that code outside every test reached too, such as work on a dispatch
+  queue, runs your whole command where the tests that reach it let it live.
+- A run records no values, so the weak report tells reached from not reached
+  and no more.
+
 ## Compared with the established tools
 
 Measured on public projects pinned to a tag, every mutant of each tool joined
@@ -1398,24 +1436,28 @@ that survives there runs them all.
 On GitHub's `ubuntu-24.04` runners (4 CPUs, .NET 10), 2026-12-27, both tools
 one after the other on one machine, Stryker.NET with as many tests at once as
 it was fastest with. Supercov's time is its measured run and the pass, builds
-included, the first time and then again:
+included, the first time and then again
+(`.github/workflows/mutation-csharp.yml`):
 
-| Project | Mutants | Stryker.NET | Supercov, first / again |
-| --- | ---: | ---: | ---: |
-| GuardClauses (xUnit) | 225 | 81.2 s | 20.3 / 11.3 s |
-| MoreLINQ (NUnit) | 2,198 | 240.8 s | 89.9 / 70.2 s |
-| FluentValidation (xUnit) | 4,744 | 2,028.5 s | 115.6 / 105.4 s |
-| Polly.Core (xUnit) | 1,047 | 1,097.6 s | 196.5 / 178.5 s |
-| Serilog (xUnit) | 2,087 | 651.7 s | 301.1 / 287.3 s |
+| Project | Mutants | Joined | The same | Stryker.NET | Supercov, first / again | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GuardClauses (xUnit) | 284 | 271 | 271 | 63.9 s | 16.5 / 9.1 s | 3.9x |
+| MoreLINQ (NUnit) | 2,424 | 2,171 | 2,155 | 238.8 s | 88.4 / 69.5 s | 2.7x |
+| FluentValidation (xUnit) | 4,871 | 4,605 | 4,598 | 2,468.6 s | 141.8 / 132.5 s | 17.4x |
+| Polly.Core (xUnit) | 1,051 | 937 | 937 | 851.4 s | 178.4 / 180.3 s | 4.8x |
+| Serilog (xUnit) | 2,358 | 2,175 | 2,057 | 620.4 s | 269.3 / 275.2 s | 2.3x |
 
-Of the mutants both tools judged, GuardClauses' 225 and MoreLINQ's 2,091 got
-the same verdict from both, and so did 4,546 of FluentValidation's 4,553, 989
-of Polly's 990 and 1,921 of Serilog's 2,034. The others were written into the
-source, one at a time, and the project's own tests run on it. They gave
-Supercov's verdict on all but one, which does not compile when written out.
-Stryker.NET counts 112 of Serilog's as killed by a test that compares compiled
-code, which any mutant switch changes; five of FluentValidation's are in a file
-that its test project compiles into itself.
+The last column is how many times as long Stryker.NET took as Supercov did the
+first time. Joined are the mutants that both tools gave a verdict on, so none
+that one of them could not compile.
+
+Each of the 141 that differ was written into the source, and the project's own
+tests run on it: 137 times they gave Supercov's verdict, and four do not
+compile when written out. Serilog's are killed for Stryker.NET by a test that
+compares compiled code, which any mutant's switch changes. MoreLINQ's are
+seven that Stryker.NET gave up waiting for and the tests pass with, and nine in
+a file that the test project compiles into itself, as five of
+FluentValidation's are.
 
 Where the tests of a web application cannot be set up twice in one process,
 Supercov takes longer than Stryker.NET: 1.4x as long on eShopOnWeb.

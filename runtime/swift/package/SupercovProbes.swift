@@ -45,3 +45,8 @@ public func __sc_v<T>(_ hit: Void, _ value: T, _: UnsafePointer<T>? = nil) -> T 
 /// The same for a value that may be one that cannot be copied.
 @_transparent @discardableResult
 public func __sc_w<T: ~Copyable>(_ hit: Void, _ value: consuming T, _: UnsafePointer<T>? = nil) -> T { value }
+
+/// A mutant's code ran; whether the mutant is on.
+@_transparent public func __sc_m(_ at: Int) -> Bool { __sc_here()[at] = 1; return __sc_is(at) }
+/// The same for `count` mutants of one piece of code.
+@_transparent public func __sc_r(_ at: Int, _ count: Int) -> Bool { __sc_here()[at] = 1; return __sc_some(at, count) }
