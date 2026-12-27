@@ -97,6 +97,8 @@ async function init(args) {
     if (options.config && resolve(root, String(options.config)) !== resolve(generated))
         process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG = resolve(root, String(options.config));
     delete options.config;
+    // Named here they take the place of the config's, Supercov's among them.
+    delete options.reporter;
     process.__SUPERCOV_VITEST_CONFIG_LOADER__ = options.configLoader;
     vitest = await node.createVitest("test", { ...options, config: generated, watch: false, run: true });
     if (typeof vitest.runTestSpecifications !== "function" || typeof vitest.globTestSpecifications !== "function")

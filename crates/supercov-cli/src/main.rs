@@ -99,7 +99,7 @@ Inspect a run with small, paginated answers:
   supercov runs <id> --help            every run query
   supercov runs <run-id> [resource]    query one immutable run
 
-Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python; Go and Ruby in preview):
+Test the tests with mutants (every language but C#):
   supercov mutants                     which mutants the tests kill, run by run
   supercov mutants --diff main         only the mutants on changed lines
 
@@ -295,11 +295,20 @@ fn share_allocator() {
 }
 
 fn main() -> ExitCode {
+    // A build in a measured copy runs this program as its compiler.
+    if let Some(code) = supercov_engine::cpp_compiler::called_as_a_compiler() {
+        return ExitCode::from(code.clamp(0, 255) as u8);
+    }
     #[cfg(not(windows))]
     share_allocator();
     // The CLI's own fault sites, named before any fault is read.
     supercov_engine::fault::name_sites(include!(concat!(env!("OUT_DIR"), "/fault_sites.rs")));
     let os_arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    // The C# compiler as a measured build starts it: a project's own
+    // arguments are the compiler's, and say nothing to Supercov.
+    if std::env::var_os(supercov_engine::csharp_tools::PROJECT_VARIABLE).is_some() {
+        return process_exit_code(supercov_engine::csharp_tools::compile(&os_arguments));
+    }
     // nextest's target runner for the owned frontend: test arguments pass
     // through untouched, so dispatch before anything reads them as UTF-8.
     if os_arguments.first().is_some_and(|argument| {
@@ -316,6 +325,11 @@ fn main() -> ExitCode {
     // the test's arguments pass through untouched.
     if let Some(command) = os_arguments.first().and_then(|argument| argument.to_str()) {
         let rest = || os_arguments.iter().skip(1).cloned().collect::<Vec<_>>();
+        // What a measured .NET build waits for before it needs Supercov's
+        // library.
+        if command == supercov_engine::csharp_tools::LIBRARY_COMMAND {
+            return process_exit_code(supercov_engine::csharp_tools::library());
+        }
         // Go's linker and vet, as `go test` starts them under a measured run.
         if command == supercov_engine::go_tools::TOOL_COMMAND {
             return ExitCode::from(supercov_engine::go_tools::run_tool(&rest()).clamp(0, 255) as u8);
@@ -432,7 +446,12 @@ fn main() -> ExitCode {
         Some("__supervise") => supervise(),
         Some("__run-js-direct") => run_js_direct(),
         Some("__sweep-trash") => sweep_trash(),
-        Some(supercov_engine::source_tools::SOURCE_TOOL_COMMAND) => source_tool(),
+        Some(supercov_engine::source_tools::SOURCE_TOOL_COMMAND) => {
+            stand_in(supercov_engine::source_tools::run_source_tool)
+        }
+        Some(supercov_engine::native_typescript::NATIVE_TYPESCRIPT_COMMAND) => {
+            stand_in(supercov_engine::native_typescript::run_native_typescript)
+        }
         Some("__benchmark-js-transform") => benchmark_js_transform(),
         Some(supercov_engine::rust_owned_doctests::RUNTOOL_MODE_ARGUMENT) => ExitCode::from(
             supercov_engine::rust_owned_doctests::doctest_runtool(arguments.collect()).clamp(0, 255)
@@ -560,11 +579,12 @@ pub(crate) fn refuse(command: &str, json: bool, message: String, help: &str) -> 
 }
 
 /// The command the reader used to start Supercov. The npm package sets
-/// `SUPERCOV_PACKAGE_ROOT`, the Go launcher sets `SUPERCOV_LAUNCHER=go`, and
-/// the PyPI, Ruby and Rust packages run the binary itself as `supercov`.
+/// `SUPERCOV_PACKAGE_ROOT`, the Go and Composer launchers set `SUPERCOV_LAUNCHER`,
+/// and the PyPI, Ruby and Rust packages run the binary itself as `supercov`.
 pub(crate) fn launcher_command() -> &'static str {
     match std::env::var("SUPERCOV_LAUNCHER").as_deref() {
         Ok("go") => "go run github.com/supercorp-ai/supercov/cmd/supercov@latest",
+        Ok("composer") => "vendor/bin/supercov",
         _ if std::env::var_os("SUPERCOV_PACKAGE_ROOT").is_some() => "npx supercov",
         _ => "supercov",
     }
@@ -879,31 +899,12 @@ fn published(run_directory: &Path) {
 /// without the likely cause, and said to be.
 fn explain_failed_command(
     root: &Path,
-    run_id: &str,
-    exit_code: i32,
-    unrun_build: &[String],
+    result: &supercov_engine::javascript_run::DirectJavascriptRunResult,
     command: &[String],
 ) {
-    let tests = discover_runs(root)
-        .ok()
-        .and_then(|inventory| {
-            let run = select_run(&inventory, Some(run_id)).ok()?;
-            let container = open_or_rebuild_query_index(run).ok()?;
-            let index = CoverageIndex::new(&container).ok()?;
-            index
-                .test_summaries(supercov_engine::coverage_index::CoverageViewId::All)
-                .ok()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|test| test.role == "test")
-        .collect::<Vec<_>>();
-    let recorded = !tests.is_empty();
-    let failed = tests
-        .into_iter()
-        .filter(|test| matches!(test.outcome.as_str(), "failed" | "timedOut"))
-        .map(|test| test.name)
-        .collect::<Vec<_>>();
+    let (exit_code, unrun_build) = (result.exit_code, &result.unrun_build);
+    let recorded = result.failed_tests.is_some();
+    let failed = result.failed_tests.as_deref().unwrap_or_default();
     if !failed.is_empty() {
         let shown = failed
             .iter()
@@ -2589,7 +2590,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
             ecosystem.language, ecosystem.evidence, ecosystem.language
         );
         eprintln!(
-            "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, and Kotlin test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
+            "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, and C++ test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
             ecosystem.language
         );
         return ExitCode::from(2);
@@ -2602,7 +2603,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                     ecosystem.language, ecosystem.evidence, ecosystem.language
                 );
                 eprintln!(
-                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, and Kotlin test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
+                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, and C++ test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
                     ecosystem.language
                 );
             }
@@ -2611,7 +2612,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                     "[supercov] Supercov could not recognize this project's language or test framework: no supported test files or manifests were found, and the command does not launch a runner Supercov knows."
                 );
                 eprintln!(
-                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, and Kotlin test runs. Alternatively, Supercov may simply not support your test suite yet — if so, please open an issue or PR: https://github.com/supercorp-ai/supercov"
+                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, and C++ test runs. Alternatively, Supercov may simply not support your test suite yet — if so, please open an issue or PR: https://github.com/supercorp-ai/supercov"
                 );
             }
         }
@@ -2764,6 +2765,43 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
             }
         };
     }
+    if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::CSharp] {
+        let Some(program) = supercov_engine::source_tools::launching_binary() else {
+            let error = "could not find Supercov's own program";
+            eprintln!("[supercov] {error}");
+            return could_not_measure(error);
+        };
+        let request = supercov_engine::csharp_run::DirectCSharpRunRequest {
+            root: root.clone(),
+            command,
+            run_id,
+            started_at,
+            program,
+        };
+        let mut diagnostics = supercov_engine::fault::diagnostics();
+        let result = supercov_engine::csharp_run::run_direct_csharp(&request, &mut diagnostics);
+        finish_trash_sweep(&root);
+        return match result {
+            Ok(result) => {
+                published(&result.run_directory);
+                eprintln!(
+                    "[supercov] C# coverage: {} test(s) across {} source file(s)",
+                    result.tests, result.source_files
+                );
+                if result.tests == 0 {
+                    eprintln!(
+                        "[supercov] no test could be told apart, so what the command reached counts for the run as a whole; Supercov is told of each test by xUnit, NUnit and MSTest"
+                    );
+                }
+                print_run_timings(&result.metadata, command_ms());
+                process_exit_code(result.exit_code)
+            }
+            Err(error) => {
+                eprintln!("[supercov] {error}");
+                could_not_measure(&error)
+            }
+        };
+    }
     if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::Python] {
         let request = supercov_engine::python_run::DirectPythonRunRequest {
             root: root.clone(),
@@ -2822,6 +2860,103 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
             }
         };
     }
+    if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::Cpp] {
+        let program = std::env::current_exe().and_then(fs::canonicalize);
+        let program = match program {
+            Ok(program) => program,
+            Err(error) => {
+                eprintln!("[supercov] {error}");
+                return ExitCode::from(2);
+            }
+        };
+        let request = supercov_engine::cpp_run::DirectCppRunRequest {
+            root: root.clone(),
+            command,
+            run_id,
+            started_at,
+            program,
+        };
+        let mut diagnostics = supercov_engine::fault::diagnostics();
+        let result = supercov_engine::cpp_run::run_direct_cpp(&request, &mut diagnostics);
+        finish_trash_sweep(&root);
+        return match result {
+            Ok(result) => {
+                published(&result.run_directory);
+                eprintln!(
+                    "[supercov] C and C++ coverage: {} test(s) across {} source file(s)",
+                    result.tests, result.source_files
+                );
+                print_run_timings(&result.metadata, command_ms());
+                process_exit_code(result.exit_code)
+            }
+            Err(error) => {
+                eprintln!("[supercov] {error}");
+                could_not_measure(&error)
+            }
+        };
+    }
+    if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::Php] {
+        let request = supercov_engine::php_run::DirectPhpRunRequest {
+            root: root.clone(),
+            command,
+            run_id,
+            started_at,
+        };
+        let mut diagnostics = supercov_engine::fault::diagnostics();
+        let result = supercov_engine::php_run::run_direct_php(&request, &mut diagnostics);
+        finish_trash_sweep(&root);
+        return match result {
+            Ok(result) => {
+                published(&result.run_directory);
+                eprintln!(
+                    "[supercov] PHP coverage: {} test(s) across {} source file(s)",
+                    result.tests, result.source_files
+                );
+                if result.tests == 0 {
+                    eprintln!(
+                        "[supercov] no test could be told apart, so what the command reached counts for the run as a whole; Supercov is told of each test by PHPUnit 10.1 and later, by PHPUnit 9 and earlier where Composer installed it, and by Pest"
+                    );
+                }
+                print_run_timings(&result.metadata, command_ms());
+                process_exit_code(result.exit_code)
+            }
+            Err(error) => {
+                eprintln!("[supercov] {error}");
+                could_not_measure(&error)
+            }
+        };
+    }
+    if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::Dart] {
+        let request = supercov_engine::dart_run::DirectDartRunRequest {
+            root: root.clone(),
+            command,
+            run_id,
+            started_at,
+        };
+        let mut diagnostics = supercov_engine::fault::diagnostics();
+        let result = supercov_engine::dart_run::run_direct_dart(&request, &mut diagnostics);
+        finish_trash_sweep(&root);
+        return match result {
+            Ok(result) => {
+                published(&result.run_directory);
+                eprintln!(
+                    "[supercov] Dart coverage: {} test(s) across {} source file(s)",
+                    result.tests, result.source_files
+                );
+                if result.tests == 0 {
+                    eprintln!(
+                        "[supercov] no test could be told apart, so what the command reached counts for the run as a whole; Supercov is told of each test by package:test and flutter_test"
+                    );
+                }
+                print_run_timings(&result.metadata, command_ms());
+                process_exit_code(result.exit_code)
+            }
+            Err(error) => {
+                eprintln!("[supercov] {error}");
+                could_not_measure(&error)
+            }
+        };
+    }
     let watchdog_program = std::env::current_exe()
         .ok()
         // fault-site: main.public-coverage-run
@@ -2842,13 +2977,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
         Ok(result) => {
             published(&result.run_directory);
             if result.exit_code != 0 {
-                explain_failed_command(
-                    &root,
-                    &result.run_id,
-                    result.exit_code,
-                    &result.unrun_build,
-                    &command_words,
-                );
+                explain_failed_command(&root, &result, &command_words);
             }
             // A server's run directory is named by its run id.
             for (language, server) in &result.server_runs {
@@ -3024,6 +3153,10 @@ enum Frontend {
     Python,
     Go,
     Jvm,
+    CSharp,
+    Cpp,
+    Php,
+    Dart,
     JavaScript,
 }
 
@@ -3043,6 +3176,10 @@ fn frontend_of(instrumenter_version: &str) -> Frontend {
         ("supercov-python-", Frontend::Python),
         ("supercov-go-", Frontend::Go),
         ("supercov-jvm-", Frontend::Jvm),
+        ("supercov-cpp-", Frontend::Cpp),
+        ("supercov-php-", Frontend::Php),
+        ("supercov-csharp-", Frontend::CSharp),
+        ("supercov-dart-", Frontend::Dart),
     ] {
         if instrumenter_version.starts_with(prefix) {
             return frontend;
@@ -3112,6 +3249,14 @@ fn current_integrity_for_run(
         }
         Frontend::Go => supercov_engine::go_run::current_go_integrity(root, command, roots).ok(),
         Frontend::Jvm => supercov_engine::jvm_run::current_jvm_integrity(root, command, roots).ok(),
+        Frontend::Cpp => supercov_engine::cpp_run::current_cpp_integrity(root, command, roots).ok(),
+        Frontend::Php => supercov_engine::php_run::current_php_integrity(root, command, roots).ok(),
+        Frontend::CSharp => {
+            supercov_engine::csharp_run::current_csharp_integrity(root, command, roots).ok()
+        }
+        Frontend::Dart => {
+            supercov_engine::dart_run::current_dart_integrity(root, command, roots).ok()
+        }
         Frontend::JavaScript => current_javascript_integrity(root, command, roots),
     }
 }
@@ -4256,15 +4401,15 @@ fn wait_until(mut child: std::process::Child, deadline: Instant) -> Option<std::
     }
 }
 
-/// `__source-tool <tool> <arguments>`: what a launcher in an instrumented
-/// workspace's `.bin` runs in place of a tool that judges source as text.
-fn source_tool() -> ExitCode {
+/// `__source-tool <tool> <arguments>` and `__typescript <compiler>
+/// <arguments>`: what is started in an instrumented workspace in place of a
+/// program that must read the project's source as it was written.
+fn stand_in(run: fn(&Path, &[std::ffi::OsString]) -> i32) -> ExitCode {
     let mut arguments = std::env::args_os().skip(2);
-    let Some(tool) = arguments.next().map(PathBuf::from) else {
+    let Some(program) = arguments.next().map(PathBuf::from) else {
         return ExitCode::from(2);
     };
-    let code =
-        supercov_engine::source_tools::run_source_tool(&tool, &arguments.collect::<Vec<_>>());
+    let code = run(&program, &arguments.collect::<Vec<_>>());
     ExitCode::from(code.clamp(0, 255) as u8)
 }
 
@@ -4592,6 +4737,10 @@ mod tests {
             ("supercov-python-python-owned-v1", Frontend::Python),
             ("supercov-go-go-owned-v1", Frontend::Go),
             ("supercov-jvm-jvm-owned-v1", Frontend::Jvm),
+            ("supercov-cpp-cpp-owned-v1", Frontend::Cpp),
+            ("supercov-php-php-owned-v1", Frontend::Php),
+            ("supercov-csharp-csharp-owned-v1", Frontend::CSharp),
+            ("supercov-dart-dart-owned-v1", Frontend::Dart),
             ("javascript-v1", Frontend::JavaScript),
         ] {
             assert_eq!(frontend_of(version), expected, "{version}");

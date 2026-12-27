@@ -1,24 +1,24 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { relative, resolve, sep } from "node:path";
-import { afterAll, afterEach, beforeEach } from "vitest";
-// Supercov's own files as this process has them, past Node's loader.
-const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
+import * as vitest from "vitest";
+const { afterAll } = vitest;
+// Supercov's own files as this process has them, past Node's loader. For an
+// environment that is a page's, Vite makes `new URL("./", import.meta.url)` a
+// place on the page's server, or a name that is not there: so not in one piece.
+const here = import.meta.url;
+const { part } = process[Symbol.for(`supercov ${new URL("./", here).href}`)] ?? { part: createRequire(here) };
 const { inferTestProvenance, testTags } = part("./provenance.cjs");
 const { strongJob } = part("./strongJob.cjs");
 const { appendEvidenceRecord, ownCrypto } = part("./atomic.cjs");
 const { installCompileCache, saveCompileCache, useViteFiles } = part("./vitestCache.cjs");
+const { follow } = part("./vitestHooks.cjs");
 // Before a test can replace one of its functions.
 ownCrypto();
 // From here on Node finds what the test file loads (moduleHooks.cjs).
 process[Symbol.for("supercov.resolvedStart")]?.();
 const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
-const emittedSetupFiles = new Set();
 const attempts = new Map();
-const activeScopes = new Map();
-// When each test began, for the time it took: the strong pass orders a
-// mutant's tests by it and sets their time limits from it.
-const startedAt = new Map();
 // The clock as it is now: a test that fakes timers fakes `performance.now`
 // too, and a duration read from it can come out negative.
 const realNow = performance.now.bind(performance);
@@ -58,20 +58,18 @@ function writeEvidence(payload) {
         return;
     appendEvidenceRecord(resolve(process.cwd(), evidenceDirectory), "vitest-worker", payload);
 }
-// Work a test file did while none of its tests ran: a `beforeAll` of a
-// later `describe`, an `afterAll`, async work a test left going. It is the
-// file's, as its module setup is, and no test's: written as one more setup
-// record of the file. A test's afterEach clears what it ran, so what is
-// there at the next test's start, or at the file's end, is that work.
-const fileWork = new Map();
-function writeFileWork(file, testFile, title) {
+// What a test file did while none of its tests ran is the file's, and no
+// test's: its modules and `beforeAll` hooks before the first test, then a
+// `beforeAll` of a later `describe`, an `afterAll`, async work a test left
+// going. The end of a test clears what it ran, so what is there at the next
+// one's start, or at the file's end, is that work.
+function writeFileWork(file, id, title) {
     const snapshot = runtime.runtimeSnapshot();
     if (!snapshot.log.ids.length)
         return;
-    const nth = (fileWork.get(file.id) ?? 0) + 1;
-    fileWork.set(file.id, nth);
+    const testFile = localFile(file);
     writeEvidence({
-        testId: `vitest:${file.id}:between:${nth}`,
+        testId: `vitest:${file.id}:${id}`,
         test: `${testFile} > ${title}`,
         testFile,
         title,
@@ -89,61 +87,22 @@ function writeFileWork(file, testFile, title) {
         server: [],
     });
 }
-// The file this worker is running: hooks take no argument, since Vitest 3
-// and later read a hook's first parameter as a fixture context.
-let currentFile;
-afterAll(() => {
-    const file = currentFile;
-    if (!file?.filepath)
-        return;
-    const testFile = relative(process.cwd(), file.filepath).split(sep).join("/");
-    if (emittedSetupFiles.has(testFile))
-        writeFileWork(file, testFile, "after the tests");
-});
-// The test a hook runs for: Vitest before 0.30 gives it as `meta`, and
-// gives an afterEach hook no context of its test where its beforeEach had one.
-let currentTask;
-beforeEach((context) => {
-    const task = context.task ?? context.meta;
-    currentTask = task;
-    currentFile = task.file;
+function localFile(file) {
+    return relative(process.cwd(), file.filepath).split(sep).join("/");
+}
+// How many attempts of tests this file has started.
+let started = 0;
+function testStarts(task, context) {
     // A strong pass's job (strongJobs.mjs, where the run also had browser
     // tests): its own tests, none after its first failure.
     const job = strongJob();
-    if (job && (job.stopped || !job.selects(task.file.filepath, `vitest:${task.id}`))) {
+    if (job && (job.stopped || !job.selects(task.file.filepath, `vitest:${task.id}`)))
         context.skip();
-        return;
-    }
-    const testFile = relative(process.cwd(), task.file.filepath)
-        .split(sep)
-        .join("/");
-    if (!emittedSetupFiles.has(testFile)) {
-        emittedSetupFiles.add(testFile);
-        const setupSnapshot = runtime.runtimeSnapshot();
-        if (setupSnapshot.log.ids.length) {
-            writeEvidence({
-                testId: `vitest:${task.file.id}:setup`,
-                test: `${testFile} > module setup`,
-                testFile,
-                title: "module setup",
-                retry: 0,
-                status: "passed",
-                provenance: inferTestProvenance({
-                    runner: "vitest",
-                    file: testFile,
-                    project: task.file.projectName,
-                    explicitKind: process.env["SUPERCOV_TEST_KIND"],
-                }),
-                role: "setup",
-                runtime: [setupSnapshot],
-                browser: [],
-                server: [],
-            });
-        }
-    }
-    else {
-        writeFileWork(task.file, testFile, "between tests");
-    }
+    if (started === 0)
+        writeFileWork(task.file, "setup", "module setup");
+    else
+        writeFileWork(task.file, `between:${started}`, "between tests");
+    started += 1;
     const testId = `vitest:${task.id}`;
     const retry = attempts.get(testId) ?? 0;
     attempts.set(testId, retry + 1);
@@ -157,31 +116,25 @@ beforeEach((context) => {
         retry,
         attemptId: `${testKey}-${retry}`,
     };
-    activeScopes.set(task.id, scope);
-    startedAt.set(task.id, realNow());
     runtime.activateCoverageScope(scope);
     runtime.resetCoverage(testId);
-});
-afterEach((context) => {
-    const task = context?.task ?? context?.meta ?? currentTask;
-    if (task.result?.state === "fail")
+    return { scope, began: realNow() };
+}
+// `began`: for the time it took. The strong pass orders a mutant's tests by it
+// and sets their time limits from it.
+function testEnds(task, { scope, began }, state) {
+    if (state === "fail")
         strongJob()?.fail();
-    const testFile = relative(process.cwd(), task.file.filepath)
-        .split(sep)
-        .join("/");
-    const scope = activeScopes.get(task.id);
-    const retry = scope?.retry ?? task.result?.retryCount ?? 0;
-    const began = startedAt.get(task.id);
-    startedAt.delete(task.id);
+    const testFile = localFile(task.file);
     const payload = {
-        testId: scope?.testId ?? `vitest:${task.id}`,
-        ...(scope ? { scope } : {}),
+        testId: scope.testId,
+        scope,
         test: [...titlePath(task)].join(" > "),
         testFile,
         title: task.name,
-        retry,
-        status: attemptStatus(task.result?.state),
-        ...(began === undefined ? {} : { durationMs: Math.max(0, Math.round(realNow() - began)) }),
+        retry: scope.retry,
+        status: attemptStatus(state),
+        durationMs: Math.max(0, Math.round(realNow() - began)),
         provenance: inferTestProvenance({
             runner: "vitest",
             file: testFile,
@@ -189,14 +142,23 @@ afterEach((context) => {
             explicitKind: process.env["SUPERCOV_TEST_KIND"],
             tags: testTags(task.tags, [...titlePath(task)]),
         }),
-        ...(scope ? { phases: runtime.takeNodeAssertionPhases(scope) } : {}),
+        phases: runtime.takeNodeAssertionPhases(scope),
         runtime: [runtime.runtimeSnapshot()],
         browser: [],
         server: [],
     };
     writeEvidence(payload);
-    activeScopes.delete(task.id);
     runtime.activateCoverageScope();
     // What runs from here to the next test is the file's (writeFileWork).
     runtime.resetCoverage(`vitest:${task.file.id}:between`);
-});
+}
+function fileEnds(file) {
+    if (started === 0)
+        writeFileWork(file, "setup", "module setup");
+    else
+        writeFileWork(file, "after", "after the tests");
+}
+// Vitest before 4.1 has the suite in a module of its own.
+const suiteModule = "vitest/suite";
+const { getCurrentSuite } = vitest.TestRunner ?? await import(/* @vite-ignore */ suiteModule);
+follow(vitest, getCurrentSuite(), { starts: testStarts, ends: testEnds, over: fileEnds });

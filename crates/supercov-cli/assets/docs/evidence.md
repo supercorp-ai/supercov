@@ -131,7 +131,7 @@ how many tests use that default.
 A tag naming a level — `@unit`, `@component`, `@integration` or `@e2e` — sets
 a test's kind, ahead of its path and runner: a Playwright tag or an `@word` in
 a JavaScript test's title, a pytest marker, an RSpec tag, a Cucumber tag, a
-JUnit `@Tag` or a TestNG group. Other tags stay tags, which `--tag` selects by.
+JUnit `@Tag`, a TestNG or PHPUnit group, a category of xUnit's, NUnit's or MSTest's, or a tag of a Dart test. Other tags stay tags, which `--tag` selects by.
 
 If your suite has a known kind, set it when running the command:
 

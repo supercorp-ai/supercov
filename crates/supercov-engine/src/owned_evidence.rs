@@ -132,7 +132,8 @@ impl Cursor<'_> {
             .get(self.offset..end)
             .ok_or(OwnedEvidenceError::Truncated(part))?;
         self.offset = end;
-        String::from_utf8(slice.to_vec()).map_err(|_| OwnedEvidenceError::Truncated(part))
+        // A test's name can hold bytes that are no text: PHP's strings are bytes.
+        Ok(String::from_utf8_lossy(slice).into_owned())
     }
 }
 
@@ -309,7 +310,7 @@ pub fn order_decisions(evidence: &mut OwnedEvidence, slots: &[u32]) {
 }
 
 /// What a branch arm's probe holds once it ran.
-const ARM_TAKEN: u32 = 2;
+pub(crate) const ARM_TAKEN: u32 = 2;
 
 /// How a test's name and package became the identity the report uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -461,7 +462,7 @@ pub fn jvm_coverage_model() -> CoverageModelDeclaration {
 /// statements and decisions here, so a test's individual actions and
 /// assertions are outside what it claims, and a phase is a lifecycle the
 /// probes never see.
-fn owned_attribution_limitations(language: &str) -> Vec<FrontendLimitation> {
+pub(crate) fn owned_attribution_limitations(language: &str) -> Vec<FrontendLimitation> {
     vec![
         FrontendLimitation {
             id: format!("{language}-phase-linkage-aggregate"),
@@ -485,7 +486,7 @@ fn owned_attribution_limitations(language: &str) -> Vec<FrontendLimitation> {
     ]
 }
 
-fn exact_per_test() -> FrontendAttribution {
+pub(crate) fn exact_per_test() -> FrontendAttribution {
     FrontendAttribution {
         run: AttributionPrecision::Exact,
         worker: AttributionPrecision::Exact,
@@ -549,7 +550,7 @@ pub(crate) fn merge_repeated(
 }
 
 /// Which of two ends stands for a test that had both: a failure, then a pass.
-fn ended(status: &str) -> u8 {
+pub(crate) fn ended(status: &str) -> u8 {
     match status.trim_start_matches("setup:") {
         "failed" => 2,
         "passed" => 1,
@@ -894,6 +895,9 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
             source: source.clone(),
             tags: test.tags.clone(),
         };
+        // A skipped test that reached nothing had nothing to do: with a phase
+        // it would count among the tests whose evidence was lost.
+        let idle = outcome.status == "skipped" && test.probes.is_empty() && test.vectors.is_empty();
         RawTestResult {
             duration_ms: test.duration_ms,
             span: None,
@@ -934,18 +938,24 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
             // nothing of setup or teardown. One declared phase says
             // exactly that, and leaves the events with somewhere real to
             // point rather than at a phase nobody declared.
-            phases: vec![CoveragePhase {
-                id: phase.clone(),
-                kind: role.into(),
-                operation: format!("{} {}", provenance.runner, outcome.name),
-                source: outcome.file.clone(),
-                caused_by_phase_id: None,
-                started_at_ms: 0,
-                ended_at_ms: None,
-                status: Some(outcome.status.clone()),
-                error: None,
-            }],
-            runtime: vec![snapshot(test, manifest, &by_probe, &sites, &phase)],
+            phases: (!idle)
+                .then(|| CoveragePhase {
+                    id: phase.clone(),
+                    kind: role.into(),
+                    operation: format!("{} {}", provenance.runner, outcome.name),
+                    source: outcome.file.clone(),
+                    caused_by_phase_id: None,
+                    started_at_ms: 0,
+                    ended_at_ms: None,
+                    status: Some(outcome.status.clone()),
+                    error: None,
+                })
+                .into_iter()
+                .collect(),
+            runtime: (!idle)
+                .then(|| snapshot(test, manifest, &by_probe, &sites, &phase))
+                .into_iter()
+                .collect(),
             browser: Vec::new(),
             server: Vec::new(),
         }
@@ -1663,6 +1673,69 @@ mod tests {
         assert_eq!(result.test, "TestSilent");
         assert_eq!(result.test_id.as_deref(), Some("example.com/p::TestSilent"));
         assert!(result.runtime[0].hits.is_empty());
+    }
+
+    /// A skipped test that reached nothing has no phase whose evidence could
+    /// be missing. One that reached something first has it.
+    #[test]
+    fn a_skipped_test_has_a_phase_where_it_reached_something() {
+        let probes = BTreeMap::from([(3, 1)]);
+        let vector = PackedVector {
+            decision: 0,
+            key: 5,
+        };
+        let phases = |status: &str, probes: BTreeMap<u32, u32>, vectors: Vec<PackedVector>| {
+            let test = OwnedTestEvidence {
+                name: "TestLater".into(),
+                package: "p".into(),
+                status: status.into(),
+                duration_ms: None,
+                runner: "go test".into(),
+                tags: Vec::new(),
+                unattributed: false,
+                probes,
+                vectors,
+            };
+            let run = build_frontend_run(OwnedRunInputs {
+                declaration: go_declaration(),
+                manifest: &CoverageManifest {
+                    metrics: None,
+                    decisions: Vec::new(),
+                    points: Vec::new(),
+                    branches: Vec::new(),
+                    limitations: Vec::new(),
+                    unmeasured: Vec::new(),
+                    scope: None,
+                    assertion_sites: Vec::new(),
+                    probe_tables: Default::default(),
+                },
+                probes: &BTreeMap::new(),
+                evidence: &OwnedEvidence {
+                    tests: vec![test],
+                    ..OwnedEvidence::default()
+                },
+                outcomes: &[OwnedTestOutcome {
+                    name: "TestLater".into(),
+                    runner: String::new(),
+                    package: "p".into(),
+                    file: None,
+                    status: status.into(),
+                    attributed: true,
+                    setup: false,
+                }],
+                run_id: "run",
+                generated_at: "now",
+                test_exit_code: 0,
+                coverage_model: go_coverage_model(),
+            });
+            let result = &run.request.raw_results[0];
+            assert_eq!(result.phases.len(), result.runtime.len());
+            result.phases.len()
+        };
+        assert_eq!(phases("skipped", BTreeMap::new(), Vec::new()), 0);
+        assert_eq!(phases("skipped", probes, Vec::new()), 1);
+        assert_eq!(phases("skipped", BTreeMap::new(), vec![vector]), 1);
+        assert_eq!(phases("passed", BTreeMap::new(), Vec::new()), 1);
     }
 
     #[test]

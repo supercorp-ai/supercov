@@ -164,7 +164,7 @@ suite and any build it runs do less work. The probes that stay record exactly
 as in a run of every kind: each test reaches the same lines, statements and
 functions.
 
-Python, Ruby, Go, Java, Kotlin and Rust do the same: a run that leaves branches
+Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, C++ and Rust do the same: a run that leaves branches
 out probes no decision, condition, short-circuit, loop, `try`, `match`, `case`,
 `switch` or `?` outcome, and records only statements and functions. Ruby keeps
 the probe of a decision or loop whose outcome is what proves a modifier
@@ -199,6 +199,13 @@ directory and says which it chose and why:
 | `test*.py` files or a `test` package, no pytest | `python -m unittest` |
 | A Gemfile, gemspec or Rakefile, with `spec/` or `.rspec` | `bundle exec rspec`, or `rspec` without a Gemfile |
 | ... with `test/` | `bin/rails test`, or `bundle exec rake test` |
+| A `test` script in `composer.json` | `composer test` |
+| ... without one | `php artisan test` in a Laravel application, else the PHPUnit, Pest or other runner `composer.json` requires, from `vendor/bin` |
+| A `.sln`, `.slnx` or project of .NET's | `dotnet test`, with the solution's name where projects lie beside it |
+| A `test` script of Melos's, in `melos.yaml` or `pubspec.yaml` | `melos run test` |
+| `pubspec.yaml` with `test/` | `flutter test` for a package that depends on Flutter, `dart test` for any other; through `fvm` where the project names its Flutter with FVM |
+| `enable_testing()` or `include(CTest)` in `CMakeLists.txt` | `ctest --test-dir build`, or the one directory the project is built in |
+| ... without it, a `test` or `check` target in a makefile | `make test`, or `make check` |
 
 npm's own placeholder script (`echo "Error: no test specified"`) is not a
 suite. Where two languages each name a command, or a language's files leave its
@@ -261,7 +268,7 @@ npx supercov runs <run-id> [query] [options]
 | `runners` | Group coverage by test runner |
 | `scope` | See what is source and what is not, by directory and reason; `--files` lists every file |
 | `assertions` | Read the share of executed statements the tests assert, and the ones they do not; `assertions assess` works it out |
-| `mutants [path[:line]]` | See, for each mutant the language's established tool would make (StrykerJS, cargo-mutants, PIT, mutmut, Gremlins, mutant), whether a test reached it and changed its value |
+| `mutants [path[:line]]` | See, for each mutant the language's established tool would make (StrykerJS, cargo-mutants, PIT, mutmut, Gremlins, mutant, Infection, Mull), whether a test reached it and changed its value |
 | `source <path>` | Read matching current project source with line numbers |
 | `minimize` | Find a small test subset that preserves a coverage target |
 
@@ -392,8 +399,9 @@ npx supercov runs <run-id> mutants --diff origin/main --fail-on not-infected,not
 
 `mutants` reads weak mutation from the run: for each mutant StrykerJS 10.1.1
 (JavaScript, TypeScript), cargo-mutants 27.1.0 (Rust), PIT 1.17.1 (Java,
-Kotlin), mutmut 3.8.1 (Python), Gremlins 0.6.0 (Go) or mutant 0.17.1 (Ruby)
-would make (see [Mutation testing](mutation.md)), whether a test
+Kotlin), mutmut 3.8.1 (Python), Gremlins 0.6.0 (Go), mutant 0.17.1 (Ruby),
+Infection 0.35.16 (PHP) or Mull 0.40.0 (C, C++) would make (see
+[Mutation testing](mutation.md)), whether a test
 ran the mutated code and whether the mutant's value would have differed there.
 Nothing runs again. A plain run does nothing for mutants and costs nothing
 more for them: a run lists its mutants from its sources the first time they are asked for (by `mutants`,
@@ -623,16 +631,19 @@ test JVM (Maven, Gradle or Ant), one test at a time, each mutant in fresh
 classes. Rust mutants
 run through cargo's tests, or through the JavaScript tests that load the
 crate compiled to wasm. Go mutants run each package's test binary, built once.
+C and C++ mutants run in the test programs the measured run built, each with
+only the tests that reached the mutant.
 Ruby mutants run in a fork of the loaded suite under RSpec, Minitest, test-unit
 or Cucumber. Python suites under pytest or unittest (`python -m
 unittest`) collect their tests once; each mutant then runs in a fork of that
 process, its function switched to mutmut's copy of it, against its candidate
 tests in collection order, stopping at the first failure. A mutant whose code
 ran while the test modules loaded runs in a fresh interpreter of the command
-with the mutant on from its start. A mutant no driver runs the tests of is an
+with the mutant on from its start. PHP mutants run in a fork of the loaded
+PHPUnit or Pest suite, or in a process of their own where PHP cannot fork. A mutant no driver runs the tests of is an
 `error`, which the score leaves out as every error, and the summary says how
 many in a line per runner (`12 mutant(s) not run: no strong driver for
-phpunit`). See `docs/design/strong-mutation.md`,
+behat`). See `docs/design/strong-mutation.md`,
 `docs/design/python-mutants.md` and `docs/design/mutation-drivers.md`.
 
 - `--shard k/n` assigns each mutant to a parallel job by its ID. Each
@@ -1274,7 +1285,9 @@ only gained functions -- a new test beside the others in a Go or Python test
 file, a new helper in a source file -- since code written before cannot have
 run them: in JavaScript, TypeScript and Python a plain function, in Go a
 plain `func` other than `init`, `main` and `TestMain` (a method can change
-which interfaces its type satisfies). A test that did not
+which interfaces its type satisfies). A C or C++ header is a part of every
+file that includes it, so a changed macro or type in one reaches the tests that
+ran code of those files. A test that did not
 pass in the run is listed regardless.
 
 `--names` prints one affected test name per line and `--files` one test file
@@ -1474,9 +1487,9 @@ what that run's tests did with it:
 - A helper, fixture or support file, or source outside what is measured (a
   simulator kept out of `SUPERCOV_SOURCE_ROOTS`): left out of a run only when
   that run's test files import it, directly or through other files. Supercov
-  reads the imports of JavaScript, TypeScript, Python and Ruby tests, with
+  reads the imports of JavaScript, TypeScript, Python, Ruby and Dart tests, with
   pytest's `conftest.py` files and `pytest_plugins`, and what `.rspec`
-  requires; a computed import, a glob of support files, a change to
+  requires, and `flutter_test_config.dart`; a computed import, a glob of support files, a change to
   `sys.path` or `$LOAD_PATH`, or tests in another language count every helper
   as loaded. A JavaScript, TypeScript or Python helper that only gained
   functions, which code written before cannot have called, leaves every run

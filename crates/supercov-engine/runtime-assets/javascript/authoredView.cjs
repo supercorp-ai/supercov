@@ -9,7 +9,7 @@ const Module = require("node:module");
 const fs = require("node:fs");
 const { dirname, isAbsolute, relative, resolve, sep } = require("node:path");
 const { fileURLToPath } = require("node:url");
-const { files, isRewritten } = require("./processStart.cjs");
+const { files, isRewritten, isURL } = require("./processStart.cjs");
 
 function installAuthoredSourceView() {
     const authoredRoot = resolve(__dirname, ".authored") + sep;
@@ -25,11 +25,11 @@ function installAuthoredSourceView() {
                 }
             })()])];
     const inside = (path) => {
-        if (typeof path !== "string" && !(path instanceof URL))
+        if (typeof path !== "string" && !isURL(path))
             return undefined;
         let absolute;
         try {
-            absolute = resolve(path instanceof URL ? fileURLToPath(path) : path);
+            absolute = resolve(typeof path === "string" ? path : fileURLToPath(path));
         }
         catch {
             return undefined;

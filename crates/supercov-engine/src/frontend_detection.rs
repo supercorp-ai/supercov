@@ -15,9 +15,13 @@ use crate::project_discovery::expanded_command;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FrontendLanguage {
+    CSharp,
+    Dart,
+    Cpp,
     Go,
     Jvm,
     JavaScript,
+    Php,
     Python,
     Ruby,
     Rust,
@@ -97,6 +101,27 @@ fn supported_by_command(
         ));
     }
 
+    let dotnet_tests = command_tokens.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "nunit3-console" | "vstest.console" | "xunit.console"
+        )
+    }) || has_sequence(command_tokens, &["dotnet", "test"])
+        || has_sequence(command_tokens, &["dotnet", "vstest"]);
+    if dotnet_tests {
+        launched.push((
+            FrontendLanguage::CSharp,
+            "the expanded test command launches a .NET test runner",
+        ));
+    }
+
+    if crate::dart_command::runs_tests(command_tokens) {
+        launched.push((
+            FrontendLanguage::Dart,
+            "the expanded test command launches Dart's or Flutter's tests",
+        ));
+    }
+
     // Maven and Gradle name themselves unambiguously, so the word is enough;
     // a wrapper script is how most projects invoke Gradle. `tokens` splits on
     // `/`, so `./mvnw` arrives here as `mvnw`.
@@ -165,6 +190,26 @@ fn supported_by_command(
         ));
     }
 
+    if crate::php_command::runs_tests(command_tokens) {
+        launched.push((
+            FrontendLanguage::Php,
+            "the expanded test command launches a PHP test runner",
+        ));
+    }
+
+    let cpp_command = command_tokens.iter().any(|token| token == "ctest")
+        || has_sequence(command_tokens, &["meson", "test"])
+        || has_sequence(command_tokens, &["cmake", "--build"])
+            && ["test", "check"]
+                .iter()
+                .any(|target| has_sequence(command_tokens, &["--target", target]));
+    if cpp_command {
+        launched.push((
+            FrontendLanguage::Cpp,
+            "the expanded test command launches the tests of a C or C++ build",
+        ));
+    }
+
     let javascript_command = command_tokens.iter().any(|token| {
         matches!(
             token.as_str(),
@@ -179,7 +224,28 @@ fn supported_by_command(
             "the expanded test command launches a JavaScript test/runtime process",
         ));
     }
+    // `dotnet run` runs tests, a build script that does, or the server that
+    // the tests of another language are for.
+    if launched.is_empty() && command_tokens.iter().any(|token| token == "dotnet") {
+        launched.push((
+            FrontendLanguage::CSharp,
+            "the expanded test command launches .NET",
+        ));
+    }
     launched
+}
+
+/// Whether a script of `package.json` launches a JavaScript test.
+fn package_runs_tests(root: &Path) -> bool {
+    let manifest = crate::php_project::json_of(&root.join("package.json"));
+    let scripts = manifest["scripts"].as_object().into_iter().flatten();
+    scripts
+        .filter_map(|(_, script)| script.as_str())
+        .any(|script| {
+            supported_by_command(root, &tokens(script))
+                .iter()
+                .any(|(language, _)| *language == FrontendLanguage::JavaScript)
+        })
 }
 
 pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
@@ -201,7 +267,20 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
     // project frontend in that case; the eventual launch observer validates
     // which prepared frontend actually ran.
     if selected.is_empty() {
+        let php = crate::php_command::has_tests(root);
+        let dotnet = crate::csharp_project::is_here(root);
+        let dart = crate::dart_command::is_project(root);
         let candidates = [
+            (
+                FrontendLanguage::CSharp,
+                dotnet,
+                "a .NET solution or project exists and the test command is opaque",
+            ),
+            (
+                FrontendLanguage::Dart,
+                dart,
+                "pubspec.yaml exists and the test command is opaque",
+            ),
             (
                 FrontendLanguage::Go,
                 regular_file(&root.join("go.mod")),
@@ -221,9 +300,11 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
             ),
             (
                 FrontendLanguage::Ruby,
-                ["Gemfile", ".rspec", "Rakefile"]
-                    .iter()
-                    .any(|name| root.join(name).is_file())
+                // A Flutter app has a Gemfile for what publishes it.
+                !dart
+                    && ["Gemfile", ".rspec", "Rakefile"]
+                        .iter()
+                        .any(|name| root.join(name).is_file())
                     && (root.join("spec").is_dir() || root.join("test").is_dir()),
                 "Ruby project/test metadata exists and the test command is opaque",
             ),
@@ -243,8 +324,17 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
                 "Python project/test metadata exists and the test command is opaque",
             ),
             (
+                FrontendLanguage::Php,
+                php,
+                "a PHP test runner is configured and the test command is opaque",
+            ),
+            (
                 FrontendLanguage::JavaScript,
-                regular_file(&root.join("package.json")),
+                // An application of either has one for what it builds its
+                // pages with, a Dart
+                // project for tools that check its commits.
+                regular_file(&root.join("package.json"))
+                    && (!(dotnet || php || dart) || package_runs_tests(root)),
                 "package.json exists and the test command is opaque",
             ),
         ];
@@ -258,6 +348,20 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
                     reason: reason.into(),
                 });
             });
+    }
+    if selected.is_empty() && crate::cpp_project::has_a_build(root) {
+        selected.insert(FrontendLanguage::Cpp);
+        evidence.push(FrontendEvidence {
+            language: FrontendLanguage::Cpp,
+            reason: "a C or C++ build exists and the test command is opaque".into(),
+        });
+    }
+    if selected.is_empty() && regular_file(&root.join("composer.json")) {
+        selected.insert(FrontendLanguage::Php);
+        evidence.push(FrontendEvidence {
+            language: FrontendLanguage::Php,
+            reason: "composer.json exists and the test command is opaque".into(),
+        });
     }
 
     FrontendDetection {
@@ -299,21 +403,15 @@ pub fn detect_unsupported_ecosystem(
 ) -> Option<UnsupportedEcosystem> {
     let expanded = expanded_command(root, command);
     let command_tokens = tokens(&expanded);
-    let by_command: &[(&str, &[&str])] = &[
-        ("PHP", &["phpunit", "pest"]),
-        (".NET", &["dotnet"]),
-        ("Elixir", &["mix"]),
-        ("Swift", &["swift"]),
-        ("Dart/Flutter", &["flutter", "dart"]),
-    ];
+    let by_command: &[(&str, &[&str])] = &[("Elixir", &["mix"]), ("Swift", &["swift"])];
     let launched = by_command
         .iter()
         .flat_map(|(language, runners)| runners.iter().map(move |runner| (*language, *runner)))
-        // `go test`, `swift test`, `mix test`, `dotnet test`, `gradle
-        // test`: the runner word alone is too common in shell text, so
-        // require the test-launch shape for single-word runners.
+        // `go test`, `swift test`, `mix test`, `gradle test`: the runner
+        // word alone is too common in shell text, so require the
+        // test-launch shape for single-word runners.
         .find(|(_, runner)| {
-            if matches!(*runner, "go" | "swift" | "mix" | "dotnet") {
+            if matches!(*runner, "go" | "swift" | "mix") {
                 has_sequence(&command_tokens, &[runner, "test"])
             } else {
                 command_tokens.iter().any(|token| token == runner)
@@ -326,12 +424,8 @@ pub fn detect_unsupported_ecosystem(
             from_command: true,
         });
     }
-    let by_manifest: &[(&str, &[&str])] = &[
-        ("PHP", &["composer.json"]),
-        ("Elixir", &["mix.exs"]),
-        ("Swift", &["Package.swift"]),
-        ("Dart/Flutter", &["pubspec.yaml"]),
-    ];
+    let by_manifest: &[(&str, &[&str])] =
+        &[("Elixir", &["mix.exs"]), ("Swift", &["Package.swift"])];
     by_manifest
         .iter()
         .flat_map(|(language, manifests)| {
@@ -581,6 +675,132 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A Dart project often has a `package.json` and a `Gemfile` too, for the
+    /// tools that check its commits and publish it: an opaque command runs
+    /// JavaScript tests only where a script does.
+    #[test]
+    fn dart_runners_and_manifests_select_the_dart_frontend() {
+        use FrontendLanguage::{Dart, JavaScript};
+        let opaque = ["make", "test"];
+        let tests = r#"{"scripts":{"test":"vitest run"}}"#;
+        let tools = r#"{"scripts":{"prepare":"husky","odd":1}}"#;
+        for (files, command, expected) in [
+            (vec![], vec!["flutter", "test"], vec![Dart]),
+            (
+                vec![("package.json", tests)],
+                vec!["dart", "test"],
+                vec![Dart],
+            ),
+            (vec![("pubspec.yaml", "")], opaque.to_vec(), vec![Dart]),
+            (vec![("melos.yaml", "")], opaque.to_vec(), vec![Dart]),
+            (
+                vec![
+                    ("pubspec.yaml", ""),
+                    ("package.json", tools),
+                    ("Gemfile", ""),
+                    ("test/a_test.dart", ""),
+                ],
+                opaque.to_vec(),
+                vec![Dart],
+            ),
+            (
+                vec![("pubspec.yaml", ""), ("package.json", tests)],
+                opaque.to_vec(),
+                vec![Dart, JavaScript],
+            ),
+        ] {
+            let root = fixture("dart");
+            for (file, text) in &files {
+                let path = root.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            let command = command.iter().map(|word| (*word).to_owned());
+            let detected = detect_frontends(&root, &command.collect::<Vec<_>>());
+            assert_eq!(detected.frontends, expected, "{files:?}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// A PHP application often has a `package.json` too, for what its pages
+    /// are built with: an opaque command runs JavaScript tests only where a
+    /// script of it does.
+    #[test]
+    fn php_runners_and_manifests_select_the_php_frontend() {
+        use FrontendLanguage::{JavaScript, Php};
+        let opaque = ["make", "test"];
+        for (files, command, expected) in [
+            (vec![], vec!["vendor/bin/phpunit"], vec![Php]),
+            (vec![("composer.json", "{}")], opaque.to_vec(), vec![Php]),
+            (vec![("phpunit.xml", "")], opaque.to_vec(), vec![Php]),
+            (
+                vec![("composer.json", "{}"), ("package.json", "{}")],
+                opaque.to_vec(),
+                vec![JavaScript],
+            ),
+            (
+                vec![
+                    ("phpunit.xml", ""),
+                    (
+                        "package.json",
+                        r#"{"scripts":{"build":"vite build","odd":1}}"#,
+                    ),
+                ],
+                opaque.to_vec(),
+                vec![Php],
+            ),
+            (
+                vec![
+                    ("phpunit.xml", ""),
+                    ("package.json", r#"{"scripts":{"test":"vitest run"}}"#),
+                ],
+                opaque.to_vec(),
+                vec![JavaScript, Php],
+            ),
+        ] {
+            let root = fixture("php");
+            for (file, text) in &files {
+                fs::write(root.join(file), text).unwrap();
+            }
+            let command = command.iter().map(|word| (*word).to_owned());
+            let detected = detect_frontends(&root, &command.collect::<Vec<_>>());
+            let mut found = detected.frontends;
+            found.sort_by_key(|language| *language == Php);
+            assert_eq!(found, expected, "{files:?}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// A .NET application has a `package.json` for what it builds its pages
+    /// with: it is JavaScript's too where that has tests.
+    #[test]
+    fn a_dotnet_solution_decides_where_the_command_says_nothing() {
+        let root = fixture("dotnet");
+        fs::write(root.join("Shop.sln"), "").unwrap();
+        let command = ["make".to_owned(), "test".to_owned()];
+        for (manifest, languages) in [
+            (None, vec![FrontendLanguage::CSharp]),
+            (Some("no JSON"), vec![FrontendLanguage::CSharp]),
+            (Some("{}"), vec![FrontendLanguage::CSharp]),
+            (
+                Some(r#"{"scripts": {"build": "vite build", "more": 1}}"#),
+                vec![FrontendLanguage::CSharp],
+            ),
+            (
+                Some(r#"{"scripts": {"build": "vite build", "check": "vitest run"}}"#),
+                vec![FrontendLanguage::CSharp, FrontendLanguage::JavaScript],
+            ),
+        ] {
+            if let Some(manifest) = manifest {
+                fs::write(root.join("package.json"), manifest).unwrap();
+            }
+            let detected = detect_frontends(&root, &command);
+            assert_eq!(detected.frontends, languages, "{manifest:?}");
+        }
+        assert!(detect_unsupported_ecosystem(&root, &command).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn an_explicit_unsupported_command_is_authoritative_over_manifests() {
         let root = fixture("swift-with-package-json");
@@ -666,6 +886,13 @@ mod tests {
             ("ruby -Itest a.rb", vec![Ruby]),
             ("ruby -ispec a.rb", vec![Ruby]),
             ("ruby script.rb", vec![]),
+            ("dotnet test Shop.sln", vec![CSharp]),
+            ("dotnet vstest Shop.Tests.dll", vec![CSharp]),
+            ("vstest.console.exe Shop.Tests.dll", vec![CSharp]),
+            ("dotnet run --project tests/Shop.Tests", vec![CSharp]),
+            // The server that another language's tests are for.
+            ("dotnet run & npx playwright test", vec![JavaScript]),
+            ("dotnet test && npx vitest run", vec![CSharp, JavaScript]),
             ("playwright-ct test", vec![JavaScript]),
             ("ts-node a.ts", vec![JavaScript]),
             ("make test", vec![]),

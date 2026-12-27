@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, rust, go, jvm, released). Empty runs every job except released."
+        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, php, dart, rust, go, jvm, csharp, cpp, released). Empty runs every job except released."
         default: ""
         type: string
       os:
@@ -416,6 +416,156 @@ jobs:
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure
 
+  php:
+    needs: plan
+    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',php,')) && fromJSON(needs.plan.outputs.jobs)['php'].run }}
+    name: PHP ${{ matrix.php }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).php.os }}
+        # The oldest PHP measured, with PHPUnit 9 and Pest 1; one that every
+        # PHPUnit from 9 to 13 runs on; and the newest.
+        php: ["7.4", "8.4", "8.6"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/stable-rust
+      # The Compatibility jobs' Rust cache, kept by main; restored only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compatibility
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/npm-ci
+      - run: cargo build -p supercov
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          tools: composer:v2
+      - run: npm run test:php
+        timeout-minutes: 15
+        env:
+          SUPERCOV_REQUIRE_PHP: "1"
+      # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  dart:
+    needs: plan
+    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',dart,')) && fromJSON(needs.plan.outputs.jobs)['dart'].run }}
+    name: Flutter ${{ matrix.flutter }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).dart.os }}
+        # The first with Dart 3, and the newest: each brings its own Dart.
+        flutter: ["3.10.6", "3.50.4"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/stable-rust
+      # The Compatibility jobs' Rust cache, kept by main; restored only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compatibility
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/npm-ci
+      - run: cargo build -p supercov
+      - uses: ./.github/actions/flutter
+        with:
+          version: ${{ matrix.flutter }}
+      - run: npm run test:dart
+        timeout-minutes: 20
+        env:
+          SUPERCOV_REQUIRE_DART: "1"
+      # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  cpp:
+    needs: plan
+    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',cpp,')) && fromJSON(needs.plan.outputs.jobs)['cpp'].run }}
+    name: C and C++, ${{ matrix.compiler }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).cpp.os }}
+        # What each system comes with, and the oldest GCC measured. On Windows
+        # `clang` is clang-cl, `gcc` is MinGW's, and `cl` is Visual Studio's.
+        compiler: [clang, gcc, gcc-9, cl]
+        exclude:
+          - { os: macos-latest, compiler: gcc }
+          - { os: macos-latest, compiler: gcc-9 }
+          - { os: macos-latest, compiler: cl }
+          - { os: ubuntu-latest, compiler: cl }
+          - { os: ubuntu-24.04-arm, compiler: gcc-9 }
+          - { os: ubuntu-24.04-arm, compiler: cl }
+          - { os: windows-latest, compiler: gcc-9 }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/stable-rust
+      # The Compatibility jobs' Rust cache, kept by main; restored only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compatibility
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/npm-ci
+      - run: cargo build -p supercov
+      - if: matrix.compiler == 'gcc-9'
+        run: sudo apt-get update -q && sudo apt-get install -yq g++-9
+      # Windows has one more settings script to run before `cl`.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $of = @{ clang = 'clang-cl', 'clang-cl'; gcc = 'gcc', 'g++'; cl = 'cl', 'cl' }['${{ matrix.compiler }}']
+          if ('${{ matrix.compiler }}' -ne 'gcc') {
+            $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+            cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|VSCMD_[^=]*)=' } >> $env:GITHUB_ENV
+          }
+          "CC=$($of[0])", "CXX=$($of[1])", 'CMAKE_GENERATOR=Ninja', 'CMAKE_BUILD_TYPE=Release' >> $env:GITHUB_ENV
+          # The runner's clang-cl is older than its standard library asks for.
+          if ('${{ matrix.compiler }}' -eq 'clang') { 'CXXFLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' >> $env:GITHUB_ENV }
+      - if: runner.os == 'Windows'
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          # Cargo would build for `CC` too.
+          if [ "$CC" = gcc ]; then env -u CC -u CXX cargo test -p supercov --test cpp; fi
+          node scripts/cpp-coverage-integration.mjs
+          node scripts/cpp-syntax-zoo.mjs
+          # What CMake makes for Visual Studio itself.
+          if [ "$CC" = cl ]; then env -u CMAKE_GENERATOR -u CC -u CXX node scripts/cpp-coverage-integration.mjs program; fi
+          if [ "$CC" = gcc ]; then node scripts/failure-output.mjs cpp && node scripts/side-by-side.mjs cpp; fi
+        env:
+          SUPERCOV_REQUIRE_CPP: "1"
+      - if: runner.os != 'Windows'
+        run: npm run test:cpp
+        timeout-minutes: 15
+        env:
+          SUPERCOV_REQUIRE_CPP: "1"
+          CC: ${{ matrix.compiler }}
+          CXX: ${{ matrix.compiler == 'clang' && 'clang++' || matrix.compiler == 'gcc' && 'g++' || 'g++-9' }}
+      # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
   rust:
     needs: plan
     if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',rust,')) && fromJSON(needs.plan.outputs.jobs)['rust'].run }}
@@ -618,6 +768,45 @@ jobs:
         uses: ./.github/actions/jvm-dependencies
         with:
           step: save
+      # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  csharp:
+    needs: plan
+    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',csharp,')) && fromJSON(needs.plan.outputs.jobs)['csharp'].run }}
+    name: .NET ${{ matrix.dotnet }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).csharp.os }}
+        # Each compiles with a compiler of its own, which Supercov's part is
+        # built against: C# 12, 13, 14 and 15.
+        dotnet: ["8.0.x", "9.0.x", "10.0.x", "11.0.x"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/stable-rust
+      # The Compatibility jobs' Rust cache, kept by main; restored only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compatibility
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/npm-ci
+      - run: cargo test --no-run -p supercov --test csharp && cargo build -p supercov
+        timeout-minutes: 25
+      - uses: ./.github/actions/dotnet-sdk
+        with:
+          version: ${{ matrix.dotnet }}
+      - run: npm run test:csharp
+        timeout-minutes: 18
+        env:
+          SUPERCOV_REQUIRE_DOTNET: "1"
       # A failure here ends this commit's other runs too: no waiting on them.
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure

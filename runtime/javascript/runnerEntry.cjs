@@ -7,7 +7,7 @@
 // adapter does instead.
 const { dirname, resolve } = require("node:path");
 const { files, installRuntime, modules } = require("./processStart.cjs");
-const { readFileSync, realpathSync } = files;
+const { existsSync, readFileSync, realpathSync } = files;
 
 /**
  * Take the command line's `--` and what follows off it, and return them: no
@@ -72,6 +72,23 @@ function useGeneratedVitestConfig(entrypoint) {
         process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG = originalConfig;
     }
     process.argv.push("--config", generatedVitestConfig);
+    // Reporters named here take the place of all a config has, and with them
+    // went Supercov's own, which sets up the projects a config lists, says how
+    // each test ended and runs a strong pass: nothing else prints in that one.
+    const strong = Boolean(process.env.SUPERCOV_STRONG_PLAN);
+    let reporters = 0;
+    for (let index = 2; index < process.argv.length; index += 1) {
+        const [option, value] = process.argv[index].split("=", 2);
+        if (option !== "--reporter")
+            continue;
+        reporters += 1;
+        if (strong) {
+            process.argv.splice(index, value === undefined ? 2 : 1);
+            index -= 1;
+        }
+    }
+    if (reporters > 0 && !strong)
+        process.argv.push("--reporter", resolve(__dirname, "vitestReporter.mjs"));
     // A strong pass's job runs one test file: Vitest's file filter keeps it
     // from collecting the others (its adapter would skip their tests).
     const job = process.env.SUPERCOV_STRONG_JOB;
@@ -94,36 +111,53 @@ function useGeneratedVitestConfig(entrypoint) {
     }
 }
 
-// Type narrowing can depend on the exact shape of a condition or of an
-// assignment. Even a switch whose inactive arms are `never` can change
-// inferred types in other files. The measured build checks the project's
-// code. The switched build only needs to emit the program the tests run.
-function emitSwitchedTypeScript(entrypoint) {
-    if (process.env.SUPERCOV_STRONG !== "1" || !/(?:^|\/)_?tsc(?:\.[cm]?js)?$/.test(entrypoint))
-        return;
-    if (process.argv.slice(2).some((arg) => /^--nocheck(?:=|$)/i.test(arg)))
-        return;
-    let metadata;
+/** The version of TypeScript whose own command `entrypoint` is, under any name it is published by. */
+function typescriptOf(entrypoint) {
+    if (!/(?:^|\/)(?:_?tsc|tsc6|tsgo)(?:\.[cm]?js)?$/.test(entrypoint))
+        return undefined;
     try {
         const compiler = realpathSync(entrypoint).replaceAll("\\", "/");
-        if (!/\/(?:bin\/tsc|lib\/_?tsc\.js)$/.test(compiler))
-            return;
-        metadata = JSON.parse(readFileSync(resolve(dirname(compiler), "..", "package.json"), "utf8"));
+        if (!/\/(?:bin\/(?:tsc6?|tsgo)|lib\/(?:_?tsc|tsgo)\.js)$/.test(compiler))
+            return undefined;
+        const { name, version } = JSON.parse(readFileSync(resolve(dirname(compiler), "..", "package.json"), "utf8"));
+        return ["typescript", "@typescript/native-preview", "@typescript/typescript6"].includes(name)
+            ? String(version).split(".").map(Number)
+            : undefined;
     }
     catch {
-        return;
+        return undefined;
     }
-    if (metadata.name !== "typescript")
-        return;
-    const [major, minor] = String(metadata.version).split(".").map(Number);
+}
+
+function adaptTypeScript(entrypoint) {
+    const [major, minor] = typescriptOf(entrypoint) ?? [];
+    // Type narrowing can depend on the exact shape of a condition or of an
+    // assignment. Even a switch whose inactive arms are `never` can change
+    // inferred types in other files. The measured build checks the project's
+    // code. The switched build only needs to emit the program the tests run.
     // --noCheck became a public CLI option in 5.6.
-    if (major > 5 || (major === 5 && minor >= 6))
+    if (process.env.SUPERCOV_STRONG === "1" && (major > 5 || (major === 5 && minor >= 6)) &&
+        !process.argv.slice(2).some((arg) => /^--nocheck(?:=|$)/i.test(arg)))
         process.argv.push("--noCheck");
+    // From 7 on the command only starts a native program, which Supercov
+    // starts for it (native_typescript.rs) wherever its own can run: not in a
+    // container, which may be of another system and have the copy alone.
+    const supercov = process.env.SUPERCOV_EXECUTABLE;
+    if (!(major >= 7) || !supercov || process.env.SUPERCOV_CONTAINER === "1" || !existsSync(supercov))
+        return;
+    const child = require("node:child_process");
+    const { execFileSync } = child;
+    const { execve } = process;
+    child.execFileSync = (file, args, options) => execFileSync(supercov, ["__typescript", file, ...args], options);
+    // Node has this from 22.15 on: the program takes the process over.
+    if (execve)
+        process.execve = (file, [, ...args], ...rest) => execve.call(process, supercov, [supercov, "__typescript", file, ...args], ...rest);
+    require("node:module").syncBuiltinESMExports();
 }
 
 /** Adapt the runner whose entry point `entrypoint` is, if any. */
 async function adaptRunnerEntry(entrypoint) {
-    emitSwitchedTypeScript(entrypoint);
+    adaptTypeScript(entrypoint);
     // A strong pass's job runs one test file: node:test and tap start a
     // process for each of the run's, and those of the others end here,
     // before they load anything.
@@ -204,6 +238,9 @@ function useGeneratedJestConfig() {
             require("./coverageTools.cjs").noteSkippedCoverageThresholds("Jest");
         }
     }
+    // Those named here take the place of all a configuration has.
+    if (process.argv.some((argument) => /^--reporters(?:=|$)/.test(argument)))
+        process.argv.push("--reporters", resolve(__dirname, "jestReporter.mjs"));
     process.argv.push("--config", generatedJestConfig, ...operands);
 }
 

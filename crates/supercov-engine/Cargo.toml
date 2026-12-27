@@ -27,6 +27,14 @@ flate2.workspace = true
 getrandom.workspace = true
 tempfile.workspace = true
 libc.workspace = true
+bumpalo.workspace = true
+mago-database.workspace = true
+mago-php-version.workspace = true
+mago-reporting.workspace = true
+mago-span.workspace = true
+mago-syntax.workspace = true
+mago-syntax-core.workspace = true
+mago-text-edit.workspace = true
 memmap2.workspace = true
 nextest-metadata.workspace = true
 object.workspace = true
@@ -58,6 +66,9 @@ supercov-contracts.workspace = true
 sysinfo.workspace = true
 toml.workspace = true
 tree-sitter.workspace = true
+tree-sitter-dart.workspace = true
+tree-sitter-c.workspace = true
+tree-sitter-cpp.workspace = true
 tree-sitter-go.workspace = true
 tree-sitter-java.workspace = true
 tree-sitter-language.workspace = true
@@ -66,7 +77,7 @@ tungstenite.workspace = true
 which.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["event", "process"] }
+rustix = { version = "1.1", features = ["event", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 junction.workspace = true

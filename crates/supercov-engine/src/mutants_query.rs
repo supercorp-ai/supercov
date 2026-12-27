@@ -694,7 +694,7 @@ pub struct CoverageMutantsQueryOptions<'a> {
     pub limit: usize,
 }
 
-const NO_LIST: &str = "This run has no mutants listed. A JavaScript or TypeScript run lists them from its sources the first time they are asked for, while the sources are as the run measured them; a run of another language has none. supercov mutants measures the checkout again where it changed, and tests its mutants.";
+const NO_LIST: &str = "This run has no mutants listed. They are listed from the run's sources the first time they are asked for, while those are as the run measured them. supercov mutants measures the checkout again where it changed, and tests its mutants.";
 
 pub fn coverage_mutants_query(
     index: &CoverageIndex<'_>,

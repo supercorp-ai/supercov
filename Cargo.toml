@@ -33,6 +33,17 @@ ra_ap_syntax = "=0.0.349"
 ruff_python_ast = "=0.0.10"
 ruff_python_parser = "=0.0.10"
 ruby-prism = "=1.9.0"
+# The last release that builds with this workspace's Rust. Its crates ask for
+# each other with a caret, and the next release needs a newer compiler, so
+# every one is pinned.
+mago-database = "=1.29.0"
+mago-php-version = "=1.29.0"
+mago-reporting = "=1.29.0"
+mago-span = "=1.29.0"
+mago-syntax = "=1.29.0"
+mago-syntax-core = "=1.29.0"
+mago-text-edit = "=1.29.0"
+bumpalo = "3.20"
 ruff_text_size = "=0.0.10"
 oxc_allocator = "0.133.0"
 oxc_ast = "0.133.0"
@@ -59,6 +70,9 @@ supercov-engine = { version = "=5.2.14", path = "crates/supercov-engine" }
 sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 time = { version = "0.3", features = ["formatting", "macros"] }
 tree-sitter = "0.25"
+tree-sitter-dart = "0.3.0"
+tree-sitter-c = "0.24.1"
+tree-sitter-cpp = "0.23.4"
 tree-sitter-go = "0.25.0"
 tree-sitter-java = "0.23.5"
 tree-sitter-language = "0.1.8"

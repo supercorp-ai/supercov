@@ -139,6 +139,7 @@ const RUNTIME_FILES: &[(&str, &str)] = runtime_files![
     "vitest.mjs",
     "vitestBrowser.mjs",
     "vitestCache.cjs",
+    "vitestHooks.cjs",
     "vitestReporter.mjs",
     "vitestStrong.mjs",
     "vitestStrongReporter.mjs",
@@ -603,12 +604,16 @@ fn inline_instrumentation_map(
 /// V8 gives and takes back (`v8CoverageHook.cjs`): an object of functions by
 /// name, each what Node makes of a CommonJS file.
 const OWN_SCRIPT: &str = "own.cjs";
-/// The global names those files read most, which are parameters of the script:
-/// V8 looks a global name up anew wherever one is read, until the function
-/// that reads it has run some times, and most of theirs run a few times in a
-/// process.
-const OWN_SCRIPT_GLOBALS: &str = "Array, Boolean, Buffer, Error, JSON, Map, Math, Number, Object, \
-     Proxy, Reflect, Set, String, Symbol, WeakMap, globalThis, process";
+/// The global names those files read, which are parameters of the script. V8
+/// looks a global name up anew wherever one is read, until the function that
+/// reads it has run some times, and most of theirs run a few times in a
+/// process. And a test can replace any of them, or take it away; or what one
+/// of `OWN_SCRIPT_COPIES` holds, which the script has a copy of.
+const OWN_SCRIPT_GLOBALS: &str = "Array, ArrayBuffer, Boolean, Buffer, Date, Error, Function, \
+     Int32Array, JSON, Map, Math, Number, Object, Promise, Proxy, Reflect, RegExp, Set, String, \
+     Symbol, TypeError, URL, URLSearchParams, Uint32Array, Uint8Array, WeakMap, WeakSet, \
+     globalThis, process, queueMicrotask";
+const OWN_SCRIPT_COPIES: [&str; 3] = ["JSON", "Math", "Reflect"];
 /// CommonJS files that are loaded some other way: by Node, by an instrumented
 /// file, by Jest in its own module system, on their own for V8's coverage, or
 /// as a program.
@@ -623,10 +628,16 @@ const NOT_IN_OWN_SCRIPT: &[&str] = &[
 ];
 
 fn own_script(collector_id: &str) -> String {
+    let copies = OWN_SCRIPT_COPIES
+        .map(|name| {
+            format!("Object.defineProperties({{}}, Object.getOwnPropertyDescriptors({name}))")
+        })
+        .join(", ");
     // One build of Supercov has one such text: its own digest stands for it.
     format!(
-        "/*{} {collector_id}*/ (({OWN_SCRIPT_GLOBALS}) => ({{\n{}}}))({OWN_SCRIPT_GLOBALS})\n",
+        "/*{} {collector_id}*/ (({OWN_SCRIPT_GLOBALS}) => (({}) => ({{\n{}}}))({copies}))({OWN_SCRIPT_GLOBALS})\n",
         env!("SUPERCOV_ENGINE_SOURCE_SHA256"),
+        OWN_SCRIPT_COPIES.join(", "),
         without_comments(&own_functions())
     )
 }
@@ -1249,17 +1260,20 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
          // what one imports as an ES module, CommonJS too.\n\
          const supercovImport = new Function('url', 'return import(url)');\n\
          const supercovRequire = createRequire(import.meta.url);\n\
+         const supercovAnchors = [process.argv[1], process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG || discoveredConfig].filter(Boolean);\n\
+         const supercovResolvers = [...supercovAnchors.map(file => createRequire(resolve(file))), supercovRequire];\n\
          const supercovLoadVite = async () => {{\n\
-           const originalPath = process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG || discoveredConfig;\n\
-           const anchors = [process.argv[1], originalPath].filter(Boolean);\n\
-           const resolvers = [...anchors.map(file => createRequire(resolve(file))), supercovRequire];\n\
-           for (const from of resolvers) {{\n\
+           for (const from of supercovResolvers) {{\n\
              let entry;\n\
              try {{\n\
                entry = createRequire(from.resolve('vitest')).resolve('vite');\n\
              }} catch {{\n\
                try {{ entry = from.resolve('vite'); }} catch {{ continue; }}\n\
              }}\n\
+             // Vite 5 says on the terminal that this one is deprecated, and\n\
+             // Vitest has the other loaded.\n\
+             const loaded = entry.replace(/index\\.cjs$/, 'dist/node/index.js');\n\
+             if (existsSync(loaded)) entry = loaded;\n\
              // Initialization errors belong to this dependency; do not hide\n\
              // them by falling back to another installed version.\n\
              return await supercovImport(pathToFileURL(entry).href);\n\
@@ -1277,7 +1291,23 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
          const {{ default: SupercovReporter }} = await supercovImport(new URL(supercovStrong ? './node_modules/vitestStrongReporter.mjs' : './node_modules/vitestReporter.mjs', import.meta.url).href);\n\
          const {{ supercovBrowserCommands }} = await supercovImport(new URL('./vitestCommands.mjs', import.meta.url).href);\n\
          const viteNamespace = await supercovLoadVite();\n\
-         import {{ resolve }} from 'node:path';\n\
+         import {{ existsSync }} from 'node:fs';\n\
+         import {{ dirname, resolve }} from 'node:path';\n\
+         // The reporters Vitest takes where nothing names one: 5 tells which,\n\
+         // and 4.1 has a quieter one for an agent that runs it.\n\
+         const supercovDefaultReporters = async () => {{\n\
+           const others = process.env.GITHUB_ACTIONS === 'true' ? ['github-actions'] : [];\n\
+           for (const from of supercovResolvers) {{\n\
+             let manifest;\n\
+             try {{ manifest = from.resolve('vitest/package.json'); }} catch {{ continue; }}\n\
+             const vitest = createRequire(manifest);\n\
+             const [major, minor] = vitest(manifest).version.split('.').map(Number);\n\
+             if (major > 4) return (await supercovImport(pathToFileURL(resolve(dirname(manifest), 'dist/config.js')).href)).configDefaults.reporters;\n\
+             if (major === 4 && minor > 0 && (await supercovImport(pathToFileURL(vitest.resolve('std-env')).href)).isAgent) return ['agent', ...others];\n\
+             break;\n\
+           }}\n\
+           return ['default', ...others];\n\
+         }};\n\
          const supercovNodeSetup = supercovStrong ? 'vitestStrong.mjs' : 'vitest.mjs';\n\
          const vite = viteNamespace.default ?? viteNamespace;\n\
          const {{ loadConfigFromFile, mergeConfig }} = vite;\n\
@@ -1295,6 +1325,12 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
            supercovBrowserMode(config)\n\
              ? {{ browser: {{ commands: supercovBrowserCommands(process.cwd()) }} }}\n\
              : {{}};\n\
+         // A server finds each file in this copy that is there, and serves\n\
+         // what lies around the project. A browser's is made from this file\n\
+         // too, once there is one.\n\
+         const serveFromCopy = (server) => {{\n\
+           if (server) process.__SUPERCOV_SERVE_FROM_COPY__?.(server);\n\
+         }};\n\
          // Child projects do not inherit root setupFiles. Resolve each project's\n\
          // environment after Vitest has loaded file/glob/inline configs and\n\
          // applied --project, preserving the runner's own config semantics.\n\
@@ -1314,9 +1350,12 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
                // Their parent generates the browser command exports.\n\
                const server = project.browser?.parent ?? project.browser;\n\
                if (server?.commands) Object.assign(server.commands, commands);\n\
+               serveFromCopy(server?.vite);\n\
              }}\n\
+             serveFromCopy(project.vite ?? project.server);\n\
            }}\n\
          }};\n\
+         process.__SUPERCOV_VITEST_PROJECTS__ = configureProjects;\n\
          // Vitest's coverage measures the instrumented copy, probes included:\n\
          // a suite at 100% read 87.5% of branches, and autoUpdate would write\n\
          // what it measured into this file. Coverage is still collected and\n\
@@ -1335,6 +1374,7 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
            const loaded = originalPath ? await loadConfigFromFile(env, originalPath, process.cwd(), undefined, undefined, process.__SUPERCOV_VITEST_CONFIG_LOADER__) : undefined;\n\
            const config = mergeConfig(loaded?.config ?? {{}}, {{\n\
              cacheDir: resolve(process.cwd(), '.supercov/vitest-cache'),\n\
+             plugins: [{{ name: 'supercov:copy', configureServer: serveFromCopy }}],\n\
              test: {{ setupFiles: [resolve(process.cwd(), supercovSetupFile(loaded?.config))], maxConcurrency: 1, ...supercovBrowserTest(loaded?.config) }},\n\
            }});\n\
            supercovSkipCoverageThresholds(config.test?.coverage);\n\
@@ -1344,12 +1384,7 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
              ? [new SupercovReporter(configureProjects)]\n\
              : configuredReporters\n\
              ? [...(Array.isArray(configuredReporters) ? configuredReporters : [configuredReporters]), new SupercovReporter(configureProjects)]\n\
-             : [\n\
-                 'default',\n\
-                 // Vitest adds this one where the config names no reporter.\n\
-                 ...(process.env.GITHUB_ACTIONS === 'true' ? ['github-actions'] : []),\n\
-                 new SupercovReporter(configureProjects),\n\
-               ];\n\
+             : [...await supercovDefaultReporters(), new SupercovReporter(configureProjects)];\n\
            return config;\n\
          }}\n"
     )
@@ -2592,7 +2627,7 @@ const RUNTIME_DECLARATIONS_HEAD: &str = concat!(
     "export declare function valueV2<T>(site: string, value: T): T;\n",
     "export declare function trackV2<T>(file: unknown, base: number, keys: string[], value: T): T;\n",
     "export declare function resumeV2<T>(file: unknown, value: T): T;\n",
-    "export declare function strongSlot(file: string): { a: number; h(): void };\n",
+    "export declare function strongSlot(file: string, made: object): { a: number; h(): void };\n",
 );
 
 #[cfg(test)]
@@ -2668,6 +2703,7 @@ mod tests {
             workspace: workspace.to_owned(),
             newest: UNIX_EPOCH,
             left_out,
+            beside: Vec::new(),
         };
         frontend.make(kept)?.place(&copy, runtime_beside(workspace))
     }
@@ -2911,6 +2947,7 @@ mod tests {
                 workspace: workspace.clone(),
                 newest: UNIX_EPOCH,
                 left_out: left_out.collect(),
+                beside: Vec::new(),
             };
             let made = frontend.make(None).unwrap();
             made.place(&copy, runtime_beside(&workspace))

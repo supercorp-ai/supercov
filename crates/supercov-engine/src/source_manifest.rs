@@ -1475,6 +1475,29 @@ fn affected_in(
     let mut test_sources = BTreeMap::<&str, Option<String>>::new();
     let added = added_sources(&root, run, manifest, executions);
 
+    // What a C or C++ header says is a part of every file that includes it,
+    // and only its functions are run in the header itself.
+    let reshaped = changes.iter().filter_map(|(file, change)| {
+        let said = match change {
+            FileChange::Removed => format!("{file} removed"),
+            FileChange::Bytes => format!("{file} changed"),
+            FileChange::Code {
+                before,
+                after,
+                diff,
+                narrow: false,
+            } => format!("{file}: {} changed", describe(before, after, diff)),
+            _ => return None,
+        };
+        Some((*file, said))
+    });
+    let reshaped = reshaped.collect::<BTreeMap<_, _>>();
+    let includers = crate::cpp_outline::includers(
+        &root,
+        manifest.files.keys().map(String::as_str),
+        reshaped.keys().copied(),
+    );
+
     let mut affected = Vec::new();
     let mut undetermined = Vec::new();
     let mut unaffected = Vec::new();
@@ -1633,6 +1656,19 @@ fn affected_in(
             if reached {
                 reasons.push(format!(
                     "{asset} changed (embedded by {source}: {what}, which this test ran)"
+                ));
+            }
+        }
+        for (file, by) in &includers {
+            if record.files.contains_key(*file) {
+                continue; // what it ran there already decided
+            }
+            let said = &reshaped[file];
+            if by.contains(record.test.file.as_str()) {
+                reasons.push(format!("{said} (this test's file includes it)"));
+            } else if let Some(by) = by.iter().find(|by| record.files.contains_key(**by)) {
+                reasons.push(format!(
+                    "{said} (included by {by}, which this test ran code in)"
                 ));
             }
         }
@@ -1961,15 +1997,15 @@ fn embedded_files(
     embedded
 }
 
-/// For each changed JVM file whose declarations changed, the names a test
-/// file may use to reach it: its top-level classes and its own name.
+/// For each changed JVM or C# file whose declarations changed, the names a
+/// test file may use to reach it: its top-level classes and its own name.
 fn named_by_tests<'a>(
     changes: &BTreeMap<&'a str, FileChange<'_>>,
 ) -> BTreeMap<&'a str, BTreeSet<String>> {
     changes
         .iter()
         .filter(|(file, _)| {
-            [".java", ".kt", ".kts", ".groovy", ".scala"]
+            [".java", ".kt", ".kts", ".groovy", ".scala", ".cs"]
                 .iter()
                 .any(|extension| file.ends_with(extension))
         })
@@ -1991,7 +2027,9 @@ fn named_by_tests<'a>(
                     .units
                     .iter()
                     .filter(|unit| unit.parent.is_none_or(|p| before.units[p].path.is_empty()))
-                    .filter_map(|unit| unit.path.rsplit('.').next().map(str::to_owned))
+                    .filter_map(|unit| unit.path.rsplit('.').next())
+                    // A class of C# is named with what it is generic in.
+                    .filter_map(|name| name.split('<').next().map(str::to_owned))
                     .filter(|name| name.len() > 2)
                     .collect::<BTreeSet<_>>();
                 if stem.len() > 2
@@ -2646,7 +2684,14 @@ mod tests {
         let js = "export const LIMIT = 5;\n";
         let js_before = FileFingerprint::read("src/config.js", js);
         let js_after = FileFingerprint::read("src/config.js", &js.replace('5', "6"));
+        let csharp = "class Price<T> { static int of = 5; class Row<U> { } }\n";
+        let csharp_before = FileFingerprint::read("src/Prices.cs", csharp);
+        let csharp_after = FileFingerprint::read("src/Prices.cs", &csharp.replace('5', "6"));
         let changes = BTreeMap::from([
+            (
+                "src/Prices.cs",
+                file_change(Some(&csharp_before), Some(&csharp_after), Some(&[])).unwrap(),
+            ),
             (
                 "src/app/Converter.java",
                 file_change(Some(&before), Some(&after), Some(&[])).unwrap(),
@@ -2665,6 +2710,10 @@ mod tests {
         assert_eq!(
             named.get("src/app/Converter.java"),
             Some(&BTreeSet::from(["Converter".to_owned()]))
+        );
+        assert_eq!(
+            named.get("src/Prices.cs"),
+            Some(&BTreeSet::from(["Price".to_owned(), "Prices".to_owned()]))
         );
         assert!(!named.contains_key("src/config.js"));
         assert!(!named.contains_key("src/app/Fresh.java"));

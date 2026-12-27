@@ -23,6 +23,7 @@ const { fileURLToPath, pathToFileURL } = nodes("node:url");
 
 // Node's functions as they are before the program runs. A test may put its
 // own in their place, and what Supercov reads and writes goes past those.
+const { now: timeNow } = Date;
 const { chmodSync, closeSync, constants: { O_APPEND, O_CREAT, O_WRONLY }, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = fs;
 const ADDING = O_APPEND | O_CREAT | O_WRONLY;
 /**
@@ -197,6 +198,11 @@ function pathOf(name) {
     }
     return paths.get(name);
 }
+/**
+ * Whether a value is a URL, asked as Node's own `fs` asks: a test in a page's
+ * stand-in (jsdom's) has that page's URLs, and Node reads by those as well.
+ */
+const isURL = (value) => Boolean(value?.href && value.protocol && value.auth === undefined && value.path === undefined);
 /** What is held of the file a frame names: that of an ES module by its URL, or by its path where it was required. */
 function heldFile(name) {
     return maps.held.get(name) ?? (maps.held.size > 0 && typeof name === "string" && name.startsWith("file:") ? maps.held.get(pathOf(name)) : undefined);
@@ -405,6 +411,13 @@ function start(npm) {
     // the runtime, which also runs where there is no such file.
     Object.defineProperty(process, Symbol.for(`supercov ${here}`), { value: module.exports, configurable: true });
     process[ON_BUILTIN] ?? Object.defineProperty(process, ON_BUILTIN, { value: onBuiltin, configurable: true });
+    // Set later, some by the adapters: here already, so that a program that
+    // lists what `process` holds sees none of them.
+    for (const name of ["__SUPERCOV_DIRECT_RUNTIME__", "__SUPERCOV_FAILURE_OUTPUT__", "__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS__",
+        "__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS_NOTED__", "__SUPERCOV_DIAGNOSTIC_REPORTER__", "__SUPERCOV_VITEST_CONFIG_LOADER__", "__SUPERCOV_VITEST_PROJECTS__",
+        "__SUPERCOV_SERVE_FROM_COPY__", "__SUPERCOV_IN_COPY__",
+        Symbol.for("supercov.nodeTestEntry")])
+        Object.defineProperty(process, name, { value: process[name], configurable: true, writable: true, enumerable: false });
     // And for the end of the process.
     Object.defineProperty(process, Symbol.for("supercov.ending"), { value: { leaveAtOnce, noteListeners }, configurable: true });
     mayLeave(options);
@@ -693,7 +706,7 @@ function recordExecution(value) {
         const line = JSON.stringify({
             // As a number: the first date a process writes out has V8 read
             // the machine's time zone, half a millisecond of each process.
-            at: String(Date.now()),
+            at: String(timeNow()),
             pid: process.pid,
             ppid: process.ppid,
             ...value,
@@ -742,6 +755,7 @@ module.exports = {
     isMeasured,
     isNpm,
     isRewritten,
+    isURL,
     leaveAtOnce,
     localFile,
     makeDirectory,
@@ -766,6 +780,7 @@ module.exports = {
     setRuntime,
     setup,
     start,
+    timeNow,
     writeNodeTestProcessTime,
     writePlaywrightCacheWhole,
 };

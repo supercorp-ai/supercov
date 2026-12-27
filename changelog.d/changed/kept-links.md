@@ -1,0 +1,1 @@
+- JavaScript projects with many installed packages start faster: the links to them are kept from the last run and corrected, not made again. With 1,500 packages a run takes about 30 ms less on Linux.

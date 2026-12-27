@@ -4,7 +4,7 @@
 //! A file's mutants are the ones `js_mutants::enumerate` lists, in its
 //! order, and a mutant is switched on by its index in that list. The file
 //! reads a record from the runtime once (`const __supercovStrong =
-//! strongSlot("src/a.ts")`) and each switch reads the record's `a`, the
+//! strongSlot("src/a.ts", {})`) and each switch reads the record's `a`, the
 //! active index, every time it is evaluated, so the active mutant can change
 //! while a process runs:
 //!
@@ -2573,9 +2573,11 @@ mod tests {
             assert!(output.points.is_empty() && output.decisions.is_empty());
             // The file's name, in whichever quotes the copy was written with.
             assert!(
-                ['"', '\'', '`'].iter().any(|quote| output
-                    .code
-                    .contains(&format!("__supercovStrongSlot1({quote}{name}{quote})"))),
+                ['"', '\'', '`']
+                    .iter()
+                    .any(|quote| output.code.contains(&format!(
+                        "__supercovStrongSlot1({quote}{name}{quote}, {{}})"
+                    ))),
                 "{name}"
             );
             for index in 0..golden.len() {
@@ -2601,7 +2603,7 @@ mod tests {
             "{code}"
         );
         assert!(
-            code.contains("const __supercovStrong = __supercovStrongSlot1(\"src/a.js\");"),
+            code.contains("const __supercovStrong = __supercovStrongSlot1(\"src/a.js\", {});"),
             "{code}"
         );
         let index = |mutator: &str, descriptor: &str| {

@@ -229,6 +229,23 @@ and its lines are not shown as uncovered because nothing can say whether they
 ran. Stop the process with `SIGTERM` instead, or wait for it to exit, and the
 limit does not appear.
 
+`php-process-did-not-report` is the same for PHP: a PHP process a signal
+killed, or one that became another program with `pcntl_exec` in code Supercov
+does not measure. The limit names the tests it ended during. PHP cannot run
+code when a signal ends it, `SIGTERM` included, unless the program handles the
+signal (`pcntl_signal`) and exits by itself: do that, or let the process end.
+
+`dart-test-did-not-report` is a Dart or Flutter test that began and never said
+it ended: its process was killed, or the test or the code it runs called
+`exit`. The limit names up to three such tests. Take the call to `exit` out of
+the way of the test, or run that code in a process of its own (`Process.run`).
+
+`probe-refused` and `compiled-without-probes` are for C and C++, where the
+compiler has the last word on what may be written in a place. With the first it
+refused a probe in the statements or functions named; with the second it took
+the file only as you wrote it. The rest of the project is measured as usual.
+If the code is ordinary, please open an issue with the line the limit names.
+
 ## Coverage is aggregate instead of per test
 
 Aggregate coverage still shows which source ran, but Supercov cannot truthfully

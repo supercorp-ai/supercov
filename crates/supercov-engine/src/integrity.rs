@@ -37,6 +37,18 @@ pub struct FrontendIntegrityInputs {
 }
 
 impl FrontendIntegrityInputs {
+    pub fn embedded_csharp() -> Self {
+        Self {
+            language: "csharp".into(),
+            version: "csharp-owned-v1".into(),
+            root: PathBuf::from("."),
+            instrumenter_files: Vec::new(),
+            execution_files: Vec::new(),
+            engine_instrumenter_sha256: env!("SUPERCOV_CSHARP_FRONTEND_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
+        }
+    }
+
     pub fn embedded_javascript() -> Self {
         Self {
             language: "javascript".into(),
@@ -93,6 +105,42 @@ impl FrontendIntegrityInputs {
             instrumenter_files: Vec::new(),
             execution_files: Vec::new(),
             engine_instrumenter_sha256: env!("SUPERCOV_JVM_FRONTEND_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
+        }
+    }
+
+    pub fn embedded_dart() -> Self {
+        Self {
+            language: "dart".into(),
+            version: "dart-owned-v1".into(),
+            root: PathBuf::from("."),
+            instrumenter_files: Vec::new(),
+            execution_files: Vec::new(),
+            engine_instrumenter_sha256: env!("SUPERCOV_DART_FRONTEND_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
+        }
+    }
+
+    pub fn embedded_cpp() -> Self {
+        Self {
+            language: "cpp".into(),
+            version: "cpp-owned-v1".into(),
+            root: PathBuf::from("."),
+            instrumenter_files: Vec::new(),
+            execution_files: Vec::new(),
+            engine_instrumenter_sha256: env!("SUPERCOV_CPP_FRONTEND_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
+        }
+    }
+
+    pub fn embedded_php() -> Self {
+        Self {
+            language: "php".into(),
+            version: "php-owned-v1".into(),
+            root: PathBuf::from("."),
+            instrumenter_files: Vec::new(),
+            execution_files: Vec::new(),
+            engine_instrumenter_sha256: env!("SUPERCOV_PHP_FRONTEND_SOURCE_SHA256").into(),
             engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
         }
     }
@@ -662,12 +710,16 @@ const TRACKED_MANIFESTS: &[&str] = &[
     "Pipfile.lock",
     "bun.lock",
     "bun.lockb",
+    "composer.json",
+    "composer.lock",
     "npm-shrinkwrap.json",
     "package-lock.json",
     "package.json",
     "pdm.lock",
     "pnpm-lock.yaml",
     "poetry.lock",
+    "pubspec.lock",
+    "pubspec.yaml",
     "pyproject.toml",
     "setup.cfg",
     "setup.py",
@@ -791,6 +843,8 @@ const LOCKFILES: &[&str] = &[
     "Cargo.lock",
     "go.sum",
     "composer.lock",
+    "packages.lock.json",
+    "pubspec.lock",
 ];
 
 /// Directories package managers install into, where a project does not
@@ -807,6 +861,7 @@ const INSTALL_DIRECTORIES: &[&str] = &[
     "__pypackages__/",
     ".pnpm-store/",
     ".yarn/",
+    ".dart_tool/",
 ];
 
 /// Whether an entry of `git status --porcelain=v2` is no change to what the
@@ -832,6 +887,8 @@ fn not_a_change(root: &Path, line: &str) -> bool {
     INSTALL_DIRECTORIES
         .iter()
         .any(|directory| path == *directory || path.ends_with(&format!("/{directory}")))
+        || crate::php_project::installed_by_composer(&root.join(path))
+        || root.join(path).join("CMakeCache.txt").is_file()
         || (path.ends_with('/')
             // Git lists no empty directory.
             && fs::read_dir(root.join(path)).is_ok_and(|entries| {
@@ -1324,6 +1381,12 @@ mod tests {
         assert!(dirty.dirty);
         assert!(!not_a_change(&root, "?"));
         assert!(!not_a_change(&root, "? empty/"));
+        // Composer's packages are where composer.json says, by any name.
+        fs::create_dir_all(root.join("libraries/composer")).unwrap();
+        fs::write(root.join("libraries/autoload.php"), "").unwrap();
+        assert!(!not_a_change(&root, "? libraries/"));
+        fs::write(root.join("libraries/composer/autoload_real.php"), "").unwrap();
+        assert!(not_a_change(&root, "? libraries/"));
         // A lockfile renamed, and one two branches both changed.
         let objects = "0123456 0123456";
         assert!(not_a_change(

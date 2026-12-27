@@ -75,6 +75,53 @@ test("a test file reads a measured file as written; servers, helpers and tools r
   assert.equal(seen.sandboxed, "instrumented");
 });
 
+// TypeScript reads for whoever calls it: a test that compiles the project's
+// sources, whose errors it asks for, or a tool that runs the code it makes. A
+// file lies as deep in its stack as files import each other.
+test("TypeScript reads a measured file as written for a test that calls it, and the copy for anyone else", t => {
+  const { copy, authored } = project(t);
+  const files = {
+    "node_modules/typescript/lib/typescript.js": `
+      const { readFileSync } = require("node:fs");
+      exports.sys = { readFile: (file) => readFileSync(file, "utf8") };
+      exports.read = (file, host = exports.sys, depth = 0) => depth === 0 ? host.readFile(file) : exports.read(file, host, depth - 1);
+      exports.load = (file) => require(file);
+    `,
+    "node_modules/typescript/package.json": '{"main":"lib/typescript.js"}',
+    "node_modules/bundler/typed.cjs": `
+      const ts = require("typescript");
+      exports.read = (file, depth) => ts.read(file, ts.sys, depth);
+      exports.host = { readFile: (file) => ts.sys.readFile(file) };
+    `,
+    "scripts/typed.cjs": 'const ts = require("typescript");\nmodule.exports = (file) => ts.read(file, ts.sys, 300);\n',
+    "test/typed.cjs": `
+      const ts = require("typescript");
+      const { host, read } = require("../node_modules/bundler/typed.cjs");
+      const file = require("node:path").resolve(__dirname, "../assets/widget.js");
+      global.window = {};
+      global.__SUPERCOV_DIRECT_RUNTIME__ = { registerProbeV2: () => "probe" };
+      ts.load(file);
+      process.stdout.write(JSON.stringify({
+        test: [ts.read(file), ts.read(file, ts.sys, 3), ts.read(file, ts.sys, 300)],
+        others: [read(file), read(file, 300), ts.read(file, host, 300), require("../scripts/typed.cjs")(file), new Function("ts", "file", "return ts.read(file)")(ts, file)],
+        loaded: window.label,
+      }));
+    `,
+  };
+  for (const [file, text] of Object.entries(files)) {
+    mkdirSync(dirname(resolve(copy, file)), { recursive: true });
+    writeFileSync(resolve(copy, file), text);
+  }
+  const result = run(copy, ["test/typed.cjs"]);
+  assert.equal(result.status, 0, result.stderr);
+  const seen = JSON.parse(result.stdout);
+  assert.deepEqual(seen.test, [authored, authored, authored]);
+  assert.equal(seen.others.length, 5);
+  for (const text of seen.others)
+    assert.match(text, /instrumented/);
+  assert.equal(seen.loaded, "instrumented");
+});
+
 // Node's module loader reads what a test requires a few frames below the test:
 // taken for the test's own read, the file ran as its author wrote it and
 // nothing of it was measured.

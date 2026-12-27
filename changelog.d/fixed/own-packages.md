@@ -1,0 +1,9 @@
+- **Monorepos: a package that your tests load, and that uses yours in turn, finds the copy under test.** A shared `test-utils`, or an npm package with yours as its peer, loaded your checkout's files beside the measured ones. `instanceof` failed between two copies of one class, what the package ran of yours was not counted, and a failing test could pass with Vitest or Jest. Such a package is now copied with yours on macOS and Linux.
+- **Vitest and Jest: a configuration that the packages of a repository share works.** Setup files and aliases it builds from its own `__dirname` led to your checkout, so every test file of a package could fail with `Cannot find module`, or ran code that was not measured.
+- A package's tests that import it by its own name are measured where its manifest has a `main` and no `exports`, with Vitest, Jest and esbuild too.
+- A link in a package that leads elsewhere in its repository (`vite.config.ts -> ../../vite.base.ts`) is found in the copy.
+- Vitest: a test environment of your own that has no `self` no longer stops every test with `self is not defined`.
+- Mocha: the frames of a failure in an ES module name your file, not the copy's.
+- A command whose `pretest` script builds the project is no longer told that it does not run the build.
+- Vitest: a module that is a file's text (`./page.js?raw`) has what you wrote, not the measured code.
+- SvelteKit 3: the `$types` it generates in `node_modules/$app` are found when the tests check types.

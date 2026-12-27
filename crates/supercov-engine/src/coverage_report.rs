@@ -3015,12 +3015,10 @@ struct MutableTest {
     file: Option<String>,
     title: Option<String>,
     retries: BTreeSet<usize>,
-    attempts: BTreeMap<usize, TestAttempt>,
+    attempts: Attempts,
     /// Each attempt's measured time, by retry: the longest of its records',
     /// since Playwright gives one attempt two records.
     durations: BTreeMap<usize, u64>,
-    unstarted: bool,
-    runner_reported_flaky: bool,
     provenance: TestProvenance,
     role: String,
     attribution: String,
@@ -3063,31 +3061,105 @@ fn sorted<T: Clone + Ord>(values: &BTreeSet<T>) -> Vec<T> {
     values.iter().cloned().collect()
 }
 
-fn record_attempt(test: &mut MutableTest, raw: &RawTestResult) {
-    let (Some(retry), Some(raw_status)) = (raw.retry, raw.status.as_ref()) else {
-        return;
-    };
-    let previous = test.attempts.get(&retry);
-    // A later record does not pass an attempt an earlier one failed: the same
-    // tests run twice under one identity fail if either execution did.
-    let status =
-        if raw_status == "unknown" || previous.is_some_and(|attempt| attempt.status == "failed") {
-            previous.map_or_else(|| raw_status.clone(), |attempt| attempt.status.clone())
-        } else {
-            raw_status.clone()
+/// What one record of a test says of how it went.
+pub(crate) struct Told<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) role: &'a str,
+    pub(crate) retry: Option<usize>,
+    pub(crate) status: Option<&'a str>,
+    pub(crate) expected_status: Option<&'a str>,
+    pub(crate) flaky: bool,
+}
+
+impl<S, B, V> TestResultRecord<S, B, V> {
+    pub(crate) fn told(&self) -> Told<'_> {
+        Told {
+            id: raw_test_id(self),
+            name: &self.test,
+            role: &self.role,
+            retry: self.retry,
+            status: self.status.as_deref(),
+            expected_status: self.expected_status.as_deref(),
+            flaky: self.flaky,
+        }
+    }
+}
+
+/// A test's attempts by retry, as its records say them one after another.
+#[derive(Clone, Default)]
+struct Attempts {
+    by_retry: BTreeMap<usize, TestAttempt>,
+    unstarted: bool,
+    runner_reported_flaky: bool,
+}
+
+impl Attempts {
+    fn record(&mut self, said: &Told<'_>) {
+        self.unstarted |= said.status == Some("unstarted");
+        self.runner_reported_flaky |= said.flaky;
+        let (Some(retry), Some(said_status)) = (said.retry, said.status) else {
+            return;
         };
-    let expected_status = raw
-        .expected_status
-        .clone()
-        .or_else(|| previous.and_then(|attempt| attempt.expected_status.clone()));
-    test.attempts.insert(
-        retry,
-        TestAttempt {
+        let previous = self.by_retry.get(&retry);
+        // A later record does not pass an attempt an earlier one failed: the
+        // same tests run twice under one identity fail if either execution did.
+        let stays =
+            said_status == "unknown" || previous.is_some_and(|attempt| attempt.status == "failed");
+        let status = previous.filter(|_| stays);
+        let status = status
+            .map_or(said_status, |attempt| &attempt.status)
+            .to_owned();
+        let expected_status = said
+            .expected_status
+            .or_else(|| previous.and_then(|attempt| attempt.expected_status.as_deref()));
+        let expected_status = expected_status.map(str::to_owned);
+        self.by_retry.insert(
             retry,
-            status,
-            expected_status,
-        },
-    );
+            TestAttempt {
+                retry,
+                status,
+                expected_status,
+            },
+        );
+    }
+
+    /// How the test went: as its last attempt did, unless that passed after
+    /// one that had not.
+    fn outcome(&self) -> &str {
+        let mut attempts = self.by_retry.values().map(effective_attempt_status);
+        let Some(last) = attempts.next_back() else {
+            return if self.unstarted {
+                "unstarted"
+            } else {
+                "unknown"
+            };
+        };
+        if last == "passed" && (self.runner_reported_flaky || attempts.any(|it| it != "passed")) {
+            "flaky"
+        } else {
+            last
+        }
+    }
+}
+
+/// The names of the tests that failed, in order, as a run's view has them.
+/// None where the records are of no test. Worked out from the records alone:
+/// the run that is told of its failures has not been analysed yet.
+pub(crate) fn failed_tests<'r>(records: impl Iterator<Item = Told<'r>>) -> Option<Vec<String>> {
+    let mut tests = FastMap::<&str, (&str, &str, Attempts)>::default();
+    for said in records {
+        let test = tests.entry(said.id);
+        let (_, _, attempts) = test.or_insert((said.name, said.role, Attempts::default()));
+        attempts.record(&said);
+    }
+    let tests = tests.into_values().filter(|(_, role, _)| *role == "test");
+    let mut tests = tests.peekable();
+    tests.peek()?;
+    let failed = tests.filter(|(_, _, test)| matches!(test.outcome(), "failed" | "timedOut"));
+    let mut failed = failed.map(|(name, ..)| name.to_owned()).collect::<Vec<_>>();
+    failed.sort_unstable();
+    Some(failed)
 }
 
 fn effective_attempt_status(attempt: &TestAttempt) -> &str {
@@ -3099,29 +3171,6 @@ fn effective_attempt_status(attempt: &TestAttempt) -> &str {
         }
     } else {
         attempt.status.as_str()
-    }
-}
-
-fn test_outcome(test: &MutableTest) -> String {
-    let Some(terminal) = test.attempts.values().next_back() else {
-        return if test.unstarted {
-            "unstarted".into()
-        } else {
-            "unknown".into()
-        };
-    };
-    let terminal_status = effective_attempt_status(terminal);
-    if terminal_status == "passed"
-        && (test.runner_reported_flaky
-            || test
-                .attempts
-                .values()
-                .take(test.attempts.len().saturating_sub(1))
-                .any(|attempt| effective_attempt_status(attempt) != "passed"))
-    {
-        "flaky".into()
-    } else {
-        terminal_status.into()
     }
 }
 
@@ -4069,10 +4118,8 @@ fn build_view<'r>(
                     file: raw.test_file.clone(),
                     title: raw.title.clone(),
                     retries: raw.retry.into_iter().collect(),
-                    attempts: BTreeMap::new(),
+                    attempts: Attempts::default(),
                     durations: BTreeMap::new(),
-                    unstarted: raw.status.as_deref() == Some("unstarted"),
-                    runner_reported_flaky: raw.flaky,
                     provenance: raw.provenance.clone(),
                     role: raw.role.clone(),
                     attribution: raw.attribution.clone(),
@@ -4087,12 +4134,10 @@ fn build_view<'r>(
         // outcome record says nothing about coverage and often arrives first,
         // before the record that says a worker could not be read.
         test.attribution = least_exact(&test.attribution, &raw.attribution);
-        test.unstarted |= raw.status.as_deref() == Some("unstarted");
         if let Some(retry) = raw.retry {
             test.retries.insert(retry);
         }
-        test.runner_reported_flaky |= raw.flaky;
-        record_attempt(test, raw);
+        test.attempts.record(&raw.told());
         if let Some(ms) = attempt_ms(raw) {
             let longest = test.durations.entry(raw.retry.unwrap_or(0)).or_default();
             *longest = (*longest).max(ms);
@@ -4816,7 +4861,7 @@ fn build_view<'r>(
             .into_iter()
             .map(|id| {
                 let test = tests_by_id.remove(&id).expect("test order references test");
-                let outcome = test_outcome(&test);
+                let outcome = test.attempts.outcome().to_owned();
                 let hits = hit_ids.distinct_by(test.hits, hit_ranks);
                 let located = lines_of(&hits);
                 let lines = located.iter().copied().map(source_line).collect();
@@ -4827,7 +4872,7 @@ fn build_view<'r>(
                     file: test.file,
                     title: test.title,
                     retries: test.retries.into_iter().collect(),
-                    attempts: test.attempts.into_values().collect(),
+                    attempts: test.attempts.by_retry.into_values().collect(),
                     outcome,
                     provenance: test.provenance,
                     role: test.role,
@@ -7657,6 +7702,87 @@ mod tests {
         }
     }
 
+    /// The tests that failed, as the view of the same records has them: by
+    /// each test's last attempt, what was expected to fail turned round.
+    #[test]
+    fn failed_tests_are_those_of_the_view() {
+        let named = |records: &[RawTestResult]| failed_tests(records.iter().map(|raw| raw.told()));
+        assert_eq!(named(&[]), None);
+        let mut setup = raw("a hook", 0, "failed", &[]);
+        setup.role = "setup".into();
+        assert_eq!(named(&[setup.clone()]), None, "no test was recorded");
+        assert_eq!(named(&[raw("fine", 0, "passed", &[])]), Some(vec![]));
+
+        let expected = |id: &str, status: &str| {
+            let mut result = raw(id, 0, status, &[]);
+            result.expected_status = Some("failed".into());
+            result
+        };
+        let mut unstarted = raw("unstarted", 0, "unstarted", &[]);
+        unstarted.retry = None;
+        let mut said_flaky = raw("said to be flaky", 0, "passed", &[]);
+        said_flaky.flaky = true;
+        let records = [
+            setup,
+            raw("wrong", 0, "failed", &[]),
+            raw("late", 0, "timedOut", &[]),
+            raw("fine", 0, "passed", &[]),
+            raw("skipped", 0, "skipped", &[]),
+            // Passed when it ran again.
+            raw("flaky", 0, "failed", &[]),
+            raw("flaky", 1, "passed", &[]),
+            raw("never", 0, "failed", &[]),
+            raw("never", 1, "failed", &[]),
+            // Two records of one attempt, the second of its coverage alone.
+            raw("twice", 0, "failed", &[]),
+            raw("twice", 0, "unknown", &[]),
+            // The same test in two processes, of which one failed it.
+            raw("in both", 0, "failed", &[]),
+            raw("in both", 0, "passed", &[]),
+            expected("fails as it should", "failed"),
+            expected("passes against what it says", "passed"),
+            unstarted,
+            said_flaky,
+        ];
+        let named = named(&records).unwrap();
+        assert_eq!(
+            named,
+            [
+                "in both",
+                "late",
+                "never",
+                "passes against what it says",
+                "twice",
+                "wrong"
+            ]
+        );
+        let report = analyze_coverage_results(&CoverageReportRequest {
+            run_id: "run".into(),
+            manifest: CoverageManifest {
+                metrics: None,
+                unmeasured: Vec::new(),
+                decisions: vec![],
+                points: vec![],
+                branches: vec![],
+                limitations: vec![],
+                scope: None,
+                assertion_sites: Vec::new(),
+                probe_tables: Default::default(),
+            },
+            raw_results: records.to_vec(),
+            generated_at: "time".into(),
+            coverage_model: None,
+            integrity: None,
+            test_exit_code: ExitCodeInput::Present(Some(1)),
+        })
+        .unwrap();
+        let of_the_view = report.view.tests.iter().filter(|test| test.role == "test");
+        let of_the_view = of_the_view
+            .filter(|test| matches!(test.outcome.as_str(), "failed" | "timedOut"))
+            .map(|test| test.name.clone());
+        assert_eq!(of_the_view.collect::<Vec<_>>(), named);
+    }
+
     /// A test's time is the longest record of each attempt, its retries
     /// summed; a test no runner timed is listed untimed, and a result with
     /// no file is not a test the record names.
@@ -10252,27 +10378,12 @@ mod tests {
         assert_eq!(events(&results[1]), ["t-0:assertion:2~2"]);
         assert_eq!(events(&results[2]), ["t-0:assertion:1~3"]);
 
-        let mut test = MutableTest {
-            id: "parse".into(),
-            name: "parse".into(),
-            file: None,
-            title: None,
-            retries: BTreeSet::new(),
-            attempts: BTreeMap::new(),
-            durations: BTreeMap::new(),
-            unstarted: false,
-            runner_reported_flaky: false,
-            provenance: TestProvenance::default(),
-            role: "test".into(),
-            attribution: "exact".into(),
-            hits: Vec::new(),
-            decisions: FastMap::default(),
-        };
+        let mut attempts = Attempts::default();
         for raw in &results {
-            record_attempt(&mut test, raw);
+            attempts.record(&raw.told());
         }
         assert_eq!(
-            test_outcome(&test),
+            attempts.outcome(),
             "failed",
             "a failed execution fails the attempt"
         );

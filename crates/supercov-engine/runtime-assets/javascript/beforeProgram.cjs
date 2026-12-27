@@ -5,7 +5,7 @@
 // here; the rest is in files that load when something first needs them.
 const { sep } = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { askBuiltin, askEveryBuiltin, builtin, commandSummary, hidesBuiltins, installRuntime, isNpm, leaveAtOnce, maps, measuredFiles, modules, noteListeners, onBuiltin, own: compiled, part, programLoad, recordExecution, registerHooks, required, setRuntime, setup, writeNodeTestProcessTime, writePlaywrightCacheWhole } = require("./processStart.cjs");
+const { askBuiltin, askEveryBuiltin, builtin, commandSummary, hidesBuiltins, installRuntime, isNpm, isURL, leaveAtOnce, maps, measuredFiles, modules, noteListeners, onBuiltin, own: compiled, part, programLoad, recordExecution, registerHooks, required, setRuntime, setup, writeNodeTestProcessTime, writePlaywrightCacheWhole } = require("./processStart.cjs");
 
 module.exports = async function beforeProgram() {
     const own = pathToFileURL(__dirname + sep).href;
@@ -167,7 +167,7 @@ module.exports = async function beforeProgram() {
         for (const file of measuredFiles())
             names.add(file.slice(file.lastIndexOf("/") + 1));
         const asAuthored = (target, above) => {
-            const url = target instanceof URL;
+            const url = isURL(target);
             if (typeof target !== "string" && !url)
                 return target;
             const path = url ? target.pathname : target;
@@ -281,6 +281,9 @@ module.exports = async function beforeProgram() {
             : undefined;
     if (printer)
         process.__SUPERCOV_FAILURE_OUTPUT__(printer);
+    // Vitest's own server, and each of its projects', by the configuration
+    // Supercov hands it.
+    process.__SUPERCOV_SERVE_FROM_COPY__ ??= (server) => part("./frameworks.cjs").serveFromCopy(server);
     // Jest's and Vitest's thresholds are dropped from the configurations Supercov
     // hands them, which call this too.
     process.__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS__ ??= (tool) => part("./coverageTools.cjs").noteSkippedCoverageThresholds(tool);
@@ -443,7 +446,7 @@ module.exports = async function beforeProgram() {
         }
     };
     // Some packages get code of Supercov's added as they compile (frameworks.cjs).
-    const ADDED_TO = /[\\/](?:next[\\/]dist[\\/](?:build[\\/]output[\\/]log|server[\\/]config|lib[\\/]verify-typescript-setup)|send[\\/]index|jest-runtime[\\/]build[\\/]index|typescript[\\/]lib[\\/]_?tsc)\.js$/;
+    const ADDED_TO = /[\\/](?:next[\\/]dist[\\/](?:build[\\/]output[\\/]log|server[\\/]config|lib[\\/]verify-typescript-setup)|send[\\/]index|jest-resolve[\\/]build[\\/](?:index|resolver)|jest-runtime[\\/]build[\\/]index|(?:typescript|@typescript[\\/]old)[\\/]lib[\\/]_?tsc)\.js$/;
     const compile = Module.prototype._compile;
     Module.prototype._compile = function _compile(content, filename, ...rest) {
         resolveBack();
@@ -518,7 +521,7 @@ module.exports = async function beforeProgram() {
     }
     // ---- The program's runner -------------------------------------------------
     if (installed || env.SUPERCOV_STRONG === "1" || env.SUPERCOV_STRONG_JOB || env.TAP_CHILD_ID ||
-        ["/vitest", "/vitest.js", "/vitest.mjs"].some((name) => entrypoint.endsWith(name)))
+        ["/vitest", "/vitest.js", "/vitest.mjs", "/tsc", "/tsgo"].some((name) => entrypoint.endsWith(name)))
         await part("./runnerEntry.cjs").adaptRunnerEntry(entrypoint);
     // A test file `node --test` runs, or a program one of its tests starts.
     if (env.NODE_TEST_CONTEXT && env.SUPERCOV_EVIDENCE_DIR && entrypoint) {

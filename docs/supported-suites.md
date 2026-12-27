@@ -1,6 +1,6 @@
 # Supported languages and test suites
 
-Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, and Kotlin today. Start with
+Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, and C++ today. Start with
 the same test command the repository already uses; Supercov detects supported
 runners inside that command.
 
@@ -12,6 +12,10 @@ npx supercov -- pytest
 npx supercov -- rspec
 npx supercov -- go test ./...
 npx supercov -- mvn test
+npx supercov -- vendor/bin/phpunit
+npx supercov -- dotnet test
+npx supercov -- flutter test
+npx supercov -- ctest --test-dir build
 ```
 
 ## Language support
@@ -26,9 +30,11 @@ npx supercov -- mvn test
 | Go | Available | `npx supercov -- go test ./...` | Gremlins 0.6.0's mutants |
 | Java | Available | `npx supercov -- mvn test` | PIT 1.17.1's mutants |
 | Kotlin | Available | `npx supercov -- ./gradlew test` | PIT 1.17.1's mutants |
+| PHP | Available | `npx supercov -- vendor/bin/phpunit` | Infection 0.35.16's mutants |
+| C# | Available | `npx supercov -- dotnet test` | Stryker.NET 5.2.0's mutants |
+| Dart and Flutter | Available | `npx supercov -- flutter test` | The mutants of `package:mutant` 0.1.0's rules |
+| C and C++ | Available | `npx supercov -- ctest --test-dir build` | Mull 0.40.0's mutants and more |
 | Zig | Coming soon | — | — |
-| PHP | Coming soon | — | — |
-| C | Coming soon | — | — |
 
 The npm-distributed CLI requires Node.js 22 or newer for every language.
 
@@ -37,9 +43,9 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 `npx supercov mutants -- <test command>` lists the mutants the language's
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
-that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go and
-Ruby are fully supported (Python's and Ruby's strong pass on Linux and
-macOS), each validated against its tool on public projects. The
+that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go, Ruby,
+PHP, Dart, C and C++ are fully supported (the strong pass of Python, Ruby, C and
+C++ on Linux and macOS), each validated against its tool on public projects. The
 Mutation testing column of
 each runner table below says whether that runner's tests run against mutants.
 A runner without a strong driver still gets the mutants list and the weak
@@ -1014,6 +1020,231 @@ npx supercov -- ant test
 npx supercov -- ../../../run-single-test.sh . ALL
 ```
 
+## PHP
+
+| Runner | Attribution | Current requirement | Mutation testing |
+| --- | --- | --- | --- |
+| PHPUnit 8 to 13 | Exact per test, each case of a data provider its own | PHP 7.4 or newer, 64-bit | Infection's mutants |
+| Pest 1 to 5 | Exact per test, under the names Pest gives them | — | Infection's mutants |
+| ParaTest 6 and 7, `pest --parallel`, `php artisan test --parallel` | Exact per test, in every worker | — | Infection's mutants |
+| PHPUnit 8 or 9 as a PHAR, and PHPUnit 10.0 | Aggregate: its coverage counts run-wide | — | No |
+| Codeception, Behat, PHPSpec, Kahlan, Nette Tester, or a script of your own | Aggregate | — | No |
+
+Supercov writes its probes into an isolated copy of the project and runs your
+own command there. It needs neither Xdebug nor PCOV and changes no setting of
+PHP's, of PHPUnit's or of Composer's.
+
+A test is credited with what it ran, its `setUp` and `tearDown` included, and
+with what the PHP processes it started ran: a script it runs, a test PHPUnit
+puts in a process of its own, a fork. `setUpBeforeClass` is a set-up of its
+own. What runs outside every test counts for the run and for no test: the
+bootstrap file, code at the top of a test file, and data providers, which
+PHPUnit calls before the first test. A PHPUnit group is a tag, so
+`--tag slow` picks the tests of `#[Group('slow')]`. A test PHPUnit tries again
+(`#[Retry]`, `--retry`) is its last attempt: what a failed one ran proves
+nothing and is left out.
+
+What counts as source is what the project says. The directories and files
+`phpunit.xml` includes as source come first (`<source>`; `<coverage>` and
+`<filter>` in older ones), less what it excludes. Without them it is what
+`composer.json` autoloads, `autoload-dev` left out, and without either every
+PHP file outside the tests. What Composer installed, Blade templates and
+compiled caches (`var/cache`, `storage/framework`, `bootstrap/cache`) are
+never source. `SUPERCOV_SOURCE_ROOTS` names it another way.
+
+Every statement, function, branch and decision is measured: `if` and loops,
+`?:`, `??`, `??=` and `?->`, each `case` and each arm of a `match`, each
+`catch`, and `&&`, `||`, `and` and `or`, whether they are a condition, give a
+value or guard a statement (`$file or die()`). A few places allow no probe.
+They are left as they are, and the run names each: whether a `try` completed
+in a function that returns by reference, an arrow function that does (`fn&`),
+and a `?->` inside a string.
+
+Measuring costs less than PHPUnit's own line coverage does, on suites that
+take a second or two (4 CPUs, PHP 8.5, medians of five, 2026-12-27; how many
+times as long as the plain suite each takes):
+
+| Project | PHPUnit with PCOV | PHPUnit with Xdebug | Supercov |
+| --- | ---: | ---: | ---: |
+| guzzle/psr7 | 3.2x | 8.3x | 1.6x |
+| nikic/PHP-Parser | 7.8x | | 1.8x |
+| laravel/pennant | 1.9x | | 1.1x |
+
+Composer's scripts are followed, so `composer test` works as it does for you.
+Static analysers and formatters in the same script (PHPStan, Psalm, Rector,
+PHP-CS-Fixer, Pint and others in `vendor/bin`) read and fix the project's own
+files, not the copy with probes. Name another one in `SUPERCOV_SOURCE_TOOLS`.
+
+A few things to know:
+
+- Run `composer install` before the measured command, not as part of it: it
+  writes the autoloader anew, and Supercov's runtime is loaded from there.
+  `simple-phpunit` installs its PHPUnit the first time it runs; let it do that
+  once before you measure.
+- In Docker, Laravel Sail or DDEV, run Supercov inside the container, where
+  PHP is.
+- Leave out Pest's `--tia`: a test it takes from its cache runs nothing, so
+  there is nothing to measure.
+- A test that compares the project's source as text sees the probes, unless a
+  Composer package it uses reads the file for it (Pest's architecture tests
+  do), which gets the text as written.
+- A process that a signal kills cannot say what it ran since the last test
+  ended. The run says how many there were and during which tests; see
+  [Troubleshooting](troubleshooting.md#gaps-shows-a-measurement-limit).
+
+```sh
+npx supercov -- vendor/bin/phpunit
+npx supercov -- vendor/bin/pest
+npx supercov -- php artisan test
+npx supercov -- composer test
+npx supercov mutants -- vendor/bin/phpunit
+```
+
+## C#
+
+| Runner | Attribution | Current requirement | Mutation testing |
+| --- | --- | --- | --- |
+| xUnit 2, 3 and 4 | Exact per test, each row of a theory its own | .NET 8 SDK or newer | Yes, on .NET 5 or later |
+| NUnit 3 to 5 | Exact per test, each case its own | — | Yes, on .NET 5 or later |
+| MSTest 2 to 4 | Exact per test, each row of data its own | — | Yes, on .NET 5 or later |
+| TUnit, another framework, or a program of your own | Aggregate: its coverage counts run-wide | — | No |
+
+Supercov runs your own command in an isolated copy of the project, and
+compiles the C# there in the compiler's place: the same sources and options,
+with probes in your own code. It adds no package and changes no file of yours.
+What it compiles with is the compiler of the SDK your project uses, so every C#
+that SDK knows is measured, source generators' work beside it. The first run
+of a project builds Supercov's own part with that compiler, in a few seconds;
+later runs find it, and compile only what you changed since the last one.
+
+A test is credited with what it ran, on any thread and after every `await`, so
+tests that run at the same time keep their coverage apart. The constructor and
+`Dispose` of a test's class, `[SetUp]` and `[TestInitialize]` belong to each
+test. What runs once for several tests, such as a fixture of a class, is a
+set-up of its own, and what runs outside every test counts for the run and for
+no test. A request to ASP.NET Core's `TestServer` (`WebApplicationFactory`) is
+handled in the name of the test that sent it.
+
+Every method, accessor, lambda and statement is measured, and every branch
+and decision: `if`, loops and `?:`; `&&` and `||` as a value; each `case`,
+each arm of a `switch` expression and its `when`; `??`, `??=` and `?.`. The
+value of an arm is a statement too, so an arm on a line of its own is a line
+that is covered or not. A pattern that declares a variable
+(`value is string s && s.Length > 2`) is a condition like any other. A few
+places allow no probe. They are left as they are, and the run names each: a
+lambda that is data for a query provider (an expression tree), a condition
+whose operands are no `bool`, and one of `dynamic`.
+
+A library built for several frameworks is compiled for each, and its code is
+counted once: covered where a test of any of them reached it.
+
+A few things to know:
+
+- F#, Visual Basic, Razor views and components, and .NET Framework's own
+  MSBuild (`msbuild.exe`) are not measured. Such projects build as ever beside
+  the C# ones.
+- Code marked `[ExcludeFromCodeCoverage]`, and what a source generator or a
+  tool wrote (`*.g.cs`, `*.Designer.cs`), is left out.
+- The measured build runs no analyzers and prints no warnings: your own build
+  does. A project that treats warnings as errors and has some passes here.
+- With `--no-build` or `--no-restore` Supercov builds or restores the same
+  target in the copy first, as nothing is built there yet.
+- `dotnet test` is measured through VSTest and, where your `global.json` says
+  so, through Microsoft's own testing platform.
+- A test that MSTest ignores is not in the list of tests: it tells no one of
+  it. xUnit's and NUnit's are there, as skipped.
+- A test that reads a method's compiled code, and does not only run it, sees
+  the probes in it, and may fail.
+- What a program that a test starts ran counts for the run, and for no test.
+- In Docker, run Supercov inside the container that has the SDK.
+
+```sh
+npx supercov -- dotnet test
+npx supercov -- dotnet test tests/Shop.Tests -c Release --filter Category=unit
+npx supercov -- dotnet vstest tests/Shop.Tests/bin/Release/net8.0/Shop.Tests.dll
+```
+
+## Dart and Flutter
+
+| Runner | Attribution | Current requirement | Mutation testing |
+| --- | --- | --- | --- |
+| `dart test` | Exact per test | Dart 3.0 or newer | Yes |
+| `flutter test`, widget tests included | Exact per test | Flutter 3.10 or newer | Yes |
+| `melos run test`, `very_good test`, `build_runner test` | Exact per test, in the tests they start | — | Yes |
+| A Dart program of your own | Aggregate: its coverage counts run-wide | — | No: it has no tests to run |
+| Tests in a browser or on a device | Not measured yet | — | Not yet |
+
+Supercov writes its probes into an isolated copy of the project and runs your
+own command there. Your `pubspec.yaml` stays as it is, no package is added,
+and no line moves: a stack trace names the lines you wrote, though the column
+on a line can differ.
+
+A test is credited with what it ran, its `setUp` and `tearDown` and the code
+after each `await` included, and with what the isolates and the Dart programs
+it started ran. `setUpAll` and `tearDownAll` are set-ups of their own. What
+runs outside every test counts for the run and for no test. A tag stays a tag,
+so `--tag slow` picks the tests with `tags: 'slow'`. A test that is tried again
+(`retry:`) is its last attempt: what a failed one ran proves nothing.
+
+What counts as source is the Dart in the `lib`, `bin` and `web` of each
+package. Generated files are left out: those named as generators name them
+(`.g.dart`, `.freezed.dart` and others), those that say so at their top, and
+what `flutter gen-l10n` writes.
+A package inside yours counts too when it has tests, when another package
+depends on it by its path, or when yours is a workspace; to measure less, name
+what you want in `SUPERCOV_SOURCE_ROOTS`.
+
+Every statement, function, branch and decision is measured: `if` and loops,
+also in a list, `?:`, `??`, `??=` and `?.`, each `case` and its `when`, each
+`catch`, and `&&` and `||` wherever they stand. Constants are not, as they are
+worked out before the program runs.
+
+A few places are not counted, because a probe there would keep the code from
+compiling or change what it does: a `??` or `?.` on something other than a
+local variable where Dart learns from it that the value is not null, `..a ??= b`
+in a cascade, `?x` in a list, and an `if (x case …)` without `else` in one. Two
+others are named in the run as measurement limits: a `const` constructor that
+branches, and a decision of more than 24 conditions, which keeps its outcome
+and has no MC/DC.
+
+What it costs, in seconds, beside the same command alone and with Dart's own
+`--coverage`: each project on one GitHub `ubuntu-latest` runner, everything
+compiled once before, 2026-12-26:
+
+| Project | Alone | Supercov | `--coverage` |
+| --- | ---: | ---: | ---: |
+| bloc | 4.6 | 4.7 | 4.9 |
+| shelf | 2.1 | 2.3 | 3.1 |
+| riverpod | 12.1 | 14.7 | 17.4 |
+| petitparser | 9.9 | 11.2 | 16.4 |
+| yaml | 4.9 | 7.1 | 5.7 |
+| markdown | 4.4 | 5.9 | 5.7 |
+| flutter_bloc | 7.2 | 7.8 | 10.7 |
+| fl_chart | 22.7 | 24.2 | 42.0 |
+| go_router | 31.5 | 33.4 | 42.1 |
+
+Of 23 projects timed this way, yaml and markdown are the two where
+`--coverage` is quicker: they spend their time in tight loops of small
+statements. Of the 16,092 lines both count in flutter_riverpod, flutter-quill
+and flame, 37 differ, where a call was skipped or a closure was made and never
+called.
+
+A few things to know:
+
+- Run `dart pub get` or `flutter pub get` once before you measure. Without it
+  the copy resolves the packages itself, in every run.
+- `// coverage:ignore-line` and its siblings are not read: the lines they stand
+  at are reported like any other.
+- A file for a Dart older than 2.12, before null safety, is not measured, and
+  the run names it.
+- A test that ends its process (`exit()`) keeps the ones after it from running.
+  The run says that it is not complete.
+
+```sh
+npx supercov -- dart test
+npx supercov -- flutter test
+```
+
 ## Containers, VMs, and remote execution
 
 Supercov can collect from supported processes launched through a container, VM,
@@ -1037,3 +1268,65 @@ npx supercov runs latest scope
 Aggregate coverage may already be useful even without exact per-test identity.
 If a supported runner appears incomplete, see [Troubleshooting](troubleshooting.md)
 and include the exact command and runner output when opening an issue.
+
+## C and C++
+
+| Tests | Attribution | Current requirement | Mutation testing |
+| --- | --- | --- | --- |
+| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2026, or newer | Yes |
+| Catch2 2 and 3 | Exact per test case; its sections count together | — | Yes |
+| doctest 2.4 or newer | Exact per test case; its subcases count together | — | Yes |
+| Unity | Exact per test | — | Yes |
+| Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Yes |
+| Any other program your command runs | Exact per program | — | Yes |
+
+Linux, macOS and Windows: there with Visual Studio's `cl`, clang-cl and MinGW's
+GCC, through Ninja, `make` or CMake's Visual Studio generator. Visual Studio
+builds are of several configurations: name yours as you would without Supercov
+(`supercov -- ctest --test-dir build -C Debug`). Its ClangCL toolset is not
+measured: use clang-cl with Ninja. Mutation testing runs on Linux and macOS.
+
+Run the command you test with: `supercov -- ctest --test-dir build`,
+`supercov -- ./build/tests/all`, `supercov -- make test`, or a script of your
+own. Supercov writes its probes into an isolated copy of the project, builds
+that copy with your settings and runs your command there. It changes no build
+file, asks for no option, and leaves your build directory as it is.
+
+How the copy is built depends on your command:
+
+- With CMake, the build directory the command names is configured again in the
+  copy with everything your own cache says, and built. One you never
+  configured is configured with the defaults, so configure it first where the
+  tests need an option (`-DBUILD_TESTING=ON`).
+- A command that builds by itself (`make test`, `cmake -B build && …`) does so
+  in the copy. The compiler it calls, `cc`, `g++-14`, `clang++` or what `CC`
+  and `CXX` name, is called through Supercov.
+- What CMake's `FetchContent` has downloaded is used again and not measured.
+
+A second run compiles only what changed since the last.
+
+A test is credited with what it ran, and with what the programs it started
+ran. What runs before the first test or after the last, a constructor of a
+global included, counts for the run and for no test.
+
+Every statement, function, branch and decision is measured: `if`, loops, `?:`,
+each `case`, each `catch`, `&&` and `||`, in templates and headers too. A
+function in a header that several files compile is one function. Code the
+preprocessor left out (`#ifdef _WIN32` on Linux) is not in the totals, since
+no test of this build could reach it.
+
+A few places allow no probe, and the run names each:
+
+- A `consteval` function, and what a macro of the project's hides.
+- A `constexpr` function that only a macro says is one. The compiler refuses
+  the probe, and Supercov takes that one out and compiles again.
+- A file that does not compile with probes at all is compiled as you wrote it.
+  What ran in it is not observed, and the run says so.
+
+Not measured yet: C++20 modules, builds that call a compiler by its full path
+from a hand-written makefile, and builds by Bazel, Meson or a Visual Studio
+project that CMake did not make. A test
+that compares the text of your source files sees the probes.
+
+`supercov mutants -- ctest --test-dir build` runs Mull's mutants, and a few
+more, in the programs that run built. See [Mutation testing](mutation.md#c-and-c).

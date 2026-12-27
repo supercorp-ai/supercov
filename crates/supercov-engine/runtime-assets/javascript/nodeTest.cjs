@@ -8,7 +8,7 @@ const native = require("node:test");
 const { pathToFileURL } = require("node:url");
 const vm = require("node:vm");
 const { beginBufferedServerEvidence, coverageCarrier, flushBufferedServerEvidence, followNodeTests, takeNodeAssertionPhases, withCoverageCarrier, withStackRoom, } = require("./runtime.mjs");
-const { registeredAs, registrationLocation, runnerExecutionScope, stackAsWritten, writeRunnerEvidence, } = require("./runnerEvidence.cjs");
+const { inTheCheckout, registeredAs, registrationLocation, runnerExecutionScope, stackAsWritten, writeRunnerEvidence, } = require("./runnerEvidence.cjs");
 const { strongJob } = require("./strongJob.cjs");
 
 followNodeTests();
@@ -16,6 +16,7 @@ followNodeTests();
 // Milliseconds, by a clock taken before a test can replace it. Reading the
 // global `performance` would load all of `node:perf_hooks` in every process.
 const { hrtime, nextTick } = process;
+const promiseOf = Promise.resolve.bind(Promise);
 function clock() {
     const [seconds, nanoseconds] = hrtime();
     return seconds * 1e3 + nanoseconds / 1e6;
@@ -110,16 +111,11 @@ function restoreUserError(error, depth = 0) {
         restoredErrors.has(error))
         return error;
     restoredErrors.add(error);
-    const workspaceRoot = process.env["SUPERCOV_PROJECT_ROOT"];
-    const sourceRoot = process.env["SUPERCOV_SOURCE_PROJECT_ROOT"];
-    const remap = (text) => workspaceRoot && sourceRoot && workspaceRoot !== sourceRoot
-        ? text.split(workspaceRoot).join(sourceRoot)
-        : text;
     try {
         if (typeof error.stack === "string")
             error.stack = stackAsWritten(error.stack);
         if (typeof error.message === "string")
-            error.message = remap(error.message);
+            error.message = inTheCheckout(error.message);
     }
     catch {
         // Frozen or accessor-backed errors keep their original form.
@@ -427,7 +423,7 @@ function wrappedRegistration(original, ofContext = false, forcedStatus = undefin
                 }
                 const result = withStackRoom(() => withCoverageCarrier({ version: 1, scope }, () => callBody(callback, context, [context])));
                 if (result && typeof result.then === "function")
-                    return Promise.resolve(result).then((value) => {
+                    return promiseOf(result).then((value) => {
                         finishBody();
                         return value;
                     }, (error) => {
@@ -505,7 +501,7 @@ function restoringHook(original, hookName, ofContext = false) {
                     }) : callback.call(receiver, context));
                 if (callback.length >= 2) return result;
                 if (result && typeof result.then === "function")
-                    return Promise.resolve(result).then(value => { finish(); return value; },
+                    return promiseOf(result).then(value => { finish(); return value; },
                         error => { finish(error); throw restoreUserError(error); });
                 finish();
                 return result;

@@ -64,17 +64,23 @@ Supercov leaves the affected behavior uninstrumented and reports the location
 and reason. Likewise, coverage from a runner without exact test identity stays
 aggregate instead of being assigned to whichever test happened to be nearby.
 
+A JavaScript function can also be sent somewhere as text: `fn.toString()` makes
+a worker, a page script or the code of another process. A measured function
+gives its text without Supercov's probes, so it runs there as it would without
+Supercov. What runs from that text is not measured, and no mutant is active in
+it.
+
 ## How releases are checked
 
 Release checks cover program behavior before and after instrumentation, line and
 branch results, decision vectors and MC/DC, supported JavaScript, TypeScript,
-Rust, Python, and Ruby runner contracts, Chromium, Firefox, and WebKit
+Rust, Python, Ruby, PHP, C#, Dart, C, and C++ runner contracts, Chromium, Firefox, and WebKit
 execution, clean installation, interrupted-run recovery, and isolated
 publication.
 
 JavaScript behavior is exercised against a pinned TC39 Test262 corpus. MC/DC
 cases are also compared with an independent LLVM implementation so a
-self-consistent calculation error does not pass unnoticed. Python and Ruby
+self-consistent calculation error does not pass unnoticed. Python, Ruby, PHP, C#, Dart, C and C++
 gates run real suites through their supported runners and assert the resulting
 coverage totals, test identity, and measurement limits.
 

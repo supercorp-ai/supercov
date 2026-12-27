@@ -449,6 +449,9 @@ const WORKFLOWS = {
         'scripts/python-benchmark.mjs', 'scripts/python-startup-benchmark.py', 'crates/supercov-engine/src/python_*.rs'],
     },
     ruby: { os: EVERY_OS, gates: ['ruby_coverage', 'failure_output_ruby', 'side_by_side_ruby'] },
+    php: { os: EVERY_OS, gates: ['php_coverage', 'failure_output_php', 'side_by_side_php'], testFiles: ['crates/supercov-cli/tests/php.rs'], paths: ['composer.json', '.gitattributes', 'packaging/composer/**', 'scripts/composer-package.mjs'] },
+    dart: { os: EVERY_OS, gates: ['dart_coverage', 'failure_output_dart', 'side_by_side_dart'], testFiles: ['crates/supercov-cli/tests/dart.rs'] },
+    cpp: { os: ['ubuntu-latest', 'ubuntu-24.04-arm', 'macos-latest', 'windows-latest'], gates: ['cpp_coverage', 'cpp_syntax_zoo', 'failure_output_cpp', 'side_by_side_cpp'], testFiles: ['crates/supercov-cli/tests/cpp.rs'] },
     rust: { os: EVERY_OS, gates: ['rust_public_cargo', 'failure_output_rust', 'side_by_side_rust'] },
     go: {
       os: EVERY_OS,
@@ -460,6 +463,11 @@ const WORKFLOWS = {
       os: EVERY_OS,
       gates: ['side_by_side_jvm'],
       testFiles: ['crates/supercov-engine/tests/jvm_frontend.rs', 'crates/supercov-engine/tests/jvm_run.rs'],
+    },
+    csharp: {
+      os: EVERY_OS,
+      gates: ['csharp_coverage', 'failure_output_csharp', 'side_by_side_csharp'],
+      testFiles: ['crates/supercov-cli/tests/csharp.rs'],
     },
   },
   next: { application: { gates: ['next_playwright'], paths: ['tests/fixtures/next-playwright/**', 'scripts/jev-stand-in.mjs'] } },

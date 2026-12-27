@@ -14,6 +14,8 @@ import { strongJob } from "./strongJob.cjs";
 modules.import = (name) => import(name);
 await adaptRunnerEntry(process.argv[1]?.replaceAll("\\", "/") ?? "");
 
+// A copy, of which no test replaces anything.
+const Reflect = Object.defineProperties({}, Object.getOwnPropertyDescriptors(globalThis.Reflect));
 const adapted = new WeakSet();
 const nativeJest = Bun.jest;
 const attempts = new Map();

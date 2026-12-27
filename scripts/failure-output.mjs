@@ -1,7 +1,7 @@
 // What a failing test prints is what it prints without Supercov: the same
 // file, line and column under every failure, and no frame of Supercov's.
 //
-//   node scripts/failure-output.mjs python ruby go rust node ava tap
+//   node scripts/failure-output.mjs python ruby go rust php csharp dart cpp node ava tap
 //
 // Each language gets the same small project: a function that refuses a short
 // key, a test that meets the refusal, and a test whose comparison fails. Its
@@ -26,6 +26,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from 'node:os';
 import { dirname, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { composerInstall } from './composer-install.mjs';
 import { babelCore, installFixture } from './install-fixture.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
@@ -279,6 +280,87 @@ const languages = {
     assert.deepEqual(lines(binary, ['--', 'cargo', 'test', '--', '--ignored'], { passes: true }), ignored, 'cargo test -- --ignored');
     console.log('[failure-output] cargo test reads as it does without Supercov');
   },
+};
+
+languages.dart = () => {
+  const root = project({
+    'pubspec.yaml': 'name: shop\npublish_to: none\n\nenvironment:\n  sdk: ^3.0.0\n\ndev_dependencies:\n  test: ^1.24.0\n',
+    // A `switch` and a loop first, whose probes stand before the lines below.
+    'lib/crypto.dart': "int kind(String key) {\n  for (final length in [0, 4]) {\n    if (key.length == length || length > 9) return length;\n  }\n  return switch (key.length) { > 9 => 2, _ => 1 };\n}\n\nString seal(String key, String body) {\n  if (key.length < 4) {\n    throw ArgumentError('key too short');\n  }\n  return kind(key) == 4 ? body.toUpperCase() : body;\n}\n",
+    'test/crypto_test.dart': "import 'package:shop/crypto.dart';\nimport 'package:test/test.dart';\n\nvoid main() {\n  test('refuses a short key', () => expect(seal('ab', 'x'), 'X'));\n  test('compares', () {\n    expect(seal('abcd', 'y'), 'Z');\n  });\n}\n",
+  });
+  // On Windows Flutter's `dart` is a batch file, which node starts by a shell.
+  const dart = process.platform === 'win32' ? 'dart.exe' : 'dart';
+  const got = spawnSync(dart, ['pub', 'get'], { cwd: root, encoding: 'utf8' });
+  assert.equal(got.status, 0, `failure-output needs Dart on PATH: ${got.error ?? got.stderr}`);
+  compare('dart test', root, dart, ['test', '--reporter=expanded', '--concurrency=1'], {
+    // A probe moves what follows it on its line, never to another line.
+    tidy: (line) => line.replace(/^\d\d:\d\d /u, '').replace(/( \d+):\d+ *(?= |$)/u, '$1'),
+    expects: [/^ *package:shop\/crypto\.dart 10 +seal$/u, /^ *test[\\/]crypto_test\.dart 7 +main\.<fn>$/u],
+  });
+};
+
+languages.php = () => {
+  const php = process.env.SUPERCOV_PHP ?? 'php';
+  const root = project({
+    'composer.json': '{ "autoload": { "files": ["src/crypto.php"] } }\n',
+    'phpunit.xml': '<phpunit bootstrap="vendor/autoload.php" colors="false" cacheResult="false" displayDetailsOnTestsThatTriggerWarnings="true">\n  <testsuites><testsuite name="all"><directory>tests</directory></testsuite></testsuites>\n</phpunit>\n',
+    // A `match` and a loop first, whose probes stand before the lines below.
+    'src/crypto.php': "<?php\n\nfunction kind(string $key): int\n{\n    foreach ([0, 4] as $at => $length) {\n        if (strlen($key) === $length || $at > 3) {\n            return $at;\n        }\n    }\n    return 2;\n}\n\nfunction seal(string $key, string $body): string\n{\n    if (strlen($key) < 4) {\n        throw new InvalidArgumentException('key too short');\n    }\n\n    return kind($key) === 1 ? strtoupper($body) : trigger_error('a long key', E_USER_WARNING);\n}\n",
+    'tests/CryptoTest.php': "<?php\n\nuse PHPUnit\\Framework\\TestCase;\n\nfinal class CryptoTest extends TestCase\n{\n    public function testRefusesAShortKey(): void\n    {\n        $sealed = seal('ab', 'x');\n        $this->assertSame('X', $sealed);\n    }\n\n    public function testCompares(): void\n    {\n        $this->assertSame('Z', seal('abcd', 'y'));\n    }\n\n    public function testWarns(): void\n    {\n        $this->assertTrue((bool) seal('abcdef', 'y'));\n    }\n}\n",
+  });
+  composerInstall(root, { 'phpunit/phpunit': '*' });
+  compare('PHPUnit', root, php, ['vendor/bin/phpunit'], {
+    tidy: (line) => (line.startsWith('Time: ') ? '' : line),
+    expects: [/[\\/]src[\\/]crypto\.php:16$/u, /[\\/]tests[\\/]CryptoTest\.php:15$/u, /[\\/]src[\\/]crypto\.php:19$/u],
+  });
+};
+
+// Each test framework tells Supercov of its tests in a way of its own, and
+// writes a failure in one of its own too. These are the newest of each; the
+// C# gate has older ones.
+languages.csharp = () => {
+  const framework = `net${spawnSync('dotnet', ['--version'], { encoding: 'utf8' }).stdout.split('.')[0]}.0`;
+  const tests = (packages, more = '') => `<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>${framework}</TargetFramework>${more}</PropertyGroup>\n  <ItemGroup>\n${Object.entries({ 'Microsoft.NET.Test.Sdk': '18.13.0', ...packages }).map(([name, version]) => `    <PackageReference Include="${name}" Version="${version}" />\n`).join('')}    <ProjectReference Include="../../src/Shop/Shop.csproj" />\n  </ItemGroup>\n</Project>\n`;
+  const suite = (head, mark, equal) => `${head}\n    ${mark}\n    public void RefusesAShortKey()\n    {\n        var sealed_ = Crypto.Seal("ab", "x");\n        ${equal('"X"', 'sealed_')};\n    }\n\n    ${mark}\n    public void Compares()\n    {\n        ${equal('"Z"', 'Crypto.Seal("abcd", "y")')};\n    }\n\n    ${mark}\n    public async System.Threading.Tasks.Task FailsLater()\n    {\n        await System.Threading.Tasks.Task.Yield();\n        ${equal('"B"', 'await Crypto.SealLater(null)')};\n    }\n}\n`;
+  const root = project({
+    'src/Shop/Shop.csproj': `<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>${framework}</TargetFramework></PropertyGroup>\n</Project>\n`,
+    // A loop and a condition of two parts first, whose probes stand before the lines below.
+    'src/Shop/Crypto.cs': 'using System;\nusing System.Threading.Tasks;\n\nnamespace Shop;\n\npublic static class Crypto\n{\n    static int Kind(string key)\n    {\n        foreach (var length in new[] { 0, 4 })\n        {\n            if (key.Length == length || length > 4 && key != "") return length;\n        }\n        return 2;\n    }\n\n    public static string Seal(string key, string body)\n    {\n        if (key.Length < 4)\n        {\n            throw new ArgumentException("key too short", nameof(key));\n        }\n        return Kind(key) == 4 ? body.ToUpperInvariant() : body;\n    }\n\n    public static async Task<string> SealLater(string key)\n    {\n        await Task.Delay(20);\n        return Seal(key ??\n            throw new InvalidOperationException("no key"), "b");\n    }\n}\n',
+    'tests/Xunit2/Xunit2.csproj': tests({ xunit: '2.9.3', 'xunit.runner.visualstudio': '2.8.2' }),
+    'tests/Xunit2/CryptoTests.cs': suite('using Shop;\nusing Xunit;\n\npublic class CryptoTests\n{', '[Fact]', (a, b) => `Assert.Equal(${a}, ${b})`),
+    'tests/Xunit3/Xunit3.csproj': tests({ 'xunit.v3.mtp-off': '4.0.4', 'xunit.runner.visualstudio': '4.0.2' }, '<OutputType>Exe</OutputType>'),
+    'tests/Xunit3/CryptoTests.cs': suite('using Shop;\nusing Xunit;\n\npublic class CryptoTests\n{', '[Fact]', (a, b) => `Assert.Equal(${a}, ${b})`),
+    'tests/NUnit5/NUnit5.csproj': tests({ NUnit: '5.0.0', NUnit3TestAdapter: '6.4.0' }),
+    'tests/NUnit5/CryptoTests.cs': suite('using NUnit.Framework;\nusing Shop;\n\npublic class CryptoTests\n{', '[Test]', (a, b) => `Assert.That(${b}, Is.EqualTo(${a}))`),
+    'tests/MSTest4/MSTest4.csproj': tests({ 'MSTest.TestFramework': '4.5.3', 'MSTest.TestAdapter': '4.5.3' }),
+    'tests/MSTest4/CryptoTests.cs': suite('using Microsoft.VisualStudio.TestTools.UnitTesting;\nusing Shop;\n\n[TestClass]\npublic class CryptoTests\n{', '[TestMethod]', (a, b) => `Assert.AreEqual(${a}, ${b})`),
+  });
+  for (const tested of ['Xunit2', 'Xunit3', 'NUnit5', 'MSTest4']) {
+    compare(tested, root, 'dotnet', ['test', `tests/${tested}`], {
+      // How long things took, and what NuGet had to do before them.
+      tidy: (line) =>
+        /^\s+(?:Determining projects to restore|Restored |All projects are up-to-date|\d+ of \d+ projects are)/u.test(line)
+          ? ''
+          : line.replace(/\[(?:< )?[\d.]+ (?:m?s|sec)\]|\[xUnit\.net [\d:.]+\]|, Duration: (?:< )?[\d.]+ m?s|(?:Total|Test execution) time: .*/gu, ''),
+      expects: [/ in .*[\\/]src[\\/]Shop[\\/]Crypto\.cs:line 21$/u, / in .*[\\/]tests[\\/]\w+[\\/]CryptoTests\.cs:line \d+$/u, / in .*[\\/]src[\\/]Shop[\\/]Crypto\.cs:line 29$/u],
+    });
+    const run = spawnSync(binary, ['runs', 'latest', '--json'], { cwd: root, encoding: 'utf8' });
+    assert.equal(JSON.parse(run.stdout).data.testOutcomes.failed, 3, `${tested}: each test is told apart\n${run.stdout}`);
+  }
+};
+
+// `assert` prints its argument as it is written, with the file and the line:
+// one in the measured file, one in the test, and an exception nobody catches.
+languages.cpp = () => {
+  const root = project({
+    'Makefile': 'CXX ?= c++\nall_tests: tests/crypto_test.cpp src/crypto.cpp\n\t@$(CXX) -std=c++11 -o $@ $^\n\ntest: refuses compares throws\nrefuses compares throws: all_tests\n\t@./all_tests $@\n.PHONY: test refuses compares throws\n',
+    'src/crypto.cpp': '#include <cassert>\n#include <cstring>\n#include <stdexcept>\n\nint seal(const char *key, int body)\n{\n    assert(std::strlen(key) >= 4 && "key too short" && body != 7);\n    if (body < 0 || body > 9)\n        throw std::out_of_range(__FILE__);\n    return body + 1;\n}\n',
+    'tests/crypto_test.cpp': '#include <cassert>\n#include <string>\n\nint seal(const char *key, int body);\n\nint main(int, char **words)\n{\n    const std::string which = words[1];\n    if (which == "refuses")\n        return seal("ab", 1);\n    if (which == "throws")\n        return seal("abcd", 10);\n    assert(seal("abcd", 1) == 3);\n}\n',
+  });
+  compare('assert', root, 'make', ['-k', 'test'], {
+    expects: [/\bcrypto\.cpp.*\b7\b/u, /\bcrypto_test\.cpp.*\b13\b/u, /src\/crypto\.cpp$/u],
+  });
 };
 
 const moduleSource = 'export function seal(key, body) {\n  if (key.length < 4) {\n    throw new Error("key too short");\n  }\n  return { key, body: body.toUpperCase() };\n}\n';
