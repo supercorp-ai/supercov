@@ -144,11 +144,9 @@ jobs:
           tools: composer
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      # Installed, and enabled only by the command that measures with it.
+      # On the runner already, and enabled only by the command that measures.
       - if: startsWith(matrix.project, 'php-')
-        run: |
-          sudo apt-get install -y php8.5-pcov php8.5-xdebug && sudo phpdismod pcov xdebug
-          cd "$(php -r 'echo ini_get("extension_dir");')" && ls pcov.so xdebug.so
+        run: cd "$(php -r 'echo ini_get("extension_dir");')" && ls pcov.so xdebug.so
       - if: startsWith(matrix.project, 'jvm-')
         uses: actions/setup-java@v5
         with:

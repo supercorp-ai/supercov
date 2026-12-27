@@ -57,6 +57,11 @@ number:
   another.
 - a statement: `{if($__sm===8){mutant}else{original}}`.
 
+A line with three or more switches asks one question first, `$__sm>=7&&$__sm<=19`,
+and is as it was for every other mutant. Without that the innermost loop of
+sebastian/diff looked at 40 switches a turn and took 2.9 times as long, and a
+mutant that survives there runs that loop to the end; with it 1.6 times.
+
 `$__sm` is the function's own copy of `\PHPUnit_Supercov::$m`, read once where
 the function begins. Each loop also counts its turns, whatever is on:
 `--\PHPUnit_Supercov::$n||\PHPUnit_Supercov::hang();`.

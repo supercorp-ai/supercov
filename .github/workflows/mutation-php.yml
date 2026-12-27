@@ -69,10 +69,8 @@ jobs:
           ini-values: memory_limit=-1
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      # Installed, and enabled only where a tool's coverage needs it.
-      - run: |
-          sudo apt-get install -y php8.5-pcov && sudo phpdismod pcov
-          test -f "$(php -r 'echo ini_get("extension_dir");')/pcov.so"
+      # On the runner already, and enabled only where a tool's coverage needs it.
+      - run: test -f "$(php -r 'echo ini_get("extension_dir");')/pcov.so"
       - uses: actions/download-artifact@v4
         with:
           name: supercov

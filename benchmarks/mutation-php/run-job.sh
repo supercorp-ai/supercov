@@ -67,7 +67,7 @@ printf 'extension=pcov.so\npcov.enabled=1\npcov.directory=%s\n' "$PWD/$source" >
 with_pcov() { PHP_INI_SCAN_DIR=":$work/pcov" "$@"; }
 
 git add -A
-git -c user.name=benchmark -c user.email=benchmark@localhost commit -qm benchmark
+git -c user.name=benchmark -c user.email=benchmark@localhost commit -q --allow-empty -m benchmark
 
 # seconds <tool> <round> <step> <log> <command...>
 seconds() {
