@@ -10767,15 +10767,21 @@ fn jest_and_playwright_are_measured_whichever_reporter_their_command_names() {
                 "test/plus.spec.js",
                 "import { expect, test } from '@playwright/test';\nimport { plus } from '../src/plus.js';\ntest('adds', () => expect(plus(4, 2)).toBe(6));\ntest('is to fail', () => { test.fail(); expect(plus(4, 2)).toBe(1); });\ntest.skip('is left out', () => {});\n",
             ),
+            (
+                "all.mjs",
+                // A list is read by the program that asked for it.
+                "import { execFileSync } from 'node:child_process';\nconst run = (...args) => execFileSync('npx', ['playwright', 'test', ...args], { encoding: 'utf8' });\nif (JSON.parse(run('--list', '--reporter=json')).suites[0].specs.length !== 3) throw Error('listed');\nrun('--reporter=dot');\n",
+            ),
         ],
     );
-    for (project, commands) in [
+    for (project, commands, all) in [
         (
             &jest,
             [
                 ["npx", "jest", "--reporters=default"].as_slice(),
                 &["npx", "jest", "--reporters", "summary"],
             ],
+            ["npx", "jest", "--reporters=default"].as_slice(),
         ),
         (
             &playwright,
@@ -10783,6 +10789,7 @@ fn jest_and_playwright_are_measured_whichever_reporter_their_command_names() {
                 &["npx", "playwright", "test", "--reporter=dot"],
                 &["npx", "playwright", "test", "--reporter", "line,dot"],
             ],
+            &["node", "all.mjs"],
         ),
     ] {
         for command in commands {
@@ -10798,12 +10805,12 @@ fn jest_and_playwright_are_measured_whichever_reporter_their_command_names() {
             }
         }
         project
-            .supercov(&[&["mutants", "--"], commands[0]].concat())
+            .supercov(&[&["mutants", "--"], all].concat())
             .succeeds();
         let statuses = strong_statuses(project);
         assert!(
             !statuses.is_empty() && statuses.values().all(|status| status == "killed"),
-            "{commands:?}: {statuses:?}"
+            "{all:?}: {statuses:?}"
         );
     }
 }
@@ -28146,10 +28153,17 @@ fn a_python_test_whose_process_ends_during_it_is_failed_and_credited() {
 
 /// A library can hand out promises that are frozen, as zod's `readonly()` does.
 /// Node adds properties to the promises it tells a hook of, and where a test
-/// waited for one of those the process ended.
+/// waited for one of those the process ended. Before Node 24 its own storage
+/// has it add them, whoever uses one.
 #[cfg(unix)]
 #[test]
 fn a_promise_that_nothing_can_be_added_to_is_waited_for() {
+    let node = std::process::Command::new("node").arg("-v").output();
+    let version = String::from_utf8(node.unwrap().stdout).unwrap();
+    let major = version.trim_start_matches('v').split('.').next().unwrap();
+    if major.parse::<u32>().unwrap() < 24 {
+        return;
+    }
     let body = "{ const paid = fee(3); expect(Object.isFrozen(paid)).toBe(true); expect(await paid).toBe(0); expect(await fee(1)).toBe(5); }";
     let project = linked_project(
         "frozen-promise",

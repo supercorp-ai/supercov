@@ -35,9 +35,12 @@ async function useGeneratedPlaywrightConfig(generatedPlaywrightConfig) {
 
 /**
  * Reporters named on the command line take the place of all a configuration
- * has: Supercov's joins them. A strong pass has its own alone.
+ * has: Supercov's joins them. A strong pass has its own alone. A list of the
+ * tests is for whoever asked for it, in the form its reporter gives.
  */
 function keepReporter() {
+    if (process.argv.includes("--list"))
+        return;
     let named;
     for (let index = 3; index < process.argv.length; index += 1) {
         const [option, ...value] = process.argv[index].split("=");
