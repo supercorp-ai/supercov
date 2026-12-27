@@ -193,9 +193,21 @@ try {
   }
 
   if (asked('program')) withoutAFramework();
+  if (asked('precompiled')) withHeadersCompiledOnce();
   if (asked('meson') && !windows) builtByMeson();
 } finally {
   rmSync(temporary, { recursive: true, force: true, maxRetries: 5 });
+}
+
+/** The project's own header among those a build compiles once. */
+function withHeadersCompiledOnce() {
+  const project = configured('precompiled', ['-DPRECOMPILED=ON']);
+  const ctest = ['ctest', '--test-dir', 'build'];
+  measured(project, ctest);
+  assert.deepEqual(outcomes(project), { passed: 6, failed: 0, skipped: 0 });
+  assertScenarios(project, { scenarios: PLAIN });
+  assertMutants(project, ctest, Object.values(LIVE));
+  console.log('[cpp-coverage] headers compiled once: the same');
 }
 
 /** A build that Meson set up, tested by Meson and by Ninja. */

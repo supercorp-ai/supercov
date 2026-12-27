@@ -10,6 +10,12 @@ target_include_directories(numbers PUBLIC include)
 target_compile_options(numbers PRIVATE
   $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Werror>)
 
+option(PRECOMPILED "Headers compiled once for all files" OFF)
+if(PRECOMPILED)
+  target_precompile_headers(numbers PUBLIC
+    $<$<COMPILE_LANGUAGE:CXX>:words.hpp> <stddef.h>)
+endif()
+
 enable_testing()
 include(FetchContent)
 

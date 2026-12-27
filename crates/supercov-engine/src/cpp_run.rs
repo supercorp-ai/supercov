@@ -169,6 +169,22 @@ fn committed(root: &Path) -> BTreeSet<String> {
     files.split('\0').map(str::to_owned).collect()
 }
 
+/// A header that is kept compiled is for the options it was compiled with, and
+/// those of a build with mutants are others.
+fn forget_compiled_headers(workspace: &Path) {
+    let mut files = Vec::new();
+    files_below(workspace, workspace, &mut files);
+    for file in files {
+        if file
+            .extension()
+            .is_some_and(|ending| ending == "pch" || ending == "gch")
+        {
+            // fault-site: cpp-run.forget-compiled-headers
+            let _ = fs::remove_file(workspace.join(file));
+        }
+    }
+}
+
 /// What of the last copy a build goes on from: the directories CMake built in
 /// and, where the build is beside the sources, each file it made.
 fn carried(root: &Path, previous: &Path, builds: &[String], current: bool) -> Vec<PathBuf> {
@@ -302,6 +318,9 @@ impl InCopy<'_> {
             builds: needed.iter().map(|build| build.directory.clone()).collect(),
             mutates: self.mutates,
         };
+        if state.json::<Place>("place.json").mutates != self.mutates {
+            forget_compiled_headers(&workspace);
+        }
         state.keep_json("place.json", &place)?;
         let paths = std::env::var_os("PATH").unwrap_or_default();
         make_tools(&state, self.program, &paths)?;
