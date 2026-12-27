@@ -154,7 +154,9 @@ fn a_program_that_fails_proves_nothing() {
     };
     let project = project("csharp-fails", &framework, &[]);
     project.edit("tests/Checks/Program.cs", "== 4", "== 5");
-    project.supercov(&CHECKS).exits(1);
+    // A build that fails exits with 1 too.
+    let said = project.supercov(&CHECKS).exits(1);
+    contains_all(&said, &["[supercov] C# coverage: "]);
     let summary = project.supercov(&["runs", "latest"]).succeeds();
     contains_all(
         &summary,

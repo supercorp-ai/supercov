@@ -9,12 +9,13 @@
 //! What the last run built is moved into the next run's copy, so that only
 //! what changed is built again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::coverage_report::CoverageManifest;
 use crate::csharp_evidence::{
     csharp_coverage_model, csharp_declaration, name_kinds, read_csharp_evidence,
 };
@@ -43,7 +44,7 @@ use crate::workspace::{
 
 /// What builds of the copy leave for each other: which numbers their probes
 /// have, and what the last of them was of.
-const STATE: &str = ".supercov/csharp";
+pub(crate) const STATE: &str = ".supercov/csharp";
 
 /// The file every project of a build imports after Microsoft's own, where
 /// this variable names one.
@@ -371,12 +372,13 @@ pub fn run_direct_csharp(
 
         let publication_started = Instant::now();
         let trouble = service.trouble();
-        drop(service);
         let (builds, recorded) = crate::threads::both(
             || read_builds(&run),
             || read_csharp_evidence(&run.join("evidence")),
         );
         let (builds, recorded) = (builds?, recorded?);
+        // Best effort: without it the run's mutants are not listed later.
+        let _ = crate::csharp_mutants::note_maps(&workspace, &builds);
         let measured = measured(
             &workspace,
             &builds,
@@ -414,7 +416,13 @@ pub fn run_direct_csharp(
             .map_err(|error| error.to_string())?;
         let archive_path = work_directory.join("evidence.raw.gz");
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
-        let entries = published.archive_entries();
+        let mut entries = published.archive_entries();
+        if crate::go_run::mutants_requested() {
+            let points = points_of(&measured.manifest);
+            let listed = crate::csharp_mutants::list(&service, &workspace, &builds, &points)?;
+            entries.push(crate::csharp_mutants::entry(listed));
+        }
+        drop(service);
         let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
         let metadata = RunMetadata {
             id: request.run_id.clone(),
@@ -478,6 +486,16 @@ pub fn run_direct_csharp(
     }
     let release = lock.release().map_err(|error| error.to_string());
     result.and_then(|result| release.map(|()| result))
+}
+
+/// The points of each file, which say whether a build of it is the run's.
+fn points_of(manifest: &CoverageManifest) -> BTreeMap<String, BTreeSet<String>> {
+    let mut points = BTreeMap::<_, BTreeSet<_>>::new();
+    for point in &manifest.points {
+        let ids = points.entry(point.file.clone()).or_default();
+        ids.insert(point.id.clone());
+    }
+    points
 }
 
 /// Why a project has no source that Supercov measures.

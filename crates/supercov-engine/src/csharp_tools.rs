@@ -23,6 +23,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -57,7 +58,7 @@ macro_rules! sources {
 }
 
 /// Supercov's part of a C# build, as it lies on the user's machine.
-const SOURCES: [(&str, &str); 19] = sources![
+const SOURCES: [(&str, &str); 20] = sources![
     "supercov.targets",
     "runtime/Supercov.cs",
     "runtime/Netstandard.cs",
@@ -73,6 +74,7 @@ const SOURCES: [(&str, &str); 19] = sources![
     "compiler/Generators.cs",
     "compiler/Hooks.cs",
     "compiler/Library.cs",
+    "compiler/Mutants.cs",
     "compiler/Program.cs",
     "compiler/Renderer.cs",
     "compiler/Sample.cs",
@@ -151,6 +153,14 @@ pub(crate) fn home(root: &Path) -> Result<PathBuf, String> {
         })
     })?;
     Ok(home)
+}
+
+/// A directory for what the compiler part keeps while it works outside a run.
+pub(crate) fn own_directory(root: &Path) -> Result<PathBuf, String> {
+    let directory = home(root)?.join(format!("work-{}", unique()));
+    // fault-site: csharp-tools.own-directory
+    fs::create_dir_all(&directory).map_err(|error| failed(&directory, error))?;
+    Ok(directory)
 }
 
 // ---- the SDK
@@ -613,7 +623,12 @@ impl Shared {
         let answer = attempt(Self::common).or_else(|_| attempt(Self::start));
         let why = match answer {
             Ok((NOT_MEASURED, why)) | Err(why) => why,
-            Ok(answer) => return answer,
+            Ok(answer) => {
+                if answer.0 == 0 {
+                    Asked::keep(targets, host, request);
+                }
+                return answer;
+            }
         };
         let project = request.get(1).cloned().unwrap_or_default();
         let why = format!("it is not measured, and was compiled as it is: {why}");
@@ -648,6 +663,56 @@ impl Shared {
     fn serve_whole(&self, connection: &TcpStream) {
         let _ = self.serve(connection);
         let _ = connection.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+/// What a build asked of the compiler for one project, kept beside its map:
+/// asked again, the compiler has the project as that build did, with no build.
+#[derive(Debug, Serialize, Deserialize)]
+struct Asked {
+    targets: String,
+    host: String,
+    request: Vec<String>,
+}
+
+impl Asked {
+    /// Where that of the project with this map is.
+    fn beside(map: &Path) -> PathBuf {
+        map.with_extension("asked.json")
+    }
+
+    /// Keeps it. Best effort: without it the project's mutants cannot be
+    /// listed until it is compiled again.
+    fn keep(targets: &str, host: &str, request: &[String]) {
+        let [directory, _, _, _, _, map, arguments @ ..] = request else {
+            return;
+        };
+        let directory = Path::new(directory);
+        let map = directory.join(map);
+        // MSBuild has most of it in a file that it deletes afterwards.
+        let kept = arguments.iter().enumerate().map(|(index, argument)| {
+            let Some(list) = argument.strip_prefix('@') else {
+                return Ok(argument.clone());
+            };
+            let own = map.with_extension(format!("{index}.rsp"));
+            fs::copy(directory.join(list.trim_matches('"')), &own)
+                .map(|_| format!("@{}", own.display()))
+        });
+        let kept = kept.collect::<io::Result<Vec<_>>>();
+        let _ = kept.and_then(|kept| {
+            let asked = Self {
+                targets: targets.to_owned(),
+                host: host.to_owned(),
+                request: [&request[..6], &kept].concat(),
+            };
+            let asked = serde_json::to_vec(&asked).expect("plain data serializes");
+            fs::write(Self::beside(&map), asked)
+        });
+    }
+
+    fn of(map: &Path) -> Option<Self> {
+        let bytes = fs::read(Self::beside(map)).ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 }
 
@@ -704,6 +769,21 @@ impl Service {
     /// How a build reaches it.
     pub(crate) fn name(&self) -> String {
         format!("{}:{}", self.address.port(), self.shared.token)
+    }
+
+    /// Has the compiler do `work` with the project of `map`, as its last
+    /// build asked it to compile it.
+    pub(crate) fn again(&self, map: &Path, work: &[String]) -> Result<(), String> {
+        let asked = Asked::of(map).ok_or("what its build asked of the compiler is not kept")?;
+        let request = [work, &asked.request].concat();
+        let compiler = self
+            .shared
+            .common(&self.shared.roslyn(&asked.targets, &asked.host)?)?;
+        match compiler.compile(&request) {
+            Some((0, _)) => Ok(()),
+            Some((_, why)) => Err(why),
+            None => Err(compiler.last_words()),
+        }
     }
 
     /// The project files that the SDK's own compiler had to compile, and why.
