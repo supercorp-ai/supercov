@@ -361,6 +361,40 @@ impl Program<'_> {
     }
 }
 
+#[cfg(test)]
+impl<'a> Program<'a> {
+    /// The program of a package at `root` with these test files, in an SDK
+    /// that is not there.
+    pub fn of_test(root: &'a Path, flutter: bool, files: Vec<String>) -> Self {
+        Self {
+            sdk: Sdk {
+                dart: root.join("sdk"),
+                flutter: flutter.then(|| root.join("flutter")),
+            },
+            flutter,
+            directory: root.to_path_buf(),
+            root,
+            files,
+            main: root.join("main.dill"),
+            own: BTreeMap::new(),
+            packages: root.join("package_config.json"),
+            environment: Vec::new(),
+            work: root.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Results {
+    /// Those in the file `results` at `root`.
+    pub fn of_test(root: &Path) -> Self {
+        Self {
+            file: Mutex::new(std::fs::File::create(root.join("results")).unwrap()),
+            stop: root.join("stop"),
+        }
+    }
+}
+
 /// What is around every package of the pass.
 struct Pass<'a> {
     root: PathBuf,

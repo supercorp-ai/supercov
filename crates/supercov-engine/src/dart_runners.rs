@@ -67,6 +67,15 @@ impl Outcome {
     }
 }
 
+/// What runs jobs and says how each came out.
+pub(crate) trait Jobs: Send + Sync {
+    fn run(&self, data: Value) -> Result<Outcome, Ended>;
+    /// From now on only a few more jobs run at once than there are cores.
+    fn calm(&self);
+    /// How many processes were started.
+    fn started(&self) -> usize;
+}
+
 /// How many processes there are, and what each may do at once.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Size {
@@ -280,21 +289,6 @@ impl Runners {
         })
     }
 
-    /// From now on only a few more jobs run at once than there are cores.
-    pub fn calm(&self) {
-        self.shared.state().calm = true;
-    }
-
-    /// How many processes were started.
-    pub fn started(&self) -> usize {
-        self.shared.state().started
-    }
-
-    /// Runs a job, and waits for how it came out.
-    pub fn run(&self, data: Value) -> Answer {
-        self.ask(data).recv().unwrap_or(Err(Ended::Stopped))
-    }
-
     fn ask(&self, mut data: Value) -> Receiver<Answer> {
         let (answer, answered) = channel();
         let mut state = self.shared.state();
@@ -317,6 +311,20 @@ impl Runners {
         state.waiting.push_back(job);
         self.shared.next(&mut state);
         answered
+    }
+}
+
+impl Jobs for Runners {
+    fn run(&self, data: Value) -> Answer {
+        self.ask(data).recv().unwrap_or(Err(Ended::Stopped))
+    }
+
+    fn calm(&self) {
+        self.shared.state().calm = true;
+    }
+
+    fn started(&self) -> usize {
+        self.shared.state().started
     }
 }
 

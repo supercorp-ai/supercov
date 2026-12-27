@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::dart_project::{resolve, text_of};
-use crate::dart_runners::{Ended, Outcome, Row, Runners, Size};
+use crate::dart_runners::{Ended, Jobs, Outcome, Row, Runners, Size};
 use crate::dart_strong::{PlanMutant, PlanTest, Program, Results, verdict};
 use crate::fault_fs as fs;
 use crate::strong_plan::Verdict;
@@ -229,12 +229,19 @@ fn once<K: std::hash::Hash + Eq>(
     answer.get_or_init(ask).clone()
 }
 
-type Selected = (usize, Option<Vec<i64>>);
+type Selected = (usize, Vec<i64>);
+
+/// Starts processes of a program, with a mutant that is also on in what the
+/// code under test starts. The file is the one they say of isolates in, if not
+/// the pass's own.
+type Start<'a> =
+    dyn Fn((&Path, usize), Size, Option<&Path>) -> Result<Box<dyn Jobs>, String> + Sync + 'a;
 
 struct Judge<'a> {
     trial: &'a Trial<'a>,
     files: Vec<TestFile>,
-    runners: Runners,
+    start: &'a Start<'a>,
+    runners: Box<dyn Jobs>,
     /// Programs that run by themselves, up to half as many as there are cores.
     apart: Gate,
     valid: Once<Selected>,
@@ -283,7 +290,7 @@ fn collects(root: &Path, path: &str, source: &str, seen: &mut BTreeSet<String>) 
 }
 
 impl<'a> Judge<'a> {
-    fn new(trial: &'a Trial<'a>) -> Result<Self, String> {
+    fn new(trial: &'a Trial<'a>, start: &'a Start<'a>) -> Result<Self, String> {
         let program = trial.program;
         let settings = text_of(&program.directory.join("dart_test.yaml"));
         let words = ["timeout", "include"];
@@ -332,7 +339,8 @@ impl<'a> Judge<'a> {
         Ok(Self {
             trial,
             files: files.collect(),
-            runners: start(program, (&program.main, 0), size, &trial.results.stop, None)?,
+            start,
+            runners: start((&program.main, 0), size, None)?,
             apart: Gate::new((cores / 2).max(1)),
             valid: Mutex::default(),
             steady: Mutex::default(),
@@ -345,7 +353,7 @@ impl<'a> Judge<'a> {
         change(&mut self.counts.lock().expect("the counts"));
     }
 
-    fn run(&self, runners: &Runners, data: Value) -> Result<Outcome, Ended> {
+    fn run(&self, runners: &dyn Jobs, data: Value) -> Result<Outcome, Ended> {
         self.count(|counts| counts.jobs += 1);
         runners.run(data)
     }
@@ -353,6 +361,11 @@ impl<'a> Judge<'a> {
     /// The first run of a file, once it is there.
     fn first(&self, file: usize) -> Result<&First, Ended> {
         self.files[file].first.wait().as_ref().map_err(Clone::clone)
+    }
+
+    /// The first run of a file whose tests a mutant has run.
+    fn known(&self, file: usize) -> &First {
+        self.first(file).expect("it was read before")
     }
 
     /// A job of `mutant`, 0 for none, for tests of `file`.
@@ -413,12 +426,12 @@ impl<'a> Judge<'a> {
         };
         let complete =
             |outcome: &Outcome| known(outcome) == names.len() || passed(outcome) >= names.len();
-        let mut outcome = self.run(&self.runners, data.clone())?;
+        let mut outcome = self.run(&*self.runners, data.clone())?;
         // All files start at once, which can make a test fail that measures
         // time. The better of two runs counts, and what such a test catches is
         // in doubt.
         if !complete(&outcome) || !outcome.passed() {
-            let second = self.run(&self.runners, data)?;
+            let second = self.run(&*self.runners, data)?;
             if passed(&second) > passed(&outcome) {
                 let failed = outcome.ran.iter().filter(|row| !row.2 && row.0 >= 0);
                 let failed = failed.map(|row| (file, row.0));
@@ -436,7 +449,8 @@ impl<'a> Judge<'a> {
         };
         let mut weak = BTreeSet::new();
         let mut named = BTreeMap::<&str, Vec<i64>>::new();
-        for (number, name, passed, micros, waits, collected) in &outcome.ran {
+        let rows = outcome.ran.iter();
+        rows.for_each(|(number, name, passed, micros, waits, collected)| {
             if *waits {
                 first.waits.insert(*number);
             }
@@ -451,7 +465,7 @@ impl<'a> Judge<'a> {
                 first.micros.insert(*number, *micros);
                 named.entry(name).or_default().push(*number);
             }
-        }
+        });
         *of.weak.lock().expect("the weak") = weak;
         // Names that are made anew each time are matched by their order.
         let known = known(&outcome);
@@ -478,16 +492,16 @@ impl<'a> Judge<'a> {
 
     /// Whether tests pass without a mutant.
     fn passes(&self, file: usize, numbers: Option<&Vec<i64>>) -> Result<bool, Ended> {
-        let first = self.first(file)?;
+        let first = self.known(file);
         let numbers = match numbers {
             // All of them have just passed together.
             None if first.all => return Ok(true),
             None => &first.numbers,
             Some(numbers) => numbers,
         };
-        once(&self.valid, (file, Some(numbers.clone())), || {
-            let outcome = self.run(&self.runners, self.job(file, first, 0, numbers))?;
-            Ok(outcome.passed())
+        once(&self.valid, (file, numbers.clone()), || {
+            let outcome = self.run(&*self.runners, self.job(file, first, 0, numbers));
+            outcome.map(|outcome| outcome.passed())
         })
     }
 
@@ -502,26 +516,25 @@ impl<'a> Judge<'a> {
 
     /// Starts a process for one mutant: with its own program, or with it also
     /// on in what the code under test starts.
-    fn alone(&self, case: &Case) -> Result<Runners, Ended> {
+    fn alone(&self, case: &Case) -> Result<Box<dyn Jobs>, Ended> {
         let program = self.trial.program;
         let (dill, mutant) = match self.own(case) {
             Some(own) => (own, 0),
             None => (program.main.as_path(), case.number),
         };
         self.count(|counts| counts.processes += 1);
-        let stop = &self.trial.results.stop;
-        start(program, (dill, mutant), Size::ONE, stop, None).map_err(Ended::Broken)
+        (self.start)((dill, mutant), Size::ONE, None).map_err(Ended::Broken)
     }
 
     /// Runs tests with a mutant, and says whether they catch it.
     fn kills(
         &self,
-        runners: &Runners,
+        runners: &dyn Jobs,
         file: usize,
         numbers: Option<Vec<i64>>,
         case: (usize, &mut Tally),
     ) -> Result<Option<Catch>, Ended> {
-        let first = self.first(file)?;
+        let first = self.known(file);
         let (mutant, tally) = case;
         let asked = numbers.as_ref().unwrap_or(&first.numbers);
         let outcome = self.run(runners, self.job(file, first, mutant, asked))?;
@@ -598,17 +611,16 @@ impl<'a> Judge<'a> {
     /// switch: each by itself, in a process where nothing else runs.
     fn starting(&self, file: usize) -> Result<&BTreeSet<i64>, Ended> {
         let find = || {
-            let first = self.first(file)?;
+            let first = self.known(file);
             let program = self.trial.program;
             let note = program.work.join(format!("isolates-{file}"));
             let inside = self.apart.enter();
-            let stop = &self.trial.results.stop;
-            let runners = start(program, (&program.main, 0), Size::ONE, stop, Some(&note))
-                .map_err(Ended::Broken)?;
+            let runners =
+                (self.start)((&program.main, 0), Size::ONE, Some(&note)).map_err(Ended::Broken)?;
             let mut starting = BTreeSet::new();
             let mut before = None;
             for number in &first.numbers {
-                self.run(&runners, self.job(file, first, 0, &[*number]))?;
+                self.run(&*runners, self.job(file, first, 0, &[*number]))?;
                 if note.exists() {
                     // What the one before left running may say so only now.
                     starting.extend(before.into_iter().chain([*number]));
@@ -630,31 +642,31 @@ impl<'a> Judge<'a> {
     fn decide_beyond(&self, case: &Case, tally: &mut Tally) -> Result<Option<Catch>, Ended> {
         let mut left = Vec::new();
         for (file, tests) in &case.files {
-            let first = self.first(*file)?;
+            let first = self.known(*file);
             let starting = self.starting(*file)?;
             let chosen = self.select(first, tests.as_ref());
             let mut chosen = chosen.unwrap_or_else(|| first.numbers.clone());
             chosen.retain(|number| starting.contains(number));
             let numbers = case.usable(*file, first, Some(chosen), &BTreeSet::new());
-            if numbers.as_ref().is_some_and(|numbers| !numbers.is_empty()) {
-                left.push((*file, numbers));
-            }
+            left.extend(
+                numbers
+                    .filter(|numbers| !numbers.is_empty())
+                    .map(|numbers| (*file, numbers)),
+            );
         }
         if left.is_empty() {
             return Ok(None);
         }
         let inside = self.apart.enter();
         let runners = self.alone(case)?;
-        let mut caught = None;
-        for (file, numbers) in left {
-            caught = self.kills(&runners, file, numbers, (case.number, tally))?;
-            if caught.is_some() {
-                break;
-            }
-        }
+        let mut left = left.into_iter();
+        let caught = left.find_map(|(file, numbers)| {
+            let caught = self.kills(&*runners, file, Some(numbers), (case.number, tally));
+            caught.transpose()
+        });
         drop(runners);
         drop(inside);
-        Ok(caught)
+        caught.transpose()
     }
 
     fn decide_in(
@@ -666,7 +678,7 @@ impl<'a> Judge<'a> {
         let inside = alone.then(|| self.apart.enter());
         let started = alone.then(|| self.alone(case)).transpose()?;
         let runners = started.as_ref().unwrap_or(&self.runners);
-        let caught = self.tries(case, runners, tally);
+        let caught = self.tries(case, &**runners, tally);
         drop(started);
         drop(inside);
         caught
@@ -675,7 +687,7 @@ impl<'a> Judge<'a> {
     fn tries(
         &self,
         case: &mut Case,
-        runners: &Runners,
+        runners: &dyn Jobs,
         tally: &mut Tally,
     ) -> Result<Option<Catch>, Ended> {
         let number = case.number;
@@ -718,7 +730,7 @@ impl<'a> Judge<'a> {
             }
         }
         for file in parts {
-            let numbers = case.usable(file, self.first(file)?, None, &nothing);
+            let numbers = case.usable(file, self.known(file), None, &nothing);
             if let Some(caught) = self.kills(runners, file, numbers, (number, tally))? {
                 return Ok(Some(caught));
             }
@@ -751,24 +763,19 @@ impl<'a> Judge<'a> {
         &self,
         case: Option<&Case>,
         data: &Value,
-        times: usize,
+        mut times: usize,
         passing: bool,
     ) -> Result<Option<Outcome>, Ended> {
-        let mut last = None;
-        for _ in 0..times {
+        loop {
             // Not all in the same one: a test that expects the garbage
             // collector to have run can fail there from the third time on.
             let inside = self.apart.enter();
-            let program = self.trial.program;
+            let main = &self.trial.program.main;
             let runners = match case {
-                Some(case) => self.alone(case)?,
-                None => {
-                    let stop = &self.trial.results.stop;
-                    start(program, (&program.main, 0), Size::ONE, stop, None)
-                        .map_err(Ended::Broken)?
-                }
-            };
-            let outcome = self.run(&runners, data.clone())?;
+                Some(case) => self.alone(case),
+                None => (self.start)((main, 0), Size::ONE, None).map_err(Ended::Broken),
+            }?;
+            let outcome = self.run(&*runners, data.clone())?;
             drop(runners);
             drop(inside);
             if outcome.passed() != passing {
@@ -776,12 +783,11 @@ impl<'a> Judge<'a> {
             }
             // An endless loop is not a matter of luck.
             let sure = !passing && outcome.outcome != "failed";
-            last = Some(outcome);
-            if sure {
-                break;
+            times -= 1;
+            if sure || times == 0 {
+                return Ok(Some(outcome));
             }
         }
-        Ok(last)
     }
 
     /// What catches a mutant a second time, if anything: first only the test
@@ -795,7 +801,7 @@ impl<'a> Judge<'a> {
         (alone, list): (bool, bool),
     ) -> Result<Option<Outcome>, Ended> {
         let file = caught.file;
-        let first = self.first(file)?;
+        let first = self.known(file);
         // What comes after the test that failed does not matter.
         let before = match caught.own {
             Some(own) if strict => {
@@ -826,16 +832,17 @@ impl<'a> Judge<'a> {
             } else if self.own(case).is_some() {
                 self.always(Some(case), &data, 1, false)?
             } else {
-                Some(self.run(&self.runners, data)?).filter(|outcome| !outcome.passed())
+                Some(self.run(&*self.runners, data)?).filter(|outcome| !outcome.passed())
             };
             let Some(outcome) = outcome else {
                 continue;
             };
             case.tests += outcome.ran.len() as u64;
             let fine = if strict && outcome.outcome == "failed" {
-                once(&self.steady, (file, Some(asked.clone())), || {
+                once(&self.steady, (file, asked.clone()), || {
                     let data = self.job(file, first, 0, asked);
-                    Ok(self.always(None, &data, TIMES, true)?.is_some())
+                    let steady = self.always(None, &data, TIMES, true);
+                    steady.map(|steady| steady.is_some())
                 })?
             } else {
                 self.passes(file, numbers.as_ref())?
@@ -860,10 +867,7 @@ impl<'a> Judge<'a> {
 
     /// Tries a catch again, and the mutant's other tests where it does not
     /// hold.
-    fn again(&self, case: &mut Case, strict: bool) -> Result<(), Ended> {
-        let Some(mut caught) = case.caught.clone() else {
-            return Ok(());
-        };
+    fn again(&self, case: &mut Case, mut caught: Catch, strict: bool) -> Result<(), Ended> {
         if let Some(outcome) = self.repeated(case, &caught, strict, (true, true))? {
             // No answer until the time limit has to happen in a new process
             // too.
@@ -899,7 +903,7 @@ impl<'a> Judge<'a> {
                 .own
                 .filter(|own| !self.weak(caught.file).contains(own));
             let Some(own) = own else {
-                self.again(case, true)?;
+                self.again(case, caught, true)?;
                 continue;
             };
             if shaky {
@@ -916,7 +920,7 @@ impl<'a> Judge<'a> {
                 case.caught = None;
                 self.decide(case)?;
             } else if caught.doubtful {
-                self.again(case, false)?;
+                self.again(case, caught, false)?;
             } else {
                 case.caught = Some(Catch {
                     confirmed: true,
@@ -962,12 +966,10 @@ impl<'a> Judge<'a> {
         let path = &self.files[caught.file].path;
         let outcome = &caught.outcome;
         let killed = outcome.outcome == "failed" || outcome.outcome == "crash";
-        let first = self.first(caught.file).ok();
-        let test = first.zip(caught.own);
-        let test = test.and_then(|(first, own)| first.planned.get(&own));
+        let planned = &self.known(caught.file).planned;
+        let test = caught.own.and_then(|own| planned.get(&own));
         let said = match outcome.outcome.as_str() {
-            "failed" => outcome.message.clone().unwrap_or_default(),
-            "crash" => outcome.message.clone().unwrap_or_default(),
+            "failed" | "crash" => outcome.message.clone().unwrap_or_default(),
             "loop" => "it goes on without an end".into(),
             "stuck" => "its tests wait for what no longer happens".into(),
             _ => "its tests took far longer than without it".into(),
@@ -1096,7 +1098,8 @@ impl<'a> Judge<'a> {
         self.control(&cases, many);
         let doubtful = |case: &Case| case.caught.as_ref().is_some_and(|caught| caught.doubtful);
         all(&|case| doubtful(case) && !self.shaky(case), &|case| {
-            self.again(case, false)
+            let caught = case.caught.clone().expect("it is in doubt");
+            self.again(case, caught, false)
         });
         let unsettled = |case: &Case| {
             let confirmed = case.caught.as_ref().is_none_or(|caught| caught.confirmed);
@@ -1132,8 +1135,7 @@ impl<'a> Judge<'a> {
     }
 
     fn name(&self, file: usize, number: i64) -> String {
-        let first = self.first(file).ok();
-        let test = first.and_then(|first| first.planned.get(&number));
+        let test = self.known(file).planned.get(&number);
         let name = test.map_or("?", |test| &self.trial.tests[*test].name);
         format!("{}: {name}", self.files[file].path)
     }
@@ -1142,36 +1144,26 @@ impl<'a> Judge<'a> {
     /// fail once a process has been used for a while. Slow tests only when they
     /// are in doubt anyway.
     fn control(&self, cases: &[Mutex<Case>], many: usize) {
-        let mut killers = BTreeMap::<usize, BTreeSet<i64>>::new();
-        for case in cases {
+        let killers = cases.iter().filter_map(|case| {
             let case = case.lock().expect("a case");
-            if self.shaky(&case) {
-                continue;
-            }
-            let Some((caught, own)) = case
-                .caught
-                .as_ref()
-                .and_then(|caught| Some((caught, caught.own?)))
-            else {
-                continue;
-            };
-            let first = self.first(caught.file).ok();
-            let usual = first.and_then(|first| first.micros.get(&own));
-            if caught.doubtful || usual.is_none_or(|usual| *usual < QUICK) {
-                killers.entry(caught.file).or_default().insert(own);
-            }
-        }
-        each(many, killers.into_iter().collect(), |(file, numbers)| {
-            let Ok(first) = self.first(file) else {
-                return;
-            };
+            let caught = case.caught.as_ref()?;
+            let own = caught.own.filter(|_| !self.shaky(&case))?;
+            let usual = self.known(caught.file).micros.get(&own);
+            let asked = caught.doubtful || usual.is_none_or(|usual| *usual < QUICK);
+            asked.then_some((caught.file, own))
+        });
+        let mut files = BTreeMap::<usize, BTreeSet<i64>>::new();
+        killers.for_each(|(file, own)| {
+            files.entry(file).or_default().insert(own);
+        });
+        each(many, files.into_iter().collect(), |(file, numbers)| {
             let numbers = numbers.into_iter().collect::<Vec<_>>();
-            let data = self.job(file, first, 0, &numbers);
-            let Ok(outcome) = self.run(&self.runners, data) else {
-                return;
-            };
+            let data = self.job(file, self.known(file), 0, &numbers);
+            // Without an answer there is nothing to hold against a test.
+            let rows = self.run(&*self.runners, data);
+            let rows = rows.map_or_else(|_| Vec::new(), |outcome| outcome.ran);
             let failed = |row: &&Row| !row.2 && numbers.contains(&row.0);
-            let failed = outcome.ran.iter().filter(failed).map(|row| (file, row.0));
+            let failed = rows.iter().filter(failed).map(|row| (file, row.0));
             self.unreliable.lock().expect("those").extend(failed);
         });
     }
@@ -1222,10 +1214,18 @@ fn start(
 /// Judges the mutants of a program: a verdict for each, by its number, but for
 /// those a stop left undecided.
 pub(crate) fn judge(trial: &Trial) -> (BTreeMap<usize, Verdict>, Counts) {
+    let stop = &trial.results.stop;
+    judge_with(trial, &|program, size, note| {
+        let runners = start(trial.program, program, size, stop, note)?;
+        Ok(Box::new(runners))
+    })
+}
+
+fn judge_with(trial: &Trial, start: &Start) -> (BTreeMap<usize, Verdict>, Counts) {
     if trial.mutants.is_empty() {
         return Default::default();
     }
-    match Judge::new(trial) {
+    match Judge::new(trial, start) {
         Ok(judge) => {
             let verdicts = judge.judge();
             let counts = judge.counts.into_inner().expect("the counts");
@@ -1243,6 +1243,7 @@ pub(crate) fn judge(trial: &Trial) -> (BTreeMap<usize, Verdict>, Counts) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dart_strong::PlanCandidate;
 
     #[test]
     fn the_time_limit_is_that_of_the_tests_asked_for() {
@@ -1256,5 +1257,915 @@ mod tests {
         // Tests timed apart can add up to more than their file.
         let first = First { whole: 1, ..first };
         assert_eq!(first.usual(&[0]), 0);
+    }
+
+    /// What a job asks for: tests, with a mutant or 0 for none.
+    struct Ask<'a> {
+        mutant: usize,
+        tests: &'a [i64],
+        /// Whether it is a file's first run, which names its tests.
+        first: bool,
+        /// Whether it runs in a process of its own.
+        alone: bool,
+        /// How often the same was asked before.
+        time: usize,
+        note: Option<&'a Path>,
+    }
+
+    impl Ask<'_> {
+        /// Whether it is for `mutant` and just these tests.
+        fn is(&self, mutant: usize, tests: &[i64]) -> bool {
+            !self.first && self.mutant == mutant && self.tests == tests
+        }
+    }
+
+    type Script = Box<dyn Fn(&Ask) -> Option<Result<Outcome, Ended>> + Send + Sync>;
+
+    /// A package of tests, and what its processes answer.
+    struct World {
+        /// Each file with its source and its tests.
+        files: Vec<(&'static str, &'static str, Vec<&'static str>)>,
+        /// Other files of the project.
+        others: Vec<(&'static str, &'static str)>,
+        /// Each with the tests that reach it, counted over all files, and the
+        /// files it has whole.
+        mutants: Vec<(usize, Vec<usize>, Vec<&'static str>)>,
+        command: Vec<&'static str>,
+        /// The mutants with a program of their own.
+        own: Vec<usize>,
+        /// Whether code with a switch ran in an isolate.
+        isolates: bool,
+        /// What comes of starting processes: the shared ones first.
+        starts: fn(usize) -> Result<(), String>,
+        /// What is answered, or else that everything passed.
+        script: Script,
+        /// Whether the pass has been told to stop.
+        stopped: bool,
+    }
+
+    fn world(
+        script: impl Fn(&Ask) -> Option<Result<Outcome, Ended>> + Send + Sync + 'static,
+    ) -> World {
+        World {
+            files: vec![("test/a_test.dart", "", vec!["x", "y", "z"])],
+            others: Vec::new(),
+            mutants: vec![(1, vec![0], Vec::new())],
+            command: vec!["dart", "test"],
+            own: Vec::new(),
+            isolates: false,
+            starts: |_| Ok(()),
+            script: Box::new(script),
+            stopped: false,
+        }
+    }
+
+    struct Judged {
+        /// The mutants' verdicts: `1 killed by a/x: why`.
+        verdicts: Vec<String>,
+        /// What was recorded before all was known.
+        early: Vec<String>,
+        /// What was asked for, each as `file/mutant/tests`, with a `!` in a
+        /// process of its own.
+        asked: Vec<String>,
+        jobs: Vec<Value>,
+        counts: Counts,
+    }
+
+    struct Fake {
+        world: Arc<World>,
+        asked: Arc<Mutex<Vec<(String, Value)>>>,
+        alone: bool,
+        note: Option<std::path::PathBuf>,
+    }
+
+    impl Jobs for Fake {
+        fn run(&self, data: Value) -> Result<Outcome, Ended> {
+            let number = |name: &str| data[name].as_u64().unwrap() as usize;
+            let (file, mutant) = (number("file"), number("mutant"));
+            let first = data.get("names").is_some();
+            let names = &self.world.files[file].2;
+            let tests = match data.get("tests") {
+                Some(tests) => serde_json::from_value(tests.clone()).unwrap(),
+                None => (0..names.len() as i64).collect::<Vec<_>>(),
+            };
+            let listed = tests.iter().map(i64::to_string).collect::<Vec<_>>();
+            let listed = if first {
+                "first".into()
+            } else {
+                listed.join(" ")
+            };
+            let mark = if self.alone { "!" } else { "" };
+            let said = format!("{file}/{mutant}/{listed}{mark}");
+            let time = {
+                let mut asked = self.asked.lock().unwrap();
+                let time = asked.iter().filter(|(before, _)| *before == said).count();
+                asked.push((said, data));
+                time
+            };
+            let ask = Ask {
+                mutant,
+                tests: &tests,
+                first,
+                alone: self.alone,
+                time,
+                note: self.note.as_deref(),
+            };
+            let answer = (self.world.script)(&ask);
+            let mut outcome = answer.unwrap_or_else(|| Ok(passed(&tests)))?;
+            let unnamed = outcome.ran.iter_mut().filter(|row| row.1.is_empty());
+            for row in unnamed.filter(|row| row.0 >= 0) {
+                row.1 = names.get(row.0 as usize).copied().unwrap_or("?").into();
+            }
+            Ok(outcome)
+        }
+
+        fn calm(&self) {}
+
+        fn started(&self) -> usize {
+            1
+        }
+    }
+
+    fn row(number: i64, passed: bool) -> Row {
+        (number, String::new(), passed, 1_000, false, false)
+    }
+
+    /// One whose name is made anew each time.
+    fn named(number: i64, name: String, passed: bool) -> Row {
+        (number, name, passed, 1_000, false, false)
+    }
+
+    /// One that waits for real time, or does not.
+    fn waiting(number: i64, waits: bool, passed: bool) -> Row {
+        (number, String::new(), passed, 1_000, waits, false)
+    }
+
+    /// One that sees what the garbage collector did.
+    fn weak(number: i64, passed: bool) -> Row {
+        (number, String::new(), passed, 1_000, false, true)
+    }
+
+    /// One that failed much later than it passes.
+    fn slow(number: i64) -> Row {
+        (number, String::new(), false, 900_000, false, false)
+    }
+
+    fn outcome(said: &str, ran: Vec<Row>) -> Outcome {
+        Outcome {
+            outcome: said.into(),
+            micros: 1_000 * ran.len() as u64,
+            ran,
+            ..Outcome::default()
+        }
+    }
+
+    fn passed(tests: &[i64]) -> Outcome {
+        outcome(
+            "passed",
+            tests.iter().map(|test| row(*test, true)).collect(),
+        )
+    }
+
+    /// The test `number` failed.
+    fn failed(number: i64) -> Outcome {
+        failed_as(row(number, false))
+    }
+
+    fn failed_as(row: Row) -> Outcome {
+        Outcome {
+            message: Some("no".into()),
+            ..outcome("failed", vec![row])
+        }
+    }
+
+    /// A first run in which the tests came out as in `rows`.
+    fn began(rows: Vec<Row>) -> Option<Result<Outcome, Ended>> {
+        let all = rows.iter().all(|row| row.2);
+        Some(Ok(outcome(if all { "passed" } else { "failed" }, rows)))
+    }
+
+    fn judged(world: World) -> Judged {
+        let root = crate::test_directory::TestDirectory::adopt(tempfile::tempdir().unwrap().keep());
+        let sources = world.files.iter().map(|(file, text, _)| (*file, *text));
+        for (file, text) in sources.chain(world.others.iter().copied()) {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let files = world.files.iter().map(|(file, ..)| (*file).to_owned());
+        let mut program = Program::of_test(&root, false, files.collect());
+        let own = world
+            .own
+            .iter()
+            .map(|number| (*number, root.join("own.dill")));
+        program.own.extend(own);
+        if world.isolates {
+            std::fs::write(program.isolates(), "").unwrap();
+        }
+        let tests = world.files.iter().flat_map(|(file, _, names)| {
+            names.iter().map(|name| PlanTest {
+                id: format!("{}/{name}", &file[5..6]),
+                file: Some((*file).to_owned()),
+                name: (*name).to_owned(),
+                runnable: true,
+                duration_ms: Some(1),
+            })
+        });
+        let mut tests = tests.collect::<Vec<_>>();
+        // One that no file is known of.
+        tests.push(PlanTest {
+            id: "?".into(),
+            file: None,
+            name: "x".into(),
+            runnable: true,
+            duration_ms: None,
+        });
+        let mutants = world
+            .mutants
+            .iter()
+            .map(|(number, tests, whole)| PlanMutant {
+                id: format!("m{number}"),
+                file: "lib/a.dart".into(),
+                index: 0,
+                decided: None,
+                candidates: tests
+                    .iter()
+                    .map(|test| PlanCandidate { test: *test })
+                    .collect(),
+                whole_files: whole.iter().map(|file| (*file).to_owned()).collect(),
+            });
+        let mutants = mutants.collect::<Vec<_>>();
+        let numbers = world.mutants.iter().map(|(number, ..)| *number);
+        let numbered = numbers.zip(&mutants).collect::<Vec<_>>();
+        let command = world.command.iter().map(|word| (*word).to_owned());
+        let command = command.collect::<Vec<_>>();
+        let results = Results::of_test(&root);
+        if world.stopped {
+            std::fs::write(&results.stop, "").unwrap();
+        }
+        let trial = Trial {
+            program: &program,
+            tests: &tests,
+            mutants: &numbered,
+            command: &command,
+            results: &results,
+        };
+        let world = Arc::new(world);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let started = Mutex::new(0);
+        let (verdicts, counts) = judge_with(&trial, &|_, size, note| {
+            let mut started = started.lock().unwrap();
+            *started += 1;
+            (world.starts)(*started)?;
+            Ok(Box::new(Fake {
+                world: Arc::clone(&world),
+                asked: Arc::clone(&asked),
+                alone: size.most == 1,
+                note: note.map(Path::to_path_buf),
+            }))
+        });
+        let verdicts = verdicts.iter().map(|(number, verdict)| {
+            let by = verdict.killed_by.as_ref();
+            let by = by.map_or(String::new(), |by| format!(" by {by}"));
+            let why = verdict.reason.as_ref();
+            let why = why.map_or(String::new(), |why| format!(": {why}"));
+            format!("{number} {}{by}{why}", verdict.status)
+        });
+        let early = std::fs::read_to_string(root.join("results")).unwrap();
+        let early = early.lines().map(|line| {
+            let line = serde_json::from_str::<Value>(line).unwrap();
+            line["id"].as_str().unwrap().to_owned()
+        });
+        let asked = std::mem::take(&mut *asked.lock().unwrap());
+        let (asked, jobs) = asked.into_iter().unzip();
+        Judged {
+            verdicts: verdicts.collect(),
+            early: early.collect(),
+            asked,
+            jobs,
+            counts,
+        }
+    }
+
+    /// The tests that reach a mutant run first, and then all of their file.
+    #[test]
+    fn a_mutant_survives_once_every_test_of_its_files_let_it() {
+        let said = judged(world(|_| None));
+        assert_eq!(said.verdicts, ["1 survived"]);
+        assert_eq!(said.early, ["m1"]);
+        assert_eq!(said.asked, ["0/0/first", "0/1/0", "0/1/0 1 2"]);
+        let judged = judged(World {
+            mutants: Vec::new(),
+            ..world(|_| None)
+        });
+        assert!(judged.asked.is_empty());
+    }
+
+    /// The first test to fail is the one that killed it, if it passes
+    /// without the mutant.
+    #[test]
+    fn a_mutant_is_killed_by_the_test_that_fails_with_it() {
+        let said = judged(world(|ask| ask.is(1, &[0]).then(|| Ok(failed(0)))));
+        assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        assert_eq!(said.early, ["m1"]);
+        // Without the mutant, right away and once more at the end.
+        assert_eq!(said.asked, ["0/0/first", "0/1/0", "0/0/0", "0/0/0"]);
+        assert_eq!(said.counts.confirmed, 0);
+    }
+
+    /// The cheapest file first. What names no test of a file here is passed
+    /// over, and a file asked for whole has no tests to choose from.
+    #[test]
+    fn the_files_of_a_mutant_run_the_cheapest_first() {
+        let files = vec![
+            ("test/a_test.dart", "", vec!["x", "y", "z"]),
+            ("test/b_test.dart", "", vec!["x"]),
+            ("test/c_test.dart", "", Vec::new()),
+        ];
+        let said = judged(World {
+            files,
+            mutants: vec![
+                (
+                    1,
+                    vec![1, 0, 3, 4, 99],
+                    vec!["test/b_test.dart", "test/none_test.dart"],
+                ),
+                (2, Vec::new(), vec!["test/c_test.dart", "test/a_test.dart"]),
+            ],
+            ..world(|_| None)
+        });
+        assert_eq!(said.verdicts, ["1 survived", "2 survived"]);
+        let of = |mutant: &str| {
+            let asked = said.asked.iter().filter(|asked| asked.contains(mutant));
+            asked.map(String::as_str).collect::<Vec<_>>()
+        };
+        // Two of three tests of the first, whose time is not most of it.
+        assert_eq!(of("/1/"), ["1/1/0", "0/1/0 1", "0/1/0 1 2"]);
+        assert_eq!(of("/2/"), ["2/2/", "0/2/0 1 2"]);
+    }
+
+    /// How long a test may be silent is known where nobody changed it.
+    #[test]
+    fn the_silence_a_test_may_keep_is_dart_s_own_unless_somebody_set_it() {
+        let limit = |change: fn(&mut World)| {
+            let mut world = world(|_| None);
+            change(&mut world);
+            judged(world).jobs[0]["limit"].as_u64()
+        };
+        assert_eq!(limit(|_| {}), Some(30_000));
+        assert_eq!(limit(|world| world.command.push("--timeout=1s")), None);
+        assert_eq!(limit(|world| world.files[0].1 = "@Timeout(a)"), None);
+        for text in ["timeout: 1s\n", "include: other.yaml\n"] {
+            let mut world = world(|_| None);
+            world.others.push(("dart_test.yaml", text));
+            assert!(judged(world).jobs[0]["limit"].is_null(), "{text}");
+        }
+        let mut world = world(|_| None);
+        world.others.push(("dart_test.yaml", "tags:\n"));
+        assert_eq!(judged(world).jobs[0]["limit"], 30_000);
+    }
+
+    /// All files start at once, so a first run in which something failed is
+    /// done again. The better one counts, and what a test catches that failed
+    /// in the other is in doubt.
+    #[test]
+    fn a_file_that_does_not_pass_at_first_is_tried_again() {
+        let said = judged(world(|ask| {
+            let rows = vec![row(0, false), row(1, true), row(-1, false), row(2, true)];
+            (ask.first && ask.time == 0).then(|| began(rows)).flatten()
+        }));
+        assert_eq!(said.verdicts, ["1 survived"]);
+        assert_eq!(said.counts.unreliable, ["test/a_test.dart: x"]);
+        assert!(said.counts.broken.is_empty());
+
+        let said = judged(world(|ask| {
+            ask.first
+                .then(|| began(vec![row(0, false), row(1, true), row(2, true)]))
+                .flatten()
+        }));
+        let why =
+            "tests that run its code do not pass by themselves here (test/a_test.dart: failed: )";
+        assert_eq!(said.verdicts, [format!("1 error: {why}")]);
+        assert_eq!(said.counts.broken, ["test/a_test.dart: x"]);
+
+        // The second one can be asked for no more.
+        let said = judged(world(|ask| match (ask.first, ask.time) {
+            (true, 0) => began(vec![row(0, false)]),
+            (true, _) => Some(Err(Ended::Broken("gone".into()))),
+            _ => None,
+        }));
+        assert_eq!(said.verdicts, ["1 error: gone"]);
+    }
+
+    /// A mutant whose other files have a test that cannot be used may still
+    /// be killed. One that has a file whole needs all of its tests, and a
+    /// file that does not pass whole is asked for without a mutant too.
+    #[test]
+    fn a_file_with_a_test_that_fails_is_used_without_it() {
+        let script = |kills: bool| {
+            world(move |ask| {
+                if ask.first {
+                    return began(vec![row(0, false), row(1, true), row(2, true)]);
+                }
+                (kills && ask.mutant == 1).then(|| Ok(failed(2)))
+            })
+        };
+        let whole = |world| World {
+            mutants: vec![(1, Vec::new(), vec!["test/a_test.dart"])],
+            ..world
+        };
+        let said = judged(whole(script(false)));
+        assert!(said.verdicts[0].starts_with("1 error: tests that run"));
+        assert!(said.early.contains(&"m1".to_owned()));
+        let said = judged(whole(script(true)));
+        assert_eq!(said.verdicts, ["1 killed by a/z: no"]);
+        assert!(
+            said.asked.contains(&"0/0/1 2".to_owned()),
+            "{:?}",
+            said.asked
+        );
+    }
+
+    /// Names that are made anew in each run are matched by their order.
+    #[test]
+    fn a_test_whose_name_changes_is_known_by_its_place() {
+        let said = judged(world(|ask| {
+            if ask.first {
+                let rows = (0..3).map(|number| named(number, format!("at {number}"), true));
+                return began(rows.collect());
+            }
+            ask.is(1, &[0]).then(|| Ok(failed(0)))
+        }));
+        assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        // Fewer than there should be say nothing of which they are.
+        let said = judged(world(|ask| {
+            let two = || vec![named(0, "one".into(), true), row(1, true)];
+            ask.first.then(|| began(two())).flatten()
+        }));
+        assert!(
+            said.verdicts[0].starts_with("1 error: tests that run"),
+            "{:?}",
+            said.verdicts
+        );
+        // Nor do more than there should be.
+        let said = judged(world(|ask| {
+            let four = || {
+                let rows = (0..4).map(|number| named(number, format!("at {number}"), true));
+                rows.collect()
+            };
+            ask.first.then(|| began(four())).flatten()
+        }));
+        assert!(
+            said.verdicts[0].starts_with("1 error"),
+            "{:?}",
+            said.verdicts
+        );
+    }
+
+    /// A test that waits for real time may have failed for how busy the
+    /// machine was: it is asked again at the end.
+    #[test]
+    fn a_catch_that_may_be_the_machine_s_is_tried_again() {
+        let waits = |passed| waiting(0, true, passed);
+        let first = move || began(vec![waits(true), row(1, true), row(2, true)]);
+        let said = judged(world(move |ask| {
+            if ask.first {
+                return first();
+            }
+            ask.is(1, &[0]).then(|| Ok(failed(0)))
+        }));
+        assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        assert!(said.early.is_empty());
+        assert_eq!((said.counts.confirmed, said.counts.taken_back), (1, 0));
+
+        // The second time it passes. So does the rest, and it survives.
+        let said = judged(world(move |ask| {
+            if ask.first {
+                return first();
+            }
+            (ask.is(1, &[0]) && ask.time == 0).then(|| Ok(failed(0)))
+        }));
+        assert_eq!(said.verdicts, ["1 survived"]);
+        assert_eq!((said.counts.confirmed, said.counts.taken_back), (0, 1));
+        assert_eq!(said.counts.unreliable, ["test/a_test.dart: x"]);
+    }
+
+    /// So is one that took much longer than it does without a mutant.
+    #[test]
+    fn a_catch_that_took_long_is_tried_again() {
+        let said = judged(world(|ask| {
+            let slow = || failed_as(slow(0));
+            (ask.is(1, &[0]) && ask.time == 0).then(|| Ok(slow()))
+        }));
+        assert_eq!(said.verdicts, ["1 survived"]);
+        assert_eq!(said.counts.taken_back, 1);
+    }
+
+    /// What ends without a test that failed: an endless loop is sure, silence
+    /// and lateness are tried again, and lateness in a new process too.
+    #[test]
+    fn how_a_mutant_that_never_ends_ended_is_said() {
+        for (ended, says, confirmed, apart) in [
+            (
+                "loop",
+                "1 timeout: test/a_test.dart: it goes on without an end",
+                0,
+                false,
+            ),
+            (
+                "stuck",
+                "1 timeout: test/a_test.dart: its tests wait for what no longer happens",
+                1,
+                false,
+            ),
+            (
+                "late",
+                "1 timeout: test/a_test.dart: its tests took far longer than without it",
+                2,
+                true,
+            ),
+            ("crash", "1 killed: test/a_test.dart: ", 1, false),
+        ] {
+            let said = judged(world(move |ask| {
+                ask.is(1, &[0]).then(|| Ok(outcome(ended, Vec::new())))
+            }));
+            assert_eq!(said.verdicts, [says], "{ended}");
+            assert_eq!(said.counts.confirmed, confirmed, "{ended}");
+            let new = said.asked.contains(&"0/1/0!".to_owned());
+            assert_eq!(new, apart, "{ended}: {:?}", said.asked);
+        }
+    }
+
+    /// A file that fails without one of its tests failing, as one that does
+    /// not load: in doubt only where a test of it waits for real time.
+    #[test]
+    fn a_file_that_fails_as_a_whole_catches_a_mutant() {
+        for waits in [false, true] {
+            let said = judged(world(move |ask| {
+                if ask.first {
+                    let one = waiting(0, waits, true);
+                    return began(vec![one, row(1, true), row(2, true)]);
+                }
+                ask.is(1, &[0]).then(|| Ok(outcome("failed", Vec::new())))
+            }));
+            assert_eq!(said.verdicts, ["1 killed: test/a_test.dart: "]);
+            assert_eq!(said.counts.confirmed, usize::from(waits));
+        }
+        // What fails as the file is loaded is no test of its own.
+        let said = judged(world(|ask| ask.is(1, &[0]).then(|| Ok(failed(-1)))));
+        assert_eq!(said.verdicts, ["1 killed: test/a_test.dart: no"]);
+    }
+
+    /// A test that failed without a mutant once has to catch it five times in
+    /// new processes, and to pass five times without it.
+    #[test]
+    fn what_a_test_catches_that_fails_for_no_reason_has_to_hold() {
+        // It fails in the control at the end.
+        let control = |ask: &Ask| ask.is(0, &[0]) && !ask.alone && ask.time == 1;
+        let said = judged(world(move |ask| {
+            (ask.is(1, &[0]) || control(ask)).then(|| Ok(failed(0)))
+        }));
+        assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        let apart = |said: &Judged, what: &str| {
+            let asked = said.asked.iter().filter(|asked| *asked == what);
+            asked.count()
+        };
+        assert_eq!((apart(&said, "0/1/0!"), apart(&said, "0/0/0!")), (5, 5));
+        assert_eq!(said.counts.confirmed, 1);
+
+        // It fails without the mutant too: nothing else catches it.
+        let said = judged(world(move |ask| {
+            let fails = ask.is(1, &[0]) || control(ask) || ask.is(0, &[0]) && ask.alone;
+            fails.then(|| Ok(failed(0)))
+        }));
+        assert_eq!(said.verdicts, ["1 survived"]);
+        assert_eq!(said.counts.taken_back, 1);
+
+        // Alone it does not hold, and after the tests before it, it does.
+        let said = judged(World {
+            mutants: vec![(1, vec![1, 0], Vec::new())],
+            ..world(|ask| {
+                let control = ask.is(0, &[1]) && !ask.alone && ask.time == 0;
+                (ask.is(1, &[0, 1]) || control).then(|| Ok(failed(1)))
+            })
+        });
+        assert_eq!(said.verdicts, ["1 killed by a/y: no"]);
+        assert_eq!((said.counts.confirmed, said.counts.taken_back), (1, 0));
+        assert_eq!(said.early.len(), 1);
+    }
+
+    /// Where the first catch does not hold, another test may catch it.
+    #[test]
+    fn another_test_may_catch_what_the_first_one_did_not() {
+        let said = judged(world(|ask| {
+            let slow = |number| failed_as(slow(number));
+            match (ask.mutant, ask.tests, ask.time) {
+                (1, [0], 0) => Some(Ok(slow(0))),
+                // In doubt once more, and then not.
+                (1, [0, 1, 2], 0) => Some(Ok(slow(1))),
+                (1, [0, 1, 2], 2) => Some(Ok(failed(2))),
+                _ => None,
+            }
+        }));
+        assert_eq!(said.verdicts, ["1 killed by a/z: no"]);
+        assert_eq!((said.counts.confirmed, said.counts.taken_back), (0, 2));
+    }
+
+    /// A test that sees what the garbage collector did depends on what ran
+    /// before it. The others decide without it.
+    #[test]
+    fn a_test_that_sees_the_garbage_collector_is_asked_last() {
+        let of = move |catches: Option<i64>| World {
+            mutants: vec![(1, vec![0, 1, 2], Vec::new())],
+            ..world(move |ask| {
+                if ask.first {
+                    return began(vec![weak(0, true), row(1, true), row(2, true)]);
+                }
+                let catches = catches.filter(|test| ask.mutant == 1 && ask.tests.contains(test));
+                catches.map(|test| Ok(failed(test)))
+            })
+        };
+        let said = judged(of(None));
+        assert_eq!(said.verdicts, ["1 survived"]);
+        let said = judged(of(Some(2)));
+        assert_eq!(said.verdicts, ["1 killed by a/z: no"]);
+        assert_eq!(said.early, ["m1"]);
+        // It has to hold in new processes.
+        let said = judged(of(Some(0)));
+        assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        assert!(said.early.is_empty());
+        assert!(said.counts.in_new_processes > 0);
+        // All it has are such tests.
+        let mut only = of(None);
+        only.files[0].2 = vec!["x"];
+        only.mutants = vec![(1, vec![0], Vec::new())];
+        only.script = Box::new(move |ask| match ask.mutant {
+            0 if ask.first => began(vec![weak(0, true)]),
+            1 if ask.time == 0 => Some(Ok(failed_as(weak(0, false)))),
+            _ => None,
+        });
+        assert_eq!(judged(only).verdicts, ["1 survived"]);
+    }
+
+    /// What a test's file and what it names by path say of the collector
+    /// counts for all of its tests.
+    #[test]
+    fn a_file_that_mentions_the_garbage_collector_has_only_such_tests() {
+        let collects = |others: &[(&'static str, &'static str)], source: &'static str| {
+            let mut world = world(|ask| (ask.mutant == 1).then(|| Ok(failed(0))));
+            world.files[0].1 = source;
+            world.others = others.to_vec();
+            judged(world).early.is_empty()
+        };
+        assert!(collects(&[], "WeakReference(a);"));
+        let imports = "import 'b.dart';\nimport broken;\nimport 'c\nimport 'package:a/a.dart';\nexport \"c.txt\";\nvoid f() {}\n";
+        assert!(!collects(
+            &[("test/b.dart", "part 'a_test.dart';\n")],
+            imports
+        ));
+        assert!(collects(
+            &[("test/b.dart", "final Finalizer a;\n")],
+            imports
+        ));
+    }
+
+    /// A mutant that compiles only by itself runs in processes of its own,
+    /// also where it is tried again.
+    #[test]
+    fn a_mutant_with_a_program_of_its_own_runs_in_it() {
+        let slow = |passes: bool| World {
+            own: vec![1],
+            isolates: true,
+            ..world(move |ask| {
+                let slow = || failed_as(slow(0));
+                (ask.is(1, &[0]) && (ask.time == 0 || !passes)).then(|| Ok(slow()))
+            })
+        };
+        let said = judged(slow(false));
+        assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        let of = said.asked.iter().filter(|asked| asked.contains("/1/"));
+        assert_eq!(of.collect::<Vec<_>>(), ["0/1/0!", "0/1/0!"]);
+        assert_eq!(judged(slow(true)).verdicts, ["1 survived"]);
+        let said = judged(World {
+            starts: |time| {
+                if time == 1 {
+                    Ok(())
+                } else {
+                    Err("no room".into())
+                }
+            },
+            ..slow(false)
+        });
+        assert_eq!(said.verdicts, ["1 error: no room"]);
+    }
+
+    /// Code that ran in an isolate a test started has the mutant on only in a
+    /// process of its own: the tests that start one run there again.
+    #[test]
+    fn a_test_that_starts_an_isolate_runs_again_with_the_mutant_on_in_it() {
+        let isolates = |script: fn(&Ask) -> Option<Result<Outcome, Ended>>| World {
+            isolates: true,
+            mutants: vec![(1, vec![1], Vec::new())],
+            ..world(move |ask| {
+                if let (Some(note), [1]) = (ask.note, ask.tests) {
+                    std::fs::write(note, "").unwrap();
+                }
+                script(ask)
+            })
+        };
+        let said = judged(isolates(|ask| {
+            (ask.alone && ask.is(1, &[1])).then(|| Ok(failed(1)))
+        }));
+        assert_eq!(said.verdicts, ["1 killed by a/y: no"]);
+        assert_eq!(judged(isolates(|_| None)).verdicts, ["1 survived"]);
+        // It is not reached by a test that starts one.
+        let said = judged(World {
+            mutants: vec![(1, vec![2], Vec::new())],
+            ..isolates(|_| None)
+        });
+        assert_eq!(said.verdicts, ["1 survived"]);
+        assert!(
+            !said.asked.contains(&"0/1/2!".to_owned()),
+            "{:?}",
+            said.asked
+        );
+
+        // Each step of it that fails.
+        let said = judged(isolates(|ask| {
+            (ask.alone && ask.mutant == 1).then(|| Err(Ended::Broken("gone".into())))
+        }));
+        assert_eq!(said.verdicts, ["1 error: gone"]);
+        let said = judged(isolates(|ask| {
+            ask.note.map(|_| Err(Ended::Broken("gone".into())))
+        }));
+        assert_eq!(said.verdicts, ["1 error: gone"]);
+        for (starts, why) in [
+            (
+                (|time| {
+                    if time == 2 {
+                        Err("no room".into())
+                    } else {
+                        Ok(())
+                    }
+                }) as fn(usize) -> _,
+                "no room",
+            ),
+            (
+                |time| {
+                    if time == 3 {
+                        Err("no more".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                "no more",
+            ),
+        ] {
+            let said = judged(World {
+                starts,
+                ..isolates(|_| None)
+            });
+            assert_eq!(said.verdicts, [format!("1 error: {why}")]);
+        }
+        // What says so cannot be taken away again.
+        let said = judged(World {
+            isolates: true,
+            ..world(|ask| {
+                if let Some(note) = ask.note {
+                    std::fs::create_dir_all(note).unwrap();
+                }
+                None
+            })
+        });
+        assert!(
+            said.verdicts[0].starts_with("1 error: "),
+            "{:?}",
+            said.verdicts
+        );
+    }
+
+    /// Processes that end for good say why, wherever the pass was.
+    #[test]
+    fn a_program_that_no_longer_runs_leaves_an_error() {
+        let said = judged(World {
+            starts: |_| Err("no room".into()),
+            ..world(|_| None)
+        });
+        assert_eq!(said.verdicts, ["1 error: no room"]);
+        assert!(said.asked.is_empty());
+
+        let gone: fn() -> Option<Result<Outcome, Ended>> =
+            || Some(Err(Ended::Broken("gone".into())));
+        let slow = || Some(Ok(failed_as(slow(0))));
+        let scripts: [(&str, Script); 8] = [
+            (
+                "a first run",
+                Box::new(move |ask| ask.first.then(gone).flatten()),
+            ),
+            (
+                "the tests that reach it",
+                Box::new(move |ask| ask.is(1, &[0]).then(gone).flatten()),
+            ),
+            (
+                "all of the file",
+                Box::new(move |ask| ask.is(1, &[0, 1, 2]).then(gone).flatten()),
+            ),
+            (
+                "the same without it",
+                Box::new(move |ask| match ask.tests {
+                    [0] if ask.mutant == 1 => Some(Ok(failed(0))),
+                    [0] => gone(),
+                    _ => None,
+                }),
+            ),
+            (
+                "a second time",
+                Box::new(move |ask| match (ask.is(1, &[0]), ask.time) {
+                    (true, 0) => slow(),
+                    (true, _) => gone(),
+                    _ => None,
+                }),
+            ),
+            (
+                "another test after the first did not hold",
+                Box::new(move |ask| match (ask.mutant, ask.tests, ask.time) {
+                    (1, [0], 0) => slow(),
+                    (1, [0, 1, 2], _) => gone(),
+                    _ => None,
+                }),
+            ),
+            (
+                "a new process with it",
+                Box::new(move |ask| match (ask.is(1, &[0]), ask.alone) {
+                    (true, true) => gone(),
+                    (true, false) => Some(Ok(outcome("late", Vec::new()))),
+                    _ => None,
+                }),
+            ),
+            (
+                "a new process without it",
+                Box::new(move |ask| match (ask.mutant, ask.tests, ask.alone) {
+                    (0, [0], true) => gone(),
+                    (1, [0], _) => Some(Ok(failed(0))),
+                    (0, [0], false) if ask.time == 1 => Some(Ok(failed(0))),
+                    _ => None,
+                }),
+            ),
+        ];
+        for (place, script) in scripts {
+            let said = judged(World {
+                script,
+                ..world(|_| None)
+            });
+            assert_eq!(said.verdicts, ["1 error: gone"], "{place}");
+        }
+        // The control at the end can do without an answer.
+        let said = judged(world(move |ask| match (ask.mutant, ask.tests, ask.time) {
+            (1, [0], _) => Some(Ok(failed(0))),
+            (0, [0], 1) => gone(),
+            _ => None,
+        }));
+        assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+    }
+
+    /// A pass that was told to stop does not know of what was left.
+    #[test]
+    fn a_pass_that_stops_leaves_no_verdict() {
+        let said = judged(World {
+            stopped: true,
+            mutants: vec![(1, vec![0], Vec::new()), (2, vec![1], Vec::new())],
+            ..world(|ask| (ask.mutant == 1).then(|| Err(Ended::Stopped)))
+        });
+        assert_eq!(said.verdicts, ["2 survived"]);
+        assert!(said.early.is_empty());
+    }
+
+    /// The Flutter of a package may have no engine that runs tests here.
+    #[test]
+    fn a_program_that_cannot_be_started_says_why() {
+        let root = tempfile::tempdir().unwrap();
+        let program = Program::of_test(root.path(), true, Vec::new());
+        let results = Results::of_test(root.path());
+        let (_, mutant) = (
+            0,
+            PlanMutant {
+                id: "m1".into(),
+                file: String::new(),
+                index: 0,
+                decided: None,
+                candidates: Vec::new(),
+                whole_files: Vec::new(),
+            },
+        );
+        let (verdicts, _) = judge(&Trial {
+            program: &program,
+            tests: &[],
+            mutants: &[(1, &mutant)],
+            command: &[],
+            results: &results,
+        });
+        assert_eq!(verdicts[&1].status, "error");
+        let why = verdicts[&1].reason.as_deref().unwrap();
+        assert!(why.ends_with("has no engine for tests"), "{why}");
     }
 }
