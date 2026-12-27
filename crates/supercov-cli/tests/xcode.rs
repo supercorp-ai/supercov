@@ -264,24 +264,44 @@ fn an_xcode_command_that_cannot_be_measured_ends_as_it_does() {
     );
 }
 
-/// A simulator that this Mac has.
-fn simulator() -> Option<String> {
-    let words = ["simctl", "list", "devices", "available", "-j"];
-    let asked = std::process::Command::new("xcrun").args(words).output();
-    let told = serde_json::from_slice::<serde_json::Value>(&asked.ok()?.stdout).ok()?;
-    let mut systems = told["devices"].as_object()?.iter();
-    let phones = systems.find_map(|(system, devices)| {
-        let mut devices = devices
-            .as_array()
-            .filter(|_| system.contains("iOS"))?
-            .iter();
-        devices.find(|device| {
-            device["name"]
-                .as_str()
-                .is_some_and(|it| it.contains("iPhone"))
-        })
+/// A simulator that this Mac has, on for as long as this is held. Xcode turns
+/// one that it finds off on and off again each time, which takes a slow Mac
+/// eight minutes of its three processors.
+struct Phone {
+    number: String,
+    was_on: bool,
+}
+
+fn simctl(words: &[&str]) -> Option<Vec<u8>> {
+    let mut simctl = std::process::Command::new("xcrun");
+    let asked = simctl.arg("simctl").args(words).output().ok()?;
+    asked.status.success().then_some(asked.stdout)
+}
+
+fn simulator() -> Option<Phone> {
+    let told = simctl(&["list", "devices", "available", "-j"])?;
+    let told = serde_json::from_slice::<serde_json::Value>(&told).ok()?;
+    let systems = told["devices"].as_object()?.iter();
+    let systems = systems.filter(|(system, _)| system.contains("iOS"));
+    let devices = systems.filter_map(|(_, devices)| devices.as_array());
+    let phones = devices.flatten().filter_map(|device| {
+        let name = device["name"].as_str()?;
+        let number = device["udid"]
+            .as_str()
+            .filter(|_| name.contains("iPhone"))?;
+        Some((device["state"] == "Booted", number.to_owned()))
     });
-    Some(phones?["udid"].as_str()?.to_owned())
+    let (was_on, number) = phones.max_by_key(|(was_on, _)| *was_on)?;
+    simctl(&["bootstatus", &number, "-b"]).expect("the simulator starts");
+    Some(Phone { number, was_on })
+}
+
+impl Drop for Phone {
+    fn drop(&mut self) {
+        if !self.was_on {
+            simctl(&["shutdown", &self.number]);
+        }
+    }
 }
 
 /// For an iPhone what `#if` leaves in is other code. The project says of
@@ -295,10 +315,13 @@ fn an_xcode_app_is_measured_in_a_simulator() {
         eprintln!("no iPhone simulator is here");
         return;
     };
+    let number = &phone.number;
     let project = app("xcode-phone");
     project.write(
         "check.sh",
-        &format!("xcodebuild test -scheme Shop -destination 'platform=iOS Simulator,id={phone}'\n"),
+        &format!(
+            "xcodebuild test -scheme Shop -destination 'platform=iOS Simulator,id={number}'\n"
+        ),
     );
     project.supercov(&["--", "sh", "check.sh"]).succeeds();
     contains_all(&summary(&project), &["Passed      4", "Skipped     1"]);
@@ -306,5 +329,5 @@ fn an_xcode_app_is_measured_in_a_simulator() {
         .supercov(&["runs", "latest", "line", "Shop/Price.swift:6"])
         .succeeds();
     contains_all(&mark, &["Labels/few()"]);
-    mutants_fare(&project, &format!("platform=iOS Simulator,id={phone}"));
+    mutants_fare(&project, &format!("platform=iOS Simulator,id={number}"));
 }
