@@ -140,6 +140,7 @@ Where the time goes:
 | Go's compiler told to grow its heap to 256 or 512 MB before collecting (`-d=gcstart`) | whole runs after an edit, two machines each: cobra 0.4-1.6% and 2.3% faster, gin 1.3% and 0.3-1.4%; up to 512 MB for each package compiling at once, and Go 1.23 has no such setting | Dropped |
 | `go vet` on the instrumented copy | off, it saves cobra 63 ms, and `go test -cover` 46: most of it is not Supercov's | Measured |
 | The same work: `go test -coverpkg=./...` | cobra after an edit, four machines, default `-coverprofile`, `-coverpkg=./...`, Supercov: 1.40, 1.51, 1.55 s; 1.56, 1.69, 1.72; 1.10, 1.20, 1.20; 1.38, 1.50, 1.50 | Measured |
+| The compile of a package with its tests started beside the one without, which Go does one after the other; other tools passed on by a two-line shell script | Prototype on 4 cores, an edit in the middle of the imports: urfave/cli −97 ms, cobra +42, zap +123, testify level: both compiles want every core. The script itself costs 5–18 ms a run | Dropped |
 
 **Left:** on cobra, what Go's default leaves out. Its `doc` tests run code of the main package; `-coverprofile` compiles that package plain for them (145 ms) and does not record those lines. Supercov records them, so it compiles it measured (191 ms), and Go builds nothing of the main test binary until that is done. Beside that, about 0.1 s per run of Supercov's own work.
 
