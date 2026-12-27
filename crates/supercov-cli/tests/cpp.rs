@@ -1015,11 +1015,12 @@ fn a_build_of_cmake_may_be_beside_the_sources() {
         return;
     }
     let project = project("cpp-cmake-beside", &[("CMakeLists.txt", ONE_TEST)]);
-    let configured = std::process::Command::new("cmake")
+    let mut cmake = std::process::Command::new("cmake");
+    cmake
         .args(["-S", ".", "-B", "."])
-        .current_dir(&project.root)
-        .output()
-        .unwrap();
+        .current_dir(&project.root);
+    common::with_make(&mut cmake);
+    let configured = cmake.output().unwrap();
     assert!(configured.status.success(), "{configured:?}");
     let measures = || {
         let ran = project.supercov(&["--", "ctest"]);
