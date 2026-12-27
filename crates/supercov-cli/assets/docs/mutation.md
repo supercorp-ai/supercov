@@ -18,12 +18,14 @@ counts and verdicts can be compared with that tool's:
 | Java, Kotlin | PIT 1.17.1, its default mutators | Full, under JUnit 5, JUnit 4, Kotest, Spock and TestNG, with Maven, Gradle and Ant |
 | Go | Gremlins 0.6.0, every mutator | Full, under `go test` |
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
+| C, C++ | Mull 0.40.0, its default mutators, and four of Supercov's own | Full, under GoogleTest, Catch2, doctest, Unity, `ctest` and any test program, on Linux and macOS |
 
 Each language was validated against its tool on public projects (see
 [Compared with the established tools](#compared-with-the-established-tools)).
 On Windows, Python's and Ruby's mutants are listed and the weak report reads them, but
 the strong pass does not run them: their drivers fork the loaded suite, which
-Windows cannot, so each is counted "not run" under its runner.
+Windows cannot, so each is counted "not run" under its runner. C and C++ are not measured
+on Windows yet.
 
 ```sh supercov-example
 npx supercov mutants -- npm test
@@ -612,6 +614,7 @@ no mutants shows none of this.
 | Java, Kotlin | JUnit 5, JUnit 4 (through Vintage and under Ant's `<junit>`), Kotest, Spock, TestNG; Maven, Gradle, Ant |
 | Go | `go test` |
 | Ruby | RSpec, Minitest, test-unit, Cucumber |
+| C, C++ | GoogleTest, Catch2, doctest, Unity, `ctest`, any other test program |
 
 ### JavaScript and TypeScript
 
@@ -930,6 +933,38 @@ Cucumber 12 only. A method holding syntax the port does not convert yet (a
 heredoc, a constant pattern) is skipped, and named. A switched file loaded
 before Supercov's runtime (a gemspec that requires the library under `bundle
 exec`) has its mutants recorded `error`.
+
+### C and C++
+
+The mutants are Mull's default ones, arithmetic (`a + b` to `a - b`),
+comparisons (`a < b` to `a <= b` and `a >= b`) and `++` to `--`, and four
+kinds Mull leaves off or does not have: `+=` to `-=`, a removed unary `-`, a
+removed `!`, and a removed call whose result nobody uses
+(`docs/design/cpp-mutation.md`).
+
+One build holds every mutant, each behind a switch. It is the build that
+measured the run, so nothing is compiled again: each mutant runs in the test
+programs that reached it, with only the tests that did, and stops at the first
+that fails. It works with GCC as with Clang, and needs no change to a build
+file.
+
+- **A kill is checked**: it counts only if the same tests pass in the same
+  place without the mutant.
+- **A folder of its own**: several mutants run at once, each in a folder that
+  shows the project's files, so a file one leaves behind is not another's. A
+  program that fails there without a mutant runs in the copy itself, one
+  mutant at a time.
+- **Limits**: ten times the processor time the tests take, at least 200 ms,
+  past which the mutant is a `timeout`; and, on Linux, 4 GB of memory.
+- **`ctest`'s own rules** hold: a test with `PASS_REGULAR_EXPRESSION`,
+  `WILL_FAIL` or `SKIP_RETURN_CODE` is run and judged by `ctest`, and a script
+  test runs whole.
+
+Limits: arithmetic between objects of a class, pointer minus integer and
+operators given as a macro's argument are not mutated, nor is what a macro's
+definition says, nor a global's initializer. C++98 sources have no mutant but
+removed `!` and calls. A mutant in code this build did not compile
+(`#ifdef _WIN32`) is not listed.
 
 ## Compared with the established tools
 

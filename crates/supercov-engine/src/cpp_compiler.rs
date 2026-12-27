@@ -48,6 +48,11 @@ const COMPILING: &str = "SUPERCOV_CPP_COMPILING";
 /// How often a file is tried again.
 const ROUNDS: usize = 40;
 
+/// What a variable without a value holds: with a mutant on one may be read, and
+/// whether a test notices is then not up to what was there before. Clang has it
+/// in every version that is supported, and GCC since 12.
+const FILLED: &str = "-ftrivial-auto-var-init=pattern";
+
 /// Where a copy is and what it is of.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(crate) struct Place {
@@ -55,6 +60,8 @@ pub(crate) struct Place {
     pub(crate) workspace: PathBuf,
     /// The directories builds are in, relative to both.
     pub(crate) builds: Vec<String>,
+    /// Whether the copy has its mutants in it.
+    pub(crate) mutates: bool,
 }
 
 /// What one object file was compiled from.
@@ -451,8 +458,11 @@ impl Compile {
         } else {
             &quiet[..1]
         };
-        let more = quiet.iter().chain(more).map(OsString::from);
-        self.command(kept.chain(more)).launch_output()
+        let filled = self.place.mutates && self.major().is_some_and(|major| major >= 12);
+        let filled = filled.then_some(&FILLED);
+        let more = quiet.iter().chain(filled).chain(more);
+        self.command(kept.chain(more.map(OsString::from)))
+            .launch_output()
     }
 
     fn is_cpp(&self) -> bool {
@@ -479,7 +489,7 @@ impl Compile {
         })
     }
 
-    /// The first number of GCC's version.
+    /// The first number of the compiler's version.
     fn major(&self) -> Option<u32> {
         let mut command = Command::new(&self.compiler);
         let said = command.arg("-dumpversion").launch_output().ok()?.stdout;

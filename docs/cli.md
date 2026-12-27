@@ -268,7 +268,7 @@ npx supercov runs <run-id> [query] [options]
 | `runners` | Group coverage by test runner |
 | `scope` | See what is source and what is not, by directory and reason; `--files` lists every file |
 | `assertions` | Read the share of executed statements the tests assert, and the ones they do not; `assertions assess` works it out |
-| `mutants [path[:line]]` | See, for each mutant the language's established tool would make (StrykerJS, cargo-mutants, PIT, mutmut, Gremlins, mutant), whether a test reached it and changed its value |
+| `mutants [path[:line]]` | See, for each mutant the language's established tool would make (StrykerJS, cargo-mutants, PIT, mutmut, Gremlins, mutant, Mull), whether a test reached it and changed its value |
 | `source <path>` | Read matching current project source with line numbers |
 | `minimize` | Find a small test subset that preserves a coverage target |
 
@@ -399,8 +399,8 @@ npx supercov runs <run-id> mutants --diff origin/main --fail-on not-infected,not
 
 `mutants` reads weak mutation from the run: for each mutant StrykerJS 10.1.1
 (JavaScript, TypeScript), cargo-mutants 27.1.0 (Rust), PIT 1.17.1 (Java,
-Kotlin), mutmut 3.8.1 (Python), Gremlins 0.6.0 (Go) or mutant 0.17.1 (Ruby)
-would make (see [Mutation testing](mutation.md)), whether a test
+Kotlin), mutmut 3.8.1 (Python), Gremlins 0.6.0 (Go), mutant 0.17.1 (Ruby) or Mull
+0.40.0 (C, C++) would make (see [Mutation testing](mutation.md)), whether a test
 ran the mutated code and whether the mutant's value would have differed there.
 Nothing runs again. A plain run does nothing for mutants and costs nothing
 more for them: a run lists its mutants from its sources the first time they are asked for (by `mutants`,
@@ -630,6 +630,8 @@ test JVM (Maven, Gradle or Ant), one test at a time, each mutant in fresh
 classes. Rust mutants
 run through cargo's tests, or through the JavaScript tests that load the
 crate compiled to wasm. Go mutants run each package's test binary, built once.
+C and C++ mutants run in the test programs the measured run built, each with
+only the tests that reached the mutant.
 Ruby mutants run in a fork of the loaded suite under RSpec, Minitest, test-unit
 or Cucumber. Python suites under pytest or unittest (`python -m
 unittest`) collect their tests once; each mutant then runs in a fork of that

@@ -443,6 +443,11 @@ impl Judge<'_> {
                 command.env(name, placed(value));
             }
         }
+        // What memory a program is given holds, as `FILLED` has it for variables.
+        let tunes = |word: &String| word.starts_with("GLIBC_TUNABLES=");
+        if !program.environment.iter().any(tunes) {
+            command.env("GLIBC_TUNABLES", "glibc.malloc.perturb=85");
+        }
         if let Some((name, value)) = setting {
             command.env(name, value);
         }

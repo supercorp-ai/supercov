@@ -130,7 +130,6 @@ fn said(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
 }
 
 pub fn run_strong_cpp(pass: &StrongPass, diagnostics: &mut dyn Write) -> Result<i32, String> {
-    let started = std::time::Instant::now();
     let _children = crate::child_signal_guard::ChildSignalGuard::install();
     let root = canonicalize_simplified(&pass.root).map_err(said(&pass.root))?;
     let (plan, results) = (&pass.strong.plan, &pass.strong.results);
@@ -192,7 +191,6 @@ pub fn run_strong_cpp(pass: &StrongPass, diagnostics: &mut dyn Write) -> Result<
         Ok(())
     });
     let released = lock.release().map_err(|error| error.to_string());
-    let _ = started;
     judged.and(released).map(|()| 0)
 }
 

@@ -22,7 +22,11 @@ __SCV_SHARED int __scv_m = -1;
 __SCV_SHARED char *__scv_w;
 __SCV_SHARED const char *__scv_u;
 extern void __scv_exit(int) __SCV_NAMED("_exit");
+#ifdef __APPLE__
 extern int __scv_fcntl(int, int, ...) __SCV_NAMED("fcntl");
+extern long __scv_lseek(int, long, int) __SCV_NAMED("lseek");
+extern int __scv_isatty(int) __SCV_NAMED("isatty");
+#endif
 #ifdef __linux__
 extern long __scv_readlink(const char *, char *, unsigned long) __SCV_NAMED("readlink");
 #endif
@@ -93,7 +97,13 @@ __SCV_SHARED void __scv_again(char **environment) {
     for (stream = 0; stream < 2; stream++) {
         long length = 1;
 #ifdef __APPLE__
-        if (__scv_fcntl(stream, 50, path + 1) == 0) length += __scv_length(path + 1);
+        if (__scv_fcntl(stream, 50, path + 1) == 0) {
+            length += __scv_length(path + 1);
+        } else if (__scv_lseek(stream, 0, 1) < 0 && !__scv_isatty(stream)) {
+            /* A pipe, and nothing says whose. */
+            path[1] = '|';
+            length = 2;
+        }
 #elif defined(__linux__)
         char parent[64];
         long i, theirs;

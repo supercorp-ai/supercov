@@ -300,6 +300,7 @@ impl InCopy<'_> {
             root: root.to_owned(),
             workspace: workspace.clone(),
             builds: needed.iter().map(|build| build.directory.clone()).collect(),
+            mutates: self.mutates,
         };
         state.keep_json("place.json", &place)?;
         let paths = std::env::var_os("PATH").unwrap_or_default();
