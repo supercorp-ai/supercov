@@ -37,6 +37,13 @@ mod csharp_outline;
 pub mod csharp_project;
 pub mod csharp_run;
 pub mod csharp_tools;
+mod dart_command;
+pub mod dart_evidence;
+pub mod dart_instrumenter;
+mod dart_outline;
+pub mod dart_project;
+pub mod dart_run;
+pub mod dart_workspace;
 pub mod decision_shape;
 #[cfg(unix)]
 pub mod docker_proxy;

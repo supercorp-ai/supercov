@@ -413,8 +413,6 @@ pub fn driver_of<'a>(
 /// The runners the JVM driver runs: the build's test JVM drives itself.
 const JVM_RUNNERS: &[&str] = &["junit-platform", "testng", "ant-junit"];
 
-/// Whether the driver of `language` (as `driver_of` names it) runs tests
-/// under `runner`.
 /// The runners in [`STRONG_RUNNERS`] whose tests another language's driver
 /// runs: the JavaScript driver runs every other one.
 const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
@@ -432,6 +430,8 @@ const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
     "pest",
 ];
 
+/// Whether the driver of `language` (as `driver_of` names it) runs tests
+/// under `runner`.
 pub fn drives(language: &str, runner: &str) -> bool {
     match language {
         crate::mutant_list::JAVASCRIPT => {
@@ -715,6 +715,8 @@ mod tests {
         assert!(!drives("javascript", "minitest"));
         assert!(!drives("cobol", "jest"));
         // A runner no driver knows; another language's runner.
+        assert!(!drives(javascript, "karma"));
+        assert!(drives("php", "pest") && !drives("php", "jest"));
         assert!(!drives(javascript, "phpunit"));
         assert!(!drives("ruby", "pytest"));
     }
