@@ -1297,20 +1297,34 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
          const viteNamespace = await supercovLoadVite();\n\
          import {{ existsSync }} from 'node:fs';\n\
          import {{ dirname, resolve }} from 'node:path';\n\
-         // The reporters Vitest takes where nothing names one: 5 tells which,\n\
-         // and 4.1 has a quieter one for an agent that runs it.\n\
-         const supercovDefaultReporters = async () => {{\n\
-           const others = process.env.GITHUB_ACTIONS === 'true' ? ['github-actions'] : [];\n\
+         // The Vitest that runs, by its manifest, and its version.\n\
+         const supercovVitest = () => {{\n\
            for (const from of supercovResolvers) {{\n\
              let manifest;\n\
              try {{ manifest = from.resolve('vitest/package.json'); }} catch {{ continue; }}\n\
              const vitest = createRequire(manifest);\n\
              const [major, minor] = vitest(manifest).version.split('.').map(Number);\n\
-             if (major > 4) return (await supercovImport(pathToFileURL(resolve(dirname(manifest), 'dist/config.js')).href)).configDefaults.reporters;\n\
-             if (major === 4 && minor > 0 && (await supercovImport(pathToFileURL(vitest.resolve('std-env')).href)).isAgent) return ['agent', ...others];\n\
-             break;\n\
+             return {{ manifest, vitest, major, minor }};\n\
            }}\n\
+           return {{}};\n\
+         }};\n\
+         // The reporters Vitest takes where nothing names one: 5 tells which,\n\
+         // and 4.1 has a quieter one for an agent that runs it.\n\
+         const supercovDefaultReporters = async () => {{\n\
+           const others = process.env.GITHUB_ACTIONS === 'true' ? ['github-actions'] : [];\n\
+           const {{ manifest, vitest, major, minor }} = supercovVitest();\n\
+           if (major > 4) return (await supercovImport(pathToFileURL(resolve(dirname(manifest), 'dist/config.js')).href)).configDefaults.reporters;\n\
+           if (major === 4 && minor > 0 && (await supercovImport(pathToFileURL(vitest.resolve('std-env')).href)).isAgent) return ['agent', ...others];\n\
            return ['default', ...others];\n\
+         }};\n\
+         // Before 4 Vitest looks for a file of projects beside its\n\
+         // configuration, which is this one, or in its root where it has none.\n\
+         const supercovWorkspaceFile = () => {{\n\
+           if (!(supercovVitest().major < 4)) return undefined;\n\
+           const beside = originalConfig ? dirname(resolve(originalConfig)) : supercovFile(`../${{process.env.SUPERCOV_VITEST_PACKAGE ?? ''}}`);\n\
+           return ['vitest.workspace', 'vitest.projects']\n\
+             .flatMap(name => ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs', 'json'].map(extension => resolve(beside, `${{name}}.${{extension}}`)))\n\
+             .find(existsSync);\n\
          }};\n\
          const supercovNodeSetup = supercovStrong ? 'vitestStrong.mjs' : 'vitest.mjs';\n\
          const vite = viteNamespace.default ?? viteNamespace;\n\
@@ -1383,6 +1397,8 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
            supercovSkipCoverageThresholds(config.test?.coverage);\n\
            const configuredReporters = loaded?.config?.test?.reporters;\n\
            config.test ??= {{}};\n\
+           const workspace = config.test.projects || config.test.workspace ? undefined : supercovWorkspaceFile();\n\
+           if (workspace) config.test.workspace = workspace;\n\
            config.test.reporters = supercovStrong\n\
              ? [new SupercovReporter(configureProjects)]\n\
              : configuredReporters\n\
