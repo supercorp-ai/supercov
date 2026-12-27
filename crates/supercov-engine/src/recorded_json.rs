@@ -10,7 +10,9 @@ use serde::de::DeserializeOwned;
 /// The UTF-16 unit an escape at the start of `json` names.
 fn unit(json: &[u8]) -> Option<u16> {
     let digits = json.strip_prefix(b"\\u")?.get(..4)?;
-    u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    digits.iter().try_fold(0, |unit, digit| {
+        Some(unit << 4 | char::from(*digit).to_digit(16)? as u16)
+    })
 }
 
 /// Writes `\ufffd`, which is as long, over every escape of half a pair; whether

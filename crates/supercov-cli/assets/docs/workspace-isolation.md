@@ -97,7 +97,9 @@ does not run the `build` script, Supercov says so before the suite runs, so a
 long suite can be stopped and started again with the build in its command.
 A test that reaches the project by its own path rather than the copy's, as a
 package does when its tests load it by name through a link in `node_modules`
-(`npm link`, a workspace), loads the copy's file, where the run measures it.
+(`npm link`, a workspace) or a setup file named by a configuration the packages
+of a repository share, loads the copy's file, where the run measures it. Node,
+Vitest and Jest do; a bundler or `tsc` given such a path reads the checkout's.
 When the copy has no such file because nothing built it there, the tests run
 the checkout's build, which was never instrumented: the run says which file
 they loaded from outside the copy and the sources its source map names, and
@@ -108,14 +110,29 @@ output may be what is missing. `SUPERCOV_KEEP_WORKSPACE=1` leaves the instrument
 in `.supercov/workspaces/` after a run, to inspect.
 
 A package inside a larger git repository (`web/` beside `cmd/`, or
-`packages/app` in a monorepo) is copied alone, but the copy sits at the
-package's path in the repository, with the repository's other files and
-directories linked beside it from your checkout. A suite that reaches outside
+`packages/app` in a monorepo) is copied to the package's own path in the
+repository, with the repository's other files and directories linked beside it
+from your checkout. A suite that reaches outside
 the package, a `webServer` running `go run ../cmd/testserver` or a tsconfig
 extending `../../tsconfig.base.json`, finds them where it finds them without
 Supercov. They are your checkout's own files, not copies, and they are not
 measured; the repository's `.git` and lockfiles are never linked. To measure code outside the
 package too, run Supercov from the repository root.
+
+On macOS and Linux, a package that your tests load and that uses yours in turn
+is copied with it: `packages/test-utils`, or one from npm that has yours as its
+peer. It finds the copy, so your tests and that package share one instance of
+yours, and what it runs of yours is measured. The package itself is not. What
+the command writes in it goes back to it, and the run names that by where it is
+(`../test-utils/ 4`). A run at the root of a repository does the same for each
+npm package that uses one of the repository's own. On Windows such a package
+has your checkout's files.
+
+Where your package is entered by its build (`"main": "dist/index.js"`), the
+packages that use it find that build if the command makes it. Otherwise they
+have your checkout's build, which is not measured. A package that is entered by
+its source as well as its build has a copy of your checkout's build beside that
+source, so that both are found.
 
 ## Files Supercov creates
 

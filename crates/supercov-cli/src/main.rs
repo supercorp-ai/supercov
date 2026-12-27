@@ -12,16 +12,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use supercov_engine::{
     agent_json,
-    coverage_index::CoverageIndex,
+    coverage_index::{CoverageIndex, CoverageViewId},
     coverage_report::{ArchiveReportRequest, ReportError, analyze_coverage_archive},
     indexed_query::{
-        IndexedQueryOutput, IndexedQueryRequest, NewerQuery, execute_indexed_query, query_indexed,
+        IndexedQueryError, IndexedQueryOutput, IndexedQueryRequest, NewerQuery,
+        execute_indexed_query, query_indexed,
     },
     js_instrumenter::instrument_candidate,
     run_query::{RunListData, run_list_query},
     run_store::{
         RunIndexError, RunInventory, RunStoreError, StoredRun, compare_run_integrity,
-        discover_runs, open_or_rebuild_query_index, select_run,
+        discover_runs, select_run,
     },
 };
 use time::{OffsetDateTime, macros::format_description};
@@ -1616,12 +1617,10 @@ fn partial_run(root: &Path, run: &StoredRun) -> Result<Option<PartialRun>, Strin
     }
     // The count is the run's own: an index that cannot be read refuses the
     // check rather than saying a number nothing read.
-    let tests = open_query_index_for(run, None)
+    let tests = open_query_index_for(run, None, CoverageViewId::All)
         .and_then(|container| {
             CoverageIndex::new(&container)
-                .and_then(|index| {
-                    index.test_summaries(supercov_engine::coverage_index::CoverageViewId::All)
-                })
+                .and_then(|index| index.test_summaries(CoverageViewId::All))
                 .map_err(supercov_engine::run_store::RunIndexError::from)
         })
         .map_err(|error| error.to_string())?;
@@ -1835,15 +1834,17 @@ pub(crate) fn picked_tests(
     run: &StoredRun,
     filter: &supercov_engine::coverage_report::TestFilter,
 ) -> Result<std::collections::BTreeSet<(String, Option<String>)>, String> {
-    let container = open_query_index_for(run, Some(filter)).map_err(|error| match &error {
-        RunIndexError::Report(ReportError::NoTestMatches(described)) => {
-            format!("No tests match {described}")
-        }
-        _ => format!("Failed to open coverage index: {error}"),
-    })?;
+    let container = open_query_index_for(run, Some(filter), CoverageViewId::All).map_err(
+        |error| match &error {
+            RunIndexError::Report(ReportError::NoTestMatches(described)) => {
+                format!("No tests match {described}")
+            }
+            _ => format!("Failed to open coverage index: {error}"),
+        },
+    )?;
     let index = CoverageIndex::new(&container).map_err(|error| error.to_string())?;
     Ok(index
-        .test_summaries(supercov_engine::coverage_index::CoverageViewId::All)
+        .test_summaries(CoverageViewId::All)
         .map_err(|error| error.to_string())?
         .into_iter()
         .map(|test| (test.name, test.file))
@@ -2089,16 +2090,45 @@ fn changed_since_run(root: &Path, run: &StoredRun) -> Vec<String> {
     changed.into_iter().collect()
 }
 
-/// A run's query index, or, when a filter picks tests, the index of only
-/// those tests' coverage, built from the run's evidence on first use.
+/// A run's query index of one view, or, when a filter picks tests, the index
+/// of only those tests' coverage, built from the run's evidence on first use.
 pub(crate) fn open_query_index_for(
     run: &StoredRun,
     filter: Option<&supercov_engine::coverage_report::TestFilter>,
+    view: CoverageViewId,
 ) -> Result<supercov_engine::query_index::QueryIndex, RunIndexError> {
-    match filter {
-        Some(filter) => supercov_engine::run_store::open_or_build_filtered_query_index(run, filter),
-        None => open_or_rebuild_query_index(run),
-    }
+    supercov_engine::run_store::open_or_build_view_index(run, filter, view)
+}
+
+/// What is said of a query that failed. An index holds one view, so a test
+/// that the passed or the failed results' view does not have is looked for
+/// among the run's: one that is there is left out, not missing.
+fn left_out_or_missing(
+    run: &StoredRun,
+    filter: Option<&supercov_engine::coverage_report::TestFilter>,
+    request: &IndexedQueryRequest,
+    error: IndexedQueryError,
+) -> IndexedQueryError {
+    use supercov_engine::coverage_query::QueryError;
+    let IndexedQueryError::Query(QueryError::TestNotFound(selector)) = error else {
+        return error;
+    };
+    let whole = IndexedQueryRequest {
+        filter: CoverageViewId::All.name().into(),
+        kind: None,
+        runner: None,
+        ..request.clone()
+    };
+    let in_run = request.filter != whole.filter
+        && open_query_index_for(run, filter, CoverageViewId::All).is_ok_and(|container| {
+            CoverageIndex::new(&container)
+                .is_ok_and(|index| query_indexed(&index, None, &whole, None).is_ok())
+        });
+    IndexedQueryError::Query(if in_run {
+        QueryError::TestNotInView(selector)
+    } else {
+        QueryError::TestNotFound(selector)
+    })
 }
 
 /// The run `selector` picks, and its view for only the tests `filter` picks.
@@ -3576,7 +3606,6 @@ fn execute_public_query(
             ..
         } => {
             let inventory = public_run_inventory(root).map_err(run_store_agent_error)?;
-            use supercov_engine::coverage_index::CoverageViewId;
             let view = [
                 CoverageViewId::All,
                 CoverageViewId::Passed,
@@ -3748,29 +3777,33 @@ fn execute_coverage_query(
         }
         let progress = ProgressLine::start("loading run evidence");
         let test_filter = request.test_filter();
-        let container = open_query_index_for(run, test_filter.as_ref()).map_err(|error| {
-            if let RunIndexError::Report(ReportError::NoTestMatches(filter)) = &error {
-                return agent_json::AgentError {
-                    code: agent_json::ErrorCode::TestFilterEmpty,
-                    message: format!("No tests match {filter}"),
-                    retryable: false,
-                    details: Some(serde_json::json!({ "filter": filter })),
+        // A view that does not parse is the query's own error, said as it
+        // says it.
+        let view = request.view();
+        let shown = *view.as_ref().unwrap_or(&CoverageViewId::All);
+        let container =
+            open_query_index_for(run, test_filter.as_ref(), shown).map_err(|error| {
+                if let RunIndexError::Report(ReportError::NoTestMatches(filter)) = &error {
+                    return agent_json::AgentError {
+                        code: agent_json::ErrorCode::TestFilterEmpty,
+                        message: format!("No tests match {filter}"),
+                        retryable: false,
+                        details: Some(serde_json::json!({ "filter": filter })),
+                    };
+                }
+                let message = if matches!(error, RunIndexError::Report(ReportError::NoEvidence(_)))
+                {
+                    no_evidence_message(run.metadata.test_exit_code)
+                } else {
+                    format!("Failed to open coverage index: {error}")
                 };
-            }
-            let message = if matches!(error, RunIndexError::Report(ReportError::NoEvidence(_))) {
-                no_evidence_message(run.metadata.test_exit_code)
-            } else {
-                format!("Failed to open coverage index: {error}")
-            };
-            internal_agent_error(message)
-        })?;
+                internal_agent_error(message)
+            })?;
         let index = CoverageIndex::new(&container).map_err(|error| {
             internal_agent_error(format!("Failed to read coverage index: {error}"))
         })?;
         drop(progress);
-        // A view that does not parse is the query's own error, said as it
-        // says it.
-        let report = match request.view() {
+        let report = match view {
             Ok(which) if request.command == "minimize" => Some(
                 analyze_stored_run_view(run, test_filter.as_ref(), which)
                     .map_err(|error| internal_agent_error(error.to_string()))?,
@@ -3808,8 +3841,8 @@ fn execute_coverage_query(
                 tests_changed: older.tests != newer.tests,
             });
             let comparison_progress = ProgressLine::start("loading comparison run");
-            newer_container =
-                open_query_index_for(newer_run, test_filter.as_ref()).map_err(|error| {
+            newer_container = open_query_index_for(newer_run, test_filter.as_ref(), shown)
+                .map_err(|error| {
                     internal_agent_error(format!("Failed to open newer coverage index: {error}"))
                 })?;
             newer_index = CoverageIndex::new(&newer_container).map_err(|error| {
@@ -3824,7 +3857,8 @@ fn execute_coverage_query(
             None
         };
         query_indexed(&index, report.as_ref(), &request, newer_query).map_err(|error| {
-            let mut error = error.agent_error();
+            let mut error =
+                left_out_or_missing(run, test_filter.as_ref(), &request, error).agent_error();
             // A run that measured no MC/DC (`--metric`) holds no decision: it
             // was not measured, which is not the same as no decision there.
             if error.code == agent_json::ErrorCode::DecisionNotFound
@@ -4478,7 +4512,7 @@ struct StoredQueryRequest {
 fn analyze_stored_run_view(
     run: &StoredRun,
     filter: Option<&supercov_engine::coverage_report::TestFilter>,
-    which: supercov_engine::coverage_index::CoverageViewId,
+    which: CoverageViewId,
 ) -> Result<supercov_engine::coverage_report::CoverageView, String> {
     supercov_engine::coverage_report::analyze_coverage_archive_view(
         &archive_report_request(run, filter),
@@ -4545,10 +4579,12 @@ fn query_stored_run() -> ExitCode {
             .valid
             .get_or_insert(run.metadata.test_exit_code == Some(0));
         let test_filter = request.query.test_filter();
-        let container =
-            open_query_index_for(run, test_filter.as_ref()).map_err(|error| error.to_string())?;
+        let view = request.query.view();
+        let shown = *view.as_ref().unwrap_or(&CoverageViewId::All);
+        let container = open_query_index_for(run, test_filter.as_ref(), shown)
+            .map_err(|error| error.to_string())?;
         let index = CoverageIndex::new(&container).map_err(|error| error.to_string())?;
-        let report = match request.query.view() {
+        let report = match view {
             Ok(which) if request.query.command == "minimize" => {
                 Some(analyze_stored_run_view(run, test_filter.as_ref(), which)?)
             }
@@ -4564,7 +4600,7 @@ fn query_stored_run() -> ExitCode {
                 .ok_or_else(|| "stored diff requires a newer run ID".to_owned())?;
             let newer_run =
                 select_run(&inventory, Some(selector)).map_err(|error| error.to_string())?;
-            newer_container = open_query_index_for(newer_run, test_filter.as_ref())
+            newer_container = open_query_index_for(newer_run, test_filter.as_ref(), shown)
                 .map_err(|error| error.to_string())?;
             newer_index =
                 CoverageIndex::new(&newer_container).map_err(|error| error.to_string())?;
@@ -4575,8 +4611,11 @@ fn query_stored_run() -> ExitCode {
         } else {
             None
         };
-        execute_indexed_query(&index, report.as_ref(), &request.query, newer_query)
-            .map_err(|error| error.to_string())
+        execute_indexed_query(&index, report.as_ref(), &request.query, newer_query).map_err(
+            |error| {
+                left_out_or_missing(run, test_filter.as_ref(), &request.query, error).to_string()
+            },
+        )
     })();
     match result {
         Ok(output) => {

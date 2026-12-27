@@ -958,10 +958,10 @@ pub(crate) fn credit(
             add(".", test.name, entry);
         }
     }
-    let (tests, outcomes) = entries
-        .into_iter()
-        .map(|((package, name), entry)| written(package, name, entry, measured))
-        .unzip();
+    let entries = entries.iter().collect::<Vec<_>>();
+    let written =
+        crate::threads::parallel_map(&entries, |(key, entry)| written(key, entry, measured));
+    let (tests, outcomes) = written.into_iter().unzip();
     CppRecorded {
         evidence: OwnedEvidence {
             global: Vec::new(),
@@ -991,38 +991,32 @@ fn only_wraps(listed: &[Listed], process: &Process) -> Option<usize> {
 }
 
 fn written(
-    package: String,
-    name: String,
-    entry: Entry,
+    (package, name): &(String, String),
+    entry: &Entry,
     measured: &Measured,
 ) -> (OwnedTestEvidence, OwnedTestOutcome) {
-    let mut probes = BTreeMap::new();
-    let mut vectors = Vec::new();
-    for number in &entry.reached {
-        for probe in measured.proven.get(number).into_iter().flatten() {
-            probes.insert(*probe, ARM_TAKEN);
-        }
-        if let Some((decision, key)) = measured.ways.get(number) {
-            vectors.push(PackedVector {
-                decision: *decision,
-                key: *key,
-            });
-        }
-    }
+    let reached = entry.reached.iter();
+    let proven = reached
+        .clone()
+        .filter_map(|number| measured.proven.get(number));
+    let probes = proven.flatten().map(|probe| (*probe, ARM_TAKEN)).collect();
+    let ways = reached.filter_map(|number| measured.ways.get(number));
+    let vectors = ways.map(|&(decision, key)| PackedVector { decision, key });
+    let vectors = vectors.collect();
     let runner = RUNNERS[entry.runner].to_owned();
     let outcome = OwnedTestOutcome {
         name: name.clone(),
         package: package.clone(),
-        file: entry.file,
+        file: entry.file.clone(),
         status: entry.status.clone(),
         runner: runner.clone(),
         attributed: true,
         setup: entry.setup,
     };
     let test = OwnedTestEvidence {
-        name,
-        package,
-        status: entry.status,
+        name: name.clone(),
+        package: package.clone(),
+        status: entry.status.clone(),
         duration_ms: entry.milliseconds,
         runner,
         tags: Vec::new(),

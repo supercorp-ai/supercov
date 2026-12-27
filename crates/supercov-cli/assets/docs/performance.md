@@ -243,14 +243,15 @@ Each completed run stores compressed evidence and metadata under
 `.supercov/runs/<run-id>/`. Query views are derived from that evidence rather
 than stored as a full report for every filter.
 
-Most of a large run is its query index, `query-index.v1.bin`: on a suite of
-about 400 tests with per-test evidence, 160 MB of a 216 MB run, beside 58 MB of
-evidence. The index is a cache. Supercov builds it again from the evidence the
-first time the run is queried without it, so a CI job that keeps runs as an
-artifact can leave it out:
+Most of a large run is its query index, `query-index.v1.bin`: 48 MB for Jinja's
+suite, beside 6 MB of evidence. Asking about the passed or the failed tests
+alone (`--filter`), or about some of them, adds an index of those,
+`filtered-*.index`. An index is a cache. Supercov builds it again from the
+evidence the first time a question needs it, so a CI job that keeps runs as an
+artifact can leave them out:
 
 ```sh supercov-example
-tar czf supercov-runs.tgz --exclude 'query-index.v1.bin' .supercov/runs
+tar czf supercov-runs.tgz --exclude 'query-index.v1.bin' --exclude 'filtered-*' .supercov/runs
 ```
 
 A run also keeps the view its reports read (`run-view.json.gz`, a few

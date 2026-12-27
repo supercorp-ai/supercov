@@ -129,6 +129,64 @@ impl PartialEq<Id> for &str {
     }
 }
 
+/// Ids in one order, held once however many results name the same ones: what
+/// reached a point is what its confidence was judged by, and a clone is a
+/// count. It serializes as the list it holds.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct IdList(Arc<[Id]>);
+
+impl IdList {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Deref for IdList {
+    type Target = [Id];
+    fn deref(&self) -> &[Id] {
+        &self.0
+    }
+}
+
+impl FromIterator<Id> for IdList {
+    fn from_iter<T: IntoIterator<Item = Id>>(ids: T) -> Self {
+        Self(ids.into_iter().collect())
+    }
+}
+
+impl From<Vec<Id>> for IdList {
+    fn from(ids: Vec<Id>) -> Self {
+        Self(ids.into())
+    }
+}
+
+impl<'l> IntoIterator for &'l IdList {
+    type Item = &'l Id;
+    type IntoIter = std::slice::Iter<'l, Id>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl fmt::Debug for IdList {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, formatter)
+    }
+}
+
+impl Serialize for IdList {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize> PartialEq<[&str; N]> for IdList {
+    fn eq(&self, other: &[&str; N]) -> bool {
+        *self.0 == other[..]
+    }
+}
+
 #[cfg(test)]
 impl Id {
     /// Whether two ids hold one copy of their text, which is the point of them.
