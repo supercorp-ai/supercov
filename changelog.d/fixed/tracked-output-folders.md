@@ -1,0 +1,1 @@
+- Files that git tracks in a folder named `build`, `dist`, `target`, `coverage` or the like are now in the copy Supercov runs your tests in. They were left out as build output, so a test that loads one failed under Supercov, and a Go project with a package named `build` did not compile. What git ignores there is still left out.
