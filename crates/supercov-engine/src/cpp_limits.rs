@@ -1,0 +1,190 @@
+//! Runs a program with a mutant on for as long as it may, and ends it with all
+//! it started.
+//!
+//! A mutant may loop, ask for all the memory there is, or crash. The processor
+//! time a run takes is the system's to limit, and the time it waits is watched
+//! here.
+
+use std::collections::HashMap;
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::fault_process::Launch;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    Passed,
+    Failed,
+    TimedOut,
+}
+
+/// The memory a program may have at first.
+#[cfg(any(target_os = "linux", windows))]
+const MEMORY: u64 = 4 << 30;
+
+/// Stops what runs too long. A process that waits takes no processor time.
+#[derive(Default)]
+pub(crate) struct Watch(Mutex<HashMap<u32, (Instant, Tree)>>);
+
+/// How long a run may take in all.
+fn wall(processor: Duration) -> Duration {
+    (processor * 2).max(Duration::from_secs(2))
+}
+
+impl Watch {
+    pub(crate) fn patrol(&self, over: &AtomicBool) {
+        while !over.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+            let now = Instant::now();
+            let running = self.0.lock().expect("what runs");
+            for (_, tree) in running.values().filter(|(limit, _)| *limit < now) {
+                tree.stop();
+            }
+        }
+    }
+}
+
+/// A process and everything it started: the group it leads.
+#[cfg(unix)]
+struct Tree(i32);
+
+#[cfg(unix)]
+impl Tree {
+    fn stop(&self) {
+        // SAFETY: the group is the process's own, made for it when it began,
+        // and the process is not waited for before it is out of the watch.
+        unsafe { libc::kill(-self.0, libc::SIGKILL) };
+    }
+}
+
+#[cfg(unix)]
+impl Watch {
+    /// Runs `command`, which may take this much of a `processor`, with a limit
+    /// on its memory if it is `limited`.
+    pub(crate) fn run(&self, mut command: Command, processor: Duration, limited: bool) -> Ended {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        let timer = libc::itimerval {
+            it_interval: libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            it_value: libc::timeval {
+                tv_sec: processor.as_secs() as _,
+                tv_usec: processor.subsec_micros() as _,
+            },
+        };
+        // SAFETY: `setitimer` and `setrlimit` only change the new process,
+        // and allocate nothing.
+        unsafe {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                if limited {
+                    let memory = libc::rlimit {
+                        rlim_cur: MEMORY,
+                        rlim_max: MEMORY,
+                    };
+                    libc::setrlimit(libc::RLIMIT_AS, &memory);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = limited;
+                // Where Linux hands what a crash leaves to a program, only a
+                // limit of one byte keeps it from doing so.
+                let least = cfg!(target_os = "linux").into();
+                let none = libc::rlimit {
+                    rlim_cur: least,
+                    rlim_max: least,
+                };
+                libc::setrlimit(libc::RLIMIT_CORE, &none);
+                libc::setitimer(libc::ITIMER_PROF, &timer, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        command.process_group(0);
+        // fault-site: cpp-limits.run
+        let Ok(mut child) = command.launch() else {
+            return Ended::Failed;
+        };
+        let leader = child.id().cast_signed();
+        let registered = crate::child_signal_guard::register_group(&child);
+        let running = || self.0.lock().expect("what runs");
+        running().insert(child.id(), (Instant::now() + wall(processor), Tree(leader)));
+        // SAFETY: waits for this process without reaping it, so that its
+        // number, and its group's, stay its own until what it left is ended.
+        unsafe {
+            let mut about: libc::siginfo_t = std::mem::zeroed();
+            while libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut about,
+                libc::WEXITED | libc::WNOWAIT,
+            ) != 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+            }
+        }
+        running().remove(&child.id());
+        Tree(leader).stop();
+        drop(registered);
+        match child.wait() {
+            Ok(status) if status.success() => Ended::Passed,
+            Ok(status) if matches!(status.signal(), Some(libc::SIGPROF | libc::SIGKILL)) => {
+                Ended::TimedOut
+            }
+            _ => Ended::Failed,
+        }
+    }
+}
+
+/// A process and everything it started: the job it is in.
+#[cfg(windows)]
+struct Tree(std::sync::Arc<crate::process_supervision::JobHandle>);
+
+#[cfg(windows)]
+impl Tree {
+    fn stop(&self) {
+        self.0.end(crate::process_supervision::JOB_ENDED);
+    }
+}
+
+/// What Windows ends a process with that took more processor time than its job
+/// may, and what [`Tree::stop`] does.
+#[cfg(windows)]
+const OVER: [i32; 2] = [1816, crate::process_supervision::JOB_ENDED];
+
+#[cfg(windows)]
+impl Watch {
+    /// Runs `command`, which may take this much of a `processor`, with a limit
+    /// on its memory if it is `limited`.
+    pub(crate) fn run(&self, mut command: Command, processor: Duration, limited: bool) -> Ended {
+        let memory = limited.then_some(MEMORY);
+        let Ok(job) = crate::process_supervision::JobHandle::limited(processor, memory) else {
+            return Ended::Failed;
+        };
+        let job = std::sync::Arc::new(job);
+        // fault-site: cpp-limits.run-in-a-job
+        let Ok(mut child) = command.launch() else {
+            return Ended::Failed;
+        };
+        if job.assign(&child).is_err() {
+            // One that has ended already is in no job.
+            return match child.wait() {
+                Ok(status) if status.success() => Ended::Passed,
+                _ => Ended::Failed,
+            };
+        }
+        let running = || self.0.lock().expect("what runs");
+        let watched = (Instant::now() + wall(processor), Tree(job.clone()));
+        running().insert(child.id(), watched);
+        let status = child.wait();
+        running().remove(&child.id());
+        job.terminate();
+        match status {
+            Ok(status) if status.success() => Ended::Passed,
+            Ok(status) if status.code().is_some_and(|code| OVER.contains(&code)) => Ended::TimedOut,
+            _ => Ended::Failed,
+        }
+    }
+}

@@ -10,7 +10,6 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,11 +18,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::cpp_build::environment;
 use crate::cpp_evidence::{Case, Program};
+use crate::cpp_limits::{Ended, Watch};
 use crate::cpp_project::State;
 use crate::cpp_strong::{Results, Work, verdict};
 use crate::cpp_yard::Yard;
 use crate::fault_fs as fs;
-use crate::fault_process::Launch;
 use crate::strong_driver::StrongPass;
 use crate::strong_plan::Verdict;
 
@@ -37,7 +36,7 @@ const UNITY: usize = 4;
 const OWN: &str = "SUPERCOV_CPP_";
 
 /// More names than this are not given to a process.
-const LONGEST: usize = 100_000;
+const LONGEST: usize = if cfg!(windows) { 20_000 } else { 100_000 };
 
 /// What starting a process costs besides the program, in microseconds.
 const SPAWN: u64 = 3_000;
@@ -56,10 +55,6 @@ const TUNABLES: &str = "GLIBC_TUNABLES";
 
 /// The one that fills what memory a program is given.
 const FILLS: &str = "glibc.malloc.perturb=85";
-
-/// The memory a program may have at first.
-#[cfg(target_os = "linux")]
-const MEMORY: u64 = 4 << 30;
 
 /// How a program runs, from the fastest to the one that disturbs it least.
 const PRIVATE: usize = 0;
@@ -282,13 +277,6 @@ impl Runnable {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ended {
-    Passed,
-    Failed,
-    TimedOut,
-}
-
 /// What a run showed.
 struct Ran {
     ended: Ended,
@@ -302,30 +290,6 @@ impl Ran {
     fn complete(&self, chosen: &Chosen) -> bool {
         self.ended != Ended::Passed || self.began >= chosen.as_ref().map_or(0, Vec::len)
     }
-}
-
-/// Stops what runs too long. A process that waits takes no CPU time.
-#[derive(Default)]
-struct Watch(Mutex<HashMap<i32, Instant>>);
-
-impl Watch {
-    fn patrol(&self, over: &std::sync::atomic::AtomicBool) {
-        while !over.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(10));
-            let now = Instant::now();
-            let running = self.0.lock().expect("what runs");
-            for (process, _) in running.iter().filter(|(_, limit)| **limit < now) {
-                stop(*process);
-            }
-        }
-    }
-}
-
-/// Ends a process and everything it started.
-fn stop(leader: i32) {
-    // SAFETY: the group is the process's own, made for it when it began, and
-    // the process is not waited for before it is out of the watch.
-    unsafe { libc::kill(-leader, libc::SIGKILL) };
 }
 
 /// The mutant of a run: its number, and what it is to a program under test.
@@ -402,7 +366,7 @@ impl Judge<'_> {
                 }
                 processor *= 3;
             }
-            let ended = self.start(command, processor, way);
+            let ended = self.watch.run(command, processor, way == PRIVATE);
             // fault-site: cpp-judge.page
             let told = fs::read(&page).unwrap_or_default();
             yard.restore();
@@ -468,7 +432,9 @@ impl Judge<'_> {
         let mut command = Command::new(binary);
         let given = self.environment.iter();
         let given = given.filter(|(name, _)| !name.to_string_lossy().starts_with(OWN));
-        command.arg0(&arguments[0]).env_clear();
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::arg0(&mut command, &arguments[0]);
+        command.env_clear();
         for (name, value) in given {
             match value.to_str().filter(|_| runnable.script) {
                 Some(value) => command.env(name, placed(value)),
@@ -486,7 +452,7 @@ impl Judge<'_> {
         }
         // What memory a program is given holds, as `FILLED` has it for variables.
         let tunes = |word: &String| word.starts_with(TUNABLES);
-        if !program.environment.iter().any(tunes) {
+        if cfg!(target_os = "linux") && !program.environment.iter().any(tunes) {
             command.env(TUNABLES, FILLS);
         }
         if let Some((name, value)) = setting {
@@ -501,80 +467,6 @@ impl Judge<'_> {
             command.current_dir(&program.directory);
         }
         command
-    }
-
-    fn start(&self, mut command: Command, processor: Duration, way: usize) -> Ended {
-        let wall = (processor * 2).max(Duration::from_secs(2));
-        let timer = libc::itimerval {
-            it_interval: libc::timeval {
-                tv_sec: 0,
-                tv_usec: 0,
-            },
-            it_value: libc::timeval {
-                tv_sec: processor.as_secs() as _,
-                tv_usec: processor.subsec_micros() as _,
-            },
-        };
-        let limited = way == PRIVATE;
-        // SAFETY: `setitimer` and `setrlimit` only change the new process,
-        // and allocate nothing.
-        unsafe {
-            command.pre_exec(move || {
-                #[cfg(target_os = "linux")]
-                if limited {
-                    let memory = libc::rlimit {
-                        rlim_cur: MEMORY,
-                        rlim_max: MEMORY,
-                    };
-                    libc::setrlimit(libc::RLIMIT_AS, &memory);
-                }
-                #[cfg(not(target_os = "linux"))]
-                let _ = limited;
-                // Where Linux hands what a crash leaves to a program, only a
-                // limit of one byte keeps it from doing so.
-                let least = cfg!(target_os = "linux").into();
-                let none = libc::rlimit {
-                    rlim_cur: least,
-                    rlim_max: least,
-                };
-                libc::setrlimit(libc::RLIMIT_CORE, &none);
-                libc::setitimer(libc::ITIMER_PROF, &timer, std::ptr::null_mut());
-                Ok(())
-            });
-        }
-        command.process_group(0);
-        // fault-site: cpp-judge.start
-        let Ok(mut child) = command.launch() else {
-            return Ended::Failed;
-        };
-        let leader = child.id().cast_signed();
-        let registered = crate::child_signal_guard::register_group(&child);
-        let running = || self.watch.0.lock().expect("what runs");
-        running().insert(leader, Instant::now() + wall);
-        // SAFETY: waits for this process without reaping it, so that its
-        // number, and its group's, stay its own until what it left is ended.
-        unsafe {
-            let mut about: libc::siginfo_t = std::mem::zeroed();
-            while libc::waitid(
-                libc::P_PID,
-                child.id(),
-                &mut about,
-                libc::WEXITED | libc::WNOWAIT,
-            ) != 0
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
-            }
-        }
-        running().remove(&leader);
-        stop(leader);
-        drop(registered);
-        match child.wait() {
-            Ok(status) if status.success() => Ended::Passed,
-            Ok(status) if matches!(status.signal(), Some(libc::SIGPROF | libc::SIGKILL)) => {
-                Ended::TimedOut
-            }
-            _ => Ended::Failed,
-        }
     }
 
     /// Whether these tests pass in this way without a mutant.

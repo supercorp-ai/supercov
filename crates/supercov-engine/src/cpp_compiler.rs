@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use object::{Object, ObjectSection};
+use object::{Object, ObjectSection, ObjectSymbol};
 use serde::{Deserialize, Serialize};
 
 use crate::cpp_msvc::{self, Cl};
@@ -86,6 +86,9 @@ pub(crate) struct Compiled {
     /// The project's files in it where it only compiled as the author wrote
     /// them.
     pub(crate) plain: Vec<String>,
+    /// Whether only what was compiled of a file says which mutants it has.
+    #[serde(default)]
+    pub(crate) by_region: bool,
 }
 
 /// The name a program was started by.
@@ -560,7 +563,9 @@ impl Compile {
         };
         let filled = self.place.mutates && self.major().is_some_and(|major| major >= 12);
         let filled = filled.then_some(&FILLED);
-        let guarded = self.place.mutates && !self.asked.arguments.iter().any(is_bare);
+        // MinGW's older ones ask for another library then.
+        let guarded = self.place.mutates && !cfg!(windows);
+        let guarded = guarded && !self.asked.arguments.iter().any(is_bare);
         let guarded = guarded.then_some(&GUARDED);
         let more = quiet.iter().chain(filled).chain(guarded).chain(more);
         self.command(kept.chain(more.map(OsString::from)))
@@ -885,6 +890,7 @@ impl Compile {
                 object,
                 files: BTreeMap::new(),
                 plain: plain.clone(),
+                by_region: false,
             };
             let marks = marks(&mut bytes, self.cl == Some(Cl::Microsoft));
             if self.cl == Some(Cl::Microsoft) && !marks.is_empty() {
@@ -892,6 +898,10 @@ impl Compile {
                 let _ = fs::write(&compiled.object, &bytes);
             }
             for mark in marks {
+                if mark == cpp_msvc::BY_REGION {
+                    compiled.by_region = true;
+                    continue;
+                }
                 let place = firsts.partition_point(|(first, ..)| *first <= mark);
                 let Some((first, kept, file)) = firsts[..place].last() else {
                     continue;
@@ -1216,6 +1226,11 @@ fn marks(bytes: &mut [u8], among_directives: bool) -> Vec<u32> {
     let Ok(file) = object::File::parse(&*bytes) else {
         return Vec::new();
     };
+    // What an assembler for Windows, or a template, has a name for.
+    let of_windows = file.format() == object::BinaryFormat::Coff;
+    let symbols = file.symbols().filter(|_| of_windows);
+    let named = symbols.filter_map(|symbol| cpp_msvc::site(symbol.name().ok()?.as_bytes()));
+    let named = named.collect::<Vec<_>>();
     if among_directives {
         let directives = file.section_by_name(".drectve");
         let range = directives.and_then(|section| section.file_range());
@@ -1228,6 +1243,7 @@ fn marks(bytes: &mut [u8], among_directives: bool) -> Vec<u32> {
             text[word.clone()].fill(b' ');
         }
         let mut marks = found.into_iter().map(|(mark, _)| mark).collect::<Vec<_>>();
+        marks.extend(named);
         marks.sort_unstable();
         marks.dedup();
         return marks;
@@ -1238,6 +1254,7 @@ fn marks(bytes: &mut [u8], among_directives: bool) -> Vec<u32> {
         .filter_map(|section| section.data().ok())
         .flat_map(|data| data.as_chunks::<4>().0)
         .map(|number| u32::from_le_bytes(*number))
+        .chain(named)
         .collect::<Vec<_>>();
     marks.sort_unstable();
     marks.dedup();

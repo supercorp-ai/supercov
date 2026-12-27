@@ -116,6 +116,18 @@ pub(crate) struct CppFile {
     pub(crate) places: Vec<(usize, usize)>,
 }
 
+impl CppFile {
+    /// Whether nothing says that a region was left out: `marks` is what was
+    /// compiled of the file.
+    pub(crate) fn is_compiled(&self, region: usize, marks: &BTreeSet<u32>) -> bool {
+        let mut around = std::iter::successors(Some(region), |region| self.regions[*region].outer);
+        around.all(|region| {
+            let region = &self.regions[region];
+            !region.marked || marks.contains(&region.number)
+        })
+    }
+}
+
 /// What nothing that runs is in.
 const SKIPPED: &[&str] = &[
     "template_parameter_list",
@@ -2425,6 +2437,7 @@ impl<'s> Collector<'s> {
             self.out.mutants.push(CppMutant {
                 number,
                 site,
+                region: self.regions.at(at.0),
                 mutator,
                 replacement,
                 at: operator,
@@ -2515,6 +2528,7 @@ impl<'s> Collector<'s> {
             self.out.mutants.push(CppMutant {
                 number,
                 site: first,
+                region: self.regions.at(at.0),
                 mutator: "LogicalOperator",
                 replacement: if and { "||" } else { "&&" },
                 at: operator,

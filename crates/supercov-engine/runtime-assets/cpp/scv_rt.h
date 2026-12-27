@@ -181,10 +181,17 @@ __SCV_SHARED void __scv_flush(unsigned kind, const char *name, unsigned length) 
 
 #ifdef __SCV_MUTANTS
 /* In `scv_mut.h`. */
+#ifdef _WIN32
+__SCV_SHARED void __scv_switch(void);
+__SCV_SHARED void __scv_again(char **);
+__SCV_SHARED void __scv_told(const char *, const char *);
+__SCV_SHARED void __scv_settled(char);
+#else
 extern void __scv_switch(void);
 extern void __scv_again(char **);
 extern void __scv_told(const char *, const char *);
 extern void __scv_settled(char);
+#endif
 #endif
 
 #ifdef __linux__
@@ -258,6 +265,9 @@ __SCV_SHARED void __cdecl __scv_start(void) {
     int later;
     if (__scv_s[0]) return;
     __scv_s[0] = 1;
+#ifdef __SCV_MUTANTS
+    __scv_switch();
+#endif
     __scv_letters(name, 0, "SUPERCOV_CPP_EVIDENCE");
     at = (unsigned)GetEnvironmentVariableW(name, path, 4000);
     if (!at || at >= 4000) return;
@@ -316,6 +326,9 @@ __SCV_SHARED void __cdecl __scv_start(void) {
     at = 0;
     while (GetCommandLineW()[at]) at++;
     __scv_flush(11, (const char *)GetCommandLineW(), at * 2);
+#ifdef __SCV_MUTANTS
+    __scv_again(0);
+#endif
     atexit(__scv_finish);
 }
 #ifdef _MSC_VER
