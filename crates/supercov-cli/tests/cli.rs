@@ -31517,6 +31517,42 @@ console.log("seen=" + JSON.stringify({
     assert!(!failed.stdout().contains("seen="), "{}", failed.stdout());
 }
 
+/// Python starts while the project is read, and waits for the plan: the run is
+/// the same as one whose command started afterwards, and a run that fails
+/// before its command has run nothing of it.
+#[cfg(unix)]
+#[test]
+fn python_starts_while_the_project_is_read() {
+    // Not a version manager's script, which is not known to start Python.
+    let real = "import os, sys; print(os.path.realpath(sys.executable), end='')";
+    let mut python = std::process::Command::new("python3");
+    let python = python.args(["-c", real]).output().unwrap();
+    let python = String::from_utf8(python.stdout).unwrap();
+    let project = Project::empty("early-python");
+    project.write("w.py", "def double(n):\n    return n * 2 if n > 1 else n\n");
+    project.write(
+        "test_w.py",
+        "import os, unittest, w\nclass W(unittest.TestCase):\n    def test_double(self):\n        print('gate', os.environ.get('SUPERCOV_GATE'))\n        self.assertEqual(w.double(2), 4)\n",
+    );
+    let command = ["--", &python, "-m", "unittest"];
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let summary = |fault: &str| {
+        let ran = project.supercov_with(&command, &[("SUPERCOV_TEST_FAULT", fault)]);
+        assert_eq!(ran.code(), 0, "{fault}: {}", ran.stderr());
+        let hidden = ran.stdout().contains("gate None");
+        assert!(hidden, "the test sees no gate: {}", ran.stdout());
+        // The gate is made only where the command is one that waits.
+        let made = ran.stderr().contains("test fault at early-gate");
+        assert_eq!(made, !fault.is_empty());
+        project.supercov(&["runs", "latest", "--json"]).json()["data"]["coverage"].clone()
+    };
+    assert_eq!(summary(""), summary("early-gate"));
+    let failed = project.supercov_with(&command, &[("SUPERCOV_SOURCE_ROOTS", "nowhere")]);
+    assert_eq!(failed.code(), 1, "{}", failed.stderr());
+    assert!(!failed.stdout().contains("gate"), "{}", failed.stdout());
+}
+
 /// Modern Node copies NODE_OPTIONS onto test workers' command lines. Programs
 /// that inspect or forward process.execArgv must see their own flags in order.
 #[test]

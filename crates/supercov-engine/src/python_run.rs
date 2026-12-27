@@ -28,7 +28,7 @@ use crate::{
         Archived, ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
         recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
     },
-    orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan},
+    orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan_started},
     process_supervision::{CommandSpec, SupervisionOptions},
     python_evidence::{PythonFrontendRun, build_python_frontend_run},
     python_project::{PreparedPythonProject, prepare_python_project, python_integrity_inputs},
@@ -398,6 +398,27 @@ fn run_direct_python_in(
         }
 
         let adapter_started = Instant::now();
+        let python_directory = work_directory.join("python");
+        let runtime_directory = python_directory.join("runtime");
+        let evidence_directory = python_directory.join("evidence");
+        let plan_path = python_directory.join("plan.json");
+        write_runtime(&runtime_directory)?;
+        let command = CommandSpec {
+            program: request.command[0].clone().into(),
+            arguments: request.command[1..].iter().map(OsString::from).collect(),
+            cwd: root.clone(),
+            environment: Some(environment(
+                &root,
+                &request.run_id,
+                &runtime_directory,
+                &plan_path,
+                &evidence_directory,
+            )),
+            captured_output: None,
+            keep_failed_output: false,
+            console: None,
+        };
+        let early = crate::early_start::Beside::of(&command);
         let roots = crate::source_discovery::ExplicitSourceRoots::from_environment(&root, ambient)
             .map_err(|error| error.to_string())?;
         let project: PreparedPythonProject = prepare_python_project(&root, roots.as_ref())?;
@@ -418,11 +439,6 @@ fn run_direct_python_in(
             "python",
             python_integrity_inputs(&project.files, &request.command).assertion_paths(),
         )?;
-        let python_directory = work_directory.join("python");
-        let runtime_directory = python_directory.join("runtime");
-        let evidence_directory = python_directory.join("evidence");
-        let plan_path = python_directory.join("plan.json");
-        write_runtime(&runtime_directory)?;
         fs::create_dir_all(&evidence_directory).map_err(|error| error.to_string())?;
         let mut plan = crate::python_instrumenter::PythonProbePlan {
             assertion_sites: assertion_sites(&source_inputs.files),
@@ -462,24 +478,10 @@ fn run_direct_python_in(
             test: ExecutionPhase {
                 name: "test".into(),
                 kind: PhaseKind::Test,
-                command: CommandSpec {
-                    program: request.command[0].clone().into(),
-                    arguments: request.command[1..].iter().map(OsString::from).collect(),
-                    cwd: root.clone(),
-                    environment: Some(environment(
-                        &root,
-                        &request.run_id,
-                        &runtime_directory,
-                        &plan_path,
-                        &evidence_directory,
-                    )),
-                    captured_output: None,
-                    keep_failed_output: false,
-                    console: None,
-                },
+                command,
             },
         };
-        let execution = run_supervised(&plan, diagnostics, "no run was published")?;
+        let execution = run_supervised(&plan, early, diagnostics, "no run was published")?;
         let test_command_ms = elapsed_ms(test_started);
 
         let publication_started = Instant::now();
@@ -918,11 +920,12 @@ fn metadata_id_hint(run_id: &str) -> String {
 /// `then`, what that left undone.
 pub(crate) fn run_supervised(
     plan: &ExecutionPlan,
+    early: crate::early_start::Beside,
     diagnostics: &mut dyn std::io::Write,
     then: &str,
 ) -> Result<crate::orchestration::ExecutionResult, String> {
     let options = SupervisionOptions::from_environment().map_err(|error| error.to_string())?;
-    let execution = execute_plan(plan, options, diagnostics, |_, _| Ok(()))
+    let execution = execute_plan_started(plan, Some(early), options, diagnostics)
         .map_err(|error| error.to_string())?;
     uninterrupted(execution, then)
 }
