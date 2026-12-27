@@ -1570,12 +1570,12 @@ out of the build. Muter says that they survived; Supercov does not list them.
 
 They differ on five, all in Vapor: killed for Muter, survived for Supercov.
 With only that change in the source, `swift test` passed three times of three
-for each of them. Vapor's tests fail now and then with no mutant at all.
-Supercov runs a test that failed again, and without the mutant, before it says
-killed. Of Muter's 98 verdicts there, 10 were not the same in its three runs;
-of Supercov's 265, 3 were not the same in four. Now and then the tests end in a
-crash of their own, which leaves a tool nothing to judge by: such a run was
-made again, for either tool, and is not in the times.
+for each of them. Vapor's tests crash now and then with no mutant at all, in
+three of nine plain runs. Supercov runs a test that failed again, and without
+the mutant, before it says killed. Of Muter's 98 verdicts there, 10 were not
+the same in its three runs; of Supercov's 265, 3 were not the same in four. A
+run that such a crash left with nothing to judge by was made again, for either
+tool, and is not in the times.
 
 A verdict can also differ from run to run where a test hangs on the order of a `Set`
 or a `Dictionary`, which Swift makes anew for each process. It did for one
