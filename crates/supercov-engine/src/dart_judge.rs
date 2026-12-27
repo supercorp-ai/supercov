@@ -2157,7 +2157,7 @@ mod tests {
         let said = judged(World {
             stopped: true,
             mutants: vec![(1, vec![0], Vec::new()), (2, vec![1], Vec::new())],
-            ..world(|ask| (ask.mutant == 1).then(|| Err(Ended::Stopped)))
+            ..world(|ask| (ask.mutant == 1).then_some(Err(Ended::Stopped)))
         });
         assert_eq!(said.verdicts, ["2 survived"]);
         assert!(said.early.is_empty());

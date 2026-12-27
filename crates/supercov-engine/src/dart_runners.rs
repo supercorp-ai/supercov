@@ -798,7 +798,8 @@ for line in it.makefile():
             most: 4,
             ..Size::ONE
         };
-        let runners = Place::new().started(Listener::HERE, size, "single");
+        let place = Place::new();
+        let runners = place.started(Listener::HERE, size, "single");
         assert_eq!(said(runners.run(job(1, "pass"))), passed_in(0));
         let next = runners.ask(job(1, "pass"));
         assert!(next.recv_timeout(Duration::from_millis(300)).is_err());
@@ -837,13 +838,16 @@ for line in it.makefile():
             most: 2,
             ..Size::ONE
         };
-        let runners = Place::new().started(Listener::HERE, two, "run");
+        let place = Place::new();
+        let runners = place.started(Listener::HERE, two, "run");
         let beside = runners.ask(after(30.0, job(1, "pass once")));
         let mut late = job(2, "hang");
         late["wall"] = 1.into();
         assert_eq!(said(runners.run(late)).0, "late");
         assert!(beside.try_recv().is_err());
         assert_eq!(runners.started(), 2);
+        drop(runners);
+        assert_eq!(beside.recv().unwrap(), Err(Ended::Stopped));
     }
 
     /// Jobs that leave the processor idle make room for more, and those that
@@ -857,7 +861,8 @@ for line in it.makefile():
             each: 2.0,
             ..Size::ONE
         };
-        let runners = Place::new().started(Listener::HERE, size, "run");
+        let place = Place::new();
+        let runners = place.started(Listener::HERE, size, "run");
         let limit = || {
             runners
                 .shared
@@ -886,7 +891,8 @@ for line in it.makefile():
             each: 0.1,
             ..size
         };
-        let runners = Place::new().started(Listener::HERE, size, "run");
+        let place = Place::new();
+        let runners = place.started(Listener::HERE, size, "run");
         let waits = [(); 9].map(|()| runners.ask(after(0.4, job(1, "pass"))));
         let limit = || {
             runners

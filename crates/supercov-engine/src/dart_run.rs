@@ -133,8 +133,9 @@ pub fn run_direct_dart(
         }
 
         let workspace_started = Instant::now();
-        recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
-        let beside = beside_copy(&root, &lock).map_err(|error| error.to_string())?;
+        let recovered = recover_cached_workspace(&root, &lock);
+        let beside = recovered.and_then(|_| beside_copy(&root, &lock));
+        let beside = beside.map_err(|error| error.to_string())?;
         let dependencies = Dependencies::start(&root, beside("dependencies"));
         let repository = WorkspaceRepository::start(&root, beside("repository"));
         let left = crate::dart_workspace::not_copied(&root, &project);
