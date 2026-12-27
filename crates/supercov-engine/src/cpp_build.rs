@@ -2,7 +2,7 @@
 //!
 //! `ctest` runs what was built before, and what was built in the project has
 //! no probes in it. So the copy gets a build of its own: with the settings
-//! CMake kept of the project's, and in the directory of the same name, for
+//! CMake or Meson kept of the project's, and in the directory of the same name, for
 //! the user's command to find it where it looks.
 
 use std::collections::BTreeSet;
@@ -70,6 +70,26 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     .map(|word| word.trim_start_matches("./").to_owned())
 }
 
+/// What Meson does besides setting a build up.
+const MESON_COMMANDS: [&str; 9] = [
+    "--version",
+    "compile",
+    "configure",
+    "devenv",
+    "dist",
+    "install",
+    "introspect",
+    "subprojects",
+    "test",
+];
+
+fn is_meson(word: &str) -> bool {
+    matches!(
+        word.rsplit('/').next(),
+        Some("meson" | "meson.py" | "meson.exe")
+    )
+}
+
 fn makes(word: &str) -> bool {
     matches!(word, "gmake" | "make")
 }
@@ -121,6 +141,18 @@ impl Says {
         })
     }
 
+    fn runs_meson(&self) -> bool {
+        self.words.iter().any(|word| is_meson(word))
+    }
+
+    /// Whether it sets a build up with Meson itself: `meson setup build`, and
+    /// `meson build` as it was once written.
+    fn sets_up(&self) -> bool {
+        self.words
+            .windows(2)
+            .any(|pair| is_meson(&pair[0]) && !MESON_COMMANDS.contains(&pair[1].as_str()))
+    }
+
     /// Whether it builds what it tests: a build system's own target for the
     /// tests does not.
     fn builds(&self) -> bool {
@@ -154,9 +186,21 @@ impl Says {
     }
 }
 
-/// A build with CMake, in a directory of the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum System {
+    CMake,
+    Meson,
+}
+
+/// Whether Meson set a build up in this directory.
+pub(crate) fn is_of_meson(directory: &Path) -> bool {
+    directory.join("meson-private").is_dir()
+}
+
+/// A build with CMake or Meson, in a directory of the project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Build {
+    system: System,
     /// Relative to the project: empty where that is the project's own.
     pub(crate) directory: String,
     /// Whether the project has one there.
@@ -166,10 +210,15 @@ pub(crate) struct Build {
 /// The builds the command needs, of those `files` found: the ones it names,
 /// or else the only one there is.
 pub(crate) fn builds(root: &Path, files: &CppFiles, says: &Says) -> Vec<Build> {
-    if says.configures() {
+    if says.configures() || says.sets_up() {
         return Vec::new();
     }
     let of = |directory: &str, configured| Build {
+        system: if configured && is_of_meson(&root.join(directory)) {
+            System::Meson
+        } else {
+            System::CMake
+        },
         directory: directory.to_owned(),
         configured,
     };
@@ -179,15 +228,22 @@ pub(crate) fn builds(root: &Path, files: &CppFiles, says: &Says) -> Vec<Build> {
         return named;
     }
     let asked = says.after("--test-dir").chain(says.after("--build"));
-    let asked = asked.filter(|directory| !directory.starts_with(['/', '$', '-']));
+    let asked = asked.filter(|directory| is_inside(directory));
     let asked = asked.map(|directory| directory.trim_end_matches('/'));
-    let asked = asked.filter(|directory| !directory.is_empty() && !directory.contains(".."));
     let asked = asked.collect::<BTreeSet<_>>();
     if !asked.is_empty() && root.join("CMakeLists.txt").is_file() {
         return asked
             .into_iter()
             .map(|directory| of(directory, false))
             .collect();
+    }
+    if says.runs_meson() && root.join("meson.build").is_file() {
+        let asked = says.after("-C").filter(|name| is_inside(name));
+        let asked = asked.map(|directory| Build {
+            system: System::Meson,
+            ..of(directory.trim_end_matches('/'), false)
+        });
+        return asked.take(1).collect();
     }
     // A makefile somebody wrote builds what it tests.
     let makes = MAKEFILES.iter().any(|name| root.join(name).is_file());
@@ -200,10 +256,18 @@ pub(crate) fn builds(root: &Path, files: &CppFiles, says: &Says) -> Vec<Build> {
     }
 }
 
+/// Whether what a command calls a directory is one in the project.
+fn is_inside(directory: &str) -> bool {
+    !directory.is_empty() && !directory.starts_with(['/', '$', '-']) && !directory.contains("..")
+}
+
 /// A step before the tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Step {
     pub(crate) name: String,
+    pub(crate) program: &'static str,
+    /// What it runs with besides.
+    pub(crate) settings: Vec<(OsString, OsString)>,
     pub(crate) arguments: Vec<OsString>,
 }
 
@@ -309,14 +373,22 @@ impl Build {
     /// The name its settings are kept by.
     fn script(&self) -> String {
         let name = self.directory.replace('/', "+");
-        format!("configure/{name}.cmake")
+        let ending = match self.system {
+            System::CMake => "cmake",
+            System::Meson => "meson",
+        };
+        format!("configure/{name}.{ending}")
     }
 
     /// Whether the last run of this copy built it with the same settings.
     pub(crate) fn is_current(&self, state: &State, root: &Path, workspace: &Path) -> bool {
         // fault-site: cpp-build.is-current
         let before = fs::read(state.0.join(self.script())).unwrap_or_default();
-        before == self.text(root, workspace).0.as_bytes()
+        let now = match self.system {
+            System::CMake => self.text(root, workspace).0,
+            System::Meson => self.of_meson(root, workspace).text(),
+        };
+        before == now.as_bytes()
     }
 
     fn text(&self, root: &Path, workspace: &Path) -> (String, Vec<OsString>) {
@@ -336,6 +408,29 @@ impl Build {
     ) -> Result<Vec<Step>, String> {
         let mut steps = Vec::new();
         let into = workspace.join(&self.directory);
+        if self.system == System::Meson {
+            let given = self.of_meson(root, workspace);
+            if !into.join("meson-private/coredata.dat").is_file() {
+                state.keep_text(&self.script(), given.text().as_bytes())?;
+                let tools = state.tools();
+                let settings = given.settings.into_iter();
+                steps.push(Step {
+                    name: "configure".into(),
+                    program: "meson",
+                    settings: settings
+                        .map(|(name, value)| (name.into(), wrapped(&tools, value.into())))
+                        .collect(),
+                    arguments: given.options.into_iter().map(OsString::from).collect(),
+                });
+            }
+            steps.push(Step {
+                name: "build".into(),
+                program: "meson",
+                settings: Vec::new(),
+                arguments: vec!["compile".into(), "-C".into(), into.into_os_string()],
+            });
+            return Ok(steps);
+        }
         if !into.join("CMakeCache.txt").is_file() {
             let (script, options) = self.text(root, workspace);
             state.keep_text(&self.script(), script.as_bytes())?;
@@ -364,6 +459,8 @@ impl Build {
             let arguments = first;
             steps.push(Step {
                 name: "configure".into(),
+                program: "cmake",
+                settings: Vec::new(),
                 arguments,
             });
         }
@@ -377,6 +474,8 @@ impl Build {
             }
             steps.push(Step {
                 name: "build".into(),
+                program: "cmake",
+                settings: Vec::new(),
                 arguments,
             });
         }
@@ -423,14 +522,99 @@ fn moved(value: &str, roots: &BTreeSet<String>, to: &str) -> String {
     moved
 }
 
-/// The directories below `workspace` that CMake configured a build in.
+/// How Meson sets a build up.
+struct Meson {
+    options: Vec<String>,
+    /// The compilers it found the first time.
+    settings: Vec<(&'static str, String)>,
+}
+
+impl Meson {
+    fn text(&self) -> String {
+        format!("{:?}\n{:?}\n", self.settings, self.options)
+    }
+}
+
+impl Build {
+    /// What Meson was given when somebody set the project's build up, with
+    /// paths in the project as the copy's.
+    fn of_meson(&self, root: &Path, workspace: &Path) -> Meson {
+        let directory = root.join(&self.directory);
+        let read = |name: &str| {
+            // fault-site: cpp-build.of-meson
+            let text = fs::read(directory.join(name)).unwrap_or_default();
+            String::from_utf8_lossy(&text).into_owned()
+        };
+        let slashed = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let roots = BTreeSet::from([slashed(root)]);
+        let to = slashed(workspace);
+        let mut options = vec!["setup".to_owned()];
+        let given = given_to_meson(&read("meson-private/cmd_line.txt"));
+        options.extend(given.iter().map(|option| moved(option, &roots, &to)));
+        let about =
+            |name: &str| serde_json::from_str::<serde_json::Value>(&read(name)).unwrap_or_default();
+        let source = about("meson-info/meson-info.json");
+        let source = source.pointer("/directories/source");
+        let source = source.and_then(serde_json::Value::as_str);
+        let source = source.map_or_else(|| to.clone(), |source| moved(source, &roots, &to));
+        options.extend([slashed(&workspace.join(&self.directory)), source]);
+        let compilers = about("meson-info/intro-compilers.json");
+        let of = |language: &str| {
+            let words = compilers.pointer(&format!("/host/{language}/exelist"))?;
+            let words = words.as_array()?.iter().filter_map(|word| word.as_str());
+            // It looks for these by itself.
+            let words = words.filter(|word| !matches!(*word, "ccache" | "sccache"));
+            Some(words.collect::<Vec<_>>().join(" "))
+        };
+        let settings = [("CC", "c"), ("CXX", "cpp")];
+        let settings = settings
+            .into_iter()
+            .filter_map(|(name, language)| Some((name, of(language)?)));
+        Meson {
+            options,
+            settings: settings.collect(),
+        }
+    }
+}
+
+/// The options in what Meson keeps of a command line: `name = value` below
+/// `[options]`, and below `[properties]` the files that describe a machine.
+fn given_to_meson(text: &str) -> Vec<String> {
+    let mut section = "";
+    let mut given = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('[') {
+            section = line.trim();
+            continue;
+        }
+        let Some((name, value)) = line.split_once(" = ") else {
+            continue;
+        };
+        if section == "[options]" {
+            given.push(format!("-D{name}={value}"));
+        } else if let Some(option) = match name {
+            "cross_file" => Some("--cross-file"),
+            "native_file" => Some("--native-file"),
+            _ => None,
+        } {
+            // A list as Python writes one.
+            let files = value.trim_matches(['[', ']']).split(", ");
+            let files = files.map(|file| file.trim_matches(['\'', '"']));
+            let files = files.filter(|file| !file.is_empty());
+            given.extend(files.map(|file| format!("{option}={file}")));
+        }
+    }
+    given
+}
+
+/// The directories below `workspace` that CMake or Meson set a build up in.
 pub(crate) fn configured_in(workspace: &Path) -> Vec<String> {
     const DEPTH: usize = 5;
     let mut found = Vec::new();
     let mut pending = vec![(String::new(), 0)];
     while let Some((directory, depth)) = pending.pop() {
         let at = workspace.join(&directory);
-        if at.join("CMakeCache.txt").is_file() {
+        if at.join("CMakeCache.txt").is_file() || is_of_meson(&at) {
             found.push(directory.clone());
             if !directory.is_empty() {
                 continue;
@@ -597,9 +781,18 @@ pub(crate) fn is_of_the_copy(workspace: &Path, relative: &Path) -> bool {
         }
     }
     let path = workspace.join(relative);
+    let has = |text: &[u8], what: &[u8]| memchr::memmem::find(text, what).is_some();
+    // What a test says may name the copy; a makefile there that does is of
+    // no use in the project.
+    let says = relative.extension().is_some_and(|ending| {
+        let own = ["log", "txt"].iter().chain(&REPORTS);
+        own.into_iter().any(|own| ending.eq_ignore_ascii_case(own))
+    });
     is_built(&path)
-        // Made of sources with probes: one file of a whole library.
-        || fs::read(&path).is_ok_and(|text| memchr::memmem::find(&text, b"__SCV_").is_some())
+        || fs::read(&path).is_ok_and(|text| {
+            // Made of sources with probes: one file of a whole library.
+            has(&text, b"__SCV_") || !says && has(&text, workspace.to_string_lossy().as_bytes())
+        })
 }
 
 #[cfg(test)]
@@ -695,6 +888,29 @@ mod tests {
         ] {
             assert_eq!(says(command).configuration(), configuration, "{command}");
         }
+    }
+
+    #[test]
+    fn what_meson_was_given_is_given_to_it_again() {
+        let text = "[options]\nbuildtype = debug\nextra = a = b\n\n[properties]\nnative_file = ['/p/one.ini', \"two\"]\ncross_file = []\nother = x\nno entry\n";
+        assert_eq!(
+            given_to_meson(text),
+            [
+                "-Dbuildtype=debug",
+                "-Dextra=a = b",
+                "--native-file=/p/one.ini",
+                "--native-file=two"
+            ]
+        );
+        for (command, sets_up) in [
+            ("meson setup build && meson test -C build", true),
+            ("python3 /opt/meson/meson.py build", true),
+            ("meson test -C build", false),
+            ("ninja -C build test", false),
+        ] {
+            assert_eq!(says(command).sets_up(), sets_up, "{command}");
+        }
+        assert!(!is_inside("../build"));
     }
 
     #[test]
