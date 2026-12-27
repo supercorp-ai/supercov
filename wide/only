@@ -1,11 +1,5 @@
 caffeine
-http4k
-kotliquery
-kotlinpoet-2
-moshi
-ktlint-2
-klaxon
-mockito-kotlin
-vavr
 resilience4j
-kotlin-jdsl
+moshi
+kotlinpoet-1
+petclinic-gradle
