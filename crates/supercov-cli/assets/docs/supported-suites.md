@@ -1295,7 +1295,7 @@ npx supercov -- flutter test
 | Swift Testing, with `swift test` | Exact per test, tests that run at the same time included | Swift 6.2 or newer | Yes |
 | XCTest, with `swift test` | Exact per test, `--parallel` included | Swift 6.2 or newer | Yes |
 | A program of a package, with `swift run` | Aggregate: its coverage counts run-wide | Swift 6.2 or newer | No: it has no tests to run |
-| Swift Testing and XCTest, with `xcodebuild test` | Exact per test, tests that run at the same time included | Xcode 26.3 or newer; the Mac and simulators | Not yet |
+| Swift Testing and XCTest, with `xcodebuild test` | Exact per test, tests that run at the same time included | Xcode 26.3 or newer; the Mac and simulators | Yes |
 
 Swift is measured on Linux and macOS, and not on Windows yet.
 
@@ -1371,6 +1371,7 @@ npx supercov -- swift test --filter ParserTests
 npx supercov mutants -- swift test
 npx supercov -- xcodebuild test -scheme Shop -destination 'platform=macOS'
 npx supercov -- xcodebuild test -scheme Shop -destination 'platform=iOS Simulator,name=iPhone 17'
+npx supercov mutants -- xcodebuild test -scheme Shop -destination 'platform=macOS'
 ```
 
 ## Containers, VMs, and remote execution

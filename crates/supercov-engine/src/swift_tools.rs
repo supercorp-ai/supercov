@@ -39,11 +39,15 @@ macro_rules! sources {
 }
 
 /// Supercov's part, as it lies on the user's machine.
-const SOURCES: [(&str, &str); 9] = sources![
+const SOURCES: [(&str, &str); 13] = sources![
     "package/SupercovProbes.swift",
     "package/SupercovTests.swift",
     "package/sc.c",
     "package/sc.h",
+    "xcode/SupercovHost.swift",
+    "xcode/host.c",
+    "xcode/start.c",
+    "xcode/turn.c",
     "rewriter/Coverage.swift",
     "rewriter/Edits.swift",
     "rewriter/Mutants.swift",
@@ -114,10 +118,10 @@ fn runnable(_file: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The text of one of Supercov's files in a package.
+/// The text of one of Supercov's files.
 pub(crate) fn text_of(name: &str) -> &'static str {
     let mut sources = SOURCES.iter();
-    let found = sources.find(|(path, _)| path.strip_prefix("package/") == Some(name));
+    let found = sources.find(|(path, _)| path.rsplit('/').next() == Some(name));
     found.expect("a file of Supercov's own").1
 }
 

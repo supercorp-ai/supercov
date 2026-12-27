@@ -24,9 +24,6 @@ use crate::swift_tools::{Toolchain, text_of, version};
 use crate::xcode_command::Xcode;
 use crate::xcode_plan::Compiled;
 
-/// The library for tests has nothing that refers to it, and starts by itself.
-const START: &str = "extern void __sc_install(void);\n__attribute__((constructor)) static void start(void) { __sc_install(); }\n";
-
 /// What says how a project is built, by how its name ends.
 const CONFIGURATION: [&str; 7] = [
     ".pbxproj",
@@ -294,7 +291,10 @@ impl Build<'_> {
             ("include/module.modulemap", crate::swift_build::MAP),
             ("sc.c", text_of("sc.c")),
             ("sc_config.h", &settings),
-            ("start.c", START),
+            ("start.c", text_of("start.c")),
+            ("turn.c", text_of("turn.c")),
+            ("host.c", text_of("host.c")),
+            ("SupercovHost.swift", text_of("SupercovHost.swift")),
             ("SupercovProbes.swift", text_of("SupercovProbes.swift")),
             ("SupercovTests.swift", text_of("SupercovTests.swift")),
         ] {
@@ -400,6 +400,15 @@ impl Run<'_> {
     }
 }
 
+/// Where the project in `place` has Supercov's part for `target`, and Xcode's
+/// directory of its platform.
+pub(crate) fn library_of(place: &Path, target: &Target) -> (PathBuf, PathBuf) {
+    let of = |name: &str| value_of(&target.words, name).unwrap_or_default();
+    let platform = Platform::of(of("-target"), of("-sdk"));
+    let developer = platform.developer();
+    (place.join("library").join(platform.name), developer)
+}
+
 /// The oldest system that one of `targets` is built for.
 fn oldest<'a>(targets: impl Iterator<Item = &'a Target>) -> Option<String> {
     let targets = targets.filter_map(|target| value_of(&target.words, "-target"));
@@ -437,17 +446,21 @@ impl Library<'_> {
         let architectures = ["arm64", "x86_64"];
         let done = crate::threads::parallel_map(&architectures, |of| self.of(&place, of));
         done.into_iter().collect::<Result<Vec<()>, _>>()?;
-        for name in ["SupercovProbes", "SupercovTests"] {
-            if name == "SupercovTests" && self.tests.is_none() {
+        for (name, whole) in [
+            ("libSupercovProbes", "libSupercovProbes.dylib"),
+            ("libSupercovTests", "libSupercovTests.dylib"),
+            ("host", "host"),
+        ] {
+            if name != "libSupercovProbes" && self.tests.is_none() {
                 continue;
             }
-            let file = |end: &str| place.join(format!("lib{name}{end}")).display().to_string();
+            let file = |name: &str| place.join(name).display().to_string();
             let words = [
                 "-create",
-                &file("-arm64"),
-                &file("-x86_64"),
+                &file(&format!("{name}-arm64")),
+                &file(&format!("{name}-x86_64")),
                 "-output",
-                &file(".dylib"),
+                &file(whole),
             ];
             self.toolchain.run("lipo", &words, None)?;
         }
@@ -480,7 +493,6 @@ impl Library<'_> {
         };
         let support = format!("{sdk}/System/iOSSupport/System/Library/Frameworks");
         let library = |module: &str, target: &str, more: &[&str]| {
-            let source = format!("{module}.swift");
             let output = at(format!("lib{module}-{architecture}"));
             let installed = at(format!("lib{module}.dylib"));
             let mut words = vec![
@@ -496,7 +508,8 @@ impl Library<'_> {
                 module,
                 "-I",
                 "include",
-                &source,
+                "-framework",
+                "CoreFoundation",
                 "-o",
                 &output,
                 "-Xlinker",
@@ -519,14 +532,16 @@ impl Library<'_> {
             "{architecture}-apple-{name}{environment}.swiftmodule"
         ));
         let module = module.display().to_string();
-        let runtime = compiled("sc.c")?;
+        let (runtime, turn) = (compiled("sc.c")?, compiled("turn.c")?);
         let words = [
+            "SupercovProbes.swift",
             "-emit-module-path",
             &module,
             "-enable-library-evolution",
             "-enable-experimental-feature",
             "BuiltinModule",
             &runtime,
+            &turn,
         ];
         library("SupercovProbes", &target(version), &words)?;
         let Some(tests) = &self.tests else {
@@ -538,7 +553,22 @@ impl Library<'_> {
         let frameworks = developer.join("Library/Frameworks").display().to_string();
         let libraries = developer.join("usr/lib").display().to_string();
         let version = parts(tests).map_or(version, |(_, version, _)| version);
+        let host = at(format!("host-{architecture}"));
         let words = [
+            "-target",
+            &target(version),
+            "-isysroot",
+            sdk,
+            "-framework",
+            "CoreFoundation",
+            "host.c",
+            "-o",
+            &host,
+        ];
+        self.toolchain.run("clang", &words, Some(self.place))?;
+        let words = [
+            "SupercovTests.swift",
+            "SupercovHost.swift",
             &*start,
             &probes,
             "-F",

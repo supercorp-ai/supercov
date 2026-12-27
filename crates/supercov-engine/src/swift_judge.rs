@@ -39,7 +39,7 @@ use crate::swift_tools::{MUTANT_VARIABLE, Toolchain, found};
 
 /// The number that no mutant has: a process gets it that is to run without
 /// one, and leaves no evidence behind.
-const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 
 /// What a set of tests may take beside a multiple of what it took.
 const SPARE: Duration = Duration::from_secs(10);
@@ -73,7 +73,7 @@ impl Results {
     }
 
     /// Whether the pass was told to stop: what that cut short says nothing.
-    fn stopped(&self) -> bool {
+    pub(crate) fn stopped(&self) -> bool {
         self.path.with_file_name(STOPPED_AT).exists()
     }
 
@@ -179,35 +179,35 @@ impl Plan {
 }
 
 /// A test that passed without a mutant.
-struct Test {
-    name: String,
+pub(crate) struct Test {
+    pub(crate) name: String,
     id: String,
-    is_xctest: bool,
+    pub(crate) is_xctest: bool,
     milliseconds: u64,
     place: Option<(String, usize)>,
 }
 
 /// A mutant to be judged.
-struct Judged<'a> {
+pub(crate) struct Judged<'a> {
     id: &'a str,
-    number: u32,
+    pub(crate) number: u32,
     /// The tests that reach it, by their place in [`Trial::tests`].
-    tests: Vec<usize>,
+    pub(crate) tests: Vec<usize>,
     /// Whether code that ran for no test reached it too.
     outside: bool,
 }
 
 /// What starts some tests, and how many it starts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Start {
-    program: PathBuf,
-    arguments: Vec<OsString>,
-    tests: Vec<usize>,
+pub(crate) struct Start {
+    pub(crate) program: PathBuf,
+    pub(crate) arguments: Vec<OsString>,
+    pub(crate) tests: Vec<usize>,
 }
 
 /// How a test process ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Ended {
+pub(crate) enum Ended {
     Passed,
     /// With the line that says so, and the test of XCTest that was running.
     Failed(String, Option<String>),
@@ -218,7 +218,7 @@ enum Ended {
 
 /// What a mutant's tests say of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Said {
+pub(crate) enum Said {
     Survived,
     Killed {
         line: String,
@@ -236,27 +236,33 @@ struct Bundle {
     path: PathBuf,
 }
 
-struct Trial<'a> {
-    built: &'a Built,
+pub(crate) struct Trial<'a> {
+    pub(crate) built: &'a Built,
     /// The user's own `swift test`.
     arguments: &'a [OsString],
-    results: &'a Results,
+    pub(crate) results: &'a Results,
     directory: PathBuf,
-    environment: Vec<(OsString, OsString)>,
+    pub(crate) environment: Vec<(OsString, OsString)>,
     bundles: Vec<Bundle>,
-    tests: Vec<Test>,
-    factor: f64,
+    pub(crate) tests: Vec<Test>,
+    pub(crate) factor: f64,
     /// How long all tests took, and whether they passed.
     whole: Duration,
     sound: bool,
-    memory: u64,
+    pub(crate) memory: u64,
     /// Whether each set of tests passes by itself.
     proved: Mutex<HashMap<Start, Arc<OnceLock<bool>>>>,
     /// What fails now and then with no mutant on, by the line that says so.
     noise: Mutex<BTreeSet<String>>,
     /// Two of the user's commands at once would wait for each other.
-    turn: Mutex<()>,
-    starts: AtomicUsize,
+    pub(crate) turn: Mutex<()>,
+    pub(crate) starts: AtomicUsize,
+    /// What each bundle of an Xcode project ran in.
+    #[cfg(target_os = "macos")]
+    pub(crate) hosts: Vec<crate::xcode_judge::Host>,
+    /// Whether something else ran code of the project too.
+    #[cfg(target_os = "macos")]
+    pub(crate) has_others: bool,
 }
 
 /// Runs the user's `swift test` on what was `built`, and then every mutant of
@@ -282,9 +288,9 @@ fn run(
     let results = Results::open(results)?;
     let _ = fs::write(phase, "running the tests without a mutant");
     let started = Instant::now();
-    let mut command = command_of(&built.toolchain, arguments);
+    let mut command = command_of(&built, arguments);
     command.current_dir(&built.from);
-    let ended = status(&mut command).map_err(|error| format!("swift: {error}"))?;
+    let ended = status(&mut command).map_err(|error| format!("the tests: {error}"))?;
     let whole = started.elapsed();
     let packages = [(built.place.clone(), std::mem::take(&mut built.package))];
     let recorded = read_swift_evidence(&built.copy, &packages, &[0])?;
@@ -369,6 +375,10 @@ fn run(
         noise: Mutex::default(),
         turn: Mutex::default(),
         starts: AtomicUsize::new(0),
+        #[cfg(target_os = "macos")]
+        has_others: crate::xcode_judge::has_others(&built.place),
+        #[cfg(target_os = "macos")]
+        hosts: crate::xcode_judge::settled(&built, crate::xcode_judge::hosts_of(&built.place)),
         built: &built,
     };
     let judging = Instant::now();
@@ -386,9 +396,17 @@ fn run(
     Ok(ended.code().unwrap_or(1))
 }
 
-fn command_of(toolchain: &Toolchain, arguments: &[OsString]) -> Command {
-    let mut command = Command::new(found(&toolchain.environment, "swift"));
-    let environment = toolchain.environment.iter();
+fn command_of(built: &Built, arguments: &[OsString]) -> Command {
+    let program = "swift";
+    #[cfg(target_os = "macos")]
+    let program = built
+        .launch
+        .project
+        .as_ref()
+        .map_or(program, |_| "xcodebuild");
+    let environment = &built.toolchain.environment;
+    let mut command = Command::new(found(environment, program));
+    let environment = environment.iter();
     command
         .args(arguments)
         .env_clear()
@@ -563,13 +581,17 @@ fn escaped(text: &str) -> String {
 }
 
 /// How long some tests may take.
-fn limit(factor: f64, took: Duration) -> Duration {
+pub(crate) fn limit(factor: f64, took: Duration) -> Duration {
     SPARE + took.mul_f64(factor.max(1.0))
 }
 
 impl Trial<'_> {
     /// Judges every mutant, and says how many verdicts were in doubt.
     fn judge_all(&self, judged: &[Judged], workers: usize) -> usize {
+        #[cfg(target_os = "macos")]
+        let judged = self.many_at_once(judged, workers);
+        #[cfg(target_os = "macos")]
+        let judged = judged.as_slice();
         // Those whose failure did not come again are looked at with nothing
         // else running.
         let alone = Mutex::new(Vec::new());
@@ -647,7 +669,7 @@ impl Trial<'_> {
         said.find(|said| !matches!(said, Said::Killed { .. } | Said::Late(_)))
     }
 
-    fn record(&self, mutant: &Judged, said: &Said, started: Instant) {
+    pub(crate) fn record(&self, mutant: &Judged, said: &Said, started: Instant) {
         let (status, by, reason) = match said {
             Said::Survived => ("survived", None, None),
             Said::Killed { by, .. } => ("killed", *by, None),
@@ -719,7 +741,7 @@ impl Trial<'_> {
 
     /// Whether the same tests pass with no mutant on, asked once and only
     /// after they failed with one.
-    fn passes(&self, start: &Start) -> bool {
+    pub(crate) fn passes(&self, start: &Start) -> bool {
         let answer = {
             let mut proved = self.proved.lock().expect("no thread panics");
             proved.entry(start.clone()).or_default().clone()
@@ -749,6 +771,10 @@ impl Trial<'_> {
     /// What starts `tests`: a process for each library and bundle, or for each
     /// suite of theirs, those that took the least first.
     fn starts_of(&self, tests: &[usize], by_suite: bool) -> Vec<Start> {
+        #[cfg(target_os = "macos")]
+        if self.built.launch.project.is_some() {
+            return self.hosted_starts(tests, by_suite);
+        }
         let mut groups = BTreeMap::<_, Vec<usize>>::new();
         for test in tests {
             let one = &self.tests[*test];
@@ -850,13 +876,17 @@ impl Trial<'_> {
 
     /// How long `tests` took: no longer than the whole command, though each
     /// that ran beside others waited for them too.
-    fn took(&self, tests: &[usize]) -> Duration {
+    pub(crate) fn took(&self, tests: &[usize]) -> Duration {
         let took = tests.iter().map(|test| self.tests[*test].milliseconds);
         Duration::from_millis(took.sum()).min(self.whole)
     }
 
     /// Runs one test process with the mutant of that number on.
     fn one(&self, start: &Start, mutant: u32) -> Ended {
+        #[cfg(target_os = "macos")]
+        if self.built.launch.project.is_some() {
+            return self.one_hosted(start, mutant);
+        }
         let mut command = Command::new(&start.program);
         command
             .args(&start.arguments)
@@ -875,6 +905,10 @@ impl Trial<'_> {
 
     /// Runs the user's own command with the mutant of that number on.
     fn everything(&self, mutant: u32) -> Said {
+        #[cfg(target_os = "macos")]
+        if let Some(said) = self.all_hosted(mutant) {
+            return said;
+        }
         if !self.sound {
             return Said::Unclear;
         }
@@ -882,7 +916,14 @@ impl Trial<'_> {
         let mut late = None;
         // It has to fail twice, as a single test has to.
         for _ in 0..2 {
-            let mut command = command_of(&self.built.toolchain, self.arguments);
+            let arguments = self.arguments;
+            #[cfg(target_os = "macos")]
+            let again = crate::xcode_judge::results_in(self.built);
+            #[cfg(target_os = "macos")]
+            let arguments = &crate::xcode_judge::once_more(arguments, &again);
+            let mut command = command_of(self.built, arguments);
+            #[cfg(target_os = "macos")]
+            command.env(crate::xcode_judge::variable(), mutant.to_string());
             command
                 .current_dir(&self.built.from)
                 .env(MUTANT_VARIABLE, mutant.to_string());
@@ -907,7 +948,12 @@ impl Trial<'_> {
     }
 
     /// The test, of those that were started, that a line says has failed.
-    fn culprit(&self, line: &str, running: Option<&str>, tests: &[usize]) -> Option<usize> {
+    pub(crate) fn culprit(
+        &self,
+        line: &str,
+        running: Option<&str>,
+        tests: &[usize],
+    ) -> Option<usize> {
         if let [only] = tests {
             return Some(*only);
         }
@@ -999,12 +1045,19 @@ fn ran_in(line: &str) -> Option<usize> {
 struct Heard {
     failure: Option<(String, Option<String>)>,
     ran: usize,
+    /// What it wrote last.
+    last: String,
 }
 
 /// Starts `command`, and ends it at the first failure it reports, or once it
 /// has taken too long or too much: how it ended, and how many tests it says it
 /// ran. The user's own command runs to its end, which is what counts for it.
-fn watched(command: &mut Command, limit: Duration, memory: u64, stops: bool) -> (Ended, usize) {
+pub(crate) fn watched(
+    command: &mut Command,
+    limit: Duration,
+    memory: u64,
+    stops: bool,
+) -> (Ended, usize) {
     let failed = |line: String| (Ended::Failed(line, None), 0);
     let Ok((read, write)) = std::io::pipe() else {
         return failed("no pipe could be made".into());
@@ -1037,6 +1090,9 @@ fn watched(command: &mut Command, limit: Duration, memory: u64, stops: bool) -> 
             let text = String::from_utf8_lossy(&line);
             running = started_in(&text).or(running);
             heard.ran = heard.ran.max(ran_in(&text).unwrap_or_default());
+            if !text.trim().is_empty() {
+                heard.last = text.trim().chars().take(300).collect();
+            }
             if stops && heard.failure.is_none() && says_failed(&text) {
                 let text = text.trim().chars().take(300).collect();
                 heard.failure = Some((text, running.clone()));
@@ -1078,7 +1134,8 @@ fn watched(command: &mut Command, limit: Duration, memory: u64, stops: bool) -> 
         (None, None, Some(status)) if status.success() => Ended::Passed,
         (None, None, status) => {
             let how = status.map(|status| status.to_string());
-            Ended::Failed(how.unwrap_or_default(), None)
+            let how = [how.unwrap_or_default(), heard.last];
+            Ended::Failed(how.join(": "), None)
         }
     };
     (ended, heard.ran)
@@ -1193,8 +1250,8 @@ mod tests {
         );
         // A command of the user's ends as it does, whatever it says.
         assert_eq!(sh("echo 'a: error: no'", 9, most, false).0, Ended::Passed);
-        let ended = sh("exit 3", 9, most, true).0;
-        assert_eq!(ended, Ended::Failed("exit status: 3".into(), None));
+        let ended = sh("echo no; exit 3", 9, most, true).0;
+        assert_eq!(ended, Ended::Failed("exit status: 3: no".into(), None));
         let late = |why: &str| Ended::Late(why.into());
         assert_eq!(sh("sleep 60", 0, most, true).0, late("no end after 0 s"));
         assert_eq!(
