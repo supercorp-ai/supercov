@@ -73,8 +73,8 @@ const xdebug = 'XDEBUG_MODE=coverage php -d zend_extension=xdebug.so vendor/bin/
 // edits it does. Its own tool is a build with the compiler's coverage on, in
 // a build directory of its own: gcov through gcovr with GCC, llvm-cov with
 // Clang, neither with MC/DC, which GCC has from version 14 on.
-const cmake = ({ options = '', before = '', source, programs, ...rest }) => {
-  const both = (compiler, flags) => `${before}cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ${compiler} -DCMAKE_C_FLAGS="${flags}" -DCMAKE_CXX_FLAGS="${flags}" ${options}`;
+const cmake = ({ options = '', source, programs, ...rest }) => {
+  const both = (compiler, flags) => `cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ${compiler} -DCMAKE_C_FLAGS="${flags}" -DCMAKE_CXX_FLAGS="${flags}" ${options}`;
   const test = 'sh -c "cmake --build build -j4 && ctest --test-dir build -j4"';
   const gcc = '-DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13';
   const clang = '-DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18';
@@ -102,11 +102,6 @@ const fmt = cmake({
 const yaml = cmake({
   edit: 'src/tag.cpp', source: ['include/', 'src/'], programs: 'yaml-cpp-tests',
   options: '-DYAML_CPP_BUILD_TOOLS=OFF -DYAML_CPP_BUILD_TESTS=ON', repo: 'https://github.com/jbeder/yaml-cpp', ref: '0.8.0',
-});
-const leveldb = cmake({
-  edit: 'util/status.cc', source: ['db/', 'table/', 'util/', 'port/', 'helpers/', 'include/'], programs: '*_test*',
-  before: 'git submodule update -q --init --depth 1 && ',
-  options: '-DLEVELDB_BUILD_BENCHMARKS=OFF', repo: 'https://github.com/google/leveldb', ref: '1.23',
 });
 const cjson = cmake({
   edit: 'cJSON.c', source: ['cJSON'], programs: '*_test*',
@@ -232,8 +227,6 @@ const projects = {
   'cpp-fmt-clang': fmt.clang,
   'cpp-yaml': yaml.gcc,
   'cpp-yaml-clang': yaml.clang,
-  'cpp-leveldb': leveldb.gcc,
-  'cpp-leveldb-clang': leveldb.clang,
   'cpp-cjson': cjson.gcc,
   'cpp-cjson-clang': cjson.clang,
   'cpp-cli11': cli11.gcc,
