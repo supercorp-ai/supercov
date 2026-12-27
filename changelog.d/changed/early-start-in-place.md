@@ -1,1 +1,1 @@
-- A Python or Ruby run is shorter: where the command is a Python or Ruby program such as `pytest` or `bundle exec rspec`, its process starts while Supercov reads the project, instead of afterwards.
+- A Python run is shorter: where the command starts Python itself, such as `pytest` or `python -m unittest`, its process starts while Supercov reads the project instead of afterwards.

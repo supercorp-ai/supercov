@@ -416,7 +416,7 @@ fn run_direct_python_in(
             keep_failed_output: false,
             console: None,
         };
-        let early = crate::early_start::Beside::of(&command, "python");
+        let early = crate::early_start::Beside::of(&command);
         let roots = crate::source_discovery::ExplicitSourceRoots::from_environment(&root, ambient)
             .map_err(|error| error.to_string())?;
         let project: PreparedPythonProject = prepare_python_project(&root, roots.as_ref())?;
@@ -478,7 +478,7 @@ fn run_direct_python_in(
                 command,
             },
         };
-        let execution = run_supervised(&plan, Some(early), diagnostics, "no run was published")?;
+        let execution = run_supervised(&plan, early, diagnostics, "no run was published")?;
         let test_command_ms = elapsed_ms(test_started);
 
         let publication_started = Instant::now();
@@ -903,13 +903,21 @@ fn metadata_id_hint(run_id: &str) -> String {
 /// `then`, what that left undone.
 pub(crate) fn run_supervised(
     plan: &ExecutionPlan,
-    early: Option<crate::early_start::Beside>,
+    early: crate::early_start::Beside,
     diagnostics: &mut dyn std::io::Write,
     then: &str,
 ) -> Result<crate::orchestration::ExecutionResult, String> {
     let options = SupervisionOptions::from_environment().map_err(|error| error.to_string())?;
-    let execution = execute_plan_started(plan, early, options, diagnostics)
+    let execution = execute_plan_started(plan, Some(early), options, diagnostics)
         .map_err(|error| error.to_string())?;
+    uninterrupted(execution, then)
+}
+
+/// A command that ran to its end; `then` is what comes of one that did not.
+pub(crate) fn uninterrupted(
+    execution: crate::orchestration::ExecutionResult,
+    then: &str,
+) -> Result<crate::orchestration::ExecutionResult, String> {
     if let Some(signal) = execution.interrupted_signal {
         return Err(format!(
             "the test command was interrupted by {}; {then}",

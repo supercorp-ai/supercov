@@ -59,6 +59,15 @@ impl Limits {
     }
 }
 
+/// What a call to the system that says 0 when it worked came to.
+#[cfg(unix)]
+fn answered(answer: libc::c_int) -> std::io::Result<()> {
+    match answer {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
 /// Calls it again for as long as a signal ends it.
 #[cfg(unix)]
 fn until_done(mut call: impl FnMut() -> std::io::Result<()>) {
@@ -154,10 +163,7 @@ impl Watch {
             let mut about: libc::siginfo_t = std::mem::zeroed();
             until_done(|| {
                 let options = libc::WEXITED | libc::WNOWAIT;
-                match libc::waitid(libc::P_PID, child.id(), &mut about, options) {
-                    0 => Ok(()),
-                    _ => Err(std::io::Error::last_os_error()),
-                }
+                answered(libc::waitid(libc::P_PID, child.id(), &mut about, options))
             });
         }
         running().remove(&child.id());
@@ -260,6 +266,7 @@ mod tests {
         assert!(matches!(none, Ended::Failed(_)));
         let error = Err(std::io::Error::other("gone"));
         assert_eq!(failed_or_passed(error), Ended::Failed("gone".into()));
+        assert!(answered(0).is_ok() && answered(-1).is_err());
         let mut left = 2;
         until_done(|| {
             left -= 1;

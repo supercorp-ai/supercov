@@ -8,7 +8,7 @@ pub(crate) enum EarlyStart {}
 pub(crate) struct Beside;
 
 impl Beside {
-    pub(crate) fn of(_: &CommandSpec, _: &'static str) -> Self {
+    pub(crate) fn of(_: &CommandSpec) -> Self {
         Self
     }
 

@@ -7,8 +7,9 @@
 //! (`wait.cjs`), the first there is, and is told through a pipe what its
 //! environment is once the new copy is in place.
 //!
-//! Python and Ruby run in the project itself. Their process loads Supercov's
-//! runtime while the project is read, and waits before it reads its plan.
+//! Python runs in the project itself. Its process loads Supercov's runtime
+//! while the project is read, and waits before it reads its plan. Ruby's could
+//! too, and gained nothing by it.
 //!
 //! It is the command's process only if it is what would be started then: the
 //! same program, arguments, folder and Node options. Any other is ended, and
@@ -95,16 +96,15 @@ fn starts_with(file: &Path, bytes: &[u8]) -> bool {
     read.is_ok() && start == bytes
 }
 
-/// Whether starting `command` starts `interpreter` -- `python`, `ruby` --
-/// which loads Supercov's runtime before anything of the project's.
-fn is_interpreted(command: &CommandSpec, interpreter: &str) -> bool {
+/// Whether starting `command` starts Python itself, which then loads Supercov's runtime before anything of the project's.
+fn is_python(command: &CommandSpec) -> bool {
     let path = command.environment.iter().flatten();
     let mut path = path.filter(|(name, _)| name == "PATH");
     let path = path.next().map(|(_, value)| value.as_os_str());
     let named = |word: &str| {
         word.rsplit('/')
             .next()
-            .is_some_and(|name| name.starts_with(interpreter))
+            .is_some_and(|name| name.starts_with("python"))
     };
     // Not the script of a version manager, which chooses one by the folder.
     let is_one = |found: PathBuf| {
@@ -123,13 +123,8 @@ fn is_interpreted(command: &CommandSpec, interpreter: &str) -> bool {
         .and_then(|script| script.lines().next())
     else {
         // Options of its own may keep it from loading the runtime.
-        let mut words = command.arguments.iter().map(|word| word.to_string_lossy());
-        let loads = match interpreter {
-            "ruby" => !words.any(|word| word.starts_with("--disable")),
-            _ => words
-                .next()
-                .is_some_and(|word| word == "-m" || !word.starts_with('-')),
-        };
+        let first = command.arguments.first().map(|word| word.to_string_lossy());
+        let loads = first.is_some_and(|word| word == "-m" || !word.starts_with('-'));
         return loads && is_one(found);
     };
     match line.split_whitespace().collect::<Vec<_>>()[..] {
@@ -211,8 +206,8 @@ impl EarlyStart {
 
     /// Starts `command`, a program of `interpreter`'s, whose runtime waits
     /// before it reads its plan; `None` where it is another program's.
-    pub(crate) fn in_place(command: &CommandSpec, interpreter: &str) -> Option<Self> {
-        if !crate::fault::aside(|| is_interpreted(command, interpreter)) {
+    pub(crate) fn in_place(command: &CommandSpec) -> Option<Self> {
+        if !crate::fault::aside(|| is_python(command)) {
             return None;
         }
         let starting = command.command().ok()?;
@@ -266,9 +261,9 @@ impl EarlyStart {
 pub(crate) struct Beside(Option<crate::threads::Thread<Option<EarlyStart>>>);
 
 impl Beside {
-    pub(crate) fn of(command: &CommandSpec, interpreter: &'static str) -> Self {
+    pub(crate) fn of(command: &CommandSpec) -> Self {
         let command = command.clone();
-        let starting = move || EarlyStart::in_place(&command, interpreter);
+        let starting = move || EarlyStart::in_place(&command);
         Self(Some(crate::threads::spawn(starting)))
     }
 
@@ -417,12 +412,11 @@ mod tests {
     }
 
     #[test]
-    fn a_program_of_the_interpreter_s_starts_in_place() {
+    fn a_python_program_starts_in_place() {
         let root = programs();
         let python = root.join("bin/python3");
         for (file, text) in [
             ("bin/python3", "ELF".to_owned()),
-            ("bin/ruby", "ELF".to_owned()),
             ("bin/pytest", format!("#!{}\nrun()\n", python.display())),
             ("bin/tox", "#!/usr/bin/env python3\nrun()\n".to_owned()),
             ("bin/lost", "#!/nowhere/python3\nrun()\n".to_owned()),
@@ -438,7 +432,7 @@ mod tests {
             let runs = std::fs::Permissions::from_mode(0o755);
             std::fs::set_permissions(root.join(file), runs).unwrap();
         }
-        let starts = |command: &str| is_interpreted(&spec(&root, command), "python");
+        let starts = |command: &str| is_python(&spec(&root, command));
         for command in ["python3 -m pytest", "python3 run.py", "pytest -q", "tox"] {
             assert!(starts(command), "{command}");
         }
@@ -457,16 +451,13 @@ mod tests {
             "python run.py",
         ] {
             assert!(!starts(command), "{command}");
-            assert!(EarlyStart::in_place(&spec(&root, command), "python").is_none());
+            assert!(EarlyStart::in_place(&spec(&root, command)).is_none());
         }
-        let ruby = |command: &str| is_interpreted(&spec(&root, command), "ruby");
-        assert!(ruby("ruby -Ilib test.rb"));
-        assert!(!ruby("ruby --disable=rubyopt test.rb"));
         let without = CommandSpec {
             environment: None,
             ..spec(&root, "python3 run.py")
         };
-        assert!(!is_interpreted(&without, "python"));
+        assert!(!is_python(&without));
         std::fs::remove_dir_all(root).unwrap();
     }
 
