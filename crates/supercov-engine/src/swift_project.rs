@@ -184,6 +184,10 @@ mod tests {
             "node_modules/f.swift",
             ".build/g.swift",
             "out/workspace-state.json",
+            "derived/Build/Products/h.swift",
+            "derived/Logs/i.txt",
+            "Copied/Build/Products/j.swift",
+            "Carthage/Checkouts/k.swift",
         ] {
             let file = root.join(file);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -202,6 +206,7 @@ mod tests {
         assert_eq!(
             files.sources,
             [
+                "Copied/Build/Products/j.swift",
                 "Other/Loose.swift",
                 "Sources/Shop/Tests/Kept.swift",
                 "root.swift"
@@ -229,7 +234,7 @@ mod tests {
         );
         assert_eq!(
             files.outputs,
-            [".build".to_owned(), "out".to_owned()].into()
+            [".build", "derived", "out"].map(str::to_owned).into()
         );
         // A directory that cannot be listed, below the root.
         #[cfg(unix)]

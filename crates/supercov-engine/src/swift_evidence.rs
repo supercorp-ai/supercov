@@ -164,9 +164,10 @@ fn without_place(id: &str) -> &str {
 
 /// The `File.swift` and the `1` of such a name.
 fn place_in(id: &str) -> Option<(String, usize)> {
-    let mut parts = id.rsplit_once('/')?.1.split(':');
-    let (file, line) = (parts.next()?, parts.next()?);
-    Some((file.to_owned(), line.parse().ok()?))
+    let (file, rest) = id.rsplit_once('/')?.1.split_once(':')?;
+    let line = rest.split_once(':').map_or(rest, |(line, _)| line);
+    let line = line.parse().ok();
+    line.map(|line| (file.to_owned(), line))
 }
 
 /// The probes marked in one test's part of a file.
