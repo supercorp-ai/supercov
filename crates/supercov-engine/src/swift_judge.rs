@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::child_signal_guard::{
-    ChildSignalGuard, kill_group, process_group, register_group, status,
+    ChildSignalGuard, kill_group, kill_tree, process_group, register_group, status,
 };
 use crate::fault_fs as fs;
 use crate::fault_process::Launch as _;
@@ -57,6 +57,9 @@ const OFTEN: usize = TIMES - 2;
 
 /// How often a test process is looked at.
 const LOOK: Duration = Duration::from_millis(5);
+
+/// How long what a process wrote may take to arrive once it has ended.
+const LEFT: Duration = Duration::from_secs(2);
 
 /// The verdicts, as they are reached.
 pub(crate) struct Results {
@@ -1171,8 +1174,9 @@ pub(crate) fn watched(
     };
     let _registered = register_group(&child);
     let (tell, told) = mpsc::channel();
-    let heard = crate::threads::spawn(move || {
-        let mut heard = Heard::default();
+    let heard = Arc::new(Mutex::new(Heard::default()));
+    let hears = heard.clone();
+    crate::threads::background(move || {
         let mut read = BufReader::new(read);
         let mut line = Vec::new();
         while read
@@ -1180,7 +1184,8 @@ pub(crate) fn watched(
             .is_ok_and(|count| count > 0)
         {
             let text = String::from_utf8_lossy(&line);
-            heard.running = started_in(&text).or(heard.running);
+            let mut heard = hears.lock().expect("no thread panics");
+            heard.running = started_in(&text).or(heard.running.take());
             heard.ran = heard.ran.max(ran_in(&text).unwrap_or_default());
             if !text.trim().is_empty() {
                 heard.last = text.trim().chars().take(300).collect();
@@ -1192,7 +1197,6 @@ pub(crate) fn watched(
             }
             line.clear();
         }
-        heard
     });
     let mut late = None;
     let status = loop {
@@ -1214,12 +1218,18 @@ pub(crate) fn watched(
             break None;
         }
     };
-    // What it started and left behind would keep the pipe open.
-    kill_group(&mut child);
+    // What it started and left behind would keep the pipe open. On Linux
+    // `swift test` starts the tests in a group of their own.
     if status.is_none() {
+        kill_tree(&mut child);
         let _ = child.wait();
+    } else {
+        kill_group(&mut child);
     }
-    let heard = heard.join().unwrap_or_default();
+    // What a process that is gone left in such a group is nowhere to be found,
+    // and is not waited for.
+    while told.recv_timeout(LEFT).is_ok() {}
+    let heard = std::mem::take(&mut *heard.lock().expect("no thread panics"));
     let ended = match (heard.failure, late, status) {
         (Some((line, running)), ..) => Ended::Failed(line, running),
         (None, Some(why), _) => Ended::Late(why),
@@ -1382,6 +1392,34 @@ mod tests {
         };
         assert_eq!(running.as_deref(), Some(".C/test"));
         let late = |why: &str| Ended::Late(why.into());
+        // What it started in a group of its own ends with it, and holds
+        // nothing up where it is the only one that is left.
+        let apart = "perl -e 'setpgrp; sleep 60' & echo $! > \"$0\"; ";
+        let place = std::env::temp_dir().join(format!("supercov-apart-{}", std::process::id()));
+        let apart_then = |then: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", &format!("{apart}{then}")]).arg(&place);
+            let ended = watched(&mut command, Duration::from_secs(1), most, false).0;
+            let started = std::fs::read_to_string(&place).unwrap();
+            (ended, started.trim().parse::<i32>().unwrap())
+        };
+        let since = Instant::now();
+        let (ended, started) = apart_then("wait");
+        assert_eq!(ended, late("no end after 1 s"));
+        // SAFETY: signal 0 only asks whether there is such a process.
+        let is_there = |process| unsafe { libc::kill(process, 0) } == 0;
+        while is_there(started) {
+            assert!(
+                since.elapsed() < Duration::from_secs(9),
+                "it is still there"
+            );
+            std::thread::sleep(LOOK);
+        }
+        let (ended, started) = apart_then("sleep 0.3; echo no; exit 3");
+        assert_eq!(ended, Ended::Failed("exit status: 3: no".into(), None));
+        // SAFETY: it was started here.
+        unsafe { libc::kill(started, libc::SIGKILL) };
+        std::fs::remove_file(&place).unwrap();
         assert_eq!(sh("sleep 60", 0, most, true).0, late("no end after 0 s"));
         assert_eq!(
             sh("sleep 60", 50, 1024, true).0,
