@@ -31,6 +31,7 @@
 #if defined(__STDC_HOSTED__) && !__STDC_HOSTED__
 /* A program without a C library has nowhere to write to. */
 static __attribute__((unused)) unsigned char __scv_h[__SCV_N];
+#define __SCV_PROGRAM(file)
 #else
 
 #ifdef __APPLE__
@@ -265,6 +266,8 @@ __SCV_SHARED void __scv_begins(const char *file, const char *test) {
     while (test && *test && at < sizeof text) text[at++] = *test++;
     __scv_flush(4, text, at);
 }
+/* At the end of a file with a `main`: the program is of this file. */
+#define __SCV_PROGRAM(file) static __attribute__((constructor)) void __scv_program(void) { __scv_flush(7, file, __scv_length(file)); }
 /* `p` for one that passed, `f` that failed, `s` that was skipped. */
 __SCV_SHARED void __scv_ends(char how) { __scv_flush(5, &how, 1); }
 

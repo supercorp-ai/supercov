@@ -1,0 +1,302 @@
+//! What a C or C++ file declares, for `crate::source_units`.
+//!
+//! Read as the instrumenter reads it: with the file's own macros put aside
+//! and one branch of each `#if`. What is not understood belongs to what it
+//! stands in, so that a change there is one of the whole file.
+
+use tree_sitter::{Node, Parser};
+
+use crate::cpp_lex::Lexed;
+use crate::cpp_macros::Macros;
+use crate::source_units::{Item, Outline, universally_significant};
+
+/// The comments between two tokens, but for what speaks to Supercov.
+fn comments(source: &str, from: usize, to: usize, found: &mut Vec<(usize, usize)>) {
+    let mut at = from;
+    while let Some(start) = source[at..to].find('/').map(|start| at + start) {
+        let text = &source[start..to];
+        let length = if text.starts_with("/*") {
+            text.find("*/").map_or(text.len(), |end| end + 2)
+        } else {
+            // A `\` at a line's end has the next go on.
+            let ends = text.match_indices('\n').map(|(end, _)| end);
+            let mut ends = ends.filter(|end| !text[..*end].trim_end_matches('\r').ends_with('\\'));
+            ends.next().unwrap_or(text.len())
+        };
+        at = start + length;
+        if !universally_significant(&source[start..at]) {
+            found.push((start, at));
+        }
+    }
+}
+
+fn collapsed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn children(node: Node) -> Vec<Node> {
+    node.named_children(&mut node.walk()).collect()
+}
+
+/// The declarator in a declarator that has the name.
+fn innermost(declarator: Node) -> Node {
+    let mut at = declarator;
+    loop {
+        let inner = at.child_by_field_name("declarator");
+        // `T &&a` and `T...a` say so of no field.
+        let of_a_reference = matches!(
+            at.kind(),
+            "reference_declarator" | "variadic_declarator" | "parenthesized_declarator"
+        );
+        let inner = inner.or_else(|| at.named_child(0).filter(|_| of_a_reference));
+        let Some(inner) = inner else {
+            return at;
+        };
+        at = inner;
+    }
+}
+
+/// `int *, const T &`: what tells an overload from another.
+fn parameters(source: &str, list: Node) -> String {
+    let one = |parameter: &Node| {
+        let declarator = parameter.child_by_field_name("declarator");
+        let end = parameter
+            .child_by_field_name("default_value")
+            .map_or(parameter.end_byte(), |value| value.start_byte());
+        let named = declarator.map(innermost);
+        let named = named.filter(|name| name.kind().ends_with("identifier"));
+        let text = match named {
+            Some(name) => format!(
+                "{}{}",
+                &source[parameter.start_byte()..name.start_byte()],
+                &source[name.end_byte()..end]
+            ),
+            None => source[parameter.start_byte()..end].to_owned(),
+        };
+        collapsed(text.trim_end().trim_end_matches('='))
+    };
+    let all = children(list);
+    let all = all.iter().filter(|one| one.kind() != "comment").map(one);
+    all.collect::<Vec<_>>().join(", ")
+}
+
+/// A function's name, with what it takes, and what kind it is.
+fn function(source: &str, node: Node, of_a_type: bool) -> Option<(String, &'static str)> {
+    let mut declarator = node.child_by_field_name("declarator")?;
+    while declarator.kind() != "function_declarator" {
+        let inner = declarator.child_by_field_name("declarator");
+        declarator = inner.or_else(|| declarator.named_child(0))?;
+    }
+    let name = declarator.child_by_field_name("declarator")?;
+    let list = declarator.child_by_field_name("parameters")?;
+    let name = collapsed(&source[name.byte_range()]);
+    let kind = if of_a_type || name.contains("::") {
+        "method"
+    } else {
+        "function"
+    };
+    Some((format!("{name}({})", parameters(source, list)), kind))
+}
+
+fn is_a_scope(node: Node) -> bool {
+    matches!(node.kind(), "translation_unit" | "declaration_list")
+}
+
+pub(crate) fn outline(source: &str, cpp: bool) -> Outline {
+    let bytes = source.as_bytes();
+    let mut found = Vec::new();
+    let mut strings = Vec::new();
+    let mut at = 0;
+    for token in &Lexed::of(bytes).tokens {
+        comments(source, at, token.start, &mut found);
+        if bytes[token.start..token.end].contains(&b'"') {
+            strings.push((token.start, token.end));
+        }
+        at = token.end;
+    }
+    comments(source, at, source.len(), &mut found);
+
+    let mut macros = Macros::default();
+    macros.collect(bytes);
+    macros.classify();
+    let masked = macros.mask(bytes);
+    let mut parser = Parser::new();
+    let grammar = if cpp {
+        tree_sitter_cpp::LANGUAGE
+    } else {
+        tree_sitter_c::LANGUAGE
+    };
+    let language = parser.set_language(&grammar.into());
+    language.expect("the grammar is of this parser's version");
+    let tree = parser.parse(&masked.text, None);
+    let tree = tree.expect("a parser with a language and no limit parses");
+
+    let mut declarations = Vec::new();
+    // Each with where its declaration begins, and whether it is of a type.
+    let mut left = vec![(tree.root_node(), None, false)];
+    while let Some((node, begins, of_a_type)) = left.pop() {
+        let start = begins.unwrap_or(node.start_byte());
+        let mut begun = None;
+        let body = node.child_by_field_name("body");
+        let mut inside = of_a_type;
+        let declared = match node.kind() {
+            "function_definition" if !node.has_error() => function(source, node, of_a_type),
+            // `TEST_CASE("a name") { … }` is a call and a block.
+            "compound_statement" if node.parent().is_some_and(is_a_scope) => {
+                let call = node.prev_named_sibling();
+                let call = call.filter(|call| call.kind() == "expression_statement");
+                begun = call.map(|call| call.start_byte());
+                call.map(|call| (collapsed(&source[call.byte_range()]), "test"))
+            }
+            "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+                if body.is_some() =>
+            {
+                inside = true;
+                let kind = match node.kind() {
+                    "class_specifier" => "class",
+                    "struct_specifier" => "struct",
+                    "union_specifier" => "union",
+                    _ => "enum",
+                };
+                let name = node.child_by_field_name("name");
+                let name = name.map(|name| collapsed(&source[name.byte_range()]));
+                name.map(|name| (name, kind))
+            }
+            _ => None,
+        };
+        let begins = (node.kind() == "template_declaration").then_some(start);
+        // What a function declares is a part of it.
+        let ends = declared.is_some()
+            && matches!(node.kind(), "function_definition" | "compound_statement");
+        if let Some((name, kind)) = declared {
+            declarations.push(Item {
+                name,
+                kind,
+                start: begun.unwrap_or(start),
+                end: node.end_byte(),
+                inert: false,
+            });
+        }
+        if !ends {
+            let inner = children(node).into_iter().rev();
+            left.extend(inner.map(|child| (child, begins, inside)));
+        }
+    }
+    Outline {
+        comments: found,
+        strings,
+        declarations,
+        separator: "::",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::source_units::{Code, code};
+
+    fn read(source: &str) -> Code {
+        code("a.cpp", source).unwrap()
+    }
+
+    fn declared(path: &str, source: &str) -> Vec<String> {
+        let units = code(path, source).unwrap().units.into_iter().skip(1);
+        units
+            .map(|unit| format!("{} {} {}", unit.kind, unit.path, unit.line))
+            .collect()
+    }
+
+    fn changed(before: &str, after: &str) -> Vec<String> {
+        let (before, after) = (read(before), read(after));
+        let (before, after) = (before.by_path(), after.by_path());
+        assert!(before.keys().eq(after.keys()), "{before:?} {after:?}");
+        let changed = before.iter();
+        let changed = changed.filter(|(path, unit)| after[*path].digest != unit.digest);
+        changed.map(|(path, _)| (*path).to_owned()).collect()
+    }
+
+    #[test]
+    fn everything_a_file_declares_is_named() {
+        let source = "#include <a.h>
+#define API
+namespace shop {
+enum class Kind : char { one, two };
+template <typename T>
+class API Price : public Base {
+public:
+    explicit Price(int start = 1) : start_(start) {}
+    ~Price() = default;
+    int of(const T &one, int (*with)(int), int rest[2], T &&...more) const { return 1; }
+    int of() { struct In { int f() { return 1; } }; return [] { return 2; }(); }
+    bool operator==(const Price &) const { return true; }
+    struct Line { int size() const { return 3; } };
+private:
+    int start_;
+};
+template <typename T>
+int Price<T>::late(unsigned long) { return 1; }
+}
+#ifdef A
+static int *twice(void) { return 0; }
+#else
+static int *twice(void) { return 1; }
+#endif
+extern \"C\" { union Both { int a; }; }
+int old(a) int a; { return a; }
+TEST(Prices, AreRight) { check(1); }
+TEST_CASE(\"prices are right\") { check(1); }
+";
+        assert_eq!(
+            declared("a.cpp", source),
+            [
+                "enum Kind 4",
+                "class Price 5",
+                "method Price::Price(int) 8",
+                "method Price::~Price() 9",
+                "method Price::of(const T &, int (*)(int), int [2], T &&...) 10",
+                "method Price::of() 11",
+                "method Price::operator==(const Price &) 12",
+                "struct Price::Line 13",
+                "method Price::Line::size() 13",
+                "method Price<T>::late(unsigned long) 17",
+                "function twice(void) 21",
+                "function twice(void)#2 23",
+                "union Both 25",
+                "function TEST(Prices, AreRight) 27",
+                "test TEST_CASE(\"prices are right\") 28",
+            ]
+        );
+        let c = "struct class { int new; };\nint this(struct class *new) { return new->new; }\n";
+        assert_eq!(
+            declared("a.c", c),
+            ["struct class 1", "function this(struct class *) 2"]
+        );
+    }
+
+    #[test]
+    fn a_change_is_one_of_the_declaration_it_is_in() {
+        let source = "#define SIZE 1
+int of(int a) { return a + 2; }
+class C { int b = 3; int d() { return 4; } };
+TEST_CASE(\"a\") { check(5); }
+int broken( { return 6; }
+";
+        let of = |number: &str| changed(source, &source.replace(number, "0"));
+        assert_eq!(of("1"), [""]);
+        assert_eq!(of("2"), ["of(int)"]);
+        assert_eq!(of("3"), ["C"]);
+        assert_eq!(of("4"), ["C::d()"]);
+        assert_eq!(of("5"), ["TEST_CASE(\"a\")"]);
+        assert_eq!(of("6"), [""]);
+    }
+
+    #[test]
+    fn comments_change_nothing_and_text_does() {
+        let source = "/* one */ int a; // two \\\n three\n\nconst char *b = \"// d\";\nint c = 4 / 2; // last";
+        let bare = "int a;\nconst char *b = \"// d\";\nint c = 4 / 2;";
+        assert_eq!(changed(source, bare), Vec::<String>::new());
+        assert_eq!(read(source).semantic, read(bare).semantic);
+        assert_eq!(changed(source, &source.replace("// d", "// e")), [""]);
+        // Where one says something to Supercov, it is no longer prose.
+        assert_eq!(changed(source, &source.replace("last", "supercov")), [""]);
+    }
+}

@@ -117,6 +117,8 @@ pub(crate) struct Process {
     framework: usize,
     tests: Vec<Test>,
     rest: BTreeSet<u32>,
+    /// The file its `main` is in.
+    file: Option<String>,
 }
 
 struct Record<'a> {
@@ -223,6 +225,10 @@ fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
                 process.finished = true;
                 process.exit = String::from_utf8_lossy(record.name).parse().ok();
             }
+            7 => {
+                let file = String::from_utf8_lossy(record.name).replace('\\', "/");
+                process.file.get_or_insert(file);
+            }
             _ => {}
         }
         let reached = match &mut running {
@@ -284,6 +290,8 @@ pub(crate) struct Listed {
     pub(crate) name: String,
     pub(crate) command: Vec<String>,
     pub(crate) directory: PathBuf,
+    /// The build file it is declared in.
+    pub(crate) file: Option<PathBuf>,
     pub(crate) status: String,
     pub(crate) milliseconds: Option<u64>,
 }
@@ -350,6 +358,21 @@ pub(crate) fn listed(text: &str) -> Vec<Listed> {
     tests
 }
 
+/// Where each test in the text of a `CTestTestfile.cmake` is declared.
+pub(crate) fn declared(text: &str) -> BTreeMap<String, PathBuf> {
+    let one = |line: &str| {
+        let rest = line.strip_prefix("set_tests_properties(")?;
+        let (name, rest) = rest.split_once(" PROPERTIES ")?;
+        let (_, places) = rest.split_once("_BACKTRACE_TRIPLES \"")?;
+        // `[=[a name]=]`, or as it is.
+        let name = name.trim_start_matches(['[', '=']);
+        let name = name.trim_end_matches([']', '=']).trim_matches('"');
+        let (file, _) = places.split_once(';')?;
+        Some((name.to_owned(), PathBuf::from(file)))
+    };
+    text.lines().filter_map(one).collect()
+}
+
 /// What the run has to say of a test, or of what ran outside each.
 #[derive(Debug, Default)]
 struct Entry {
@@ -378,14 +401,23 @@ pub(crate) struct Naming<'a> {
     pub(crate) workspace: &'a Path,
     /// The directories builds are in, relative to it.
     pub(crate) builds: &'a [String],
-    /// The project's tests.
-    pub(crate) tests: &'a [String],
+    /// The project's files, its tests first.
+    pub(crate) files: &'a [String],
+    /// How many of them are tests.
+    pub(crate) tests: usize,
 }
 
 impl Naming<'_> {
     /// `path` in the project, and in its build if it is in one.
     fn local(&self, path: &Path) -> Option<String> {
         let path = crate::workspace::lexical_normalize(path)?;
+        // CMake names a directory as the shell does, by a link where it was
+        // entered by one.
+        let path = if path.starts_with(self.workspace) {
+            path
+        } else {
+            path.canonicalize().ok()?
+        };
         let local = path.strip_prefix(self.workspace).ok()?;
         let builds = self.builds.iter().filter(|build| !build.is_empty());
         let mut inside = builds.filter_map(|build| local.strip_prefix(build).ok());
@@ -425,7 +457,22 @@ impl Naming<'_> {
             file.strip_suffix(path)
                 .is_some_and(|before| before.is_empty() || before.ends_with('/'))
         };
-        self.tests.iter().find(same).cloned()
+        self.files.iter().find(same).cloned()
+    }
+}
+
+impl Listed {
+    /// The file of its own: of the program it is, unless that is a part of
+    /// the product, or where it is declared.
+    fn file(&self, naming: &Naming, process: Option<&Process>) -> Option<String> {
+        let program = process.and_then(|process| naming.file(process.file.as_ref()?));
+        let declared = || naming.local(self.file.as_ref()?);
+        let is_a_test = |file: &String| naming.files[..naming.tests].contains(file);
+        program
+            .clone()
+            .filter(is_a_test)
+            .or_else(declared)
+            .or(program)
     }
 }
 
@@ -543,6 +590,7 @@ pub(crate) fn credit(
             told[own] = true;
             let test = &listed[own];
             let entry = Entry {
+                file: test.file(naming, Some(&process)),
                 runner: CTEST,
                 status: test.status.clone(),
                 milliseconds: test.milliseconds,
@@ -572,6 +620,7 @@ pub(crate) fn credit(
             None => process.finished && Some(process.began) != last,
         };
         let entry = Entry {
+            file: process.file.as_ref().and_then(|file| naming.file(file)),
             status: if ended_well { "passed" } else { "failed" }.into(),
             milliseconds: Some(process.ended.saturating_sub(process.began) / 1_000_000),
             reached: process.rest,
@@ -582,6 +631,7 @@ pub(crate) fn credit(
     for (test, told) in listed.into_iter().zip(told) {
         if !told {
             let entry = Entry {
+                file: test.file(naming, None),
                 runner: CTEST,
                 status: test.status,
                 milliseconds: test.milliseconds,
@@ -698,7 +748,8 @@ mod tests {
         let naming = Naming {
             workspace: Path::new("/w"),
             builds: &builds,
-            tests: &files,
+            files: &files,
+            tests: 1,
         };
         let recorded = credit(processes, tests, &naming, &measured(), exit);
         let tests = recorded.evidence.tests.iter().zip(&recorded.outcomes);
@@ -800,6 +851,44 @@ mod tests {
                 "./two failed: 1",
             ]
         );
+    }
+
+    #[test]
+    fn a_test_s_file_is_its_program_s_or_where_it_is_declared() {
+        let text = concat!(
+            "# CMake generated\n",
+            "add_test([=[one of]=] \"/w/build/all\")\n",
+            "set_tests_properties([=[one of]=] PROPERTIES  TIMEOUT \"6\" ",
+            "_BACKTRACE_TRIPLES \"/w/CMakeLists.txt;3;add_test;/w/CMakeLists.txt;0;\")\n",
+            "set_tests_properties(two PROPERTIES  _BACKTRACE_TRIPLES \"/w/t/CMakeLists.txt;1;add_test;\")\n",
+            "set_tests_properties(three PROPERTIES  TIMEOUT \"6\")\n",
+        );
+        let places = declared(text);
+        assert_eq!(places.len(), 2);
+        let files = ["tests/a_test.cc".to_owned(), "src/tool.c".to_owned()];
+        let naming = Naming {
+            workspace: Path::new("/w"),
+            builds: &[],
+            files: &files,
+            tests: 1,
+        };
+        let of = |test: &str, program: &[u8]| {
+            let mut log = started(1, 10, &["all"]);
+            log.extend(record(7, 0, 10, std::str::from_utf8(program).unwrap(), &[]));
+            let test = Listed {
+                file: places.get(test).cloned(),
+                ..Listed::default()
+            };
+            test.file(&naming, Some(&process(7, &log, &[])))
+        };
+        assert_eq!(
+            of("one of", b"/w/tests/a_test.cc").unwrap(),
+            "tests/a_test.cc"
+        );
+        assert_eq!(of("one of", b"../src/tool.c").unwrap(), "CMakeLists.txt");
+        assert_eq!(of("two", b"/usr/lib/main.c").unwrap(), "t/CMakeLists.txt");
+        assert_eq!(of("three", b"src/tool.c").unwrap(), "src/tool.c");
+        assert_eq!(Listed::default().file(&naming, None), None);
     }
 
     #[test]

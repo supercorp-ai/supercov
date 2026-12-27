@@ -5,7 +5,7 @@
 //! its compiler, which is run by Supercov (`crate::cpp_compiler`). Then the
 //! user's command runs in the copy as it is.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use std::time::{Instant, SystemTime};
 use crate::cpp_build::{Says, builds, configured_in, environment, is_built, recording};
 use crate::cpp_compiler::{Place, make_tools};
 use crate::cpp_evidence::{
-    Naming, cpp_coverage_model, cpp_declaration, credit, everything, listed, name_kinds,
+    Naming, cpp_coverage_model, cpp_declaration, credit, declared, everything, listed, name_kinds,
     read_processes,
 };
 use crate::cpp_manifest::{compiled, measure};
@@ -386,7 +386,12 @@ pub fn run_direct_cpp(
             if written.is_ok_and(|written| written >= started) {
                 // fault-site: cpp-run.last-test-log
                 let text = fs::read(&log).map_err(said)?;
-                tests.extend(listed(&String::from_utf8_lossy(&text)));
+                let mut ran = listed(&String::from_utf8_lossy(&text));
+                let places = places_of_tests(&workspace.join(build));
+                for test in &mut ran {
+                    test.file = places.get(&test.name).cloned();
+                }
+                tests.extend(ran);
             }
         }
         let ran = everything(&processes);
@@ -404,10 +409,12 @@ pub fn run_direct_cpp(
                     .into(),
             );
         }
+        let files = [&project.files.tests[..], &project.files.sources].concat();
         let naming = Naming {
             workspace: &workspace,
             builds: &configured,
-            tests: &project.files.tests,
+            files: &files,
+            tests: project.files.tests.len(),
         };
         let recorded = credit(processes, tests, &naming, &measured, exit_code);
         let mut run = build_frontend_run(OwnedRunInputs {
@@ -494,6 +501,24 @@ pub fn run_direct_cpp(
 }
 
 /// Why a command that ran left nothing to publish.
+/// Where each of ctest's tests is declared, by what CMake wrote for ctest in
+/// `build` and the directories that names.
+fn places_of_tests(build: &Path) -> BTreeMap<String, PathBuf> {
+    let mut places = BTreeMap::new();
+    let mut left = vec![build.to_path_buf()];
+    while let Some(directory) = left.pop() {
+        // fault-site: cpp-run.places-of-tests
+        let text = fs::read_to_string(directory.join("CTestTestfile.cmake")).unwrap_or_default();
+        places.extend(declared(&text));
+        let below = text.lines().filter_map(|line| {
+            let name = line.strip_prefix("subdirs(")?.strip_suffix(')')?;
+            Some(directory.join(name.trim_matches('"')))
+        });
+        left.extend(below);
+    }
+    places
+}
+
 fn nothing_recorded(command: &str, exit_code: i32) -> String {
     if exit_code == 0 {
         return format!(

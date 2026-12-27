@@ -658,7 +658,7 @@ impl State {
         let body = written.text.strip_prefix(mark).unwrap_or(&written.text);
         let shift = written.text.len() - body.len();
         let front = self.front();
-        let text = [front.as_bytes(), body].concat();
+        let text = [front.as_bytes(), body, program(source).as_bytes()].concat();
         for mark in &mut written.marks {
             mark.start = mark.start.saturating_sub(shift);
             mark.end = mark.end.saturating_sub(shift);
@@ -687,8 +687,23 @@ impl State {
         let front = self.front();
         let front = front.replacen("#line 1\n", &format!("{runs}#line 1\n"), 1);
         let source = source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source);
-        let end = format!("\n#include \"{hook}\"\n");
+        let end = format!("\n#include \"{hook}\"{}", program(source));
         [front.as_bytes(), source, end.as_bytes()].concat()
+    }
+}
+
+/// What a file with a `main` ends with, to tell the runtime which it is.
+fn program(source: &[u8]) -> &'static str {
+    let mut named = memmem::find_iter(source, b"main");
+    let is_called = named.any(|at| {
+        let before = at.checked_sub(1).map(|before| source[before]);
+        let after = source[at + 4..].trim_ascii_start();
+        !before.is_some_and(crate::cpp_lex::is_of_a_word) && after.starts_with(b"(")
+    });
+    if is_called {
+        "\n__SCV_PROGRAM(__FILE__)\n"
+    } else {
+        "\n"
     }
 }
 
