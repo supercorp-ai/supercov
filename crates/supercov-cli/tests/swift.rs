@@ -517,6 +517,10 @@ fn a_package_is_measured_where_the_command_finds_it() {
     ran.succeeds();
     contains_all(&said, &["here", "outside", "across 2 source file(s)"]);
     contains_all(&summary(&project), &["Lines      100.00% (2/2)"]);
+    // What one package's build wrote is taken back before another's.
+    let fault = [("SUPERCOV_TEST_FAULT", "fs.copy#swift-build.claim")];
+    let ran = project.supercov_with(&["--", "sh", "-c", &script], &fault);
+    assert!(fired_at(&all(&ran), "swift-build.claim"), "{}", all(&ran));
     assert!(!outside.root.join(".supercov-swift").exists());
 }
 
@@ -669,7 +673,12 @@ fn a_package_that_cannot_be_readied_is_built_as_it_is() {
     };
     for fault in [
         "fs.read#swift-build.bytes",
+        "fs.read#swift-build.bytes@2",
+        "fs.read#swift-build.rewritten",
         "fs.create_dir_all#swift-build.write",
+        "fs.create_dir_all#swift-build.write@2",
+        "fs.create_dir_all#swift-build.write@3",
+        "fs.create_dir_all#swift-build.write@4",
         // The toolchain, a question about the package, and the rewriter.
         "spawn#swift-tools.run@1",
         "spawn#swift-tools.run@3",
@@ -690,6 +699,14 @@ fn a_package_that_cannot_be_readied_is_built_as_it_is() {
         assert!(!said.contains("back to the project"), "{fault}: {said}");
     }
     project.supercov(&CHECKS).succeeds();
+    // A build that fails at no place in the source is not a probe's doing.
+    project.write(
+        "Sources/Shop/Gone.swift",
+        "@_silgen_name(\"nowhere_to_be_found\") func gone() -> Int\npublic func calls() -> Int { gone() }\n",
+    );
+    let ran = project.supercov(&CHECKS);
+    assert_ne!(ran.code(), 0);
+    assert!(all(&ran).contains("nowhere_to_be_found"), "{}", all(&ran));
 }
 
 /// A run refuses source roots that name nothing, lead elsewhere or are links,
@@ -702,6 +719,7 @@ fn a_swift_run_refuses_what_it_cannot_use() {
     let project = project("swift-refuses", &[]);
     let cases = [
         ("SUPERCOV_SOURCE_ROOTS", "missing", "missing"),
+        ("SUPERCOV_SOURCE_ROOTS", "../elsewhere", "elsewhere"),
         (
             "SUPERCOV_COMMAND_TIMEOUT_MS",
             "soon",
@@ -742,6 +760,22 @@ fn a_swift_package_without_source_of_its_own_says_so() {
     ] {
         let project = Project::empty("swift-none");
         project.write("Package.swift", MANIFEST);
+        // A run whose process died before it cleaned up.
+        let root = project.root.display().to_string();
+        let abandoned = "2026-01-01T00-00-00-000Z";
+        project.write(&format!(".supercov/work/{abandoned}/note"), "");
+        let state = supercov_engine::lifecycle::RunState {
+            id: abandoned.into(),
+            pid: u32::MAX,
+            root: root.clone(),
+            workspace: root,
+            started_at: "start".into(),
+            updated_at: "update".into(),
+            status: supercov_engine::lifecycle::RunStateStatus::Testing,
+            signal: None,
+            error: None,
+        };
+        supercov_engine::lifecycle::write_run_state(&project.root, &state).unwrap();
         for file in files {
             project.write(file, "let a = 1\n");
         }
@@ -754,6 +788,8 @@ fn a_swift_package_without_source_of_its_own_says_so() {
             "no Swift source files were found to measure"
         };
         assert!(said.contains(named), "{said}");
+        let recovered = format!("recovered abandoned run(s): {abandoned}");
+        assert!(cfg!(windows) || said.contains(&recovered), "{said}");
     }
 }
 
@@ -1102,13 +1138,18 @@ final class ShopTests: XCTestCase {
     // One of the pass's own ends it without a verdict.
     for (fault, judges) in [
         ("fs.canonicalize#swift-strong.root", false),
+        ("fs.read_dir#swift-project.walk.read-dir", false),
+        ("fs.read_dir#workspace.recover-cached-workspace", false),
+        ("spawn", false),
+        ("spawn#child-signal-guard.status", true),
+        ("fs.read_dir#swift-evidence.read-dir", true),
         ("fs.create_dir_all#swift-run.purpose", false),
         ("fs.read#swift-judge.plan", true),
         ("fs.open_with#swift-judge.results", true),
         ("fs.read#swift-judge.authored", true),
     ] {
         let said = pass("SUPERCOV_TEST_FAULT", fault);
-        let place = fault.split('#').nth(1).unwrap();
+        let place = fault.split('#').nth(1).unwrap_or(fault);
         assert!(fired_at(&said, place), "{fault}: {said}");
         let why = "[supercov] the mutants of this package are not judged: ";
         assert!(!judges || said.contains(why), "{fault}: {said}");
@@ -1188,7 +1229,9 @@ final class ShopTests: XCTestCase {
     // `testA` got there in the run, and only `testB` does in the pass.
     std::fs::write(format!("{tries}first"), "x").unwrap();
     let pass = ["runs", "latest", "mutants", "test"];
-    let said = all(&project.supercov_with(&pass, &environment));
+    // What the run had built cannot be kept beside it: it is built again.
+    let unkept = ("SUPERCOV_TEST_FAULT", "fs.rename#swift-run.kept");
+    let said = all(&project.supercov_with(&pass, &[&environment[..], &[unkept]].concat()));
     let judged = [
         "2 RelationalOperatorReplacement: killed",
         "6 RelationalOperatorReplacement: killed",
@@ -1213,6 +1256,170 @@ final class ShopTests: XCTestCase {
     let listed = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
     let mutants = listed.json()["data"]["mutants"].to_string();
     assert!(!mutants.contains("ShopTests/test"), "{mutants}");
+}
+
+/// Tests that say nothing of a mutant, each in its own way: `ROLE` is what a
+/// process is started for.
+const UNCLEAR: &str = r#"import Dispatch
+import Foundation
+import Testing
+import XCTest
+@testable import Stock
+
+let environment = ProcessInfo.processInfo.environment
+let mutant = environment["SUPERCOV_SWIFT_MUTANT"]
+let isControl = mutant == "4294967295"
+let isOwn = mutant == nil && environment["PASS"] != ""
+
+final class StockTests: XCTestCase {
+    static var isWhole = false
+    func testABreaks() throws {
+        Self.isWhole = true
+        guard isOwn else { return }
+        if environment["HOW"] == "stopped" {
+            let pass = URL(fileURLWithPath: environment["PASS"]!).deletingLastPathComponent()
+            try "now".write(to: pass.appendingPathComponent("stopped-at"), atomically: true, encoding: .utf8)
+        }
+        XCTAssertNotEqual(environment["HOW"], "broken")
+    }
+    func testEndsEarly() {
+        XCTAssertTrue(early())
+        if mutant != nil && !Self.isWhole { exit(0) }
+    }
+    func testEndsEarlyWithout() {
+        XCTAssertTrue(without())
+        if isControl && !Self.isWhole { exit(0) }
+    }
+    func testLabels() { XCTAssertEqual(labels(["a", "b"], "b"), ["a", "b (last)"]) }
+    func testBoth() { XCTAssertFalse(both(false, 3)) }
+}
+
+@Suite struct Stocked {
+    @Test func lastOfTwo() { #expect(last([1, 2]) == 2) }
+    @Test func lastOfOne() { #expect(last([1]) == 1) }
+    @Test func inBackground() async {
+        let counted = await withCheckedContinuation { (told: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global().async { told.resume(returning: counted(3)) }
+        }
+        #expect(counted)
+    }
+}
+"#;
+
+/// A mutant whose tests cannot tell is judged by the whole command, and is an
+/// error where that fails without it too. One that no test reaches in the
+/// pass lives. A pass that is told to stop says nothing more.
+#[test]
+fn a_swift_mutant_whose_tests_cannot_tell_is_judged_by_the_command() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-unclear",
+        &[
+            (
+                "Package.swift",
+                "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Stock\", targets: [.target(name: \"Stock\"), .testTarget(name: \"StockTests\", dependencies: [\"Stock\"], swiftSettings: [.swiftLanguageMode(.v5)])])\n",
+            ),
+            ("Sources/checks/main.swift", ""),
+            ("Sources/Shop/Price.swift", ""),
+            (
+                "Sources/Stock/Kind.swift",
+                "public struct Kind {\n    public func name() -> Int { 1 }\n}\n",
+            ),
+            (
+                "Sources/Stock/Stock.swift",
+                r#"public func early() -> Bool {
+    true
+}
+public func without() -> Bool {
+    true
+}
+public func both(_ is: Bool, _ n: Int) -> Bool {
+    `is` && n > 2
+}
+public func last(_ values: [Int]) -> Int {
+    values[values.count - 1]
+}
+public func counted(_ n: Int) -> Bool {
+    var at = 0
+    while at != n { at = at + 1 }
+    return at > 2
+}
+public func labels(_ names: [String], _ last: String) -> [String] {
+    names.compactMap { name in
+        guard !name.isEmpty else { return nil }
+        var label = name
+        if name == last {
+            label += " (last)"
+        }
+        return label
+    }
+}
+"#,
+            ),
+            ("Tests/StockTests/StockTests.swift", UNCLEAR),
+        ],
+    );
+    let command = ["--", "sh", "-c", "PASS=$SUPERCOV_SWIFT_PASS swift test"];
+    project.supercov(&command).succeeds();
+    let pass = |how: &str| {
+        let environment = [("HOW", how), ("SUPERCOV_STRONG_WORKERS", "1")];
+        all(&project.supercov_with(&["runs", "latest", "mutants", "test"], &environment))
+    };
+    // A pass that is interrupted decides nothing.
+    #[cfg(unix)]
+    {
+        let waits = "test -z \"$SUPERCOV_SWIFT_PASS\" || { touch \"$WAITS\"; sleep 60; }";
+        let waiting = project.root.join("waits").display().to_string();
+        let environment = [("WAITS", &*waiting)];
+        let pass = ["runs", "latest", "mutants", "test", "--", "sh", "-c", waits];
+        let mut terminal = common::OnTerminal::start_with(&project, &pass, &environment);
+        let started = std::time::Instant::now();
+        while !std::path::Path::new(&waiting).exists() {
+            assert!(started.elapsed().as_secs() < 120, "{}", terminal.seen());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        terminal.press("\u{3}");
+        let (code, seen) = terminal.finish();
+        assert_eq!(code, 130, "{seen}");
+        let fared = fared(&project).concat();
+        assert!(!fared.contains("error"), "{fared}: {seen}");
+        std::fs::remove_file(&waiting).unwrap();
+    }
+    // One whose code is another now is told of.
+    let kind = "Sources/Stock/Stock.swift";
+    project.edit(kind, "public func early", "\npublic func early");
+    let said = pass("");
+    assert!(fared(&project).concat().contains("error"), "{said}");
+    project.edit(kind, "\npublic func early", "public func early");
+    let said = pass("stopped");
+    assert!(!fared(&project).concat().contains("killed"), "{said}");
+    let said = pass("broken");
+    let broken = fared(&project);
+    assert!(
+        broken.contains(&"2 SwapBooleanLiteral: error".to_owned()),
+        "{broken:?}: {said}"
+    );
+    let said = pass("");
+    assert_eq!(
+        fared(&project),
+        [
+            "2 SwapBooleanLiteral: killed",
+            "5 SwapBooleanLiteral: killed",
+            "8 ChangeLogicalConnector: killed",
+            "8 ConditionalBoundaryReplacement: survived",
+            "8 RelationalOperatorReplacement: survived",
+            "11 ArithmeticOperatorReplacement: killed",
+            "15 ArithmeticOperatorReplacement: timeout",
+            "15 RelationalOperatorReplacement: killed",
+            "16 ConditionalBoundaryReplacement: survived",
+            "16 RelationalOperatorReplacement: killed",
+            "22 RelationalOperatorReplacement: error",
+            "23 ArithmeticOperatorReplacement: error",
+        ],
+        "{said}"
+    );
 }
 
 /// Supercov's own program stands in for `swift`, first on the path: a run that
@@ -1249,4 +1456,5 @@ fn a_stand_in_without_a_run_is_swift_itself() {
     let path = format!("{}:/usr/bin:/bin", tools.root.display());
     let ran = project.supercov_with(&["__swift", "swift", "test", "-v"], &[("PATH", &path)]);
     assert_eq!(ran.succeeds(), "swift was asked: test -v\n");
+    project.supercov(&["__swift"]).exits(2);
 }
