@@ -26,8 +26,8 @@ use crate::fault_process::Launch as _;
 use crate::swift_command::{Launch, Traits};
 use crate::swift_project::MANIFEST;
 use crate::swift_tools::{
-    CLIENT_VARIABLE, COPY_VARIABLE, HOME_VARIABLE, Toolchain, environment_of, found, text_of,
-    version,
+    CLIENT_VARIABLE, COPY_VARIABLE, HOME_VARIABLE, LINES_VARIABLE, Toolchain, environment_of,
+    found, text_of, version,
 };
 
 /// Where the copy keeps what builds of its packages leave.
@@ -339,6 +339,8 @@ struct Build<'a> {
     place: PathBuf,
     directory: PathBuf,
     package: Package,
+    /// Whether to say how decisions came out, and not only what ran.
+    branches: bool,
 }
 
 impl Build<'_> {
@@ -649,7 +651,9 @@ impl Build<'_> {
                 let refused = self.package.refused.get(path);
                 let refused = refused.filter(|refused| refused.of == format!("{version} {from}"));
                 let refused = refused.map(|refused| &refused.edits);
-                let of = digest(format!("{version} {from} {words} {refused:?}").as_bytes());
+                let of = digest(
+                    format!("{version} {from} {words} {refused:?} {}", self.branches).as_bytes(),
+                );
                 kept.insert(path.clone());
                 let known = self.package.files.get(path);
                 if known.is_some_and(|known| known.of == of)
@@ -700,6 +704,7 @@ impl Build<'_> {
         }
         let job = json!({
             "files": jobs,
+            "branches": self.branches,
             "configs": self.package.facts.values().collect::<Vec<_>>(),
             "modules": self.modules(),
             "others": others,
@@ -1165,6 +1170,7 @@ fn ready(
             ..known.unwrap_or_default()
         },
         directory,
+        branches: std::env::var_os(LINES_VARIABLE).is_none(),
     };
     // How long the last run's took is not of this one.
     if !evidence_in(&build.place).is_dir() {
@@ -1214,9 +1220,13 @@ fn ready(
 
 /// The variables that a stand-in finds its run by.
 pub(crate) fn variables(program: &Path, copy: &Path, home: &Path) -> Vec<(OsString, OsString)> {
-    vec![
+    let mut variables = vec![
         (CLIENT_VARIABLE.into(), program.into()),
         (COPY_VARIABLE.into(), copy.into()),
         (HOME_VARIABLE.into(), home.into()),
-    ]
+    ];
+    if !crate::metric_selection::selected().branches {
+        variables.push((LINES_VARIABLE.into(), "1".into()));
+    }
+    variables
 }

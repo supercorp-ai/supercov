@@ -24,6 +24,8 @@ struct Job: Decodable {
     let skip: [String]
   }
   let files: [File]
+  /// Whether to say how decisions came out, and not only what ran.
+  let branches: Bool
   let configs: [StaticBuildConfiguration]
   /// What `canImport` may answer yes to.
   let modules: [String]
@@ -94,7 +96,7 @@ do {
     let file = job.files[at], source = sources[at]
     let text = String(decoding: source, as: UTF8.self)
     let moves = ["~Copyable", "consuming ", ".take()", "Mutex"].contains { text.contains($0) }
-    let visitor = Coverage(config: Config(facts: job.configs[file.config], modules: Set(job.modules)), skip: Set(file.skip), moves: moves, script: file.from.hasSuffix("/main.swift"))
+    let visitor = Coverage(config: Config(facts: job.configs[file.config], modules: Set(job.modules)), skip: Set(file.skip), moves: moves, script: file.from.hasSuffix("/main.swift"), branches: job.branches)
     visitor.walk(table.foldAll(trees[at], errorHandler: { _ in }))
     visitor.finish()
     return visitor

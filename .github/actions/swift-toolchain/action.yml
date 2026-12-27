@@ -10,14 +10,14 @@ runs:
     - if: runner.os == 'Linux'
       shell: bash
       env:
-        VERSION: ${{ inputs.version }}
+        SWIFT: ${{ inputs.version }}
       run: |
         . /etc/os-release
         machine=$([ "$(uname -m)" = aarch64 ] && echo -aarch64 || true)
-        release="swift-$VERSION-RELEASE"
+        release="swift-$SWIFT-RELEASE"
         mkdir -p "$RUNNER_TEMP/swift"
         curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$RUNNER_TEMP/swift.tar.gz" \
-          "https://download.swift.org/swift-$VERSION-release/ubuntu${VERSION_ID//./}$machine/$release/$release-ubuntu$VERSION_ID$machine.tar.gz"
+          "https://download.swift.org/swift-$SWIFT-release/ubuntu${VERSION_ID//./}$machine/$release/$release-ubuntu$VERSION_ID$machine.tar.gz"
         tar -xzf "$RUNNER_TEMP/swift.tar.gz" -C "$RUNNER_TEMP/swift" --strip-components=1
         rm "$RUNNER_TEMP/swift.tar.gz"
         echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
@@ -25,9 +25,9 @@ runs:
     - if: runner.os == 'macOS'
       shell: bash
       env:
-        VERSION: ${{ inputs.version }}
+        SWIFT: ${{ inputs.version }}
       run: |
-        case "$VERSION" in
+        case "$SWIFT" in
           6.2.*) xcode=26.3 ;;
           6.3.*) xcode=26.6 ;;
           *) xcode= ;;
@@ -35,7 +35,7 @@ runs:
         if [ -n "$xcode" ]; then echo "DEVELOPER_DIR=/Applications/Xcode_$xcode.app/Contents/Developer" >> "$GITHUB_ENV"; fi
     - shell: bash
       env:
-        VERSION: ${{ inputs.version }}
+        SWIFT: ${{ inputs.version }}
       run: |
         swift --version
-        swift --version 2>/dev/null | grep -q "Swift version ${VERSION%.*}" || { echo "::error::not Swift $VERSION"; exit 1; }
+        swift --version 2>/dev/null | grep -q "Swift version ${SWIFT%.*}" || { echo "::error::not Swift $SWIFT"; exit 1; }

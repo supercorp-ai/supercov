@@ -22,10 +22,11 @@ use crate::fault_process::Launch as _;
 pub const SWIFT_COMMAND: &str = "__swift";
 
 /// The variables a stand-in finds its run by: this program, the copy, the
-/// directory of [`home`], and the run's own number.
+/// directory of [`home`], and one for a run that measures no branches.
 pub(crate) const CLIENT_VARIABLE: &str = "SUPERCOV_SWIFT_CLIENT";
 pub(crate) const COPY_VARIABLE: &str = "SUPERCOV_SWIFT_COPY";
 pub(crate) const HOME_VARIABLE: &str = "SUPERCOV_SWIFT_HOME";
+pub(crate) const LINES_VARIABLE: &str = "SUPERCOV_SWIFT_LINES_ONLY";
 
 macro_rules! sources {
     ($($path:literal),* $(,)?) => {

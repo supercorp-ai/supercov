@@ -170,6 +170,39 @@ fn a_swift_program_that_fails_proves_nothing() {
     );
 }
 
+/// A run that leaves branches out answers for lines as a full run does.
+#[test]
+fn a_swift_run_of_lines_leaves_branches_out() {
+    if !swift_is_here() {
+        return;
+    }
+    let source = "public func every(_ all: [Int?], up: Int?) -> Int {\n    guard let up, up > 0 else { return 0 }\n    var sum = 0\n    for one in all where one != nil {\n        sum += one ?? 0\n        if sum > up { break }\n    }\n    while sum > 100 || sum == 7 { sum -= 1 }\n    repeat { sum += 1 } while sum < 3\n    switch sum {\n    case 3: return up > 4 ? 1 : 2\n    default: return sum\n    }\n}\n\npublic func only(_ a: Bool) {\n    guard a else { return }\n}\n";
+    let project = project(
+        "swift-lines",
+        &[
+            ("Sources/Shop/Every.swift", source),
+            (
+                "Sources/checks/main.swift",
+                "import Shop\n\nprint(every([1, nil], up: 5))\nonly(true)\n",
+            ),
+        ],
+    );
+    let line = |metric: &[&str], kind: &str| {
+        project.supercov(&[metric, &CHECKS].concat()).succeeds();
+        let read = summary(&project);
+        let mut lines = read.lines().map(str::trim_start);
+        lines
+            .find(|line| line.starts_with(kind))
+            .unwrap()
+            .to_owned()
+    };
+    let lines = ["--metric", "lines"];
+    let branches = ["--metric", "branches"];
+    assert_eq!(line(&lines, "Lines "), line(&[], "Lines "));
+    assert!(line(&lines, "Branches ").contains("not measured in this run"));
+    assert_eq!(line(&branches, "Branches "), line(&[], "Branches "));
+}
+
 /// Which code of a file is compiled its target says: by the names it defines,
 /// everywhere or on one system, in one configuration or with one trait; by
 /// the version of the language; and by the modules there are. What is not

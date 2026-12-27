@@ -173,10 +173,13 @@ final class Coverage: SyntaxVisitor {
   private let moves: Bool
   /// Whether statements outside of any body run: only in a `main.swift`.
   private let script: Bool
+  /// Whether to say how decisions came out, and not only what ran.
+  private let branches: Bool
 
-  init(config: any BuildConfiguration, skip: Set<String>, moves: Bool, script: Bool) {
+  init(config: any BuildConfiguration, skip: Set<String>, moves: Bool, script: Bool, branches: Bool) {
     self.moves = moves
     self.script = script
+    self.branches = branches
     self.config = config
     edits = Edits(skip: skip)
     super.init(viewMode: .sourceAccurate)
@@ -390,7 +393,7 @@ final class Coverage: SyntaxVisitor {
     } else if let before {
       ends[owner.id] = { [unowned self] in after(before) }
     }
-    if let guarded = passed, let last = items.last(where: { $0.item.is(GuardStmtSyntax.self) }), let group = edits.group("p:\(last.stop)") {
+    if branches, let guarded = passed, let last = items.last(where: { $0.item.is(GuardStmtSyntax.self) }), let group = edits.group("p:\(last.stop)") {
       let id = slot()
       edits.after(last.stop, [.begin(group), .text("; ")] + hit(id) + [.end(group)])
       passes[guarded] = [id]
@@ -646,6 +649,7 @@ final class Coverage: SyntaxVisitor {
   }
 
   override func visit(_ node: IfExprSyntax) -> SyntaxVisitorContinueKind {
+    guard branches else { return .visitChildren }
     let list = node.conditions
     if alone(list) {
       addElse(node)
@@ -672,6 +676,7 @@ final class Coverage: SyntaxVisitor {
   private func constant(_ found: Logic) -> Bool { found.count.yes == 0 || found.count.no == 0 }
 
   override func visit(_ node: GuardStmtSyntax) -> SyntaxVisitorContinueKind {
+    guard branches else { return .visitChildren }
     let list = node.conditions
     if alone(list) {
       later.append { [unowned self] in decision("guard", list.range, nil, yes: passes[Syntax(node).id], no: entered(node.body)) }
@@ -689,6 +694,7 @@ final class Coverage: SyntaxVisitor {
     return .visitChildren
   }
   override func visit(_ node: WhileStmtSyntax) -> SyntaxVisitorContinueKind {
+    guard branches else { return .visitChildren }
     let list = node.conditions
     // A loop whose body never leaves it ends only when its condition fails.
     if !Leaves.check(node), passes[Syntax(node).id] != nil, alone(list) {
@@ -707,13 +713,15 @@ final class Coverage: SyntaxVisitor {
     }
     return .visitChildren
   }
-  override func visit(_ node: RepeatStmtSyntax) -> SyntaxVisitorContinueKind { decision("repeat", node.condition); return .visitChildren }
-  override func visit(_ node: WhereClauseSyntax) -> SyntaxVisitorContinueKind { decision("where", node.condition); return .visitChildren }
+  override func visit(_ node: RepeatStmtSyntax) -> SyntaxVisitorContinueKind { if branches { decision("repeat", node.condition) }; return .visitChildren }
+  override func visit(_ node: WhereClauseSyntax) -> SyntaxVisitorContinueKind { if branches { decision("where", node.condition) }; return .visitChildren }
   override func visit(_ node: TernaryExprSyntax) -> SyntaxVisitorContinueKind {
+    guard branches else { return .visitChildren }
     if inBody(node) { decision("conditional", node.condition) } else { outside(node) }
     return .visitChildren
   }
   override func visit(_ node: InfixOperatorExprSyntax) -> SyntaxVisitorContinueKind {
+    guard branches else { return .visitChildren }
     guard let op = node.operator.as(BinaryOperatorExprSyntax.self)?.operator.text, ["&&", "||", "??"].contains(op) else { return .visitChildren }
     if !inBody(node) { outside(node); return .visitChildren }
     if op != "??" {
@@ -732,6 +740,7 @@ final class Coverage: SyntaxVisitor {
   }
 
   override func visit(_ node: ForStmtSyntax) -> SyntaxVisitorContinueKind {
+    guard branches else { return .visitChildren }
     // Whether a loop had nothing to go through, only a variable can say.
     var none: [Int]? = nil
     let item = node.parent?.as(LabeledStmtSyntax.self).map(Syntax.init) ?? Syntax(node)
@@ -752,6 +761,7 @@ final class Coverage: SyntaxVisitor {
   }
 
   override func visit(_ node: SwitchExprSyntax) -> SyntaxVisitorContinueKind {
+    guard branches else { return .visitChildren }
     var cases: [SwitchCaseSyntax] = []
     func add(_ list: SwitchCaseListSyntax) {
       for element in list {
