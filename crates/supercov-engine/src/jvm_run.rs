@@ -1614,27 +1614,73 @@ fn gradle_tests_always_run(kotlin: bool) -> String {
         "\n// Added by Supercov: a test task Gradle finds up to date runs no test, and a\n// test that does not run records no coverage.\nallprojects {{\n{}{}}}\n{}",
         tasks("org.gradle.api.tasks.testing.Test"),
         tasks("org.gradle.api.tasks.JavaExec"),
-        java_compiles_for_its_target(kotlin),
+        java_compiles_in_the_copy(kotlin),
     )
 }
 
-/// What lets a Kotlin module that targets an older JVM than its JDK compile
-/// Supercov's Java. Such a build may set the target of its Java tasks alone,
-/// which nothing minds while it has no Java, and `javac` refuses a source
-/// level above the target. Set once every script has run, so that it is the
-/// last word and nothing is left to do as the task starts, which the
-/// configuration cache would refuse.
-fn java_compiles_for_its_target(kotlin: bool) -> String {
-    let class = "org.gradle.api.tasks.compile.JavaCompile";
-    let class = if kotlin {
-        format!("<{class}>()")
+/// What lets the copy's Java compile. Set once every script has run, so that
+/// it is the last word.
+///
+/// A Kotlin module that targets an older JVM than its JDK may set the target
+/// of its Java tasks alone, which nothing minds while it has no Java, and
+/// `javac` refuses a source level above the target. Nothing is left of that to
+/// do as the task starts, which the configuration cache would refuse.
+///
+/// And a build that fails on any warning would fail on one about Supercov's
+/// own code, as [`without_warnings_as_errors`] says. A plugin of the build may
+/// add `-Werror` as well as a script, and through an argument provider: what
+/// one gives is known, and may be asked for, only as the task runs.
+fn java_compiles_in_the_copy(kotlin: bool) -> &'static str {
+    if kotlin {
+        GRADLE_JAVA_KOTLIN
     } else {
-        format!("({class})")
-    };
-    format!(
-        "gradle.projectsEvaluated {{\n    allprojects {{\n        tasks.withType{class}.configureEach {{\n            if (org.gradle.api.JavaVersion.toVersion(sourceCompatibility) > org.gradle.api.JavaVersion.toVersion(targetCompatibility)) {{\n                sourceCompatibility = targetCompatibility\n            }}\n        }}\n    }}\n}}\n"
-    )
+        GRADLE_JAVA_GROOVY
+    }
 }
+
+const GRADLE_JAVA_KOTLIN: &str = r#"gradle.projectsEvaluated {
+    allprojects {
+        tasks.withType<org.gradle.api.tasks.compile.JavaCompile>().configureEach {
+            if (org.gradle.api.JavaVersion.toVersion(sourceCompatibility) > org.gradle.api.JavaVersion.toVersion(targetCompatibility)) {
+                sourceCompatibility = targetCompatibility
+            }
+            options.compilerArgs = options.compilerArgs.filter { it != "-Werror" }
+            if (options.compilerArgumentProviders.isNotEmpty()) {
+                doFirst {
+                    val providers = (this as org.gradle.api.tasks.compile.JavaCompile).options.compilerArgumentProviders
+                    val given = providers.toList()
+                    providers.clear()
+                    given.forEach { one ->
+                        providers.add(org.gradle.process.CommandLineArgumentProvider { one.asArguments().filter { it != "-Werror" } })
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+
+const GRADLE_JAVA_GROOVY: &str = r#"gradle.projectsEvaluated {
+    allprojects {
+        tasks.withType(org.gradle.api.tasks.compile.JavaCompile).configureEach {
+            if (org.gradle.api.JavaVersion.toVersion(sourceCompatibility) > org.gradle.api.JavaVersion.toVersion(targetCompatibility)) {
+                sourceCompatibility = targetCompatibility
+            }
+            options.compilerArgs = options.compilerArgs.findAll { it.toString() != '-Werror' }
+            if (!options.compilerArgumentProviders.isEmpty()) {
+                doFirst { task ->
+                    def providers = task.options.compilerArgumentProviders
+                    def given = providers.collect()
+                    providers.clear()
+                    given.each { one ->
+                        providers.add({ one.asArguments().findAll { it.toString() != '-Werror' } } as org.gradle.process.CommandLineArgumentProvider)
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
 
 /// The Gradle builds a project's modules with tests belong to, by directory:
 /// the project's own, `.`, and each one below it, an included build or
@@ -3174,7 +3220,7 @@ pub fn run_direct_jvm(
         if !instrumented.reruns_tests.is_empty() {
             let _ = writeln!(
                 diagnostics,
-                "[supercov] the workspace's {} runs every test task again: Gradle skips one it considers up to date, and a test that does not run records no coverage. What did not change is not compiled again.",
+                "[supercov] the workspace's {} runs every test task again: Gradle skips one it considers up to date, and a test that does not run records no coverage. What did not change is not compiled again. A warning about Java does not fail the copy's build.",
                 instrumented.reruns_tests.join(", ")
             );
         }
