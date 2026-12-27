@@ -1737,8 +1737,9 @@ pub(crate) fn keep_times(replaced: &Path, workspace: &Path) {
             }
             // The copies of macOS and Windows have the project's times, and
             // an edit made while the last run was building is older there
-            // than what that run built without it.
-            Some(kind) if kind.is_file() => {
+            // than what that run built without it. What a build is to go on
+            // from was moved here, and is no longer there.
+            Some(kind) if kind.is_file() && before.exists() => {
                 let _ = give_time(&now, SystemTime::now());
             }
             _ => {}

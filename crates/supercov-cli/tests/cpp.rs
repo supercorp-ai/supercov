@@ -94,7 +94,7 @@ fn a_program_of_a_makefile_is_a_test() {
     assert!(
         assessed
             .stderr()
-            .contains("assertions are not assessed for PHP, C and C++ yet"),
+            .contains("assertions are not assessed for C and C++ yet"),
         "{}",
         assessed.stderr()
     );
