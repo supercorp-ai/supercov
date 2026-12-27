@@ -1,0 +1,25 @@
+name: Flutter
+description: Put a version of Flutter, and the Dart it brings, on the PATH
+inputs:
+  version:
+    description: A tag of flutter/flutter
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        flutter="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")/flutter"
+        for attempt in 1 2 3; do
+          git clone -q --depth 1 -b "$VERSION" https://github.com/flutter/flutter.git "$flutter" && break
+          rm -rf "$RUNNER_TEMP/flutter"; sleep $((attempt * 10))
+        done
+        "$flutter/bin/flutter" config --no-analytics
+        "$flutter/bin/flutter" precache --universal
+        "$flutter/bin/flutter" --version
+        # The SDK's own programs: Flutter's `dart` asks each time whether it is
+        # up to date.
+        (cygpath -w "$flutter/bin" 2>/dev/null || echo "$flutter/bin") >> "$GITHUB_PATH"
+        (cygpath -w "$flutter/bin/cache/dart-sdk/bin" 2>/dev/null || echo "$flutter/bin/cache/dart-sdk/bin") >> "$GITHUB_PATH"

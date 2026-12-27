@@ -484,13 +484,15 @@ fn read_evidence_directory(
         if !name.ends_with(".mmap") {
             return Err(RubyEvidenceError::UnsafeEntry(name));
         }
-        let metadata = fs::symlink_metadata(entry.path())
+        let path = entry.path();
+        // fault-site: ruby-evidence.read-evidence-directory.metadata
+        let metadata = fs::symlink_metadata(&path)
             .map_err(|error| RubyEvidenceError::Io(error.to_string()))?;
         if !metadata.file_type().is_file() {
             return Err(RubyEvidenceError::UnsafeEntry(name));
         }
-        let file =
-            fs::open(entry.path()).map_err(|error| RubyEvidenceError::Io(error.to_string()))?;
+        // fault-site: ruby-evidence.read-evidence-directory.open
+        let file = fs::open(&path).map_err(|error| RubyEvidenceError::Io(error.to_string()))?;
         // The file is immutable from Supercov's perspective after the wrapped
         // interpreter has exited. No mutable alias is created while this map
         // is alive.
@@ -3082,11 +3084,18 @@ pub(crate) mod tests {
             }
             assert_eq!(read(&directory), format!("UnsafeEntry({make:?})"));
         }
-        // A transport that cannot be mapped.
+        // A transport that cannot be looked at, opened or mapped.
         let directory = base.join("unmapped");
         fs::create_dir(&directory).unwrap();
         fs::write(directory.join("a.mmap"), b"").unwrap();
-        assert!(crate::fault::during("ruby-evidence-map", || read(&directory)).starts_with("Io"));
+        for fault in [
+            "fs.symlink_metadata#ruby-evidence.read-evidence-directory.metadata",
+            "fs.open#ruby-evidence.read-evidence-directory.open",
+            "ruby-evidence-map",
+        ] {
+            let refused = crate::fault::during(fault, || read(&directory));
+            assert!(refused.starts_with("Io"), "{fault}: {refused}");
+        }
         // macOS names no file that is not UTF-8.
         #[cfg(target_os = "linux")]
         {
