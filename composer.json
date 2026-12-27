@@ -1,0 +1,20 @@
+{
+  "name": "supercorp-ai/supercov",
+  "description": "Test coverage, test by test: lines, branches and MC/DC of PHPUnit, Pest and ParaTest suites, without Xdebug or PCOV.",
+  "type": "library",
+  "license": "MIT",
+  "homepage": "https://supercov.com/docs/php",
+  "keywords": ["dev", "coverage", "code coverage", "mcdc", "phpunit", "pest", "testing"],
+  "support": {
+    "issues": "https://github.com/supercorp-ai/supercov/issues",
+    "source": "https://github.com/supercorp-ai/supercov"
+  },
+  "require": {
+    "php": ">=7.4",
+    "ext-zlib": "*"
+  },
+  "suggest": {
+    "ext-pcntl": "Hands the terminal and signals over to Supercov"
+  },
+  "bin": ["packaging/composer/supercov"]
+}
