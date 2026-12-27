@@ -702,10 +702,16 @@ fn assess(root: &Path, run: &StoredRun, options: &Options) -> Result<Value, Stri
         .chain(input.tests.iter().filter_map(|test| test.file.as_deref()))
         .collect::<BTreeSet<_>>();
     let inputs = maps::load_inputs_for(root, run, |file| needed.contains(file))?;
-    let language = coverage::Language::from_manifest(&inputs.inputs.language);
-    let language = language.ok_or(
-        "assertions are not assessed for C# yet, only for JavaScript, TypeScript, Python, Ruby, Go, Rust, Java, Kotlin and PHP",
-    )?;
+    let written = &inputs.inputs.language;
+    let language = coverage::Language::from_manifest(written).ok_or_else(|| {
+        let written = match written.as_str() {
+            "dart" => "Dart",
+            _ => "C#",
+        };
+        format!(
+            "assertions are not assessed for {written} yet, only for JavaScript, TypeScript, Python, Ruby, Go, Rust, Java, Kotlin and PHP"
+        )
+    })?;
     let population = coverage::population_from(root, &input, &inputs.inputs.files, language);
     let n = population.statements.len();
     let mut pass = Pass {
