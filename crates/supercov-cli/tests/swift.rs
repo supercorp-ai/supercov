@@ -2,6 +2,8 @@
 //! refuses, and how it ends when a step of its own fails. Most commands here
 //! run a program of the package's, which is built fastest;
 //! `scripts/swift-coverage-integration.mjs` runs the test libraries.
+//! Swift is not measured on Windows.
+#![cfg(unix)]
 mod common;
 
 use common::{Project, contains_all};

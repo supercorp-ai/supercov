@@ -765,12 +765,13 @@ impl OnTerminal {
         String::from_utf8_lossy(&self.seen).into_owned()
     }
 
-    /// Waits until the terminal has shown `text`.
+    /// Waits until the terminal has shown `text`, which a compiler on a busy
+    /// machine may take minutes for.
     pub fn wait_for(&mut self, text: &str) {
         let started = std::time::Instant::now();
         while !self.seen().contains(text) {
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(60) && self.read_some(),
+                started.elapsed() < std::time::Duration::from_secs(240) && self.read_some(),
                 "the terminal never showed {text:?}:\n{}",
                 self.seen()
             );
