@@ -60,9 +60,9 @@ struct RustBuildCacheIdentity<'a> {
 }
 
 fn tool_version(program: &str, arguments: &[&str]) -> String {
-    Command::new(program)
-        .args(arguments)
-        .launch_output()
+    let mut command = Command::new(program);
+    command.args(arguments);
+    crate::rust_cargo_configuration::asked_once(command, Launch::launch_output)
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())

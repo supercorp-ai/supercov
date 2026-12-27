@@ -626,7 +626,7 @@ fn compiler_command_plan(
 /// its answer is the same for as long as this process runs. A run asked for
 /// its compiler's host and `cfg` before it instrumented, before it built and
 /// after, 15 ms or more each time.
-fn asked_once(
+pub(crate) fn asked_once(
     mut command: Command,
     ask: impl FnOnce(&mut Command) -> std::io::Result<Output>,
 ) -> std::io::Result<Output> {

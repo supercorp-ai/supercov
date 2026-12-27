@@ -23472,8 +23472,6 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // nextest's version, rustc after initial source discovery,
                 // the test list, Cargo's metadata, the run.
                 "spawn#rust-owned-nextest.run-nextest.launch-output-1 => rust-owned-nextest.run-nextest.launch-output-1",
-                // An answer is kept, a failure is not: both askings fail.
-                "spawn#rust-cargo-configuration.compiler-host=2 => rust-cargo-configuration.compiler-host",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-2 => rust-owned-nextest.run-nextest.launch-output-2",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-3 => rust-owned-nextest.run-nextest.launch-output-3",
                 "spawn#child-signal-guard.status => child-signal-guard.status",
@@ -23483,6 +23481,24 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 "__nextest-runner/fs.read@1",
                 "__nextest-runner/fs.create_dir@1",
                 "__nextest-runner/fs.write@1",
+            ],
+        );
+        // The host of a compiler with a wrapper is not known from rustc's
+        // version. An answer is kept, a failure is not: each asking fails.
+        #[cfg(unix)]
+        each_step_of_a_run_fails_in(
+            share,
+            "own-step-nextest-host",
+            |project| {
+                small_crate(project);
+                project.write(
+                    ".cargo/config.toml",
+                    "[build]\nrustc-wrapper = \"env\"\n[target.'cfg(unix)']\nrunner = \"env\"\n",
+                );
+            },
+            &["--", "cargo", "nextest", "run"],
+            &[
+                "spawn#rust-cargo-configuration.compiler-host=9 => rust-cargo-configuration.compiler-host",
             ],
         );
     }
