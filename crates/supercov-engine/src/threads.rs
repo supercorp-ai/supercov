@@ -227,6 +227,45 @@ pub(crate) fn parallel_map_up_to<'a, T: Sync, R: Send>(
     done.into_iter().map(|(_, result)| result).collect()
 }
 
+/// [`parallel_map_up_to`] every item, for work that goes as deep as what it
+/// reads is nested, and items of which one may be most of the work.
+#[allow(clippy::disallowed_methods)] // the one place threads start
+pub(crate) fn parallel_deep<'a, T: Sync, R: Send>(
+    items: &'a [T],
+    work: impl Fn(&'a T) -> R + Sync,
+) -> Vec<R> {
+    const STACK: usize = 256 << 20;
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let threads = if crate::fault::in_turn() { 1 } else { threads };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next = || next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut done = std::thread::scope(|scope| {
+        let run = || {
+            let items = std::iter::from_fn(|| {
+                let index = next();
+                Some((index, items.get(index)?))
+            });
+            items
+                .map(|(index, item)| (index, work(item)))
+                .collect::<Vec<_>>()
+        };
+        let workers = (0..threads.min(items.len()))
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn_scoped(scope, run)
+                    .expect("a thread starts")
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap_or_else(rethrow))
+            .collect::<Vec<_>>()
+    });
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
 /// `work` of each of `items` on the machine's cores, each result handed to
 /// `take` in the items' order once those before it are; the first one `take`
 /// refuses ends it. A worker's panic is raised again here.

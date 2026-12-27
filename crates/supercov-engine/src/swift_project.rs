@@ -155,3 +155,94 @@ pub fn swift_integrity_inputs(files: &SwiftFiles, command: &[String]) -> Explici
         execution_configuration: command.join("\0").into_bytes(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_what_the_directories_it_is_in_say() {
+        let name = format!("supercov-swift-project-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&root);
+        for file in [
+            "Package.swift",
+            "Package@swift-6.3.swift",
+            "Package@swift-6.3.md",
+            "Package.resolved",
+            ".swift-version",
+            "All.xctestplan",
+            "readme.md",
+            "root.swift",
+            "Sources/Shop/Tests/Kept.swift",
+            "Other/Loose.swift",
+            "Extra/tests/a.swift",
+            "ShopTest/b.swift",
+            "Tests/ShopTests/c.swift",
+            "Snippets/d.swift",
+            ".hidden/e.swift",
+            "node_modules/f.swift",
+            ".build/g.swift",
+            "out/workspace-state.json",
+        ] {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        fs::create_dir(root.join("Empty")).unwrap();
+        #[cfg(unix)]
+        fs::symlink("root.swift", root.join("link.swift")).unwrap();
+        // Not every system has a name that is no text.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            fs::write(root.join(std::ffi::OsStr::from_bytes(b"\xff.swift")), "").unwrap();
+        }
+        let files = discover_swift_files(&root).unwrap();
+        assert_eq!(
+            files.sources,
+            [
+                "Other/Loose.swift",
+                "Sources/Shop/Tests/Kept.swift",
+                "root.swift"
+            ]
+        );
+        assert_eq!(
+            files.tests,
+            [
+                "Extra/tests/a.swift",
+                "ShopTest/b.swift",
+                "Tests/ShopTests/c.swift"
+            ]
+        );
+        let named = |files: &[PathBuf]| {
+            let names = files.iter().map(|file| file.display().to_string());
+            names.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(
+            named(&files.dependency_files),
+            "Package.resolved Package.swift Package@swift-6.3.swift"
+        );
+        assert_eq!(
+            named(&files.configuration_files),
+            ".swift-version All.xctestplan"
+        );
+        assert_eq!(
+            files.outputs,
+            [".build".to_owned(), "out".to_owned()].into()
+        );
+        // A directory that cannot be listed, below the root.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let shut = root.join("Empty");
+            let mode = |mode| std::fs::Permissions::from_mode(mode);
+            fs::set_permissions(&shut, mode(0)).unwrap();
+            // Whoever may read everything reads this too.
+            let is_shut = fs::read_dir(&shut).is_err();
+            assert_eq!(discover_swift_files(&root).is_err(), is_shut);
+            fs::set_permissions(&shut, mode(0o755)).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
