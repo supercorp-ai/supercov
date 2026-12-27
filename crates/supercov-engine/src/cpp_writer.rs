@@ -63,13 +63,15 @@ impl Flow {
     /// How many ways lead to each condition: how often it is written where
     /// each way is written out.
     pub(crate) fn copies(&self) -> Vec<usize> {
-        let mut copies = vec![0_usize; self.0.len()];
-        copies[0] = 1;
+        let mut copies = vec![1_usize];
+        copies.resize(self.0.len(), 0);
         for (index, next) in self.0.iter().enumerate() {
-            for next in next {
-                if let Next::Condition(next) = next {
-                    copies[*next] = copies[*next].saturating_add(copies[index]);
-                }
+            let conditions = next.iter().filter_map(|next| match next {
+                Next::Condition(next) => Some(*next),
+                Next::End(_) => None,
+            });
+            for next in conditions {
+                copies[next] = copies[next].saturating_add(copies[index]);
             }
         }
         copies
@@ -532,6 +534,33 @@ mod tests {
             ..guarded
         };
         assert!(write(source, sum).ends_with("__SCV_SEK"));
+        let nothing = Decision {
+            written_out: false,
+            ..decision("a", &[], Flow(Vec::new()))
+        };
+        assert!(nothing.flow.copies().is_empty());
+        assert_eq!(write("a", nothing.clone()), "__SCV_SB(105)a __SCV_SE");
+        let dropped = BTreeSet::from([5]);
+        assert_eq!(
+            super::write(b"a", &[Edit::Decision(nothing)], 100, &dropped).text,
+            b"a"
+        );
+        assert_eq!(flat(b""), Some(Vec::new()));
+        assert_eq!(flat(b"\"a\\\nb\""), None);
+    }
+
+    /// The first copy of a condition is on one line with all that is in it.
+    #[test]
+    fn a_decision_in_a_copy_is_on_one_line() {
+        let source = "(a || b) && f(x\n&& y)";
+        let mut outer = decision(source, &["a", "b", "f(x\n&& y)"], either_and());
+        let mut inner = decision(source, &["x", "y"], both());
+        (inner.start, inner.end, inner.number) = (14, 20, 20);
+        outer.conditions[2].edits = vec![Edit::Decision(inner)];
+        assert_eq!(
+            written(source, vec![Edit::Decision(outer)]),
+            "((a)?(( f( (( x )?(( y )?__SCV_T(120):__SCV_F(121)):__SCV_F(122)) ) )?__SCV_T(105):__SCV_F(106)):((b)?((f(((x)?\n((y)?__SCV_T(120):__SCV_F(121)):__SCV_F(122))))?__SCV_T(107):__SCV_F(108)):__SCV_F(109)))"
+        );
     }
 
     fn insertion(at: usize, rank: Rank, text: &'static str) -> Edit {
