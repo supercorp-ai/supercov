@@ -51,9 +51,7 @@ jobs:
             NODE_OPTIONS="$X --cpu-prof-dir=$d" $c $A > $R/log 2>&1 || { tail -30 $R/log; exit 1; }
           done; done
           python3 -I $W/st/cpudiff.py $P
-          sudo apt-get install -qq strace >/dev/null
-          for v in plain sup; do c="npx mocha"; [ $v = sup ] && c="$R/out/new -- npx mocha"
-            n=$((n+1)); printf "$(echo "$EDIT" | sed "s/@/$n/g")\n" >> ${{ matrix.file }}
-            strace -f -ttt -T -y -s 90 -o $R/prof/all-$v.txt $c $A > $R/log 2>&1; done
+          mv $P $R/prof/cpu
+          for i in 1 2 3; do node $W/st/recbench.cjs $W/st/records.jsonl | tail -7; done
       - uses: actions/upload-artifact@v4
         with: { name: "prof-${{ matrix.name }}", path: "${{ runner.temp }}/prof" }
