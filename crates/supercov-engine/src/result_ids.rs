@@ -76,7 +76,8 @@ pub(crate) struct Packer<'a> {
 /// The list the results' hits are places in.
 struct Listed<'a> {
     names: &'a Arc<[String]>,
-    /// Each name's place in the table.
+    /// Each name's place in the table: none where it has none, or is written
+    /// with an escape, which a reference to it would leave out.
     places: Vec<Option<i64>>,
 }
 
@@ -89,7 +90,11 @@ impl<'a> Packer<'a> {
             .flat_map(|result| &result.runtime)
             .find_map(|snapshot| snapshot.hits.names())
             .map(|names| {
-                let of = |name: &String| places.get(name.as_str()).copied();
+                let escaped = |byte| matches!(byte, b'"' | b'\\' | 0..0x20);
+                let of = |name: &String| {
+                    let place = places.get(name.as_str()).copied();
+                    place.filter(|_| !name.bytes().any(escaped))
+                };
                 Listed {
                     names,
                     places: names.iter().map(of).collect(),
@@ -192,17 +197,26 @@ struct PackedHits<'a> {
     packer: &'a Packer<'a>,
 }
 
+/// A hit by its place in the table, or by its name where it has none.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum PackedHit<'a> {
+    Place(u128),
+    Name(&'a str),
+}
+
 impl Serialize for PackedHits<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let listed = self.packer.listed.as_ref();
-        let placed = listed.and_then(|Listed { names, places: of }| {
-            let places = self.hits.places_in(names)?.iter();
-            // Of the table, all of them, or it names them as it does others.
-            let places = places.map(|place| of[*place as usize].map(|place| place as u128));
-            places.collect::<Option<Vec<_>>>()
+        let placed = listed.and_then(|Listed { names, places }| {
+            let hits = self.hits.places_in(names)?.iter().map(|hit| *hit as usize);
+            Some(hits.map(|hit| match places[hit] {
+                Some(place) => PackedHit::Place(place as u128),
+                None => PackedHit::Name(&names[hit]),
+            }))
         });
         match placed {
-            Some(places) => serializer.collect_seq(places),
+            Some(hits) => serializer.collect_seq(hits),
             None => self.hits.serialize(serializer),
         }
     }
@@ -369,12 +383,23 @@ mod tests {
     }
 
     /// Hits known by place are written as the same hits by name are: those of
-    /// the shared list, of another list, and of one that has a name the table
-    /// has not; and everything else of a result beside them.
+    /// the shared list, of another list, and of one that has names the table has
+    /// not, or that are written with an escape; and everything else of a result beside them.
     #[test]
     fn hits_by_place_are_written_as_by_name() {
-        let ids = ["a", "b", "c", "d"];
-        let names: Arc<[String]> = ["b", "c", "elsewhere", "d"].map(String::from).into();
+        let ids = ["a", "b", "c", "c \"x\"", "c\\", "c\n", "d"];
+        let names: Arc<[String]> = [
+            "b",
+            "c",
+            "c \"x\"",
+            "c\\",
+            "c\n",
+            "elsewhere",
+            "\u{7f}\u{e9}",
+            "d",
+        ]
+        .map(String::from)
+        .into();
         let other: Arc<[String]> = ["a".to_owned()].into();
         let snapshot = |hits: Hits| RuntimeSnapshot {
             decisions: vec![DecisionSnapshot {
@@ -416,10 +441,10 @@ mod tests {
             result(
                 "all",
                 vec![
-                    snapshot(Hits::at(&names, vec![0, 1, 3])),
+                    snapshot(Hits::at(&names, vec![0, 1, 7])),
                     snapshot(Hits::at(&other, vec![0])),
                     snapshot(vec!["a".to_owned()].into()),
-                    snapshot(Hits::at(&names, vec![1, 2])),
+                    snapshot(Hits::at(&names, (0..8).collect())),
                     RuntimeSnapshot::default(),
                 ],
             ),
