@@ -966,7 +966,7 @@ fn parse_transport(
         if crc32fast::hash(payload) != expected_checksum {
             return Err(invalid("payload checksum does not match"));
         }
-        let record: Record = serde_json::from_slice(payload).map_err(|error| {
+        let record: Record = crate::recorded_json::from_slice(payload).map_err(|error| {
             PythonEvidenceError::InvalidRecord {
                 file: name.into(),
                 line: line_number,

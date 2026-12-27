@@ -6,15 +6,16 @@
 // the runtime loader there, and a script run in a fresh context failed on
 // "Cannot read properties of undefined (reading 'mcdcBegin')". A test file
 // (`*.test.*`, `*.spec.*`, or one under test/, tests/, __tests__/, spec/ or
-// e2e/) reads a measured file as its author wrote it. Everything else reads
-// the copy: a server of the project's own, a bundler, a helper, so a browser
-// is served what Supercov measures. Supercov's own browser fixtures serve
+// e2e/) reads a measured file as its author wrote it, and so does TypeScript
+// for a test that calls it. Everything else reads the copy: a server of the
+// project's own, a bundler, a helper, so a browser is served what Supercov
+// measures. Supercov's own browser fixtures serve
 // public/app.js from a server.mjs that reads it with fs. Code run in a `vm`
 // context that is a measured file, as written or as the copy, runs as the
 // copy with the process's runtime there, so a sandboxed script is measured.
 const { isAbsolute, resolve, sep } = require("node:path");
 const { fileURLToPath } = require("node:url");
-const { callSites, files, isRewritten, measuredFiles, part, relativePath } = require("./processStart.cjs");
+const { callSites, files, isRewritten, isURL, measuredFiles, part, pathOf, relativePath } = require("./processStart.cjs");
 const { existsSync, readFileSync, realpathSync, statSync } = files;
 
 const workspace = resolve(__dirname, "../..") + sep;
@@ -40,7 +41,7 @@ const local = (file) => {
     }
     let absolute;
     try {
-        absolute = resolve(file instanceof URL ? fileURLToPath(file) : file);
+        absolute = resolve(isURL(file) ? fileURLToPath(file) : file);
     }
     catch {
         return undefined;
@@ -59,43 +60,51 @@ const authoredText = (file) => {
 };
 const testFile = (file) => /(?:^|\/)(?:tests?|__tests__|specs?|e2e)\//.test(file) ||
     /[._-](?:test|spec)\.[cm]?[jt]sx?$/.test(file);
-// Whether the first frame above `above` that is not Supercov's is Node's
-// module loader's, or the first of anyone's code an installed package's, by
-// the frames as they ran. The loader reads what a `require` names, to run it:
-// the copy, a few frames below the test that requires it. A process with
-// source-map-support maps each frame of a stack it formats, which was
-// most of what reading a file cost under Jest. A package's own code is no
-// test, wherever a map says it was written. A directory a tool keeps in
-// node_modules (`.cache`, `.vite-temp`) can hold a compiled test, and is
-// left to the mapped frames.
-const readByLoaderOrPackage = (above) => {
-    const sites = callSites(above, 8);
-    if (sites === undefined)
-        return false;
-    for (const site of sites) {
-        if (site.isEval())
-            return false;
-        const file = site.getFileName();
-        if (typeof file !== "string")
-            continue;
-        if (file.startsWith("node:internal/modules/"))
-            return true;
-        if (file.startsWith("node:"))
-            continue;
-        const segments = file.split(/[\\/]/);
-        const packages = segments.lastIndexOf("node_modules");
-        const own = segments.lastIndexOf(".supercov");
-        // Supercov's runtime is a package of the copy's `.supercov`.
-        if (own >= 0 && packages === own + 1)
-            continue;
-        return packages > own && !(segments[packages + 1] ?? ".").startsWith(".");
-    }
-    return false;
+// Whose code a frame ran, by its file as it ran: Node's module `loader`'s, an
+// installed `package`'s or the `project`'s; undefined for the rest of Node's and
+// for Supercov's, which sit in between. The loader reads what a `require` names,
+// to run it: the copy, a few frames below the test that requires it. A package's
+// own code is no test, wherever a map says it was written. A directory a tool
+// keeps in node_modules (`.cache`, `.vite-temp`) can hold a compiled test.
+const ranBy = (site) => {
+    if (site.isEval())
+        return "project";
+    const file = site.getFileName();
+    if (typeof file !== "string")
+        return undefined;
+    if (file.startsWith("node:"))
+        return file.startsWith("node:internal/modules/") ? "loader" : undefined;
+    const segments = file.split(/[\\/]/);
+    const packages = segments.lastIndexOf("node_modules");
+    const own = segments.lastIndexOf(".supercov");
+    // Supercov's runtime is a package of the copy's `.supercov`.
+    if (own >= 0 && packages === own + 1)
+        return undefined;
+    return packages > own && !(segments[packages + 1] ?? ".").startsWith(".") ? "package" : "project";
+};
+// TypeScript reads for whoever calls it. A test that compiled the project's
+// sources saw none of their type errors, as the copy says `@ts-nocheck`, and got
+// declarations of the probes. ts-node, ts-jest and a build's script run the code
+// they ask it for: the copy's.
+const COMPILER = /[\\/]lib[\\/]typescript\.js$/;
+const readForTest = (compiler, above, sites) => {
+    const others = (site) => site.getFileName() !== compiler && ranBy(site) !== undefined;
+    // Files that import each other are read hundreds of frames below the call.
+    const caller = sites.find(others) ?? callSites(above, Infinity)?.find(others);
+    const file = caller && ranBy(caller) === "project" ? pathOf(caller.getFileName()) : undefined;
+    return file !== undefined && testFile(local(file) ?? "");
 };
 // Whether the first project frame above `above` is a test file's.
 const readByTest = (above) => {
-    if (readByLoaderOrPackage(above))
-        return false;
+    // First by the frames as they ran: a process with source-map-support maps
+    // each frame of a stack it formats, which was most of what reading a file
+    // cost under Jest.
+    const sites = callSites(above, 8) ?? [];
+    const reader = sites.find(ranBy);
+    if (reader !== undefined && ranBy(reader) !== "project") {
+        const file = reader.getFileName();
+        return COMPILER.test(file) && readForTest(file, above, sites);
+    }
     const holder = {};
     const limit = Error.stackTraceLimit;
     try {
