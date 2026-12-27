@@ -4333,6 +4333,16 @@ mod tests {
             for file in named {
                 write(&root.join(file), "module app {}\n").unwrap();
             }
+            // A second named module is said once with the first.
+            write(&root.join("more/pom.xml"), pom).unwrap();
+            for file in named {
+                write(&root.join("more").join(file), "module more {}\n").unwrap();
+            }
+            write(
+                &root.join("more/src/test/java/more/MoreTest.java"),
+                "package more;\n\nclass MoreTest {}\n",
+            )
+            .unwrap();
             write(
                 &root.join("src/main/java/app/Api.java"),
                 "package app;\n\nclass Api { int size() { return 1; } }\n",
@@ -4349,7 +4359,7 @@ mod tests {
                     .expect("instrument");
             let text = fs::read_to_string(root.join("pom.xml")).unwrap();
             fs::remove_dir_all(&root).ok();
-            (text, instrumented.relaxed.contains(&ON_THE_CLASS_PATH))
+            (text, instrumented.relaxed == [ON_THE_CLASS_PATH])
         };
         let info = ["src/main/java/module-info.java"];
         for framework in ["junit-jupiter", "testng"] {
