@@ -152,7 +152,7 @@ enum Listener {
     /// A socket's file, not a port: code under test may connect to any port
     /// that was free a moment ago.
     #[cfg(unix)]
-    File(std::os::unix::net::UnixListener),
+    File(std::os::unix::net::UnixListener, PathBuf),
     /// Dart has no such sockets on Windows.
     #[cfg_attr(unix, allow(dead_code))]
     Port(std::net::TcpListener),
@@ -163,9 +163,10 @@ type Ends = (Box<dyn Read + Send>, Box<dyn Write + Send>);
 impl Listener {
     #[cfg(unix)]
     fn bind(folder: &Path) -> std::io::Result<Self> {
-        let listener = std::os::unix::net::UnixListener::bind(folder.join("runner"))?;
+        let file = folder.join("runner");
+        let listener = std::os::unix::net::UnixListener::bind(&file)?;
         listener.set_nonblocking(true)?;
-        Ok(Self::File(listener))
+        Ok(Self::File(listener, file))
     }
 
     #[cfg(not(unix))]
@@ -175,10 +176,10 @@ impl Listener {
         Ok(Self::Port(listener))
     }
 
-    fn address(&self, folder: &Path) -> std::io::Result<(PathBuf, u16)> {
+    fn address(&self) -> std::io::Result<(PathBuf, u16)> {
         match self {
             #[cfg(unix)]
-            Self::File(_) => Ok((folder.join("runner"), 0)),
+            Self::File(_, file) => Ok((file.clone(), 0)),
             Self::Port(listener) => Ok(("127.0.0.1".into(), listener.local_addr()?.port())),
         }
     }
@@ -187,7 +188,7 @@ impl Listener {
     fn accept(&self) -> std::io::Result<Ends> {
         match self {
             #[cfg(unix)]
-            Self::File(listener) => {
+            Self::File(listener, _) => {
                 let (stream, _) = listener.accept()?;
                 stream.set_nonblocking(false)?;
                 stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -259,7 +260,7 @@ impl Runners {
             }),
             size,
             start,
-            address: listener.address(folder.path()).map_err(failed)?,
+            address: listener.address().map_err(failed)?,
             secret: secret.iter().map(|byte| format!("{byte:02x}")).collect(),
             stop: stop.to_path_buf(),
             log: log.to_path_buf(),

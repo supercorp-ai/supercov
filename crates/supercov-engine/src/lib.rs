@@ -51,6 +51,7 @@ mod cpp_yard;
 mod csharp_command;
 pub mod csharp_evidence;
 pub mod csharp_map;
+pub mod csharp_mutants;
 mod csharp_outline;
 pub mod csharp_project;
 pub mod csharp_run;
