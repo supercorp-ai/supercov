@@ -151,11 +151,7 @@ pub fn run_direct_dart(
             remove_scratch_tree_deferred(&root, &last).map_err(|error| error.to_string())?;
         }
         if !resolved {
-            let get = if project.files.uses_flutter() {
-                "flutter pub get"
-            } else {
-                "dart pub get"
-            };
+            let get = resolver(&project.files);
             let _ = writeln!(
                 diagnostics,
                 "[supercov] the project's packages are not resolved, so the command does it in the copy, in each run; `{get}` in the project does it once"
@@ -249,10 +245,10 @@ pub fn run_direct_dart(
         // pass then plans from without measuring again.
         if crate::go_run::mutants_requested() {
             let mut points = BTreeMap::<String, BTreeSet<String>>::new();
-            for point in &project.manifest.points {
+            project.manifest.points.iter().for_each(|point| {
                 let of_file = points.entry(point.file.clone()).or_default();
                 of_file.insert(point.id.clone());
-            }
+            });
             let listed = crate::dart_mutants::list_mutants(&root, &points);
             entries.push(crate::evidence_archive::EvidenceArchiveEntry {
                 path: "mutants.json".into(),
@@ -363,6 +359,15 @@ fn nothing_recorded(command: &str, exit_code: i32) -> String {
     )
 }
 
+/// What resolves the packages of a project.
+fn resolver(files: &crate::dart_project::DartFiles) -> &'static str {
+    if files.uses_flutter() {
+        "flutter pub get"
+    } else {
+        "dart pub get"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +418,21 @@ mod tests {
         let said = String::from_utf8(diagnostics).unwrap();
         let recovered = format!("[supercov] recovered abandoned run(s): {abandoned}\n");
         assert_eq!(said, recovered);
+    }
+
+    #[test]
+    fn a_project_s_packages_are_resolved_by_flutter_where_it_uses_it() {
+        let root = tempfile::tempdir().unwrap().keep();
+        let root = crate::test_directory::TestDirectory::adopt(root);
+        for (depends, says) in [
+            ("path: ^1.9.0", "dart pub get"),
+            ("flutter:\n    sdk: flutter", "flutter pub get"),
+        ] {
+            let pubspec = format!("name: a\ndependencies:\n  {depends}\n");
+            std::fs::write(root.join("pubspec.yaml"), pubspec).unwrap();
+            let files = crate::dart_project::discover_dart_files(&root, false).unwrap();
+            assert_eq!(resolver(&files), says);
+        }
     }
 
     #[test]

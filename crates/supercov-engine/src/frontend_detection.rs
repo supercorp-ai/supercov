@@ -388,14 +388,8 @@ pub fn detect_unsupported_ecosystem(
         .flat_map(|(language, runners)| runners.iter().map(move |runner| (*language, *runner)))
         // `go test`, `swift test`, `mix test`, `gradle test`: the runner
         // word alone is too common in shell text, so require the
-        // test-launch shape for single-word runners.
-        .find(|(_, runner)| {
-            if matches!(*runner, "go" | "swift" | "mix") {
-                has_sequence(&command_tokens, &[runner, "test"])
-            } else {
-                command_tokens.iter().any(|token| token == runner)
-            }
-        });
+        // test-launch shape.
+        .find(|(_, runner)| has_sequence(&command_tokens, &[runner, "test"]));
     if let Some((language, runner)) = launched {
         return Some(UnsupportedEcosystem {
             language,

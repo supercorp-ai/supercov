@@ -4108,14 +4108,18 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
 /// Whether `supercov mutants` reads the language of the run a summary is of.
 fn has_mutants(output: &PublicQueryOutput) -> bool {
     use supercov_engine::indexed_query::IndexedQueryData;
-    let PublicQueryOutput::Coverage { output, .. } = output else {
-        return false;
-    };
-    let IndexedQueryData::Summary(summary) = &output.data else {
-        return false;
-    };
-    let scope = summary.source_scope.as_ref();
-    scope.is_none_or(|scope| scope.language != "csharp")
+    matches!(
+        output,
+        PublicQueryOutput::Coverage { output, .. }
+            if matches!(
+                &output.data,
+                IndexedQueryData::Summary(summary)
+                    if summary
+                        .source_scope
+                        .as_ref()
+                        .is_none_or(|scope| scope.language != "csharp")
+            )
+    )
 }
 
 /// Whether `mutants --stryker` found a mutant this run says no test infects

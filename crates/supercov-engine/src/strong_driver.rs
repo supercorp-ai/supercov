@@ -722,6 +722,7 @@ mod tests {
         assert_eq!(platform_note("jest"), "");
         assert!(drives("go", "go-test") && !drives("javascript", "go-test"));
         assert!(drives("dart", "flutter-test") && !drives("javascript", "dart-test"));
+        assert!(!drives("dart", "go-test"));
         assert!(!drives("javascript", "minitest"));
         assert!(!drives("cobol", "jest"));
         // A runner no driver knows; another language's runner.
