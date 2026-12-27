@@ -106,9 +106,9 @@ pub(crate) struct CppFile {
     /// How many numbers it takes.
     pub(crate) taken: u32,
     pub(crate) edits: Vec<Edit>,
-    /// Each function not known to be `constexpr`, by the last part of its
-    /// name, and where it is.
-    pub(crate) functions: Vec<(String, usize, usize)>,
+    /// Each function by whether it is known to be `constexpr` and the last
+    /// part of its name, and where it is.
+    pub(crate) functions: Vec<((bool, String), usize, usize)>,
 }
 
 /// What nothing that runs is in.
@@ -296,6 +296,15 @@ impl Regions {
     /// Whether what is in `inner` is compiled only where what is in `outer` is.
     fn holds(&self, outer: usize, inner: usize) -> bool {
         self.around(inner).any(|region| region == outer)
+    }
+
+    /// Whether no compile has both.
+    fn exclude(&self, one: usize, other: usize) -> bool {
+        let region = |at: usize| (self.all[at].group, self.all[at].place);
+        self.around(one).map(region).any(|(group, place)| {
+            let mut others = self.around(other).map(region);
+            others.any(|other| other.0 == group && other.1 != place)
+        })
     }
 }
 
@@ -1068,9 +1077,11 @@ impl<'s> Collector<'s> {
             self.natives = Some(Natives::of(node, self.source));
         }
         let label = self.name_of(node);
-        if let Some(name) = label.as_deref().filter(|_| !constant) {
+        if let Some(name) = label.as_deref() {
             let name = name.rsplit("::").next().unwrap_or(name).to_owned();
-            self.out.functions.push((name, whole.0, whole.1));
+            self.out
+                .functions
+                .push(((constant, name), whole.0, whole.1));
         }
         let tried = child_of_kind(node, "try_statement")
             .or_else(|| child_of_kind(node, "constructor_try_statement"));
@@ -1101,16 +1112,19 @@ impl<'s> Collector<'s> {
         let block = statements(body);
         let runs = block.iter().filter(|node| !self.runs_nothing(**node));
         let runs = runs.copied().collect::<Vec<_>>();
+        // Before C++14 a `constexpr` function holds nothing but one `return`.
+        // An `#if` may choose which.
         if self.constant
-            && let [only] = runs.as_slice()
-            && only.kind() == "return_statement"
-            && self.together(body.start_byte(), body.end_byte() - 1)
-            // Before C++14 such a function holds nothing else.
-            && let entry = self.returned(*only)
-            && !entry.is_empty()
+            && !runs.is_empty()
+            && runs.iter().all(|node| self.is_returnable(*node))
+            && self.exclude_each_other(&runs)
         {
-            self.point(whole, PointKind::Function, label, &entry);
-            self.one(*only, entry);
+            let entries = runs.iter().map(|node| self.returned(*node));
+            let entries = entries.collect::<Vec<_>>();
+            self.point(whole, PointKind::Function, label, &entries.concat());
+            for (node, entry) in runs.into_iter().zip(entries) {
+                self.one(node, entry);
+            }
             return;
         }
         let close = body.end_byte() - 1;
@@ -1132,20 +1146,42 @@ impl<'s> Collector<'s> {
         self.block(&block, vec![number], body);
     }
 
+    /// Whether what this `return` returns can hold a probe.
+    fn is_returnable(&self, statement: Node) -> bool {
+        // `return {1, 2};` is no expression, and a name in parentheses is
+        // another type to `decltype(auto)`.
+        let function = statement.parent().and_then(|body| body.parent());
+        let of = function.and_then(|function| function.child_by_field_name("type"));
+        let plain = of.is_some_and(|of| of.kind() == "primitive_type");
+        let value = statement.named_child(0).filter(|value| {
+            !matches!(value.kind(), "initializer_list" | "comment")
+                && (plain || value.kind() != "identifier")
+        });
+        statement.kind() == "return_statement"
+            && value.is_some_and(|value| {
+                let (start, end) = (value.start_byte(), statement.end_byte() - 1);
+                !value.has_error()
+                    && self.source[end] == b';'
+                    && self.together(start, end)
+                    && !overlaps(&self.masked.whole, start, end)
+            })
+    }
+
+    /// Whether an `#if` lets only one of these be compiled.
+    fn exclude_each_other(&self, nodes: &[Node]) -> bool {
+        let at = |node: &Node| self.regions.at(node.start_byte());
+        nodes.iter().enumerate().all(|(index, node)| {
+            let before = nodes[..index].iter();
+            before
+                .map(at)
+                .all(|other| self.regions.exclude(other, at(node)))
+        })
+    }
+
     /// The probe of a function that is one `return`, in what it returns.
     fn returned(&mut self, statement: Node) -> Vec<u32> {
-        let value = statement.named_child(0).filter(|value| {
-            // `return {1, 2};` is no expression, and a name in parentheses
-            // is another type to `decltype(auto)`.
-            !matches!(value.kind(), "initializer_list" | "identifier" | "comment")
-                && !value.has_error()
-                && self.together(value.start_byte(), value.end_byte())
-                && !overlaps(&self.masked.whole, value.start_byte(), value.end_byte())
-        });
-        let Some(value) = value else {
-            return Vec::new();
-        };
-        let around = (value.start_byte(), value.end_byte());
+        let value = statement.named_child(0).expect("a value is returned");
+        let around = (value.start_byte(), statement.end_byte() - 1);
         let number = self.numbers(around.0, 1);
         let before = vec![text("(__SCV_XE("), Piece::Number(number), text("),")];
         self.wrap(around, number, before, vec![text(")")]);

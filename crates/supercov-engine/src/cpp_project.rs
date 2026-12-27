@@ -562,7 +562,7 @@ pub(crate) struct Plan {
     pub(crate) first: u32,
     pub(crate) taken: u32,
     pub(crate) edits: Vec<Edit>,
-    pub(crate) functions: Vec<(String, usize, usize)>,
+    pub(crate) functions: Vec<((bool, String), usize, usize)>,
 }
 
 /// Where that is kept. Another version of Supercov may write other probes.

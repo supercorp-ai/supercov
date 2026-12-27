@@ -793,16 +793,21 @@ impl Compile {
     }
 }
 
-/// The function GCC was evaluating at each probe it refused. Before 14 it
-/// says no more of where the probe is.
-fn evaluated(text: &str) -> BTreeSet<String> {
+/// The function GCC was evaluating at each probe it refused, and each
+/// `constexpr` one it finds to hold too much, with whether it is one. Before
+/// 14 it says no more of where the first is, and never of the second.
+fn evaluated(text: &str) -> BTreeSet<(bool, String)> {
     let mut names = BTreeSet::new();
     let mut last = None;
     for line in text.lines() {
         if let Some((_, said)) = line.split_once(" expansion of ") {
             last = called(said);
         } else if line.contains("error: ") && line.contains("__scv_h") {
-            names.extend(last.clone());
+            names.extend(last.clone().map(|name| (false, name)));
+        } else if let Some((_, said)) = line.split_once("error: body of ") {
+            let said = said.split_once(" not a return-statement");
+            let name = said.and_then(|(function, _)| called(function));
+            names.extend(name.map(|name| (true, name)));
         }
     }
     names
@@ -921,7 +926,7 @@ impl Known {
     }
 
     /// The probes there still are in the functions of these names.
-    fn of(&self, names: &BTreeSet<String>) -> BTreeSet<u32> {
+    fn of(&self, names: &BTreeSet<(bool, String)>) -> BTreeSet<u32> {
         let functions = self.plan.functions.iter();
         let functions = functions.filter(|(name, ..)| names.contains(name));
         let functions = functions.collect::<Vec<_>>();
@@ -1077,8 +1082,11 @@ mod tests {
             "a.cc:14:30: error: modification of ‘__scv_h’ is not a constant expression\n",
             "a.cc:15:25:   in ‘constexpr’ expansion of ‘six()’\n",
             "a.cc:15:30: error: division by zero\n",
+            "a.cc:19:1: error: body of ‘constexpr’ function ‘constexpr T N::seven(T) ",
+            "[with T = int]’ not a return-statement\n",
         );
-        assert_eq!(evaluated(said).into_iter().collect::<Vec<_>>(), ["five"]);
+        let names = [(false, "five".to_owned()), (true, "seven".to_owned())];
+        assert_eq!(evaluated(said), names.into());
     }
 
     #[test]
