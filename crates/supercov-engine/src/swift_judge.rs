@@ -523,7 +523,8 @@ fn environment_of_tests(toolchain: &Toolchain) -> Vec<(OsString, OsString)> {
     environment.push(("SWIFT_BACKTRACE".into(), "enable=no".into()));
     // A build with `--enable-code-coverage` writes a file for each process.
     environment.push(("LLVM_PROFILE_FILE".into(), "/dev/null".into()));
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
         let platform = developer(toolchain).join("Platforms/MacOSX.platform/Developer");
         for (name, place) in [
             ("DYLD_FRAMEWORK_PATH", "Library/Frameworks"),
@@ -536,6 +537,7 @@ fn environment_of_tests(toolchain: &Toolchain) -> Vec<(OsString, OsString)> {
 }
 
 /// Where Xcode keeps its programs.
+#[cfg(target_os = "macos")]
 fn developer(toolchain: &Toolchain) -> PathBuf {
     let said = toolchain.run("xcode-select", &["-p"], None);
     let said = said.map(|said| String::from_utf8_lossy(&said.stdout).trim().to_owned());
@@ -561,19 +563,23 @@ fn bundles_of(built: &Built) -> Vec<Bundle> {
 
 /// A Mac has a directory for each; elsewhere it is a program.
 fn bundle_at(path: &Path) -> Option<Bundle> {
-    let name = path.file_name()?.to_str()?;
-    let name = if cfg!(target_os = "macos") {
-        name.strip_suffix(".xctest")?
-    } else {
-        let name = name
-            .strip_suffix("-test-runner")
-            .or_else(|| name.strip_suffix(".xctest"))?;
-        path.is_file().then_some(name)?
-    };
-    Some(Bundle {
+    let name = path.file_name().and_then(OsStr::to_str);
+    let name = name.and_then(|name| {
+        #[cfg(target_os = "macos")]
+        return name.strip_suffix(".xctest");
+        #[cfg(not(target_os = "macos"))]
+        name.strip_suffix("-test-runner")
+            .or_else(|| name.strip_suffix(".xctest"))
+            .filter(|_| path.is_file())
+    });
+    name.map(|name| Bundle {
         name: name.to_owned(),
         path: path.to_owned(),
     })
+}
+
+fn words(words: &[&str]) -> Vec<OsString> {
+    words.iter().map(OsString::from).collect()
 }
 
 /// `text` with nothing in it that a pattern reads as anything but itself.
@@ -843,43 +849,14 @@ impl Trial<'_> {
 
     fn start(&self, bundle: &Bundle, is_xctest: bool, tests: &[usize]) -> Start {
         let names = tests.iter().map(|test| self.tests[*test].name.as_str());
-        let words = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
-        let list = || names.clone().collect::<Vec<_>>().join(",");
-        let filters = || {
-            names.clone().flat_map(|name| {
+        let (program, arguments) = if is_xctest {
+            self.xctest(bundle, &names.collect::<Vec<_>>().join(","))
+        } else {
+            let filters = names.flat_map(|name| {
                 let name = name.split('(').next().unwrap_or_default();
                 ["--filter".into(), format!("^{}\\(", escaped(name)).into()]
-            })
-        };
-        let path = &bundle.path;
-        let (program, arguments) = if cfg!(target_os = "macos") {
-            if is_xctest {
-                let agent = "Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest";
-                let mut arguments = words(&["-XCTest", &list()]);
-                arguments.push(path.into());
-                (self.developer().join(agent), arguments)
-            } else {
-                let binary = path.join("Contents/MacOS").join(&bundle.name);
-                let helper = "libexec/swift/pm/swiftpm-testing-helper";
-                // `usr/lib/swift/host` is where the toolchain's libraries are.
-                let toolchain = self.built.toolchain.host.ancestors().nth(3);
-                let mut arguments = words(&["--test-bundle-path"]);
-                arguments.extend([binary.clone().into(), binary.into()]);
-                arguments.extend(words(&["--testing-library", "swift-testing"]));
-                arguments.extend(filters());
-                (toolchain.unwrap_or(Path::new("/")).join(helper), arguments)
-            }
-        } else if is_xctest {
-            let mut arguments = Vec::new();
-            if path.extension() != Some(OsStr::new("xctest")) {
-                arguments = words(&["--testing-library", "xctest"]);
-            }
-            arguments.push(list().into());
-            (path.clone(), arguments)
-        } else {
-            let mut arguments = words(&["--testing-library", "swift-testing"]);
-            arguments.extend(filters());
-            (path.clone(), arguments)
+            });
+            self.swift_testing(bundle, filters)
         };
         Start {
             program,
@@ -888,7 +865,56 @@ impl Trial<'_> {
         }
     }
 
+    /// What runs the tests of XCTest in `list`.
+    #[cfg(not(target_os = "macos"))]
+    fn xctest(&self, bundle: &Bundle, list: &str) -> (PathBuf, Vec<OsString>) {
+        let mut arguments = Vec::new();
+        if bundle.path.extension() != Some(OsStr::new("xctest")) {
+            arguments = words(&["--testing-library", "xctest"]);
+        }
+        arguments.push(list.into());
+        (bundle.path.clone(), arguments)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn xctest(&self, bundle: &Bundle, list: &str) -> (PathBuf, Vec<OsString>) {
+        let agent = "Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest";
+        let mut arguments = words(&["-XCTest", list]);
+        arguments.push((&bundle.path).into());
+        (self.developer().join(agent), arguments)
+    }
+
+    /// What runs the tests of Swift Testing that `filters` find.
+    #[cfg(not(target_os = "macos"))]
+    fn swift_testing(
+        &self,
+        bundle: &Bundle,
+        filters: impl Iterator<Item = OsString>,
+    ) -> (PathBuf, Vec<OsString>) {
+        let mut arguments = words(&["--testing-library", "swift-testing"]);
+        arguments.extend(filters);
+        (bundle.path.clone(), arguments)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn swift_testing(
+        &self,
+        bundle: &Bundle,
+        filters: impl Iterator<Item = OsString>,
+    ) -> (PathBuf, Vec<OsString>) {
+        let binary = bundle.path.join("Contents/MacOS").join(&bundle.name);
+        let helper = "libexec/swift/pm/swiftpm-testing-helper";
+        // `usr/lib/swift/host` is where the toolchain's libraries are.
+        let toolchain = self.built.toolchain.host.ancestors().nth(3);
+        let mut arguments = words(&["--test-bundle-path"]);
+        arguments.extend([binary.clone().into(), binary.into()]);
+        arguments.extend(words(&["--testing-library", "swift-testing"]));
+        arguments.extend(filters);
+        (toolchain.unwrap_or(Path::new("/")).join(helper), arguments)
+    }
+
     /// Xcode's directory, as the environment of the tests has it.
+    #[cfg(target_os = "macos")]
     fn developer(&self) -> PathBuf {
         let mut frameworks = self.environment.iter().rev();
         let frameworks = frameworks.find(|(name, _)| name == "DYLD_LIBRARY_PATH");
