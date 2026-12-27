@@ -30,6 +30,9 @@ pub(crate) struct Trial<'a> {
     pub tests: &'a [PlanTest],
     /// Each with its number in the program.
     pub mutants: &'a [(usize, &'a PlanMutant)],
+    /// The numbers of those that the tests of other packages judge too: that
+    /// these let one live is not the end of it.
+    pub shared: &'a BTreeSet<usize>,
     pub command: &'a [String],
     pub results: &'a Results,
 }
@@ -1084,10 +1087,10 @@ impl<'a> Judge<'a> {
                 self.decide(case)?;
                 // What is in doubt is known at the end.
                 let doubtful = case.caught.as_ref().is_some_and(|caught| caught.doubtful);
-                if !doubtful && !self.shaky(case) {
-                    self.trial
-                        .results
-                        .record(&case.mutant.id, &self.verdict(case));
+                let open = case.caught.is_none() && self.trial.shared.contains(&case.number);
+                if !doubtful && !open && !self.shaky(case) {
+                    let results = self.trial.results;
+                    results.record(&case.mutant.id, &self.verdict(case));
                 }
                 Ok(())
             });
@@ -1200,12 +1203,12 @@ fn start(
     let start = move || {
         let mut command = std::process::Command::new(&name);
         command.args(&words).current_dir(&directory);
-        for (name, value) in &environment {
+        environment.iter().for_each(|(name, value)| {
             match value {
                 Some(value) => command.env(name, value),
                 None => command.env_remove(name),
             };
-        }
+        });
         Ok(command)
     };
     Runners::start(size, Box::new(start), stop, &program.log())
@@ -1291,8 +1294,10 @@ mod tests {
         /// files it has whole.
         mutants: Vec<(usize, Vec<usize>, Vec<&'static str>)>,
         command: Vec<&'static str>,
-        /// The mutants with a program of their own.
+        /// The mutants with a program of their own, and those that other
+        /// packages judge too.
         own: Vec<usize>,
+        shared: Vec<usize>,
         /// Whether code with a switch ran in an isolate.
         isolates: bool,
         /// What comes of starting processes: the shared ones first.
@@ -1312,6 +1317,7 @@ mod tests {
             mutants: vec![(1, vec![0], Vec::new())],
             command: vec!["dart", "test"],
             own: Vec::new(),
+            shared: Vec::new(),
             isolates: false,
             starts: |_| Ok(()),
             script: Box::new(script),
@@ -1507,6 +1513,7 @@ mod tests {
             program: &program,
             tests: &tests,
             mutants: &numbered,
+            shared: &world.shared.iter().copied().collect(),
             command: &command,
             results: &results,
         };
@@ -1559,6 +1566,22 @@ mod tests {
             ..world(|_| None)
         });
         assert!(judged.asked.is_empty());
+    }
+
+    /// That it survives here is no verdict yet where other packages have tests
+    /// of it. That it was caught is.
+    #[test]
+    fn a_mutant_of_several_packages_survives_only_all_of_them() {
+        let of = |catches: bool| {
+            judged(World {
+                shared: vec![1],
+                ..world(move |ask| (catches && ask.is(1, &[0])).then(|| Ok(failed(0))))
+            })
+        };
+        let said = of(false);
+        assert_eq!(said.verdicts, ["1 survived"]);
+        assert!(said.early.is_empty());
+        assert_eq!(of(true).early, ["m1"]);
     }
 
     /// The first test to fail is the one that killed it, if it passes
@@ -2161,6 +2184,7 @@ mod tests {
             program: &program,
             tests: &[],
             mutants: &[(1, &mutant)],
+            shared: &BTreeSet::new(),
             command: &[],
             results: &results,
         });
