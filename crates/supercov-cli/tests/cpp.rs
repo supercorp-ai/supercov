@@ -438,3 +438,248 @@ fn a_change_reaches_the_tests_that_ran_it() {
     project.edit("tests/t.c", "b(2)", "b(3)");
     assert_eq!(affected(), format!("{of_a}{of_b}"));
 }
+
+/// The mutants of the latest run by what they are, `9 < to <=`, and how each
+/// went; and what `supercov mutants` printed.
+fn verdicts(project: &Project) -> Vec<String> {
+    let listed = project.supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"]);
+    let listed = serde_json::from_str::<serde_json::Value>(&listed.succeeds()).unwrap();
+    let mutants = listed["data"]["mutants"].as_array().unwrap().iter();
+    let mut rows = mutants
+        .map(|mutant| {
+            let strong = &mutant["strong"];
+            format!(
+                "{}:{} {} -> {}: {}{}",
+                mutant["file"].as_str().unwrap(),
+                mutant["span"]["start"][0],
+                mutant["original"].as_str().unwrap(),
+                mutant["replacement"].as_str().unwrap(),
+                strong["status"].as_str().unwrap_or("not run"),
+                strong["reason"]
+                    .as_str()
+                    .map_or(String::new(), |reason| format!(" ({reason})")),
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+const MUTATED: &str = "#include <stdlib.h>\n\
+    int less(int a, int b) { return a < b; }\n\
+    int sum(int n) {\n\
+    int i, all = 0;\n\
+    for (i = 0; i < n; i++)\n\
+    all += i;\n\
+    return all;\n\
+    }\n\
+    char at(const char *text, int n) { return text[-n]; }\n\
+    int never(int n) { return !n; }\n";
+
+/// The C library's own tests of the mutants of `MUTATED`: `less` leaves its
+/// boundary out, `sum` without an end, and nothing calls `never`.
+const TESTED: &str = "#include <stdlib.h>\n\
+    #include <string.h>\n\
+    int less(int, int);\n\
+    int sum(int);\n\
+    char at(const char *, int);\n\
+    int main(int count, char **words) {\n\
+    const char *what = count > 1 ? words[1] : \"\";\n\
+    if (!strcmp(what, \"less\")) return less(1, 2) && !less(2, 1) ? 0 : 1;\n\
+    if (!strcmp(what, \"sum\")) return sum(4) == 6 ? 0 : 1;\n\
+    if (!strcmp(what, \"at\")) return at(\"abc\" + 2, 2) == 'a' ? 0 : 1;\n\
+    return 1;\n\
+    }\n";
+
+/// Every mutant in one build, run in the program that build made with the
+/// tests that reached it, and said to be what it is.
+#[test]
+fn the_mutants_of_a_build_run_in_its_programs() {
+    if !has(&CMAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-mutants",
+        &[
+            ("src/w.c", MUTATED),
+            ("tests/w_test.c", TESTED),
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.16)\nproject(w C)\nenable_testing()\n\
+                 add_executable(w src/w.c tests/w_test.c)\n\
+                 add_test(NAME less COMMAND w less)\nadd_test(NAME sum COMMAND w sum)\n\
+                 add_test(NAME at COMMAND w at)\n",
+            ),
+        ],
+    );
+    let command = ["mutants", "--", "ctest", "--test-dir", "build"];
+    let ran = project.supercov(&command);
+    contains_all(
+        &ran.stderr(),
+        &["[supercov] ran 7 mutant(s) of C and C++ in"],
+    );
+    let expected = [
+        "src/w.c:10 !n -> n: no-coverage",
+        "src/w.c:2 a < b -> a <= b: survived",
+        "src/w.c:2 a < b -> a >= b: killed",
+        "src/w.c:5 i < n -> i <= n: killed",
+        "src/w.c:5 i < n -> i >= n: killed",
+        "src/w.c:5 i++ -> i--: timeout",
+        "src/w.c:6 all += i -> all -= i: killed",
+        "src/w.c:9 -n -> n: killed",
+    ];
+    let said = verdicts(&project);
+    let said = said.iter().map(|row| row.split(" (").next().unwrap());
+    assert_eq!(said.collect::<Vec<_>>(), expected);
+    // The programs of a run without mutants are not those to run.
+    project
+        .supercov(&["--", "ctest", "--test-dir", "build"])
+        .succeeds();
+    let pass = |project: &Project| project.supercov(&["runs", "latest", "mutants", "test"]);
+    contains_all(
+        &pass(&project).stderr(),
+        &["instrumenting 1 source file(s)", "ran 7 mutant(s)"],
+    );
+    assert_eq!(verdicts(&project).len(), expected.len());
+    // Those of a run with them are, for what is left to run.
+    project.supercov(&[&["mutants", "--shard", "1/2"][..], &command[1..]].concat());
+    let rest = pass(&project).stderr();
+    assert!(rest.contains(" mutant(s) of C and C++"), "{rest}");
+    assert!(!rest.contains("instrumenting"), "{rest}");
+}
+
+/// Where the program alone does not say how a test went, or cannot run in a
+/// directory of its own, a mutant's tests run as the command had them.
+#[test]
+fn mutants_run_the_way_their_tests_can() {
+    if !has(&CMAKE) {
+        return;
+    }
+    let small = |name: &str| format!("int {name}(int n) {{ return n == 2; }}\n");
+    let main = |name: &str, rest: &str| {
+        format!(
+            "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\nint {name}(int);\nint main(void) {{\n{rest}\n}}\n"
+        )
+    };
+    let project = project(
+        "cpp-mutant-ways",
+        &[
+            ("src/w.c", ""),
+            ("src/said.c", &small("said")),
+            ("src/here.c", &small("here")),
+            ("src/once.c", &small("once")),
+            ("src/wrote.c", &small("wrote")),
+            ("src/run.c", &small("run")),
+            (
+                "tests/said.c",
+                &main("said", "puts(said(2) ? \"yes\" : \"no\"); return 0;"),
+            ),
+            (
+                "tests/here.c",
+                &main(
+                    "here",
+                    "char at[4096]; return getcwd(at, 4096) && strstr(at, \"yards\") ? 3 : !here(2);",
+                ),
+            ),
+            // It passes the first time only: nothing can be said of its mutants.
+            (
+                "tests/once.c",
+                &main(
+                    "once",
+                    "const char *mark = getenv(\"W_MARK\"); if (!access(mark, F_OK)) return 3; fclose(fopen(mark, \"w\")); return !once(2);",
+                ),
+            ),
+            // It leaves behind what it would trip over, in its own directory.
+            (
+                "tests/wrote.c",
+                &main(
+                    "wrote",
+                    "if (!wrote(2)) return 1; if (!access(\"left\", F_OK)) return 3; fclose(fopen(\"left\", \"w\")); return 0;",
+                ),
+            ),
+            (
+                "tests/run.c",
+                &main("run", "puts(run(2) ? \"yes\" : \"no\"); return 0;"),
+            ),
+            ("tests/run.sh", "test \"$(\"$1\")\" = yes\n"),
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.16)\nproject(w C)\nenable_testing()\n\
+                 foreach(name said here once wrote run)\n\
+                 add_executable(${name} src/${name}.c tests/${name}.c)\n\
+                 endforeach()\n\
+                 foreach(name said here once wrote)\nadd_test(NAME ${name} COMMAND ${name})\nendforeach()\n\
+                 add_test(NAME run COMMAND sh ${CMAKE_SOURCE_DIR}/tests/run.sh $<TARGET_FILE:run>)\n\
+                 set_tests_properties(said PROPERTIES PASS_REGULAR_EXPRESSION yes)\n",
+            ),
+        ],
+    );
+    let mark = project.root.join(".git/mark");
+    let command = ["mutants", "--", "ctest", "--test-dir", "build"];
+    let ran = project.supercov_with(&command, &[("W_MARK", mark.to_str().unwrap())]);
+    let shown = ran.stderr();
+    let said = verdicts(&project);
+    let is = |file: &str, how: &str| {
+        let row = format!("src/{file}.c:1 n == 2 -> n != 2: {how}");
+        let found = said.iter().any(|said| said.starts_with(&row));
+        assert!(found, "{row}: {said:#?} {shown}");
+    };
+    is("said", "killed");
+    is("here", "killed");
+    is("wrote", "killed");
+    is("once", "error (`");
+    // Nothing says on macOS which program started another.
+    if cfg!(target_os = "linux") {
+        is("run", "killed");
+    }
+}
+
+/// What a makefile writes a program's output to may be what is tested.
+#[test]
+fn a_command_that_reads_what_a_program_said_judges_its_mutants() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-mutant-said",
+        &[
+            (
+                "Makefile",
+                "test: t\n\t./t > said.txt\n\tgrep -q two said.txt\nt: src/w.c tests/w_test.c\n\t$(CC) -o $@ $^\n.PHONY: test\n",
+            ),
+            ("src/w.c", "int two(int n) { return n == 2; }\n"),
+            (
+                "tests/w_test.c",
+                "#include <stdio.h>\nint two(int);\nint main(void) { puts(two(2) ? \"two\" : \"more\"); return 0; }\n",
+            ),
+        ],
+    );
+    project.supercov(&["mutants", "--", "make", "test"]);
+    assert_eq!(verdicts(&project), ["src/w.c:1 n == 2 -> n != 2: killed"]);
+}
+
+/// A pass that cannot read its plan or write what it found, or whose build
+/// fails, says so; what it only tidies up may fail.
+#[test]
+fn a_cpp_pass_whose_own_step_fails_says_so() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project("cpp-pass-faults", &[]);
+    project.supercov(&["--", "make", "test"]).succeeds();
+    let pass = |fault: &str| {
+        let ran = project.supercov_with(
+            &["runs", "latest", "mutants", "test"],
+            &[("SUPERCOV_TEST_FAULT", fault)],
+        );
+        let place = fault.split(['#', '@']).nth(1).unwrap();
+        let said = ran.stderr();
+        assert!(fired_at(&said, place), "{fault}: {said}");
+        assert!(!said.contains("panicked at"), "{fault}: {said}");
+        (ran.code(), said)
+    };
+    for fault in ["fs.read#cpp-strong.plan", "fs.open#cpp-strong.open"] {
+        let (code, said) = pass(fault);
+        assert_ne!(code, 0, "{fault}: {said}");
+    }
+}
