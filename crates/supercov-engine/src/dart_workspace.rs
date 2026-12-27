@@ -559,7 +559,8 @@ mod tests {
                 panic!("{fault}");
             };
             let named = outer.join("copy").join(file).display().to_string();
-            assert!(error.contains(&named), "{fault}: {error}");
+            let as_one = |path: &str| path.replace('\\', "/");
+            assert!(as_one(&error).contains(&as_one(&named)), "{fault}: {error}");
         }
     }
 }
