@@ -74,12 +74,12 @@ impl Sdk {
     pub fn find(packages: &Value, path: Option<&OsStr>) -> Result<Self, String> {
         let said = packages["flutterRoot"].as_str().and_then(path_of);
         let flutter = said.or_else(|| {
-            let packages = packages["packages"].as_array()?;
-            let flutter = packages
-                .iter()
-                .find(|package| package["name"] == "flutter")?;
-            let at = path_of(flutter["rootUri"].as_str()?)?;
-            Some(at.parent()?.parent()?.to_path_buf())
+            let mut packages = packages["packages"].as_array().into_iter().flatten();
+            let flutter = packages.find(|package| package["name"] == "flutter");
+            let at = flutter.and_then(|flutter| flutter["rootUri"].as_str());
+            let at = at.and_then(path_of);
+            // It is `packages/flutter` there.
+            at.and_then(|at| at.ancestors().nth(2).map(Path::to_path_buf))
         });
         if let Some(sdk) = flutter.and_then(|flutter| Self::of_flutter(&flutter)) {
             return Ok(sdk);
@@ -88,26 +88,22 @@ impl Sdk {
         let found = directories.flat_map(|directory| {
             ["dart", "dart.exe", "dart.bat"].map(|name| directory.join(name))
         });
-        for file in found.filter(|file| file.is_file()) {
-            // Homebrew and others put links on the path. Dart 3.0 cannot
-            // read a path that starts with Windows's `\\?\`.
-            let Ok(file) = crate::workspace::canonicalize_simplified(&file) else {
-                continue;
-            };
-            let Some(root) = file.parent().and_then(Path::parent) else {
-                continue;
-            };
-            if let Some(sdk) = Self::of_flutter(root) {
-                return Ok(sdk);
-            }
-            if root.join("lib/_internal").is_dir() {
-                return Ok(Self {
-                    dart: root.to_path_buf(),
+        // Homebrew and others put links on the path. Dart 3.0 cannot read a
+        // path that starts with Windows's `\\?\`.
+        let files = found.filter(|file| file.is_file());
+        let files = files.filter_map(|file| crate::workspace::canonicalize_simplified(&file).ok());
+        let mut sdk = files.filter_map(|file| {
+            let root = file.ancestors().nth(2).map(Path::to_path_buf);
+            root.and_then(|root| {
+                let own = root.join("lib/_internal").is_dir();
+                Self::of_flutter(&root).or(own.then_some(Self {
+                    dart: root,
                     flutter: None,
-                });
-            }
-        }
-        Err("no Dart SDK was found: neither the project's packages nor the PATH name one".into())
+                }))
+            })
+        });
+        let none = "no Dart SDK was found: neither the project's packages nor the PATH name one";
+        sdk.next().ok_or_else(|| none.into())
     }
 
     fn program(&self, name: &str) -> PathBuf {
@@ -117,10 +113,12 @@ impl Sdk {
 
     /// The directory of the engine that runs Flutter's tests.
     fn engine(&self) -> Option<PathBuf> {
-        let kept = self.flutter.as_ref()?.join("bin/cache/artifacts/engine");
         let named = engines(std::env::consts::OS, std::env::consts::ARCH);
-        let mut engines = named.into_iter().map(|name| kept.join(name));
-        engines.find(|engine| engine.is_dir())
+        let mut kept = self.flutter.iter().flat_map(|flutter| {
+            let kept = flutter.join("bin/cache/artifacts/engine");
+            named.each_ref().map(|name| kept.join(name))
+        });
+        kept.find(|engine| engine.is_dir())
     }
 
     /// The compiler and the program that runs it: the Dart SDK's, also for
@@ -226,7 +224,8 @@ impl Sdk {
 
     /// Where the fonts of Flutter's tests are.
     pub fn fonts(&self) -> Option<PathBuf> {
-        Some(self.flutter.as_ref()?.join("bin/cache/artifacts"))
+        let flutter = self.flutter.as_ref();
+        flutter.map(|flutter| flutter.join("bin/cache/artifacts"))
     }
 }
 
@@ -259,11 +258,11 @@ impl Problem {
     /// Reads `lib/a.dart:3:7: Error: …`.
     fn read(line: &str) -> Option<Self> {
         let (place, message) = line.split_once(": Error: ")?;
-        let mut parts = place.rsplitn(3, ':');
-        let column = parts.next()?.parse().ok()?;
-        let line = parts.next()?.parse().ok()?;
-        Some(Self {
-            file: parts.next()?.to_owned(),
+        let (place, column) = place.rsplit_once(':')?;
+        let (file, line) = place.rsplit_once(':')?;
+        let place = line.parse().ok().zip(column.parse().ok());
+        place.map(|(line, column)| Self {
+            file: file.to_owned(),
             line,
             column,
             message: message.to_owned(),
@@ -395,10 +394,231 @@ impl Compiler {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_directory::TestDirectory;
     use serde_json::json;
+
+    /// A compiler that does what `fake.json`, where it runs, says: refuse what
+    /// is written somewhere, fail, or end, at one of its times.
+    #[cfg(unix)]
+    const COMPILER: &str = r##"
+import json, sys
+out = sys.argv[sys.argv.index("--output-dill") + 1]
+try:
+    says = json.load(open("fake.json"))
+except FileNotFoundError:
+    says = {}
+times = 0
+for line in sys.stdin:
+    words = line.split()
+    if words[0] in ("accept", "reset"):
+        continue
+    if words[0] == "recompile":
+        for line in sys.stdin:
+            if line.strip() == words[2]:
+                break
+    times += 1
+    if says.get("ends") == times:
+        sys.exit("no memory")
+    print("result end")
+    problems = 0
+    for name, path, text in says.get("refuses", []):
+        before, found, _ = open(path).read().partition(text)
+        if found:
+            problems += 1
+            line = before.count("\n") + 1
+            column = len(before) - (before.rfind("\n") + 1) + 1
+            print(f"{name}:{line}:{column}: Error: no '{text}'\n  {text}")
+    if says.get("fails") == times:
+        problems += 1
+        print("Oops")
+    open(out, "w").write("program")
+    print(f"end\nend {out} {problems}", flush=True)
+"##;
+
+    /// A program of tests: one, `x`, in each file, which fails with the mutants
+    /// that `fake.json`, above where it runs, says it catches.
+    #[cfg(unix)]
+    const TESTS: &str = r##"
+import json, os, socket
+at = os.getcwd()
+while at != "/" and not os.path.exists(at + "/fake.json"):
+    at = os.path.dirname(at)
+says = json.load(open(at + "/fake.json")) if at != "/" else {}
+it = socket.socket(socket.AF_UNIX)
+it.connect(os.environ["SUPERCOV_SOCKET"])
+def say(what):
+    it.sendall((json.dumps(what) + "\n").encode())
+say({"hello": os.environ["SUPERCOV_RUNNER"], "single": False})
+for line in it.makefile():
+    if not line.strip():
+        continue
+    job = json.loads(line)
+    if job["mutant"] and "stop" in says:
+        open(says["stop"], "w").close()
+    passed = job["mutant"] not in says.get("caught", [])
+    say({"id": job["id"], "outcome": "passed" if passed else "failed", "message": "no",
+         "ran": [[0, "x", passed, 1000, False, False]]})
+"##;
+
+    /// A Dart SDK, or a Flutter with one, whose programs are small scripts.
+    #[cfg(unix)]
+    pub(crate) struct FakeSdk {
+        root: TestDirectory,
+        flutter: bool,
+    }
+
+    #[cfg(unix)]
+    impl FakeSdk {
+        pub fn new(flutter: bool) -> Self {
+            let root = directory(&[]);
+            let fake = Self { root, flutter };
+            let sdk = fake.sdk();
+            let engine = engines(std::env::consts::OS, std::env::consts::ARCH);
+            let engine = format!("bin/cache/artifacts/engine/{}", engine[0]);
+            let tests = fake.root.join("tests.py");
+            let tests = format!("exec python3 '{}'", tests.display());
+            let get = "if [ -f get.json ]; then mkdir -p .dart_tool; cp get.json .dart_tool/package_config.json; else echo no network >&2; exit 1; fi";
+            let dart = format!(
+                "case \"$1\" in\n--disable-dart-dev) shift; exec python3 \"$@\";;\npub) {get};;\n*) {tests};;\nesac"
+            );
+            write(&sdk.dart.join("lib/_internal/a"), "");
+            write(&fake.root.join("tests.py"), TESTS);
+            write(&fake.snapshot("frontend_server_aot"), COMPILER);
+            script(&sdk.dart.join("bin/dartaotruntime"), "exec python3 \"$@\"");
+            script(&sdk.dart.join("bin/dart"), &dart);
+            if let Some(root) = &sdk.flutter {
+                script(&root.join("bin/dart"), &dart);
+                script(&root.join("bin/flutter"), &dart);
+                script(&root.join(engine).join("flutter_tester"), &tests);
+            }
+            fake
+        }
+
+        pub fn sdk(&self) -> Sdk {
+            let root = self.root.to_path_buf();
+            let dart = if self.flutter {
+                root.join(DART_OF_FLUTTER)
+            } else {
+                root.clone()
+            };
+            Sdk {
+                dart,
+                flutter: self.flutter.then_some(root),
+            }
+        }
+
+        fn snapshot(&self, name: &str) -> PathBuf {
+            let snapshots = self.sdk().dart.join("bin/snapshots");
+            snapshots.join(format!("{name}.dart.snapshot"))
+        }
+
+        /// A `PATH` it is the first on.
+        pub fn path(&self) -> OsString {
+            let usual = std::env::var_os("PATH").unwrap();
+            let usual = std::env::split_paths(&usual);
+            std::env::join_paths([self.root.join("bin")].into_iter().chain(usual)).unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Writes a program by way of `cp`: a file this process has open for
+    /// writing is also held by what another test starts meanwhile, and cannot
+    /// be run then.
+    #[cfg(unix)]
+    fn script(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let draft = path.with_extension("draft");
+        write(&draft, &format!("#!/bin/sh\n{text}\n"));
+        std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let copied = Command::new("cp").arg("-p").arg(&draft).arg(path).status();
+        assert!(copied.unwrap().success());
+    }
+
+    /// A compiler that runs in a directory with this `fake.json`.
+    #[cfg(unix)]
+    fn compiler(fake: &FakeSdk, flutter: bool, says: &Value) -> Result<Compiler, String> {
+        let at = fake.root.join("project");
+        write(&at.join("fake.json"), &says.to_string());
+        write(&at.join("a.dart"), "a\n  b;\n");
+        let (packages, output) = (at.join("packages.json"), at.join("out.dill"));
+        let log = at.join("log");
+        Compiler::start(&fake.sdk(), flutter, &packages, &output, &at, log)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_compiler_says_what_is_wrong_and_compiles_again() {
+        for flutter in [false, true] {
+            let fake = FakeSdk::new(flutter);
+            let says = json!({ "refuses": [["a.dart", "a.dart", "b;"]], "fails": 2, "ends": 3 });
+            let mut compiler = compiler(&fake, flutter, &says).unwrap();
+            let compiled = compiler.compile("file:///main.dart", &[]).unwrap();
+            assert_eq!(compiled.problems.len(), 1);
+            let problem = &compiled.problems[0];
+            assert_eq!((problem.line, problem.column), (2, 3));
+            assert!(compiled.program.is_file());
+            write(&fake.root.join("project/a.dart"), "a\n");
+            let changed = ["file:///a.dart".to_owned()];
+            let failed = |compiler: &mut Compiler| {
+                let compiled = compiler.compile("file:///main.dart", &changed);
+                compiled.err().unwrap()
+            };
+            assert_eq!(failed(&mut compiler), "the Dart compiler failed: Oops");
+            let ended = "the Dart compiler ended before it answered: no memory";
+            assert_eq!(failed(&mut compiler), ended);
+            // Nor does it hear the next question.
+            compiler.child.wait().unwrap();
+            assert_eq!(failed(&mut compiler), ended);
+        }
+    }
+
+    /// Older SDKs have a compiler that `dart` itself runs, and call what tells
+    /// where a widget was made by another name.
+    #[cfg(unix)]
+    #[test]
+    fn a_compiler_is_run_as_its_sdk_wants_it() {
+        let fake = FakeSdk::new(true);
+        let words = |flutter: bool| {
+            let nowhere = Path::new("none");
+            let command = fake.sdk().compile(flutter, nowhere, nowhere).unwrap();
+            let words = command
+                .get_args()
+                .map(|word| word.to_string_lossy().into_owned());
+            words.collect::<Vec<_>>()
+        };
+        assert!(words(true).contains(&"--track-widget-creation".to_owned()));
+        assert!(words(false).contains(&"--target=vm".to_owned()));
+        let newer = format!("{COMPILER}# track-creation-locations\n");
+        write(&fake.snapshot("frontend_server_aot"), &newer);
+        assert!(words(true).contains(&"--track-creation-locations".to_owned()));
+
+        write(&fake.snapshot("frontend_server"), COMPILER);
+        std::fs::remove_file(fake.snapshot("frontend_server_aot")).unwrap();
+        assert_eq!(words(false)[0], "--disable-dart-dev");
+        assert!(
+            compiler(&fake, false, &json!({}))
+                .unwrap()
+                .compile("a", &[])
+                .is_ok()
+        );
+        for fault in [
+            "fs.open_with#dart-compiler.create-log",
+            "spawn#dart-compiler.start",
+        ] {
+            let failed = crate::fault::during(fault, || compiler(&fake, false, &json!({})));
+            assert!(failed.is_err(), "{fault}");
+        }
+        std::fs::remove_file(fake.sdk().dart.join("bin/dart")).unwrap();
+        let none = compiler(&fake, false, &json!({})).err().unwrap();
+        assert!(none.ends_with("has no compiler in it"), "{none}");
+    }
 
     fn directory(files: &[&str]) -> TestDirectory {
         let root = tempfile::tempdir().unwrap().keep();
@@ -432,6 +652,13 @@ mod tests {
         ] {
             assert_eq!(Sdk::find(&packages, None), Ok(of_flutter.clone()));
         }
+        for packages in [json!([{ "name": "a" }]), json!([{ "name": "flutter" }])] {
+            assert!(Sdk::find(&json!({ "packages": packages }), None).is_err());
+        }
+        assert_eq!(
+            of_flutter.fonts(),
+            Some(root.join("flutter/bin/cache/artifacts"))
+        );
         // One that is gone says nothing.
         let packages = json!({"flutterRoot": uri("gone")});
         let on = |names: &[&str]| {
@@ -453,6 +680,8 @@ mod tests {
             ("file:///a/b%20c/", Some("/a/b c/")),
             ("file:///C:/a", Some("C:/a")),
             ("file:///a%", Some("/a%")),
+            ("file://", Some("")),
+            ("file:///%FF", None),
             ("../a", None),
         ] {
             assert_eq!(path_of(uri), path.map(PathBuf::from), "{uri}");
@@ -476,7 +705,13 @@ mod tests {
                 message: "A: b".into(),
             })
         );
-        for line in ["  a = b;", "a.dart: Error: none", "a.dart:x:7: Error: b"] {
+        for line in [
+            "  a = b;",
+            "a.dart: Error: none",
+            "a.dart:7: Error: b",
+            "a.dart:x:7: Error: b",
+            "a.dart:7:x: Error: b",
+        ] {
             assert_eq!(Problem::read(line), None);
         }
     }
