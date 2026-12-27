@@ -227,11 +227,15 @@ const ON_THE_PLATFORM: Frameworks = Frameworks {
 fn frameworks(build_file: &str) -> Option<Frameworks> {
     let testng = build_file.contains("testng");
     // The platform is what Jupiter, Vintage, Kotest and Spock all run on.
+    // Kotest's assertions run on anything: Clikt and Mordant use them on
+    // JUnit 4.
     let platform = [
         "junit-jupiter",
         "junit-platform",
         "junit-vintage",
-        "kotest",
+        "kotest-runner",
+        "kotest-framework",
+        "io.kotest.multiplatform",
         "spock",
     ]
     .iter()
@@ -296,7 +300,7 @@ fn imported_frameworks(
     let platform = any(&[
         "org.junit.jupiter.",
         "org.junit.platform.",
-        "io.kotest.",
+        "io.kotest.core.",
         "spock.",
     ]);
     let testng = any(&["org.testng."]);
@@ -1049,7 +1053,41 @@ fn maven_with_test_artifacts(
     }
 }
 
+/// What a module of a pom reads to run its tests on the class path.
+const CLASS_PATH_PROPERTY: &str = "<surefire.useModulePath>false</surefire.useModulePath>";
+
+/// What the user is told of it.
+const ON_THE_CLASS_PATH: &str = "ran a named Java module's tests on the class path";
+
+/// A pom whose tests run on the class path. Surefire patches the tests of a
+/// module with a `module-info.java` into it, and Java reads the listener's
+/// `META-INF/services` from no named module: Logback ran 206 tests and
+/// recorded none. Nothing where the pom chooses a path itself.
+fn maven_on_the_class_path(pom: &str) -> Option<String> {
+    if pom.contains("useModulePath") {
+        return None;
+    }
+    if let Some(at) = project_section_end(pom, "properties") {
+        return Some(format!(
+            "{}  {CLASS_PATH_PROPERTY}\n  {}",
+            &pom[..at],
+            &pom[at..]
+        ));
+    }
+    let at = pom.rfind("</project>")?;
+    Some(format!(
+        "{}  <properties>\n    {CLASS_PATH_PROPERTY}\n  </properties>\n{}",
+        &pom[..at],
+        &pom[at..]
+    ))
+}
+
 /// Where the project's own `<dependencies>` ends.
+fn project_dependencies_end(pom: &str) -> Option<usize> {
+    project_section_end(pom, "dependencies")
+}
+
+/// Where a section of the project's own ends, such as its `<dependencies>`.
 ///
 /// Not simply the last one. A pom's `<dependencyManagement>` holds a
 /// `<dependencies>` too, and so does every `<profile>` and every `<plugin>`;
@@ -1057,7 +1095,7 @@ fn maven_with_test_artifacts(
 /// something else to ask for rather than something the project depends on, so
 /// the module compiles exactly as it did before and the listener still cannot
 /// find the API it implements. Depth is what tells them apart.
-fn project_dependencies_end(pom: &str) -> Option<usize> {
+fn project_section_end(pom: &str, section: &str) -> Option<usize> {
     const NESTED: [&str; 4] = ["dependencyManagement", "profiles", "build", "reporting"];
     let bytes = pom.as_bytes();
     let mut depth = 0usize;
@@ -1080,7 +1118,7 @@ fn project_dependencies_end(pom: &str) -> Option<usize> {
             } else if !tag.ends_with('/') {
                 depth += 1;
             }
-        } else if name == "dependencies" && tag.starts_with('/') && depth == 0 {
+        } else if name == section && tag.starts_with('/') && depth == 0 {
             return Some(start);
         }
     }
@@ -1921,6 +1959,15 @@ fn instrument_workspace(
         });
         let text = with_catalog(&text, &catalog);
         let found = frameworks(&text)
+            // A build can name Kotest without its runner (a bundle of the
+            // catalog, a plugin of its own); its tests say whether they are
+            // Kotest's.
+            .filter(|_| {
+                !(text.contains("kotest")
+                    && imported
+                        .iter()
+                        .any(|name| name.starts_with("io.kotest.core.")))
+            })
             .or_else(|| {
                 imported_frameworks(&imported, || {
                     build != JvmBuild::Gradle || asks_for_the_platform(workspace, &project.files)
@@ -2106,29 +2153,40 @@ fn instrument_workspace(
             for module in modules
                 .iter()
                 .filter(|module| module.has_tests && !modular.contains(&module.directory))
-                // A TestNG module needs none of this: it already depends on
-                // the framework its own listener implements, and the launcher
-                // would only change which provider the build chooses.
-                .filter(|module| module.frameworks.platform || module.frameworks.junit4)
             {
-                let pom = workspace.join(&module.directory).join("pom.xml");
+                let directory = workspace.join(&module.directory);
+                let pom = directory.join("pom.xml");
                 let Ok(existing) = fs::read_to_string(&pom) else {
                     continue;
                 };
-                // A JUnit 4 module also needs the engine that runs JUnit 4
-                // tests on the platform; without it the launcher would find no
-                // engine at all.
-                let platform =
-                    maven_launcher_version(&workspace.join(&module.directory), &existing);
-                let updated = if module.frameworks.junit4 {
+                // A TestNG module needs no launcher: it already depends on
+                // the framework its own listener implements, and the launcher
+                // would only change which provider the build chooses. A JUnit
+                // 4 module also needs the engine that runs JUnit 4 tests on
+                // the platform; without it the launcher would find no engine
+                // at all.
+                let platform = maven_launcher_version(&directory, &existing);
+                let launched = if module.frameworks.junit4 {
                     added_vintage = true;
                     maven_with_vintage(&existing, platform)
-                } else {
+                } else if module.frameworks.platform {
                     maven_with_launcher(&existing, platform)
+                } else {
+                    None
                 };
-                if let Some(updated) = updated {
-                    write(&pom, &updated)?;
+                if launched.is_some() {
                     added_launcher = vec!["pom.xml".to_owned()];
+                }
+                let on_class_path = directory
+                    .join("src/main/java/module-info.java")
+                    .exists()
+                    .then(|| maven_on_the_class_path(launched.as_ref().unwrap_or(&existing)))
+                    .flatten();
+                if on_class_path.is_some() && !relaxed.contains(&ON_THE_CLASS_PATH) {
+                    relaxed.push(ON_THE_CLASS_PATH);
+                }
+                if let Some(updated) = on_class_path.or(launched) {
+                    write(&pom, &updated)?;
                 }
             }
         }
@@ -2477,9 +2535,10 @@ fn without_ids(classpath: &str) -> String {
     out
 }
 
-/// A test a second JVM ran under a name another already reported -- a class
-/// two `<junit>` tasks run, or two filesets both match -- is a run of its
-/// own, numbered: two runs cannot share a name.
+/// A test that ran under a name another already reported -- a class two
+/// `<junit>` tasks or two of surefire's executions run, a failed test run
+/// again, two tests with one display name -- is a run of its own, numbered:
+/// two runs cannot share a name.
 fn number_repeated_runs(forked: &mut [crate::owned_evidence::OwnedEvidence]) {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for evidence in forked.iter_mut() {
@@ -3293,9 +3352,7 @@ pub fn run_direct_jvm(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut forked = forked;
-            if instrumented.build == JvmBuild::Ant {
-                number_repeated_runs(&mut forked);
-            }
+            number_repeated_runs(&mut forked);
             let mut evidence = merge_evidence(forked);
             merge_setups(&mut evidence);
             outcomes.extend(evidence.tests.iter().map(|test| {
@@ -4233,6 +4290,64 @@ mod tests {
             junit.contains("<javac srcdir=\"/w/src\" destdir=\"/w/classes\" includeantruntime=\"true\" debug=\"true\" encoding=\"UTF-8\"><classpath><pathelement path=\"a id='b'\"/></classpath></javac><junit>"),
             "{junit}"
         );
+    }
+
+    /// The tests of a named Java module run on the class path in the copy,
+    /// where the listener is found, unless the pom chooses a path itself.
+    #[test]
+    fn a_named_module_s_tests_run_on_the_class_path() {
+        let property = "<surefire.useModulePath>false</surefire.useModulePath>";
+        let run = |pom: &str, named: &[&str]| {
+            let root = temporary_root("class-path");
+            write(&root.join("pom.xml"), pom).unwrap();
+            for file in named {
+                write(&root.join(file), "module app {}\n").unwrap();
+            }
+            write(
+                &root.join("src/main/java/app/Api.java"),
+                "package app;\n\nclass Api { int size() { return 1; } }\n",
+            )
+            .unwrap();
+            write(
+                &root.join("src/test/java/app/ApiTest.java"),
+                "package app;\n\nclass ApiTest {}\n",
+            )
+            .unwrap();
+            let command = ["mvn".to_owned(), "test".to_owned()];
+            let instrumented =
+                instrument_workspace(&root, &root.join("evidence"), &command, false, None, None)
+                    .expect("instrument");
+            let text = fs::read_to_string(root.join("pom.xml")).unwrap();
+            fs::remove_dir_all(&root).ok();
+            (text, instrumented.relaxed.contains(&ON_THE_CLASS_PATH))
+        };
+        let info = ["src/main/java/module-info.java"];
+        for framework in ["junit-jupiter", "testng"] {
+            let pom = format!(
+                "<project><build><properties></properties></build><dependencies><dependency><artifactId>{framework}</artifactId></dependency></dependencies></project>"
+            );
+            let (text, said) = run(&pom, &info);
+            assert!(
+                text.contains(&format!(
+                    "<properties>\n    {property}\n  </properties>\n</project>"
+                )),
+                "{text}"
+            );
+            assert!(said);
+            assert!(!run(&pom, &[]).1);
+        }
+        let (text, _) = run(
+            "<project><properties>\n    <a>1</a>\n  </properties></project>",
+            &info,
+        );
+        assert!(
+            text.contains(&format!("<a>1</a>\n    {property}\n  </properties>")),
+            "{text}"
+        );
+        let own = "<project><properties><surefire.useModulePath>true</surefire.useModulePath></properties></project>";
+        let (text, said) = run(own, &info);
+        assert!(!text.contains(property) && !said, "{text}");
+        assert_eq!(maven_on_the_class_path("<project/>"), None);
     }
 
     /// A test two batches both run is reported twice, the second numbered.
@@ -5314,6 +5429,32 @@ mod tests {
             ] {
                 assert_eq!(made(script, test), expected, "{name} {script} {test}");
             }
+        }
+        // Kotest's assertions run on any framework, its specs on the platform
+        // alone, whatever the build calls either.
+        let asserted = format!("{kotlin_test}import io.kotest.matchers.shouldBe\n");
+        let spec =
+            "import io.kotest.core.spec.style.StringSpec\n\nclass ApiTest : StringSpec({})\n";
+        for (named, test, vintage) in [
+            ("io.kotest:kotest-assertions-core:5.9.1", &*asserted, true),
+            ("io.kotest:kotest-runner-junit5:5.9.1", spec, false),
+            (
+                "junit:junit:4.13.2\")\n    testImplementation(\"io.kotest:kotest:4.0",
+                spec,
+                false,
+            ),
+        ] {
+            let (root, instrumented) = kotlin_module(
+                (
+                    "build.gradle.kts",
+                    &format!("dependencies {{\n    testImplementation(\"{named}\")\n}}\n"),
+                ),
+                &["src/main/kotlin/app/Api.kt"],
+                ("src/test/kotlin/app/ApiTest.kt", test),
+                "gradle test",
+            );
+            assert_eq!(instrumented.added_vintage, vintage, "{named}");
+            fs::remove_dir_all(&root).ok();
         }
         // Maven has no such choice to make: the pom names the variant.
         let (root, instrumented) = kotlin_module(

@@ -378,6 +378,7 @@ const UNDER_TEST: &str = r#"public class Calculator {
 "#;
 
 const SUITE: &str = r#"import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -390,6 +391,18 @@ class CalculatorTest {
     @Test
     void loudAndLargeIsBig() {
         assertEquals("BIG", Calculator.size(20, true));
+    }
+
+    @Test
+    @DisplayName("same name")
+    void first() {
+        assertEquals("small", Calculator.size(2, false));
+    }
+
+    @Test
+    @DisplayName("same name")
+    void second() {
+        assertEquals("zero", Calculator.size(0, true));
     }
 
     @Test
@@ -550,6 +563,14 @@ public final class SupercovConfig {{
         named.contains(&"CalculatorTest#loudAndLargeIsBig()".to_owned()),
         "{named:?}"
     );
+
+    // Two tests given one display name are told apart by their methods.
+    for method in ["first", "second"] {
+        assert!(
+            named.contains(&format!("CalculatorTest#same name ({method}())")),
+            "{named:?}"
+        );
+    }
 
     // How each test ended travels with what it covered, because a failing or
     // skipped test's coverage is not evidence that anything works. A disabled
@@ -740,6 +761,109 @@ public class Driver {
         vec![("first", 1), ("second", 1), ("third", 1)],
         "every test that produced the vector should carry it"
     );
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A suite of tens of thousands of tests keeps what each reached until its JVM
+/// ends, in a heap its build sized without Supercov: Commons Lang runs 57,450
+/// in 512 MB, and ran out after 10,484.
+#[test]
+fn many_tests_fit_in_the_heap_their_build_gave_them() {
+    let _building = common::building();
+    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
+        common::skip("jvm", "no JDK found");
+        return;
+    };
+    let root = temporary("many-tests");
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime/jvm/com/supercorp/supercov/Supercov.java");
+    write(
+        &root,
+        "com/supercorp/supercov/Supercov.java",
+        &std::fs::read_to_string(runtime)
+            .expect("runtime")
+            .replace("PROBE_COUNT = 0;", "PROBE_COUNT = 30000;"),
+    );
+    // Each test reaches 1,000 probes; the last 5,000 tests reach the same.
+    // A class's own work is swept once around each of its tests.
+    write(
+        &root,
+        "Driver.java",
+        r#"import com.supercorp.supercov.Supercov;
+
+public class Driver {
+    public static void main(String[] args) throws Exception {
+        Supercov.arm(new int[] {2, 2});
+        Supercov.enterSetup("Suite", "junit-platform");
+        for (int test = 0; test < 10000; test++) {
+            Supercov.HITS[29000 + test % 3] = test % 2 == 0 ? 2 : 4;
+            Supercov.bd(1, 2, 0, Supercov.c(0, 0, test % 2 == 0) && Supercov.c(0, 1, true));
+            Supercov.enterTest("test " + test);
+            int from = Math.min(test, 5000);
+            for (int probe = 0; probe < 1000; probe++) {
+                Supercov.HITS[3 + from + probe * 20] = 2;
+            }
+            Supercov.exitTest();
+        }
+        Supercov.exitSetup("passed");
+        Supercov.write(args[0]);
+    }
+}
+"#,
+    );
+    let compile = Command::new(&javac)
+        .args([
+            "-d",
+            ".",
+            "com/supercorp/supercov/Supercov.java",
+            "Driver.java",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("javac");
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let evidence_path = root.join("evidence.bin");
+    let run = Command::new(&java)
+        .args([
+            "-Xmx64m",
+            "-cp",
+            ".",
+            "Driver",
+            evidence_path.to_str().unwrap(),
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("java");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let evidence = read_evidence(&std::fs::read(&evidence_path).expect("evidence"))
+        .expect("the runtime's own transport");
+    let test = |name: &str| {
+        evidence
+            .tests
+            .iter()
+            .find(|test| test.name == name)
+            .unwrap_or_else(|| panic!("{name} is missing"))
+    };
+    assert_eq!(evidence.tests.len(), 10_001);
+    for (name, from) in [("test 0", 0), ("test 4321", 4321), ("test 9999", 5000)] {
+        let expected = (0..1000)
+            .map(|probe| (3 + from + probe * 20, 2))
+            .collect::<std::collections::BTreeMap<u32, u32>>();
+        assert_eq!(test(name).probes, expected, "{name}");
+    }
+    let setup = test("Suite#<class setup>");
+    for probe in 29_000..29_003 {
+        assert_eq!(setup.probes[&probe], 6, "{:?}", setup.probes);
+    }
+    assert_eq!(setup.vectors.len(), 2, "{:?}", setup.vectors);
     std::fs::remove_dir_all(root).ok();
 }
 

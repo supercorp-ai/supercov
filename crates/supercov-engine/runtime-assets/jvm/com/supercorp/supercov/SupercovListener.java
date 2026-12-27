@@ -2,6 +2,7 @@ package com.supercorp.supercov;
 
 import org.junit.platform.engine.TestExecutionResult;
 import org.junit.platform.engine.support.descriptor.ClassSource;
+import org.junit.platform.engine.support.descriptor.MethodSource;
 import org.junit.platform.launcher.TestExecutionListener;
 import org.junit.platform.launcher.TestIdentifier;
 import org.junit.platform.launcher.TestPlan;
@@ -59,7 +60,7 @@ public final class SupercovListener implements TestExecutionListener {
   @Override
   public void executionStarted(TestIdentifier identifier) {
     if (identifier.isTest()) {
-      Supercov.enterTest(name(identifier), RUNNER, tags(identifier));
+      Supercov.enterTest(name(plan, identifier), RUNNER, tags(identifier));
     } else if (testClass(identifier) != null) {
       Supercov.enterSetup(testClass(identifier), RUNNER);
     }
@@ -104,7 +105,7 @@ public final class SupercovListener implements TestExecutionListener {
   @Override
   public void executionSkipped(TestIdentifier identifier, String reason) {
     if (identifier.isTest()) {
-      Supercov.enterTest(name(identifier), RUNNER, tags(identifier));
+      Supercov.enterTest(name(plan, identifier), RUNNER, tags(identifier));
       Supercov.exitTest("skipped");
     }
   }
@@ -135,8 +136,8 @@ public final class SupercovListener implements TestExecutionListener {
    * disagree with every other tool the project uses, and a reader matching a
    * coverage report against a test report should not have to translate.
    */
-  private String name(TestIdentifier identifier) {
-    StringBuilder qualified = new StringBuilder(invocation(identifier));
+  static String name(TestPlan plan, TestIdentifier identifier) {
+    StringBuilder qualified = new StringBuilder(invocation(plan, identifier));
     TestIdentifier current = identifier;
     while (plan != null) {
       TestIdentifier parent = plan.getParent(current).orElse(null);
@@ -144,10 +145,47 @@ public final class SupercovListener implements TestExecutionListener {
       if (parent == null || !plan.getParent(parent).isPresent()) {
         break;
       }
-      qualified.insert(0, containerName(parent) + "#");
+      qualified.insert(0, containerName(plan, parent) + "#");
       current = parent;
     }
     return printable(qualified.toString());
+  }
+
+  /**
+   * A display name, with its method behind it where another method of the
+   * class has the same one: two tests whose {@code @DisplayName} was copied
+   * are two tests, and detekt has them.
+   */
+  private static String label(TestPlan plan, TestIdentifier identifier) {
+    String display = identifier.getDisplayName();
+    TestIdentifier parent = plan == null ? null : plan.getParent(identifier).orElse(null);
+    if (parent == null || method(identifier) == null) {
+      return display;
+    }
+    for (TestIdentifier sibling : plan.getChildren(parent)) {
+      if (display.equals(sibling.getDisplayName())
+          && !identifier.getUniqueId().equals(sibling.getUniqueId())) {
+        return display + " (" + method(identifier) + ")";
+      }
+    }
+    return display;
+  }
+
+  /** The method a test or a template is, with its parameters' types. */
+  private static String method(TestIdentifier identifier) {
+    return identifier
+        .getSource()
+        .filter(source -> source instanceof MethodSource)
+        .map(source -> (MethodSource) source)
+        .map(
+            source ->
+                source.getMethodName()
+                    + "("
+                    + (source.getMethodParameterTypes() == null
+                        ? ""
+                        : source.getMethodParameterTypes())
+                    + ")")
+        .orElse(null);
   }
 
   /**
@@ -174,17 +212,17 @@ public final class SupercovListener implements TestExecutionListener {
    * index the platform gave it -- {@code [3]}, as JUnit's own default names
    * read -- which is stable from run to run, unlike a counter of repeats.
    */
-  private static String invocation(TestIdentifier identifier) {
+  static String invocation(TestPlan plan, TestIdentifier identifier) {
     String display = identifier.getDisplayName();
     String id = identifier.getUniqueId();
     int segment = id.lastIndexOf("/[");
     if (segment < 0) {
-      return display;
+      return label(plan, identifier);
     }
     String last = id.substring(segment + 2, id.length() - (id.endsWith("]") ? 1 : 0));
     int colon = last.indexOf(":#");
     if (colon < 0) {
-      return display;
+      return label(plan, identifier);
     }
     String index = "[" + last.substring(colon + 2) + "]";
     return display.startsWith(index) ? display : index + " " + display;
@@ -200,12 +238,12 @@ public final class SupercovListener implements TestExecutionListener {
    * outright rather than silently merge. Anything without a class source, such
    * as a Kotest or Spock nesting level, keeps the wording its author chose.
    */
-  private static String containerName(TestIdentifier identifier) {
+  static String containerName(TestPlan plan, TestIdentifier identifier) {
     return identifier
         .getSource()
         .filter(source -> source instanceof ClassSource)
         .map(source -> ((ClassSource) source).getClassName())
-        .orElseGet(identifier::getDisplayName);
+        .orElseGet(() -> label(plan, identifier));
   }
 
   @Override
