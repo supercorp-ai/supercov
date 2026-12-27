@@ -14,6 +14,7 @@
 //! what an archive without the table holds, so nothing else sees them.
 
 use std::{
+    cell::Cell,
     io::{self, Write},
     sync::Arc,
 };
@@ -22,9 +23,10 @@ use serde::{Serialize, Serializer};
 use serde_json::ser::{CharEscape, Formatter};
 
 use crate::{
+    coverage_analysis::McdcVector,
     coverage_report::{
-        ComparisonSnapshot, CoverageManifest, DecisionSnapshot, LogicalSnapshot, RawTestResult,
-        RuntimeEvent, RuntimeSnapshot, ServerRecord, TestResultRecord,
+        CoverageManifest, DecisionSnapshot, RawTestResult, RuntimeSnapshot, ServerRecord,
+        TestResultRecord,
     },
     hits::Hits,
     interned::FastMap,
@@ -104,23 +106,29 @@ impl<'a> Packer<'a> {
     }
 
     pub(crate) fn pack_result(&self, result: &RawTestResult) -> Vec<u8> {
-        self.pack(&packed(result, self))
+        let previous = Cell::new(0);
+        self.pack(&packed(result, self, &previous), &previous)
     }
 
-    fn pack(&self, record: &impl Serialize) -> Vec<u8> {
-        let mut bytes = Vec::new();
+    /// `record`, whose first reference is from the place in `previous`.
+    fn pack(&self, record: &impl Serialize, previous: &Cell<i64>) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(1024);
+        self.pack_into(&mut bytes, record, previous);
+        bytes
+    }
+
+    fn pack_into(&self, bytes: &mut Vec<u8>, record: &impl Serialize, previous: &Cell<i64>) {
         let formatter = References {
             places: &self.places,
-            previous: 0,
+            previous,
             at_start: false,
             held: None,
         };
         record
             .serialize(&mut serde_json::Serializer::with_formatter(
-                &mut bytes, formatter,
+                bytes, formatter,
             ))
             .expect("plain data serializes");
-        bytes
     }
 }
 
@@ -128,9 +136,14 @@ impl<'a> Packer<'a> {
 fn packed<'a>(
     result: &'a RawTestResult,
     packer: &'a Packer<'a>,
+    previous: &'a Cell<i64>,
 ) -> TestResultRecord<PackedSnapshot<'a>, PackedSnapshot<'a>, &'a [ServerRecord]> {
     let snapshots = |snapshots: &'a [RuntimeSnapshot]| {
-        let packed = |snapshot| PackedSnapshot::new(snapshot, packer);
+        let packed = |snapshot| PackedSnapshot {
+            snapshot,
+            packer,
+            previous,
+        };
         snapshots.iter().map(packed).collect()
     };
     TestResultRecord {
@@ -155,24 +168,19 @@ fn packed<'a>(
     }
 }
 
-/// A [`RuntimeSnapshot`], written as it writes itself but for its hits.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+/// A [`RuntimeSnapshot`], written byte for byte as it writes itself. A suite's
+/// records are mostly their hits and their decisions' values: written one by
+/// one through a serializer they were a third of the time after the tests.
 struct PackedSnapshot<'a> {
-    decisions: &'a [DecisionSnapshot],
-    hits: PackedHits<'a>,
-    events: &'a [RuntimeEvent],
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    logicals: &'a [LogicalSnapshot],
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    comparisons: &'a [ComparisonSnapshot],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    phase_id: Option<&'a str>,
+    snapshot: &'a RuntimeSnapshot,
+    packer: &'a Packer<'a>,
+    /// The place the record's last reference was to.
+    previous: &'a Cell<i64>,
 }
 
-impl<'a> PackedSnapshot<'a> {
-    fn new(snapshot: &'a RuntimeSnapshot, packer: &'a Packer<'a>) -> Self {
-        // All of it: a field added there is to be written here.
+impl PackedSnapshot<'_> {
+    fn bytes(&self) -> Vec<u8> {
+        // All of it, here and below: a field added there is to be written here.
         let RuntimeSnapshot {
             decisions,
             hits,
@@ -180,53 +188,110 @@ impl<'a> PackedSnapshot<'a> {
             logicals,
             comparisons,
             phase_id,
-        } = snapshot;
-        Self {
-            decisions,
-            hits: PackedHits { hits, packer },
-            events,
-            logicals,
-            comparisons,
-            phase_id: phase_id.as_deref(),
-        }
-    }
-}
-
-struct PackedHits<'a> {
-    hits: &'a Hits,
-    packer: &'a Packer<'a>,
-}
-
-/// A hit by its place in the table, or by its name where it has none.
-#[derive(Serialize)]
-#[serde(untagged)]
-enum PackedHit<'a> {
-    Place(u128),
-    Name(&'a str),
-}
-
-impl Serialize for PackedHits<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let listed = self.packer.listed.as_ref();
-        let placed = listed.and_then(|Listed { names, places }| {
-            let hits = self.hits.places_in(names)?.iter().map(|hit| *hit as usize);
-            Some(hits.map(|hit| match places[hit] {
-                Some(place) => PackedHit::Place(place as u128),
-                None => PackedHit::Name(&names[hit]),
-            }))
+        } = self.snapshot;
+        let mut bytes = Vec::with_capacity(128 + decisions.len() * 128 + hits.len() * 6);
+        bytes.extend_from_slice(b"{\"decisions\":");
+        list(&mut bytes, decisions, |bytes, decision| {
+            let DecisionSnapshot { id, vectors } = decision;
+            bytes.extend_from_slice(b"{\"id\":");
+            self.value(bytes, id);
+            bytes.extend_from_slice(b",\"vectors\":");
+            list(bytes, vectors, |bytes, vector| {
+                let McdcVector { values, outcome } = vector;
+                bytes.extend_from_slice(b"{\"values\":");
+                list(bytes, values, |bytes, value| {
+                    bytes.extend_from_slice(value.map_or(b"null", truth));
+                });
+                bytes.extend_from_slice(b",\"outcome\":");
+                bytes.extend_from_slice(truth(*outcome));
+                bytes.push(b'}');
+            });
+            bytes.push(b'}');
         });
-        match placed {
-            Some(hits) => serializer.collect_seq(hits),
-            None => self.hits.serialize(serializer),
+        bytes.extend_from_slice(b",\"hits\":");
+        self.hits(&mut bytes, hits);
+        bytes.extend_from_slice(b",\"events\":");
+        self.value(&mut bytes, events);
+        if !logicals.is_empty() {
+            bytes.extend_from_slice(b",\"logicals\":");
+            self.value(&mut bytes, logicals);
         }
+        if !comparisons.is_empty() {
+            bytes.extend_from_slice(b",\"comparisons\":");
+            self.value(&mut bytes, comparisons);
+        }
+        if let Some(phase_id) = phase_id {
+            bytes.extend_from_slice(b",\"phaseId\":");
+            self.value(&mut bytes, phase_id);
+        }
+        bytes.push(b'}');
+        bytes
     }
+
+    fn value(&self, bytes: &mut Vec<u8>, value: &impl Serialize) {
+        self.packer.pack_into(bytes, value, self.previous);
+    }
+
+    /// Each hit by its place in the table, or by its name where it has none.
+    fn hits(&self, bytes: &mut Vec<u8>, hits: &Hits) {
+        let listed = self.packer.listed.as_ref();
+        let placed = listed.and_then(|listed| Some((listed, hits.places_in(listed.names)?)));
+        let Some((Listed { names, places }, hits)) = placed else {
+            return self.value(bytes, hits);
+        };
+        list(bytes, hits, |bytes, hit| {
+            let hit = *hit as usize;
+            match places[hit] {
+                Some(place) => {
+                    bytes.push(b'"');
+                    refer(bytes, self.previous, place);
+                    bytes.push(b'"');
+                }
+                None => self.value(bytes, &names[hit]),
+            }
+        });
+    }
+}
+
+impl Serialize for PackedSnapshot<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.bytes())
+    }
+}
+
+fn truth(value: bool) -> &'static [u8] {
+    if value { b"true" } else { b"false" }
+}
+
+fn list<T>(bytes: &mut Vec<u8>, items: &[T], mut write: impl FnMut(&mut Vec<u8>, &T)) {
+    bytes.push(b'[');
+    items.iter().enumerate().for_each(|(index, item)| {
+        if index > 0 {
+            bytes.push(b',');
+        }
+        write(bytes, item);
+    });
+    bytes.push(b']');
+}
+
+/// A reference to `place`, from the one before it.
+fn refer(bytes: &mut Vec<u8>, previous: &Cell<i64>, place: i64) {
+    let distance = place - previous.replace(place);
+    bytes.push(REFERENCE);
+    // Zigzag: the sign in the lowest bit, so a step back is short too.
+    let mut number = ((distance << 1) ^ (distance >> 63)) as u64;
+    while number > 0x7f {
+        bytes.push(number as u8 | 0x80);
+        number >>= 7;
+    }
+    bytes.push(number as u8);
 }
 
 /// Compact JSON, except that a string that is an id is a reference to it, and
-/// so is a `u128`, which no record holds: a place in the table.
+/// that bytes, which no record holds, are JSON already.
 struct References<'p, 'a> {
     places: &'p FastMap<&'a str, i64>,
-    previous: i64,
+    previous: &'p Cell<i64>,
     at_start: bool,
     /// An id that began the string, and is all of it unless more follows.
     held: Option<(&'a str, i64)>,
@@ -239,14 +304,6 @@ impl References<'_, '_> {
         self.held
             .take()
             .map_or(Ok(()), |(id, _)| writer.write_all(id.as_bytes()))
-    }
-
-    fn refer<W: ?Sized + Write>(&mut self, writer: &mut W, place: i64) -> io::Result<()> {
-        let distance = place - self.previous;
-        self.previous = place;
-        writer.write_all(&[REFERENCE])?;
-        // Zigzag: the sign in the lowest bit, so a step back is short too.
-        write_number(writer, ((distance << 1) ^ (distance >> 63)) as u64)
     }
 }
 
@@ -282,30 +339,20 @@ impl Formatter for References<'_, '_> {
 
     fn end_string<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
         if let Some((_, place)) = self.held.take() {
-            self.refer(writer, place)?;
+            let mut reference = Vec::with_capacity(11);
+            refer(&mut reference, self.previous, place);
+            writer.write_all(&reference)?;
         }
         writer.write_all(b"\"")
     }
 
-    fn write_u128<W: ?Sized + Write>(&mut self, writer: &mut W, place: u128) -> io::Result<()> {
-        writer.write_all(b"\"")?;
-        self.refer(writer, place as i64)?;
-        writer.write_all(b"\"")
+    fn write_byte_array<W: ?Sized + Write>(
+        &mut self,
+        writer: &mut W,
+        value: &[u8],
+    ) -> io::Result<()> {
+        writer.write_all(value)
     }
-}
-
-fn write_number<W: ?Sized + Write>(writer: &mut W, mut number: u64) -> io::Result<()> {
-    // Seven bits a byte, so ten hold any number. A record has a number for
-    // each id it names: a buffer allocated for each was a sixth of its time.
-    let mut encoded = [0; 10];
-    let mut length = 0;
-    while number > 0x7f {
-        encoded[length] = number as u8 | 0x80;
-        number >>= 7;
-        length += 1;
-    }
-    encoded[length] = number as u8;
-    writer.write_all(&encoded[..=length])
 }
 
 /// The ids an archive's records refer to.
@@ -350,7 +397,7 @@ impl Ids {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coverage_analysis::McdcVector;
+    use crate::coverage_report::{ComparisonSnapshot, LogicalSnapshot, RuntimeEvent};
 
     fn unpacked(ids: &[&str], record: &[u8]) -> Option<String> {
         let ids = Ids::read(&serde_json::to_vec(ids).unwrap()).unwrap();
@@ -372,7 +419,7 @@ mod tests {
             "point:0007": {"id": "point:0399", "n": -3.5, "none": null},
             "other": ["", "point", "point:0001\n", "\"point:0001", "point:0001\"point:0002", "é\u{1}"],
         });
-        let packed = Packer::new(&ids, &[]).pack(&record);
+        let packed = Packer::new(&ids, &[]).pack(&record, &Cell::new(0));
         assert!(packed.len() < 160, "{}", packed.len());
         assert_eq!(
             unpacked(&ids, &packed).unwrap(),
@@ -404,10 +451,16 @@ mod tests {
         let snapshot = |hits: Hits| RuntimeSnapshot {
             decisions: vec![DecisionSnapshot {
                 id: "d".into(),
-                vectors: vec![McdcVector {
-                    values: vec![Some(true), None],
-                    outcome: true,
-                }],
+                vectors: vec![
+                    McdcVector {
+                        values: vec![Some(true), None],
+                        outcome: true,
+                    },
+                    McdcVector {
+                        values: vec![Some(false)],
+                        outcome: false,
+                    },
+                ],
             }],
             hits,
             events: vec![RuntimeEvent {
@@ -454,7 +507,7 @@ mod tests {
         assert!(packer.listed.is_some());
         for result in &results {
             let packed = packer.pack_result(result);
-            assert_eq!(packed, Packer::new(&ids, &[]).pack(result));
+            assert_eq!(packed, Packer::new(&ids, &[]).pack(result, &Cell::new(0)));
             assert_eq!(
                 unpacked(&ids, &packed).unwrap(),
                 serde_json::to_string(result).unwrap()
@@ -490,7 +543,7 @@ mod tests {
             let mut writer = Full { room };
             let formatter = References {
                 places: &packer.places,
-                previous: 0,
+                previous: &Cell::new(0),
                 at_start: false,
                 held: None,
             };
@@ -501,7 +554,7 @@ mod tests {
                 ))
                 .and_then(|()| writer.flush().map_err(serde_json::Error::io))
         };
-        let length = packer.pack(&record).len();
+        let length = packer.pack(&record, &Cell::new(0)).len();
         assert!((0..length).all(|room| write(room).is_err()));
         assert!(write(length).is_ok());
     }
