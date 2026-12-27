@@ -565,6 +565,28 @@ fn a_probe_that_the_compiler_refuses_is_left_out() {
     contains_all(&limits(), &["swift-unprobed", "\"line\":11"]);
 }
 
+/// A function is at the line that declares it, as in every other report, and
+/// not at that of an attribute above it.
+#[test]
+fn a_function_is_where_it_is_declared() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-attributes",
+        &[(
+            "Sources/Shop/Old.swift",
+            "@available(*, deprecated)\n@inlinable\npublic func old() -> Int {\n    1\n}\n",
+        )],
+    );
+    project.supercov(&CHECKS).succeeds();
+    let report = ["runs", "report", "--format", "lcov", "--output", "out.info"];
+    project.supercov(&report).succeeds();
+    let report = std::fs::read_to_string(project.root.join("out.info")).unwrap();
+    contains_all(&report, &["FN:3,old\n", "DA:3,0\nDA:4,0\n"]);
+    assert!(!report.contains("DA:1,0\nDA:2,0"), "{report}");
+}
+
 /// Each step of a run failing alone ends the run saying so. The next run is
 /// clean.
 #[test]
