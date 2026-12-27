@@ -633,9 +633,9 @@ impl Macros {
         };
         let given = |index: usize| {
             let (class, _) = self.class(lexed.text(index))?;
-            let definitions = self.definitions.get(lexed.text(index))?;
+            let definitions = self.definitions.get(lexed.text(index));
             let close = lexed.arguments(index + 1)?;
-            (class == Class::Argument && definitions.iter().any(drops))
+            (class == Class::Argument && definitions.into_iter().flatten().any(drops))
                 .then(|| (lexed.tokens[index + 1].end, lexed.tokens[close].start))
         };
         (0..lexed.tokens.len()).filter_map(given).collect()
@@ -763,8 +763,7 @@ impl Macros {
         }
         // `_Atomic(int) *p` declares as `int *p` does.
         if name == b"_Atomic"
-            && let Some(close) = lexed.closing(index + 1)
-            && lexed.text(index + 1) == b"("
+            && let Some(close) = lexed.arguments(index + 1)
         {
             let (open, close) = (lexed.tokens[index + 1], lexed.tokens[close]);
             fill(&mut out[start..open.end], b' ');
@@ -1400,6 +1399,7 @@ mod tests {
             ("#define A(x) class = enable<x>", Code),
             ("#define A(x) enable<x> = 0", Parameter),
             ("#define A(x) x = 0;", Blank),
+            ("#define A(x) int x; y = 0", Blank),
             ("#define A(x) int x() { }", Blank),
             ("#define A(x) do { x(); } while (0)", Code),
             ("#define A(x) { x(); }", Code),
@@ -1508,6 +1508,32 @@ mod tests {
             ("#define KB *(1 << 10)", "(KB);", "(KB);"),
             ("#define KB *(1 << 10)", "KB;", "KB;"),
             ("#define SUM a + b", "x = SUM;", "x = SUM;"),
+            ("#define KB *(1 << 10)", "x = 0x1F KB;", "x = 0x1F000;"),
+            ("#define KB *(1 << 10)", "x = 0X1F KB;", "x = 0X1F000;"),
+            ("#define KB *(1 << 10)", "x = 1.5 KB;", "x = 1.5000;"),
+            (
+                "#define FALLTHROUGH (void)0",
+                "a; FALLTHROUGH;",
+                "a;            ;",
+            ),
+            ("", "if likely(x) {}", "if       (x) {}"),
+            ("", "while likely(x) {}", "while       (x) {}"),
+            ("", "if constexpr (x) {}", "if constexpr (x) {}"),
+            ("", "if (x) {}", "if (x) {}"),
+            ("", "if likely {}", "if likely {}"),
+            ("", "likely(x) {}", "likely(x) {}"),
+            ("", "_Atomic(int) *p;", "        int  *p;"),
+            ("", "_Atomic int p;", "_Atomic int p;"),
+            (
+                "#define CATCH_ALL_OF_THEM catch (...) { b(); }",
+                "try {} CATCH_ALL_OF_THEM",
+                "try {} catch(...){}     ",
+            ),
+            (
+                "#define ALL catch (...) { b(); }",
+                "try {} ALL",
+                "try {} ALL",
+            ),
         ] {
             assert_eq!(text(definitions, source), masked, "{source}");
         }
@@ -1635,6 +1661,11 @@ mod tests {
             ("typename\nT::a b;", "        \nT::a b;"),
             ("typename ...", "         ..."),
             ("typename", "        "),
+            ("typename::a b;", "        ::a b;"),
+            ("template <a<b> > f();", "template <     > f();"),
+            ("(max);", "(max);"),
+            ("(a::max) + 1;", "(a::max) + 1;"),
+            ("min)(", "min)("),
             ("a = int(b);", "a = Int(b);"),
             ("return int(b);", "return Int(b);"),
             ("int(b);", "int(b);"),
@@ -1771,6 +1802,9 @@ mod tests {
             ("#define A a & & b", false),
             ("#define A (a && b)", false),
             ("#define A (a && b) + c[1 || 0]", false),
+            ("#define A a &b", false),
+            ("#define A a.b", false),
+            ("#define A a + b &", false),
         ] {
             let read = masked(definition, "x = A;");
             assert_eq!(!read.whole.is_empty(), weak, "{definition}");
@@ -1823,7 +1857,10 @@ mod tests {
     fn a_macro_keeps_the_text_it_is_given() {
         let macros = macros(
             "#define SHOW(x) print(#x, x)\n#define TELL(x) SHOW(x)\n#define JOIN(x) a##x\n\
-             #define EMPTY(x)\n\
+             #define EMPTY(x)\n#define STRING(x) #x\n#define NAMED(x) #y\n\
+             #define SIZED(x) static const char failed[(x) ? 1 : -1]\n\
+             #define TAKEN(x) y = a[x]\n#define RETURNED(x) return a[x]\n\
+             #define CALLED(x) a b()[x]\n#define FIXED(x) char a[1]\n#define CUT(x) char a[x\n\
              #define IS_CONST constexpr inline\n#define VALUE constexpr int a = 1;\n",
         );
         for (name, keeps) in [
@@ -1831,6 +1868,14 @@ mod tests {
             (b"TELL", true),
             (b"JOIN", false),
             (b"EMPTY", false),
+            (b"STRING", true),
+            (b"NAMED", false),
+            (b"SIZED", true),
+            (b"TAKEN", false),
+            (b"RETURNED", false),
+            (b"CALLED", false),
+            (b"FIXED", false),
+            (b"CUT", false),
             (b"assert", true),
             (b"static_assert", true),
             (b"MY_CHECK", true),
@@ -1845,6 +1890,43 @@ mod tests {
             ("const int a", false),
         ] {
             assert_eq!(macros.is_constant(text.as_bytes()), constant, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_macro_may_leave_out_what_it_is_given() {
+        let macros = macros(
+            "#define DEBUG_ONLY(x)\n#define DEBUG_ONLY(x) x\n#define KEEP(x) x\n#define KEEP x\n\
+             #define NONE(x)\n#define CODE(x) (x)\n",
+        );
+        for (text, left) in [
+            ("DEBUG_ONLY(a = 1;)", vec![(11, 17)]),
+            ("DEBUG_ONLY", vec![]),
+            ("KEEP(a)", vec![]),
+            ("NONE(a) CODE(a) other(a)", vec![]),
+        ] {
+            assert_eq!(macros.left_out(&Lexed::of(text.as_bytes())), left, "{text}");
+        }
+    }
+
+    #[test]
+    fn brackets_are_found_from_inside_and_out() {
+        assert_eq!(joined(b""), b"");
+        assert_eq!(joined(b"a\\\nb\\\r\nc"), b"a b c");
+        assert_eq!(closing_angle(&Lexed::of(b""), 0), None);
+        for (text, inside) in [
+            ("f(a", true),
+            ("a[(b) c", true),
+            ("f(a); b", false),
+            ("a", false),
+            ("{ a", false),
+        ] {
+            let lexed = Lexed::of(text.as_bytes());
+            assert_eq!(
+                is_in_brackets(&lexed, lexed.tokens.len() - 1),
+                inside,
+                "{text}"
+            );
         }
     }
 }

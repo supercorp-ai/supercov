@@ -537,7 +537,7 @@ jobs:
             Linux) sudo apt-get update -q && sudo apt-get install -yq libboost-test-dev meson ninja-build ;;
             macOS) brew install -q boost meson ninja ;;
             Windows)
-              curl -fsSL --retry 5 --retry-all-errors https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz | tar xz -C "$RUNNER_TEMP" boost_1_86_0/boost
+              curl -fsSL --retry 5 --retry-all-errors https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz | (cd "$RUNNER_TEMP" && tar xz boost_1_86_0/boost)
               echo "BOOST_ROOT=$RUNNER_TEMP/boost_1_86_0" >> "$GITHUB_ENV" ;;
           esac
       # Windows has one more settings script to run before `cl`.

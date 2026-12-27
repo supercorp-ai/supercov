@@ -362,9 +362,9 @@ impl Listed {
     /// name for a program of the build.
     fn is(&self, process: &Process) -> bool {
         let name = |words: &[String]| {
-            let name = Path::new(words.first()?).file_name()?;
-            let name = name.to_string_lossy();
-            Some(name.strip_prefix("lt-").unwrap_or(&name).to_owned())
+            let name = Path::new(words.first().map_or("", String::as_str)).file_name();
+            let name = name.unwrap_or_default().to_string_lossy();
+            name.strip_prefix("lt-").unwrap_or(&name).to_owned()
         };
         self.command == process.arguments
             || self.driver.is_some() && name(&self.command) == name(&process.arguments)
@@ -408,9 +408,9 @@ pub(crate) fn of_automake(processes: &[Process], workspace: &Path) -> Vec<Listed
             // fault-site: cpp-evidence.automake
             let said = fs::read_to_string(&results).unwrap_or_default();
             let ended = fs::metadata(&results).and_then(|metadata| metadata.modified());
-            let ended = ended.ok().and_then(|ended| {
+            let ended = ended.ok().map(|ended| {
                 let since = ended.duration_since(std::time::SystemTime::UNIX_EPOCH);
-                u64::try_from(since.ok()?.as_millis()).ok()
+                since.unwrap_or_default().as_millis() as u64
             });
             let status = said
                 .lines()
@@ -484,9 +484,8 @@ pub(crate) fn listed(text: &str) -> Vec<Listed> {
         };
         if let Some(command) = line.strip_prefix("Command: ") {
             test.command = quoted(command);
-            if cfg!(windows)
-                && let Some(program) = test.command.first_mut()
-            {
+            #[cfg(windows)]
+            if let Some(program) = test.command.first_mut() {
                 *program = program.replace('\\', "/");
             }
         } else if let Some(directory) = line.strip_prefix("Directory: ") {
@@ -627,7 +626,7 @@ impl Naming<'_> {
         let mut words = vec![self.program(process)];
         let given = process.arguments.iter().skip(1).map(|argument| {
             let path = Path::new(argument);
-            let local = path.is_absolute().then(|| self.local(path)).flatten();
+            let local = path.has_root().then(|| self.local(path)).flatten();
             legible(local.unwrap_or_else(|| argument.clone()).as_bytes())
         });
         words.extend(given);
@@ -1365,5 +1364,244 @@ mod tests {
         assert!(!read.finished && read.rest.is_empty());
         assert_eq!(records(&log[..whole + 5]).count(), 2);
         assert_eq!(legible(b"a\nb\xff"), "a\\nb\u{fffd}");
+    }
+
+    /// `/w`, with a build in `/w/build`.
+    fn naming(files: &[String]) -> Naming<'_> {
+        Naming {
+            workspace: Path::new("/w"),
+            builds: &[],
+            files,
+            tests: files.len(),
+        }
+    }
+
+    #[test]
+    fn a_record_may_say_nothing_of_use() {
+        let wide = |text: &str| {
+            let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+            String::from_utf8(units.collect()).unwrap()
+        };
+        assert!(process(1, &[], &[]).rest.is_empty());
+        assert_eq!(legible(b""), "");
+        let cut = record(1, 0, 1, "name", &[]);
+        assert_eq!(records(&cut[..cut.len() - 1]).count(), 0);
+        // Where something runs that is not known of.
+        let mut log = record(13, 0, 1, "/w", &[]);
+        log.extend(record(2, 0, 1, "sh\0x", &[]));
+        log.extend(record(13, 0, 1, "/w", &[]));
+        log.extend(record(12, 0, 1, &wide("=C:=C:\\a\0A=b\0none\0\0"), &[]));
+        log.extend(record(4, 1, 2, "a.cc\nA", &[]));
+        log.extend(record(3, 1, 3, "", &[4]));
+        log.extend(record(99, 1, 3, "", &[]));
+        let read = process(1, &log, &[]);
+        assert_eq!(read.ancestors[0].words, ["sh", "x"]);
+        assert_eq!(read.ancestors[0].directory, Path::new("/w"));
+        assert_eq!(read.environment, ["A=b"]);
+        assert_eq!(read.tests[0].reached, BTreeSet::from([4]));
+        name_kinds(&mut []);
+        assert_eq!(changes(&[], &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_log_of_ctest_s_may_say_little() {
+        assert!(listed("").is_empty());
+        let text =
+            "a Test: b\nTest time = 1 sec\n1/1 Test: t\na Test: b\nCommand: \nTest time = x\n";
+        let tests = listed(text);
+        assert_eq!(tests.len(), 1);
+        assert_eq!(
+            (&tests[0].command, tests[0].milliseconds),
+            (&Vec::new(), None)
+        );
+        let told = declared(
+            "set_tests_properties(a)\nset_tests_properties(b PROPERTIES _BACKTRACE_TRIPLES \"c\" SKIP_RETURN_CODE \"7\nset_tests_properties(c PROPERTIES _BACKTRACE_TRIPLES \"\n",
+        );
+        let judged = Declared {
+            judged: true,
+            ..Declared::default()
+        };
+        assert_eq!(told["b"], judged);
+        assert_eq!(told.len(), 2);
+    }
+
+    #[test]
+    fn automake_s_tests_are_what_its_driver_was_told() {
+        let root =
+            std::env::temp_dir().join(format!("supercov-cpp-automake-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("t")).unwrap();
+        for (name, result) in [
+            ("a", ":test-result: PASS\n"),
+            ("b", ":test-result: SKIP x\n:test-result: SKIP\n"),
+            ("c", ""),
+        ] {
+            std::fs::write(root.join(format!("t/{name}.trs")), result).unwrap();
+        }
+        let driver = |options: &str, command: &str| {
+            let options = options.split_whitespace().map(str::to_owned);
+            let words = ["sh".to_owned(), "../build-aux/test-driver".to_owned()].into_iter();
+            Ancestor {
+                words: words
+                    .chain(options)
+                    .chain(command.split_whitespace().map(str::to_owned))
+                    .collect(),
+                directory: root.join("t"),
+            }
+        };
+        let of = |name: &str| format!("--test-name {name} --trs-file {name}.trs");
+        let run = |began: u64, ancestor: Ancestor, argument: &str| Process {
+            began,
+            arguments: vec![argument.to_owned()],
+            ancestors: vec![Ancestor::default(), ancestor],
+            ..Process::default()
+        };
+        let processes = [
+            run(5, driver(&of("a"), "-- ./a -v"), "/w/.libs/lt-a"),
+            run(3, driver(&of("a"), "-- ./a -v"), "/w/other"),
+            run(6, driver(&of("b"), "./b"), "./b"),
+            run(7, driver(&of("c"), "-- ./c"), "./c"),
+            run(8, driver("--test-name d", ""), "./d"),
+            run(9, driver("", ""), "./e"),
+            run(9, driver("--test-name", ""), "./e"),
+        ];
+        assert!(of_automake(&[], &root).is_empty());
+        let tests = of_automake(&processes, &root);
+        let said = tests
+            .iter()
+            .map(|test| format!("{} {} {}", test.name, test.status, test.command.join(" ")));
+        assert_eq!(
+            said.collect::<Vec<_>>(),
+            ["t/a passed ./a -v", "t/b failed ./b", "t/c failed ./c"]
+        );
+        assert!(tests[0].is(&processes[0]) && !tests[0].is(&processes[1]));
+        assert!(tests.iter().all(|test| test.milliseconds.is_some()));
+        assert_eq!(only_wraps(&tests, &processes[2]), None);
+        std::fs::write(root.join("t/b.trs"), ":test-result: SKIP\n").unwrap();
+        assert_eq!(of_automake(&processes, &root)[1].status, "skipped");
+        std::fs::remove_file(root.join("t/c.trs")).unwrap();
+        assert_eq!(of_automake(&processes, &root)[2].milliseconds, None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn paths_are_named_as_the_project_has_them() {
+        let files = ["tests/a_test.cc".to_owned()];
+        let naming = naming(&files);
+        assert_eq!(
+            naming.file("../a_test.cc").as_deref(),
+            Some("tests/a_test.cc")
+        );
+        assert_eq!(
+            naming.file("tests/a_test.cc").as_deref(),
+            Some("tests/a_test.cc")
+        );
+        assert_eq!(naming.file("st.cc"), None);
+        for outside in ["/", "/no/such/place", ".."] {
+            assert_eq!(naming.local(Path::new(outside)), None, "{outside}");
+        }
+        let program = |argument: &str| {
+            naming.command(&process(
+                1,
+                &started(1, 1, &[argument, "/no/such", "/w/a"]),
+                &[],
+            ))
+        };
+        assert_eq!(program("/no/such/tool.exe"), "tool /no/such a");
+    }
+
+    #[test]
+    fn who_started_whom_is_told_by_when() {
+        let of = |pid: u64, parent: u64, began: u64, ended: Option<u64>| Process {
+            pid,
+            parent,
+            began,
+            ended: ended.unwrap_or_default(),
+            finished: ended.is_some(),
+            ..Process::default()
+        };
+        assert!(parents(&[]).is_empty());
+        let started = [
+            of(1, 0, 1, Some(10)),
+            of(2, 1, 5, None),
+            of(3, 2, 6, None),
+            of(4, 1, 20, None),
+            // It became another program.
+            of(4, 1, 21, None),
+        ];
+        assert_eq!(parents(&started), [None, Some(0), Some(1), None, Some(3)]);
+    }
+
+    #[test]
+    fn a_test_that_ran_twice_is_as_bad_as_its_worst() {
+        let once = |pid: u64, at: u64, how: &str, number: u32| {
+            let mut log = started(9, at, &["/w/all"]);
+            log.extend(record(4, 1, at, "a.cc\nA", &[]));
+            log.extend(record(5, 1, at + 1, how, &[number]));
+            process(pid, &log, &[])
+        };
+        for (one, two) in [("p", "f"), ("f", "p")] {
+            let processes = vec![once(1, 1, one, 1), once(2, 5, two, 99)];
+            assert_eq!(credited(processes, Vec::new(), 0), ["all/A failed: 1"]);
+        }
+        assert!(credited(Vec::new(), Vec::new(), 0).is_empty());
+        // A program that names its framework and has no test.
+        let mut none = started(1, 1, &["/w/all"]);
+        none.extend(record(3, 1, 2, "", &[]));
+        assert!(credited(vec![process(1, &none, &[])], Vec::new(), 0).is_empty());
+
+        // What starts before a test does is none of the test's.
+        let mut parent = started(1, 1, &["/w/all"]);
+        parent.extend(record(4, 1, 10, "a.cc\nA", &[]));
+        parent.extend(record(5, 1, 20, "p", &[]));
+        let early = process(2, &started(1, 5, &["/w/child"]), &[0, 1]);
+        assert_eq!(
+            credited(vec![process(1, &parent, &[]), early], Vec::new(), 0),
+            [
+                "all/A passed: ",
+                "all/all#<outside every test> passed (setup): 1"
+            ]
+        );
+    }
+
+    /// Only ctest knows how a test went whose output a script reads.
+    #[test]
+    fn ctest_judges_what_it_says_more_of() {
+        let test = |name: &str, judged: bool| Listed {
+            name: name.into(),
+            command: vec!["sh".into(), format!("{name}.sh")],
+            status: "passed".into(),
+            build: "/w".into(),
+            told: Declared {
+                judged,
+                ..Declared::default()
+            },
+            ..Listed::default()
+        };
+        let mut read = started(1, 1, &["/w/all"]);
+        read.extend(record(2, 1, 1, "sh\0a.sh\0", &[]));
+        read.extend(record(9, 1, 1, "1x", &[]));
+        read.extend(record(4, 1, 2, "a.cc\nA", &[]));
+        read.extend(record(5, 1, 3, "p", &[]));
+        let mut plain = started(1, 1, &["/w/plain"]);
+        plain.extend(record(2, 0, 1, "sh\0b.sh\0", &[]));
+        let mut empty = process(3, &[], &[]);
+        empty.ancestors.push(Ancestor::default());
+        let processes = vec![process(1, &read, &[]), process(2, &plain, &[]), empty];
+        let tests = vec![
+            test("a", false),
+            test("b", true),
+            test("c", true),
+            test("d", false),
+        ];
+        let files = Vec::new();
+        let recorded = credit(processes, tests, &naming(&files), &measured(), 0);
+        let judged = recorded.programs.iter().map(|program| {
+            let by = program.judged.as_ref().map_or("itself", |(name, _)| name);
+            format!("{} {by}", program.cases[0].name)
+        });
+        assert_eq!(
+            judged.collect::<Vec<_>>(),
+            ["A a", "b b", "c c", "d itself"]
+        );
     }
 }

@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use crate::cpp_compiler::{LAUNCHER, VISUAL_STUDIO};
+use crate::cpp_compiler::LAUNCHER;
 use crate::cpp_project::{CppFiles, State};
 use crate::fault_fs as fs;
 
@@ -658,9 +658,10 @@ pub(crate) fn environment(
     let tools = state.tools();
     let launcher = tools.join(format!("{LAUNCHER}{}", std::env::consts::EXE_SUFFIX));
     let mut environment = Vec::with_capacity(inherited.len() + 4);
-    let is = |name: &OsStr, other: &str| {
-        name == other || cfg!(windows) && name.eq_ignore_ascii_case(other)
-    };
+    #[cfg(windows)]
+    let is = |name: &OsStr, other: &str| name.eq_ignore_ascii_case(other);
+    #[cfg(not(windows))]
+    let is = |name: &OsStr, other: &str| name == other;
     let mut path = OsString::new();
     for (name, value) in inherited {
         if is(&name, "PATH") {
@@ -679,9 +680,14 @@ pub(crate) fn environment(
             environment.push((name, value));
         }
     }
-    if cfg!(windows) {
-        // Visual Studio's builds know of no launcher, but of another compiler.
-        let program = format!("{VISUAL_STUDIO}{}", std::env::consts::EXE_SUFFIX);
+    // Visual Studio's builds know of no launcher, but of another compiler.
+    #[cfg(windows)]
+    {
+        let program = format!(
+            "{}{}",
+            crate::cpp_compiler::VISUAL_STUDIO,
+            std::env::consts::EXE_SUFFIX
+        );
         environment.extend([
             (OsString::from("CLToolExe"), OsString::from(program)),
             (OsString::from("CLToolPath"), tools.clone().into_os_string()),
@@ -928,6 +934,12 @@ mod tests {
         let launcher = format!("supercov-compiler{}", std::env::consts::EXE_SUFFIX);
         let launcher = state.tools().join(launcher).display().to_string();
         assert_eq!(of("CC", "gcc-14"), "gcc-14");
+        assert_eq!(
+            environment(&state, Vec::new()).last().unwrap().1,
+            launcher.as_str()
+        );
+        let spaced = PathBuf::from("/s s");
+        assert_eq!(wrapped(&spaced, "/usr/bin/cc".into()), "/usr/bin/cc");
         assert_eq!(of("CMAKE_C_COMPILER_LAUNCHER", "ccache"), launcher);
         #[cfg(unix)]
         {
@@ -938,5 +950,260 @@ mod tests {
             );
             assert_eq!(of("PATH", "/usr/bin"), "/s/tools:/usr/bin");
         }
+    }
+
+    /// A directory of a test's own.
+    fn root(name: &str) -> PathBuf {
+        let name = format!("supercov-cpp-build-{name}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(&root).unwrap();
+        crate::workspace::canonicalize_simplified(root).unwrap()
+    }
+
+    fn put(root: &Path, files: &[(&str, &[u8])]) {
+        for (file, text) in files {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_script_s_words_are_the_command_s() {
+        let root = root("says");
+        let long = "make ".repeat(SCRIPT as usize / 5 + 1);
+        put(
+            &root,
+            &[
+                ("run.sh", b"cmake --build out"),
+                ("program", b"cmake\0"),
+                ("long", long.as_bytes()),
+                ("Makefile", b"test:\n\tctest -C Release\n"),
+            ],
+        );
+        let said = |command: &str| Says::of(&root, command).words.join(" ");
+        assert_eq!(said("sh run.sh"), "sh run.sh cmake --build out");
+        assert_eq!(said("program /bin/sh"), "program /bin/sh");
+        assert_eq!(said("long"), "long");
+        assert!(said("make").ends_with("ctest -C Release"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_command_configures_with_cmake_or_only_runs_it() {
+        for (command, configures) in [
+            ("cmake -B build", true),
+            ("/usr/bin/cmake ..", true),
+            ("cmake --build build", false),
+            ("cmake -E touch a", false),
+            ("ctest -V", false),
+            ("cmake", false),
+        ] {
+            assert_eq!(says(command).configures(), configures, "{command}");
+        }
+        assert!(says("./build/t").names("build"));
+        assert!(says("build").names("build"));
+        assert!(!says("./builder").names("build"));
+        assert!(!says("./build/t").names(""));
+        for (directory, inside) in [
+            ("build", true),
+            ("", false),
+            ("/b", false),
+            ("$B", false),
+            ("a/../b", false),
+        ] {
+            assert_eq!(is_inside(directory), inside, "{directory}");
+        }
+        for (cache, one) in [
+            (
+                "a=b\nCMAKE_CONFIGURATION_TYPES:STRING=Release;Debug\n",
+                Some("Debug"),
+            ),
+            (
+                "CMAKE_CONFIGURATION_TYPES:STRING=Release;Other",
+                Some("Release"),
+            ),
+            ("CMAKE_CONFIGURATION_TYPES:STRING", None),
+            ("", None),
+        ] {
+            assert_eq!(one_of_several(cache), one, "{cache}");
+        }
+        assert!(super::cache("name=value\n").is_empty());
+    }
+
+    /// A build nobody made yet is made where the command says it is.
+    #[test]
+    fn a_build_is_made_where_the_command_looks_for_it() {
+        let root = root("asked");
+        put(
+            &root,
+            &[("Makefile", b"all:\n"), ("m/meson-private/x", b"")],
+        );
+        let found = |command: &str, builds_found: &[&str]| {
+            let files = CppFiles {
+                builds: builds_found.iter().map(|one| (*one).to_owned()).collect(),
+                ..CppFiles::default()
+            };
+            let found = builds(&root, &files, &says(command)).into_iter();
+            let found =
+                found.map(|one| format!("{:?} {} {}", one.system, one.directory, one.configured));
+            found.collect::<Vec<_>>().join(", ")
+        };
+        assert_eq!(found("ctest --test-dir build", &[]), "");
+        assert_eq!(found("meson test -C build", &[]), "");
+        assert_eq!(found("make test", &["build"]), "");
+        assert_eq!(found("make test", &[""]), "CMake  true");
+        assert_eq!(found("./run", &["build"]), "CMake build true");
+        assert_eq!(found("meson setup build", &["m"]), "");
+        assert_eq!(found("ninja -C m test", &["m"]), "Meson m true");
+        put(&root, &[("CMakeLists.txt", b""), ("meson.build", b"")]);
+        assert_eq!(
+            found("ctest --test-dir b/ --build ../c", &[]),
+            "CMake b false"
+        );
+        assert_eq!(found("meson test -C b/", &[]), "Meson b false");
+        assert_eq!(found("ninja -C b", &[]), "");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_a_build_was_given_is_given_to_the_copy_s() {
+        let root = root("settings");
+        let workspace = root.join("copy");
+        let cache = format!(
+            "CMAKE_CACHEFILE_DIR:INTERNAL=/link/build\nCMAKE_HOME_DIRECTORY:INTERNAL={0}/src\nCMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_GENERATOR_PLATFORM:INTERNAL=\nON_CXX_COMPILER_LAUNCHER:STRING=ccache\nA_LIB:FILEPATH=A_LIB-NOTFOUND\nPLACE:PATH=/link/x\nOWN:UNINITIALIZED=1\nfixed:STATIC=1\nDONE:BOOL=ON\nDONE-ADVANCED:INTERNAL=1\nCMAKE_X:BOOL=ON\nCMAKE_X-ADVANCED:INTERNAL=1\nSEEN:BOOL=ON\n",
+            root.to_string_lossy().replace('\\', "/")
+        );
+        put(
+            &root,
+            &[
+                ("build/CMakeCache.txt", cache.as_bytes()),
+                ("build/_deps/one-src/a", b""),
+                ("build/_deps/one-build/a", b""),
+            ],
+        );
+        let build = |configured| Build {
+            system: System::CMake,
+            directory: "build".into(),
+            configured,
+        };
+        let state = State(root.join("state"));
+        let (script, options) = build(true).settings(&root, &workspace);
+        let to = workspace.to_string_lossy().replace('\\', "/");
+        let sets = script.lines().map(|line| {
+            let line = line.replace(&to, "COPY");
+            let line = line.replace(&root.to_string_lossy().replace('\\', "/"), "ROOT");
+            line.trim_end_matches(" \"\")").to_owned()
+        });
+        assert_eq!(
+            sets.collect::<Vec<_>>(),
+            [
+                "set(PLACE [==[COPY/x]==] CACHE PATH",
+                "set(OWN [==[1]==] CACHE STRING",
+                "set(DONE [==[ON]==] CACHE BOOL",
+                "set(CMAKE_X [==[ON]==] CACHE BOOL",
+                "set(SEEN [==[ON]==] CACHE BOOL",
+                "set(FETCHCONTENT_SOURCE_DIR_ONE [==[ROOT/build/_deps/one-src]==] CACHE PATH",
+            ]
+        );
+        assert_eq!(options[..2], ["-G", "Ninja"].map(OsString::from));
+        assert_eq!(options[3], OsString::from(format!("{to}/src")));
+        assert_eq!(
+            build(true).noted(&root),
+            BTreeSet::from(["DONE".to_owned()])
+        );
+        assert!(build(false).noted(&root).is_empty());
+
+        // The command builds what it tests, or it is built for it.
+        fs::create_dir_all(state.0.join("configure")).unwrap();
+        let names = |build: &Build, command: &str| {
+            let steps = build
+                .steps(&state, &root, &workspace, &says(command))
+                .unwrap();
+            let words = steps.iter().map(|step| {
+                let last = step.arguments.last().unwrap().to_string_lossy();
+                format!("{} {last}", step.name)
+            });
+            words.collect::<Vec<_>>()
+        };
+        let said = names(&build(true), "ctest --test-dir build -C Release");
+        assert!(said[0].ends_with(".either"), "{said:?}");
+        assert_eq!(said[1], "build Release");
+        assert_eq!(names(&build(false), "cmake --build build").len(), 1);
+        assert!(!build(true).is_current(&state, &root, &workspace));
+        assert!(build(false).is_current(&state, &root, &workspace));
+        put(&workspace, &[("build/CMakeCache.txt", b"")]);
+        assert!(names(&build(true), "cmake --build build").is_empty());
+
+        // Meson tells of no compiler it did not find.
+        let about =
+            br#"{"host": {"c": {"exelist": ["ccache", "cc", 1]}, "cpp": {"exelist": "none"}}}"#;
+        put(&root, &[("m/meson-info/intro-compilers.json", about)]);
+        let meson = Build {
+            system: System::Meson,
+            directory: "m".into(),
+            configured: true,
+        };
+        assert_eq!(
+            meson.of_meson(&root, &workspace).settings,
+            [("CC", "cc".to_owned())]
+        );
+        assert_eq!(names(&meson, "meson test -C m").len(), 2);
+        assert!(meson.is_current(&state, &root, &workspace));
+        put(&workspace, &[("m/meson-private/coredata.dat", b"")]);
+        assert_eq!(names(&meson, "meson test -C m").len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn builds_are_looked_for_some_way_down() {
+        let root = root("below");
+        put(
+            &root,
+            &[
+                ("CMakeCache.txt", b""),
+                ("a/CMakeCache.txt", b""),
+                ("a/b/CMakeCache.txt", b""),
+                ("c/meson-private/x", b""),
+                (".d/CMakeCache.txt", b""),
+                ("node_modules/CMakeCache.txt", b""),
+                ("1/2/3/4/5/CMakeCache.txt", b""),
+                ("1/2/3/4/e/6/CMakeCache.txt", b""),
+            ],
+        );
+        assert_eq!(configured_in(&root), ["", "1/2/3/4/5", "a", "c"]);
+
+        let workspace = root.to_string_lossy().into_owned();
+        put(
+            &root,
+            &[
+                ("a/report.xml", b"<ok/>"),
+                ("a/named.XML", workspace.as_bytes()),
+                ("a/list.dat", b""),
+                ("a/Testing/x.xml", b""),
+                ("plain", b"x"),
+                ("probed", b"int __SCV_ x"),
+                ("placed", workspace.as_bytes()),
+                ("said.log", workspace.as_bytes()),
+                ("program", b"\x7fELF..."),
+                ("x.o", b""),
+            ],
+        );
+        for (file, ours) in [
+            ("a/report.xml", false),
+            ("a/named.XML", false),
+            ("a/list.dat", true),
+            ("a/Testing/x.xml", true),
+            ("plain", false),
+            ("probed", true),
+            ("placed", true),
+            ("said.log", false),
+            ("program", true),
+            ("x.o", true),
+            ("none", false),
+        ] {
+            assert_eq!(is_of_the_copy(&root, Path::new(file)), ours, "{file}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

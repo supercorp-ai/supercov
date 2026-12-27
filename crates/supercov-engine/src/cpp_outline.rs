@@ -84,21 +84,22 @@ fn parameters(source: &str, list: Node) -> String {
 }
 
 /// A function's name, with what it takes, and what kind it is.
-fn function(source: &str, node: Node, of_a_type: bool) -> Option<(String, &'static str)> {
-    let mut declarator = node.child_by_field_name("declarator")?;
-    while declarator.kind() != "function_declarator" {
-        let inner = declarator.child_by_field_name("declarator");
-        declarator = inner.or_else(|| declarator.named_child(0))?;
-    }
-    let name = declarator.child_by_field_name("declarator")?;
-    let list = declarator.child_by_field_name("parameters")?;
-    let name = collapsed(&source[name.byte_range()]);
+fn function<'n>(source: &str, node: Node<'n>, of_a_type: bool) -> Option<(String, &'static str)> {
+    let inner = |node: Node<'n>| node.child_by_field_name("declarator");
+    let mut declarators = std::iter::successors(inner(node), |declarator| {
+        inner(*declarator).or_else(|| declarator.named_child(0))
+    });
+    let declarator = declarators.find(|one| one.kind() == "function_declarator")?;
+    let text = |name: Node| collapsed(&source[name.byte_range()]);
+    let name = inner(declarator).map_or(String::new(), text);
+    let list = declarator.child_by_field_name("parameters");
+    let list = list.map_or(String::new(), |list| parameters(source, list));
     let kind = if of_a_type || name.contains("::") {
         "method"
     } else {
         "function"
     };
-    Some((format!("{name}({})", parameters(source, list)), kind))
+    Some((format!("{name}({list})"), kind))
 }
 
 fn is_a_scope(node: Node) -> bool {
@@ -137,7 +138,9 @@ pub(crate) fn outline(source: &str, cpp: bool) -> Outline {
 
     let mut declarations = Vec::new();
     // Each with where its declaration begins, and whether it is of a type.
-    let mut left = vec![(tree.root_node(), None, false)];
+    let of_the_file = children(tree.root_node()).into_iter().rev();
+    let of_the_file = of_the_file.map(|child| (child, None, false));
+    let mut left = of_the_file.collect::<Vec<_>>();
     while let Some((node, begins, of_a_type)) = left.pop() {
         let start = begins.unwrap_or(node.start_byte());
         let mut begun = None;
@@ -234,8 +237,9 @@ pub(crate) fn includers<'a>(
     }
     let of = |changed: &'a str| {
         let mut found = BTreeSet::new();
-        let mut left = vec![changed];
-        while let Some(file) = left.pop() {
+        let mut left = Vec::new();
+        let mut file = changed;
+        loop {
             for (included, by) in by_name.get(&name(file)).into_iter().flatten() {
                 let before = file.strip_suffix(included.as_str());
                 let is_it = before.is_some_and(|before| before.is_empty() || before.ends_with('/'));
@@ -243,6 +247,10 @@ pub(crate) fn includers<'a>(
                     left.push(by);
                 }
             }
+            let Some(next) = left.pop() else {
+                break;
+            };
+            file = next;
         }
         (changed, found)
     };
@@ -324,6 +332,14 @@ TEST_CASE(\"prices are right\") { check(1); }
                 "test TEST_CASE(\"prices are right\") 28",
             ]
         );
+        assert_eq!(declared("a.cpp", ""), Vec::<String>::new());
+        assert_eq!(
+            declared(
+                "a.cpp",
+                "struct A { operator int() { return 1; } };\nint f() { return = ; }\n"
+            ),
+            ["struct A 1"]
+        );
         let c = "struct class { int new; };\nint this(struct class *new) { return new->new; }\n";
         assert_eq!(
             declared("a.c", c),
@@ -392,6 +408,10 @@ int broken( { return 6; }
             ]
         );
         assert_eq!(of(&["README.md"]), []);
+        // `x-all.h` ends as `all.h` does and is another.
+        assert_eq!(of(&["inc/a/x-all.h"]), [("inc/a/x-all.h", vec![])]);
+        let nobody = super::includers(directory.path(), [], ["a.h"]);
+        assert!(nobody["a.h"].is_empty());
     }
 
     #[test]
