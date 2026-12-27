@@ -113,7 +113,7 @@ function assertMutants(project, command, live) {
       .sort();
   assert.deepEqual(of(['survived']), [...live].sort(), JSON.stringify(mutants, null, 1));
   const died = of(['killed', 'timeout']).length;
-  const ran = mutants.filter(({ weak }) => weak?.status !== 'no-coverage' && weak !== 'no-coverage');
+  const ran = mutants.filter(({ strong }) => strong?.status !== 'no-coverage');
   assert.equal(died + live.length, ran.length, JSON.stringify(ran.filter(({ strong }) => !strong), null, 1));
   assert.ok(died >= 10, JSON.stringify(mutants));
   return result;

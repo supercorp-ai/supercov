@@ -445,7 +445,10 @@ impl InCopy<'_> {
         let mut recorded = credit(processes, tests, &naming, &measured, exit_code);
         if self.mutates {
             for program in &mut recorded.programs {
-                program.environment = changes(&program.environment, &environment);
+                // One that was not seen itself has none.
+                if !program.environment.is_empty() {
+                    program.environment = changes(&program.environment, &environment);
+                }
             }
             // Nothing asks a run's record how to run its programs again.
             Again {

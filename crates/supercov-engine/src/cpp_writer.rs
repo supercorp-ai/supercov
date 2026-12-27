@@ -180,6 +180,9 @@ impl Edit {
 
     fn order(&self) -> (usize, u8, Rank) {
         match self {
+            // What is around an operand that ends where its operator begins is
+            // before what stands for the operator.
+            Self::Insertion(insertion) if insertion.over > 0 => (insertion.at, 2, insertion.rank),
             Self::Insertion(insertion) => (insertion.at, 0, insertion.rank),
             // What opens where a decision starts is around it.
             Self::Decision(decision) => (decision.start, 1, Rank::Between),

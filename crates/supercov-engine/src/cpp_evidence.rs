@@ -684,6 +684,7 @@ pub(crate) fn credit(
                 ancestors.any(|words| runs(test, words)) || runs(test, &process.arguments)
             })
         });
+        let own = own.or_else(|| only_wraps(&listed, &process));
         if let Some(own) = own.filter(|_| process.framework > 0) {
             // Its own tests say more than ctest does of all of them.
             told[own] = true;
@@ -691,6 +692,13 @@ pub(crate) fn credit(
         if process.framework > 0 {
             let program = naming.program(&process);
             let mut ran = Program::of(&process);
+            // ctest reads what every test prints, to show it.
+            ran.redirected &= !own.is_some_and(|own| runs(&listed[own], &ran.arguments));
+            if let Some(own) = own.filter(|_| ran.redirected) {
+                // What reads it is a script that ctest runs.
+                let test = &listed[own];
+                ran.judged = Some((test.name.clone(), test.build.clone()));
+            }
             for test in process.tests {
                 ran.cases.push(Case {
                     id: format!("{program}::{}", test.name),
@@ -789,6 +797,19 @@ pub(crate) fn credit(
     }
     for (test, told) in listed.into_iter().zip(told) {
         if !told {
+            if test.status == "passed" {
+                // Which program is this test's is not known, so a mutant that
+                // no test is known to reach may be one it reaches.
+                let judged = test.told.judged;
+                let program = Program {
+                    arguments: test.command.clone(),
+                    directory: test.directory.clone(),
+                    judged: judged.then(|| (test.name.clone(), test.build.clone())),
+                    milliseconds: test.milliseconds.unwrap_or(0),
+                    ..Program::default()
+                };
+                programs.push(program.with(".", &test.name, test.milliseconds));
+            }
             let entry = Entry {
                 file: test.file(naming, None),
                 runner: CTEST,
@@ -813,6 +834,18 @@ pub(crate) fn credit(
         outcomes,
         programs,
     }
+}
+
+/// The one test whose command ends in the command of this process, or of one
+/// that started it: `env NAME=value program`, or a script that becomes what it
+/// is given.
+fn only_wraps(listed: &[Listed], process: &Process) -> Option<usize> {
+    let wraps = |test: &Listed| {
+        let mut words = process.ancestors.iter().chain([&process.arguments]);
+        words.any(|words| !words.is_empty() && test.command.ends_with(words))
+    };
+    let mut found = (0..listed.len()).filter(|at| wraps(&listed[*at]));
+    found.next().filter(|_| found.next().is_none())
 }
 
 fn written(

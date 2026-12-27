@@ -505,7 +505,7 @@ fn verdicts(project: &Project) -> Vec<String> {
 }
 
 const MUTATED: &str = "#include <stdlib.h>\n\
-    int less(int a, int b) { return a < b; }\n\
+    int less(int a, int b) { return a<b; }\n\
     int sum(int n) {\n\
     int i, all = 0;\n\
     for (i = 0; i < n; i++)\n\
@@ -551,16 +551,26 @@ fn the_mutants_of_a_build_run_in_its_programs() {
             ),
         ],
     );
-    let command = ["mutants", "--", "ctest", "--test-dir", "build"];
-    let ran = project.supercov_with(&command, &[("W_SECRET", "value")]);
-    contains_all(
-        &ran.stderr(),
-        &["[supercov] ran 7 mutant(s) of C and C++ in"],
-    );
+    let shard = [
+        "mutants",
+        "--shard",
+        "1/2",
+        "--",
+        "ctest",
+        "--test-dir",
+        "build",
+    ];
+    let ran = project.supercov_with(&shard, &[("W_SECRET", "value")]);
+    contains_all(&ran.stderr(), &["mutant(s) of C and C++ in"]);
+    // The programs of a run with mutants are those that run what is left.
+    let pass = |project: &Project| project.supercov(&["runs", "latest", "mutants", "test"]);
+    let rest = pass(&project).stderr();
+    contains_all(&rest, &["mutant(s) of C and C++ in"]);
+    assert!(!rest.contains("instrumenting"), "{rest}");
     let expected = [
         "src/w.c:10 !n -> n: no-coverage",
-        "src/w.c:2 a < b -> a <= b: survived",
-        "src/w.c:2 a < b -> a >= b: killed",
+        "src/w.c:2 a<b -> a<=b: survived",
+        "src/w.c:2 a<b -> a>=b: killed",
         "src/w.c:5 i < n -> i <= n: killed",
         "src/w.c:5 i < n -> i >= n: killed",
         "src/w.c:5 i++ -> i--: timeout",
@@ -581,17 +591,11 @@ fn the_mutants_of_a_build_run_in_its_programs() {
     project
         .supercov(&["--", "ctest", "--test-dir", "build"])
         .succeeds();
-    let pass = |project: &Project| project.supercov(&["runs", "latest", "mutants", "test"]);
     contains_all(
         &pass(&project).stderr(),
         &["instrumenting 1 source file(s)", "ran 7 mutant(s)"],
     );
     assert_eq!(verdicts(&project).len(), expected.len());
-    // Those of a run with them are, for what is left to run.
-    project.supercov(&[&["mutants", "--shard", "1/2"][..], &command[1..]].concat());
-    let rest = pass(&project).stderr();
-    assert!(rest.contains(" mutant(s) of C and C++"), "{rest}");
-    assert!(!rest.contains("instrumenting"), "{rest}");
 }
 
 /// Where the program alone does not say how a test went, or cannot run in a
@@ -676,10 +680,7 @@ fn mutants_run_the_way_their_tests_can() {
     is("here", "killed");
     is("wrote", "killed");
     is("once", "error (`");
-    // Nothing says on macOS which program started another.
-    if cfg!(target_os = "linux") {
-        is("run", "killed");
-    }
+    is("run", "killed");
 }
 
 /// What a makefile writes a program's output to may be what is tested.
@@ -726,7 +727,7 @@ fn a_cpp_pass_whose_own_step_fails_says_so() {
         assert!(!said.contains("panicked at"), "{fault}: {said}");
         (ran.code(), said)
     };
-    for fault in ["fs.read#cpp-strong.plan", "fs.open#cpp-strong.open"] {
+    for fault in ["fs.read#cpp-strong.plan", "fs.open_with#cpp-strong.open"] {
         let (code, said) = pass(fault);
         assert_ne!(code, 0, "{fault}: {said}");
     }
