@@ -184,7 +184,8 @@ def enclosing(text, at):
 def prepare(copy, refused):
     """What a user has to do before Muter runs: turn off, by a comment, each of its mutants that does not compile.
 
-    Supercov's list of what the compiler refused saves rounds here. It is not timed.
+    Supercov's list of what the compiler refused saves rounds here. It is not timed. Muter measures coverage first, as it does when
+    it runs: from the index of that build it knows types, and makes mutants that it does not make without.
     """
     # On Linux `muter init` waits without end where it finds an Xcode project.
     for name in os.listdir(copy):
@@ -192,7 +193,8 @@ def prepare(copy, refused):
             shutil.rmtree(os.path.join(copy, name))
     run("muter-init", [os.environ["MUTER"], "init"], cwd=copy, timeout=300)
     conf = os.path.join(copy, "muter.conf.yml")
-    base = open(conf).read()
+    arguments = "arguments:\n- test\n" + "".join(f"- {word}\n" for word in TESTS)
+    base = open(conf).read().replace("arguments:\n- test\n", arguments)
     pristine = {name: open(os.path.join(copy, name)).read() for name in files()}
     wanted = {}
     for row in refused:
@@ -205,7 +207,7 @@ def prepare(copy, refused):
         added = commented(copy, pristine, wanted)
         open(conf, "w").write(re.sub(r"exclude:\n(- .*\n)+", lambda _: listed, base))
         shutil.rmtree(copy + "_mutated", ignore_errors=True)
-        run(f"muter-prepare-{attempt}-plan", [os.environ["MUTER"], "mutate-without-running", "--skip-coverage", "--skip-update-check"], cwd=copy, timeout=1800)
+        run(f"muter-prepare-{attempt}-plan", [os.environ["MUTER"], "mutate-without-running", "--skip-update-check"], cwd=copy, timeout=1800)
         mapping = [os.path.join(folder, name) for folder, _, names in os.walk(os.path.dirname(copy)) if "/.build" not in folder for name in names if name == "muter-mappings.json"]
         if not mapping:
             break
@@ -234,8 +236,7 @@ def prepare(copy, refused):
             break
         left_out += [] if new else more
     added = commented(copy, pristine, wanted)
-    arguments = "arguments:\n- test\n" + "".join(f"- {word}\n" for word in TESTS)
-    open(conf, "w").write(base.replace("arguments:\n- test\n", arguments) + f"mutationTestWorkers: {max(1, (os.cpu_count() or 2) // 2)}\n")
+    open(conf, "w").write(base + f"mutationTestWorkers: {max(1, (os.cpu_count() or 2) // 2)}\n")
     shutil.rmtree(copy + "_mutated", ignore_errors=True)
     shutil.rmtree(os.path.join(os.path.dirname(copy), "build"), ignore_errors=True)
     SUMMARY["muter prepared"] = {"builds": builds, "rounds": attempt + 1, "turned off": sum(len(off) for it in wanted.values() for off in it.values()), "files left out": left_out}
