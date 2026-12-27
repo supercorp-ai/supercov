@@ -195,10 +195,10 @@ pub fn run_strong_cpp(pass: &StrongPass, diagnostics: &mut dyn Write) -> Result<
     let now = format!("unix-ms-{}", now.map_or(0, |since| since.as_millis()));
     let mut lock =
         ProjectLock::acquire(&root, &pass.run_id, &now).map_err(|error| error.to_string())?;
-    let judged = prepared(pass, &root, &lock, diagnostics).and_then(|(workspace, state, again)| {
+    let judged = prepared(pass, &root, &lock, diagnostics).map(|(workspace, state, again)| {
         let work = again.work(&plan, &results);
         let started = std::time::Instant::now();
-        let runs = judge(pass, &workspace, &state, &again.programs, &work, &results)?;
+        let runs = judge(pass, &workspace, &state, &again.programs, &work, &results);
         results.line(&json!({
             "summary": true,
             "mutants": work.len(),
@@ -210,7 +210,6 @@ pub fn run_strong_cpp(pass: &StrongPass, diagnostics: &mut dyn Write) -> Result<
             "[supercov] ran {} mutant(s) of C and C++ in {runs} program run(s)",
             work.len()
         );
-        Ok(())
     });
     let released = lock.release().map_err(|error| error.to_string());
     judged.and(released).map(|()| 0)

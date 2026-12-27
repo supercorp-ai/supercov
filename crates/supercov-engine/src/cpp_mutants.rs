@@ -381,14 +381,16 @@ pub(crate) fn of_the_build(
     let mut built = BuiltMutants::default();
     let files = crate::threads::parallel_map(&project.planned, of_a_file);
     let files = files.into_iter().collect::<Result<Vec<_>, _>>()?;
-    for (path, mutants) in files.into_iter().filter(|(_, mutants)| !mutants.is_empty()) {
+    let files = files.into_iter();
+    let files = files.filter(|(_, mutants)| !mutants.is_empty());
+    files.for_each(|(path, mutants)| {
         let numbers = mutants
             .iter()
             .map(|(mutant, number)| (name(mutant), *number));
         built.numbers.insert(path.clone(), numbers.collect());
         let mutants = mutants.into_iter().map(|(mutant, _)| mutant);
         built.mutants.insert(path, mutants.collect());
-    }
+    });
     Ok(built)
 }
 
@@ -604,6 +606,51 @@ mod tests {
         assert_eq!(recorded("a.c", Some("other")).changed, ["a.c"]);
         assert_eq!(recorded("c.c", None).changed, ["c.c"]);
         assert!(list_mutants(&root, &BTreeMap::new()).changed.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A mutant is one where its place was compiled and not refused, whether
+    /// the object says so by the mutant or by the part of the file.
+    #[test]
+    fn a_build_has_the_mutants_it_compiled() {
+        let root = std::env::temp_dir().join(format!("supercov-cpp-built-{}", std::process::id()));
+        let state = State(root.clone());
+        let source = "int a(int b) {\n#ifdef X\n    b = b - 1;\n#endif\n    return b + 2;\n}\n";
+        std::fs::create_dir_all(root.join("original")).unwrap();
+        std::fs::write(state.original("a.c"), source).unwrap();
+        let built = |marks: &[u32], by_region: bool, refused: &[u32]| {
+            let macros = crate::cpp_macros::Macros::default();
+            let source = source.as_bytes();
+            let file = crate::cpp_instrumenter::instrument("a.c", source, false, &macros, true);
+            let project = PreparedCppProject {
+                files: crate::cpp_project::CppFiles::default(),
+                planned: vec![("a.c".into(), 10, file)],
+                digests: [("a.c".into(), "now".into())].into(),
+                rewritten: Vec::new(),
+            };
+            let compiled = Compiled {
+                files: [("a.c".into(), ("now".into(), marks.to_vec()))].into(),
+                by_region,
+                ..Compiled::default()
+            };
+            let refused = ("now".to_owned(), refused.iter().copied().collect());
+            let dropped = Dropped::from([("a.c".to_owned(), refused)]);
+            let built = of_the_build(&state, &project, &[compiled], &dropped).unwrap();
+            let mutants = built.mutants.values().flatten();
+            mutants.map(|mutant| mutant.start.0).collect::<Vec<_>>()
+        };
+        let macros = crate::cpp_macros::Macros::default();
+        let file =
+            crate::cpp_instrumenter::instrument("a.c", source.as_bytes(), false, &macros, true);
+        let regions = file.regions.iter().map(|region| region.number);
+        let regions = regions.collect::<Vec<_>>();
+        let sites = file.mutants.iter().map(|mutant| mutant.site);
+        let sites = sites.collect::<Vec<_>>();
+        assert_eq!(built(&regions, true, &[]), [3, 5]);
+        assert_eq!(built(&regions[..1], true, &[]), [5]);
+        assert_eq!(built(&sites, false, &[]), [3, 5]);
+        assert_eq!(built(&sites, false, &sites[..1]), [5]);
+        assert_eq!(built(&[], false, &[]), [0; 0]);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
