@@ -1,0 +1,27 @@
+name: scratch go ahead prototype
+on:
+  push:
+    branches: [scratch/goproto]
+concurrency: { group: scratch-goproto, cancel-in-progress: true }
+permissions: { contents: read }
+jobs:
+  proto:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: cobra, repo: spf13/cobra, ref: v1.8.1, file: command.go }
+          - { name: urfave, repo: urfave/cli, ref: v2.27.5, file: command.go }
+          - { name: testify, repo: stretchr/testify, ref: v1.10.0, file: assert/assertions.go }
+          - { name: zap, repo: uber-go/zap, ref: v1.27.0, file: logger.go }
+          - { name: chi, repo: go-chi/chi, ref: v5.1.0, file: mux.go }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-go@v6
+        with: { go-version: "1.24", cache: false }
+      - run: |
+          R=$RUNNER_TEMP; git clone -q --depth 1 --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }} $R/p; cd $R/p; go mod download
+          chmod +x $GITHUB_WORKSPACE/st/*.sh; python3 -I $GITHUB_WORKSPACE/st/ab.py ${{ matrix.file }} 13 $GITHUB_WORKSPACE/st go test -count=1 ./...
