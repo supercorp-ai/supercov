@@ -93,7 +93,7 @@ impl Found {
             effects: false,
             statement: id(statement),
             function: id(function),
-            statement_inside: statement.is_some() && function.is_some() && !self.deferred,
+            statement_inside: !self.deferred,
             decision: None,
             branch: None,
             chain: None,
@@ -158,10 +158,12 @@ pub(crate) fn list(
         let said = |why: String| format!("{}: its mutants: {why}", build.project);
         service.again(&build.map, &work).map_err(said)?;
         // fault-site: csharp-mutants.list
-        let bytes = fs::read(&to).map_err(|error| said(error.to_string()))?;
+        let listed = fs::read(&to);
         let _ = fs::remove_file(&to);
-        serde_json::from_slice::<BTreeMap<String, Vec<Found>>>(&bytes)
-            .map_err(|error| said(error.to_string()))
+        let listed = listed.and_then(|bytes| {
+            serde_json::from_slice::<BTreeMap<String, Vec<Found>>>(&bytes).map_err(Into::into)
+        });
+        listed.map_err(|error| said(error.to_string()))
     });
     let mut mutants = BTreeMap::<&str, (Text, BTreeMap<_, CandidateMutant>)>::new();
     for ((_, own), listed) in own.iter().zip(listed) {
@@ -209,8 +211,8 @@ fn listed_in(root: &Path, copy: &Path, recorded: &Points) -> Result<Mutants, Str
         return Ok(Mutants::new());
     }
     let is_the_same = |file: &str| {
-        let [ours, theirs] = [root, copy].map(|place| fs::read(place.join(file)).ok());
-        ours.is_some() && ours == theirs
+        let [ours, theirs] = [root, copy].map(|place| fs::read(place.join(file)));
+        ours.is_ok_and(|ours| theirs.is_ok_and(|theirs| ours == theirs))
     };
     let recorded = recorded.iter().filter(|(file, _)| is_the_same(file));
     let recorded = recorded.map(|(file, points)| (file.clone(), points.clone()));
@@ -234,9 +236,6 @@ pub(crate) fn list_mutants(root: &Path, recorded: &Points) -> ListedMutants {
     let mut left = recorded.clone();
     let mut mutants = Mutants::new();
     for copy in crate::workspace::copies(root) {
-        if left.is_empty() {
-            break;
-        }
         // One that cannot be read is no copy of the run's.
         let listed = listed_in(root, &copy, &left).unwrap_or_default();
         left.retain(|file, _| !listed.contains_key(file));

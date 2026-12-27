@@ -4,6 +4,8 @@
 //! `scripts/csharp-coverage-integration.mjs` runs the test frameworks.
 mod common;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use common::{Project, contains_all};
 
 /// The framework of the .NET SDK that is here. Without one the tests have
@@ -143,6 +145,140 @@ fn runs_of_two_dotnet_commands_add_up() {
     project.edit("src/Shop/Price.cs", "n * 2", "2 * n");
     let summary = project.supercov(&["runs", "latest"]).succeeds();
     contains_all(&summary, &["[STALE: instrumented source changed]"]);
+}
+
+/// A run asked for its mutants carries them, and any other's are listed when
+/// they are asked for, from the copy it left: the same ones. Those of a file
+/// that changed since are not, and neither are any once the copy is of
+/// something else. A file two projects compile is listed once.
+#[test]
+fn a_csharp_run_s_mutants_are_listed_with_it_or_after_it() {
+    let Some(framework) = framework() else {
+        return;
+    };
+    let project = project(
+        "csharp-mutants",
+        &framework,
+        &[
+            (
+                "src/Shop/Basket.cs",
+                "using System;\nusing System.Collections.Generic;\nusing System.Linq;\n\nnamespace Shop;\n\npublic static class Basket\n{\n    static readonly int Free = 10 + 40;\n\n    public static string Name(string of) => \"basket of \" + of;\n\n    public static List<int> Dear(int[] prices)\n    {\n        Func<int, bool> dear = price => price > Free;\n        var query = from price in prices where price > 1 select price;\n        return query.Where(dear).ToList();\n    }\n}\n",
+            ),
+            (
+                "src/Shop/Unused.cs",
+                "namespace Shop;\n\npublic interface INothing { }\n",
+            ),
+            (
+                "src/Shop/Quiet.cs",
+                "namespace Shop;\n\npublic static class Quiet\n{\n    // Stryker disable once Arithmetic: it is rounded\n    public static int One(int n) => n + 1;\n    public static int Two(int n) => n + 2;\n    public static int Three(int n)\n    {\n        // Stryker disable all\n        n = n + 3;\n        // stryker restore arithmetic\n        return n - 4;\n    }\n}\n",
+            ),
+            (
+                "tests/Checks/Program.cs",
+                "return Shop.Price.Double(2) == 4 && Shop.Basket.Dear([1, 60]).Count == 1 && Shop.Basket.Name(\"a\").Length > 0 && Shop.Quiet.One(1) + Shop.Quiet.Two(1) + Shop.Quiet.Three(1) > 0 ? 0 : 1;\n",
+            ),
+        ],
+    );
+    let linked = "<ItemGroup><Compile Include=\"../../src/Shop/Price.cs\" />";
+    project.edit("tests/Checks/Checks.csproj", "<ItemGroup>", linked);
+    let [price, basket, quiet] =
+        ["Price", "Basket", "Quiet"].map(|name| format!("src/Shop/{name}.cs"));
+    let [price, basket, quiet] = [&price[..], &basket, &quiet];
+    // The mutants of the latest run: each one's identity, and what it says.
+    let listed_with = |env: &[(&str, &str)]| {
+        let command = ["runs", "latest", "mutants", "--json", "--limit", "0"];
+        let answer = project.supercov_with(&command, env).json();
+        let mutants = answer["data"]["mutants"].as_array().unwrap().iter();
+        let known = mutants.map(|mutant| {
+            let id = mutant["id"].as_str().unwrap().to_owned();
+            (id, mutant["status"].as_str().unwrap().to_owned())
+        });
+        known.collect::<BTreeMap<_, _>>()
+    };
+    let listed = || listed_with(&[]);
+    let measure = || {
+        project.supercov(&CHECKS).succeeds();
+    };
+    let without = |mutants: &BTreeMap<String, String>, files: &[&str]| {
+        let own = mutants.iter();
+        let own = own.filter(|(id, _)| !files.iter().any(|file| id.starts_with(file)));
+        own.map(|(id, status)| (id.clone(), status.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+
+    let asked = [("SUPERCOV_MUTANTS", "1")];
+    project.supercov_with(&CHECKS, &asked).succeeds();
+    let with_it = listed();
+    for id in [
+        "src/Shop/Price.cs:7:16-7:21:EqualityOperator:>=",
+        "src/Shop/Price.cs:7:24-7:29:ArithmeticOperator:/",
+        // Outside of every function, in a function within a statement of
+        // another, and in a query.
+        "src/Shop/Basket.cs:9:32-9:39:ArithmeticOperator:-",
+        "src/Shop/Basket.cs:15:41-15:53:EqualityOperator:<",
+        "src/Shop/Basket.cs:16:48-16:57:EqualityOperator:>=",
+    ] {
+        assert!(with_it.contains_key(id), "{id}: {with_it:#?}");
+    }
+    let files = with_it.keys().map(|id| id.split(':').next().unwrap());
+    assert_eq!(
+        files.collect::<BTreeSet<_>>(),
+        [basket, price, quiet].into()
+    );
+    // Comments that Stryker.NET reads leave the others out.
+    let left = without(&with_it, &[basket, price]).into_keys();
+    let left = left.collect::<Vec<_>>();
+    let known = [
+        "13:16-13:21:ArithmeticOperator:+",
+        "7:37-7:42:ArithmeticOperator:-",
+    ];
+    assert_eq!(left, known.map(|id| format!("{quiet}:{id}")));
+
+    measure();
+    assert_eq!(listed(), with_it);
+    // Asked again, they are there.
+    assert_eq!(listed(), with_it);
+    measure();
+    project.edit(basket, "10 + 40", "10 + 50");
+    assert_eq!(listed(), without(&with_it, &[basket]));
+    measure();
+    project.edit(price, "n * 2", "2 * n");
+    project.edit(basket, "10 + 50", "10 + 40");
+    assert_eq!(listed(), without(&with_it, &[basket, price]));
+    project.edit(price, "2 * n", "n * 2");
+
+    // Where it cannot be asked again, the run has no mutants to tell of.
+    for fault in [
+        "fs.create_dir_all#csharp-tools.own-directory",
+        "local-listener",
+        "fs.read#csharp-map.read-builds.map",
+        "fs.read#csharp-mutants.list",
+        "fs.read#csharp-mutants.list.source",
+    ] {
+        measure();
+        let none = listed_with(&[("SUPERCOV_TEST_FAULT", fault)]);
+        assert_eq!(none, BTreeMap::new(), "{fault}");
+    }
+    let copy = ".supercov/workspaces/workspace";
+    let copy = project
+        .root
+        .join(copy)
+        .join(project.root.file_name().unwrap());
+    measure();
+    std::fs::write(copy.join(".supercov/csharp/stamp"), "another").unwrap();
+    assert_eq!(listed(), BTreeMap::new());
+
+    // A run asked for them says why it has none.
+    let faults = [
+        "fs.read#csharp-mutants.list",
+        "fs.read#csharp-mutants.list.source",
+    ];
+    for fault in faults {
+        let environment = [asked[0], ("SUPERCOV_TEST_FAULT", fault)];
+        let ran = project.supercov_with(&CHECKS, &environment);
+        let said = ran.stderr();
+        assert_eq!(ran.code(), 1, "{fault}: {said}");
+        assert!(fired_at(&said, &fault["fs.read#".len()..]), "{said}");
+    }
 }
 
 /// The command's exit code is the run's, and what ran in one that failed is

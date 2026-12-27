@@ -776,9 +776,8 @@ impl Service {
     pub(crate) fn again(&self, map: &Path, work: &[String]) -> Result<(), String> {
         let asked = Asked::of(map).ok_or("what its build asked of the compiler is not kept")?;
         let request = [work, &asked.request].concat();
-        let compiler = self
-            .shared
-            .common(&self.shared.roslyn(&asked.targets, &asked.host)?)?;
+        let roslyn = self.shared.roslyn(&asked.targets, &asked.host);
+        let compiler = roslyn.and_then(|roslyn| self.shared.common(&roslyn))?;
         match compiler.compile(&request) {
             Some((0, _)) => Ok(()),
             Some((_, why)) => Err(why),
@@ -1166,12 +1165,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_compiler_that_ends_is_started_again() {
-        const ANSWERS: &str = r"printf '\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000\003\000\000\000\002\000\000\000ok'; cat > /dev/null";
+        // Its library is there, and so are the answers to its first requests.
+        let says = |code: u8| {
+            let number = |of: u8| format!(r"\{of:03o}\000\000\000");
+            let ready = number(0).repeat(3);
+            let answers = (1..=4).map(|of| [number(of), number(code), number(2)].concat() + "ok");
+            let answers = answers.collect::<String>();
+            format!("printf '{ready}{answers}'; cat > /dev/null")
+        };
         let root = directory();
         let run = root.join("run");
         let service = Service::start(&root, &root.join("copy"), &run).unwrap();
         let shared = &service.shared;
-        let answers = sdk(&root.join("answers"), "exit 0", ANSWERS);
+        let answers = sdk(&root.join("answers"), "exit 0", &says(3));
         let targets = |of: &str| root.join(of).join("sdk/10.0.100/Roslyn");
         let targets = |of: &str| targets(of).to_string_lossy().into_owned();
         let asked = ["directory".to_owned(), "Shop.csproj".to_owned()];
@@ -1207,6 +1213,45 @@ mod tests {
         );
         let (code, why) = shared.library(&targets("refuses"), "");
         assert!(code == 1 && why.ends_with("error CS1: no"), "{why}");
+        // What a build asked is asked again, and says why where it has no
+        // answer. What was asked with a file that is gone is not kept.
+        sdk(&root.join("zero"), "exit 0", &says(0));
+        assert_eq!(shared.compile(&targets("zero"), "", &asked).0, 0);
+        let map = root.join("supercov.json");
+        let work = ["mutants".to_owned()];
+        let whole = |last: &str| {
+            let place = root.display().to_string();
+            let named = [
+                &place,
+                "Shop.csproj",
+                "net10.0",
+                "",
+                "",
+                "supercov.json",
+                last,
+            ];
+            named.map(str::to_owned)
+        };
+        shared.compile(&targets("zero"), "", &whole("@gone.rsp"));
+        let why = service.again(&map, &work).unwrap_err();
+        assert_eq!(why, "what its build asked of the compiler is not kept");
+        shared.compile(&targets("zero"), "", &whole("Price.cs"));
+        assert_eq!(service.again(&map, &work), Ok(()));
+        let asks = |of: &str| {
+            let (targets, host) = (targets(of), String::new());
+            let request = asked.to_vec();
+            let asked = Asked {
+                targets,
+                host,
+                request,
+            };
+            let asked = serde_json::to_string(&asked).unwrap();
+            file(&Asked::beside(&map), &asked);
+            service.again(&map, &work).unwrap_err()
+        };
+        assert_eq!(asks("answers"), "ok");
+        assert_eq!(asks("ends"), "no memory");
+        assert!(asks("refuses").ends_with("error CS1: no"));
         // One that starts as the run ends goes with it.
         shared.over.store(true, Ordering::SeqCst);
         let late = shared.start(&answers).unwrap();

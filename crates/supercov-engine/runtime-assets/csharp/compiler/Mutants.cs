@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -45,7 +46,9 @@ sealed class Finder(SemanticModel model)
     public static List<Mutant> Find(SyntaxTree tree, SemanticModel model)
     {
         var finder = new Finder(model);
-        foreach (var n in tree.GetRoot().DescendantNodesAndSelf(n => !finder.Skips(n))) if (!finder.Skips(n)) finder.Visit(n);
+        // Nearly no file has such a comment, and to look for one before every node takes long.
+        finder.says = tree.ToString().Contains("stryker", StringComparison.OrdinalIgnoreCase);
+        finder.Walk(tree.GetRoot(), new Off());
         var starts = finder.found.Where(m => m.Node is not BlockSyntax).Select(m => m.Node.SpanStart).Order().ToArray();
         bool Holds(TextSpan block)
         {
@@ -57,6 +60,66 @@ sealed class Finder(SemanticModel model)
         var blocks = finder.found.Where(m => m.Node is BlockSyntax).Select(m => m.Node.Span).ToArray();
         return finder.found.Where(m => m.Node is not BlockSyntax || !Holds(m.Node.Span) && !blocks.Any(b => b != m.Node.Span && m.Node.Span.Contains(b))).ToList();
     }
+
+    // ---- `// Stryker disable once String: reason`
+
+    /// <summary>The mutators that are off, in one block or member.</summary>
+    sealed class Off { public string[] Names = []; }
+
+    bool says;
+    Off off = new();
+
+    void Walk(SyntaxNode n, Off around)
+    {
+        if (Skips(n)) return;
+        // What a comment says goes for the rest of the block or member it is in.
+        if (n is BlockSyntax or MemberDeclarationSyntax and not GlobalStatementSyntax or AccessorDeclarationSyntax or AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax or ConstructorInitializerSyntax)
+            around = new Off { Names = around.Names };
+        if (says) foreach (var comment in n.GetFirstToken(true).GetPreviousToken(true).TrailingTrivia.Concat(n.GetLeadingTrivia())) around = Told(comment.ToString(), around);
+        off = around;
+        Visit(n);
+        foreach (var child in n.ChildNodes()) Walk(child, around);
+    }
+
+    static readonly Regex Comment = new(@"^\s*(//\s*Stryker(.*))|(/\*\s*Stryker(.*[^\*][^\\])\*/\s*)$", RegexOptions.IgnoreCase);
+    static readonly Regex Command = new(@"^\s*(disable|restore)\s*(once|)\s*([^:]*)\s*:?(.*)$", RegexOptions.IgnoreCase);
+    static readonly string[] Every = ["statement", "arithmetic", "block", "equality", "boolean", "logical", "assignment", "unary", "update", "checked", "linq", "string", "bitwise", "initializer", "regex", "nullcoalescing", "math", "stringmethod", "conditional", "collectionexpression"];
+
+    /// <summary>What is off after a comment: with `once` for one node, and else from there on.</summary>
+    static Off Told(string comment, Off around)
+    {
+        var found = Comment.Match(comment);
+        if (!found.Success) return around;
+        var command = Command.Match((found.Groups[1].Success ? found.Groups[2] : found.Groups[4]).Value);
+        if (!command.Success) return around;
+        var named = command.Groups[3].Value.Trim().ToLowerInvariant();
+        // A name Stryker.NET does not know is the first of its own.
+        var names = named == "all" ? Every : named.Split(',').Select(n => Every.Contains(n.Trim()) ? n.Trim() : Every[0]).ToArray();
+        var told = command.Groups[2].Length > 0 ? new Off { Names = around.Names } : around;
+        told.Names = command.Groups[1].Value.ToLowerInvariant() == "disable" ? names : told.Names.Except(names).ToArray();
+        return told;
+    }
+
+    /// <summary>What Stryker.NET's comments call a mutator.</summary>
+    static string Called(string mutator, string replacement) => mutator switch
+    {
+        "CallExpression" or "JumpStatement" => "statement",
+        "ArithmeticOperator" => "arithmetic",
+        "BlockStatement" => "block",
+        "EqualityOperator" => "equality",
+        "BooleanLiteral" => "boolean",
+        "ConditionalExpression" => replacement == "negated" ? "boolean" : "conditional",
+        "LogicalOperator" => "logical",
+        "AssignmentOperator" => "assignment",
+        "UnaryOperator" => "unary",
+        "UpdateOperator" => "update",
+        "CheckedExpression" => "checked",
+        "MethodExpression" => "linq",
+        "StringLiteral" => "string",
+        "BitwiseOperator" => "bitwise",
+        "CoalesceOperator" => "nullcoalescing",
+        _ => "initializer",
+    };
 
     static readonly Dictionary<SyntaxKind, (string Name, string[] To)> Binary = new()
     {
@@ -109,6 +172,7 @@ sealed class Finder(SemanticModel model)
 
     void Add(SyntaxNode n, string text, string mutator, string replacement)
     {
+        if (off.Names.Length > 0 && off.Names.Contains(Called(mutator, replacement))) return;
         for (var i = found.Count - 1; i >= 0 && found[i].Node == n; i--) if (found[i].Text == text) return;
         found.Add(new Mutant { Node = n, Text = text, Mutator = mutator, Replacement = replacement, Static = IsStatic(n) });
     }
@@ -143,9 +207,9 @@ sealed class Finder(SemanticModel model)
                 Add(c, $"(true ? {Line(c.WhenTrue)} : {Line(c.WhenFalse)})", "ConditionalExpression", "true");
                 Add(c, $"(false ? {Line(c.WhenTrue)} : {Line(c.WhenFalse)})", "ConditionalExpression", "false");
                 break;
-            case IsPatternExpressionSyntax p:
-                Add(p, Line(p.Expression) + " is " + (p.Pattern is UnaryPatternSyntax not ? Line(not.Pattern) : "not " + (p.Pattern is BinaryPatternSyntax ? "(" + Line(p.Pattern) + ")" : Line(p.Pattern))), "EqualityOperator", p.Pattern is UnaryPatternSyntax ? "is" : "is not");
-                break;
+            case IsPatternExpressionSyntax { Pattern: UnaryPatternSyntax not } p: Add(p, $"{Line(p.Expression)} is {Line(not.Pattern)}", "EqualityOperator", "is"); break;
+            // `is A or B` stays as it is; what is in it does not.
+            case IsPatternExpressionSyntax { Pattern: not BinaryPatternSyntax } p: Add(p, $"{Line(p.Expression)} is not {Line(p.Pattern)}", "EqualityOperator", "is not"); break;
             case BinaryPatternSyntax p: Add(p, Line(p.Left) + (p.IsKind(SyntaxKind.AndPattern) ? " or " : " and ") + Line(p.Right), "LogicalOperator", p.IsKind(SyntaxKind.AndPattern) ? "or" : "and"); break;
             case RelationalPatternSyntax p:
                 foreach (var to in p.OperatorToken.Kind() switch { SyntaxKind.LessThanEqualsToken or SyntaxKind.GreaterThanEqualsToken => new[] { ">", "<" }, SyntaxKind.LessThanToken => [">", "<="], _ => ["<", ">="] })
@@ -158,12 +222,11 @@ sealed class Finder(SemanticModel model)
             case StatementSyntax s: OnStatement(s); break;
             case InitializerExpressionSyntax { Expressions.Count: > 0 } i when i.IsKind(SyntaxKind.ArrayInitializerExpression) && i.Parent is not (ArrayCreationExpressionSyntax or ImplicitArrayCreationExpressionSyntax or StackAllocArrayCreationExpressionSyntax or ImplicitStackAllocArrayCreationExpressionSyntax or InitializerExpressionSyntax):
                 Add(i, "{ }", "ArrayDeclaration", "{ }"); break;
-            case BaseObjectCreationExpressionSyntax { Initializer.Expressions.Count: > 0 } o:
+            // Those that name no type, `new() { … }` and `new[] { … }`, stay as they are.
+            case ObjectCreationExpressionSyntax { Initializer.Expressions.Count: > 0 } o:
                 Add(o, Without(o, o.Initializer!), o.Initializer!.IsKind(SyntaxKind.CollectionInitializerExpression) ? "ArrayDeclaration" : "ObjectLiteral", "{ }"); break;
             case ArrayCreationExpressionSyntax { Initializer.Expressions.Count: > 0 } o: Add(o, Without(o, o.Initializer!), "ArrayDeclaration", "{ }"); break;
             case StackAllocArrayCreationExpressionSyntax { Initializer.Expressions.Count: > 0 } o: Add(o, Without(o, o.Initializer!), "ArrayDeclaration", "{ }"); break;
-            case ImplicitArrayCreationExpressionSyntax { Initializer.Expressions.Count: > 0 } o when model.GetTypeInfo(o).Type is IArrayTypeSymbol { ElementType: { IsAnonymousType: false } element }:
-                Add(o, $"new {element.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}[] {{ }}", "ArrayDeclaration", "{ }"); break;
         }
         if (n is ExpressionSyntax e) OnCondition(e);
     }
