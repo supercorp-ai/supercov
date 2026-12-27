@@ -1464,6 +1464,7 @@ mod tests {
             run(9, driver("", ""), "./e"),
             run(9, driver("--test-name", ""), "./e"),
         ];
+        assert!(of_automake(&[], &root).is_empty());
         assert!(of_automake(&[Process::default()], &root).is_empty());
         let tests = of_automake(&processes, &root);
         let said = tests
