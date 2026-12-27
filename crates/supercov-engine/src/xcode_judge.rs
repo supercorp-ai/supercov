@@ -293,7 +293,7 @@ impl Trial<'_> {
         let tests = (0..self.tests.len()).collect::<Vec<_>>();
         let starts = self.hosted_starts(&tests, false);
         for start in &starts {
-            match self.one_hosted(start, mutant) {
+            match self.twice_late(start, mutant) {
                 Ended::Passed => {}
                 _ if !self.passes(start) => return None,
                 Ended::Short => return None,
