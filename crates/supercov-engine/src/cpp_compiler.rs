@@ -1369,6 +1369,33 @@ mod tests {
     }
 
     #[test]
+    fn marks_among_directives_are_taken_out_of_an_object() {
+        // An object for x64 of one section, as `cl` writes it.
+        let object = |name: &[u8; 8], data: &[u8]| {
+            let mut bytes = vec![0x64, 0x86, 1, 0];
+            bytes.resize(20, 0);
+            bytes.extend(name);
+            bytes.extend([0; 8]);
+            bytes.extend((data.len() as u32).to_le_bytes());
+            bytes.extend(60_u32.to_le_bytes());
+            bytes.resize(60, 0);
+            bytes.extend(data);
+            bytes
+        };
+        let theirs = r#"/DEFAULTLIB:"LIBCMT" "#;
+        let ours = r#"/FAILIFMISMATCH:"scv7=1" /FAILIFMISMATCH:"scv3=1" /FAILIFMISMATCH:"scv7=1" "#;
+        let mut bytes = object(b".drectve", format!("{theirs}{ours}").as_bytes());
+        let length = bytes.len();
+        assert_eq!(marks(&mut bytes, true), [3, 7]);
+        assert_eq!(bytes.len(), length);
+        let left = String::from_utf8(bytes[60..].to_vec()).unwrap();
+        assert_eq!(left.trim_end(), theirs.trim_end());
+        assert!(marks(&mut bytes, true).is_empty());
+        // One with nothing for the linker.
+        assert!(marks(&mut object(b".text\0\0\0", b"x"), true).is_empty());
+    }
+
+    #[test]
     fn nothing_that_is_no_object_has_marks() {
         assert!(marks(&mut [], false).is_empty());
         assert!(marks(&mut b"no object".to_owned(), true).is_empty());

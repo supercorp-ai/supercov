@@ -1023,6 +1023,25 @@ mod tests {
         );
     }
 
+    /// Windows tells a program its command line whole, in UTF-16.
+    #[test]
+    fn a_program_of_windows_has_a_whole_command_line() {
+        let wide = |text: &str| {
+            let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+            String::from_utf8(units.collect()).unwrap()
+        };
+        let mut log = record(0, 0, 10, "1 ", &[]);
+        log.extend(record(10, 0, 10, &wide("/w/build"), &[]));
+        log.extend(record(11, 0, 10, &wide(r#""all.exe" "a b" c"#), &[]));
+        let read = process(7, &log, &[0, 1]);
+        assert_eq!(read.directory, Path::new("/w/build"));
+        assert_eq!(read.arguments, ["all.exe", "a b", "c"]);
+        assert_eq!(
+            credited(vec![read], Vec::new(), 0),
+            ["./all a b c passed: 1"]
+        );
+    }
+
     #[test]
     fn a_program_is_the_test_ctest_ran_it_as() {
         let text = concat!(
