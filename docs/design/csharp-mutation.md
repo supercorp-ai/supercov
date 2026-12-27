@@ -132,10 +132,12 @@ whole process and refuse a second copy, as a web application's logger can. The
 project's mutants that need a copy of their own get a process of their own.
 This is what makes web applications slower here than other projects.
 
-**Time.** A test has 3 s and five times what it took without a mutant, and a
-loop a hundred times the turns of the longest test, and a million. A test that
-runs out of time is tried without the mutant before that counts. A process
-that hangs is ended, one with more than 1.5 GB is not used again, and none has
+**Time.** A test has 3 s and five times what it took without a mutant, or 8 s
+and twice that where it is less. A loop has a hundred times the turns of the
+longest test, and a million. A test that runs out of time is tried without the
+mutant before that counts. In a process that tried other mutants a test has
+only 2 s and twice its time: one that does not end there says nothing yet, and
+is tried in a new process. A process that hangs is ended, one with more than 1.5 GB is not used again, and none has
 more than 2 GB of managed memory.
 
 | Status | When |

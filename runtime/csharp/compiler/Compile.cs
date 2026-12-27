@@ -111,7 +111,8 @@ sealed partial class Compile(string home, string copy, List<string> request)
 
     (CSharpCompilation?, string) Read()
     {
-        var paths = asked.SourceFiles.Select(f => f.Path).Distinct().ToList();
+        // One from another project's directory has `..` in it, which the compiler takes out wherever a path is read.
+        var paths = asked.SourceFiles.Select(f => Path.GetFullPath(f.Path)).Distinct().ToList();
         var trees = new SyntaxTree[paths.Count];
         var missing = new ConcurrentBag<string>();
         Parallel.For(0, paths.Count, i =>

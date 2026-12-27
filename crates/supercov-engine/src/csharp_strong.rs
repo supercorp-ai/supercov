@@ -681,6 +681,12 @@ const RECORDING: Duration = Duration::from_secs(3600);
 /// How long the worker takes for what runs no test.
 const READY: Duration = Duration::from_secs(120);
 
+/// The seconds that a test has which took `usual` without a mutant, as the
+/// worker gives them.
+fn limit(usual: f64) -> f64 {
+    3.0 + (5.0 * usual).min(5.0 + 2.0 * usual)
+}
+
 fn whole(method: &Case) -> String {
     format!("{}.{}", method.r#type, method.method)
 }
@@ -847,7 +853,7 @@ impl<'t> Project<'t> {
         if held(&self.usual)[case] <= given[case] {
             let work = json!({
                 "do": "run", "mutant": 0, "cases": [case], "cuts": [], "turns": i64::MAX,
-                "known": [], "fresh": true, "single": true,
+                "known": [], "fresh": true, "single": true, "brief": false,
             });
             let started = Instant::now();
             let ran = self.ready(pass, true).map(|mut running| {
@@ -857,7 +863,7 @@ impl<'t> Project<'t> {
             });
             let took = ran.unwrap_or_else(|_| started.elapsed()).as_secs_f64();
             let mut usual = held(&self.usual);
-            if 3.0 + 5.0 * took > 1.5 * (3.0 + 5.0 * given[case]) {
+            if limit(took) > 1.5 * limit(given[case]) {
                 usual[case] = usual[case].max(took);
             }
         }
@@ -934,7 +940,7 @@ impl Project<'_> {
             let is_alone = self.alone.load(Ordering::Relaxed);
             let work = json!({
                 "do": "run", "mutant": number, "cases": order, "cuts": cuts,
-                "turns": turns.saturating_add(1_000_000), "known": known, "fresh": fresh, "single": is_alone,
+                "turns": turns.saturating_add(1_000_000), "known": known, "fresh": fresh, "single": is_alone, "brief": running.is_used,
             });
             let said = running.worker.ask(&work, limit, &|| pass.stopped());
             let answer = match said {
