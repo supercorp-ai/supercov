@@ -2542,6 +2542,48 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
             vec!["spec/a.spec.js"],
             Err("No test command found here"),
         ),
+        // Dart: Melos's script where a repository has many packages, and the
+        // Flutter that FVM says.
+        (
+            "a Dart package",
+            vec!["pubspec.yaml=name: a", "test/a_test.dart"],
+            Ok(("dart test", "from pubspec.yaml and test/")),
+        ),
+        (
+            "a Flutter app",
+            vec![
+                "pubspec.yaml=dependencies:\n  flutter:\n    sdk: flutter",
+                "test/a_test.dart",
+            ],
+            Ok(("flutter test", "which depends on flutter")),
+        ),
+        (
+            "a Flutter app with FVM",
+            vec![
+                "pubspec.yaml=dev_dependencies:\n  flutter_test:\n    sdk: flutter",
+                ".fvmrc",
+                "test/a_test.dart",
+            ],
+            Ok(("fvm flutter test", "and .fvmrc")),
+        ),
+        (
+            "Melos",
+            vec!["melos.yaml=scripts:\n  # All.\n  test: melos exec -- dart test"],
+            Ok(("melos run test", "from the test script in melos.yaml")),
+        ),
+        (
+            "Melos in pubspec.yaml",
+            vec![
+                "pubspec.yaml=melos:\n  scripts:\n    test:\n      run: dart test",
+                "test/a",
+            ],
+            Ok(("melos run test", "from the test script in pubspec.yaml")),
+        ),
+        (
+            "a Dart package without tests",
+            vec!["pubspec.yaml=name: a"],
+            Err("No test command found here"),
+        ),
         // PHP: the project's own script, then the program its framework or
         // Composer installs.
         (
@@ -6354,7 +6396,7 @@ fn printed_commands_name_the_way_supercov_was_started() {
     let run = project.measure(&[]);
     let root = project.root.to_string_lossy().into_owned();
     // The PyPI, Ruby and Rust packages run the binary itself; npm sets the
-    // package root; the Go launcher says so.
+    // package root; the Go and Composer launchers say so.
     for (env, command) in [
         (vec![], "supercov"),
         (
@@ -6364,6 +6406,10 @@ fn printed_commands_name_the_way_supercov_was_started() {
         (
             vec![("SUPERCOV_LAUNCHER", "go")],
             "go run github.com/supercorp-ai/supercov/cmd/supercov@latest",
+        ),
+        (
+            vec![("SUPERCOV_LAUNCHER", "composer")],
+            "vendor/bin/supercov",
         ),
     ] {
         let summary = project.supercov_with(&["runs", "latest"], &env).succeeds();
@@ -10400,6 +10446,307 @@ fn vitest_loads_each_configuration_by_the_loader_the_command_names() {
         );
         let summary = project.supercov(&["runs", "latest", "--json"]).json();
         assert_eq!(summary["data"]["tests"], 2, "{summary}");
+    }
+}
+
+/// What a test's fixtures and the hooks around it do is that test's, in
+/// whichever order Vitest runs the hooks, and what tears a file down is the
+/// file's. A test whose `test` has fixtures runs as it does without Supercov:
+/// Vitest reads which fixtures a hook asks for from the hook's own text. And
+/// what only a fixture, a hook or a teardown looks at detects its mutants.
+#[cfg(unix)]
+#[test]
+fn what_fixtures_and_hooks_run_is_their_tests_or_their_files() {
+    // Each function is called at one place alone.
+    let stages = [
+        ("body", ["first"].as_slice()),
+        ("fixtureUp", &["first", "second"]),
+        ("fixtureDown", &["first", "second"]),
+        ("before", &["first", "second"]),
+        ("after", &["first", "second"]),
+        ("returned", &["first", "second"]),
+        ("aroundDown", &["first", "second"]),
+        ("finished", &["second"]),
+        ("allDown", &["after the tests"]),
+        ("allReturned", &["after the tests"]),
+        ("fileFixtureDown", &["after the tests"]),
+        ("aroundAllDown", &["after the tests"]),
+    ];
+    let source: String = stages
+        .iter()
+        .map(|(name, _)| format!("export const {name} = (a, b) => a + b;\n"))
+        .collect();
+    let test = r#"import { afterAll, afterEach, aroundAll, aroundEach, beforeAll, beforeEach, onTestFinished, test as base } from "vitest";
+import * as stages from "../src/stages.js";
+const reach = (name) => {
+  if (stages[name](1, 2) !== 3) throw new Error(name);
+};
+const test = base.extend({
+  one: async ({}, use) => {
+    reach("fixtureUp");
+    await use(1);
+    reach("fixtureDown");
+  },
+  whole: [async ({}, use) => {
+    await use(1);
+    reach("fileFixtureDown");
+  }, { scope: "file" }],
+});
+beforeAll(() => () => reach("allReturned"));
+beforeEach(() => {
+  reach("before");
+  return () => reach("returned");
+});
+afterEach(() => reach("after"));
+afterAll(() => reach("allDown"));
+aroundEach(async (run) => {
+  await run();
+  reach("aroundDown");
+});
+aroundAll(async (run) => {
+  await run();
+  reach("aroundAllDown");
+});
+test("first", ({ one }) => reach("body"));
+test("second", ({ one, whole }) => {
+  onTestFinished(() => reach("finished"));
+});
+"#;
+    for order in ["stack", "list", "parallel"] {
+        let project = linked_project(
+            &format!("vitest-fixtures-{order}"),
+            &[
+                (
+                    "package.json",
+                    r#"{ "name": "fixtures", "type": "module" }"#,
+                ),
+                (
+                    "vitest.config.js",
+                    &format!(
+                        "export default {{ test: {{ sequence: {{ hooks: '{order}' }} }} }};\n"
+                    ),
+                ),
+                ("src/stages.js", &source),
+                ("test/stages.test.js", test),
+            ],
+        );
+        project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
+        for (line, (name, tests)) in stages.iter().enumerate() {
+            let place = format!("src/stages.js:{}", line + 1);
+            let said = project
+                .supercov(&["runs", "latest", "line", &place, "--json"])
+                .json();
+            let mut found: Vec<_> = said["data"]["tests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|test| test["name"].as_str().unwrap().to_owned())
+                .collect();
+            found.sort();
+            // The module itself, which declares each, was loaded by the file.
+            found.retain(|test| !test.ends_with("module setup"));
+            assert!(
+                found.len() == tests.len()
+                    && found
+                        .iter()
+                        .zip(*tests)
+                        .all(|(test, of)| test.ends_with(of)),
+                "{order} {name}: {said}"
+            );
+        }
+        project
+            .supercov(&["mutants", "--", "npx", "vitest", "run"])
+            .succeeds();
+        let statuses = strong_statuses(&project);
+        assert!(
+            statuses.len() >= stages.len() && statuses.values().all(|status| status == "killed"),
+            "{order}: {statuses:?}"
+        );
+    }
+}
+
+/// `--reporter` takes the place of every reporter a configuration names. Each
+/// project's tests are measured all the same, what is to fail or left out is
+/// said as Vitest judges it, and mutants are decided.
+#[cfg(unix)]
+#[test]
+fn vitest_is_measured_whichever_reporter_its_command_names() {
+    let test = |name: &str, sum: i32| {
+        format!(
+            "import {{ expect, test }} from 'vitest';\nimport {{ {name} }} from '../../src/sums.js';\ntest('{name} passes', () => expect({name}(4, 2)).toBe({sum}));\ntest.fails('{name} is to fail', () => expect({name}(4, 2)).toBe(0));\ntest.skip('{name} is left out', () => {{}});\n"
+        )
+    };
+    let project = linked_project(
+        "vitest-named-reporter",
+        &[
+            ("package.json", r#"{ "name": "named", "type": "module" }"#),
+            (
+                "vitest.config.js",
+                "const of = (name) => ({ extends: true, test: { name, include: [`test/${name}/*.test.js`] } });\nexport default { test: { projects: [of('plus'), of('minus')] } };\n",
+            ),
+            (
+                "src/sums.js",
+                "export const plus = (a, b) => a + b;\nexport const minus = (a, b) => a - b;\n",
+            ),
+            ("test/plus/plus.test.js", &test("plus", 6)),
+            ("test/minus/minus.test.js", &test("minus", 2)),
+        ],
+    );
+    for (options, projects) in [
+        ([].as_slice(), ["plus", "minus"].as_slice()),
+        (&["--reporter=dot"], &["plus", "minus"]),
+        (&["--reporter", "verbose", "--project=plus"], &["plus"]),
+        (
+            &[
+                "--reporter=default",
+                "--reporter=json",
+                "--outputFile=said.json",
+            ],
+            &["plus", "minus"],
+        ),
+    ] {
+        let command = [&["npx", "vitest", "run"], options].concat();
+        passes_plainly(&project, &command);
+        project
+            .supercov(&[&["--"], &command[..]].concat())
+            .succeeds();
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        assert_eq!(
+            summary["data"]["tests"],
+            projects.len() * 3,
+            "{command:?}: {summary}"
+        );
+        for name in projects {
+            for (test, says) in [
+                ("passes", "passed"),
+                ("is to fail", "passed"),
+                ("is left out", "skipped"),
+            ] {
+                let said = project
+                    .supercov(&["runs", "latest", "test", &format!("{name} {test}")])
+                    .stdout();
+                assert!(said.contains(says), "{command:?}: {said}");
+            }
+        }
+    }
+    project
+        .supercov(&["mutants", "--", "npx", "vitest", "run", "--reporter=dot"])
+        .succeeds();
+    let statuses = strong_statuses(&project);
+    assert!(
+        !statuses.is_empty() && statuses.values().all(|status| status == "killed"),
+        "{statuses:?}"
+    );
+}
+
+/// A module can be a file's text: Vite's `?raw`, or what a plugin makes of a
+/// query of its own, to send to a page. The text is the author's, and the
+/// file is measured where it is imported as the module it is.
+#[cfg(unix)]
+#[test]
+fn a_module_that_is_a_files_text_has_what_its_author_wrote() {
+    let project = linked_project(
+        "vitest-text-modules",
+        &[
+            ("package.json", r#"{ "name": "texts", "type": "module" }"#),
+            (
+                "vitest.config.js",
+                "const script = { name: 'script', enforce: 'pre', transform(code, id) {\n  if (id.endsWith('?script')) return `export default ${JSON.stringify(code.replace('export default ', '').trim())}`;\n} };\nexport default { plugins: [script] };\n",
+            ),
+            (
+                "src/restore.js",
+                "export default function restore(key) {\n  if (key) {\n    return key.length;\n  }\n  return 0;\n}\n",
+            ),
+            (
+                "test/restore.test.js",
+                "import { readFileSync } from 'node:fs';\nimport { expect, test } from 'vitest';\nimport restore from '../src/restore.js';\nimport raw from '../src/restore.js?raw';\nimport script from '../src/restore.js?script';\ntest('runs', () => expect(restore('ab')).toBe(2));\ntest('is the file', () => expect(raw).toBe(readFileSync('src/restore.js', 'utf8')));\ntest('runs elsewhere', () => {\n  expect(new Function(`return (${script})('abc')`)()).toBe(3);\n  expect(script).not.toContain('__supercov');\n});\n",
+            ),
+        ],
+    );
+    passes_plainly(&project, &["npx", "vitest", "run"]);
+    project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
+    for (line, covered) in [(3, true), (5, false)] {
+        let place = format!("src/restore.js:{line}");
+        let said = project
+            .supercov(&["runs", "latest", "line", &place, "--json"])
+            .json();
+        assert_eq!(said["data"]["covered"], covered, "{said}");
+    }
+}
+
+/// Jest's `--reporters` and Playwright's `--reporter` do the same: how each
+/// test ended is still recorded, and a mutant its tests detect is killed.
+#[cfg(unix)]
+#[test]
+fn jest_and_playwright_are_measured_whichever_reporter_their_command_names() {
+    let jest = linked_project(
+        "jest-named-reporter",
+        &[
+            ("package.json", r#"{ "name": "named" }"#),
+            (
+                "src/plus.js",
+                "module.exports.plus = (a, b) => {\n  return a + b;\n};\n",
+            ),
+            (
+                "test/plus.test.js",
+                "const { plus } = require('../src/plus.js');\ntest('adds', () => expect(plus(4, 2)).toBe(6));\ntest.failing('is to fail', () => expect(plus(4, 2)).toBe(1));\ntest.skip('is left out', () => {});\n",
+            ),
+        ],
+    );
+    let playwright = linked_project(
+        "playwright-named-reporter",
+        &[
+            ("package.json", r#"{ "name": "named", "type": "module" }"#),
+            (
+                "playwright.config.js",
+                "export default { testDir: 'test' };\n",
+            ),
+            (
+                "src/plus.js",
+                "export const plus = (a, b) => {\n  return a + b;\n};\n",
+            ),
+            (
+                "test/plus.spec.js",
+                "import { expect, test } from '@playwright/test';\nimport { plus } from '../src/plus.js';\ntest('adds', () => expect(plus(4, 2)).toBe(6));\ntest('is to fail', () => { test.fail(); expect(plus(4, 2)).toBe(1); });\ntest.skip('is left out', () => {});\n",
+            ),
+        ],
+    );
+    for (project, commands) in [
+        (
+            &jest,
+            [
+                ["npx", "jest", "--reporters=default"].as_slice(),
+                &["npx", "jest", "--reporters", "summary"],
+            ],
+        ),
+        (
+            &playwright,
+            [
+                &["npx", "playwright", "test", "--reporter=dot"],
+                &["npx", "playwright", "test", "--reporter", "line,dot"],
+            ],
+        ),
+    ] {
+        for command in commands {
+            passes_plainly(project, command);
+            project.supercov(&[&["--"], command].concat()).succeeds();
+            for (test, says) in [
+                ("adds", "passed"),
+                ("is to fail", "passed"),
+                ("is left out", "skipped"),
+            ] {
+                let said = project.supercov(&["runs", "latest", "test", test]).stdout();
+                assert!(said.contains(says), "{command:?}: {said}");
+            }
+        }
+        project
+            .supercov(&[&["mutants", "--"], commands[0]].concat())
+            .succeeds();
+        let statuses = strong_statuses(project);
+        assert!(
+            !statuses.is_empty() && statuses.values().all(|status| status == "killed"),
+            "{commands:?}: {statuses:?}"
+        );
     }
 }
 
@@ -20963,24 +21310,6 @@ fn an_index_that_cannot_be_read_mid_command_is_named() {
         unopened.contains("Failed to open newer coverage index"),
         "{unopened}"
     );
-
-    // Nor whose published run cannot be found again to read.
-    for (fault, place) in [
-        ("coverage-index@2", "coverage-index"),
-        (
-            "fs.symlink_metadata#run-store.load-run",
-            "run-store.load-run",
-        ),
-    ] {
-        let project = Project::cart("index-failed-run");
-        project.edit("test/cart.test.js", "20);", "21);");
-        let failed =
-            project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
-        let stderr = failed.stderr();
-        assert_eq!(failed.code(), 1, "{fault}: {stderr}");
-        assert!(fired_at(&stderr, place), "{fault}: {stderr}");
-        assert!(!stderr.contains("test(s) failed"), "{fault}: {stderr}");
-    }
 }
 
 /// A script standing in for rustdoc while Supercov stands in for it during
@@ -22742,7 +23071,7 @@ fn a_python_run_whose_own_step_fails_says_so() {
             "fs.file_type@1",
             "fs.read@4",
             "fs.read_dir@5",
-            "fs.symlink_metadata@15",
+            "fs.symlink_metadata#python-evidence.read-evidence-directory-with.entry-metadata",
             "fs.open@5",
             "fs.read@10",
             "fs.read@6 => source-capture.capture.read",
@@ -27757,6 +28086,308 @@ fn a_python_test_whose_process_ends_during_it_is_failed_and_credited() {
     contains_all(&summary, &["Passed      1", "Failed      1"]);
 }
 
+/// A library can hand out promises that are frozen, as zod's `readonly()` does.
+/// Node adds properties to the promises it tells a hook of, and where a test
+/// waited for one of those the process ended.
+#[cfg(unix)]
+#[test]
+fn a_promise_that_nothing_can_be_added_to_is_waited_for() {
+    let body = "{ const paid = fee(3); expect(Object.isFrozen(paid)).toBe(true); expect(await paid).toBe(0); expect(await fee(1)).toBe(5); }";
+    let project = linked_project(
+        "frozen-promise",
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            (
+                "src/fee.js",
+                "export const fee = (count) => Object.freeze(Promise.resolve(count).then((given) => given > 2 ? 0 : 5));\n",
+            ),
+            (
+                "test/fee.test.mjs",
+                &format!(
+                    "import {{ expect, test }} from 'vitest';\nimport {{ fee }} from '../src/fee.js';\n\ntest('pays', async () => {body});\n"
+                ),
+            ),
+            (
+                "test/fee.spec.mjs",
+                &format!(
+                    "import {{ expect }} from 'vitest';\nimport {{ fee }} from '../src/fee.js';\n\nit('pays', async () => {body});\n"
+                ),
+            ),
+        ],
+    );
+    for command in [
+        &["npx", "vitest", "run", "test/fee.test.mjs"][..],
+        &["npx", "mocha", "test/fee.spec.mjs"],
+    ] {
+        passes_plainly(&project, command);
+        project.supercov(&[&["--"], command].concat()).succeeds();
+        let decision = project
+            .supercov(&["runs", "latest", "decision", "src/fee.js:1"])
+            .succeeds();
+        contains_all(
+            &decision,
+            &["C1 covered", "T -> T  tests=1", "F -> F  tests=1"],
+        );
+    }
+}
+
+/// A function's text is code for somewhere else: a worker or a page made of
+/// it, another process. A measured function tells it without the probes, which
+/// are not there: every form gives what it gives as it is, whichever compiler
+/// printed it.
+#[cfg(unix)]
+#[test]
+fn a_measured_functions_text_runs_where_it_is_sent() {
+    let functions = include_str!("function_texts/functions.js");
+    let project = linked_project(
+        "function-texts",
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            ("src/functions.js", functions),
+            ("src/typed.ts", functions),
+            ("test/check.mjs", include_str!("function_texts/check.mjs")),
+            (
+                "test/node.test.mjs",
+                r#"
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+import * as esbuild from 'esbuild';
+import { rolldown } from 'rolldown';
+import * as functions from '../src/functions.js';
+import { check } from './check.mjs';
+
+const as_it_was = async (functions, again) => {
+  const { compared, wrong } = await check(functions, again);
+  assert.deepEqual(wrong, []);
+  assert.ok(compared > 20_000, `${compared} calls`);
+};
+test('here', () => as_it_was(functions));
+test('in another realm', () => as_it_was(functions, (text) => vm.runInNewContext(`(${text})`)));
+
+const printed = async (name, code) => {
+  mkdirSync('out', { recursive: true });
+  writeFileSync(`out/${name}.mjs`, code);
+  const { Box, Deep, methods, counts, later, ...lowered } = await import(`../out/${name}.mjs`);
+  // esbuild gives an old target's classes and generators helpers of its own.
+  await as_it_was(name.startsWith('old') ? lowered : { ...lowered, Box, Deep, methods, counts, later });
+};
+for (const [name, options] of Object.entries({
+  'esbuild': {}, 'esbuild-short': { minifySyntax: true, minifyWhitespace: true }, 'old-esbuild': { target: 'es2017' },
+})) test(name, async () => {
+  const { outputFiles: [{ text }] } = await esbuild.build({ entryPoints: ['src/functions.js'], format: 'esm', logLevel: 'silent', write: false, ...options });
+  await printed(name, text);
+});
+test('rolldown', async () => {
+  const { output: [{ code }] } = await (await rolldown({ input: 'src/functions.js', logLevel: 'silent' })).generate({ format: 'esm' });
+  await printed('rolldown', code);
+});
+"#,
+            ),
+            (
+                "test/typed.test.ts",
+                "import { expect, test } from 'vitest';\nimport * as functions from '../src/typed';\nimport { check } from './check.mjs';\n\ntest('typed', async () => { expect((await check(functions)).wrong).toEqual([]); });\n",
+            ),
+        ],
+    );
+    for command in [
+        &["node", "--test", "test/node.test.mjs"][..],
+        &["npx", "vitest", "run", "test/typed.test.ts"],
+    ] {
+        passes_plainly(&project, command);
+        project.supercov(&[&["--"], command].concat()).succeeds();
+    }
+}
+
+/// The same in the realm Jest makes for a test file, and in a mutation pass,
+/// which measures nothing: the text is the author's code whichever mutant is
+/// on, so each that changes what the function gives is told from it.
+#[cfg(unix)]
+#[test]
+fn a_functions_text_is_the_authors_in_jest_and_while_a_mutant_is_on() {
+    let elsewhere = "const { half } = require('../src/half.cjs');\nconst elsewhere = (f, ...given) => JSON.parse(require('node:child_process').execFileSync(process.execPath, ['--eval', `${f}\\nconsole.log(JSON.stringify(${f.name}(...${JSON.stringify(given)})))`], { encoding: 'utf8' }));\nconst given = [[4], [1], [0, 3], [9, 3]];\n";
+    let project = linked_project(
+        "function-text-elsewhere",
+        &[
+            ("package.json", r#"{"type":"commonjs"}"#),
+            (
+                "src/half.cjs",
+                "exports.half = function half(count, by = 2) { return count > 1 ? count / by : count || by; };\n",
+            ),
+            (
+                "jest.config.cjs",
+                "module.exports = { testMatch: ['**/*.spec.cjs'], transform: {} };\n",
+            ),
+            (
+                "test/half.spec.cjs",
+                &format!(
+                    "{elsewhere}\ntest('half', () => {{ for (const some of given) expect(elsewhere(half, ...some)).toBe(half(...some)); }});\n"
+                ),
+            ),
+            (
+                "test/half.test.cjs",
+                &format!(
+                    "{elsewhere}const assert = require('node:assert/strict');\nconst test = require('node:test');\n\ntest('half', () => {{ for (const some of given) assert.equal(elsewhere(half, ...some), half(...some)); }});\n"
+                ),
+            ),
+        ],
+    );
+    passes_plainly(&project, &["npx", "jest"]);
+    project.supercov(&["--", "npx", "jest"]).succeeds();
+    project
+        .supercov(&["mutants", "--", "node", "--test", "test/half.test.cjs"])
+        .succeeds();
+    let statuses = strong_statuses(&project);
+    assert_eq!(statuses.len(), 9, "{statuses:#?}");
+    assert!(
+        statuses.values().all(|status| status == "killed"),
+        "{statuses:#?}"
+    );
+}
+
+/// Half of a surrogate pair is no character, and a test's title can hold it
+/// all the same: one that says how a serializer treats such a text does. The
+/// run is recorded, with what a terminal shows of the title, and a mutation
+/// pass finds the test by it.
+#[test]
+fn a_title_that_is_no_whole_text_loses_no_run() {
+    let project = Project::empty("half-a-character");
+    project.write(".gitignore", ".supercov\n__pycache__\n");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/fee.js",
+        "export const fee = (count) => count > 2 ? 0 : 5;\n",
+    );
+    project.write(
+        "test/fee.test.js",
+        "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { fee } from '../src/fee.js';\n\ntest('half \\ud83d of a pair', () => { assert.equal(fee(2), 5); assert.equal(fee(3), 0); });\n",
+    );
+    project.write("shop/__init__.py", "");
+    project.write(
+        "shop/fee.py",
+        "def fee(count):\n    return 0 if count > 2 else 5\n",
+    );
+    project.write("tests/__init__.py", "");
+    project.write(
+        "tests/test_fee.py",
+        "import unittest\n\nfrom shop.fee import fee\n\n\nclass Fee(unittest.TestCase):\n    pass\n\n\ndef test(self):\n    self.assertEqual((fee(2), fee(3)), (5, 0))\n\n\nsetattr(Fee, \"test_half_\\ud83d_of_a_pair\", test)\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    for (command, title) in [
+        (&["node", "--test"][..], "half \u{fffd} of a pair"),
+        (
+            &[
+                "python3", "-m", "unittest", "discover", "-s", "tests", "-t", ".",
+            ],
+            "test_half_\u{fffd}_of_a_pair",
+        ),
+    ] {
+        passes_plainly(&project, command);
+        project.supercov(&[&["--"], command].concat()).succeeds();
+        let ran = project
+            .supercov(&["runs", "latest", "test", title])
+            .succeeds();
+        contains_all(&ran, &[title, "outcome passed", "/fee."]);
+        let judged = project
+            .supercov(&[&["mutants", "--"], command].concat())
+            .succeeds();
+        contains_all(&judged, &["mutation score 100.0%", "survived      0"]);
+    }
+}
+
+/// A JavaScript test can take a built-in away while the code it tests runs, or
+/// put one that throws in its place: zod's delete `Date`, `Set` and `Map` in
+/// turn, one of XState's has `Date.now` throw. Every global and every method of
+/// a built-in is taken here, for a call and for one that goes on after an
+/// `await`: the code does as it does without Supercov, and is measured. And one
+/// that lists what `process` holds finds nothing of Supercov's.
+#[test]
+fn a_javascript_test_s_stand_ins_are_not_what_supercov_calls() {
+    let project = Project::empty("no-builtins");
+    project.write(".gitignore", ".supercov\n");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/price.js",
+        r#"export function price(each, count, member) {
+  let sum = 0;
+  for (let i = 0; i < count; i += 1) sum += each;
+  return member && count > 2 ? sum - 1 : sum;
+}
+export async function later(each, count) {
+  await null;
+  return count > 1 ? price(each, count, count > 2) : each;
+}
+"#,
+    );
+    project.write(
+        "test/price.test.js",
+        r#"import assert from 'node:assert/strict';
+import test from 'node:test';
+import { later, price } from '../src/price.js';
+
+const { defineProperty, getOwnPropertyDescriptor: described } = Object;
+const { deleteProperty, ownKeys } = Reflect;
+// What Supercov calls the methods it keeps by, and what Node's own hooks do.
+const left = new Set(['Function.prototype.call', 'Array.prototype.pop']);
+const taken = [];
+for (const name of ownKeys(globalThis))
+  if (name !== 'globalThis' && described(globalThis, name).configurable)
+    taken.push([String(name), globalThis, name]);
+for (const holder of ['Array', 'BigInt', 'Buffer', 'Date', 'Error', 'Function', 'JSON', 'Map', 'Math', 'Number', 'Object', 'process', 'Promise', 'Reflect', 'RegExp', 'Set', 'String', 'Symbol', 'Uint32Array', 'Uint8Array', 'URL', 'WeakMap', 'WeakSet'])
+  for (const [owner, label] of [[globalThis[holder], holder], [globalThis[holder].prototype, `${holder}.prototype`]])
+    for (const key of owner ? ownKeys(owner) : []) {
+      const name = `${label}.${String(key)}`;
+      const { configurable, value } = described(owner, key);
+      if (configurable && typeof value === 'function' && key !== 'constructor' && key !== 'then' && !left.has(name))
+        taken.push([name, owner, key]);
+    }
+function take([, owner, key]) {
+  const kept = described(owner, key);
+  if (owner === globalThis)
+    deleteProperty(owner, key);
+  else
+    defineProperty(owner, key, { ...kept, value() { throw new Error('taken away'); } });
+  return () => defineProperty(owner, key, kept);
+}
+
+test('nothing taken', async () => {
+  assert.equal(price(2, 2, true), 4);
+  assert.equal(await later(3, 1), 3);
+  const listed = ownKeys(process).filter((name) => described(process, name).enumerable);
+  assert.deepEqual(listed.map(String).filter((name) => /supercov/i.test(name)), []);
+});
+for (const one of taken) {
+  test(`a call without <${one[0]}>`, () => {
+    const give = take(one);
+    let answer;
+    try { answer = price(3, 3, true); } finally { give(); }
+    assert.equal(answer, 8);
+  });
+  test(`a longer call without <${one[0]}>`, async () => {
+    const give = take(one);
+    let answer;
+    try { answer = await later(3, 3); } finally { give(); }
+    assert.equal(answer, 8);
+  });
+}
+"#,
+    );
+    passes_plainly(&project, &["node", "--test"]);
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    for name in ["Date", "Promise", "Date.now", "Math.trunc"] {
+        for (call, line) in [("a call", 4), ("a longer call", 8)] {
+            let test = format!("{call} without <{name}>");
+            let ran = project
+                .supercov(&["runs", "latest", "test", &test])
+                .succeeds();
+            let line = format!("line: src/price.js:{line}");
+            contains_all(&ran, &["outcome passed", &line]);
+        }
+    }
+}
+
 /// A test puts a stand-in for what its code calls, or takes it away, and
 /// that is still so as Supercov records what the test ran: the test gives it
 /// back in a cleanup. Each such test passes as it does without Supercov, is
@@ -29112,26 +29743,33 @@ fn a_line_read_from_the_working_tree_is_stale_only_by_the_runs_record() {
     );
 }
 
-/// A failing command whose run cannot be read back keeps its exit code,
-/// with no failed tests named.
+/// A failing command's failed tests are named from what they reported, before
+/// anything is analysed: the first question is what builds the run's index,
+/// as after a run that passed.
 #[test]
-fn a_failing_run_that_cannot_be_read_back_names_no_failed_tests() {
+fn a_failing_run_names_its_failed_tests_without_its_index() {
     let project = Project::cart("failed-unread");
     project.write(
         "test/wrong.test.js",
-        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('wrong', () => assert.equal(1, 2));\n",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('wrong', () => assert.equal(1, 2));\ntest('to do', { todo: true }, () => assert.equal(1, 2));\n",
     );
     let ran = project.supercov_with(
         &["--", "node", "--test"],
         &[("SUPERCOV_TEST_FAULT", "coverage-index=50")],
     );
-    assert_eq!(ran.code(), 1, "{}", ran.stderr());
-    assert!(
-        fired_at(&ran.stderr(), "coverage-index"),
-        "{}",
-        ran.stderr()
-    );
-    assert!(!ran.stderr().contains("test(s) failed"), "{}", ran.stderr());
+    let stderr = ran.stderr();
+    assert_eq!(ran.code(), 1, "{stderr}");
+    assert!(!fired_at(&stderr, "coverage-index"), "{stderr}");
+    assert!(stderr.contains("1 test(s) failed: wrong\n"), "{stderr}");
+    let runs = project.root.join(".supercov/runs");
+    let mut runs = std::fs::read_dir(runs).unwrap();
+    let index = runs.next().unwrap().unwrap().path();
+    let index = index.join("query-index.v1.bin");
+    assert!(!index.exists(), "built before anything was asked");
+    let failed = project.supercov(&["runs", "latest", "test", "wrong"]);
+    let failed = failed.succeeds();
+    assert!(failed.contains("failed"), "{failed}");
+    assert!(index.exists());
 }
 
 /// Several lines asked at once: a line that holds only the anchors of its
@@ -38206,10 +38844,9 @@ fn mutants_test_names_each_mistake_in_its_options_before_it_reads_a_run() {
             &project.supercov(help).succeeds(),
             &[
                 "Usage: supercov mutants [options] [-- <test command>]",
-                // Every language with mutants is named, with its tool, and
-                // the ones in preview say so.
+                // Every language with mutants is named, with its tool.
                 "StrykerJS",
-                "in preview",
+                "Mull for C and C++",
                 "mutmut",
                 "cargo-mutants",
                 "Gremlins",
@@ -38233,18 +38870,15 @@ fn mutants_test_names_each_mistake_in_its_options_before_it_reads_a_run() {
     contains_all(
         &weak_help,
         &[
-            "in preview",
             "cargo-mutants",
             "PIT for\nJava and Kotlin",
             "Gremlins",
-            "mutant for Ruby",
+            "mutant\nfor Ruby",
         ],
     );
     let overview = project.supercov(&["--help"]).succeeds();
     assert!(
-        overview.contains(
-            "Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python; Go and Ruby in preview)"
-        ),
+        overview.contains("Test the tests with mutants (every language but C#):"),
         "{overview}"
     );
 

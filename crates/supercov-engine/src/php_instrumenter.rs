@@ -126,6 +126,9 @@ pub struct PhpFileObligations {
     pub ranges: Vec<PhpRange>,
     /// How many numbers `ranges` take.
     pub taken_by_ranges: u64,
+    /// What each point is of: what a mutant's place is compared with.
+    #[serde(skip)]
+    pub point_spans: Vec<(String, PointKind, usize, usize)>,
     edits: Vec<Edit>,
     /// How many times each function's body writes, by the function's place.
     writes: Vec<usize>,
@@ -327,6 +330,7 @@ struct Collector<'s> {
     /// (`--metric lines`), when only statements and functions are probed.
     branches_measured: bool,
     points: Vec<PointMeta>,
+    point_spans: Vec<(String, PointKind, usize, usize)>,
     branches: Vec<BranchMeta>,
     decisions: Vec<DecisionMeta>,
     limitations: Vec<serde_json::Value>,
@@ -371,7 +375,7 @@ pub(crate) fn range(node: &impl HasSpan) -> (usize, usize) {
 
 /// Whether a statement does something as the code runs, so a test can reach
 /// it or not.
-fn executable(statement: &Statement) -> bool {
+pub(crate) fn executable(statement: &Statement) -> bool {
     !matches!(
         statement,
         Statement::OpeningTag(_)
@@ -399,7 +403,9 @@ fn first_of<'b, 'arena>(statements: &'b [Statement<'arena>]) -> Option<&'b State
         .find(|statement| !matches!(statement, Statement::Noop(_)))
 }
 
-fn unparenthesized<'b, 'arena>(mut expression: &'b Expression<'arena>) -> &'b Expression<'arena> {
+pub(crate) fn unparenthesized<'b, 'arena>(
+    mut expression: &'b Expression<'arena>,
+) -> &'b Expression<'arena> {
     while let Expression::Parenthesized(inner) = expression {
         expression = inner.expression;
     }
@@ -554,7 +560,7 @@ fn is_constant(expression: &Expression) -> bool {
 }
 
 /// Whether a call is of PHP's function `name`, however it is written.
-fn calls(function: &Expression, name: &[u8]) -> bool {
+pub(crate) fn calls(function: &Expression, name: &[u8]) -> bool {
     let Expression::Identifier(identifier) = function else {
         return false;
     };
@@ -577,6 +583,7 @@ impl<'s> Collector<'s> {
             lines,
             branches_measured,
             points: Vec::new(),
+            point_spans: Vec::new(),
             branches: Vec::new(),
             decisions: Vec::new(),
             limitations: Vec::new(),
@@ -670,6 +677,9 @@ impl<'s> Collector<'s> {
             }),
         };
         self.proves(number, target(id.clone()), at.0);
+        let place = |at| self.reading.place(at);
+        self.point_spans
+            .push((id.clone(), kind.clone(), place(at.0), place(at.1)));
         self.points.push(PointMeta {
             id,
             kind,
@@ -2407,6 +2417,7 @@ fn obligations_of(
         taken: collector.taken,
         ranges: collector.ranges,
         taken_by_ranges: collector.taken_by_ranges,
+        point_spans: collector.point_spans,
         edits,
         writes,
         header,
@@ -2414,6 +2425,19 @@ fn obligations_of(
 }
 
 impl PhpFileObligations {
+    /// `code`, the file with other changes in what runs, with the statement
+    /// that loads the runtime.
+    pub(crate) fn loading(&self, code: &[u8], runtime: &str) -> Vec<u8> {
+        let mut written = Vec::with_capacity(code.len() + runtime.len());
+        let at = self.header.map_or(0, |header| {
+            written.extend_from_slice(&code[..header.at]);
+            header.write(runtime, &mut written);
+            header.at
+        });
+        written.extend_from_slice(&code[at..]);
+        written
+    }
+
     /// The file with its probes: `runtime` is the statement that loads what
     /// they write to, `numbers` how many numbers files before this one take,
     /// and `sums` where the numbers of its ranges start.

@@ -3,7 +3,7 @@ name: Coverage against each language's own tool
 # Plain tests, the language's own coverage tool, and Supercov, taking turns on
 # one runner per public project (scripts/speed/languages.mjs with
 # SPEED_NATIVE=1): cargo-llvm-cov, coverage.py (pytest-cov, branch), go test
-# -coverprofile, SimpleCov (branch), JaCoCo, and for JavaScript each runner's
+# -coverprofile, SimpleCov (branch), JaCoCo, PCOV and Xdebug (lines), and for JavaScript each runner's
 # own (V8's in Vitest and Node, Istanbul's in Jest and nyc). Supercov is built
 # from the ref the run is dispatched on.
 
@@ -136,6 +136,17 @@ jobs:
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.3"
+      - if: startsWith(matrix.project, 'php-')
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+          tools: composer
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      # On the runner already, and enabled only by the command that measures.
+      - if: startsWith(matrix.project, 'php-')
+        run: cd "$(php -r 'echo ini_get("extension_dir");')" && ls pcov.so xdebug.so
       - if: startsWith(matrix.project, 'jvm-')
         uses: actions/setup-java@v5
         with:

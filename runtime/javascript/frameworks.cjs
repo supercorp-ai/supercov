@@ -227,10 +227,14 @@ const jestResolver = `
 // Vite, as well, and what it finds in a directory its options do not allow it
 // refuses to serve: it allows the repository, which is the copy's where it runs.
 const served = new WeakSet();
+// A module that is a file's text: Vite's `./x?raw`, or what a plugin makes of a
+// query of its own. The text of a measured file is its author's.
+const TEXT = /^\s*export default\s*(?:"[^"\\]*(?:\\[^][^"\\]*)*"|'[^'\\]*(?:\\[^][^'\\]*)*'|`[^`\\]*(?:\\[^][^`\\]*)*`)\s*;?\s*$/;
 /** Has `server`, Vite's, find what the copy has there, and serve what lies around it. */
 function serveFromCopy(server) {
     const { inCopy } = require("./moduleHooks.cjs");
     const { inTheCheckout } = require("./runnerEvidence.cjs");
+    const { authoredFile, readAsWritten } = require("./sourceText.cjs");
     const slashed = (path) => (sep === "/" ? path : path.replaceAll(sep, "/"));
     const { allow } = server.config.server.fs;
     for (const directory of [...allow]) {
@@ -245,7 +249,18 @@ function serveFromCopy(server) {
         : [server.pluginContainer];
     for (const container of containers.filter((container) => !served.has(container))) {
         served.add(container);
-        const { resolveId } = container;
+        const { resolveId, transform } = container;
+        container.transform = async function (code, id, ...rest) {
+            const made = await transform.call(this, code, id, ...rest);
+            const file = TEXT.test(made?.code ?? "") ? /^[^?]*/.exec(id)[0] : undefined;
+            const written = file && authoredFile(file);
+            if (written === file)
+                return made;
+            return readAsWritten(file, async () => {
+                const loaded = await this.load(id, ...rest);
+                return transform.call(this, loaded?.code ?? loaded ?? files.readFileSync(written, "utf8"), id, ...rest);
+            });
+        };
         container.resolveId = async function (...args) {
             const found = await resolveId.apply(this, args);
             const [, file, query] = /^([^?]*)(.*)$/s.exec(found?.id ?? "");

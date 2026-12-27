@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { attemptEvents, journalEvents } from './fixtures/attempt-events.mjs';
+import { tell } from './fixtures/clock.mjs';
 
 const reporter = new URL('../../runtime/javascript/vitestReporter.mjs', import.meta.url).href;
 const atomic = new URL('../../runtime/javascript/atomic.cjs', import.meta.url).href;
@@ -175,9 +176,8 @@ test('a test with thousands of assertions says the same in its result and its jo
     const scope = runnerExecutionScope(identity);
     runtime.beginBufferedServerEvidence(scope);
     let time;
-    const original = Date.now;
     try {
-      Date.now = () => time;
+      tell(() => time);
       const visit = (phaseId, value) => runtime.withCoverageCarrier({ version: 1, scope, phaseId }, () => {
         for (let j = 0; j < 80; j++) runtime.coverageHit('p' + j);
         const frame = runtime.mcdcBegin('choice', 2);
@@ -193,7 +193,7 @@ test('a test with thousands of assertions says the same in its result and its jo
       time = 92;
       visit('phase0', false);
       visit('phase1', true);
-    } finally { Date.now = original; }
+    } finally { tell(); }
     return { identity, scope, log: runtime.flushBufferedServerEvidence(scope, inline) };
   };
   const { identity, scope, log } = observe('in its result', true);
@@ -231,7 +231,7 @@ test('an assertion that resumes adds what it had not seen, and keeps when it saw
   const widths = [2, 31];
   const file = runtime.registerProbeV2({ key: 'resume', points: 0, decisionWidths: widths });
   const visit = (phaseId, time, value) => {
-    Date.now = () => time;
+    tell(() => time);
     runtime.withCoverageCarrier({ version: 1, scope, phaseId }, () => {
       // A decision by its place in a module, and one by its own id, as one
       // too wide for a place to encode is.
@@ -243,7 +243,6 @@ test('an assertion that resumes adds what it had not seen, and keeps when it saw
       }
     });
   };
-  const original = Date.now;
   try {
     visit('first', 10, true);
     visit('second', 11, true);
@@ -252,7 +251,7 @@ test('an assertion that resumes adds what it had not seen, and keeps when it saw
     visit('first', 14, false);
     visit('third', 15, true);
     visit('first', 16, true);
-  } finally { Date.now = original; }
+  } finally { tell(); }
   const events = attemptEvents(runtime.flushBufferedServerEvidence(scope, true), scope);
   assert.deepEqual(events, [['first', 10, true], ['second', 11, true], ['first', 12, false], ['third', 15, true]]
     .flatMap(([phaseId, timestampMs, outcome]) => widths.flatMap((width, i) => ['~dresume.' + i, 'wide' + width].map((id) => ({
@@ -267,10 +266,9 @@ test('an assertion that resumes adds what it had not seen, and keeps when it saw
 async function recorded(t, name, work) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-numbered-'));
   const env = process.env;
-  const now = Date.now;
   process.env = { ...env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' };
   t.after(() => {
-    Date.now = now;
+    tell();
     process.env = env;
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -282,9 +280,9 @@ async function recorded(t, name, work) {
     const scopes = identities.map((identity) => runnerExecutionScope(identity));
     for (const scope of scopes) runtime.beginBufferedServerEvidence(scope);
     let time = 100;
-    Date.now = () => time++;
+    tell(() => time++);
     work(runtime, (test, phaseId, run) => runtime.withCoverageCarrier({ version: 1, scope: scopes[test], phaseId }, run), inline ? 'result' : 'journal');
-    Date.now = now;
+    tell();
     return scopes.map((scope, test) => {
       const flushed = runtime.flushBufferedServerEvidence(scope, inline);
       let events;
@@ -448,10 +446,9 @@ test('a probe recorded again once the epochs start over is still once in its tes
 test('what a test records in a row is what each record alone would be', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-lanes-'));
   const env = process.env;
-  const now = Date.now;
   process.env = { ...env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' };
   t.after(() => {
-    Date.now = now;
+    tell();
     process.env = env;
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -471,7 +468,7 @@ test('what a test records in a row is what each record alone would be', async t 
     }));
     let time = 1000;
     // The clock moves on by itself, and often stands still.
-    Date.now = () => time;
+    tell(() => time);
     const step = (scope, depth) => {
       for (let steps = 1 + random(20); steps > 0; steps--) {
         if (random(4) === 0) time += 1;
@@ -499,7 +496,7 @@ test('what a test records in a row is what each record alone would be', async t 
         for (const scope of scopes) runtime.withCoverageCarrier({ version: 1, scope }, () => step(scope, 0));
     } finally {
       if (shut) Object.defineProperty(open, 'lane', { configurable: true, enumerable: true, writable: true, value: Number.NaN });
-      Date.now = now;
+      tell();
     }
     return scopes.map((scope) => {
       const phases = runtime.takeNodeAssertionPhases(scope);
@@ -618,10 +615,9 @@ test('large buffered journals preserve order and report a failed write', async t
 test('repeated probes stay with the attempt that is active when they run', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-alternating-attempts-'));
   const env = process.env;
-  const now = Date.now;
   process.env = { ...env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' };
   t.after(() => {
-    Date.now = now;
+    tell();
     process.env = env;
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -632,7 +628,7 @@ test('repeated probes stay with the attempt that is active when they run', async
   runtime.beginBufferedServerEvidence(a);
   runtime.beginBufferedServerEvidence(b);
   const reach = (scope, phaseId, time) => {
-    Date.now = () => time;
+    tell(() => time);
     runtime.withCoverageCarrier({ version: 1, scope, phaseId }, () => {
       file.hit(0);
       file.end(0, 2, 1);

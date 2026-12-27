@@ -1,7 +1,7 @@
 // Runs of one project started at the same moment each have a copy of the
 // project to themselves, and all of them are recorded.
 //
-//   node scripts/side-by-side.mjs python ruby go rust php csharp node jvm
+//   node scripts/side-by-side.mjs python ruby go rust php csharp dart cpp node jvm
 //
 // Each language gets one small project with a test that takes a moment, and
 // three measured runs of it are started together, twice: once with nothing
@@ -124,6 +124,14 @@ const PROJECTS = {
       'src/lib.rs': 'pub fn half(price: i32) -> i32 {\n    if price < 0 {\n        return 0;\n    }\n    price / 2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn halves() {\n        std::thread::sleep(std::time::Duration::from_millis(500));\n        assert_eq!(super::half(10), 5);\n    }\n}\n',
     },
   },
+  dart: {
+    command: ['dart', 'test'],
+    files: {
+      'pubspec.yaml': 'name: shop\npublish_to: none\n\nenvironment:\n  sdk: ^3.0.0\n\ndev_dependencies:\n  test: ^1.24.0\n',
+      'lib/price.dart': 'double half(int price) {\n  if (price < 0) {\n    return 0;\n  }\n  return price / 2;\n}\n',
+      'test/price_test.dart': "import 'package:shop/price.dart';\nimport 'package:test/test.dart';\n\nvoid main() {\n  test('half', () async {\n    await Future<void>.delayed(const Duration(milliseconds: 500));\n    expect(half(10), 5);\n  });\n}\n",
+    },
+  },
   php: {
     command: [process.env.SUPERCOV_PHP ?? 'php', 'vendor/bin/phpunit', '--bootstrap', 'vendor/autoload.php', 'tests'],
     install: (root) => composerInstall(root, { 'phpunit/phpunit': '*' }),
@@ -143,6 +151,14 @@ const PROJECTS = {
         'tests/Shop.Tests/Shop.Tests.csproj': `<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>${framework}</TargetFramework></PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />\n    <PackageReference Include="xunit" Version="2.9.3" />\n    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />\n    <ProjectReference Include="../../src/Shop/Shop.csproj" />\n  </ItemGroup>\n</Project>\n`,
         'tests/Shop.Tests/PriceTests.cs': 'using Xunit;\n\npublic class PriceTests\n{\n    [Fact]\n    public void Halves()\n    {\n        System.Threading.Thread.Sleep(500);\n        Assert.Equal(5, Shop.Price.Half(10));\n    }\n}\n',
       };
+    },
+  },
+  cpp: {
+    command: ['make', 'test'],
+    files: {
+      'Makefile': 'price_test: tests/price_test.c src/price.c\n\t$(CC) -o $@ $^\n\ntest: price_test\n\t./price_test\n\n.PHONY: test\n',
+      'src/price.c': 'int half(int price)\n{\n    if (price < 0) {\n        return 0;\n    }\n    return price / 2;\n}\n',
+      'tests/price_test.c': '#include <unistd.h>\n\nint half(int price);\n\nint main(void)\n{\n    usleep(500000);\n    return half(10) == 5 ? 0 : 1;\n}\n',
     },
   },
   jvm: {

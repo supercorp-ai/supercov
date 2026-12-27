@@ -8,7 +8,8 @@
 // a project of tests for each way a test framework tells Supercov of its tests
 // (xUnit 2, 3 and 4, NUnit, and MSTest before and after what it changed). What
 // its tests reach of each file, and each thing they leave out, is written
-// down in EXPECTED. Then: a second run compiles nothing, what is taken for
+// down in EXPECTED, and what came of its mutants in
+// `tests/fixtures/csharp-coverage-verdicts.json`. Then: a second run compiles nothing, what is taken for
 // built is built first, what the command writes, tests that fail, which
 // tests a change affects, code that does not compile, and a run that cannot
 // be published.
@@ -257,6 +258,25 @@ try {
   assert.match(kinds, /^integration\s+1 test\(s\)/mu);
   const runners = run(binary, ['runs', 'latest', 'runners'], project).stdout;
   for (const [runner, count] of Object.entries(TESTS)) assert.match(runners, new RegExp(`^${runner}\\s+${count} test\\(s\\)`, 'mu'));
+
+  // Every mutant tried under every framework at once: what came of each that
+  // no test finds, and of how many a test does.
+  const pass = run(binary, ['runs', 'latest', 'mutants', 'test'], project, { SAMPLE_ALONE: 'true' });
+  assert.equal(pass.status, 0, `${pass.stdout}${pass.stderr}`);
+  const mutants = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], project).trim().split('\n').map((line) => JSON.parse(line));
+  const verdicts = {};
+  for (const { id, status, strong } of mutants) (verdicts[strong?.status ?? status] ??= []).push(id);
+  const known = JSON.parse(readFileSync(resolve(repository, 'tests/fixtures/csharp-coverage-verdicts.json'), 'utf8'));
+  const listed = new Set(mutants.map(({ id }) => id));
+  const here = (ids = []) => ids.filter((id) => listed.has(id)).sort();
+  const { killed, timeout, ...others } = Object.fromEntries(Object.entries(verdicts).map(([status, ids]) => [status, ids.sort()]));
+  const { timeout: endless, ...expected } = Object.fromEntries(Object.entries(known).map(([status, ids]) => [status, here(ids)]));
+  assert.deepEqual(others, expected, JSON.stringify(others, null, 2));
+  // One of these can fail a test first, depending on how fast the machine is.
+  assert.deepEqual(timeout.filter((id) => !endless.includes(id)), []);
+  assert.ok(killed.length > 200, `${killed.length} killed`);
+  // Nothing of the pass stays beside what was built.
+  assert.deepEqual(globSync('.supercov/workspaces/**/*.supercov', { cwd: project }), []);
 
   // A second run compiles nothing, in the copy or in the project.
   const [copy] = globSync('.supercov/workspaces/*/sample', { cwd: project }).map((path) => resolve(project, path));

@@ -848,9 +848,10 @@ sources the run measured (see `docs/design/mutants.md`).
 its file in `mutants.json` (its path from the project root, as in mutant
 ids), `index` its place in that file's list, the list the weak enumeration
 writes, in its order. Each file reads one record from the runtime when it
-loads, `const __supercovStrong = strongSlot("src/a.ts")` (names follow the
-file's allocator, so a clash or a classic script's namespace renames
-them), and every switch reads the record's `a` when it is evaluated:
+loads, `const __supercovStrong = strongSlot("src/a.ts", {})` (names follow
+the file's allocator, so a clash or a classic script's namespace renames
+them; the object is of the realm whose functions tell their text without
+the switches), and every switch reads the record's `a` when it is evaluated:
 
 - an expression: `(__supercovStrong.a === 17 ? (__supercovStrong.h(),
   <replacement>) : __supercovStrong.a === 18 ? ... : <original>)`;

@@ -22,8 +22,24 @@ static class Server
         Console.SetOut(Console.Error);
         Answer(output, 0, Library.Build(home));
         Start(() => Sample.Run(home, run));
-        while (Read(input) is (var number, var parts)) Start(() => Answer(output, number, new Compile(home, copy, parts).Run()));
+        while (Read(input) is (var number, var parts)) Start(() => Answer(output, number, Work(home, copy, parts)));
         return 0;
+    }
+
+    /// <summary>
+    /// A project to compile, whose request starts with a directory; or `mutants` and where to list those of one that was; or
+    /// `switch`, and what one is to be compiled with them by.
+    /// </summary>
+    static (int, string) Work(string home, string copy, List<string> parts)
+    {
+        var own = parts[0] switch { "mutants" => 2, "switch" => 5, _ => 0 };
+        var project = new Compile(home, copy, parts[own..]);
+        return own switch
+        {
+            2 => project.Try(() => project.List(parts[1])),
+            5 => project.Try(() => project.Switch(parts[1], parts[2], parts[3], parts[4])),
+            _ => project.Run(),
+        };
     }
 
     /// <summary>With room for code nested as deep as generated code is.</summary>

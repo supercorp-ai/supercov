@@ -1,7 +1,7 @@
 // What a failing test prints is what it prints without Supercov: the same
 // file, line and column under every failure, and no frame of Supercov's.
 //
-//   node scripts/failure-output.mjs python ruby go rust php csharp node ava tap
+//   node scripts/failure-output.mjs python ruby go rust php csharp dart cpp node ava tap
 //
 // Each language gets the same small project: a function that refuses a short
 // key, a test that meets the refusal, and a test whose comparison fails. Its
@@ -282,6 +282,24 @@ const languages = {
   },
 };
 
+languages.dart = () => {
+  const root = project({
+    'pubspec.yaml': 'name: shop\npublish_to: none\n\nenvironment:\n  sdk: ^3.0.0\n\ndev_dependencies:\n  test: ^1.24.0\n',
+    // A `switch` and a loop first, whose probes stand before the lines below.
+    'lib/crypto.dart': "int kind(String key) {\n  for (final length in [0, 4]) {\n    if (key.length == length || length > 9) return length;\n  }\n  return switch (key.length) { > 9 => 2, _ => 1 };\n}\n\nString seal(String key, String body) {\n  if (key.length < 4) {\n    throw ArgumentError('key too short');\n  }\n  return kind(key) == 4 ? body.toUpperCase() : body;\n}\n",
+    'test/crypto_test.dart': "import 'package:shop/crypto.dart';\nimport 'package:test/test.dart';\n\nvoid main() {\n  test('refuses a short key', () => expect(seal('ab', 'x'), 'X'));\n  test('compares', () {\n    expect(seal('abcd', 'y'), 'Z');\n  });\n}\n",
+  });
+  // On Windows Flutter's `dart` is a batch file, which node starts by a shell.
+  const dart = process.platform === 'win32' ? 'dart.exe' : 'dart';
+  const got = spawnSync(dart, ['pub', 'get'], { cwd: root, encoding: 'utf8' });
+  assert.equal(got.status, 0, `failure-output needs Dart on PATH: ${got.error ?? got.stderr}`);
+  compare('dart test', root, dart, ['test', '--reporter=expanded', '--concurrency=1'], {
+    // A probe moves what follows it on its line, never to another line.
+    tidy: (line) => line.replace(/^\d\d:\d\d /u, '').replace(/( \d+):\d+ *(?= |$)/u, '$1'),
+    expects: [/^ *package:shop\/crypto\.dart 10 +seal$/u, /^ *test[\\/]crypto_test\.dart 7 +main\.<fn>$/u],
+  });
+};
+
 languages.php = () => {
   const php = process.env.SUPERCOV_PHP ?? 'php';
   const root = project({
@@ -330,6 +348,19 @@ languages.csharp = () => {
     const run = spawnSync(binary, ['runs', 'latest', '--json'], { cwd: root, encoding: 'utf8' });
     assert.equal(JSON.parse(run.stdout).data.testOutcomes.failed, 3, `${tested}: each test is told apart\n${run.stdout}`);
   }
+};
+
+// `assert` prints its argument as it is written, with the file and the line:
+// one in the measured file, one in the test, and an exception nobody catches.
+languages.cpp = () => {
+  const root = project({
+    'Makefile': 'CXX ?= c++\nall_tests: tests/crypto_test.cpp src/crypto.cpp\n\t@$(CXX) -std=c++11 -o $@ $^\n\ntest: refuses compares throws\nrefuses compares throws: all_tests\n\t@./all_tests $@\n.PHONY: test refuses compares throws\n',
+    'src/crypto.cpp': '#include <cassert>\n#include <cstring>\n#include <stdexcept>\n\nint seal(const char *key, int body)\n{\n    assert(std::strlen(key) >= 4 && "key too short" && body != 7);\n    if (body < 0 || body > 9)\n        throw std::out_of_range(__FILE__);\n    return body + 1;\n}\n',
+    'tests/crypto_test.cpp': '#include <cassert>\n#include <string>\n\nint seal(const char *key, int body);\n\nint main(int, char **words)\n{\n    const std::string which = words[1];\n    if (which == "refuses")\n        return seal("ab", 1);\n    if (which == "throws")\n        return seal("abcd", 10);\n    assert(seal("abcd", 1) == 3);\n}\n',
+  });
+  compare('assert', root, 'make', ['-k', 'test'], {
+    expects: [/\bcrypto\.cpp.*\b7\b/u, /\bcrypto_test\.cpp.*\b13\b/u, /src\/crypto\.cpp$/u],
+  });
 };
 
 const moduleSource = 'export function seal(key, body) {\n  if (key.length < 4) {\n    throw new Error("key too short");\n  }\n  return { key, body: body.toUpperCase() };\n}\n';

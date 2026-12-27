@@ -16,6 +16,7 @@ followNodeTests();
 // Milliseconds, by a clock taken before a test can replace it. Reading the
 // global `performance` would load all of `node:perf_hooks` in every process.
 const { hrtime, nextTick } = process;
+const promiseOf = Promise.resolve.bind(Promise);
 function clock() {
     const [seconds, nanoseconds] = hrtime();
     return seconds * 1e3 + nanoseconds / 1e6;
@@ -422,7 +423,7 @@ function wrappedRegistration(original, ofContext = false, forcedStatus = undefin
                 }
                 const result = withStackRoom(() => withCoverageCarrier({ version: 1, scope }, () => callBody(callback, context, [context])));
                 if (result && typeof result.then === "function")
-                    return Promise.resolve(result).then((value) => {
+                    return promiseOf(result).then((value) => {
                         finishBody();
                         return value;
                     }, (error) => {
@@ -500,7 +501,7 @@ function restoringHook(original, hookName, ofContext = false) {
                     }) : callback.call(receiver, context));
                 if (callback.length >= 2) return result;
                 if (result && typeof result.then === "function")
-                    return Promise.resolve(result).then(value => { finish(); return value; },
+                    return promiseOf(result).then(value => { finish(); return value; },
                         error => { finish(error); throw restoreUserError(error); });
                 finish();
                 return result;

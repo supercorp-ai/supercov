@@ -16,7 +16,7 @@ use supercov_contracts::{
 
 use crate::{
     coverage_report::{
-        CheckedTestResult, PersistedCoverageModel, RawTestResult, javascript_coverage_model,
+        CheckedTestResult, PersistedCoverageModel, RawTestResult, Told, javascript_coverage_model,
     },
     evidence_archive::{EvidenceArchiveEntry, EvidenceDirectory, collect_sources},
     integrity::{FrontendIntegrityInputs, create_run_integrity},
@@ -34,6 +34,7 @@ use crate::{
     },
     project_discovery::discover_coverage_project,
     run_store::{RawEvidenceMetadata, RunIntegrity, RunMetadata, RunTimings},
+    served_tests::ServedTest,
     workspace::{
         cached_workspace_path, output_baseline_of, prepare_timed_workspace,
         prune_cached_workspace_sources, sync_command_outputs,
@@ -78,6 +79,10 @@ pub struct DirectJavascriptRunResult {
     /// caller says so when the failure is not a test's.
     #[serde(skip)]
     pub unrun_build: Vec<String>,
+    /// The tests that failed, where the command did. None where the run
+    /// recorded no test, or nobody asks.
+    #[serde(skip)]
+    pub failed_tests: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -223,18 +228,13 @@ fn parse_records_in_order<R: Sync, T: Send>(
     parsed.into_iter().map(|(_, result)| result).collect()
 }
 
-fn javascript_archive_entries(
-    mut entries: Vec<EvidenceArchiveEntry>,
-    limitations: &[String],
-    run_id: &str,
-    exit_code: i32,
-) -> Result<(Vec<EvidenceArchiveEntry>, Vec<CheckedTestResult>), String> {
-    // Every record in archive order, then checked on every core: one after
-    // another on the run's own thread, a large Vitest run's records were
-    // most of its evidence step. The first record in order that fails is
-    // the error, as when they were read in turn.
+/// Every test's record in archive order, then checked on every core: one after
+/// another on the run's own thread, a large Vitest run's records were most of
+/// its evidence step. The first record in order that fails is the error, as
+/// when they were read in turn.
+fn test_results(entries: &[EvidenceArchiveEntry]) -> Result<Vec<CheckedTestResult>, String> {
     let mut records = Vec::<(&[u8], &str, Option<usize>)>::new();
-    for entry in &entries {
+    for entry in entries {
         if entry.path == "mcdc.json" || entry.path.ends_with("/mcdc.json") {
             records.push((&entry.contents, &entry.path, None));
         } else if entry.path == "mcdc.jsonl" || entry.path.ends_with(".mcdc.jsonl") {
@@ -258,12 +258,26 @@ fn javascript_archive_entries(
             }
         }
     }
-    let mut results = parse_records_in_order(&records, |(bytes, path, line)| {
+    parse_records_in_order(&records, |(bytes, path, line)| {
         serde_json::from_slice::<CheckedTestResult>(bytes).map_err(|error| match line {
             None => format!("invalid {path}: {error}"),
             Some(line) => format!("invalid {path} record at line {line}: {error}"),
         })
-    })?;
+    })
+}
+
+fn javascript_archive_entries(
+    mut entries: Vec<EvidenceArchiveEntry>,
+    limitations: &[String],
+    run_id: &str,
+    exit_code: i32,
+) -> Result<(Vec<EvidenceArchiveEntry>, Vec<CheckedTestResult>), String> {
+    let mend = |entry: &mut EvidenceArchiveEntry| crate::recorded_json::mend(&mut entry.contents);
+    let mut results = match test_results(&entries) {
+        // The archive has what can be read of a test's title.
+        Err(_) if entries.iter_mut().map(mend).fold(false, |a, b| a | b) => test_results(&entries),
+        results => results,
+    }?;
     if results.is_empty() {
         let status = match exit_code {
             0 => "passed",
@@ -371,6 +385,17 @@ struct Gathered {
     warnings: Vec<String>,
     /// Whether the command started a build itself.
     started_build: bool,
+    /// See [`DirectJavascriptRunResult::failed_tests`].
+    failed_tests: Option<Vec<String>>,
+}
+
+/// The tests among `records` that failed, where the command did.
+fn failed_tests<'r>(
+    exit_code: i32,
+    records: impl Iterator<Item = Told<'r>>,
+) -> Option<Vec<String>> {
+    let records = (exit_code != 0).then_some(records);
+    records.and_then(crate::coverage_report::failed_tests)
 }
 
 impl Gathering<'_> {
@@ -392,6 +417,7 @@ impl Gathering<'_> {
         let (entries, results) =
             javascript_archive_entries(entries, self.limitations, self.run_id, self.exit_code)?;
         let times = crate::coverage_report::test_times(&results);
+        let failed_tests = failed_tests(self.exit_code, results.iter().map(|test| test.told()));
         let mut warnings = Vec::new();
         #[cfg(unix)]
         warnings.extend(nothing_came_back(
@@ -407,6 +433,7 @@ impl Gathering<'_> {
             times,
             warnings,
             started_build,
+            failed_tests,
         })
     }
 }
@@ -1879,6 +1906,7 @@ fn run_javascript(
             metadata,
             server_runs,
             unrun_build: project.unrun_build.clone(),
+            failed_tests: failed_tests(execution.exit_code, served.iter().map(ServedTest::told)),
         })));
     };
     let archive_path = root
@@ -1890,6 +1918,7 @@ fn run_javascript(
         times,
         warnings,
         started_build,
+        failed_tests,
     } = gathered;
     for warning in warnings {
         let _ = writeln!(diagnostics, "{warning}");
@@ -2047,6 +2076,7 @@ fn run_javascript(
         } else {
             project.unrun_build.clone()
         },
+        failed_tests,
     })))
 }
 

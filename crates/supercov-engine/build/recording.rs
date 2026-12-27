@@ -2,7 +2,9 @@
 // runtime and everything shared. New code defaults to shared: a module's
 // name alone does not establish that only one language uses it (Rust
 // Workers use javascript_run and several languages use js_mutant_links).
-pub const FRONTENDS: [&str; 8] = ["RUST", "JS", "PYTHON", "RUBY", "GO", "JVM", "PHP", "CSHARP"];
+pub const FRONTENDS: [&str; 10] = [
+    "RUST", "JS", "PYTHON", "RUBY", "GO", "JVM", "PHP", "CSHARP", "DART", "CPP",
+];
 
 pub fn domain(path: &str) -> &'static str {
     match path {
@@ -21,6 +23,8 @@ pub fn domain(path: &str) -> &'static str {
         _ if path.starts_with("runtime-assets/ruby/") => "RUBY",
         _ if path.starts_with("runtime-assets/php/") => "PHP",
         _ if path.starts_with("runtime-assets/csharp/") => "CSHARP",
+        _ if path.starts_with("runtime-assets/dart/") => "DART",
+        _ if path.starts_with("runtime-assets/cpp/") => "CPP",
         _ if path.starts_with("runtime-assets/go/") => "GO",
         _ if path.starts_with("runtime-assets/jvm/")
             || path.starts_with("vendor/tree-sitter-kotlin/") =>

@@ -1278,6 +1278,12 @@ def run_only(runner) -> None:
 # -- pytest -----------------------------------------------------------------------
 
 
+def _as_recorded(name: str) -> str:
+    """A test's name as the engine reads it: half of a surrogate pair, which
+    is no character, is U+FFFD (recorded_json.rs)."""
+    return name if name.isascii() else name.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
 class _PytestRunner:
     name = "pytest"
 
@@ -1287,7 +1293,7 @@ class _PytestRunner:
 
     @staticmethod
     def test_id(item) -> str:
-        return item.nodeid
+        return _as_recorded(item.nodeid)
 
     def run(self, items, report, stop_at_failure) -> None:
         # Only a fork or a fresh interpreter runs tests: pytest's report of
@@ -1370,7 +1376,7 @@ class _UnittestRunner:
 
     @staticmethod
     def test_id(item) -> str:
-        return item.id()
+        return _as_recorded(item.id())
 
     def run(self, items, report, stop_at_failure) -> None:
         import unittest

@@ -646,6 +646,22 @@ pub fn copy_path(root: &Path, copy: usize) -> Result<PathBuf, WorkspaceError> {
         .join(copy_layout(root)?))
 }
 
+/// The project's copies that there are.
+pub(crate) fn copies(root: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(workspace_container(root))
+        .into_iter()
+        .flatten();
+    let numbers = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let number = name.strip_prefix("workspace")?.strip_prefix('-');
+        number.map_or(Some(1), |number| number.parse::<usize>().ok())
+    });
+    let numbers = numbers.collect::<BTreeSet<_>>().into_iter();
+    numbers
+        .filter_map(|copy| copy_path(root, copy).ok())
+        .collect()
+}
+
 pub fn isolated_workspace_path(root: &Path, run_id: &str) -> Result<PathBuf, WorkspaceError> {
     if run_id.is_empty()
         || run_id == "."
@@ -684,7 +700,7 @@ pub(crate) fn owned_workspace_path(path: &Path) -> bool {
             .is_ok_and(|contents| contents == WORKSPACE_MARKER_CONTENTS)
 }
 
-fn ensure_container(root: &Path) -> Result<PathBuf, WorkspaceError> {
+pub(crate) fn ensure_container(root: &Path) -> Result<PathBuf, WorkspaceError> {
     let container = workspace_container(root);
     let mut created = false;
     match fs::symlink_metadata(&container) {
@@ -2202,6 +2218,38 @@ pub(crate) fn prepare_timed_workspace(
     })
 }
 
+/// [`prepare_timed_workspace`] that goes on from the last copy: what `kept`
+/// names of it is moved into this one. The caller, who reads what is left of
+/// the last copy, removes it.
+pub(crate) fn continue_timed_workspace(
+    root: &Path,
+    lock: &ProjectLock,
+    kept: &[PathBuf],
+    placed: &BTreeSet<String>,
+    dependencies: Dependencies,
+) -> Result<(TimedCopy, Option<PathBuf>), WorkspaceError> {
+    let mut operations = TimedOperations { newest: UNIX_EPOCH };
+    let mut left = placed.clone();
+    left.extend(kept.iter().map(|path| local_name(path)));
+    let swapped = swap_in_copy(
+        root,
+        lock,
+        kept,
+        &left,
+        Asked::default(),
+        Some(dependencies),
+        &mut operations,
+    )?;
+    let_copy_be_scanned(&swapped.workspace);
+    let copy = TimedCopy {
+        workspace: swapped.workspace,
+        newest: operations.newest.max(swapped.newest),
+        left_out: swapped.left_out,
+        beside: swapped.beside,
+    };
+    Ok((copy, swapped.replaced))
+}
+
 pub fn prepare_cached_workspace(
     root: &Path,
     lock: &ProjectLock,
@@ -2239,34 +2287,57 @@ pub(crate) fn prepare_workspace_as_asked(
         .inspect(|workspace| let_copy_be_scanned(workspace))
 }
 
+/// A copy of the project in a directory of the caller's, laid out as one of
+/// the store's is. No lock is needed: nobody else has that directory.
+pub(crate) fn copy_into(
+    root: &Path,
+    directory: &Path,
+    asked: Asked<'_>,
+) -> Result<PathBuf, WorkspaceError> {
+    let workspace = directory.join(copy_layout(root)?);
+    // fault-site: workspace.copy-into.create-dir-all
+    fs::create_dir_all(&workspace).map_err(|error| io_error(&workspace, error))?;
+    let mut operations = SystemWorkspaceOperations;
+    let (_, beside) = copy_project(
+        CopyRoots {
+            source: root,
+            destination: &workspace,
+            final_destination: &workspace,
+            canonical_source: root,
+            left: &BTreeSet::new(),
+            asked,
+        },
+        None,
+        &mut operations,
+    )?;
+    link_repository_around(root, &workspace, &beside, &mut operations);
+    let_be_scanned(directory);
+    Ok(workspace)
+}
+
 /// [`prepare_cached_workspace`], leaving the copy it replaces to the caller,
 /// who reads it and removes it.
 pub(crate) fn replace_cached_workspace(
     root: &Path,
     lock: &ProjectLock,
 ) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
-    replace_workspace_as_asked(root, lock, &BTreeSet::new(), Asked::default())
+    replace_workspace_as_asked(root, lock, &[], &BTreeSet::new(), Asked::default())
 }
 
-/// [`replace_cached_workspace`] with what a language's copy has otherwise,
-/// and without the project's own files and directories in `left`.
+/// [`replace_cached_workspace`] for a build that goes on from the last one's
+/// files: `reuse_paths` are moved out of the last copy, and `left` is not
+/// copied from the project, by its paths with `/` between the parts.
 pub(crate) fn replace_workspace_as_asked(
     root: &Path,
     lock: &ProjectLock,
+    reuse_paths: &[PathBuf],
     left: &BTreeSet<String>,
     asked: Asked<'_>,
 ) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
-    swap_in_copy(
-        root,
-        lock,
-        &[],
-        left,
-        asked,
-        None,
-        &mut SystemWorkspaceOperations,
-    )
-    .inspect(|copy| let_copy_be_scanned(&copy.workspace))
-    .map(|copy| (copy.workspace, copy.replaced))
+    let mut operations = SystemWorkspaceOperations;
+    swap_in_copy(root, lock, reuse_paths, left, asked, None, &mut operations)
+        .inspect(|copy| let_copy_be_scanned(&copy.workspace))
+        .map(|copy| (copy.workspace, copy.replaced))
 }
 
 /// Gives what a copy holds unchanged from the one it replaced the time it had
@@ -2298,8 +2369,9 @@ pub(crate) fn keep_times(replaced: &Path, workspace: &Path) {
             }
             // The copies of macOS and Windows have the project's times, and
             // an edit made while the last run was building is older there
-            // than what that run built without it.
-            Some(kind) if kind.is_file() => {
+            // than what that run built without it. What a build is to go on
+            // from was moved here, and is no longer there.
+            Some(kind) if kind.is_file() && before.exists() => {
                 let _ = give_time(&now, SystemTime::now());
             }
             _ => {}
@@ -2968,14 +3040,77 @@ pub fn sync_command_outputs(
 /// are the command's own. Cargo builds outside the copy. PHP compiles
 /// nothing into the tree, but a tool may pack the sources there are. .NET
 /// builds into the tree too, and what it builds holds the runtime's library.
+/// Dart and Flutter keep what they compile and resolve in directories of their
+/// own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandOutputs {
     CSharp,
+    Cpp,
     JavaScript,
+    Dart,
     Go,
     Jvm,
     Php,
     Rust,
+}
+
+/// What Flutter builds in a package's `build`, each in a directory of its own.
+const FLUTTER_BUILDS: &[&str] = &[
+    "aar",
+    "app",
+    "flutter_assets",
+    "hooks_runner",
+    "host",
+    "ios",
+    "linux",
+    "macos",
+    "native_assets",
+    "native_hooks",
+    "test_cache",
+    "unit_test_assets",
+    "web",
+    "windows",
+];
+
+/// Whether a file a Dart command wrote is what its tools keep for themselves:
+/// what they compiled, or resolved for the package, which they do again in
+/// the project. A report somebody has written to `build` is not.
+fn kept_by_dart_s_tools(workspace: &Path, relative: &Path) -> bool {
+    let names = relative.iter().collect::<Vec<_>>();
+    let last = Path::new(names[names.len() - 1]);
+    if [
+        ".flutter-plugins",
+        ".flutter-plugins-dependencies",
+        "pubspec.lock",
+    ]
+    .iter()
+    .any(|name| last == Path::new(name))
+    {
+        return true;
+    }
+    let built = (0..names.len() - 1).any(|at| {
+        let first = names[at + 1].to_string_lossy();
+        let ours = FLUTTER_BUILDS.contains(&first.as_ref())
+            || first.starts_with('.')
+            || last.extension().is_some_and(|kind| kind == "dill");
+        let package = workspace.join(names[..at].iter().collect::<PathBuf>());
+        names[at] == "build" && ours && package.join("pubspec.yaml").is_file()
+    });
+    built || names.iter().any(|name| *name == ".dart_tool")
+}
+
+/// Whether the project has a file as the command left it: `text`, or what is
+/// at `from`.
+fn already_so(to: &Path, from: &Path, text: Option<&[u8]>) -> bool {
+    // fault-site: workspace.already-so.read
+    let Ok(before) = fs::read(to) else {
+        return false;
+    };
+    match text {
+        Some(text) => before == text,
+        // fault-site: workspace.already-so.read-copy
+        None => fs::read(from).is_ok_and(|now| now == before),
+    }
 }
 
 /// Whether a file a PHP command wrote is of the copy: made from sources with
@@ -3203,9 +3338,19 @@ fn sync_outputs(
                         built_directories.add(relative);
                     }
                 }
+                CommandOutputs::Cpp => {
+                    if crate::cpp_build::is_of_the_copy(workspace, relative) {
+                        built.insert(relative.clone());
+                    }
+                }
                 CommandOutputs::CSharp => {
                     if dotnet_builds.made(relative) {
                         built.insert(relative.clone());
+                    }
+                }
+                CommandOutputs::Dart => {
+                    if kept_by_dart_s_tools(workspace, relative) {
+                        continue;
                     }
                 }
                 CommandOutputs::Go => {
@@ -3267,11 +3412,19 @@ fn sync_outputs(
         }
         validate_writeback_destination(root, relative)?;
         let to = root.join(relative);
+        let named = naming_the_project(&from, &places)?;
+        // Dart's tools write again what is there: generated code, and what
+        // Flutter tells the platforms' own builds.
+        if kind == CommandOutputs::Dart
+            && already_so(&to, &from, named.as_deref().map(str::as_bytes))
+        {
+            continue;
+        }
         // A name in the project, never the project itself: validated above.
         let parent = to.parent().expect("a destination in the project");
         // fault-site: workspace.bring-back.create-dir-all
         fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
-        match naming_the_project(&from, &places)? {
+        match named {
             Some(text) => {
                 // fault-site: workspace.bring-back.write
                 once_unshared(|| fs::write(&to, &text)).map_err(|error| io_error(&to, error))?;
@@ -4072,6 +4225,11 @@ fn let_copy_be_scanned(workspace: &Path) {
     // A workspace is its project's layout below one of the store's copies.
     let copy =
         copy_directory_of(workspace).expect("a workspace lies below a copy directory in the store");
+    let_be_scanned(&copy);
+}
+
+/// The same for the copy in `copy`.
+fn let_be_scanned(copy: &Path) {
     let ignore = copy.join(".gitignore");
     if std::fs::symlink_metadata(&ignore).is_err() {
         let _ = std::fs::write(&ignore, "!*\n");
@@ -8236,6 +8394,17 @@ mod tests {
         });
         assert_eq!(git(&workspace, &["ls-files", "-v"]), "H src/app.ts");
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// A copy in a directory of the caller's: of nothing there is none.
+    #[test]
+    fn a_copy_into_a_directory_says_what_it_could_not_read() {
+        let project = project();
+        let to = project.join("to");
+        let asked = Asked::default();
+        assert!(copy_into(Path::new("/"), &to, asked).is_err());
+        assert!(copy_into(&project.join("gone"), &to, asked).is_err());
+        fs::remove_dir_all(&project).unwrap();
     }
 
     /// A scan that finds sources the way Git lists them, as Tailwind's does,

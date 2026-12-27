@@ -10,7 +10,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { fileURLToPath } = require("node:url");
 const { resolve, sep } = path;
-const { appendFileSync, mkdirSync } = require("./processStart.cjs").files;
+const { files: { appendFileSync, mkdirSync }, isURL } = require("./processStart.cjs");
 
 /** Notes what this process reads from here on; the file it notes that in. */
 function noteSupport(supportDirectory) {
@@ -37,7 +37,7 @@ function noteSupport(supportDirectory) {
                 return;
             const file = typeof target === "string"
                 ? resolve(target)
-                : target instanceof URL && target.protocol === "file:"
+                : isURL(target) && target.protocol === "file:"
                     ? fileURLToPath(target)
                     : undefined;
             // The copy lives under `.supercov/`: what is the project's is
