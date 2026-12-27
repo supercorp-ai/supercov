@@ -77,6 +77,8 @@ pub mod decision_shape;
 mod dependents;
 #[cfg(unix)]
 pub mod docker_proxy;
+#[cfg(unix)]
+mod early_start;
 pub mod evidence_archive;
 pub mod fault;
 pub mod fault_fs;

@@ -120,6 +120,7 @@ const mappings = [
     "vitestStrong.mjs",
     "vitestStrongReporter.mjs",
     "vitestStrongSpawner.mjs",
+    "wait.cjs",
   ]),
   ...runtimeFiles("python", [
     "sitecustomize.py",
