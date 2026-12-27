@@ -583,6 +583,7 @@ pub(crate) struct State(pub(crate) PathBuf);
 
 const RUNTIME: &str = include_str!("../runtime-assets/cpp/scv_rt.h");
 const HOOK: &str = include_str!("../runtime-assets/cpp/scv_hook.h");
+const WINDOWS: &str = include_str!("../runtime-assets/cpp/scv_win.h");
 const SWITCHES: &str = include_str!("../runtime-assets/cpp/scv_mut.h");
 
 fn said(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
@@ -668,8 +669,10 @@ impl State {
         let mark = b"\xef\xbb\xbf";
         let body = written.text.strip_prefix(mark).unwrap_or(&written.text);
         let shift = written.text.len() - body.len();
-        let front = self.front(&plan.runtime);
-        let text = [front.as_bytes(), body, program(source).as_bytes()].concat();
+        // It says what the letters of the file are, and only does in front.
+        let begins = &written.text[..shift];
+        let front = [begins, self.front(&plan.runtime).as_bytes()].concat();
+        let text = [front.as_slice(), body, program(source).as_bytes()].concat();
         for mark in &mut written.marks {
             mark.start = mark.start.saturating_sub(shift);
             mark.end = mark.end.saturating_sub(shift);
@@ -697,9 +700,10 @@ impl State {
         let hook = hook.to_string_lossy().replace('\\', "/");
         let front = self.front(runtime);
         let front = front.replacen("#line 1\n", &format!("{runs}#line 1\n"), 1);
-        let source = source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source);
+        let body = source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source);
+        let begins = &source[..source.len() - body.len()];
         let end = format!("\n#include \"{hook}\"{}", program(source));
-        [front.as_bytes(), source, end.as_bytes()].concat()
+        [begins, front.as_bytes(), body, end.as_bytes()].concat()
     }
 }
 
@@ -853,6 +857,7 @@ pub(crate) fn prepare_cpp_project(
     for (name, text) in [
         ("scv_size.h", size.as_str()),
         ("scv_rt.h", RUNTIME),
+        ("scv_win.h", WINDOWS),
         ("scv_hook.h", HOOK),
         ("scv_mut.h", SWITCHES),
     ] {

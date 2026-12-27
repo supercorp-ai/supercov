@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use crate::cpp_compiler::LAUNCHER;
+use crate::cpp_compiler::{LAUNCHER, VISUAL_STUDIO};
 use crate::cpp_project::{CppFiles, State};
 use crate::fault_fs as fs;
 
@@ -34,6 +34,19 @@ fn cache(text: &str) -> Vec<Entry> {
             })
         })
         .collect()
+}
+
+/// The configuration to test of a build that has several, as those of Visual
+/// Studio and Xcode do: the one `cmake --build` makes unasked, if it is there.
+pub(crate) fn one_of_several(cache: &str) -> Option<&str> {
+    let line = cache.lines().find_map(|line| {
+        let rest = line.strip_prefix("CMAKE_CONFIGURATION_TYPES:")?;
+        Some(rest.split_once('=')?.1)
+    });
+    let named = line?.split(';').filter(|name| !name.is_empty());
+    let named = named.collect::<Vec<_>>();
+    let usual = named.iter().find(|name| **name == "Debug");
+    usual.or(named.first()).copied()
 }
 
 /// What the user's command does, by its words and those of the scripts it
@@ -470,9 +483,25 @@ pub(crate) fn environment(
             path = value;
         } else if is(&name, "CC") || is(&name, "CXX") {
             environment.push((name, wrapped(&tools, value)));
-        } else if name != "CMAKE_C_COMPILER_LAUNCHER" && name != "CMAKE_CXX_COMPILER_LAUNCHER" {
+        } else if ![
+            "CLToolExe",
+            "CLToolPath",
+            "CMAKE_C_COMPILER_LAUNCHER",
+            "CMAKE_CXX_COMPILER_LAUNCHER",
+        ]
+        .iter()
+        .any(|ours| is(&name, ours))
+        {
             environment.push((name, value));
         }
+    }
+    if cfg!(windows) {
+        // Visual Studio's builds know of no launcher, but of another compiler.
+        let program = format!("{VISUAL_STUDIO}{}", std::env::consts::EXE_SUFFIX);
+        environment.extend([
+            (OsString::from("CLToolExe"), OsString::from(program)),
+            (OsString::from("CLToolPath"), tools.clone().into_os_string()),
+        ]);
     }
     let paths = std::iter::once(tools).chain(std::env::split_paths(&path));
     // Only a path with a separator in it cannot be joined.
@@ -520,8 +549,9 @@ const BUILT: [&[u8]; 7] = [
 ];
 
 /// Endings of what it makes besides.
-const MADE: [&str; 14] = [
-    "a", "d", "dylib", "gch", "gcda", "gcno", "ilk", "la", "lib", "lo", "o", "obj", "pch", "pdb",
+const MADE: [&str; 16] = [
+    "a", "d", "dylib", "exp", "gch", "gcda", "gcno", "idb", "ilk", "la", "lib", "lo", "o", "obj",
+    "pch", "pdb",
 ];
 
 /// Whether a compiler or a linker made a file.
@@ -679,7 +709,8 @@ mod tests {
             let found = found.into_iter().find(|(one, _)| one == name);
             found.unwrap().1.into_string().unwrap()
         };
-        let launcher = format!("/s/tools/supercov-compiler{}", std::env::consts::EXE_SUFFIX);
+        let launcher = format!("supercov-compiler{}", std::env::consts::EXE_SUFFIX);
+        let launcher = state.tools().join(launcher).display().to_string();
         assert_eq!(of("CC", "gcc-14"), "gcc-14");
         assert_eq!(of("CMAKE_C_COMPILER_LAUNCHER", "ccache"), launcher);
         #[cfg(unix)]
