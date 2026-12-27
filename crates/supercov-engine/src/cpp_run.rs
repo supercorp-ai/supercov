@@ -230,7 +230,10 @@ fn named(text: &str, from: &[String], to: &str) -> String {
         let (before, after) = (&rest[..at], &rest[at + length..]);
         let goes_on = |next: char| next.is_alphanumeric() || "-_.".contains(next);
         named.push_str(before);
-        let kept = after.starts_with(goes_on) || after.starts_with("/.supercov/");
+        // `\.supercov/workspaces` on Windows, and `\\.supercov` in a string.
+        let below = after.trim_start_matches(['/', '\\']);
+        let ours = [".supercov/", ".supercov\\"];
+        let kept = after.starts_with(goes_on) || ours.iter().any(|ours| below.starts_with(ours));
         named.push_str(if kept { &rest[at..at + length] } else { to });
         rest = after;
     }
@@ -804,5 +807,15 @@ mod tests {
         assert_eq!(named(text, &[String::new()], "/c"), text);
         let copy = "/tmp/p/.supercov/workspaces/workspace/p";
         assert_eq!(named(copy, &from, copy), copy);
+        // As Windows and CMake write it, and as a string in a file does.
+        let from = [r"C:\p".to_owned()];
+        for copy in [
+            r"C:\p\.supercov/workspaces\workspace\p",
+            r"C:\p\.supercov\workspaces\workspace\p",
+            r"C:\p\\.supercov\\workspaces\\workspace\\p",
+        ] {
+            assert_eq!(named(copy, &from, r"C:\c"), copy);
+        }
+        assert_eq!(named(r"C:\p\a", &from, r"C:\c"), r"C:\c\a");
     }
 }
