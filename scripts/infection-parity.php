@@ -182,6 +182,7 @@ $leftOut = static function (Node $node, string $mutator, string $code) use ($ass
 };
 
 $same = 0;
+$failed = [];
 foreach ($listed as $file => $ours) {
     if ($only !== '' && preg_match("#{$only}#", $file) !== 1) {
         continue;
@@ -221,7 +222,14 @@ foreach ($listed as $file => $ours) {
             return null;
         }
     };
-    (new NodeTraverser($collector))->traverse($tree);
+    // Infection loads the classes a file names, and stops where one is of a
+    // library the project does not install.
+    try {
+        (new NodeTraverser($collector))->traverse($tree);
+    } catch (\Throwable $problem) {
+        $failed["{$file}: {$problem->getMessage()}"] = count($ours);
+        continue;
+    }
 
     $original = $program($source);
     // program => the mutators that make it
@@ -282,7 +290,10 @@ foreach ($listed as $file => $ours) {
     }
 }
 
-echo count($listed), " files, {$same} mutants the same\n";
+echo count($listed) - count($failed), " files, {$same} mutants the same\n";
+if ($failed !== []) {
+    echo array_sum($failed), ' ours, in ', count($failed), " files where Infection fails:\n    ", implode("\n    ", array_slice(array_keys($failed), 0, 4)), "\n";
+}
 foreach ($counts as $reason => $by) {
     arsort($by);
     echo array_sum($by), " {$reason}: ", json_encode($by, JSON_UNESCAPED_SLASHES), "\n";
