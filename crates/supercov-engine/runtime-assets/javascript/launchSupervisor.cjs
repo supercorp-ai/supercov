@@ -4,7 +4,7 @@
 // one, or meets an SDK that builds one.
 const { isAbsolute, posix, relative, resolve, sep } = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { commandSummary, recordExecution: record, safeArgument } = require("./processStart.cjs");
+const { commandSummary, recordExecution: record, safeArgument, timeNow } = require("./processStart.cjs");
 
 const HOST_PATH_KEYS = ["hostPath", "source", "src", "localPath"];
 const GUEST_PATH_KEYS = [
@@ -657,7 +657,7 @@ function noteExit(signal, code, child, args, started) {
         ...(typeof child === "number" ? { child } : {}),
         ...(crashed ? { signal } : { code }),
         command: safeArgument(commandLine(args)),
-        ranMs: Date.now() - started,
+        ranMs: timeNow() - started,
     });
 }
 // The directory a child's V8 writes its coverage to, if it does.
@@ -672,7 +672,7 @@ function childCoverageDirectory(method, args) {
     return directory ? resolve(cwd, directory) : undefined;
 }
 function watchChild(method, args, run) {
-    const started = Date.now();
+    const started = timeNow();
     let launched;
     try {
         launched = run();

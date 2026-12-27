@@ -1,8 +1,14 @@
-// Buffer as it was when Supercov loaded. Tests replace globals -- axios's set
-// `globalThis.Buffer = undefined` to check it copes -- and the runtime runs
-// inside those tests; it must not fail where the application does not.
+// The built-ins as they were when Supercov loaded. The runtime runs inside
+// tests, which replace them or take them away: axios's set
+// `globalThis.Buffer = undefined` to check it copes, zod's delete `Date`, `Set`
+// and `Map` in turn, one of XState's has `Date.now` throw. It must not fail
+// where the application does not, and what it calls for itself is no call that
+// a test's spy counts.
+const { Array, BigInt, Boolean, Date, Error, Int32Array, JSON, Map, Math, Number, Object, Promise, Proxy, Reflect, Set, String, Symbol, Uint32Array, Uint8Array, WeakMap, WeakSet } = globalThis;
 var capturedBuffer = typeof Buffer === "undefined" ? void 0 : Buffer;
 var stringify = JSON.stringify;
+// None of these asks what it is called on.
+const { now: timeNow } = Date, { floor, trunc } = Math, { isSafeInteger } = Number;
 
 // dist/transport.js
 var COVERAGE_SCOPE_HEADER = "x-supercov-scope";
@@ -147,6 +153,9 @@ var builtinSetAdd = Set.prototype.add;
 var builtinSetHas = Set.prototype.has;
 var builtinWeakMapGet = WeakMap.prototype.get;
 var builtinWeakMapSet = WeakMap.prototype.set;
+var builtinStartsWith = String.prototype.startsWith;
+const promiseOf = Promise.resolve.bind(Promise);
+const builtinQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : void 0;
 var runtimeGlobal = globalThis;
 // Supercov keeps its state on globals, some first set while a test runs
 // (the test's id, an async scope). A suite that checks for globals its tests
@@ -416,7 +425,7 @@ function requestLifetime(request, response) {
     return lifetime;
   lifetime = { answered: false };
   Object.defineProperty(request, REQUEST_LIFETIME, { __proto__: null, value: lifetime, configurable: true });
-  const answer = () => queueMicrotask(() => {
+  const answer = () => builtinQueueMicrotask(() => {
     lifetime.answered = true;
   });
   for (const event of ["finish", "close"])
@@ -668,6 +677,7 @@ function installProbeV2AsyncHook() {
     }
     const { createHook } = nodeModule("node:async_hooks");
     const epochs = state.probeV2SavedEpochs;
+    let depth = 0;
     let called = false;
     createHook({
       // NaN, which no epoch equals: the callback's first probe works out
@@ -679,13 +689,19 @@ function installProbeV2AsyncHook() {
         called = true;
         if (serverTiming)
           serverTiming.asyncHookCallbacks += 1;
-        epochs.push(clock.e);
+        epochs[depth] = clock.e;
+        depth += 1;
         clock.e = NaN;
       },
       // The hook can be made in the middle of a callback, which then ends here
       // and did not begin above: what comes after it works out its own.
       after() {
-        clock.e = epochs.length === 0 ? NaN : epochs.pop();
+        if (depth === 0) {
+          clock.e = NaN;
+        } else {
+          depth -= 1;
+          clock.e = epochs[depth];
+        }
       }
     }).enable();
     // Another host may make hooks it never calls: Node calls one here.
@@ -997,7 +1013,7 @@ function pushWorkerEvidence() {
     if (typeof Atomics !== "object" || typeof Atomics.wait !== "function" || runtimeGlobal.__SUPERCOV_WORKER_TOKEN__)
       return;
     try {
-      const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+      const token = `${timeNow().toString(36)}-${Math.random().toString(36).slice(2)}`;
       const url = runtimeGlobal.location ? String(runtimeGlobal.location.href) : "";
       workerEvidence = { channel: new BroadcastChannel(workerEvidenceChannelName), token, url, changed: true, pushed: false };
       runtimeGlobal.__SUPERCOV_WORKER_TOKEN__ = token;
@@ -1254,7 +1270,7 @@ function openLog(open, epoch) {
       described.phaseId = phaseId;
     if (request !== void 0)
       described.request = request;
-    const once = phaseId !== void 0 || scope === void 0 || log === state.snapshot || String(scope.workerId).startsWith("node:test-");
+    const once = phaseId !== void 0 || scope === void 0 || log === state.snapshot || builtinStartsWith.call(String(scope.workerId), "node:test-");
     context = { described, log: 0, index: 0, start: 0, end: 0, once, seen: void 0 };
     if (context.once && log.journal)
       context.seen = /* @__PURE__ */ new Set();
@@ -1303,7 +1319,7 @@ function record(epoch, module, number, known) {
   const name = known === void 0 ? number : known.probe;
   if (seen !== void 0 && builtinSetHas.call(seen, name))
     return;
-  const now = Date.now();
+  const now = timeNow();
   if (now !== log.time || open.context !== log.context)
     markLog(log, open.context, now);
   const listed = known === void 0 ? module : known;
@@ -1337,8 +1353,8 @@ function markLog(log, context, now) {
     if (log.ids.length === 0)
       awaitFlush(log);
   }
-  // A clock a test replaced can say anything.
-  const time = Number.isSafeInteger(Math.trunc(now)) ? Math.trunc(now) : log.time;
+  // A clock replaced before Supercov loaded can say anything.
+  const time = isSafeInteger(trunc(now)) ? trunc(now) : log.time;
   const position = log.ids.length;
   if (context !== log.context) {
     if (log.context !== void 0)
@@ -1388,7 +1404,7 @@ function noteServedAttempt(scope) {
   const log = backgroundLog(scope.runId);
   if (log === void 0 || state.serverTransportFailure)
     return;
-  log.notes += stringify({ type: "served", id: scope.attemptId, timestampMs: Date.now() }) + "\n";
+  log.notes += stringify({ type: "served", id: scope.attemptId, timestampMs: timeNow() }) + "\n";
   awaitFlush(log);
 }
 // Numbers the requests a server handles that name no test.
@@ -2063,7 +2079,7 @@ function scheduleServerFlush() {
   if (!state.serverFlushScheduled) {
     state.serverFlushScheduled = true;
     holdSignals();
-    queueMicrotask(() => {
+    builtinQueueMicrotask(() => {
       state.serverFlushScheduled = false;
       flushJournals();
     });
@@ -2073,10 +2089,10 @@ function scheduleServerFlush() {
 // object for all of the request's records.
 var attemptKeys = /* @__PURE__ */ new WeakMap();
 function cachedAttemptKey(scope) {
-  let key = attemptKeys.get(scope);
+  let key = builtinWeakMapGet.call(attemptKeys, scope);
   if (key === void 0) {
     key = attemptKey(scope);
-    attemptKeys.set(scope, key);
+    builtinWeakMapSet.call(attemptKeys, scope, key);
   }
   return key;
 }
@@ -2139,14 +2155,14 @@ function withCoverageCarrier(carrier, callback) {
 }
 function assertionPhaseState(scope) {
   const key = attemptKey(scope);
-  const existing = state.assertionPhases.get(key);
+  const existing = builtinMapGet.call(state.assertionPhases, key);
   if (existing) {
     if (existing.phaseIds == null)
       existing.phaseIds = new Set(existing.phases.filter(phase => phase.kind === "assertion").map(phase => phase.id));
     return existing;
   }
   const created = { counter: 0, phases: [], phaseIds: new Set() };
-  state.assertionPhases.set(key, created);
+  builtinMapSet.call(state.assertionPhases, key, created);
   return created;
 }
 function openAssertionPhase(attempt, scope, operation, source) {
@@ -2155,10 +2171,10 @@ function openAssertionPhase(attempt, scope, operation, source) {
     kind: "assertion",
     operation,
     ...(source ? { source } : {}),
-    startedAtMs: Date.now()
+    startedAtMs: timeNow()
   };
-  attempt.phases.push(phase);
-  attempt.phaseIds.add(phase.id);
+  attempt.phases[attempt.phases.length] = phase;
+  builtinSetAdd.call(attempt.phaseIds, phase.id);
   // The records from here on may be this phase's (openLog).
   const open = state.open;
   open.lane = Number.NaN;
@@ -2168,7 +2184,7 @@ function openAssertionPhase(attempt, scope, operation, source) {
   return phase;
 }
 function finishAssertionPhase(phase, error) {
-  phase.endedAtMs = Date.now();
+  phase.endedAtMs = timeNow();
   phase.status = error === void 0 ? "passed" : "failed";
   if (error !== void 0)
     phase.error = error instanceof Error ? error.message : String(error);
@@ -2198,7 +2214,7 @@ const CARRIER_FRAME = /^\s*at AsyncLocalStorage\.run \(node:internal\//u;
 const OWN_ROOM = 24;
 function withStackRoom(callback) {
   const limit = Error.stackTraceLimit;
-  if (typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0)
+  if (typeof limit !== "number" || !(limit > 0 && limit < Infinity))
     return callback();
   Error.stackTraceLimit = limit + OWN_ROOM;
   try {
@@ -2211,7 +2227,7 @@ function withStackRoom(callback) {
 }
 function withinStackLimit(lines) {
   const limit = Error.stackTraceLimit;
-  if (typeof limit !== "number" || !Number.isFinite(limit) || limit < 0)
+  if (typeof limit !== "number" || !(limit >= 0 && limit < Infinity))
     return lines;
   let frames = 0;
   return lines.filter((line) => !/^\s*at /.test(line) || ++frames <= limit);
@@ -2301,7 +2317,7 @@ function withNodeAssertionPhase(operation, source, callback) {
   // firing inside the lexical wrapper. That path has no lexical source and
   // arrives as a lazy stack fallback, so the shape of `source` tells them
   // apart without comparing coordinates the transform has moved.
-  const nested = context.phaseId && assertionPhaseState(scope).phaseIds.has(context.phaseId);
+  const nested = context.phaseId && builtinSetHas.call(assertionPhaseState(scope).phaseIds, context.phaseId);
   if (nested && typeof source !== "string")
     return callback();
   // A lexical occurrence already identifies its source. Stack fallback is lazy
@@ -2318,7 +2334,7 @@ function withNodeAssertionPhase(operation, source, callback) {
   try {
     const result = withStackRoom(() => withCoverageCarrier({ version: 1, scope, phaseId: phase.id }, callback));
     if (result && typeof result.then === "function")
-      return Promise.resolve(result).then((value) => {
+      return promiseOf(result).then((value) => {
         finishAssertionPhase(phase);
         return value;
       }, (error) => {
@@ -2373,7 +2389,7 @@ function openNodeAssertionPhase(operation, source) {
   const scope = context.scope;
   if (!scope)
     return inertAssertionPhase;
-  const nested = context.phaseId && assertionPhaseState(scope).phaseIds.has(context.phaseId);
+  const nested = context.phaseId && builtinSetHas.call(assertionPhaseState(scope).phaseIds, context.phaseId);
   if (nested && typeof source !== "string")
     return inertAssertionPhase;
   if (typeof source === "function")
@@ -2407,7 +2423,7 @@ function openNodeAssertionPhase(operation, source) {
       if (!settle())
         return value;
       if (value && typeof value.then === "function")
-        return Promise.resolve(value).then((resolved) => {
+        return promiseOf(value).then((resolved) => {
           finish();
           return resolved;
         }, (error) => {
@@ -2562,7 +2578,7 @@ installServerChildPropagation();
  * against the attempt it claims to belong to without a lookup.
  */
 function phaseBelongsToAttempt(phaseId, attemptId) {
-  return typeof phaseId === "string" && typeof attemptId === "string" && attemptId.length > 0 && phaseId.startsWith(`${attemptId}:`);
+  return typeof phaseId === "string" && typeof attemptId === "string" && attemptId.length > 0 && builtinStartsWith.call(phaseId, `${attemptId}:`);
 }
 function currentPhaseId(context) {
   if (runtimeGlobal.__SUPERCOV_PHASE_ID__)
@@ -2710,7 +2726,7 @@ function noteSupport(scope) {
       lines.push({ served: scope.testId });
     }
   } else {
-    const now = Date.now();
+    const now = timeNow();
     if (now - supportNoted.lastUnscoped >= 5) {
       supportNoted.lastUnscoped = now;
       lines.push({ unscoped: now });
@@ -2968,7 +2984,7 @@ function recordPoint(slot, epoch) {
     return;
   slot.epoch = epoch;
   includePoint(state, slot);
-  if (recordBrowserEvent("hit", slot.id, void 0, Date.now(), currentPhaseId(void 0), "browser"))
+  if (recordBrowserEvent("hit", slot.id, void 0, timeNow(), currentPhaseId(void 0), "browser"))
     persistBrowser();
 }
 // A first hit's event, built as one literal in the order the spread helpers
@@ -3179,14 +3195,14 @@ function recordHit(module, index) {
     record(epoch, module, 4 * (4 * point + (selection & 3)) + 1);
 }
 function decodeProbeV2Vector(conditionCount, encoded, outcome) {
-  if (!Number.isSafeInteger(conditionCount) || conditionCount < 0 || conditionCount > 32 || !Number.isSafeInteger(encoded) || encoded < 0)
+  if (!isSafeInteger(conditionCount) || conditionCount < 0 || conditionCount > 32 || !isSafeInteger(encoded) || encoded < 0)
     return void 0;
   const values = [];
   let remaining = encoded;
   for (let index = 0; index < conditionCount; index += 1) {
     const digit = remaining % 3;
     values[index] = digit === 0 ? null : digit === 2;
-    remaining = Math.floor(remaining / 3);
+    remaining = floor(remaining / 3);
   }
   return remaining === 0 ? { values, outcome } : void 0;
 }
@@ -3208,7 +3224,7 @@ function recordVector(module, decision, encoded, value) {
     ids[ids.length] = 4 * (DECISION_KEYS * (module.decision + (first === 0 ? decision : first - 1)) + NARROW_VECTORS[width] + vector) + 2;
     return;
   }
-  if (width === void 0 || !Number.isSafeInteger(encoded) || encoded < 0)
+  if (width === void 0 || !isSafeInteger(encoded) || encoded < 0)
     return;
   // A short decision has a bounded set of vectors: this one's epoch, and its
   // key under a leading 1.
@@ -3420,7 +3436,6 @@ function valueV2(site, value) {
 // The state is on the global object, so copies of this runtime in one realm
 // agree on whether a module is loading.
 const valueReadStateKey = Symbol.for("supercov.valueReads");
-const capturedQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : void 0;
 function valueReadState() {
   let reads = globalThis[valueReadStateKey];
   if (reads === void 0) {
@@ -3450,10 +3465,10 @@ function markModuleLoading(file) {
     reads.loading.clear();
     reads.resetQueued = false;
   };
-  if (capturedQueueMicrotask !== void 0)
-    capturedQueueMicrotask(reset);
+  if (builtinQueueMicrotask !== void 0)
+    builtinQueueMicrotask(reset);
   else
-    Promise.resolve().then(reset);
+    promiseOf().then(reset);
 }
 function resumeV2(file, value) {
   try {
@@ -4224,7 +4239,7 @@ function recordDecision(id, vector) {
   }
   const key = vectorKey(vector);
   builtinMapSet.call(decision.vectors, key, vector);
-  if (recordBrowserEvent("decision", id, vector, Date.now(), currentPhaseId(void 0), "browser", key))
+  if (recordBrowserEvent("decision", id, vector, timeNow(), currentPhaseId(void 0), "browser", key))
     persistBrowser();
 }
 // All that is exported below, by the same names, where no `import` reaches: the

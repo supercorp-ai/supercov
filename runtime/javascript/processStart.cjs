@@ -23,6 +23,7 @@ const { fileURLToPath, pathToFileURL } = nodes("node:url");
 
 // Node's functions as they are before the program runs. A test may put its
 // own in their place, and what Supercov reads and writes goes past those.
+const { now: timeNow } = Date;
 const { chmodSync, closeSync, constants: { O_APPEND, O_CREAT, O_WRONLY }, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = fs;
 const ADDING = O_APPEND | O_CREAT | O_WRONLY;
 /**
@@ -197,6 +198,11 @@ function pathOf(name) {
     }
     return paths.get(name);
 }
+/**
+ * Whether a value is a URL, asked as Node's own `fs` asks: a test in a page's
+ * stand-in (jsdom's) has that page's URLs, and Node reads by those as well.
+ */
+const isURL = (value) => Boolean(value?.href && value.protocol && value.auth === undefined && value.path === undefined);
 /** What is held of the file a frame names: that of an ES module by its URL, or by its path where it was required. */
 function heldFile(name) {
     return maps.held.get(name) ?? (maps.held.size > 0 && typeof name === "string" && name.startsWith("file:") ? maps.held.get(pathOf(name)) : undefined);
@@ -693,7 +699,7 @@ function recordExecution(value) {
         const line = JSON.stringify({
             // As a number: the first date a process writes out has V8 read
             // the machine's time zone, half a millisecond of each process.
-            at: String(Date.now()),
+            at: String(timeNow()),
             pid: process.pid,
             ppid: process.ppid,
             ...value,
@@ -742,6 +748,7 @@ module.exports = {
     isMeasured,
     isNpm,
     isRewritten,
+    isURL,
     leaveAtOnce,
     localFile,
     makeDirectory,
@@ -766,6 +773,7 @@ module.exports = {
     setRuntime,
     setup,
     start,
+    timeNow,
     writeNodeTestProcessTime,
     writePlaywrightCacheWhole,
 };

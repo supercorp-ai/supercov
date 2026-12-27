@@ -14,7 +14,7 @@
 // copy with the process's runtime there, so a sandboxed script is measured.
 const { isAbsolute, resolve, sep } = require("node:path");
 const { fileURLToPath } = require("node:url");
-const { callSites, files, isRewritten, measuredFiles, part, relativePath } = require("./processStart.cjs");
+const { callSites, files, isRewritten, isURL, measuredFiles, part, relativePath } = require("./processStart.cjs");
 const { existsSync, readFileSync, realpathSync, statSync } = files;
 
 const workspace = resolve(__dirname, "../..") + sep;
@@ -40,7 +40,7 @@ const local = (file) => {
     }
     let absolute;
     try {
-        absolute = resolve(file instanceof URL ? fileURLToPath(file) : file);
+        absolute = resolve(isURL(file) ? fileURLToPath(file) : file);
     }
     catch {
         return undefined;

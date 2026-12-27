@@ -603,12 +603,14 @@ fn inline_instrumentation_map(
 /// V8 gives and takes back (`v8CoverageHook.cjs`): an object of functions by
 /// name, each what Node makes of a CommonJS file.
 const OWN_SCRIPT: &str = "own.cjs";
-/// The global names those files read most, which are parameters of the script:
-/// V8 looks a global name up anew wherever one is read, until the function
-/// that reads it has run some times, and most of theirs run a few times in a
-/// process.
-const OWN_SCRIPT_GLOBALS: &str = "Array, Boolean, Buffer, Error, JSON, Map, Math, Number, Object, \
-     Proxy, Reflect, Set, String, Symbol, WeakMap, globalThis, process";
+/// The global names those files read, which are parameters of the script. V8
+/// looks a global name up anew wherever one is read, until the function that
+/// reads it has run some times, and most of theirs run a few times in a
+/// process. And a test can replace any of them, or take it away.
+const OWN_SCRIPT_GLOBALS: &str = "Array, ArrayBuffer, Boolean, Buffer, Date, Error, Function, \
+     Int32Array, JSON, Map, Math, Number, Object, Promise, Proxy, Reflect, RegExp, Set, String, \
+     Symbol, TypeError, URL, URLSearchParams, Uint32Array, Uint8Array, WeakMap, WeakSet, \
+     globalThis, process, queueMicrotask";
 /// CommonJS files that are loaded some other way: by Node, by an instrumented
 /// file, by Jest in its own module system, on their own for V8's coverage, or
 /// as a program.

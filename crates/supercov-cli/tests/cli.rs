@@ -27335,6 +27335,94 @@ fn a_python_test_whose_process_ends_during_it_is_failed_and_credited() {
     contains_all(&summary, &["Passed      1", "Failed      1"]);
 }
 
+/// A JavaScript test can take a built-in away while the code it tests runs, or
+/// put one that throws in its place: zod's delete `Date`, `Set` and `Map` in
+/// turn, one of XState's has `Date.now` throw. Every global and every method of
+/// a built-in is taken here, for a call and for one that goes on after an
+/// `await`: the code does as it does without Supercov, and is measured.
+#[test]
+fn a_javascript_test_s_stand_ins_are_not_what_supercov_calls() {
+    let project = Project::empty("no-builtins");
+    project.write(".gitignore", ".supercov\n");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/price.js",
+        r#"export function price(each, count, member) {
+  let sum = 0;
+  for (let i = 0; i < count; i += 1) sum += each;
+  return member && count > 2 ? sum - 1 : sum;
+}
+export async function later(each, count) {
+  await null;
+  return count > 1 ? price(each, count, count > 2) : each;
+}
+"#,
+    );
+    project.write(
+        "test/price.test.js",
+        r#"import assert from 'node:assert/strict';
+import test from 'node:test';
+import { later, price } from '../src/price.js';
+
+const { defineProperty, getOwnPropertyDescriptor: described } = Object;
+const { deleteProperty, ownKeys } = Reflect;
+// What Supercov calls the methods it keeps by, and what Node's own hooks do.
+const left = new Set(['Function.prototype.call', 'Array.prototype.pop']);
+const taken = [];
+for (const name of ownKeys(globalThis))
+  if (name !== 'globalThis' && described(globalThis, name).configurable)
+    taken.push([String(name), globalThis, name]);
+for (const holder of ['Array', 'BigInt', 'Buffer', 'Date', 'Error', 'Function', 'JSON', 'Map', 'Math', 'Number', 'Object', 'process', 'Promise', 'Reflect', 'RegExp', 'Set', 'String', 'Symbol', 'Uint32Array', 'Uint8Array', 'URL', 'WeakMap', 'WeakSet'])
+  for (const [owner, label] of [[globalThis[holder], holder], [globalThis[holder].prototype, `${holder}.prototype`]])
+    for (const key of owner ? ownKeys(owner) : []) {
+      const name = `${label}.${String(key)}`;
+      const { configurable, value } = described(owner, key);
+      if (configurable && typeof value === 'function' && key !== 'constructor' && key !== 'then' && !left.has(name))
+        taken.push([name, owner, key]);
+    }
+function take([, owner, key]) {
+  const kept = described(owner, key);
+  if (owner === globalThis)
+    deleteProperty(owner, key);
+  else
+    defineProperty(owner, key, { ...kept, value() { throw new Error('taken away'); } });
+  return () => defineProperty(owner, key, kept);
+}
+
+test('nothing taken', async () => {
+  assert.equal(price(2, 2, true), 4);
+  assert.equal(await later(3, 1), 3);
+});
+for (const one of taken) {
+  test(`a call without <${one[0]}>`, () => {
+    const give = take(one);
+    let answer;
+    try { answer = price(3, 3, true); } finally { give(); }
+    assert.equal(answer, 8);
+  });
+  test(`a longer call without <${one[0]}>`, async () => {
+    const give = take(one);
+    let answer;
+    try { answer = await later(3, 3); } finally { give(); }
+    assert.equal(answer, 8);
+  });
+}
+"#,
+    );
+    passes_plainly(&project, &["node", "--test"]);
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    for name in ["Date", "Promise", "Date.now", "Math.trunc"] {
+        for (call, line) in [("a call", 4), ("a longer call", 8)] {
+            let test = format!("{call} without <{name}>");
+            let ran = project
+                .supercov(&["runs", "latest", "test", &test])
+                .succeeds();
+            let line = format!("line: src/price.js:{line}");
+            contains_all(&ran, &["outcome passed", &line]);
+        }
+    }
+}
+
 /// A test puts a stand-in for what its code calls, or takes it away, and
 /// that is still so as Supercov records what the test ran: the test gives it
 /// back in a cleanup. Each such test passes as it does without Supercov, is
