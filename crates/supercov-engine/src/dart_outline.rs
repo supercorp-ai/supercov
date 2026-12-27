@@ -158,6 +158,55 @@ fn extended(node: Node, source: &str) -> Option<String> {
     Some(written.collect::<Vec<_>>().join(" "))
 }
 
+/// What a file's program is made of beside it, as it is written there.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DartLoads {
+    /// What it imports, exports and has as its parts.
+    pub uris: Vec<String>,
+    /// Dart files its strings name.
+    pub named: Vec<String>,
+    /// Whether it starts isolates or programs that no string names.
+    pub starts: bool,
+}
+
+/// What loads for `source`: `None` where that cannot be read.
+pub(crate) fn loads(source: &str) -> Option<DartLoads> {
+    let tree = parse(source).ok()?;
+    let mut loads = DartLoads::default();
+    let mut programs = false;
+    let mut nodes = vec![(tree.root_node(), false)];
+    while let Some((node, directive)) = nodes.pop() {
+        let text = &source[node.byte_range()];
+        match node.kind() {
+            "string_literal" => {
+                let text = text.trim_matches(['r', '\'', '"']).to_owned();
+                if directive {
+                    loads.uris.push(text);
+                } else if text.ends_with(".dart") {
+                    loads.named.push(text);
+                }
+                continue;
+            }
+            "identifier" => {
+                programs |= text == "Process";
+                loads.starts |= matches!(text, "spawnUri" | "spawnHybridUri" | "spawnHybridCode");
+            }
+            _ => {}
+        }
+        let directive = matches!(node.kind(), "import_or_export" | "part_directive") || directive;
+        let mut cursor = node.walk();
+        let parts = node.named_children(&mut cursor);
+        // What `if (dart.library.io == 'true')` compares is no file.
+        nodes.extend(
+            parts
+                .filter(|part| !directive || part.kind() != "uri_test")
+                .map(|part| (part, directive)),
+        );
+    }
+    loads.starts |= programs && loads.named.is_empty();
+    Some(loads)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::source_units::{Code, code};

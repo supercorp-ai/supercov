@@ -216,7 +216,7 @@ fn joined(directory: &str, name: &str) -> String {
 }
 
 /// Where `path` leads from `directory`, both of the project: `None` out of it.
-fn resolve(directory: &str, path: &str) -> Option<String> {
+pub(crate) fn resolve(directory: &str, path: &str) -> Option<String> {
     let mut parts = Vec::new();
     for part in directory.split('/').chain(path.split('/')) {
         match part {

@@ -51,6 +51,8 @@ pub struct DartFileObligations {
     pub probes: BTreeMap<u64, GoProbe>,
     /// The probes each number proves.
     pub numbers: BTreeMap<u64, Vec<u64>>,
+    /// Where each point begins and ends.
+    pub ranges: BTreeMap<String, (usize, usize)>,
     /// How many numbers the file takes.
     pub taken: u64,
     /// The files it names as its parts.
@@ -261,6 +263,7 @@ struct Collector<'s, 't> {
     limitations: Vec<serde_json::Value>,
     probes: BTreeMap<u64, GoProbe>,
     numbers: BTreeMap<u64, Vec<u64>>,
+    ranges: BTreeMap<String, (usize, usize)>,
     taken: u64,
     edits: Vec<Edit>,
     library: Vec<(u32, bool)>,
@@ -293,7 +296,7 @@ pub(crate) fn parse(source: &str) -> Result<Tree, String> {
 }
 
 /// Where a node begins and ends.
-fn range(node: Node) -> (usize, usize) {
+pub(crate) fn range(node: Node) -> (usize, usize) {
     (node.start_byte(), node.end_byte())
 }
 
@@ -316,7 +319,7 @@ pub(crate) fn child<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
         .find(|child| child.kind() == kind)
 }
 
-fn field<'t>(node: Node<'t>, name: &str) -> Option<Node<'t>> {
+pub(crate) fn field<'t>(node: Node<'t>, name: &str) -> Option<Node<'t>> {
     node.child_by_field_name(name)
 }
 
@@ -355,7 +358,7 @@ fn executable(statement: Node) -> bool {
     }
 }
 
-fn unparenthesized(mut expression: Node) -> Node {
+pub(crate) fn unparenthesized(mut expression: Node) -> Node {
     while expression.kind() == "parenthesized_expression" {
         expression = children(expression)[0];
     }
@@ -377,7 +380,7 @@ fn throws(expression: Node) -> bool {
 }
 
 /// The operator of a decision: whether it is an "and".
-fn connective(node: Node) -> Option<bool> {
+pub(crate) fn connective(node: Node) -> Option<bool> {
     match node.kind() {
         "logical_and_expression" => Some(true),
         "logical_or_expression" => Some(false),
@@ -386,7 +389,7 @@ fn connective(node: Node) -> Option<bool> {
 }
 
 /// What a `!` is in front of.
-fn negated(node: Node) -> Option<Node> {
+pub(crate) fn negated(node: Node) -> Option<Node> {
     let operator = field(node, "operator")?;
     (node.kind() == "unary_expression" && operator.kind() == "negation_operator")
         .then(|| children(node)[1])
@@ -566,6 +569,7 @@ impl<'s, 't> Collector<'s, 't> {
             limitations: Vec::new(),
             probes: BTreeMap::new(),
             numbers: BTreeMap::new(),
+            ranges: BTreeMap::new(),
             taken: 0,
             edits: Vec::new(),
             library: Vec::new(),
@@ -650,6 +654,7 @@ impl<'s, 't> Collector<'s, 't> {
             }),
         };
         self.proves(number, target(id.clone()), at.0);
+        self.ranges.insert(id.clone(), at);
         self.points.push(PointMeta {
             id,
             kind,
@@ -2347,7 +2352,7 @@ fn unquoted(written: &str) -> String {
 
 /// Where an import can go without moving a line, in a file of these parts:
 /// nowhere in one that has none.
-fn import_place(top: &[Node]) -> Option<usize> {
+pub(crate) fn import_place(top: &[Node]) -> Option<usize> {
     let first = top
         .iter()
         .find(|node| !matches!(node.kind(), "script_tag" | "library_name"))?;
@@ -2463,6 +2468,7 @@ fn build_dart_obligations_for(
         },
         probes: collector.probes,
         numbers: collector.numbers,
+        ranges: collector.ranges,
         taken: collector.taken,
         parts,
         part_of,
