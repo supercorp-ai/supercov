@@ -67,7 +67,7 @@ as a value are decisions too:
 
 - In Java, Kotlin, Go and Rust every operand is a boolean, so `ok = a && b`
   is a decision over `a` and `b`. In PHP the two give a boolean whatever their
-  operands are, so it is one there too.
+  operands are, so it is one there too, as it is in C and C++.
 - In JavaScript, TypeScript, Python and Ruby, `&&` and `||` (`and`/`or`)
   return an operand. The left operand is always tested, and the right one is
   returned, so a compound left operand is the decision: `name = (a && b) ||
@@ -230,7 +230,9 @@ what the build compiled, so a bench or an example `cargo test` does not build
 is listed as not compiled. A Maven or Gradle project is measured by its source
 sets: `src/main` is source, `src/test` is tests. In a PHP project the source
 is what `phpunit.xml` includes as source, or else what `composer.json`
-autoloads.
+autoloads. In a C or C++ project it is what the build compiled, headers
+included, less tests, examples, benchmarks and copies of other projects
+(`third_party/`, `vendor/`, submodules).
 
 Inside the roots, tests, fixtures, tool scripts and configuration files are
 still recognised by their path and left out. A root you name settles what it

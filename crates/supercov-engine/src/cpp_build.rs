@@ -273,6 +273,26 @@ impl Build {
         (script, options)
     }
 
+    /// What the project's own scripts may have noted down as done: on or off,
+    /// and not shown to whoever sets the build up. An option may be, too.
+    fn noted(&self, root: &Path) -> BTreeSet<String> {
+        if !self.configured {
+            return BTreeSet::new();
+        }
+        // fault-site: cpp-build.noted
+        let text = fs::read(root.join(&self.directory).join("CMakeCache.txt"));
+        let entries = cache(&String::from_utf8_lossy(&text.unwrap_or_default()));
+        let hidden = entries.iter().filter(|entry| entry.kind == "INTERNAL");
+        let hidden = hidden.filter_map(|entry| entry.name.strip_suffix("-ADVANCED"));
+        let hidden = hidden.collect::<BTreeSet<_>>();
+        let noted = entries.iter().filter(|entry| {
+            entry.kind == "BOOL"
+                && !entry.name.starts_with("CMAKE_")
+                && hidden.contains(entry.name.as_str())
+        });
+        noted.map(|entry| entry.name.clone()).collect()
+    }
+
     /// The name its settings are kept by.
     fn script(&self) -> String {
         let name = self.directory.replace('/', "+");
@@ -306,8 +326,29 @@ impl Build {
         if !into.join("CMakeCache.txt").is_file() {
             let (script, options) = self.text(root, workspace);
             state.keep_text(&self.script(), script.as_bytes())?;
-            let mut arguments = vec!["-C".into(), state.0.join(self.script()).into_os_string()];
-            arguments.extend(options);
+            let arguments = |script: String| {
+                let script = state.0.join(script).into_os_string();
+                let mut arguments = vec![OsString::from("-C"), script];
+                arguments.extend(options.iter().cloned());
+                arguments
+            };
+            let mut first = arguments(self.script());
+            let noted = self.noted(root);
+            if !noted.is_empty() {
+                let lines = script.split_inclusive('\n').filter(|line| {
+                    let name = line
+                        .strip_prefix("set(")
+                        .and_then(|rest| rest.split(' ').next());
+                    name.is_none_or(|name| !noted.contains(name))
+                });
+                let without = format!("{}.without", self.script());
+                state.keep_text(&without, lines.collect::<String>().as_bytes())?;
+                let either = either(&first, &arguments(without), &into);
+                let script = format!("{}.either", self.script());
+                state.keep_text(&script, either.as_bytes())?;
+                first = vec!["-P".into(), state.0.join(script).into_os_string()];
+            }
+            let arguments = first;
             steps.push(Step {
                 name: "configure".into(),
                 arguments,
@@ -328,6 +369,22 @@ impl Build {
         }
         Ok(steps)
     }
+}
+
+/// A script that sets a build up as `first` does or, where that fails, as
+/// `second` does: what a build noted down as done is not done in the copy.
+fn either(first: &[OsString], second: &[OsString], into: &Path) -> String {
+    let quoted = |arguments: &[OsString]| {
+        let arguments = arguments.iter().map(|argument| argument.to_string_lossy());
+        let arguments = arguments.map(|argument| format!(" [==[{argument}]==]"));
+        arguments.collect::<String>()
+    };
+    format!(
+        "execute_process(COMMAND ${{CMAKE_COMMAND}}{} RESULT_VARIABLE failed)\nif(failed)\n  file(REMOVE_RECURSE [==[{}]==])\n  execute_process(COMMAND ${{CMAKE_COMMAND}}{} RESULT_VARIABLE failed)\nendif()\nif(failed)\n  message(FATAL_ERROR \"the project could not be configured\")\nendif()\n",
+        quoted(first),
+        into.display(),
+        quoted(second),
+    )
 }
 
 /// `value` with each path in one of `roots` one in `to`.

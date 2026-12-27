@@ -35,7 +35,7 @@ When it finishes, review the test change and coverage comparison in your
 conversation. Ask separately if you want a commit or pull request.
 
 No account, config file, import, custom reporter, or hosted service is required.
-Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, and PHP today.
+Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C, and C++ today.
 
 ## What the agent does
 
@@ -161,7 +161,9 @@ if anything is missing.
 - for Java and Kotlin, JDK 17 or newer, with Maven or Gradle;
 - for Python, CPython 3.9 or newer with pytest or unittest;
 - for Ruby, Ruby 3.3 or newer with RSpec, Minitest, test-unit or Cucumber;
-- for PHP, PHP 7.4 or newer with PHPUnit or Pest.
+- for PHP, PHP 7.4 or newer with PHPUnit or Pest;
+- for C and C++, Linux or macOS with GCC 9, Clang 14 or Apple Clang 15, or
+  newer, and CMake or a makefile.
 
 The CLI is a native binary. `npx supercov` picks the build for your operating
 system and architecture, and nothing is compiled on install; the same binary is

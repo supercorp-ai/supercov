@@ -561,6 +561,7 @@ jobs:
           SUPERCOV_REQUIRE_RUST_WASM: "1"
           SUPERCOV_REQUIRE_RUST_WORKER: "1"
           SUPERCOV_REQUIRE_PHP: "1"
+          SUPERCOV_REQUIRE_CPP: "1"
           # Each gate's time, kept with the slice's run.
           SUPERCOV_GATE_TIMINGS: ${{ runner.temp }}/out/gate-timings.tsv
           # And each test's, and its processor seconds; the merged libtest

@@ -309,6 +309,68 @@ fn within(places: &[usize], start: usize, end: usize) -> bool {
     places.get(from).is_some_and(|place| *place < end)
 }
 
+/// What is between braces that are no namespace's, from one to the other. Of
+/// an `#if` with an `#else`, the first part says how deep it leaves off.
+fn braces(lexed: &Lexed) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    // Where each that is open begins, or none for a namespace's.
+    let mut open = Vec::<Option<usize>>::new();
+    let mut conditions = Vec::<(Vec<Option<usize>>, Option<Vec<Option<usize>>>)>::new();
+    for (index, token) in lexed.tokens.iter().enumerate() {
+        match (lexed.directive(index), lexed.text(index)) {
+            (b"if" | b"ifdef" | b"ifndef", _) => conditions.push((open.clone(), None)),
+            (b"elif" | b"else" | b"elifdef" | b"elifndef", _) => {
+                if let Some((before, first)) = conditions.last_mut() {
+                    let left = std::mem::replace(&mut open, before.clone());
+                    first.get_or_insert(left);
+                }
+            }
+            (b"endif", _) => {
+                if let Some((_, Some(first))) = conditions.pop() {
+                    open = first;
+                }
+            }
+            (_, b"{") => {
+                let mut before = (0..index).rev().map(|index| (index, lexed.text(index)));
+                let mut language = false;
+                let namespace = before
+                    .by_ref()
+                    .take_while(|(_, text)| !matches!(*text, b"{" | b"}" | b";" | b")"))
+                    .any(|(index, text)| {
+                        let is_text = lexed.tokens[index].kind == TokenKind::Text;
+                        let named = language && text == b"extern";
+                        language = is_text;
+                        text == b"namespace" || named
+                    });
+                open.push((!namespace).then_some(token.start));
+            }
+            (_, b"}") => {
+                if let Some(Some(start)) = open.pop() {
+                    found.push((start, token.start));
+                }
+            }
+            _ => {}
+        }
+    }
+    let end = lexed.tokens.last().map_or(0, |token| token.end);
+    found.extend(open.into_iter().flatten().map(|start| (start, end)));
+    // Only the outermost say anything.
+    found.sort_unstable_by_key(|(start, end)| (*start, std::cmp::Reverse(*end)));
+    let mut outer = Vec::<(usize, usize)>::new();
+    for (start, end) in found {
+        if outer.last().is_none_or(|last| last.1 < start) {
+            outer.push((start, end));
+        }
+    }
+    outer
+}
+
+/// Whether `at` is between the two ends of one of `ranges`.
+fn inside(ranges: &[(usize, usize)], at: usize) -> bool {
+    let before = ranges.partition_point(|(start, _)| *start < at);
+    ranges[..before].last().is_some_and(|(_, end)| at <= *end)
+}
+
 fn text(text: &'static str) -> Piece {
     Piece::Text(Cow::Borrowed(text))
 }
@@ -406,6 +468,8 @@ struct Collector<'s> {
     calling: Vec<usize>,
     /// What is given to macros that may leave it out.
     left_out: Vec<(usize, usize)>,
+    /// What is in braces that are no namespace's.
+    braces: Vec<(usize, usize)>,
     /// The region each number is written in.
     written: Vec<usize>,
     /// The regions something of the declaration being read is in.
@@ -438,6 +502,7 @@ pub(crate) fn instrument(file: &str, source: &[u8], cpp: bool, macros: &Macros) 
     let lexed = Lexed::of(source);
     let regions = Regions::of(&lexed);
     let left_out = macros.left_out(&lexed);
+    let braces = braces(&lexed);
     let (leaving, calling) = (macros.leaving(&lexed), macros.calling(&lexed));
     let lines = lexed.tokens.iter();
     let lines = lines.filter(|token| token.kind == TokenKind::Directive);
@@ -455,6 +520,7 @@ pub(crate) fn instrument(file: &str, source: &[u8], cpp: bool, macros: &Macros) 
         leaving,
         calling,
         left_out,
+        braces,
         written: Vec::new(),
         used: BTreeSet::new(),
         guarded: false,
@@ -466,6 +532,11 @@ pub(crate) fn instrument(file: &str, source: &[u8], cpp: bool, macros: &Macros) 
     };
     collector.declarations(tree.root_node());
     collector.unread();
+    let mut tokens = collector.lexed.tokens.iter().rev();
+    let last = tokens.find(|token| token.kind != TokenKind::Directive);
+    if let Some(last) = last.copied() {
+        collector.mark_at(last.end);
+    }
     collector.finish()
 }
 
@@ -2189,6 +2260,14 @@ impl<'s> Collector<'s> {
     /// Behind a declaration, says which of the regions it is in, and of those
     /// in it, are compiled.
     fn mark(&mut self, node: Node) {
+        self.mark_at(node.end_byte());
+    }
+
+    fn mark_at(&mut self, mut end: usize) {
+        // What the grammar takes for the end of a class may be inside of it.
+        if inside(&self.braces, end) {
+            return;
+        }
         let used = std::mem::take(&mut self.used);
         let used = used.into_iter();
         let missing = used.filter(|region| !self.regions.all[*region].marked);
@@ -2196,7 +2275,6 @@ impl<'s> Collector<'s> {
         if missing.is_empty() {
             return;
         }
-        let mut end = node.end_byte();
         let next = self.lexed.tokens.get(self.token_at(end)).copied();
         if let Some(next) = next.filter(|next| self.source[next.start] == b';') {
             end = next.end;
@@ -2431,4 +2509,29 @@ fn has_branches(line: &[u8]) -> bool {
         }
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_in_braces_of_no_namespace_is_inside() {
+        let source = b"namespace a { int b; }\nextern \"C\" { int c; }\nstruct d {\n#if X\n int e() {\n#else\n int f() {\n#endif\n }\n int g;\n};\nint h;\nBEGIN\nstruct i { int j; ";
+        let lexed = Lexed::of(source);
+        let braces = braces(&lexed);
+        for (name, expected) in [
+            ("b;", false),
+            ("c;", false),
+            ("e()", true),
+            ("f()", true),
+            ("g;", true),
+            ("h;", false),
+            ("BEGIN", false),
+            ("j;", true),
+        ] {
+            let at = memchr::memmem::find(source, name.as_bytes()).unwrap();
+            assert_eq!(inside(&braces, at), expected, "{name}");
+        }
+    }
 }

@@ -57,9 +57,10 @@ const CONFIGURATION_FILES: [&str; 12] = [
 ];
 
 /// Directories that hold copies of other projects, without `-` and `_`.
-const VENDORED: [&str; 17] = [
+const VENDORED: [&str; 18] = [
     "3rd",
     "3rdparty",
+    "bundled",
     "catch2",
     "dependencies",
     "deps",
@@ -564,6 +565,9 @@ pub(crate) struct Plan {
     pub(crate) functions: Vec<(String, usize, usize)>,
 }
 
+/// Where that is kept. Another version of Supercov may write other probes.
+pub(crate) const DROPPED: &str = concat!("dropped-", env!("CARGO_PKG_VERSION"), ".json");
+
 /// What compilers refused of each file, for as long as it stays as it is.
 pub(crate) type Dropped = BTreeMap<String, (String, BTreeSet<u32>)>;
 
@@ -737,7 +741,7 @@ pub(crate) fn prepare_cpp_project(
     let mut layout = state.json::<Layout>("layout.json");
     let taken = planned.iter().map(|file| file.taken);
     layout.place(&files.sources.iter().zip(taken).collect::<Vec<_>>());
-    let before = state.json::<Dropped>("dropped.json");
+    let before = state.json::<Dropped>(DROPPED);
     let digests = crate::threads::parallel_map(&sources, |source| digest(source));
     let digests = files.sources.iter().cloned().zip(digests);
     let digests = digests.collect::<BTreeMap<_, _>>();
@@ -797,7 +801,7 @@ pub(crate) fn prepare_cpp_project(
     keep(&state.runtime().join("scv_rt.h"), RUNTIME.as_bytes())?;
     keep(&state.runtime().join("scv_hook.h"), HOOK.as_bytes())?;
     state.keep_json("layout.json", &layout)?;
-    state.keep_json("dropped.json", &dropped)?;
+    state.keep_json(DROPPED, &dropped)?;
     let planned = files.sources.iter().zip(planned);
     let planned = planned.map(|(file, planned)| (file.clone(), layout.files[file].0, planned));
     Ok(PreparedCppProject {

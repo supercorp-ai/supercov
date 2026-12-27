@@ -92,6 +92,23 @@ impl Definition {
         close.filter(|_| self.text(open) == mark)
     }
 
+    /// Whether an argument is in the size of an array it declares, as in
+    /// `static const char failed[(x) ? 1 : -1]`.
+    fn sizes_an_array(&self) -> bool {
+        (2..self.tokens.len()).any(|open| {
+            let word = |index: usize| {
+                let text = self.text(index);
+                self.tokens[index].kind == TokenKind::Word && !NOT_TYPES.contains(&text)
+            };
+            let close = self.closing(open, b"[");
+            word(open - 1)
+                && word(open - 2)
+                && close.is_some_and(|close| {
+                    (open..close).any(|index| self.is_a_parameter(self.text(index)))
+                })
+        })
+    }
+
     /// Whether it makes a string of an argument: `#x`, not `a##x`.
     fn keeps_text(&self) -> bool {
         let texts = self.texts().collect::<Vec<_>>();
@@ -186,6 +203,7 @@ const SPECIFIERS: &[&[u8]] = &[
     b"restrict",
     b"__restrict",
     b"__restrict__",
+    b"_Restrict",
     b"__inline",
     b"__inline__",
     b"__forceinline",
@@ -360,6 +378,7 @@ impl Macros {
                     && definition
                         .texts()
                         .any(|word| CONSTANTS_ONLY.contains(&word))
+                || definition.sizes_an_array()
         });
         self.labeling =
             self.spread(|definition| definition.texts().any(|word| CASES.contains(&word)));

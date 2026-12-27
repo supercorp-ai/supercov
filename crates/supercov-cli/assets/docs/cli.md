@@ -164,7 +164,7 @@ suite and any build it runs do less work. The probes that stay record exactly
 as in a run of every kind: each test reaches the same lines, statements and
 functions.
 
-Python, Ruby, Go, Java, Kotlin, PHP and Rust do the same: a run that leaves branches
+Python, Ruby, Go, Java, Kotlin, PHP, C, C++ and Rust do the same: a run that leaves branches
 out probes no decision, condition, short-circuit, loop, `try`, `match`, `case`,
 `switch` or `?` outcome, and records only statements and functions. Ruby keeps
 the probe of a decision or loop whose outcome is what proves a modifier
@@ -201,6 +201,8 @@ directory and says which it chose and why:
 | ... with `test/` | `bin/rails test`, or `bundle exec rake test` |
 | A `test` script in `composer.json` | `composer test` |
 | ... without one | `php artisan test` in a Laravel application, else the PHPUnit, Pest or other runner `composer.json` requires, from `vendor/bin` |
+| `enable_testing()` or `include(CTest)` in `CMakeLists.txt` | `ctest --test-dir build`, or the one directory the project is built in |
+| ... without it, a `test` or `check` target in a makefile | `make test`, or `make check` |
 
 npm's own placeholder script (`echo "Error: no test specified"`) is not a
 suite. Where two languages each name a command, or a language's files leave its

@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, php, rust, go, jvm, released). Empty runs every job except released."
+        description: "Comma-separated job names to run (node, runners, browsers, filesystems, python, ruby, php, cpp, rust, go, jvm, released). Empty runs every job except released."
         default: ""
         type: string
       os:
@@ -452,6 +452,48 @@ jobs:
         timeout-minutes: 15
         env:
           SUPERCOV_REQUIRE_PHP: "1"
+      # A failure here ends this commit's other runs too: no waiting on them.
+      - if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/stop-on-failure
+
+  cpp:
+    needs: plan
+    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',cpp,')) && fromJSON(needs.plan.outputs.jobs)['cpp'].run }}
+    name: C and C++, ${{ matrix.compiler }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).cpp.os }}
+        # What each system comes with, and the oldest GCC measured.
+        compiler: [clang, gcc, gcc-9]
+        exclude:
+          - { os: macos-latest, compiler: gcc }
+          - { os: macos-latest, compiler: gcc-9 }
+          - { os: ubuntu-24.04-arm, compiler: gcc-9 }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/stable-rust
+      # The Compatibility jobs' Rust cache, kept by main; restored only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compatibility
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/npm-ci
+      - run: cargo build -p supercov
+      - if: matrix.compiler == 'gcc-9'
+        run: sudo apt-get update -q && sudo apt-get install -yq g++-9
+      - run: npm run test:cpp
+        timeout-minutes: 15
+        env:
+          SUPERCOV_REQUIRE_CPP: "1"
+          CC: ${{ matrix.compiler }}
+          CXX: ${{ matrix.compiler == 'clang' && 'clang++' || matrix.compiler == 'gcc' && 'g++' || 'g++-9' }}
       # A failure here ends this commit's other runs too: no waiting on them.
       - if: failure() && github.event_name == 'pull_request'
         uses: ./.github/actions/stop-on-failure

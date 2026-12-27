@@ -19,7 +19,7 @@ use std::process::{Command, Output, Stdio};
 use object::{Object, ObjectSection};
 use serde::{Deserialize, Serialize};
 
-use crate::cpp_project::{Dropped, Layout, Plan, State, is_unit, replace};
+use crate::cpp_project::{DROPPED, Dropped, Layout, Plan, State, is_unit, replace};
 use crate::cpp_writer::{Edit, Mark};
 use crate::fault_fs as fs;
 use crate::fault_process::Launch;
@@ -527,7 +527,7 @@ impl Compile {
         let old = !clang && self.major() < Some(11);
         let precise = &precise[..precise.len() - usize::from(old)];
         let layout = self.state.json::<Layout>("layout.json");
-        let mut dropped = self.state.json::<Dropped>("dropped.json");
+        let mut dropped = self.state.json::<Dropped>(DROPPED);
         let mut files = BTreeMap::new();
         let mut last = String::new();
         for _ in 0..ROUNDS {
@@ -541,6 +541,7 @@ impl Compile {
             if blamed.is_empty() {
                 break;
             }
+            self.log("repaired.log", &last);
             for (file, sites) in blamed {
                 let known = files.get_mut(&file).and_then(Option::as_mut);
                 let known: &mut Known = known.expect("what is blamed was read");
@@ -550,23 +551,28 @@ impl Compile {
                 known.write(&self.state, &entry.1);
                 put_in_place(&self.place.workspace.join(&file), &known.text)?;
             }
-            self.state.keep_json("dropped.json", &dropped)?;
+            self.state.keep_json(DROPPED, &dropped)?;
         }
-        let refusal = last.lines().find(|line| line.contains("error"));
-        let refusal = refusal.map_or_else(
-            || String::from_utf8_lossy(&first.stderr).into_owned(),
-            str::to_owned,
-        );
-        let refused = self.state.0.join("refused.log");
-        // fault-site: cpp-compiler.repair.refused
-        let _ = fs::open_with(
-            std::fs::OpenOptions::new().create(true).append(true),
-            refused,
-        )
-        .and_then(|mut file| writeln!(file, "{}: {refusal}", self.asked.source().display()));
+        let first = String::from_utf8_lossy(&first.stderr);
+        self.log("refused.log", if last.is_empty() { &first } else { &last });
         let plain = self.plain().map_err(said)?;
         self.note(self.files_of_the_plain());
         Ok(plain.status.code().unwrap_or(1))
+    }
+
+    /// Keeps the first error in what a compiler `said`, for whoever wants to
+    /// know why a probe is missing.
+    fn log(&self, name: &str, said: &str) {
+        let refusal = said.lines().find(|line| line.contains("error"));
+        // fault-site: cpp-compiler.repair.refused
+        let _ = fs::open_with(
+            std::fs::OpenOptions::new().create(true).append(true),
+            self.state.0.join(name),
+        )
+        .and_then(|mut file| {
+            let source = self.asked.source().display();
+            writeln!(file, "{source}: {}", refusal.unwrap_or(said))
+        });
     }
 
     /// The project's files that [`Self::plain`] compiles.
@@ -744,6 +750,10 @@ impl Compile {
             if !layout.files.contains_key(&local) {
                 continue;
             }
+            // Where a template is used says nothing of what is wrong in it.
+            if said.ends_with(" requested here") || said.contains(" required from ") {
+                continue;
+            }
             let error = said.starts_with("error") || said.starts_with("fatal error");
             places.push((error, local, row, column));
         }
@@ -753,14 +763,15 @@ impl Compile {
         }
         // What errors point into, then what the notes beside them do, and only
         // then what is near, and at last all of a file that has any.
-        for (errors, near) in [
-            (true, None),
-            (false, None),
-            (true, Some(0)),
-            (false, Some(0)),
-            (true, Some(2)),
-            (true, Some(8)),
-            (true, Some(usize::MAX)),
+        for (errors, reach) in [
+            (true, Reach::Exact),
+            (false, Reach::Exact),
+            (true, Reach::PutIn),
+            (true, Reach::Near(0)),
+            (false, Reach::Near(0)),
+            (true, Reach::Near(2)),
+            (true, Reach::Near(8)),
+            (true, Reach::Near(usize::MAX)),
         ] {
             for (_, file, row, column) in places.iter().filter(|place| place.0 == errors) {
                 let known = files
@@ -769,7 +780,7 @@ impl Compile {
                 let Some(known) = known else {
                     continue;
                 };
-                let sites = known.around(*row, *column, near);
+                let sites = known.around(*row, *column, reach);
                 if !sites.is_empty() {
                     found.entry(file.clone()).or_default().extend(sites);
                 }
@@ -824,8 +835,56 @@ struct Known {
     plan: Plan,
     text: Vec<u8>,
     marks: Vec<Mark>,
-    /// Where the first line of the file is in the text.
-    begins: usize,
+    lines: Vec<Line>,
+}
+
+/// Which places an error may mean, from the surest on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// The one it gives, in what the author wrote.
+    Exact,
+    /// The one it gives, in a line that was put in.
+    PutIn,
+    /// All within so many lines, but for what says which regions are compiled.
+    Near(usize),
+}
+
+/// A line of the text: the number the compiler gives it, where it begins and
+/// ends, and whether it was put in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Line {
+    row: usize,
+    start: usize,
+    end: usize,
+    put_in: bool,
+}
+
+/// The lines of `text`. A `#line` numbers the next, and those
+/// before it that go beyond that number were put in with it.
+fn numbered(text: &[u8]) -> Vec<Line> {
+    let mut lines = Vec::<Line>::new();
+    let mut row = 1;
+    let mut start = 0;
+    while start < text.len() {
+        let end = memchr::memchr(b'\n', &text[start..]);
+        let end = end.map_or(text.len(), |length| start + length + 1);
+        lines.push(Line {
+            row,
+            start,
+            end,
+            put_in: false,
+        });
+        let line = String::from_utf8_lossy(&text[start..end]);
+        let next = line.strip_prefix("#line ");
+        let next = next.and_then(|number| number.trim_end().parse::<usize>().ok());
+        if let Some(next) = next {
+            let put_in = lines.iter_mut().rev().take_while(|line| line.row > next);
+            put_in.for_each(|line| line.put_in = true);
+        }
+        row = next.unwrap_or(row + 1);
+        start = end;
+    }
+    lines
 }
 
 impl Known {
@@ -837,7 +896,7 @@ impl Known {
             plan: state.plan(file)?,
             text: Vec::new(),
             marks: Vec::new(),
-            begins: 0,
+            lines: Vec::new(),
         };
         let none = BTreeSet::new();
         let without = dropped.get(file).map_or(&none, |(_, sites)| sites);
@@ -846,10 +905,19 @@ impl Known {
     }
 
     fn write(&mut self, state: &State, dropped: &BTreeSet<u32>) {
-        let (written, begins) = state.text(&self.source, &self.plan, dropped);
+        let (mut written, begins) = state.text(&self.source, &self.plan, dropped);
+        // The file itself begins behind the runtime.
+        self.lines = numbered(&written.text[begins..]);
+        for line in &mut self.lines {
+            line.start += begins;
+            line.end += begins;
+        }
+        for mark in &mut written.marks {
+            mark.start += begins;
+            mark.end += begins;
+        }
         self.text = written.text;
         self.marks = written.marks;
-        self.begins = begins;
     }
 
     /// The probes there still are in the functions of these names.
@@ -867,25 +935,36 @@ impl Known {
         sites.map(|(_, site)| site).collect()
     }
 
-    /// The smallest probe around a place, or every one within `near` lines.
-    fn around(&self, row: usize, column: usize, near: Option<usize>) -> BTreeSet<u32> {
-        let body = &self.text[self.begins..];
-        let mut starts = vec![0];
-        starts.extend(memchr::memchr_iter(b'\n', body).map(|at| at + 1));
-        let line = |row: usize| starts.get(row).copied().unwrap_or(body.len());
-        let row = row.saturating_sub(1);
-        let Some(near) = near else {
-            let at = (line(row) + column.saturating_sub(1)).min(body.len());
-            let around = self.marks.iter();
-            let around = around.filter(|mark| mark.start <= at && at < mark.end);
-            let smallest = around.min_by_key(|mark| mark.end - mark.start);
-            return smallest.into_iter().map(|mark| mark.site).collect();
+    /// The smallest probe around a place, or every one near it.
+    fn around(&self, row: usize, column: usize, reach: Reach) -> BTreeSet<u32> {
+        let near = match reach {
+            Reach::Near(near) => near,
+            _ => 0,
         };
-        let from = line(row.saturating_sub(near));
-        let to = line(row.saturating_add(near).saturating_add(1));
-        let near = self.marks.iter();
-        let near = near.filter(|mark| mark.start < to && mark.end > from);
-        near.map(|mark| mark.site).collect()
+        let put_in = reach == Reach::PutIn;
+        let lines = self.lines.iter();
+        // One line of the author's may be several of the text's.
+        let lines = lines.filter(|line| line.put_in == put_in && line.row.abs_diff(row) <= near);
+        let lines = lines.collect::<Vec<_>>();
+        let marks = self.marks.iter();
+        if matches!(reach, Reach::Near(_)) {
+            let near = marks.filter(|mark| {
+                let says_what = b"__SCV_MARK(";
+                let text = &self.text[mark.start..mark.end];
+                let mut lines = lines.iter();
+                lines.any(|line| mark.start < line.end && mark.end > line.start)
+                    && memchr::memmem::find(text, says_what).is_none()
+            });
+            return near.map(|mark| mark.site).collect();
+        }
+        let around = marks.filter(|mark| {
+            let mut places = lines
+                .iter()
+                .map(|line| (line.start + column.saturating_sub(1)).min(line.end));
+            places.any(|at| mark.start <= at && at < mark.end)
+        });
+        let smallest = around.min_by_key(|mark| mark.end - mark.start);
+        smallest.into_iter().map(|mark| mark.site).collect()
     }
 }
 
@@ -985,10 +1064,7 @@ mod tests {
         for (said, name) in [
             ("‘five()’", Some("five")),
             ("'a.A::f<int>(g(1), (2))'", Some("f")),
-            (
-                "‘n::max<A<3>, T>(1) [with T = int (*)(int)]’",
-                Some("max"),
-            ),
+            ("‘n::max<A<3>, T>(1) [with T = int (*)(int)]’", Some("max")),
             ("‘((const A*)this)->A::size()’", Some("size")),
             ("‘a.A::operator+(b)’", None),
             ("‘five’", None),
@@ -1026,6 +1102,27 @@ mod tests {
             ["arm-none-eabi-gcc-9.2", "gcc-14", "x86_64-linux-gnu-g++"]
         );
         assert!(names.contains("c++") && names.contains("ccache"));
+    }
+
+    #[test]
+    fn lines_are_numbered_as_the_compiler_numbers_them() {
+        let text = b"a\nb\n#if X\n#endif\n#line 2\n rest\nc";
+        let lines = numbered(text);
+        let lines = lines
+            .into_iter()
+            .map(|line| (line.row, line.put_in, &text[line.start..line.end]));
+        assert_eq!(
+            lines.collect::<Vec<_>>(),
+            [
+                (1, false, &b"a\n"[..]),
+                (2, false, b"b\n"),
+                (3, true, b"#if X\n"),
+                (4, true, b"#endif\n"),
+                (5, true, b"#line 2\n"),
+                (2, false, b" rest\n"),
+                (3, false, b"c")
+            ]
+        );
     }
 
     #[test]

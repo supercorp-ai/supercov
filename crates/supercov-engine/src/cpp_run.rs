@@ -19,7 +19,8 @@ use crate::cpp_evidence::{
 };
 use crate::cpp_manifest::{compiled, measure};
 use crate::cpp_project::{
-    CppFiles, Dropped, State, cpp_integrity_inputs, discover_cpp_files, prepare_cpp_project,
+    CppFiles, DROPPED, Dropped, State, cpp_integrity_inputs, discover_cpp_files,
+    prepare_cpp_project,
 };
 use crate::fault_fs as fs;
 use crate::frontend_protocol::validate_frontend_report_request;
@@ -389,7 +390,7 @@ pub fn run_direct_cpp(
             }
         }
         let ran = everything(&processes);
-        let dropped = state.json::<Dropped>("dropped.json");
+        let dropped = state.json::<Dropped>(DROPPED);
         let measured = measure(
             &mut project,
             &compiled(&state),

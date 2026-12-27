@@ -16,7 +16,7 @@ Scoring needs a [TypeSafe AI](https://typesafe.ai) API key. Set it locally in `T
 
 [Website](https://supercov.com) · [Documentation](https://supercov.com/docs) · [npm](https://www.npmjs.com/package/supercov) · [GitHub](https://github.com/supercorp-ai/supercov) · [Discord](https://discord.gg/CudcAH53yF)
 
-Supported languages: [JavaScript](https://supercov.com/docs/javascript) · [TypeScript](https://supercov.com/docs/javascript) · [Rust](https://supercov.com/docs/rust) · [Python](https://supercov.com/docs/python) · [Ruby](https://supercov.com/docs/ruby) · [Go](https://supercov.com/docs/go) · [Java](https://supercov.com/docs/java) · [Kotlin](https://supercov.com/docs/kotlin) · [PHP](https://supercov.com/docs/php).
+Supported languages: [JavaScript](https://supercov.com/docs/javascript) · [TypeScript](https://supercov.com/docs/javascript) · [Rust](https://supercov.com/docs/rust) · [Python](https://supercov.com/docs/python) · [Ruby](https://supercov.com/docs/ruby) · [Go](https://supercov.com/docs/go) · [Java](https://supercov.com/docs/java) · [Kotlin](https://supercov.com/docs/kotlin) · [PHP](https://supercov.com/docs/php) · [C](https://supercov.com/docs/cpp) · [C++](https://supercov.com/docs/cpp).
 
 In Claude Code, Codex and Gemini CLI you can also [install it as a plugin](#give-supercov-a-job).
 
@@ -315,10 +315,11 @@ Java and Kotlin have no registry of their own here, so a JVM project takes the b
 | [Java](https://supercov.com/docs/java) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- mvn test` |
 | [Kotlin](https://supercov.com/docs/kotlin) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- ./gradlew test` |
 | [PHP](https://supercov.com/docs/php) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- vendor/bin/phpunit` |
+| [C](https://supercov.com/docs/cpp) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- make test` |
+| [C++](https://supercov.com/docs/cpp) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- ctest --test-dir build` |
 | Zig | Coming soon | — | — |
-| C | Coming soon | — | — |
 
-The `npx` path requires Node.js 22 or newer; the other installs need no Node. Rust support currently uses Rust 1.95; cargo-nextest 0.9.138 and newer are supported. Python support requires CPython 3.9 or newer and measures pytest and unittest runs. Ruby support requires Ruby 3.3 or newer and measures RSpec, Minitest, test-unit and Cucumber runs. Go support requires Go 1.22 or newer and measures `go test`. Java and Kotlin support requires a JDK 17 or newer with Maven or Gradle, and measures every JUnit Platform engine -- JUnit 5, JUnit 4 through Vintage, Kotest and Spock -- as well as TestNG. PHP support requires PHP 7.4 or newer and measures PHPUnit, Pest and ParaTest runs, without Xdebug or PCOV.
+The `npx` path requires Node.js 22 or newer; the other installs need no Node. Rust support currently uses Rust 1.95; cargo-nextest 0.9.138 and newer are supported. Python support requires CPython 3.9 or newer and measures pytest and unittest runs. Ruby support requires Ruby 3.3 or newer and measures RSpec, Minitest, test-unit and Cucumber runs. Go support requires Go 1.22 or newer and measures `go test`. Java and Kotlin support requires a JDK 17 or newer with Maven or Gradle, and measures every JUnit Platform engine -- JUnit 5, JUnit 4 through Vintage, Kotest and Spock -- as well as TestNG. PHP support requires PHP 7.4 or newer and measures PHPUnit, Pest and ParaTest runs, without Xdebug or PCOV. C and C++ support requires GCC 9, Clang 14 or Apple Clang 15, or newer, on Linux or macOS, and measures what CMake or a makefile builds.
 
 ## Supported operating systems and architectures
 
@@ -330,7 +331,7 @@ The CLI is a single native binary. `npx supercov` selects the build for the mach
 | Linux | arm64, x64 | glibc 2.28 or newer (Debian 10, Ubuntu 18.10, RHEL 8 and later), or musl (Alpine); chosen automatically |
 | Windows | arm64, x64 | Windows 10 or newer |
 
-JavaScript, TypeScript, Python, Ruby, Rust, Go, Java, Kotlin and PHP suites are verified on Linux, macOS and Windows -- CPython 3.9 through 3.14 (on arm64 Windows, 3.9 and 3.10 as the x64 builds, since python.org publishes no arm64 build before 3.11), Ruby 3.3, 3.4 and 4.0, Go 1.22, 1.25, 1.26 and 1.27, and PHP 7.4, 8.4 and 8.6 (on arm64 Windows as the x64 builds, the only ones php.net publishes) on every one, and JDK 17 and 21 on every one that has them (Temurin publishes no 17 for arm64 Windows, so that pairing is 21 alone). Containers, VMs, and remote executors run the same Linux builds. Every release publishes the same binaries to npm, PyPI (`supercov-cli`, a wheel per platform) and RubyGems (`supercov`, a gem per platform except arm64 Windows, which Ruby has no platform for), and the source to crates.io (`supercov`).
+JavaScript, TypeScript, Python, Ruby, Rust, Go, Java, Kotlin and PHP suites are verified on Linux, macOS and Windows -- CPython 3.9 through 3.14 (on arm64 Windows, 3.9 and 3.10 as the x64 builds, since python.org publishes no arm64 build before 3.11), Ruby 3.3, 3.4 and 4.0, Go 1.22, 1.25, 1.26 and 1.27, and PHP 7.4, 8.4 and 8.6 (on arm64 Windows as the x64 builds, the only ones php.net publishes) on every one, and JDK 17 and 21 on every one that has them (Temurin publishes no 17 for arm64 Windows, so that pairing is 21 alone). C and C++ suites are verified on Linux and macOS; Windows is not supported yet. Containers, VMs, and remote executors run the same Linux builds. Every release publishes the same binaries to npm, PyPI (`supercov-cli`, a wheel per platform) and RubyGems (`supercov`, a gem per platform except arm64 Windows, which Ruby has no platform for), and the source to crates.io (`supercov`).
 
 ## Supported test suites
 
@@ -352,6 +353,8 @@ Supercov uses exact per-test attribution where an adapter is available. For othe
 | `go test` | Exact per test | Gremlins' mutants |
 | JUnit 5, JUnit 4, Kotest, Spock and TestNG | Exact per test | PIT's mutants |
 | PHPUnit, Pest and ParaTest | Exact per test | Not yet |
+| GoogleTest, Catch2, doctest and Unity | Exact per test | Not yet |
+| `ctest`, or any C or C++ program that is a test | Exact per program | Not yet |
 | RSpec | Exact example and before/example/after phase identity | mutant's mutants |
 | Minitest and test-unit | Exact test and setup/test/teardown identity | mutant's mutants |
 | Cucumber | Exact scenario and hook-phase identity | mutant's mutants |
@@ -405,7 +408,7 @@ steps:
 
 Without `command` it measures what `supercov test` finds: the `package.json`
 test script, `cargo test`, `go test ./...`, Maven, Gradle, pytest, RSpec, Rails,
-Rake, `composer test` or PHPUnit. It works with every supported language, keeps one comment up to date,
+Rake, `composer test`, PHPUnit, `ctest` or `make test`. It works with every supported language, keeps one comment up to date,
 marks the lines in the diff, and can fail the job below a floor
 (`min-changed-lines: 90`).
 No account, no upload token and no server: the report never leaves the runner.

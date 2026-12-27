@@ -1,7 +1,7 @@
 // Runs of one project started at the same moment each have a copy of the
 // project to themselves, and all of them are recorded.
 //
-//   node scripts/side-by-side.mjs python ruby go rust php node jvm
+//   node scripts/side-by-side.mjs python ruby go rust php cpp node jvm
 //
 // Each language gets one small project with a test that takes a moment, and
 // three measured runs of it are started together, twice: once with nothing
@@ -131,6 +131,14 @@ const PROJECTS = {
       'composer.json': '{ "autoload": { "files": ["src/price.php"] } }\n',
       'src/price.php': '<?php\n\nfunction half(int $price): float\n{\n    if ($price < 0) {\n        return 0;\n    }\n\n    return $price / 2;\n}\n',
       'tests/PriceTest.php': "<?php\n\nuse PHPUnit\\Framework\\TestCase;\n\nfinal class PriceTest extends TestCase\n{\n    public function testHalf(): void\n    {\n        usleep(500000);\n        $this->assertSame(5.0, half(10));\n    }\n}\n",
+    },
+  },
+  cpp: {
+    command: ['make', 'test'],
+    files: {
+      'Makefile': 'price_test: tests/price_test.c src/price.c\n\t$(CC) -o $@ $^\n\ntest: price_test\n\t./price_test\n\n.PHONY: test\n',
+      'src/price.c': 'int half(int price)\n{\n    if (price < 0) {\n        return 0;\n    }\n    return price / 2;\n}\n',
+      'tests/price_test.c': '#include <unistd.h>\n\nint half(int price);\n\nint main(void)\n{\n    usleep(500000);\n    return half(10) == 5 ? 0 : 1;\n}\n',
     },
   },
   jvm: {

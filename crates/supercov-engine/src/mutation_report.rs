@@ -315,6 +315,9 @@ pub fn language(file: &str) -> &'static str {
         "java" => "java",
         "kt" | "kts" => "kotlin",
         "php" => "php",
+        "c" => "c",
+        "cc" | "cpp" | "cxx" | "c++" | "h" | "hh" | "hpp" | "hxx" | "h++" | "inl" | "ipp"
+        | "tpp" => "cpp",
         "js" | "jsx" | "mjs" | "cjs" => "javascript",
         _ => "other",
     }
@@ -943,12 +946,13 @@ mod tests {
     fn languages_are_named_as_the_report_schema_names_them() {
         let named = [
             "a.ts", "a.TSX", "a.mts", "a.cts", "a.py", "a.pyi", "a.rs", "a.go", "a.rb", "A.java",
-            "a.kt", "a.kts", "a.php", "a.js", "a.jsx", "a.mjs", "a.cjs", "a.c", "Makefile",
+            "a.kt", "a.kts", "a.php", "a.js", "a.jsx", "a.mjs", "a.cjs", "a.c", "a.h", "a.cpp",
+            "Makefile",
         ]
         .map(language);
         assert_eq!(
             named.join(","),
-            "typescript,typescript,typescript,typescript,python,python,rust,go,ruby,java,kotlin,kotlin,php,javascript,javascript,javascript,javascript,other,other"
+            "typescript,typescript,typescript,typescript,python,python,rust,go,ruby,java,kotlin,kotlin,php,javascript,javascript,javascript,javascript,c,cpp,cpp,other"
         );
     }
 

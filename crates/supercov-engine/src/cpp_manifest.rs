@@ -37,6 +37,8 @@ enum Fate {
     LeftOut,
     /// Nothing says, and none of it ran.
     Unknown,
+    /// The compiler refused what would say so, and none of it ran.
+    Refused,
 }
 
 /// What compilers wrote down of the objects that are there now.
@@ -63,7 +65,12 @@ fn around_both(file: &CppFile, mut one: usize, mut other: usize) -> usize {
 
 /// The fate of each region of `file`: `marks` is what was compiled of it, and
 /// `ran` says of a number whether it was written.
-fn fates(file: &CppFile, marks: &BTreeSet<u32>, ran: impl Fn(u32) -> bool) -> Vec<Fate> {
+fn fates(
+    file: &CppFile,
+    marks: &BTreeSet<u32>,
+    refused: &BTreeSet<u32>,
+    ran: impl Fn(u32) -> bool,
+) -> Vec<Fate> {
     let mut reached = vec![false; file.regions.len()];
     let points = file
         .points
@@ -96,6 +103,7 @@ fn fates(file: &CppFile, marks: &BTreeSet<u32>, ran: impl Fn(u32) -> bool) -> Ve
             _ if reached => Fate::Compiled,
             Some(Fate::LeftOut) => Fate::LeftOut,
             _ if region.marked && marks.contains(&region.number) => Fate::Compiled,
+            _ if region.marked && refused.contains(&region.number) => Fate::Refused,
             _ if region.marked => Fate::LeftOut,
             _ => Fate::Unknown,
         });
@@ -163,10 +171,10 @@ impl Builder<'_> {
             let numbers = kept(&point.numbers);
             if fates[point.region] == Fate::Unknown {
                 count(&mut unknown, point.meta.clone());
-            } else if none(&point.numbers, &numbers) {
+            } else if fates[point.region] == Fate::Refused || none(&point.numbers, &numbers) {
                 count(&mut refused, point.meta.clone());
             }
-            if fates[point.region] == Fate::Unknown || self.unsaid(&numbers) {
+            if fates[point.region] != Fate::Compiled || self.unsaid(&numbers) {
                 self.out.manifest.unmeasured.push(point.meta.id.clone());
             }
             let id = point.meta.id.clone();
@@ -183,7 +191,7 @@ impl Builder<'_> {
             }
             let index = self.out.widths.len() as u32;
             self.out.widths.push(decision.meta.conditions.len() as u8);
-            let unknown = fates[decision.region] == Fate::Unknown || self.unseen;
+            let unknown = fates[decision.region] != Fate::Compiled || self.unseen;
             if unknown || dropped.contains(&decision.first) {
                 self.out.manifest.unmeasured.push(decision.meta.id.clone());
             } else {
@@ -200,7 +208,7 @@ impl Builder<'_> {
                     continue;
                 }
                 let numbers = kept(&arm.numbers);
-                if fates[arm.region] == Fate::Unknown || self.unsaid(&numbers) {
+                if fates[arm.region] != Fate::Compiled || self.unsaid(&numbers) {
                     self.out.manifest.unmeasured.push(alternative.id.clone());
                 }
                 let target = GoProbeTarget::Alternative {
@@ -311,7 +319,12 @@ pub(crate) fn measure(
     let mut unread = Vec::new();
     for (path, first, file) in std::mem::take(&mut project.planned) {
         let numbers = marks.get(path.as_str()).unwrap_or(&none);
-        let mut fates = fates(&file, numbers, |number| ran.contains(&(first + number)));
+        let refused = dropped.get(&path);
+        let refused = refused.filter(|(digest, _)| project.digests.get(&path) == Some(digest));
+        let refused = without(&file, refused.map(|(_, numbers)| numbers));
+        let mut fates = fates(&file, numbers, &refused, |number| {
+            ran.contains(&(first + number))
+        });
         let reached = fates.contains(&Fate::Compiled);
         builder.unseen = plain.contains(path.as_str());
         if builder.unseen {
@@ -322,15 +335,12 @@ pub(crate) fn measure(
             }
         }
         // Of a file whose whole is not known nothing is, unless some ran.
-        if !fates.contains(&Fate::Compiled) {
+        if !fates.contains(&Fate::Compiled) && !fates.contains(&Fate::Refused) {
             // A file of declarations leaves no mark.
             let empty = file.points.is_empty() && file.branches.is_empty();
             unread.push((path, if empty { EMPTY } else { UNREAD }));
             continue;
         }
-        let refused = dropped.get(&path);
-        let refused = refused.filter(|(digest, _)| project.digests.get(&path) == Some(digest));
-        let refused = without(&file, refused.map(|(_, numbers)| numbers));
         builder.first = first;
         builder.file(file, &fates, &refused);
         read.push(path);
