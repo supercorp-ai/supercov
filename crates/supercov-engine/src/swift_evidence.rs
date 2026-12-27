@@ -307,8 +307,8 @@ pub(crate) fn read_swift_evidence(
     bases: &[usize],
 ) -> Result<Recorded, String> {
     let mut recorded = Recorded::default();
-    for ((place, package), base) in packages.iter().zip(bases) {
-        let directory = crate::swift_build::evidence_in(place);
+    for (kept, base) in packages.iter().zip(bases) {
+        let directory = crate::swift_build::evidence_in(&kept.0);
         let unreadable = |error| format!("{}: {error}", directory.display());
         // fault-site: swift-evidence.read-dir
         let mut paths = fs::read_dir(&directory)
@@ -349,7 +349,7 @@ pub(crate) fn read_swift_evidence(
             }
         }
         #[cfg(target_os = "macos")]
-        crate::xcode_results::add(&mut recorded, package, &ending("results"))?;
+        crate::xcode_results::add(&mut recorded, &kept.1, &ending("results"))?;
         for path in ending("events").iter().chain(&ending("elsewhere")) {
             let mut bytes = fs::read(path).unwrap_or_default();
             if path.extension() == Some("elsewhere".as_ref()) {
