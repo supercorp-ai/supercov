@@ -318,6 +318,7 @@ pub fn language(file: &str) -> &'static str {
         "cs" => "cs",
         "dart" => "dart",
         "c" => "c",
+        "swift" => "swift",
         "js" | "jsx" | "mjs" | "cjs" => "javascript",
         ending if crate::cpp_project::is_source_ending(ending) => "cpp",
         _ => "other",
@@ -947,13 +948,13 @@ mod tests {
     fn languages_are_named_as_the_report_schema_names_them() {
         let named = [
             "a.ts", "a.TSX", "a.mts", "a.cts", "a.py", "a.pyi", "a.rs", "a.go", "a.rb", "A.java",
-            "a.kt", "a.kts", "a.php", "A.cs", "a.dart", "a.js", "a.jsx", "a.mjs", "a.cjs", "a.c",
-            "a.h", "a.cpp", "Makefile",
+            "a.kt", "a.kts", "a.php", "A.cs", "a.dart", "A.swift", "a.js", "a.jsx", "a.mjs",
+            "a.cjs", "a.c", "a.h", "a.cpp", "Makefile",
         ]
         .map(language);
         assert_eq!(
             named.join(","),
-            "typescript,typescript,typescript,typescript,python,python,rust,go,ruby,java,kotlin,kotlin,php,cs,dart,javascript,javascript,javascript,javascript,c,cpp,cpp,other"
+            "typescript,typescript,typescript,typescript,python,python,rust,go,ruby,java,kotlin,kotlin,php,cs,dart,swift,javascript,javascript,javascript,javascript,c,cpp,cpp,other"
         );
     }
 

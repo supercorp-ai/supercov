@@ -12,6 +12,18 @@ static class Library
 {
     public const string File = "Supercov.Runtime.dll";
 
+    /// <summary>Builds what runs a project's tests with one mutant after another, against the framework that the project is built for.</summary>
+    public static (int Code, string Said) Worker(string home, string to, CSharpCompilation tests)
+    {
+        var path = Path.Combine(home, "worker", "Worker.cs");
+        var worker = CSharpCompilation.Create(
+            "supercov-worker", [CSharpSyntaxTree.ParseText(System.IO.File.ReadAllText(path), new CSharpParseOptions(LanguageVersion.CSharp12), path)], tests.References,
+            new CSharpCompilationOptions(OutputKind.ConsoleApplication, optimizationLevel: OptimizationLevel.Release, nullableContextOptions: NullableContextOptions.Enable, warningLevel: 0));
+        using var file = System.IO.File.Create(Path.Combine(to, "supercov-worker.dll"));
+        var result = worker.Emit(file);
+        return result.Success ? (0, "") : (1, "what runs its tests does not compile: " + string.Join('\n', result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Take(4)));
+    }
+
     /// <summary>Builds it where it is not there: 0, or 1 and why it could not be.</summary>
     public static (int Code, string Said) Build(string home)
     {
