@@ -25,6 +25,7 @@ use crate::coverage_analysis::PointKind;
 use crate::coverage_report::{BranchAlternativeMeta, BranchMeta, DecisionMeta, PointMeta};
 use crate::cpp_lex::{Lexed, Lines, Token, TokenKind};
 use crate::cpp_macros::{Macros, Masked};
+use crate::cpp_mutants::{CppMutant, Mutable};
 use crate::cpp_natives::Natives;
 use crate::cpp_writer::{
     Condition, Decision, Edit, Flow, Insertion, Next, Piece, Rank, flat, sort,
@@ -109,6 +110,10 @@ pub(crate) struct CppFile {
     /// Each function by whether it is known to be `constexpr` and the last
     /// part of its name, and where it is.
     pub(crate) functions: Vec<((bool, String), usize, usize)>,
+    /// The mutants whose switches the copy has.
+    pub(crate) mutants: Vec<CppMutant>,
+    /// Where each of `points` is.
+    pub(crate) places: Vec<(usize, usize)>,
 }
 
 /// What nothing that runs is in.
@@ -508,10 +513,18 @@ struct Collector<'s> {
     out: CppFile,
     edits: Vec<Edit>,
     made: usize,
+    mutates: bool,
 }
 
 /// Plans the copy of a file.
-pub(crate) fn instrument(file: &str, source: &[u8], cpp: bool, macros: &Macros) -> CppFile {
+/// Where it `mutates`, the copy has a switch for each mutant too.
+pub(crate) fn instrument(
+    file: &str,
+    source: &[u8],
+    cpp: bool,
+    macros: &Macros,
+    mutates: bool,
+) -> CppFile {
     let masked = macros.mask(source);
     let mut parser = Parser::new();
     let grammar = if cpp {
@@ -556,6 +569,7 @@ pub(crate) fn instrument(file: &str, source: &[u8], cpp: bool, macros: &Macros) 
         out: CppFile::default(),
         edits: Vec::new(),
         made: 0,
+        mutates,
     };
     collector.declarations(tree.root_node());
     collector.unread();
@@ -698,6 +712,7 @@ impl<'s> Collector<'s> {
             region,
             numbers: by.to_vec(),
         });
+        self.out.places.push(at);
     }
 
     fn branch(
@@ -759,11 +774,16 @@ impl<'s> Collector<'s> {
     }
 
     fn insert(&mut self, at: usize, rank: Rank, site: u32, pieces: Vec<Piece>) {
+        self.replace((at, at), rank, site, pieces);
+    }
+
+    fn replace(&mut self, (at, end): (usize, usize), rank: Rank, site: u32, pieces: Vec<Piece>) {
         self.made += 1;
         self.edits.push(Edit::Insertion(Insertion {
             at,
             rank,
             site,
+            over: end - at,
             pieces,
         }));
     }
@@ -2173,6 +2193,9 @@ impl<'s> Collector<'s> {
         flow: Flow,
     ) -> [Vec<u32>; 2] {
         let place = (expression.start_byte(), expression.end_byte());
+        if self.mutates {
+            self.connect(expression);
+        }
         let ways = flow.ways();
         let first = self.numbers(place.0, ways.len());
         let inside = self.inside(&conditions);
@@ -2317,6 +2340,9 @@ impl<'s> Collector<'s> {
         let mut left = vec![node];
         while let Some(node) = left.pop() {
             let at = (node.start_byte(), node.end_byte());
+            if self.mutates {
+                self.mutate(node);
+            }
             match node.kind() {
                 "lambda_expression" => self.function(node),
                 "field_declaration_list" => self.class(node),
@@ -2371,6 +2397,184 @@ impl<'s> Collector<'s> {
                 _ => left.extend(children(node).into_iter().rev()),
             }
         }
+    }
+
+    // Mutants.
+
+    /// Puts a switch where an operator or a call has mutants.
+    fn mutate(&mut self, node: Node) {
+        let at = (node.start_byte(), node.end_byte());
+        let Some(found) = self.mutable(node) else {
+            return;
+        };
+        let operator = found.operator;
+        let operands = ["left", "right", "argument"].iter();
+        let operands = operands.filter_map(|field| node.child_by_field_name(field));
+        let plain = operands.map(|operand| {
+            let text = flat(self.source_of(operand))?;
+            String::from_utf8(text).ok()
+        });
+        let Some(plain) = plain.collect::<Option<Vec<_>>>() else {
+            return;
+        };
+        let site = self.numbers(at.0, found.mutants.len());
+        for (number, (mutator, replacement)) in (site..).zip(found.mutants) {
+            self.out.mutants.push(CppMutant {
+                number,
+                site,
+                mutator,
+                replacement,
+                at: operator,
+                whole: at,
+            });
+        }
+        let number = |offset: u32| Piece::Number(site + offset);
+        let shape = if self.cpp {
+            found.shape.in_cpp(&number)
+        } else {
+            found.shape.in_c(&number, &plain)
+        };
+        self.wrap(at, site, shape.before, shape.after);
+        if let Some(between) = shape.operator {
+            self.replace(operator, Rank::Between, site, between);
+        }
+    }
+
+    /// What mutants an expression has itself, where a switch can stand.
+    fn mutable(&self, node: Node) -> Option<Mutable> {
+        let at = (node.start_byte(), node.end_byte());
+        if !self.is_whole(at) || node.has_error() || !self.is_written(node) {
+            return None;
+        }
+        if node.kind() == "call_expression" {
+            let removable = self.is_a_statement(node) && !self.is_of_a_macro(node);
+            return removable.then(|| Mutable::call(at));
+        }
+        let operator = node.child_by_field_name("operator")?;
+        let first = operator.start_byte() == at.0;
+        let text = std::str::from_utf8(self.source_of(operator)).ok()?;
+        let found = Mutable::of(node.kind(), text, first)?;
+        let operands = ["left", "right", "argument"].iter();
+        let operands = operands.filter_map(|field| node.child_by_field_name(field));
+        let operands = operands.collect::<Vec<_>>();
+        let literal = |kinds: &[&str]| operands.iter().any(|node| kinds.contains(&node.kind()));
+        // What the compiler knows is no code, and text has no numbers in it.
+        let known = |node: &Node| matches!(node.kind(), "number_literal" | "char_literal");
+        let is_text = literal(&[
+            "string_literal",
+            "concatenated_string",
+            "raw_string_literal",
+        ]);
+        if operands.iter().all(known) || is_text {
+            return None;
+        }
+        Some(Mutable {
+            operator: (operator.start_byte(), operator.end_byte()),
+            ..found
+        })
+    }
+
+    /// Whether nothing takes what a call gives.
+    fn is_a_statement(&self, call: Node) -> bool {
+        let statement = call.parent();
+        let statement = statement.filter(|parent| parent.kind() == "expression_statement");
+        let block = statement.and_then(|statement| statement.parent());
+        // The last of GNU's `({ … })` is its value.
+        let of_a_value = block
+            .and_then(|block| block.parent())
+            .is_some_and(|around| around.kind() == "parenthesized_expression");
+        block.is_some() && !of_a_value
+    }
+
+    /// Whether a macro is what a call calls: what it stands for may be no
+    /// expression.
+    fn is_of_a_macro(&self, call: Node) -> bool {
+        let name = call.child_by_field_name("function");
+        name.is_none_or(|name| {
+            let name = self.source_of(name);
+            self.macros.is_a_macro(name) || crate::cpp_mutants::is_a_macro(name)
+        })
+    }
+
+    /// Puts a switch for each "and" and "or" of a decision around it: with
+    /// one of them on, the decision is the author's text with that one turned
+    /// around.
+    fn connect(&mut self, decision: Node) {
+        let mut connectives = Vec::new();
+        let first = self.written.len() as u32;
+        let Some(turned) = self.turned(decision, first, &mut connectives) else {
+            return;
+        };
+        let at = (decision.start_byte(), decision.end_byte());
+        let count = connectives.len() as u32;
+        self.numbers(at.0, connectives.len());
+        for (number, (operator, and, whole)) in (first..).zip(connectives) {
+            self.out.mutants.push(CppMutant {
+                number,
+                site: first,
+                mutator: "LogicalOperator",
+                replacement: if and { "||" } else { "&&" },
+                at: operator,
+                whole,
+            });
+        }
+        let which = if self.cpp {
+            let count = format!(", {count}>()?");
+            vec![
+                text("(::__scv::in<"),
+                Piece::Number(first),
+                Piece::Text(count.into()),
+            ]
+        } else {
+            let count = format!(", {count})?");
+            vec![
+                text("(__SCV_IN("),
+                Piece::Number(first),
+                Piece::Text(count.into()),
+            ]
+        };
+        let before = [which, turned, vec![text(":(")]].concat();
+        self.wrap(at, first, before, vec![text("))")]);
+    }
+
+    /// `node` as the author wrote it, on one line, with a switch at each "and"
+    /// and "or" in it: `a && b` is `!(!a || !b)`, so what turns one into the
+    /// other is to turn around what goes in and what comes out.
+    fn turned(
+        &self,
+        node: Node,
+        first: u32,
+        connectives: &mut Vec<((usize, usize), bool, (usize, usize))>,
+    ) -> Option<Vec<Piece>> {
+        let inner = unparenthesized(node);
+        let sides = inner
+            .child_by_field_name("left")
+            .zip(inner.child_by_field_name("right"));
+        if let Some(and) = self.connective(inner)
+            && let Some((left, right)) = sides
+        {
+            let operator = inner.child_by_field_name("operator")?;
+            let number = Piece::Number(first + connectives.len() as u32);
+            connectives.push((
+                (operator.start_byte(), operator.end_byte()),
+                and,
+                (inner.start_byte(), inner.end_byte()),
+            ));
+            let turn = |value: Vec<Piece>| {
+                let before = [text("(__SCV_K("), number.clone(), text(")!=!!(")];
+                [before.to_vec(), value, vec![text("))")]].concat()
+            };
+            let left = turn(self.turned(left, first, connectives)?);
+            let right = turn(self.turned(right, first, connectives)?);
+            let between = vec![text(if and { "&&" } else { "||" })];
+            return Some(turn([left, between, right].concat()));
+        }
+        if let Some(negated) = self.negated(inner) {
+            let negated = self.turned(negated, first, connectives)?;
+            return Some([vec![text("!(")], negated, vec![text(")")]].concat());
+        }
+        let plain = String::from_utf8(flat(self.source_of(node))?).ok()?;
+        Some(vec![Piece::Text(plain.into())])
     }
 
     /// Whether a call is a macro's that keeps the text of its arguments.
@@ -2677,7 +2881,7 @@ mod tests {
         let mut macros = Macros::default();
         macros.collect(source.as_bytes());
         macros.classify();
-        let plan = instrument("a.cpp", source.as_bytes(), true, &macros);
+        let plan = instrument("a.cpp", source.as_bytes(), true, &macros, false);
         let points = plan.points.iter();
         let of = |point: &CppPoint| (point.meta.line, point.numbers.clone());
         points.map(of).collect()
@@ -2688,7 +2892,7 @@ mod tests {
         let mut macros = Macros::default();
         macros.collect(source.as_bytes());
         macros.classify();
-        let plan = instrument("a.c", source.as_bytes(), false, &macros);
+        let plan = instrument("a.c", source.as_bytes(), false, &macros, false);
         let limits = plan
             .limitations
             .iter()

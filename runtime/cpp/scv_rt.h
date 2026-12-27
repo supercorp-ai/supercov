@@ -142,6 +142,14 @@ __SCV_SHARED void __scv_flush(unsigned kind, const char *name, unsigned length) 
     __scv_t = __scv_now(0);
 }
 
+#ifdef __SCV_MUTANTS
+/* In `scv_mut.h`. */
+extern void __scv_switch(void);
+extern void __scv_again(char **);
+extern void __scv_told(const char *, const char *);
+extern void __scv_settled(char);
+#endif
+
 #ifdef __linux__
 /* The command lines of what started this process: a test may be a script. */
 __SCV_SHARED void __scv_ancestors(void) {
@@ -189,13 +197,18 @@ __SCV_SHARED void __scv_exits(int status, void *nothing) {
 
 /* Runs before anything of the program does, once for each file of it: the first
    one counts. */
-__attribute__((weak, visibility("default"), __SCV_FIRST(constructor))) void __scv_start(int argc, char **argv) {
+__attribute__((weak, visibility("default"), __SCV_FIRST(constructor))) void __scv_start(int argc, char **argv, char **environment) {
     char path[4096];
     const char *folder;
     unsigned at = 0, end;
     int i, file, pid;
     if (__scv_s[0]) return;
     __scv_s[0] = 1;
+#ifdef __SCV_MUTANTS
+    __scv_switch();
+#else
+    (void)environment;
+#endif
     folder = __scv_getenv("SUPERCOV_CPP_EVIDENCE");
     if (!folder) return;
     pid = __scv_getpid();
@@ -233,6 +246,9 @@ __attribute__((weak, visibility("default"), __SCV_FIRST(constructor))) void __sc
     if (!__scv_getcwd(path + at, sizeof path - at)) path[at] = 0;
     __scv_flush(0, path, __scv_length(path));
     for (i = 0; i < argc; i++) __scv_flush(1, argv[i], __scv_length(argv[i]));
+#ifdef __SCV_MUTANTS
+    __scv_again(environment);
+#endif
 #ifdef __linux__
     __scv_ancestors();
     if (__scv_on_exit) __scv_on_exit(__scv_exits, 0);
@@ -261,6 +277,9 @@ __SCV_SHARED void __scv_outside(const char *suite) { __scv_flush(3, suite, __scv
 __SCV_SHARED void __scv_begins(const char *file, const char *test) {
     char text[4096];
     unsigned at = 0;
+#ifdef __SCV_MUTANTS
+    __scv_told(file, test);
+#endif
     while (file && *file && at < 2048) text[at++] = *file++;
     text[at++] = '\n';
     while (test && *test && at < sizeof text) text[at++] = *test++;
@@ -269,7 +288,12 @@ __SCV_SHARED void __scv_begins(const char *file, const char *test) {
 /* At the end of a file with a `main`: the program is of this file. */
 #define __SCV_PROGRAM(file) static __attribute__((constructor)) void __scv_program(void) { __scv_flush(7, file, __scv_length(file)); }
 /* `p` for one that passed, `f` that failed, `s` that was skipped. */
-__SCV_SHARED void __scv_ends(char how) { __scv_flush(5, &how, 1); }
+__SCV_SHARED void __scv_ends(char how) {
+#ifdef __SCV_MUTANTS
+    __scv_settled(how);
+#endif
+    __scv_flush(5, &how, 1);
+}
 
 #ifdef __cplusplus
 }
@@ -330,5 +354,8 @@ static __inline__ __attribute__((unused, always_inline)) _Bool __scv_way(int n) 
 #define __SCV_W __scv_way
 #define __SCV_XK(n) __SCV_X(n)
 #define __SCV_SEK __SCV_SE
+#endif
+#ifdef __SCV_MUTANTS
+#include "scv_mut.h"
 #endif
 #endif

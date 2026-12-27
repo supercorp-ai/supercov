@@ -1,0 +1,727 @@
+//! Runs the tests of C and C++ mutants, and says what each run shows.
+//!
+//! A mutant's tests run in the programs they were measured in, the cheapest
+//! first and several in one process. A failure counts only if the same tests
+//! pass in the same way without the mutant: tests may lean on others that ran
+//! before them, need more memory than a mutant is given, or stand in the way
+//! of each other. Then the whole program runs, then with more room, then
+//! alone in the copy itself.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::cpp_build::environment;
+use crate::cpp_evidence::{Case, Program};
+use crate::cpp_project::State;
+use crate::cpp_strong::{Results, Work, verdict};
+use crate::cpp_yard::Yard;
+use crate::fault_fs as fs;
+use crate::fault_process::Launch;
+use crate::strong_driver::StrongPass;
+use crate::strong_plan::Verdict;
+
+/// The frameworks, by the numbers they report as.
+const GOOGLETEST: usize = 1;
+const CATCH2: usize = 2;
+const DOCTEST: usize = 3;
+const UNITY: usize = 4;
+
+/// More names than this are not given to a process.
+const LONGEST: usize = 100_000;
+
+/// What starting a process costs besides the program, in microseconds.
+const SPAWN: u64 = 3_000;
+
+/// The least CPU time a run may take: far more than a short test needs, and
+/// little to wait for a loop that does not end.
+const LEAST: Duration = Duration::from_millis(200);
+
+/// The memory a program may have at first.
+#[cfg(target_os = "linux")]
+const MEMORY: u64 = 4 << 30;
+
+/// How a program runs, from the fastest to the one that disturbs it least.
+const PRIVATE: usize = 0;
+const ROOMY: usize = 1;
+const ALONE: usize = 2;
+
+/// Programs of a run that are one but for which of its tests they ran.
+struct Runnable {
+    program: Program,
+    /// The arguments with which it runs all of `program.cases`; none where
+    /// they are the tests of several processes.
+    whole: Option<Vec<String>>,
+    /// Whether it takes the names of tests to run.
+    selects: bool,
+    /// Whether it is no program of the build but what starts one.
+    script: bool,
+    /// Whether another program is what says how it went.
+    command: bool,
+    /// Microseconds before its first test and after its last.
+    start: u64,
+    way: AtomicUsize,
+    lock: RwLock<()>,
+}
+
+/// The name of a test as Catch2 reads it in a list of tests.
+fn escaped(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for letter in name.chars() {
+        if matches!(letter, '\\' | ',' | '[' | ']' | '"' | '*' | '~') {
+            out.push('\\');
+        }
+        out.push(letter);
+    }
+    out
+}
+
+/// Which of a program's arguments says what tests it runs.
+fn selection(program: &Program) -> Option<usize> {
+    let arguments = &program.arguments;
+    let starts = |names: &[&str]| {
+        let named = |argument: &String| names.iter().any(|name| argument.starts_with(name));
+        arguments.iter().skip(1).position(named).map(|at| at + 1)
+    };
+    match program.framework {
+        GOOGLETEST => starts(&["--gtest_filter="]),
+        DOCTEST => starts(&["--test-case=", "-tc=", "--dt-test-case=", "-dt-tc="]),
+        CATCH2 => {
+            let [case] = &program.cases[..] else {
+                return None;
+            };
+            let plain = |text: &str| text.replace('\\', "");
+            let same = |argument: &String| plain(argument) == plain(&case.name);
+            arguments.iter().skip(1).position(same).map(|at| at + 1)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a program with these arguments, none of which select tests, runs
+/// those it is given besides.
+fn takes_names(framework: usize, arguments: &[String]) -> bool {
+    match framework {
+        GOOGLETEST | DOCTEST | UNITY => true,
+        // A word may be what an option before it takes, or tests to run.
+        CATCH2 => {
+            let words = arguments.windows(2);
+            let mut words = words.filter(|pair| !pair[1].starts_with('-'));
+            words.all(|pair| pair[0].starts_with('-') && !pair[0].contains('='))
+        }
+        _ => false,
+    }
+}
+
+/// What a process is run with again: what it had, without what is Supercov's.
+fn own(environment: &[String]) -> Vec<String> {
+    let own = |word: &&String| !word.starts_with("SUPERCOV_CPP_");
+    environment.iter().filter(own).cloned().collect()
+}
+
+fn runnables(programs: &[Program]) -> Vec<Runnable> {
+    type Key = (usize, Vec<String>, PathBuf, Vec<String>, Option<String>);
+    let mut places = HashMap::<Key, usize>::new();
+    let mut out = Vec::<Runnable>::new();
+    for program in programs.iter().filter(|program| !program.cases.is_empty()) {
+        let mut rest = program.arguments.clone();
+        let selected = selection(program);
+        if let Some(at) = selected {
+            rest.remove(at);
+        }
+        let environment = own(&program.environment);
+        let judged = program.judged.clone();
+        let key = (
+            program.framework,
+            rest.clone(),
+            program.directory.clone(),
+            environment.clone(),
+            judged.as_ref().map(|(name, _)| name.clone()),
+        );
+        let of_tests = program.cases.iter().map(|case| case.microseconds);
+        let start = (program.milliseconds * 1000).saturating_sub(of_tests.sum());
+        if let Some(at) = places.get(&key) {
+            let known = &mut out[*at];
+            if known.program.arguments != program.arguments {
+                known.whole = None;
+            }
+            known.start = known.start.min(start);
+            let cases = &mut known.program.cases;
+            let names = cases.iter().map(|case| case.name.clone());
+            let names = names.collect::<BTreeSet<_>>();
+            let new = program.cases.iter();
+            cases.extend(new.filter(|case| !names.contains(&case.name)).cloned());
+            continue;
+        }
+        places.insert(key, out.len());
+        let binary = program.arguments.first().map_or("", String::as_str);
+        let command = judged.is_some() || program.redirected;
+        out.push(Runnable {
+            selects: takes_names(program.framework, &rest),
+            whole: Some(program.arguments.clone()),
+            script: program.framework == 0 && !crate::cpp_build::is_built(Path::new(binary)),
+            command,
+            start,
+            way: AtomicUsize::new(if command { ALONE } else { PRIVATE }),
+            lock: RwLock::new(()),
+            program: Program {
+                arguments: rest,
+                environment,
+                ..program.clone()
+            },
+        });
+    }
+    out
+}
+
+/// Some of a program's tests, by their places in it, or all of them.
+type Chosen = Option<Vec<usize>>;
+
+impl Runnable {
+    /// How long these tests took, and the program around them.
+    fn took(&self, chosen: &Chosen) -> Duration {
+        let time = |case: &Case| case.microseconds;
+        let tests = match chosen {
+            Some(chosen) => chosen.iter().map(|at| time(&self.program.cases[*at])).sum(),
+            None => self.program.cases.iter().map(time).sum::<u64>(),
+        };
+        Duration::from_micros(self.start + tests)
+    }
+
+    /// The runs that can show a mutant which these tests reached, each with
+    /// what it costs: the quickest tests first, as one of them often fails.
+    fn runs(&self, mut reached: Vec<usize>) -> Vec<(u64, Chosen)> {
+        let cases = &self.program.cases;
+        let whole = |cost| vec![(cost, None)];
+        let all = self.took(&None).as_micros() as u64 + SPAWN;
+        if !self.selects {
+            return whole(all);
+        }
+        let start = self.start + SPAWN;
+        reached.sort_by_key(|at| cases[*at].microseconds);
+        let mut runs = Vec::new();
+        let (mut cost, mut limit) = (0, start * 2);
+        let mut chunk = Vec::new();
+        for at in reached {
+            let time = cases[at].microseconds;
+            if cost + time > limit && !chunk.is_empty() {
+                runs.push((start + cost, std::mem::take(&mut chunk)));
+                limit = (limit * 4).max(time);
+                cost = 0;
+            }
+            cost += time;
+            chunk.push(at);
+        }
+        runs.push((start + cost, chunk));
+        let runs = runs.into_iter().map(|(cost, mut chunk)| {
+            chunk.sort_unstable();
+            let length = chunk.iter().map(|at| cases[*at].name.len() + 2);
+            let every = chunk.len() == cases.len() && self.whole.is_some();
+            let whole = every || length.sum::<usize>() > LONGEST;
+            (cost, (!whole).then_some(chunk))
+        });
+        runs.collect()
+    }
+
+    /// The arguments and the settings with which these tests run.
+    fn arguments(&self, chosen: &Chosen) -> (Vec<String>, Option<(&'static str, String)>) {
+        if let (None, Some(whole)) = (chosen, &self.whole) {
+            return (whole.clone(), None);
+        }
+        let mut arguments = self.program.arguments.clone();
+        let cases = &self.program.cases;
+        let names = match chosen {
+            Some(chosen) => chosen.iter().map(|at| cases[*at].name.as_str()).collect(),
+            None => cases
+                .iter()
+                .map(|case| case.name.as_str())
+                .collect::<Vec<_>>(),
+        };
+        // Without names it runs every test it has.
+        if names.iter().map(|name| name.len() + 2).sum::<usize>() > LONGEST {
+            return (arguments, None);
+        }
+        match self.program.framework {
+            GOOGLETEST => (arguments, Some(("GTEST_FILTER", names.join(":")))),
+            CATCH2 => {
+                let names = names.into_iter().map(escaped);
+                arguments.push(names.collect::<Vec<_>>().join(","));
+                (arguments, None)
+            }
+            DOCTEST => {
+                // Not every version can have a comma in a name; all take `?`
+                // for any letter.
+                let names = names.into_iter().map(|name| name.replace(['\\', ','], "?"));
+                let names = names.collect::<Vec<_>>().join(",");
+                arguments.push(format!("--test-case={names}"));
+                (arguments, None)
+            }
+            UNITY => (arguments, Some(("SUPERCOV_CPP_TESTS", names.join("\n")))),
+            _ => (arguments, None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Passed,
+    Failed,
+    TimedOut,
+}
+
+/// What a run showed.
+struct Ran {
+    ended: Ended,
+    /// How many tests a framework began, and the name of the last.
+    began: usize,
+    last: String,
+}
+
+impl Ran {
+    /// Whether every one of `chosen` ran, where that is known.
+    fn complete(&self, chosen: &Chosen) -> bool {
+        self.ended != Ended::Passed || self.began >= chosen.as_ref().map_or(0, Vec::len)
+    }
+}
+
+/// Stops what runs too long. A process that waits takes no CPU time.
+#[derive(Default)]
+struct Watch(Mutex<HashMap<i32, Instant>>);
+
+impl Watch {
+    fn patrol(&self, over: &std::sync::atomic::AtomicBool) {
+        while !over.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+            let now = Instant::now();
+            let running = self.0.lock().expect("what runs");
+            for (process, _) in running.iter().filter(|(_, limit)| **limit < now) {
+                stop(*process);
+            }
+        }
+    }
+}
+
+/// Ends a process and everything it started.
+fn stop(leader: i32) {
+    // SAFETY: the group is the process's own, made for it when it began, and
+    // the process is not waited for before it is out of the watch.
+    unsafe { libc::kill(-leader, libc::SIGKILL) };
+}
+
+/// The mutant of a run: its number, and what it is to a program under test.
+type On<'a> = Option<(u32, &'a str)>;
+
+struct Judge<'a> {
+    programs: Vec<Runnable>,
+    watch: Watch,
+    /// Where the workers' own directories are.
+    yards: PathBuf,
+    workers: AtomicUsize,
+    /// When the measured tests began.
+    first: SystemTime,
+    workspace: &'a Path,
+    /// The user's command, and what it runs with.
+    command: &'a [String],
+    environment: Vec<(OsString, OsString)>,
+    /// One at a time runs what is not one of the programs.
+    commands: Mutex<()>,
+    /// Whether these tests pass without a mutant.
+    controls: Mutex<HashMap<(usize, Chosen, usize), bool>>,
+    results: &'a Results,
+    runs: AtomicUsize,
+}
+
+thread_local! {
+    static YARD: RefCell<Option<Yard>> = const { RefCell::new(None) };
+}
+
+impl Judge<'_> {
+    /// Runs these tests in this way.
+    fn execute(&self, at: usize, chosen: &Chosen, way: usize, on: On) -> Ran {
+        let runnable = &self.programs[at];
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        let (_shared, _alone) = if way == ALONE {
+            (None, Some(runnable.lock.write()))
+        } else {
+            (Some(runnable.lock.read()), None)
+        };
+        let _command = runnable.command.then(|| self.commands.lock());
+        YARD.with_borrow_mut(|yard| {
+            let yard = yard.get_or_insert_with(|| {
+                let worker = self.workers.fetch_add(1, Ordering::Relaxed);
+                Yard::new(self.yards.join(worker.to_string()), self.first)
+            });
+            yard.begin();
+            let page = yard.page();
+            let mut command = self.dressed(runnable, chosen, way, yard);
+            command
+                .env("SUPERCOV_CPP_TEST", &page)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some((number, name)) = on {
+                command
+                    .env("SUPERCOV_CPP_MUTANT", number.to_string())
+                    .env(crate::strong_driver::ACTIVE_MUTANT, name);
+            }
+            let ended = self.start(command, runnable.took(chosen), way);
+            // fault-site: cpp-judge.page
+            let told = fs::read(&page).unwrap_or_default();
+            yard.restore();
+            let began = told
+                .first_chunk()
+                .map_or(0, |count| u32::from_le_bytes(*count));
+            let text = told.get(5..).unwrap_or_default();
+            let text = text.split(|byte| *byte == 0).next().unwrap_or_default();
+            let text = String::from_utf8_lossy(text);
+            Ran {
+                ended,
+                began: began as usize,
+                last: text.split_once('\n').map_or("", |(_, name)| name).into(),
+            }
+        })
+    }
+
+    /// The command that runs these tests: in the worker's own copy of their
+    /// directory, or in the one they were measured in.
+    fn dressed(
+        &self,
+        runnable: &Runnable,
+        chosen: &Chosen,
+        way: usize,
+        yard: &mut Yard,
+    ) -> Command {
+        let program = &runnable.program;
+        if let Some((name, build)) = &program.judged {
+            let mut command = Command::new("ctest");
+            let name = regex_escaped(name);
+            command
+                .args(["-R", &format!("^{name}$")])
+                .current_dir(build)
+                .env_clear()
+                .envs(self.environment.iter().map(|(name, value)| (name, value)));
+            return command;
+        }
+        if program.redirected {
+            let mut command = Command::new(&self.command[0]);
+            command
+                .args(&self.command[1..])
+                .current_dir(self.workspace)
+                .env_clear()
+                .envs(self.environment.iter().map(|(name, value)| (name, value)));
+            return command;
+        }
+        let (arguments, setting) = runnable.arguments(chosen);
+        let private = way != ALONE;
+        // A script may write where it is told to.
+        let mut placed = |value: &str| {
+            if private && runnable.script {
+                yard.path(value, self.workspace)
+            } else {
+                value.to_owned()
+            }
+        };
+        let named = Path::new(&arguments[0]);
+        let binary = if named.components().count() > 1 {
+            program.directory.join(named)
+        } else {
+            named.to_owned()
+        };
+        let mut command = Command::new(binary);
+        command.arg0(&arguments[0]).env_clear();
+        for argument in &arguments[1..] {
+            command.arg(placed(argument));
+        }
+        for word in &program.environment {
+            if let Some((name, value)) = word.split_once('=') {
+                command.env(name, placed(value));
+            }
+        }
+        if let Some((name, value)) = setting {
+            command.env(name, value);
+        }
+        if private {
+            command.current_dir(yard.enter(&program.directory));
+            for name in ["TMPDIR", "TEST_TMPDIR", "TEMP", "TMP"] {
+                command.env(name, yard.temporary());
+            }
+        } else {
+            command.current_dir(&program.directory);
+        }
+        command
+    }
+
+    fn start(&self, mut command: Command, took: Duration, way: usize) -> Ended {
+        let times = if way == PRIVATE { 10 } else { 40 };
+        let processor = (took * times).max(LEAST);
+        let wall = (processor * 2).max(Duration::from_secs(2));
+        let timer = libc::itimerval {
+            it_interval: libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            it_value: libc::timeval {
+                tv_sec: processor.as_secs() as _,
+                tv_usec: processor.subsec_micros() as _,
+            },
+        };
+        let limited = way == PRIVATE;
+        // SAFETY: `setitimer` and `setrlimit` only change the new process,
+        // and allocate nothing.
+        unsafe {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                if limited {
+                    let memory = libc::rlimit {
+                        rlim_cur: MEMORY,
+                        rlim_max: MEMORY,
+                    };
+                    libc::setrlimit(libc::RLIMIT_AS, &memory);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = limited;
+                let none = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::setrlimit(libc::RLIMIT_CORE, &none);
+                libc::setitimer(libc::ITIMER_PROF, &timer, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        command.process_group(0);
+        // fault-site: cpp-judge.start
+        let Ok(mut child) = command.launch() else {
+            return Ended::Failed;
+        };
+        let leader = child.id().cast_signed();
+        let registered = crate::child_signal_guard::register_group(&child);
+        let running = || self.watch.0.lock().expect("what runs");
+        running().insert(leader, Instant::now() + wall);
+        // SAFETY: waits for this process without reaping it, so that its
+        // number, and its group's, stay its own until what it left is ended.
+        unsafe {
+            let mut about: libc::siginfo_t = std::mem::zeroed();
+            while libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut about,
+                libc::WEXITED | libc::WNOWAIT,
+            ) != 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+            }
+        }
+        running().remove(&leader);
+        stop(leader);
+        drop(registered);
+        match child.wait() {
+            Ok(status) if status.success() => Ended::Passed,
+            Ok(status) if matches!(status.signal(), Some(libc::SIGPROF | libc::SIGKILL)) => {
+                Ended::TimedOut
+            }
+            _ => Ended::Failed,
+        }
+    }
+
+    /// Whether these tests pass in this way without a mutant.
+    fn sound(&self, at: usize, chosen: &Chosen, way: usize) -> bool {
+        let key = (at, chosen.clone(), way);
+        let known = |controls: &Mutex<HashMap<_, bool>>| {
+            controls.lock().expect("the controls").get(&key).copied()
+        };
+        if let Some(known) = known(&self.controls) {
+            return known;
+        }
+        let ran = self.execute(at, chosen, way, None);
+        let sound = ran.ended == Ended::Passed && ran.complete(chosen);
+        // What a stop ended says nothing of the tests.
+        if !self.results.stopped() {
+            let mut controls = self.controls.lock().expect("the controls");
+            controls.insert(key, sound);
+        }
+        sound
+    }
+
+    /// How these tests end with the mutant, or nothing where they fail
+    /// without it as well; and the way that said so.
+    fn run(&self, at: usize, chosen: &Chosen, on: On) -> Option<(Ran, usize)> {
+        let way = self.programs[at].way.load(Ordering::Relaxed);
+        let ways = [PRIVATE, ROOMY, ALONE]
+            .into_iter()
+            .filter(|next| *next >= way);
+        let part = chosen.iter().map(|chosen| (Some(chosen.clone()), way));
+        for (chosen, way) in part.chain(ways.map(|way| (None, way))) {
+            let ran = self.execute(at, &chosen, way, on);
+            if self.results.stopped() {
+                return None;
+            }
+            let shown = ran.complete(&chosen) && ran.ended == Ended::Passed
+                || ran.ended != Ended::Passed && self.sound(at, &chosen, way);
+            if shown {
+                self.programs[at].way.fetch_max(way, Ordering::Relaxed);
+                return Some((ran, way));
+            }
+        }
+        // The next mutant need not find out again.
+        self.programs[at].way.fetch_max(ALONE, Ordering::Relaxed);
+        None
+    }
+
+    /// A mutant's verdict, and the program and the way that reached it.
+    fn verdict(&self, work: &Work, tests: &HashMap<&str, Vec<(usize, usize)>>) -> Settled {
+        let started = Instant::now();
+        let mut reached = BTreeMap::<usize, BTreeSet<usize>>::new();
+        for (program, case) in work.tests.iter().filter_map(|id| tests.get(id)).flatten() {
+            reached.entry(*program).or_default().insert(*case);
+        }
+        let mut runs = Vec::new();
+        for (at, cases) in reached {
+            let cases = cases.into_iter().collect();
+            let these = self.programs[at].runs(cases).into_iter();
+            runs.extend(these.map(|(cost, chosen)| (cost, at, chosen)));
+        }
+        runs.sort_by_key(|(cost, ..)| *cost);
+        let name = format!("{}#{}", work.mutant.file, work.mutant.index);
+        let on = Some((work.number, name.as_str()));
+        let mut out = verdict("survived", "");
+        out.reason = None;
+        let mut unsound = None;
+        let none = runs.is_empty();
+        let mut by = None;
+        for (_, at, chosen) in runs {
+            let program = &self.programs[at].program;
+            out.tests += chosen.as_ref().map_or(program.cases.len(), Vec::len) as u64;
+            let Some((ran, way)) = self.run(at, &chosen, on) else {
+                unsound = Some(at);
+                continue;
+            };
+            if ran.ended != Ended::Passed {
+                let of_that_name = |case: &&Case| case.name == ran.last;
+                let case = program.cases.iter().find(of_that_name);
+                let first = chosen.as_ref().map_or(0, |chosen| chosen[0]);
+                let case = case.unwrap_or(&program.cases[first]);
+                let timed_out = ran.ended == Ended::TimedOut;
+                out.status = if timed_out { "timeout" } else { "killed" }.into();
+                out.killed_by = Some(case.id.clone());
+                by = Some((at, way));
+                break;
+            }
+        }
+        if by.is_none()
+            && let Some(at) = unsound
+        {
+            let program = self.programs[at].program.arguments.join(" ");
+            out.status = "error".into();
+            out.reason = Some(format!("`{program}` also fails without a mutant"));
+        } else if none {
+            out.status = "error".into();
+            out.reason = Some("nothing says how its tests are run".into());
+        }
+        out.duration_ms = started.elapsed().as_millis() as u64;
+        Settled { verdict: out, by }
+    }
+}
+
+struct Settled {
+    verdict: Verdict,
+    by: Option<(usize, usize)>,
+}
+
+/// A name as ctest's regular expressions have it.
+fn regex_escaped(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for letter in name.chars() {
+        if matches!(
+            letter,
+            '\\' | '.' | '[' | ']' | '(' | ')' | '*' | '+' | '?' | '^' | '$' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(letter);
+    }
+    out
+}
+
+/// Runs `work` and records its verdicts; says how many programs it started.
+pub(crate) fn judge(
+    pass: &StrongPass,
+    workspace: &Path,
+    state: &State,
+    programs: &[Program],
+    work: &[Work],
+    results: &Results,
+) -> Result<usize, String> {
+    let first = programs.iter().map(|program| program.began).min();
+    let first = SystemTime::UNIX_EPOCH + Duration::from_nanos(first.unwrap_or_default());
+    let inherited =
+        crate::rust_runtime::measured_environment(std::env::vars_os(), None, &pass.run_id);
+    let yards = pass.strong.results.with_file_name("yards");
+    let judge = Judge {
+        programs: runnables(programs),
+        watch: Watch::default(),
+        yards: yards.clone(),
+        workers: AtomicUsize::new(0),
+        first,
+        workspace,
+        command: &pass.command,
+        environment: environment(state, inherited),
+        commands: Mutex::new(()),
+        controls: Mutex::default(),
+        results,
+        runs: AtomicUsize::new(0),
+    };
+    let mut tests = HashMap::<&str, Vec<(usize, usize)>>::new();
+    for (at, runnable) in judge.programs.iter().enumerate() {
+        for (case, known) in runnable.program.cases.iter().enumerate() {
+            tests.entry(&known.id).or_default().push((at, case));
+        }
+    }
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let workers = crate::go_strong::workers();
+    let settle = |these: &[usize]| {
+        let next = AtomicUsize::new(0);
+        let settled = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            let worker = |_| {
+                crate::threads::spawn_scoped(scope, || {
+                    while let Some(at) = these.get(next.fetch_add(1, Ordering::Relaxed))
+                        && !results.stopped()
+                    {
+                        let done = judge.verdict(&work[*at], &tests);
+                        results.record(&work[*at].mutant.id, &done.verdict);
+                        settled.lock().expect("the verdicts").push((*at, done.by));
+                    }
+                })
+            };
+            drop(
+                (0..workers.min(these.len()))
+                    .map(worker)
+                    .collect::<Vec<_>>(),
+            );
+        });
+        settled.into_inner().expect("the verdicts")
+    };
+    std::thread::scope(|scope| {
+        let _watch = crate::threads::spawn_scoped(scope, || judge.watch.patrol(&over));
+        let settled = settle(&(0..work.len()).collect::<Vec<_>>());
+        // A kill from before its program was found to need another way may be
+        // the doing of what ran beside it.
+        let again = settled.into_iter().filter(|(_, by)| {
+            by.is_some_and(|(at, way)| way < judge.programs[at].way.load(Ordering::Relaxed))
+        });
+        settle(&again.map(|(at, _)| at).collect::<Vec<_>>());
+        over.store(true, Ordering::Relaxed);
+    });
+    if !crate::strong_driver::keeps_work_directories(std::env::var_os(crate::strong_driver::KEEP)) {
+        // fault-site: cpp-judge.yards
+        let _ = fs::remove_dir_all(&yards);
+    }
+    Ok(judge.runs.into_inner())
+}

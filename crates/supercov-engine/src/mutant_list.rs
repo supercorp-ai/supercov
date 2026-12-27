@@ -152,6 +152,7 @@ pub fn language_of_path(path: &str) -> Option<&'static str> {
         "rs" => RUST,
         "rb" => "ruby",
         "go" => "go",
+        ending if crate::cpp_project::is_source_ending(ending) => crate::cpp_mutants::CPP,
         "java" | "kt" | "kts" | "scala" | "groovy" => "jvm",
         _ => return None,
     })
@@ -289,6 +290,7 @@ pub(crate) fn list_from_sources(
             }
             RUST => list_rust_mutants(root, &files),
             crate::go_mutants::GO => crate::go_mutants::list_mutants(root, &files),
+            crate::cpp_mutants::CPP => crate::cpp_mutants::list_mutants(root, &files),
             crate::python_mutants::PYTHON => crate::python_mutants::list_mutants(root, &files),
             // `language_of_path` names no language but those above and Ruby.
             other => {

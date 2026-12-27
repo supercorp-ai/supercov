@@ -14,14 +14,16 @@ use std::time::{Instant, SystemTime};
 use crate::cpp_build::{Says, builds, configured_in, environment, is_built, recording};
 use crate::cpp_compiler::{Place, make_tools};
 use crate::cpp_evidence::{
-    Naming, cpp_coverage_model, cpp_declaration, credit, declared, everything, listed, name_kinds,
-    read_processes,
+    CppRecorded, Naming, cpp_coverage_model, cpp_declaration, credit, declared, everything, judged,
+    listed, name_kinds, read_processes,
 };
-use crate::cpp_manifest::{compiled, measure};
+use crate::cpp_manifest::{Measured, compiled, measure};
+use crate::cpp_mutants::{BuiltMutants, of_the_build};
 use crate::cpp_project::{
     CppFiles, DROPPED, Dropped, State, cpp_integrity_inputs, discover_cpp_files,
     prepare_cpp_project,
 };
+use crate::cpp_strong::Again;
 use crate::fault_fs as fs;
 use crate::frontend_protocol::validate_frontend_report_request;
 use crate::integrity::{FrontendIntegrityInputs, create_explicit_run_integrity};
@@ -29,6 +31,7 @@ use crate::lifecycle::{
     ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
     recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
 };
+use crate::mutant_list::{CandidateMutant, MutantsFile};
 use crate::orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan};
 use crate::owned_evidence::{OwnedRunInputs, build_frontend_run};
 use crate::process_supervision::{CommandSpec, SupervisionOptions};
@@ -95,8 +98,22 @@ fn integrity_of(
         .map_err(said)
 }
 
+/// What the project's code and tests are.
+pub(crate) fn digests_of(
+    root: &Path,
+    files: &CppFiles,
+) -> Result<BTreeMap<String, String>, String> {
+    let names = files.sources.iter().chain(&files.tests).collect::<Vec<_>>();
+    let read = crate::threads::parallel_map(&names, |file| {
+        // fault-site: cpp-run.digests-of
+        let text = fs::read(root.join(file)).map_err(|error| format!("{file}: {error}"))?;
+        Ok(((*file).clone(), crate::cpp_project::digest(&text)))
+    });
+    read.into_iter().collect()
+}
+
 /// What lasts from one run of a copy to the next, beside it.
-fn state_of(root: &Path, workspace: &Path) -> State {
+pub(crate) fn state_of(root: &Path, workspace: &Path) -> State {
     let name = root.file_name().unwrap_or_default().to_string_lossy();
     let beside = workspace.parent().unwrap_or(workspace);
     State(beside.join(format!(".{name}.cpp")))
@@ -176,6 +193,283 @@ fn carried(root: &Path, previous: &Path, builds: &[String], current: bool) -> Ve
     carried
 }
 
+/// What a run of the command in the copy has to know.
+pub(crate) struct InCopy<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) command: &'a [String],
+    pub(crate) run_id: &'a str,
+    pub(crate) program: &'a Path,
+    pub(crate) lock: &'a ProjectLock,
+    /// Whether the copy has a switch for each mutant.
+    pub(crate) mutates: bool,
+    /// Whether what the command writes is put into the project.
+    pub(crate) keeps_outputs: bool,
+}
+
+/// What it left.
+pub(crate) struct RanInCopy {
+    pub(crate) state: State,
+    pub(crate) workspace: PathBuf,
+    pub(crate) measured: Measured,
+    pub(crate) recorded: CppRecorded,
+    pub(crate) mutants: BTreeMap<String, Vec<CandidateMutant>>,
+    pub(crate) exit_code: i32,
+    ended: Instant,
+    timings: RunTimings,
+}
+
+impl InCopy<'_> {
+    /// Copies the project, builds it, and runs the command there.
+    pub(crate) fn run(
+        &self,
+        files: CppFiles,
+        diagnostics: &mut dyn Write,
+        recorded_in: &std::cell::RefCell<Option<PathBuf>>,
+    ) -> Result<RanInCopy, String> {
+        let (root, lock) = (self.root, self.lock);
+        let adapter_started = Instant::now();
+        let ambient = std::env::vars().collect::<BTreeMap<_, _>>();
+        let says = Says::of(root, &expanded_command(root, self.command));
+        let needed = builds(root, &files, &says);
+
+        let workspace_started = Instant::now();
+        recover_cached_workspace(root, lock).map_err(said)?;
+        let previous = cached_workspace_path(root, lock);
+        let state = state_of(root, &previous);
+        Again::forget(&state);
+        let current = needed
+            .iter()
+            .all(|build| build.is_current(&state, root, &previous));
+        let reused = carried(root, &previous, &configured_in(&previous), current);
+        // The project's own builds are of sources without probes.
+        let mut left = built_files(root);
+        left.extend(
+            files
+                .builds
+                .iter()
+                .filter(|build| !build.is_empty())
+                .cloned(),
+        );
+        left.extend(files.products.iter().cloned());
+        left.extend(
+            reused
+                .iter()
+                .map(|path| path.to_string_lossy().replace('\\', "/")),
+        );
+        if files.builds.iter().any(String::is_empty) {
+            left.insert("CMakeCache.txt".into());
+        }
+        let own = files.sources.iter().chain(&files.tests).map(String::as_str);
+        let settings = files
+            .configuration_files
+            .iter()
+            .filter_map(|file| file.to_str());
+        let kept = own
+            .chain(settings)
+            .filter_map(|file| Some(file.split_once('/')?.0));
+        let kept = kept
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let asked = Asked {
+            linked: &[],
+            kept: &kept,
+        };
+        let (workspace, replaced) =
+            replace_workspace_as_asked(root, lock, &reused, &left, asked).map_err(said)?;
+        let workspace_preparation_ms = elapsed_ms(workspace_started);
+
+        let roots =
+            ExplicitSourceRoots::from_environment_in(root, &workspace, &ambient).map_err(said)?;
+        let evidence = state.evidence();
+        remove_scratch_tree_deferred(root, &evidence).map_err(said)?;
+        // fault-site: cpp-run.evidence
+        fs::create_dir_all(&evidence).map_err(said)?;
+        let mut project =
+            prepare_cpp_project(&workspace, &state, files, roots.as_ref(), self.mutates)?;
+        if let Some(replaced) = replaced {
+            keep_times(&replaced, &workspace);
+            remove_scratch_tree_deferred(root, &replaced).map_err(said)?;
+        }
+        hide_rewritten_files(&workspace, &project.rewritten);
+        state.keep_json("digests.json", &project.digests)?;
+        let place = Place {
+            root: root.to_owned(),
+            workspace: workspace.clone(),
+            builds: needed.iter().map(|build| build.directory.clone()).collect(),
+        };
+        state.keep_json("place.json", &place)?;
+        let paths = std::env::var_os("PATH").unwrap_or_default();
+        make_tools(&state, self.program, &paths)?;
+        let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
+        let _ = writeln!(
+            diagnostics,
+            "[supercov] detected C or C++; instrumenting {} source file(s) in isolated workspace {}",
+            project.planned.len(),
+            workspace.display()
+        );
+
+        let names = console_names(root, &workspace);
+        let inherited =
+            crate::rust_runtime::measured_environment(std::env::vars_os(), None, self.run_id);
+        let environment = environment(&state, inherited);
+        let command =
+            |program: OsString, arguments: Vec<OsString>, captured: Option<PathBuf>| CommandSpec {
+                program,
+                arguments,
+                cwd: workspace.clone(),
+                environment: Some(environment.clone()),
+                captured_output: captured,
+                keep_failed_output: false,
+                console: Some(names.clone()),
+            };
+        let mut preparation = Vec::new();
+        for build in &needed {
+            for step in build.steps(&state, root, &workspace, &says)? {
+                let log = state
+                    .0
+                    .join(format!("{}-{}.log", step.name, preparation.len()));
+                let _ = fs::remove_file(&log);
+                preparation.push(ExecutionPhase {
+                    name: step.name,
+                    kind: PhaseKind::Build,
+                    command: command("cmake".into(), step.arguments, Some(log)),
+                });
+            }
+        }
+        let test = self.command[1..].iter().map(OsString::from).collect();
+        let mut test = command(self.command[0].clone().into(), test, None);
+        test.environment
+            .get_or_insert_default()
+            .push(recording(&state));
+        let plan = ExecutionPlan {
+            preparation,
+            test: ExecutionPhase {
+                name: "test".into(),
+                kind: PhaseKind::Test,
+                command: test,
+            },
+        };
+        let options = SupervisionOptions::from_environment().map_err(said)?;
+        // What is in the copy now is Supercov's; what the command adds to
+        // it or changes is the command's, and belongs in the project.
+        let before = workspace_output_baseline(&workspace).map_err(said)?;
+        let started = SystemTime::now();
+        let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(())).map_err(said)?;
+        let phases = execution.phases.iter();
+        let prepared = phases.filter(|phase| phase.kind != PhaseKind::Test);
+        let instrumented_build_ms = prepared.map(|phase| phase.duration_ms as f64).sum::<f64>();
+        let tested = execution
+            .phases
+            .iter()
+            .find(|phase| phase.kind == PhaseKind::Test);
+        let test_command_ms = tested.map_or(0.0, |phase| phase.duration_ms as f64);
+        let rewritten = project.rewritten.iter().map(PathBuf::from);
+        if self.keeps_outputs {
+            let outputs = sync_outputs_of(
+                CommandOutputs::Cpp,
+                root,
+                &workspace,
+                &before,
+                &rewritten.collect(),
+            )
+            .map_err(said)?;
+            for line in describe_command_outputs(&outputs) {
+                let _ = writeln!(diagnostics, "{line}");
+            }
+        }
+        if let Some(signal) = execution.interrupted_signal {
+            return Err(format!(
+                "the test command was interrupted by {}; no run was published",
+                signal.name()
+            ));
+        }
+        let exit_code = execution.exit_code;
+        if tested.is_none() {
+            return Err(format!(
+                "the project does not build in Supercov's copy of it (cmake exited {exit_code}); its own output above says why, and no run was published"
+            ));
+        }
+
+        let publication_started = Instant::now();
+        let processes = read_processes(&evidence)?;
+        if processes.is_empty() {
+            return Err(nothing_recorded(&self.command.join(" "), exit_code));
+        }
+        recorded_in.replace(Some(evidence));
+        let configured = configured_in(&workspace);
+        let mut tests = Vec::new();
+        for build in &configured {
+            let log = workspace.join(build).join("Testing/Temporary/LastTest.log");
+            // One of a run before this is not what ctest ran now.
+            let written = fs::metadata(&log).and_then(|metadata| metadata.modified());
+            if written.is_ok_and(|written| written >= started) {
+                // fault-site: cpp-run.last-test-log
+                let text = fs::read(&log).map_err(said)?;
+                let mut ran = listed(&String::from_utf8_lossy(&text));
+                let build = workspace.join(build);
+                let (places, judged) = places_of_tests(&build);
+                for test in &mut ran {
+                    test.file = places.get(&test.name).cloned();
+                    test.judged = judged.contains(&test.name);
+                    test.build.clone_from(&build);
+                }
+                tests.extend(ran);
+            }
+        }
+        let ran = everything(&processes);
+        let dropped = state.json::<Dropped>(DROPPED);
+        let compiled = compiled(&state);
+        let listed = if self.mutates {
+            of_the_build(&state, &project, &compiled, &dropped)?
+        } else {
+            BuiltMutants::default()
+        };
+        let measured = measure(&mut project, &compiled, &dropped, &ran, roots.as_ref())?;
+        if measured.files == 0 {
+            return Err(
+                "the command compiled none of the source files Supercov measures, so there is nothing to report; if it runs programs that were built before, have it build them; no run was published"
+                    .into(),
+            );
+        }
+        let files = [&project.files.tests[..], &project.files.sources].concat();
+        let naming = Naming {
+            workspace: &workspace,
+            builds: &configured,
+            files: &files,
+            tests: project.files.tests.len(),
+        };
+        let recorded = credit(processes, tests, &naming, &measured, exit_code);
+        if self.mutates {
+            Again {
+                command: self.command.to_vec(),
+                digests: digests_of(root, &project.files)?,
+                numbers: listed.numbers,
+                programs: recorded.programs.clone(),
+            }
+            .keep(&state)?;
+        }
+        std::mem::forget(project);
+        Ok(RanInCopy {
+            state,
+            workspace,
+            measured,
+            recorded,
+            mutants: listed.mutants,
+            exit_code,
+            ended: publication_started,
+            timings: RunTimings {
+                initialization_ms: 0.0,
+                workspace_preparation_ms,
+                adapter_setup_ms,
+                instrumented_build_ms,
+                test_command_ms,
+                evidence_publication_ms: 0.0,
+            },
+        })
+    }
+}
+
 pub fn run_direct_cpp(
     request: &DirectCppRunRequest,
     diagnostics: &mut dyn Write,
@@ -211,212 +505,22 @@ pub fn run_direct_cpp(
         let paths = cpp_integrity_inputs(&files, &request.command).assertion_paths();
         let source_inputs = crate::source_capture::capture(&root, "cpp", paths)?;
         let integrity = integrity_of(&root, &files, &request.command, source_roots.as_deref())?;
-        let says = Says::of(&root, &expanded_command(&root, &request.command));
-        let needed = builds(&root, &files, &says);
-
-        let workspace_started = Instant::now();
-        recover_cached_workspace(&root, &lock).map_err(said)?;
-        let previous = cached_workspace_path(&root, &lock);
-        let state = state_of(&root, &previous);
-        let current = needed
-            .iter()
-            .all(|build| build.is_current(&state, &root, &previous));
-        let reused = carried(&root, &previous, &configured_in(&previous), current);
-        // The project's own builds are of sources without probes.
-        let mut left = built_files(&root);
-        left.extend(
-            files
-                .builds
-                .iter()
-                .filter(|build| !build.is_empty())
-                .cloned(),
-        );
-        left.extend(files.products.iter().cloned());
-        left.extend(
-            reused
-                .iter()
-                .map(|path| path.to_string_lossy().replace('\\', "/")),
-        );
-        if files.builds.iter().any(String::is_empty) {
-            left.insert("CMakeCache.txt".into());
-        }
-        let own = files.sources.iter().chain(&files.tests).map(String::as_str);
-        let settings = files
-            .configuration_files
-            .iter()
-            .filter_map(|file| file.to_str());
-        let kept = own
-            .chain(settings)
-            .filter_map(|file| Some(file.split_once('/')?.0));
-        let kept = kept
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let asked = Asked {
-            linked: &[],
-            kept: &kept,
+        let copy = InCopy {
+            root: &root,
+            command: &request.command,
+            run_id: &request.run_id,
+            program: &request.program,
+            lock: &lock,
+            mutates: crate::go_run::mutants_requested(),
+            keeps_outputs: true,
         };
-        let (workspace, replaced) =
-            replace_workspace_as_asked(&root, &lock, &reused, &left, asked).map_err(said)?;
-        let workspace_preparation_ms = elapsed_ms(workspace_started);
-
-        let roots =
-            ExplicitSourceRoots::from_environment_in(&root, &workspace, &ambient).map_err(said)?;
-        let evidence = state.evidence();
-        remove_scratch_tree_deferred(&root, &evidence).map_err(said)?;
-        // fault-site: cpp-run.evidence
-        fs::create_dir_all(&evidence).map_err(said)?;
-        let mut project = prepare_cpp_project(&workspace, &state, files, roots.as_ref())?;
-        if let Some(replaced) = replaced {
-            keep_times(&replaced, &workspace);
-            remove_scratch_tree_deferred(&root, &replaced).map_err(said)?;
-        }
-        hide_rewritten_files(&workspace, &project.rewritten);
-        state.keep_json("digests.json", &project.digests)?;
-        let place = Place {
-            root: root.clone(),
-            workspace: workspace.clone(),
-            builds: needed.iter().map(|build| build.directory.clone()).collect(),
-        };
-        state.keep_json("place.json", &place)?;
-        let paths = std::env::var_os("PATH").unwrap_or_default();
-        make_tools(&state, &request.program, &paths)?;
-        let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
-        let _ = writeln!(
-            diagnostics,
-            "[supercov] detected C or C++; instrumenting {} source file(s) in isolated workspace {}",
-            project.planned.len(),
-            workspace.display()
-        );
-
-        let names = console_names(&root, &workspace);
-        let inherited =
-            crate::rust_runtime::measured_environment(std::env::vars_os(), None, &request.run_id);
-        let environment = environment(&state, inherited);
-        let command =
-            |program: OsString, arguments: Vec<OsString>, captured: Option<PathBuf>| CommandSpec {
-                program,
-                arguments,
-                cwd: workspace.clone(),
-                environment: Some(environment.clone()),
-                captured_output: captured,
-                keep_failed_output: false,
-                console: Some(names.clone()),
-            };
-        let mut preparation = Vec::new();
-        for build in &needed {
-            for step in build.steps(&state, &root, &workspace, &says)? {
-                let log = state
-                    .0
-                    .join(format!("{}-{}.log", step.name, preparation.len()));
-                let _ = fs::remove_file(&log);
-                preparation.push(ExecutionPhase {
-                    name: step.name,
-                    kind: PhaseKind::Build,
-                    command: command("cmake".into(), step.arguments, Some(log)),
-                });
-            }
-        }
-        let test = request.command[1..].iter().map(OsString::from).collect();
-        let mut test = command(request.command[0].clone().into(), test, None);
-        test.environment
-            .get_or_insert_default()
-            .push(recording(&state));
-        let plan = ExecutionPlan {
-            preparation,
-            test: ExecutionPhase {
-                name: "test".into(),
-                kind: PhaseKind::Test,
-                command: test,
-            },
-        };
-        let options = SupervisionOptions::from_environment().map_err(said)?;
-        // What is in the copy now is Supercov's; what the command adds to
-        // it or changes is the command's, and belongs in the project.
-        let before = workspace_output_baseline(&workspace).map_err(said)?;
         let source_inputs = source_inputs.manifest_beside_tests(&root);
         crate::lifecycle::sweep_replaced_beside_tests(&root);
-        let started = SystemTime::now();
-        let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(())).map_err(said)?;
-        let phases = execution.phases.iter();
-        let prepared = phases.filter(|phase| phase.kind != PhaseKind::Test);
-        let instrumented_build_ms = prepared.map(|phase| phase.duration_ms as f64).sum::<f64>();
-        let tested = execution
-            .phases
-            .iter()
-            .find(|phase| phase.kind == PhaseKind::Test);
-        let test_command_ms = tested.map_or(0.0, |phase| phase.duration_ms as f64);
-        let rewritten = project.rewritten.iter().map(PathBuf::from);
-        let outputs = sync_outputs_of(
-            CommandOutputs::Cpp,
-            &root,
-            &workspace,
-            &before,
-            &rewritten.collect(),
-        )
-        .map_err(said)?;
-        for line in describe_command_outputs(&outputs) {
-            let _ = writeln!(diagnostics, "{line}");
-        }
-        if let Some(signal) = execution.interrupted_signal {
-            return Err(format!(
-                "the test command was interrupted by {}; no run was published",
-                signal.name()
-            ));
-        }
-        let exit_code = execution.exit_code;
-        if tested.is_none() {
-            return Err(format!(
-                "the project does not build in Supercov's copy of it (cmake exited {exit_code}); its own output above says why, and no run was published"
-            ));
-        }
-
-        let publication_started = Instant::now();
-        let processes = read_processes(&evidence)?;
-        if processes.is_empty() {
-            return Err(nothing_recorded(&request.command.join(" "), exit_code));
-        }
-        recorded_in.replace(Some(evidence));
-        let configured = configured_in(&workspace);
-        let mut tests = Vec::new();
-        for build in &configured {
-            let log = workspace.join(build).join("Testing/Temporary/LastTest.log");
-            // One of a run before this is not what ctest ran now.
-            let written = fs::metadata(&log).and_then(|metadata| metadata.modified());
-            if written.is_ok_and(|written| written >= started) {
-                // fault-site: cpp-run.last-test-log
-                let text = fs::read(&log).map_err(said)?;
-                let mut ran = listed(&String::from_utf8_lossy(&text));
-                let places = places_of_tests(&workspace.join(build));
-                for test in &mut ran {
-                    test.file = places.get(&test.name).cloned();
-                }
-                tests.extend(ran);
-            }
-        }
-        let ran = everything(&processes);
-        let dropped = state.json::<Dropped>(DROPPED);
-        let measured = measure(
-            &mut project,
-            &compiled(&state),
-            &dropped,
-            &ran,
-            roots.as_ref(),
-        )?;
-        if measured.files == 0 {
-            return Err(
-                "the command compiled none of the source files Supercov measures, so there is nothing to report; if it runs programs that were built before, have it build them; no run was published"
-                    .into(),
-            );
-        }
-        let files = [&project.files.tests[..], &project.files.sources].concat();
-        let naming = Naming {
-            workspace: &workspace,
-            builds: &configured,
-            files: &files,
-            tests: project.files.tests.len(),
-        };
-        let recorded = credit(processes, tests, &naming, &measured, exit_code);
+        let adapter_ms = elapsed_ms(adapter_started);
+        let ran = copy.run(files, diagnostics, &recorded_in)?;
+        let publication_started = ran.ended;
+        let (measured, recorded, exit_code) = (ran.measured, ran.recorded, ran.exit_code);
+        std::mem::forget((ran.state, ran.workspace));
         let mut run = build_frontend_run(OwnedRunInputs {
             declaration: cpp_declaration(),
             manifest: &measured.manifest,
@@ -434,8 +538,18 @@ pub fn run_direct_cpp(
         validate_frontend_report_request(&run.declaration, &run.request).map_err(said)?;
         let archive_path = work_directory.join("evidence.raw.gz");
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
-        let (raw, archived) =
-            crate::lifecycle::archive_entries(run.archive_entries(), inputs, &archive_path)?;
+        let mut entries = run.archive_entries();
+        // As `supercov mutants` measures: the run's mutants, which its pass
+        // plans from without measuring again.
+        if copy.mutates {
+            let set = crate::cpp_mutants::MUTANT_SET;
+            let listed = MutantsFile::listed(crate::cpp_mutants::CPP, set, ran.mutants);
+            entries.push(crate::evidence_archive::EvidenceArchiveEntry {
+                path: "mutants.json".into(),
+                contents: serde_json::to_vec(&listed).expect("plain data serializes"),
+            });
+        }
+        let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
         let metadata = RunMetadata {
             id: request.run_id.clone(),
             started_at: request.started_at.clone(),
@@ -455,11 +569,9 @@ pub fn run_direct_cpp(
             instrumented_build_cache: None,
             timings: Some(RunTimings {
                 initialization_ms,
-                workspace_preparation_ms,
-                adapter_setup_ms,
-                instrumented_build_ms,
-                test_command_ms,
+                adapter_setup_ms: ran.timings.adapter_setup_ms + adapter_ms,
                 evidence_publication_ms: elapsed_ms(publication_started),
+                ..ran.timings
             }),
             merged: None,
             parents: None,
@@ -486,7 +598,7 @@ pub fn run_direct_cpp(
             metadata,
         };
         // The process that made them ends here.
-        std::mem::forget((project, measured, recorded, run));
+        std::mem::forget((measured, recorded, run));
         Ok(result)
     })();
     let result = result.map_err(|error: String| match recorded_in.take() {
@@ -502,21 +614,23 @@ pub fn run_direct_cpp(
 
 /// Why a command that ran left nothing to publish.
 /// Where each of ctest's tests is declared, by what CMake wrote for ctest in
-/// `build` and the directories that names.
-fn places_of_tests(build: &Path) -> BTreeMap<String, PathBuf> {
+/// `build` and the directories that names, and which only ctest can judge.
+fn places_of_tests(build: &Path) -> (BTreeMap<String, PathBuf>, BTreeSet<String>) {
     let mut places = BTreeMap::new();
+    let mut only = BTreeSet::new();
     let mut left = vec![build.to_path_buf()];
     while let Some(directory) = left.pop() {
         // fault-site: cpp-run.places-of-tests
         let text = fs::read_to_string(directory.join("CTestTestfile.cmake")).unwrap_or_default();
         places.extend(declared(&text));
+        only.extend(judged(&text));
         let below = text.lines().filter_map(|line| {
             let name = line.strip_prefix("subdirs(")?.strip_suffix(')')?;
             Some(directory.join(name.trim_matches('"')))
         });
         left.extend(below);
     }
-    places
+    (places, only)
 }
 
 fn nothing_recorded(command: &str, exit_code: i32) -> String {

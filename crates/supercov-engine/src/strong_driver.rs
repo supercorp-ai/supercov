@@ -347,6 +347,14 @@ pub const STRONG_RUNNERS: &[&str] = &[
     "rustdoc",
     // Go's: `go_strong.rs` builds each package's test binary once.
     "go-test",
+    // C's and C++'s (`cpp_strong`): the programs the measured run built, each
+    // with only the tests that reached the mutant.
+    "program",
+    "googletest",
+    "catch2",
+    "doctest",
+    "unity",
+    "ctest",
     // Python's (`python_strong`): pytest's and unittest's tests.
     "pytest",
     "unittest",
@@ -424,6 +432,12 @@ const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
     "minitest",
     "test-unit",
     "cucumber",
+    "program",
+    "googletest",
+    "catch2",
+    "doctest",
+    "unity",
+    "ctest",
 ];
 
 pub fn drives(language: &str, runner: &str) -> bool {
@@ -436,6 +450,11 @@ pub fn drives(language: &str, runner: &str) -> bool {
         crate::mutant_list::RUST => matches!(runner, "rust-libtest" | "nextest" | "rustdoc"),
         crate::mutant_list::JVM => JVM_RUNNERS.contains(&runner),
         crate::go_mutants::GO => runner == "go-test",
+        #[cfg(unix)]
+        crate::cpp_mutants::CPP => matches!(
+            runner,
+            "program" | "googletest" | "catch2" | "doctest" | "unity" | "ctest"
+        ),
         // Python's and Ruby's drivers fork the loaded suite for each job,
         // which Windows cannot: there their mutants are not run.
         #[cfg(unix)]
@@ -477,6 +496,7 @@ pub fn has_driver(language: &str) -> bool {
             | crate::mutant_list::JVM
             | crate::mutant_list::RUST
             | crate::go_mutants::GO
+            | crate::cpp_mutants::CPP
             | crate::python_mutants::PYTHON
             | crate::ruby_mutants::RUBY
     )
@@ -545,6 +565,7 @@ pub fn run_strong_pass(
             };
             crate::go_strong::run_go_strong(&request, diagnostics).map(|_| 0)
         }
+        crate::cpp_mutants::CPP => crate::cpp_strong::run_strong_cpp(pass, diagnostics),
         crate::python_mutants::PYTHON => crate::python_strong::run_strong_python(pass, diagnostics),
         crate::ruby_mutants::RUBY => crate::ruby_run::run_strong_ruby(pass, diagnostics),
         other => Err(format!("no strong mutation driver for {other} yet")),

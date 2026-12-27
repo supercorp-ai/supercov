@@ -581,6 +581,7 @@ pub(crate) struct State(pub(crate) PathBuf);
 
 const RUNTIME: &str = include_str!("../runtime-assets/cpp/scv_rt.h");
 const HOOK: &str = include_str!("../runtime-assets/cpp/scv_hook.h");
+const SWITCHES: &str = include_str!("../runtime-assets/cpp/scv_mut.h");
 
 fn said(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
     move |error| format!("{}: {error}", path.display())
@@ -718,13 +719,41 @@ pub(crate) struct PreparedCppProject {
     pub(crate) rewritten: Vec<String>,
 }
 
-/// `workspace`'s sources, those of `files`, each read and given its probes;
-/// the state of the copy is in `state`.
+/// The files called `names` below `root`, each with its text and what there is
+/// to cover and to mutate in it.
+pub(crate) fn read_and_plan(
+    root: &Path,
+    names: &[String],
+    mutates: bool,
+) -> Result<Vec<(Vec<u8>, CppFile)>, String> {
+    let read = |file: &String| {
+        // fault-site: cpp-project.prepare.read
+        fs::read(root.join(file)).map_err(|error| format!("{file}: {error}"))
+    };
+    let sources = crate::threads::parallel_map(names, read);
+    let sources = sources.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let mut macros = Macros::default();
+    sources.iter().for_each(|source| macros.collect(source));
+    macros.classify();
+    let texts = names.iter().zip(sources.iter().map(Vec::as_slice));
+    let texts = texts.collect::<Vec<_>>();
+    let cpp = are_cpp(&texts);
+    let items = texts.iter().zip(&cpp).collect::<Vec<_>>();
+    // A few files may be most of the project's.
+    let planned = crate::threads::parallel_deep(&items, |((file, source), cpp)| {
+        instrument(file, source, **cpp, &macros, mutates)
+    });
+    Ok(sources.into_iter().zip(planned).collect())
+}
+
+/// `workspace`'s sources, those of `files`, each read and given its probes,
+/// and its switches where it `mutates`; the state of the copy is in `state`.
 pub(crate) fn prepare_cpp_project(
     workspace: &Path,
     state: &State,
     mut files: CppFiles,
     roots: Option<&ExplicitSourceRoots>,
+    mutates: bool,
 ) -> Result<PreparedCppProject, String> {
     if let Some(roots) = roots {
         roots.narrow(&mut files.sources, &mut files.excluded, String::as_str);
@@ -736,28 +765,17 @@ pub(crate) fn prepare_cpp_project(
                 .into(),
         );
     }
-    let read = |file: &String| {
-        // fault-site: cpp-project.prepare.read
-        fs::read(workspace.join(file)).map_err(|error| format!("{file}: {error}"))
-    };
-    let sources = crate::threads::parallel_map(&files.sources, read);
-    let sources = sources.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let mut macros = Macros::default();
-    sources.iter().for_each(|source| macros.collect(source));
-    macros.classify();
+    let planned = read_and_plan(workspace, &files.sources, mutates)?;
+    let (sources, planned): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
     let texts = files.sources.iter().zip(sources.iter().map(Vec::as_slice));
     let texts = texts.collect::<Vec<_>>();
-    let cpp = are_cpp(&texts);
-    let items = texts.iter().zip(&cpp).collect::<Vec<_>>();
-    // A few files may be most of the project's.
-    let planned = crate::threads::parallel_deep(&items, |((file, source), cpp)| {
-        instrument(file, source, **cpp, &macros)
-    });
     let mut layout = state.json::<Layout>("layout.json");
     let taken = planned.iter().map(|file| file.taken);
     layout.place(&files.sources.iter().zip(taken).collect::<Vec<_>>());
     let before = state.json::<Dropped>(DROPPED);
-    let digests = crate::threads::parallel_map(&sources, |source| digest(source));
+    // The numbers of a copy that has mutants are others.
+    let kind = if mutates { "+mutants" } else { "" };
+    let digests = crate::threads::parallel_map(&sources, |source| digest(source) + kind);
     let digests = files.sources.iter().cloned().zip(digests);
     let digests = digests.collect::<BTreeMap<_, _>>();
     let dropped = before.into_iter();
@@ -792,7 +810,8 @@ pub(crate) fn prepare_cpp_project(
         if !is_unit(name) {
             return Ok(None);
         }
-        let source = read(file)?;
+        // fault-site: cpp-project.prepare.read-test
+        let source = fs::read(workspace.join(file)).map_err(|error| format!("{file}: {error}"))?;
         // Modules begin with what they begin with.
         if is_a_module(&source) {
             return Ok(None);
@@ -811,10 +830,16 @@ pub(crate) fn prepare_cpp_project(
     } else {
         ""
     };
-    let size = format!("#define __SCV_N {}\n{threads}", layout.size);
+    let mutants = if mutates {
+        "#define __SCV_MUTANTS\n"
+    } else {
+        ""
+    };
+    let size = format!("#define __SCV_N {}\n{threads}{mutants}", layout.size);
     keep(&state.runtime().join("scv_size.h"), size.as_bytes())?;
     keep(&state.runtime().join("scv_rt.h"), RUNTIME.as_bytes())?;
     keep(&state.runtime().join("scv_hook.h"), HOOK.as_bytes())?;
+    keep(&state.runtime().join("scv_mut.h"), SWITCHES.as_bytes())?;
     state.keep_json("layout.json", &layout)?;
     state.keep_json(DROPPED, &dropped)?;
     let planned = files.sources.iter().zip(planned);

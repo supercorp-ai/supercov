@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use supercov_contracts::{
     ExecutionModel, FrontendLimitation, FrontendLimitationScope, FrontendRunDeclaration,
     FrontendRunnerDeclaration, LANGUAGE_FRONTEND_PROTOCOL_VERSION, StructuralSource,
@@ -119,6 +120,11 @@ pub(crate) struct Process {
     rest: BTreeSet<u32>,
     /// The file its `main` is in.
     file: Option<String>,
+    /// What it takes to run it again, where the run says so: its environment,
+    /// and whether something else reads what it writes or writes what it
+    /// reads.
+    environment: Vec<String>,
+    redirected: bool,
 }
 
 struct Record<'a> {
@@ -225,6 +231,16 @@ fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
                 process.finished = true;
                 process.exit = String::from_utf8_lossy(record.name).parse().ok();
             }
+            8 => {
+                let words = record.name.split(|byte| *byte == 0);
+                let words = words.filter(|word| !word.is_empty());
+                let words = words.map(|word| String::from_utf8_lossy(word).into_owned());
+                process.environment.extend(words);
+            }
+            9 => {
+                let place = record.name.get(1..).unwrap_or_default();
+                process.redirected |= !place.is_empty() && !place.starts_with(b"/dev/");
+            }
             7 => {
                 let file = String::from_utf8_lossy(record.name).replace('\\', "/");
                 process.file.get_or_insert(file);
@@ -294,6 +310,10 @@ pub(crate) struct Listed {
     pub(crate) file: Option<PathBuf>,
     pub(crate) status: String,
     pub(crate) milliseconds: Option<u64>,
+    /// The directory ctest ran it from, and whether its properties say how it
+    /// went, not the program's exit code.
+    pub(crate) build: PathBuf,
+    pub(crate) judged: bool,
 }
 
 /// The words of a command as ctest writes it: each in quotes.
@@ -371,6 +391,30 @@ pub(crate) fn declared(text: &str) -> BTreeMap<String, PathBuf> {
         Some((name.to_owned(), PathBuf::from(file)))
     };
     text.lines().filter_map(one).collect()
+}
+
+/// Properties of ctest's by which a program that exits well may have failed.
+const JUDGING: [&str; 5] = [
+    "FAIL_REGULAR_EXPRESSION",
+    "PASS_REGULAR_EXPRESSION",
+    "SKIP_REGULAR_EXPRESSION",
+    "SKIP_RETURN_CODE",
+    "WILL_FAIL",
+];
+
+/// The tests in the text of a `CTestTestfile.cmake` that ctest itself has to
+/// judge.
+pub(crate) fn judged(text: &str) -> BTreeSet<String> {
+    let judged = |line: &&str| JUDGING.iter().any(|property| line.contains(property));
+    let lines = text.lines().filter(judged);
+    let names = lines.filter_map(|line| {
+        let rest = line.strip_prefix("set_tests_properties(")?;
+        let name = rest.split_once(" PROPERTIES ")?.0;
+        let name = name.trim_start_matches(['[', '=']);
+        let name = name.trim_end_matches([']', '=']).trim_matches('"');
+        Some(name.to_owned())
+    });
+    names.collect()
 }
 
 /// What the run has to say of a test, or of what ran outside each.
@@ -500,6 +544,62 @@ fn parents(processes: &[Process]) -> Vec<Option<usize>> {
 pub(crate) struct CppRecorded {
     pub(crate) evidence: OwnedEvidence,
     pub(crate) outcomes: Vec<OwnedTestOutcome>,
+    /// The programs whose tests they are.
+    pub(crate) programs: Vec<Program>,
+}
+
+/// A program the command ran tests with, and what it takes to run it again.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(crate) struct Program {
+    pub(crate) arguments: Vec<String>,
+    pub(crate) directory: PathBuf,
+    pub(crate) environment: Vec<String>,
+    /// By the number its framework reports as.
+    pub(crate) framework: usize,
+    /// ctest's name for it and where ctest runs, where only ctest knows how
+    /// it went.
+    pub(crate) judged: Option<(String, PathBuf)>,
+    pub(crate) redirected: bool,
+    pub(crate) milliseconds: u64,
+    /// When, in nanoseconds since 1970.
+    pub(crate) began: u64,
+    pub(crate) cases: Vec<Case>,
+}
+
+/// One of its tests.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(crate) struct Case {
+    /// What the run calls it.
+    pub(crate) id: String,
+    /// What its framework does.
+    pub(crate) name: String,
+    pub(crate) microseconds: u64,
+}
+
+impl Program {
+    fn of(process: &Process) -> Self {
+        Self {
+            arguments: process.arguments.clone(),
+            directory: process.directory.clone(),
+            environment: process.environment.clone(),
+            framework: process.framework,
+            judged: None,
+            redirected: process.redirected,
+            milliseconds: process.ended.saturating_sub(process.began) / 1_000_000,
+            began: process.began,
+            cases: Vec::new(),
+        }
+    }
+
+    fn with(mut self, package: &str, name: &str, milliseconds: Option<u64>) -> Self {
+        self.milliseconds = milliseconds.unwrap_or(self.milliseconds);
+        self.cases.push(Case {
+            id: format!("{package}::{name}"),
+            name: name.to_owned(),
+            microseconds: self.milliseconds * 1000,
+        });
+        self
+    }
 }
 
 /// Credits each test with what it reached: `listed` are the tests ctest ran,
@@ -539,6 +639,8 @@ pub(crate) fn credit(
         }
     };
     let mut told = vec![false; listed.len()];
+    let mut programs = Vec::new();
+    let mut again = BTreeSet::new();
     let last = roots.iter().map(|process| process.began).max();
     let runs = |test: &Listed, words: &[String]| words == test.command.as_slice();
     for process in roots {
@@ -557,7 +659,13 @@ pub(crate) fn credit(
         }
         if process.framework > 0 {
             let program = naming.program(&process);
+            let mut ran = Program::of(&process);
             for test in process.tests {
+                ran.cases.push(Case {
+                    id: format!("{program}::{}", test.name),
+                    name: test.name.clone(),
+                    microseconds: test.ended.saturating_sub(test.began).min(1 << 50) / 1000,
+                });
                 let crashed = test.status.is_empty();
                 let time = test.ended.saturating_sub(test.began) / 1_000_000;
                 let entry = Entry {
@@ -574,6 +682,7 @@ pub(crate) fn credit(
                 };
                 add(&program, test.name, entry);
             }
+            programs.push(ran);
             if !process.rest.is_empty() {
                 let entry = Entry {
                     runner: process.framework,
@@ -589,6 +698,16 @@ pub(crate) fn credit(
         if let Some(own) = own {
             told[own] = true;
             let test = &listed[own];
+            // A script may have run many.
+            if again.insert(own) {
+                programs.push(Program {
+                    arguments: test.command.clone(),
+                    directory: test.directory.clone(),
+                    judged: test.judged.then(|| (test.name.clone(), test.build.clone())),
+                    redirected: false,
+                    ..Program::of(&process).with(".", &test.name, test.milliseconds)
+                });
+            }
             let entry = Entry {
                 file: test.file(naming, Some(&process)),
                 runner: CTEST,
@@ -619,6 +738,7 @@ pub(crate) fn credit(
             Some(exit) => exit == 0,
             None => process.finished && Some(process.began) != last,
         };
+        programs.push(Program::of(&process).with(".", &command, None));
         let entry = Entry {
             file: process.file.as_ref().and_then(|file| naming.file(file)),
             status: if ended_well { "passed" } else { "failed" }.into(),
@@ -652,6 +772,7 @@ pub(crate) fn credit(
             decision_vectors: Vec::new(),
         },
         outcomes,
+        programs,
     }
 }
 

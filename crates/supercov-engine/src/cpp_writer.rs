@@ -132,6 +132,9 @@ pub(crate) struct Insertion {
     pub(crate) rank: Rank,
     /// What it is known by when a compiler refuses it.
     pub(crate) site: u32,
+    /// How much of the source it stands for.
+    #[serde(default)]
+    pub(crate) over: usize,
     pub(crate) pieces: Vec<Piece>,
 }
 
@@ -271,7 +274,10 @@ impl Writer<'_> {
         let mut at = start;
         for edit in edits {
             let (from, to, site) = match edit {
-                Edit::Insertion(insertion) => (insertion.at, insertion.at, insertion.site),
+                Edit::Insertion(insertion) => {
+                    let end = insertion.at + insertion.over;
+                    (insertion.at, end, insertion.site)
+                }
                 Edit::Decision(decision) => (decision.start, decision.end, decision.number),
             };
             if self.dropped.contains(&site) {
@@ -530,6 +536,7 @@ mod tests {
             at,
             rank,
             site: 9,
+            over: 0,
             pieces: vec![Piece::Text(text.into())],
         })
     }
