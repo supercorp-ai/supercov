@@ -1,4 +1,8 @@
 - **Java and Kotlin: suites that ran and recorded nothing are measured.**
+  - Gradle projects with the configuration cache on: once your own build had
+    saved a configuration, the measured copy took it up and ran the tests in
+    your project instead, recording nothing. `supercov mutants` was affected
+    in the same way.
   - Large suites no longer run out of memory under Supercov: what each test
     reached takes a small part of the heap it did (Commons Lang's 57,450 tests
     stopped after 10,484).
