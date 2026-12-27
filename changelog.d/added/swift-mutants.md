@@ -1,1 +1,0 @@
-- **Swift packages: mutation testing.** `supercov mutants -- swift test` makes the changes that Muter 17 makes and says which ones no test notices. The package is built once with all of them in it, and each then runs only against the tests that reach it, 2.5x to 8.8x faster than Muter on five public packages. Nothing is added to your package.

@@ -66,7 +66,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, resolve, sep } from "node:path";
-import { specFile } from "./provenance.cjs";
+import { playwrightTestId, specFile } from "./provenance.cjs";
 
 const TIMEOUT_FACTOR = 1.5;
 const TIMEOUT_CONSTANT_MS = 5_000;
@@ -1386,8 +1386,8 @@ export function withoutCopy(path) {
 async function originalTestId(pass, testInfo) {
     const { path, copy } = withoutCopy(testInfo.titlePath);
     if (!copy)
-        return testInfo.testId;
-    const file = `${pass.round}/originals/${key(JSON.stringify([testInfo.project.name, ...path]))}`;
+        return playwrightTestId(testInfo.testId);
+    const file = `${pass.round}/originals/${key(playwrightTestId(JSON.stringify([testInfo.project.name, ...path])))}`;
     for (let waited = 0; waited < 10_000; waited += POLL_MS) {
         if (existsSync(file))
             return readJson(file);
@@ -1903,7 +1903,7 @@ export async function strongClaim(testInfo) {
             return null;
         if (attempt.kind === "mutant") {
             mark(`${pass.round}/inflight/${key(attempt.id)}`);
-            writeFileSync(`${pass.round}/inflight/${key(attempt.id)}/${process.pid}-${key(testInfo.testId)}`, String(Date.now()));
+            writeFileSync(`${pass.round}/inflight/${key(attempt.id)}/${process.pid}-${key(playwrightTestId(testInfo.testId))}`, String(Date.now()));
         }
     }
     else if (!shape.everywhere && needsControl(pass, original)) {
@@ -1954,7 +1954,7 @@ export async function strongClaim(testInfo) {
         else {
             attempt = { kind: "mutant", id, mutant: entry.mutant, baselineMs, limitMs, timeoutFactor: shape.timeoutFactor, ...(cold ? { cold } : {}) };
             mark(`${pass.round}/inflight/${key(id)}`);
-            writeFileSync(`${pass.round}/inflight/${key(id)}/${process.pid}-${key(testInfo.testId)}`, String(Date.now()));
+            writeFileSync(`${pass.round}/inflight/${key(id)}/${process.pid}-${key(playwrightTestId(testInfo.testId))}`, String(Date.now()));
         }
     }
     const lock = shape.concurrency.workers !== 1 && shape.concurrency.serialFiles.includes(test.file)
@@ -1967,12 +1967,12 @@ export async function strongClaim(testInfo) {
         holdTimeout(testInfo, Date.now() - started + attempt.limitMs);
     else if (configured > 0)
         testInfo.setTimeout(Date.now() - started + configured);
-    const { running, beside } = startRunning(pass, testInfo.testId, attempt.mutant);
+    const { running, beside } = startRunning(pass, playwrightTestId(testInfo.testId), attempt.mutant);
     const startedAt = Date.now();
     const claimed = {
         original,
         title: test.title,
-        testId: testInfo.testId,
+        testId: playwrightTestId(testInfo.testId),
         invocation: invocation(),
         worker: process.pid,
         kind: attempt.kind,
@@ -1986,7 +1986,7 @@ export async function strongClaim(testInfo) {
         running,
         besideAtStart: beside,
     };
-    writeJson(attemptPath(pass, invocation(), testInfo.testId), claimed);
+    writeJson(attemptPath(pass, invocation(), playwrightTestId(testInfo.testId)), claimed);
     return claimed;
 }
 

@@ -1,4 +1,28 @@
 "use strict";
+const { isAbsolute, relative, sep } = require("node:path");
+// As the run names it: a test can change its environment.
+const PROJECT = process.env.SUPERCOV_PROJECT_ROOT;
+/** `file` from `directory`, where it is in it. */
+function within(directory, file) {
+    const path = directory ? relative(directory, file) : "..";
+    return path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path) ? undefined : path;
+}
+/**
+ * A test file as records name it: from the project's root, wherever its
+ * runner was started. The packages of a repository each run their own from
+ * their own directory, and two can both have a `test/index.test.js`.
+ */
+function testFileName(file) {
+    return (within(PROJECT, file) ?? relative(process.cwd(), file)).split(sep).join("/");
+}
+/**
+ * The package a Vitest started in, from the project's root, before a test's
+ * id: Vitest makes its own from the file's path in the package.
+ */
+function vitestId(id) {
+    const directory = process.env.SUPERCOV_VITEST_PACKAGE;
+    return directory ? `vitest:${directory}:${id}` : `vitest:${id}`;
+}
 // The words of a path that say what kind of tests are in it.
 const KINDS = new Map(Object.entries({
     unit: "unit",
@@ -176,4 +200,12 @@ function provenanceOf({ runner, file, project, explicitKind, }) {
     };
 }
 
-module.exports = { inferTestProvenance, specFile, testTags };
+/**
+ * A Playwright test's id: Playwright makes it from the spec's path under its
+ * configuration's `testDir`, and two configurations can have one spec path.
+ */
+function playwrightTestId(id) {
+    const configuration = process.env.SUPERCOV_PLAYWRIGHT_OWN_CONFIG;
+    return configuration ? `${configuration}::${id}` : id;
+}
+module.exports = { inferTestProvenance, playwrightTestId, specFile, testFileName, testTags, vitestId };

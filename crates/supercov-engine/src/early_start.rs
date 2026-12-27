@@ -1,4 +1,4 @@
-//! A command's first process, started before the copy it runs in is made.
+//! A command's first process, started before all it needs is ready.
 //!
 //! Node takes some 30 ms to start before it reads a file of the project's,
 //! and until then nothing it does depends on the copy. So where the command
@@ -6,6 +6,10 @@
 //! the last run left at the same path. It waits in a preload of its own
 //! (`wait.cjs`), the first there is, and is told through a pipe what its
 //! environment is once the new copy is in place.
+//!
+//! Python runs in the project itself. Its process loads Supercov's runtime
+//! while the project is read, and waits before it reads its plan. Ruby's could
+//! too, and gained nothing by it.
 //!
 //! It is the command's process only if it is what would be started then: the
 //! same program, arguments, folder and Node options. Any other is ended, and
@@ -130,23 +134,61 @@ pub mod leaks {
     }
 }
 
+/// Whether starting `command` starts Python itself, which then loads
+/// Supercov's runtime before anything of the project's.
+fn is_python(command: &CommandSpec) -> bool {
+    let path = command.environment.iter().flatten();
+    let mut path = path.filter(|(name, _)| name == "PATH");
+    let path = path.next().map(|(_, value)| value.as_os_str());
+    let named = |word: &str| {
+        word.rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("python"))
+    };
+    // Not the script of a version manager, which chooses one by the folder.
+    let is_one = |found: PathBuf| {
+        crate::fault_fs::canonicalize(&found).is_ok_and(|real| named(&real.to_string_lossy()))
+            && !starts_with(&found, b"#!")
+    };
+    let find = |program: &str| which(program, &command.cwd, path);
+    let Some(found) = find(&command.program.to_string_lossy()) else {
+        return false;
+    };
+    let mut start = Vec::new();
+    let _ = std::fs::File::open(&found).and_then(|file| file.take(512).read_to_end(&mut start));
+    let start = String::from_utf8_lossy(&start);
+    let Some(line) = start
+        .strip_prefix("#!")
+        .and_then(|script| script.lines().next())
+    else {
+        // Options of its own may keep it from loading the runtime.
+        let first = command.arguments.first().map(|word| word.to_string_lossy());
+        let loads = first.is_some_and(|word| word == "-m" || !word.starts_with('-'));
+        return loads && is_one(found);
+    };
+    match line.split_whitespace().collect::<Vec<_>>()[..] {
+        ["/usr/bin/env", program] => named(program) && find(program).is_some_and(is_one),
+        [program] => named(program) && is_one(program.into()),
+        _ => false,
+    }
+}
+
+/// What the process is told, as a line, once `spec` is to be started; `None`
+/// where that is not what it was started as.
+type Told = Box<dyn FnOnce(&CommandSpec) -> Option<String> + Send>;
+
 pub(crate) struct EarlyStart {
     child: Option<(Child, Option<ParentDeathGuard>)>,
     gate: io::PipeWriter,
     marker: String,
-    /// The file the command's program is.
-    program: PathBuf,
-    command: Vec<OsString>,
-    directory: String,
-    node_options: OsString,
-    /// Without what is the wait's own.
-    environment: Environment,
+    told: Option<Told>,
 }
 
 impl EarlyStart {
-    /// Starts `command` where it is to run, `cwd`, with `environment` and
-    /// `node_options`; `None` where it is to be started once all is ready.
-    pub(crate) fn begin(
+    /// Starts a Node `command` where it is to run, `cwd`, with `environment`
+    /// and `node_options`; `None` where it is to be started once all is
+    /// ready.
+    pub(crate) fn node(
         command: &[String],
         cwd: &Path,
         environment: Vec<(OsString, OsString)>,
@@ -163,20 +205,59 @@ impl EarlyStart {
         let path = environment.get(OsStr::new("PATH")).map(OsString::as_os_str);
         let program = node_program(command, cwd, path)?;
         let directory = cwd.to_str()?.to_owned();
-        let command = command.iter().map(OsString::from).collect::<Vec<_>>();
-        let (reader, gate) = crate::fault::io("early-gate", io::ErrorKind::Other, io::pipe).ok()?;
         let wait = crate::javascript_run::node_option_value(&wait.display().to_string());
-        let marker = supervision_marker();
-        let descriptor = reader.as_raw_fd();
         let mut starting = Command::new(&command[0]);
         starting
             .args(&command[1..])
             .current_dir(cwd)
             .env_clear()
             .envs(&environment)
-            .env(NODE_OPTIONS, format!("--require={wait} {node_options}"))
-            .env(GATE, descriptor.to_string())
-            .env(&marker, "1");
+            .env(NODE_OPTIONS, format!("--require={wait} {node_options}"));
+        let node_options = OsString::from(node_options);
+        let told = move |spec: &CommandSpec| {
+            let now = spec
+                .environment
+                .iter()
+                .flatten()
+                .cloned()
+                .collect::<Environment>();
+            let path = now.get(OsStr::new("PATH")).map(OsString::as_os_str);
+            let set = now
+                .iter()
+                .filter(|(name, value)| environment.get(*name) != Some(*value))
+                .map(|(name, value)| (name.to_string_lossy(), value.to_string_lossy()))
+                .collect::<BTreeMap<_, _>>();
+            let told = serde_json::json!({ "directory": directory, "set": set }).to_string();
+            let found = crate::fault::or(
+                "early-program",
+                || None,
+                || which(&spec.program.to_string_lossy(), &spec.cwd, path),
+            );
+            let fits = crate::fault::or("early-pipe", || false, || told.len() < PIPE);
+            // The rest is what the run began it with.
+            let same = fits
+                && now.get(OsStr::new(NODE_OPTIONS)) == Some(&node_options)
+                && found == Some(program);
+            same.then_some(told)
+        };
+        Self::start(starting, Some(watchdog), Box::new(told))
+    }
+
+    /// Starts `command`, whose runtime waits before it reads its plan; `None`
+    /// where it does not start Python.
+    pub(crate) fn in_place(command: &CommandSpec) -> Option<Self> {
+        if !crate::fault::aside(|| is_python(command)) {
+            return None;
+        }
+        let starting = command.command().expect("a program that was found");
+        Self::start(starting, None, Box::new(|_| Some(String::new())))
+    }
+
+    fn start(mut starting: Command, watchdog: Option<&Path>, told: Told) -> Option<Self> {
+        let (reader, gate) = crate::fault::io("early-gate", io::ErrorKind::Other, io::pipe).ok()?;
+        let marker = supervision_marker();
+        let descriptor = reader.as_raw_fd();
+        starting.env(GATE, descriptor.to_string()).env(&marker, "1");
         #[cfg(target_vendor = "apple")]
         let given = leaks::given();
         // SAFETY: fcntl is async-signal-safe, and the descriptor is open in
@@ -189,16 +270,13 @@ impl EarlyStart {
                 Ok(())
             });
         }
-        let child = spawn_contained(&mut starting, &command[0], Some(watchdog)).ok()?;
+        let program = starting.get_program().to_owned();
+        let child = spawn_contained(&mut starting, &program, watchdog).ok()?;
         Some(Self {
             child: Some(child),
             gate,
             marker,
-            program,
-            command,
-            directory,
-            node_options: node_options.into(),
-            environment,
+            told: Some(told),
         })
     }
 
@@ -208,42 +286,39 @@ impl EarlyStart {
         mut self,
         spec: &CommandSpec,
     ) -> Option<(Child, Option<ParentDeathGuard>, String)> {
-        let environment = spec
-            .environment
-            .iter()
-            .flatten()
-            .cloned()
-            .collect::<Environment>();
-        let path = environment.get(OsStr::new("PATH")).map(OsString::as_os_str);
-        let set = environment
-            .iter()
-            .filter(|(name, value)| self.environment.get(*name) != Some(*value))
-            .map(|(name, value)| (name.to_string_lossy(), value.to_string_lossy()))
-            .collect::<BTreeMap<_, _>>();
-        let told = serde_json::json!({ "directory": self.directory, "set": set });
-        let told = format!("{told}\n");
-        let program = crate::fault::or(
-            "early-program",
-            || None,
-            || which(&spec.program.to_string_lossy(), &spec.cwd, path),
-        );
-        let fits = crate::fault::or("early-pipe", || false, || told.len() <= PIPE);
-        let same = fits
-            && environment.get(OsStr::new(NODE_OPTIONS)) == Some(&self.node_options)
-            && program.as_ref() == Some(&self.program);
-        // The rest is what the run began it with.
-        debug_assert_eq!(self.command[1..], spec.arguments);
-        debug_assert_eq!(Path::new(&self.directory), spec.cwd);
-        if !same {
-            return None;
-        }
+        let told = self.told.take().and_then(|told| told(spec))?;
         // One that has ended has said why, and how it ended is how the
         // command did.
-        let _ = self.gate.write_all(told.as_bytes());
+        let _ = self.gate.write_all(format!("{told}\n").as_bytes());
         let marker = std::mem::take(&mut self.marker);
         self.child
             .take()
             .map(|(child, guard)| (child, guard, marker))
+    }
+}
+
+/// `EarlyStart::in_place` on a thread of its own. Where the run fails before
+/// its command is to go on, dropping this ends the process, and only then is
+/// what the run wrote removed: without Supercov's runtime it would not wait,
+/// and run the project's tests.
+pub(crate) struct Beside(Option<crate::threads::Thread<Option<EarlyStart>>>);
+
+impl Beside {
+    pub(crate) fn of(command: &CommandSpec) -> Self {
+        let command = command.clone();
+        let starting = move || EarlyStart::in_place(&command);
+        Self(Some(crate::threads::spawn(starting)))
+    }
+
+    pub(crate) fn started(mut self) -> Option<EarlyStart> {
+        let ended = self.0.take().map(crate::threads::Thread::join);
+        ended.and_then(|started| started.unwrap_or_else(crate::threads::rethrow))
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        drop(self.0.take().map(crate::threads::Thread::join));
     }
 }
 
@@ -391,7 +466,7 @@ mod tests {
                 .chain([(NODE_OPTIONS, options.into())]);
             let environment = environment.map(|(name, value)| (name.into(), value));
             let nowhere = Path::new("/nowhere");
-            EarlyStart::begin(
+            EarlyStart::node(
                 &words("npx mocha"),
                 copy,
                 environment.collect(),
@@ -406,6 +481,104 @@ mod tests {
         for fault in ["early-gate", "parent-death-pipe"] {
             assert!(crate::fault::during(fault, || begin(&copy, "")).is_none());
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `command` in the project's folder, with `root`'s programs on PATH.
+    fn spec(root: &Path, command: &str) -> CommandSpec {
+        let mut command = command.split(' ').map(OsString::from);
+        CommandSpec {
+            program: command.next().unwrap(),
+            arguments: command.collect(),
+            cwd: root.join("copy"),
+            environment: Some(vec![
+                ("HOME".into(), "/".into()),
+                ("PATH".into(), root.join("bin").into()),
+            ]),
+            captured_output: None,
+            keep_failed_output: false,
+            console: None,
+        }
+    }
+
+    #[test]
+    fn a_python_program_starts_in_place() {
+        let root = programs();
+        let python = root.join("bin/python3");
+        for (file, text) in [
+            ("bin/python3", "ELF".to_owned()),
+            ("bin/pytest", format!("#!{}\nrun()\n", python.display())),
+            ("bin/tox", "#!/usr/bin/env python3\nrun()\n".to_owned()),
+            ("bin/lost", "#!/nowhere/python3\nrun()\n".to_owned()),
+            ("bin/unfound", "#!/usr/bin/env python9\nrun()\n".to_owned()),
+            (
+                "bin/isolated",
+                format!("#!{} -I\nrun()\n", python.display()),
+            ),
+            ("bin/shell", "#!/bin/sh\npython3\n".to_owned()),
+            ("bin/chosen", "#!/usr/bin/env python\nrun()\n".to_owned()),
+            ("bin/python", "#!/bin/sh\nexec chosen\n".to_owned()),
+        ] {
+            std::fs::write(root.join(file), text).unwrap();
+            let runs = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(root.join(file), runs).unwrap();
+        }
+        let starts = |command: &str| is_python(&spec(&root, command));
+        for command in ["python3 -m pytest", "python3 run.py", "pytest -q", "tox"] {
+            assert!(starts(command), "{command}");
+        }
+        for command in [
+            // It may not load the runtime, and so would not wait.
+            "python3 -I run.py",
+            "python3",
+            "isolated",
+            // Another program, one that is not there, a version manager's.
+            "ruby test.rb",
+            "make test",
+            "shell",
+            "absent",
+            "lost",
+            "unfound",
+            "python run.py",
+            "chosen",
+            "npx mocha",
+        ] {
+            assert!(!starts(command), "{command}");
+            assert!(EarlyStart::in_place(&spec(&root, command)).is_none());
+        }
+        let without = CommandSpec {
+            environment: None,
+            ..spec(&root, "python3 run.py")
+        };
+        assert!(!is_python(&without));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn it_goes_on_once_told_and_ends_when_it_is_not() {
+        let root = programs();
+        // A shell, whose script waits as a runtime does.
+        let script = root.join("copy/run.sh");
+        let waits = "/bin/cat /dev/fd/$SUPERCOV_GATE >told\nexit 7\n";
+        std::fs::write(&script, waits).unwrap();
+        let spec = spec(&root, "/bin/sh run.sh");
+        let start = || {
+            let told = Box::new(|_: &CommandSpec| Some(String::new()));
+            EarlyStart::start(spec.command().unwrap(), None, told).unwrap()
+        };
+        let early = start();
+        let pid = early.child.as_ref().unwrap().0.id();
+        let (mut child, guard, marker) = early.go_on(&spec).unwrap();
+        assert_eq!((child.id(), guard.is_none()), (pid, true));
+        assert!(marker.starts_with("SUPERCOV_SUPERVISED"));
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        let told = root.join("copy/told");
+        assert_eq!(std::fs::read_to_string(&told).unwrap(), "\n");
+        let early = start();
+        let pid = early.child.as_ref().unwrap().0.id() as i32;
+        drop(early);
+        // SAFETY: a signal of none, to ask whether the process is there.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -28,7 +28,15 @@ const TARGET = process.env.SUPERCOV_PLAYWRIGHT_MODULE ?? "@playwright/test";
 const REPLACEMENT = process.env.SUPERCOV_PLAYWRIGHT_WRAPPER ??
     "./.supercov/node_modules/playwright.mjs";
 const PROJECT_ROOT = process.env.SUPERCOV_PROJECT_ROOT;
-const ORIGINAL_CONFIG = process.env.SUPERCOV_ORIGINAL_PLAYWRIGHT_CONFIG;
+// The configuration Playwright reads here (playwrightEntry.cjs), as a URL.
+let config = {};
+function configURL() {
+    const { SUPERCOV_PLAYWRIGHT_OWN_CONFIG: own, SUPERCOV_ORIGINAL_PLAYWRIGHT_CONFIG: found } = process.env;
+    const path = own === undefined ? found : resolvePath(PROJECT_ROOT, own);
+    if (path !== config.path)
+        config = { path, url: path && pathToFileURL(resolvePath(path)).href };
+    return config.url;
+}
 const withSlash = (url) => (url.endsWith("/") ? url : `${url}/`);
 const withoutSeparator = (path) => (path.endsWith("/") || path.endsWith("\\") ? path.slice(0, -1) : path);
 let projectURL;
@@ -38,8 +46,7 @@ function belongsToProject(parentURL) {
     // Never redirect the original config while Playwright is synchronously
     // loading it. Test modules still need the ESM redirect because Playwright's
     // transform path does not consistently pass through Module._load.
-    if (ORIGINAL_CONFIG &&
-        parentURL === pathToFileURL(resolvePath(ORIGINAL_CONFIG)).href)
+    if (parentURL === configURL())
         return false;
     if (!PROJECT_ROOT)
         return parentURL.includes("/tests/");

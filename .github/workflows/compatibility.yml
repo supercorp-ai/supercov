@@ -127,6 +127,11 @@ jobs:
             playwright: 1.62.1
             vite: 8.2.2
             vitest: 4.1.11
+          # Vitest 5 reads a configuration only in the folder it runs in.
+          - name: newest
+            playwright: 1.62.1
+            vite: 8.2.2
+            vitest: 5.1.2
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -291,8 +296,10 @@ jobs:
           cargo nextest list --workspace --message-format json > "$RUNNER_TEMP/tests.json"
           node scripts/ci-affected.mjs nextest selection.json "$RUNNER_TEMP/tests.json" | tee -a "$GITHUB_STEP_SUMMARY"
       # A test that fails runs once more, as in CI's check job: one that then
-      # passes is named, one that fails twice fails the job.
-      - run: cargo nextest run --workspace ${{ env.AFFECTED == 'true' && '--profile affected' || '' }} --retries 1 --no-fail-fast --no-tests=pass --partition hash:${{ matrix.partition }}/${{ env.AFFECTED == 'true' && 1 || 8 }}
+      # passes is named, one that fails twice fails the job. The Swift job runs
+      # what Swift and Xcode are needed for: beside a simulator nothing else is
+      # on time.
+      - run: cargo nextest run --workspace -E 'not binary(/^(swift|xcode)$/)' ${{ env.AFFECTED == 'true' && '--profile affected' || '' }} --retries 1 --no-fail-fast --no-tests=pass --partition hash:${{ matrix.partition }}/${{ env.AFFECTED == 'true' && 1 || 8 }}
         timeout-minutes: 30
       - if: ${{ !cancelled() }}
         uses: ./.github/actions/flaky-tests
@@ -779,6 +786,19 @@ jobs:
         timeout-minutes: 28
         env:
           SUPERCOV_REQUIRE_JVM: "1"
+      # The Gradle and Maven plugins know the CLI by its options, its exit codes
+      # and its environment, which a change here can break: their own tests, on
+      # one system, as none of that differs between them, and the JDK every
+      # Gradle and Maven in them runs on. A change to the plugins is tested on
+      # each system (jvm-plugins.yml).
+      - if: matrix.java == '17' && matrix.os == 'ubuntu-latest'
+        name: The Gradle and Maven plugins' tests
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          node scripts/jvm-release.mjs --binary target/debug/supercov
+          (cd packaging/jvm/gradle-plugin && ./gradlew build)
+          (cd packaging/jvm/maven-plugin && ./mvnw -B -ntp install)
       # What this run fetched, kept for the next, even after a failure; by
       # one JDK of the two, which fetch the same.
       - if: ${{ !cancelled() && matrix.java == '21' }}
@@ -834,14 +854,14 @@ jobs:
     name: Swift ${{ matrix.swift }} (${{ matrix.os }})
     # The Mac that has the newest Xcode is one of its own, and swift.org has
     # the older two for no Ubuntu after 24.04.
-    runs-on: ${{ (matrix.os == 'macos-latest' && matrix.swift == '6.4.4') && 'xcode-27' || (matrix.os == 'ubuntu-latest' && matrix.swift != '6.4.4') && 'ubuntu-24.04' || matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && matrix.swift == '6.4.3') && 'xcode-27' || (matrix.os == 'ubuntu-latest' && matrix.swift != '6.4.3') && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).swift.os }}
         # Supercov reads the source with the parser that each of them brings.
-        swift: ["6.2.4", "6.3.3", "6.4.4"]
+        swift: ["6.2.4", "6.3.3", "6.4.3"]
         exclude:
           # Macs are the scarcest: the oldest and the newest there.
           - { os: macos-latest, swift: "6.3.3" }

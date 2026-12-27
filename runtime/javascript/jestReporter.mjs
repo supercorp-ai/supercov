@@ -1,17 +1,14 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { relative, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 // Supercov's own files as this process has them, past Node's loader.
 const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
-const { inferTestProvenance, testTags } = part("./provenance.cjs");
+const { inferTestProvenance, testFileName, testTags } = part("./provenance.cjs");
 const { appendEvidenceRecords, ownCrypto } = part("./atomic.cjs");
 // Before a test can replace one of its functions.
 ownCrypto();
 function digest(value) {
     return createHash("sha256").update(value).digest("hex").slice(0, 24);
-}
-function localFile(path) {
-    return relative(process.cwd(), path).split(sep).join("/");
 }
 function attemptStatus(status) {
     switch (status) {
@@ -38,7 +35,7 @@ export default class SupercovJestReporter {
         const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
         if (!evidenceDirectory)
             return;
-        const testFile = localFile(test.path);
+        const testFile = testFileName(test.path);
         // Named by jest.config.mjs where the run has several projects.
         const project = test.context?.config?.globals?.["__SUPERCOV_JEST_PROJECT__"];
         // Jest's final array follows declaration order, including skipped cases.

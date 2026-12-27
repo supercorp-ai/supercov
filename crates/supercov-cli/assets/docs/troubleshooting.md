@@ -151,7 +151,8 @@ since Supercov aims to instrument every Ruby source correctly.
 
 Supercov runs your command in a copy of the project, and the copy starts
 without build output: `dist/`, `build/`, `.next/` and the like are not copied,
-because they hold code that was never instrumented. Supercov does not run your
+because they hold code that was never instrumented. Files in them that git tracks
+are copied, as they are part of your source. Supercov does not run your
 `build` script for you (earlier versions did). If the tests read build output, put
 the build in the command:
 

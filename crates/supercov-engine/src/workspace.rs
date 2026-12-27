@@ -23,12 +23,12 @@ use crate::source_view::sorted_entries;
 pub(crate) const WORKSPACE_MARKER: &str = ".supercov-workspace-store";
 pub(crate) const WORKSPACE_MARKER_CONTENTS: &[u8] =
     b"Supercov instrumented workspace. Safe to delete.\n";
-const ROOT_EXCLUSIONS: &[&str] = &[
+/// What the project's own directory has that no copy of it does.
+const ROOT_EXCLUSIONS: &[&str] = &[".git", ".supercov", ".mcdc-pool", "node_modules"];
+/// What the project's own directory has of these is what a build or a tool
+/// made, but for what git has of it ([`in_outputs`]): that is source.
+const ROOT_OUTPUTS: &[&str] = &[
     ".cache",
-    ".git",
-    ".supercov",
-    ".mcdc-pool",
-    "node_modules",
     "build",
     "dist",
     ".next",
@@ -42,15 +42,25 @@ const ROOT_EXCLUSIONS: &[&str] = &[
 const NESTED_EXCLUSIONS: &[&str] = &[".supercov", ".mcdc-pool"];
 
 /// Whether a run's copy has no file at `local`, a path in the project, for
-/// its name or that of a directory it is in: build output, or what is
-/// Supercov's own. A dependency is in the copy as a link, which leads out of
+/// its name or that of a directory it is in: build output, unless git has it,
+/// or what is Supercov's own. A dependency is in the copy as a link, which leads out of
 /// it.
 pub(crate) fn is_left_out(local: &Path) -> bool {
     let names = || local.iter().filter_map(std::ffi::OsStr::to_str);
     names()
         .take(1)
-        .any(|first| ROOT_EXCLUSIONS.contains(&first))
+        .any(|first| ROOT_EXCLUSIONS.contains(&first) || ROOT_OUTPUTS.contains(&first))
         || names().any(|name| name == "node_modules" || NESTED_EXCLUSIONS.contains(&name))
+}
+
+/// Whether `local`, a path in the project as [`local_name`] has it, is a
+/// lock Gradle took on what it keeps in `.gradle`. The build that took it may
+/// be running still, an IDE's or the one that started this run, and Windows
+/// then lets nothing read the file: the copy failed on `checksums.lock`. What
+/// a lock guards is no use without it, and Gradle makes it again, as in a
+/// fresh checkout.
+fn is_gradle_lock(local: &str) -> bool {
+    local.ends_with(".lock") && local.split('/').any(|name| name == ".gradle")
 }
 
 /// Whether the copy uses a virtual environment of the project's own, linked
@@ -1016,7 +1026,7 @@ pub(crate) struct Asked<'a> {
     /// Directories of dependencies, by their paths in the project: linked
     /// where the file system can, and copied like the rest where it cannot.
     pub(crate) linked: &'a [String],
-    /// Of [`ROOT_EXCLUSIONS`], the directories the copy has all the same.
+    /// Of [`ROOT_OUTPUTS`], the directories the copy has all the same.
     pub(crate) kept: &'a [&'a str],
 }
 
@@ -1027,6 +1037,32 @@ fn local_name(path: &Path) -> String {
         .map(|part| part.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// The paths in the project at `root` that its copy has although they are in
+/// one of its folders of build output, `outputs`: what git tracks there, and
+/// what is new beside that and not ignored. A folder of which git has nothing
+/// is output as a whole, and so is each where there is no git to ask.
+fn in_outputs(root: &Path, outputs: &[&str]) -> Vec<String> {
+    if outputs.is_empty() {
+        return Vec::new();
+    }
+    let asked = ["ls-files", "-t", "-z", "--cached", "--others"];
+    let asked = asked.iter().chain(&["--exclude-standard", "--"]);
+    let asked = asked.chain(outputs).copied().collect::<Vec<_>>();
+
+    let answer = git_answer(root, &asked).unwrap_or_default();
+    let answer = String::from_utf8_lossy(&answer);
+    // Each after a letter that says what git has of it, `?` where nothing.
+    let listed = answer.split('\0').filter_map(|entry| entry.split_once(' '));
+    let folder = |path: &str| path.split('/').next().map(str::to_owned);
+    let tracked = listed.clone().filter(|(state, _)| *state != "?");
+    let tracked = tracked.map(|(_, path)| folder(path));
+    let tracked = tracked.collect::<BTreeSet<_>>();
+    let listed = listed.filter(|(_, path)| tracked.contains(&folder(path)));
+    // One in conflict is listed once for each side.
+    let listed = listed.map(|(_, path)| path.trim_end_matches('/').to_owned());
+    listed.collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// Copies the project: its directories and links, then its files, on several
@@ -1048,7 +1084,18 @@ fn copy_project<Operations: WorkspaceOperations>(
         #[cfg(not(unix))]
         launchers: Vec::new(),
     };
-    walk.directory(roots.source, roots.destination, "")?;
+    let outputs = ROOT_OUTPUTS.iter().copied();
+    let outputs = outputs.filter(|name| !roots.asked.kept.contains(name));
+    let outputs = outputs.filter(|name| roots.source.join(name).symlink_metadata().is_ok());
+    let outputs = outputs.collect::<Vec<_>>();
+    let (walked, source) = crate::threads::both(
+        || walk.directory(roots.source, roots.destination, ""),
+        || in_outputs(roots.source, &outputs),
+    );
+    walked?;
+    for path in source {
+        walk.of_an_output(&path)?;
+    }
     let (copied, linked) = crate::threads::both(
         || operations.copy_files(&walk.files),
         || {
@@ -1166,8 +1213,8 @@ impl Walk<'_> {
                 .to_str()
                 .ok_or_else(|| WorkspaceError::UnsafePath(from.clone()))?;
             let left_out = root_level
-                && ROOT_EXCLUSIONS.contains(&name)
-                && !self.roots.asked.kept.contains(&name);
+                && (ROOT_EXCLUSIONS.contains(&name)
+                    || ROOT_OUTPUTS.contains(&name) && !self.roots.asked.kept.contains(&name));
             if left_out || NESTED_EXCLUSIONS.contains(&name) {
                 continue;
             }
@@ -1193,34 +1240,60 @@ impl Walk<'_> {
                 continue;
             }
             let kind = fs::file_type(&entry).map_err(|error| io_error(&from, error))?;
-            if kind.is_symlink() {
-                self.link(&from, &to)?;
-                continue;
-            }
-            if self.roots.left.contains(&path) {
-                // One that has gone since it was listed is not there.
-                let metadata = fs::symlink_metadata(&from).ok();
-                self.left_out.extend(
-                    metadata
-                        .filter(fs::Metadata::is_file)
-                        .map(|file| (path, file)),
-                );
-            } else if kind.is_dir() {
-                self.directory(&from, &to, &path)?;
-                // On Unix a nested node_modules is linked.
-                #[cfg(not(unix))]
-                if name == "node_modules" {
-                    self.launchers.push((from.join(".bin"), to.join(".bin")));
-                }
-            } else if kind.is_file() {
-                self.files.push((from, to));
-            }
-            // A socket or FIFO -- a dev server's `tmp/puma.sock`, a database
-            // socket kept under the project -- cannot be copied and holds no
-            // source. Refusing it stopped the run over a file no test reads by
-            // copy.
+            self.entry(from, to, path, kind)?;
         }
         Ok(())
+    }
+
+    /// Copies what is at `from`, of the kind `kind`, to `to`. `path` is its
+    /// path in the project.
+    fn entry(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        path: String,
+        kind: fs::FileType,
+    ) -> Result<(), WorkspaceError> {
+        if kind.is_symlink() {
+            return self.link(&from, &to);
+        }
+        if self.roots.left.contains(&path) {
+            // One that has gone since it was listed is not there.
+            let metadata = fs::symlink_metadata(&from).ok();
+            self.left_out.extend(
+                metadata
+                    .filter(fs::Metadata::is_file)
+                    .map(|file| (path, file)),
+            );
+        } else if kind.is_dir() {
+            self.directory(&from, &to, &path)?;
+            // On Unix a nested node_modules is linked.
+            #[cfg(not(unix))]
+            if from.ends_with("node_modules") {
+                self.launchers.push((from.join(".bin"), to.join(".bin")));
+            }
+        } else if kind.is_file() && !is_gradle_lock(&path) {
+            self.files.push((from, to));
+        }
+        // A socket or FIFO -- a dev server's `tmp/puma.sock`, a database
+        // socket kept under the project -- cannot be copied and holds no
+        // source. Refusing it stopped the run over a file no test reads by
+        // copy.
+        Ok(())
+    }
+
+    /// Copies what is at `path` in a folder of build output, which git has.
+    fn of_an_output(&mut self, path: &str) -> Result<(), WorkspaceError> {
+        let from = self.roots.source.join(path);
+        let to = self.roots.destination.join(path);
+        // One git has and the project has not any more is not in the copy.
+        let Ok(metadata) = fs::symlink_metadata(&from) else {
+            return Ok(());
+        };
+        let parent = to.parent().expect("a path in the copy has a parent");
+        // fault-site: workspace.of-an-output.create-dir-all
+        fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
+        self.entry(from, to, path.to_owned(), metadata.file_type())
     }
 
     /// Makes the link the project has at `from` in the copy, at `to`.
@@ -2472,6 +2545,85 @@ impl Swapped {
     }
 }
 
+/// Whether a move was made. One that is refused is no failure: Windows moves
+/// no directory a process has open, or has a file open in, and a daemon of
+/// Gradle 9.3 to 9.7 keeps a test's output open after its build.
+fn was_moved(step: Result<(), WorkspaceError>) -> Result<bool, WorkspaceError> {
+    // Windows's answer where the directory itself is open, as the one a shell
+    // is in.
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match step {
+        Ok(()) => Ok(true),
+        Err(WorkspaceError::Io { source, .. })
+            if source.kind() == io::ErrorKind::PermissionDenied
+                || source.raw_os_error() == Some(ERROR_SHARING_VIOLATION) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Makes room in a copy that cannot be moved: what `directory` holds goes to
+/// `aside`, but for what `kept` names. A directory in it that does not move
+/// is emptied the same way. A file is removed instead, as it may be the open
+/// one, and would then hold the directory it went to as well; one that cannot
+/// be removed stays.
+fn make_room<Operations: WorkspaceOperations>(
+    directory: &Path,
+    aside: &Path,
+    kept: &[PathBuf],
+    operations: &mut Operations,
+) -> Result<(), WorkspaceError> {
+    // fault-site: workspace.make-room.create-dir-all
+    fs::create_dir_all(aside).map_err(|error| io_error(aside, error))?;
+    // fault-site: workspace.make-room.read-dir
+    for entry in sorted_entries(directory).map_err(|error| io_error(directory, error))? {
+        let (path, to) = (entry.path(), aside.join(entry.file_name()));
+        if kept.contains(&path) {
+            continue;
+        }
+        // fault-site: workspace.make-room.file-type
+        let kind = fs::file_type(&entry).map_err(|error| io_error(&path, error))?;
+        if kind.is_file() {
+            // fault-site: workspace.make-room.remove-file
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let whole = !kept.iter().any(|kept| kept.starts_with(&path));
+        if whole && was_moved(operations.rename(&path, &to))? {
+            continue;
+        }
+        // What a link leads to is not the copy's to empty.
+        if kind.is_dir() {
+            make_room(&path, &to, kept, operations)?;
+            let _ = fs::remove_dir(&path);
+        }
+    }
+    Ok(())
+}
+
+/// Moves what `from` holds to `to`, around what [`make_room`] left there.
+fn fill(from: &Path, to: &Path) -> Result<(), WorkspaceError> {
+    let is_directory = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+    };
+    // fault-site: workspace.fill.read-dir
+    for entry in sorted_entries(from).map_err(|error| io_error(from, error))? {
+        let (path, place) = (entry.path(), to.join(entry.file_name()));
+        if is_directory(&path) && is_directory(&place) {
+            fill(&path, &place)?;
+        } else {
+            patiently(|| {
+                // fault-site: workspace.fill.rename
+                fs::rename(&path, &place)
+            })
+            .map_err(|error| io_error(&place, error))?;
+        }
+    }
+    Ok(())
+}
+
 fn swap_in_copy<Operations: WorkspaceOperations>(
     root: &Path,
     lock: &ProjectLock,
@@ -2515,6 +2667,8 @@ fn swap_in_copy<Operations: WorkspaceOperations>(
             dependencies,
             operations,
         )?;
+        // Those of the artifacts that cannot be moved.
+        let mut stay = Vec::new();
         for (requested, from) in reused {
             let to = staging.join(requested);
             // Output directories are excluded from the mirror only at the
@@ -2544,16 +2698,20 @@ fn swap_in_copy<Operations: WorkspaceOperations>(
             // fault-site: workspace.prepare-cached-workspace-with-operations.create-dir-all
             fs::create_dir_all(to.parent().expect("reuse parent"))
                 .map_err(|error| io_error(&to, error))?;
-            operations.rename(&from, &to)?;
-            moved.push((from, to));
+            if was_moved(operations.rename(&from, &to))? {
+                moved.push((from, to));
+            } else {
+                stay.push(from);
+            }
         }
-        let mut moved_previous = false;
-        if fs::symlink_metadata(&workspace).is_ok() {
-            operations.rename(&workspace, &previous)?;
-            moved_previous = true;
-        }
-        if let Err(error) = operations.rename(&staging, &workspace) {
-            if moved_previous && fs::symlink_metadata(&workspace).is_err() {
+        let last = fs::symlink_metadata(&workspace).is_ok();
+        let aside = last && stay.is_empty() && was_moved(operations.rename(&workspace, &previous))?;
+        if last && !aside {
+            // The last copy cannot be moved: this one is moved into it.
+            make_room(&workspace, &previous, &stay, operations)?;
+            fill(&staging, &workspace)?;
+        } else if let Err(error) = operations.rename(&staging, &workspace) {
+            if aside && fs::symlink_metadata(&workspace).is_err() {
                 let _ = operations.rename(&previous, &workspace);
             }
             return Err(error);
@@ -2575,7 +2733,7 @@ fn swap_in_copy<Operations: WorkspaceOperations>(
         };
         Ok(Swapped {
             workspace: workspace.clone(),
-            replaced: moved_previous.then(|| previous.clone()),
+            replaced: last.then(|| previous.clone()),
             left_out,
             beside,
             newest,
@@ -5766,6 +5924,71 @@ mod tests {
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
+    /// What git has in a folder named as build output is source, and so is what
+    /// is new beside it and not ignored. The rest of such a folder is output,
+    /// as is all of one that git has nothing of.
+    #[test]
+    fn a_copy_has_what_git_has_of_its_output_folders() {
+        let files = [
+            ("build/make.js", true),
+            ("build/new.js", true),
+            ("build/made.js", false),
+            ("build/deep/er/kept.js", true),
+            ("build/gone.js", false),
+            ("coverage", true),
+            ("dist/own.js", false),
+            ("target/debug/app", false),
+        ];
+        for fault in ["", "git@1", "no repository"] {
+            let root = project();
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/app.ts"), "export {};").unwrap();
+            for (file, _) in files {
+                let path = root.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "written").unwrap();
+            }
+            create_link(Path::new("make.js"), &root.join("build/link.js"), false).unwrap();
+            fs::write(root.join(".gitignore"), "/build/made.js\n/target\n").unwrap();
+            if fault != "no repository" {
+                committed(&root, "main");
+                git(&root, &["add", "coverage", "build/make.js", "build/deep"]);
+                git(&root, &["add", "build/gone.js", "build/link.js"]);
+                git(&root, &["commit", "--quiet", "-m", "tools"]);
+            }
+            fs::remove_file(root.join("build/gone.js")).unwrap();
+            let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+            let copy = crate::fault::during(fault.trim_start_matches("no repository"), || {
+                prepare_cached_workspace(&root, &lock, &[]).unwrap()
+            });
+            for (file, is_source) in files {
+                let is_there = is_source && fault.is_empty();
+                assert_eq!(copy.join(file).is_file(), is_there, "{fault} {file}");
+            }
+            assert_eq!(copy.join("build/link.js").is_file(), fault.is_empty());
+            lock.release().unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
+        // One that cannot be made is refused, as any other of the copy's.
+        let root = project();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/app.ts"), "export {};").unwrap();
+        fs::create_dir(root.join("build")).unwrap();
+        fs::write(root.join("build/make.js"), "written").unwrap();
+        committed(&root, "main");
+        git(&root, &["add", "build"]);
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        crate::fault::during(
+            "fs.create_dir_all#workspace.of-an-output.create-dir-all",
+            || {
+                let refused = prepare_cached_workspace(&root, &lock, &[]).unwrap_err();
+                assert!(refused.to_string().contains("build"), "{refused}");
+            },
+        );
+        lock.release().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// A language's copy has its installed packages by links, a real
     /// directory of them even where the project has a link to one, and those
     /// directories of another language's output that it asks for. Where a
@@ -6626,6 +6849,32 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A Gradle task that ran Supercov on its own build failed on Windows:
+    /// that build holds its locks, and there nothing else may read the file.
+    #[test]
+    fn a_lock_gradle_holds_is_not_copied() {
+        let root = project();
+        let state = root.join(".gradle/8.1.1/checksums");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("md5-checksums.bin"), "sums").unwrap();
+        fs::write(state.join("checksums.lock"), "held").unwrap();
+        fs::write(root.join("yarn.lock"), "versions").unwrap();
+        let held = std::fs::File::options()
+            .write(true)
+            .open(state.join("checksums.lock"))
+            .unwrap();
+        held.lock().unwrap();
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        let workspace = prepare_isolated_workspace(&root, "run", &lock).unwrap();
+        let copied = workspace.join(".gradle/8.1.1/checksums");
+        assert!(copied.join("md5-checksums.bin").is_file());
+        assert!(!copied.join("checksums.lock").exists());
+        assert!(workspace.join("yarn.lock").is_file());
+        lock.release().unwrap();
+        drop(held);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn isolated_copy_never_changes_source_and_requires_the_lock() {
         let root = project();
@@ -6858,6 +7107,213 @@ mod tests {
             );
             lock.release().unwrap();
             crate::lifecycle::sweep_trash(&root).unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// Moves as Windows does: no directory that is open, or has a file open
+    /// in it.
+    #[cfg(not(windows))]
+    struct Open(PathBuf);
+
+    #[cfg(not(windows))]
+    impl WorkspaceOperations for Open {
+        fn copy_files(&mut self, files: &[(PathBuf, PathBuf)]) -> Result<(), WorkspaceError> {
+            SystemWorkspaceOperations.copy_files(files)
+        }
+
+        fn rename(&mut self, source: &Path, destination: &Path) -> Result<(), WorkspaceError> {
+            let refused = if source == self.0 {
+                io::Error::from_raw_os_error(32)
+            } else if self.0.starts_with(source) {
+                io::ErrorKind::PermissionDenied.into()
+            } else {
+                return SystemWorkspaceOperations.rename(source, destination);
+            };
+            Err(io_error(destination, refused))
+        }
+    }
+
+    /// The next copy, prepared while `open`, a path in the last one, is open:
+    /// on Windows it is, a file as Java opens one it reads and a directory as
+    /// a shell that is in it has it. Elsewhere [`Open`] says so.
+    fn prepared_while_open(
+        root: &Path,
+        lock: &ProjectLock,
+        reuse: &[PathBuf],
+        open: PathBuf,
+    ) -> Result<PathBuf, WorkspaceError> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const READ_AND_WRITE: u32 = 3;
+            const DELETE: u32 = 4;
+            let _open = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(READ_AND_WRITE | if open.is_file() { DELETE } else { 0 })
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(open)
+                .unwrap();
+            prepare_cached_workspace(root, lock, reuse)
+        }
+        #[cfg(not(windows))]
+        prepare_cached_workspace_with_operations(root, lock, reuse, &mut Open(open))
+    }
+
+    /// A project with three modules, a dependency and its lock, and the copy
+    /// of it a run left, with each module built. The project has changed since:
+    /// one module is gone.
+    fn a_built_copy() -> (PathBuf, ProjectLock, PathBuf) {
+        let root = project();
+        let write = |at: &Path, name: &str, contents: &str| {
+            fs::create_dir_all(at.join(name).parent().unwrap()).unwrap();
+            fs::write(at.join(name), contents).unwrap();
+        };
+        for file in ["app/src/A.java", "app/build.gradle", "lib/src/B.java"] {
+            write(&root, file, "one");
+        }
+        write(&root, "gone/C.java", "one");
+        fs::create_dir_all(root.join("app/empty")).unwrap();
+        write(&root, "node_modules/example/index.js", "dependency");
+        let lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        let copy = prepare_cached_workspace(&root, &lock, &[]).unwrap();
+        write(&copy, "app/build/results/output.bin", "built");
+        write(&copy, "app/build/A.class", "built");
+        write(&copy, "gone/build/C.class", "built");
+        write(&copy, "lib/build/B.class", "built");
+        write(&copy, "node_modules/.cache/output.bin", "built");
+        write(&copy, "stale.txt", "stale");
+        write(&root, "app/src/A.java", "two");
+        write(&root, "app/src/New.java", "new");
+        fs::remove_dir_all(root.join("gone")).unwrap();
+        (root, lock, copy)
+    }
+
+    /// A process can have a file of the last copy open, or a directory: the
+    /// copy itself, or an empty one. Windows then moves nothing it is in, and
+    /// the run ended with "Access is denied". The copy is as one that was moved
+    /// aside and made again, and has what it carries over.
+    #[test]
+    fn a_copy_that_cannot_be_moved_is_renewed_where_it_is() {
+        let built = ["app/build", "gone/build", "lib/build"].map(PathBuf::from);
+        let output = "app/build/results/output.bin";
+        for (open, carried) in [
+            (output, &built[..]),
+            (output, &[]),
+            ("gone/build/C.class", &built[..]),
+            ("node_modules/.cache/output.bin", &built[..]),
+            ("app/empty", &built[..]),
+            ("", &built[..]),
+        ] {
+            let (root, mut lock, copy) = a_built_copy();
+            let renewed = prepared_while_open(&root, &lock, carried, copy.join(open)).unwrap();
+            assert_eq!(renewed, copy);
+            let read = |file: &str| fs::read_to_string(copy.join(file)).ok();
+            let of = |contents: &str| Some(contents.to_owned());
+            for (file, contents) in [
+                ("app/src/A.java", of("two")),
+                ("app/src/New.java", of("new")),
+                ("app/build.gradle", of("one")),
+                ("lib/src/B.java", of("one")),
+                ("src/index.js", of("one")),
+                ("node_modules/example/index.js", of("dependency")),
+                ("node_modules/.cache/output.bin", None),
+                ("gone/C.java", None),
+                ("stale.txt", None),
+            ] {
+                assert_eq!(read(file), contents, "{file}, with {open:?} open");
+            }
+            for file in [
+                output,
+                "app/build/A.class",
+                "gone/build/C.class",
+                "lib/build/B.class",
+            ] {
+                let there = (!carried.is_empty()).then(|| "built".to_owned());
+                assert_eq!(read(file), there, "{file}, with {open:?} open");
+            }
+            assert!(copy.join("app/empty").is_dir());
+            assert_eq!(copy.join("gone").exists(), !carried.is_empty());
+            assert_eq!(transaction_debris(&root), Vec::<String>::new(), "{open:?}");
+            assert_eq!(
+                fs::read_to_string(root.join("node_modules/example/index.js")).unwrap(),
+                "dependency"
+            );
+            lock.release().unwrap();
+            let _ = crate::lifecycle::sweep_trash(&root);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// What a link in the copy leads to is never emptied, nor is a file that
+    /// cannot be removed a failure.
+    #[cfg(unix)]
+    #[test]
+    fn making_room_in_a_copy_leaves_what_is_not_its_own() {
+        let (root, mut lock, copy) = a_built_copy();
+        let cache = copy.join("node_modules/.cache/output.bin");
+        let dependency = copy.join("node_modules/example");
+        assert!(
+            fs::symlink_metadata(&dependency)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let aside = copy.with_file_name("aside");
+        // The link does not move, and the first file stays.
+        crate::fault::during("fs.remove_file#workspace.make-room.remove-file", || {
+            make_room(
+                &copy.join("node_modules"),
+                &aside,
+                &[],
+                &mut Open(dependency.clone()),
+            )
+        })
+        .unwrap();
+        assert!(cache.parent().unwrap().symlink_metadata().is_err());
+        assert_eq!(
+            fs::read_to_string(dependency.join("index.js")).unwrap(),
+            "dependency"
+        );
+        lock.release().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Renewing a copy where it is stops at each step that fails, in the
+    /// copy's own directory and below it, and the next run's copy is whole.
+    #[test]
+    fn a_copy_that_cannot_be_renewed_where_it_is_stops_the_run() {
+        let carried = ["app/build", "lib/build"].map(PathBuf::from);
+        for fault in [
+            "fs.create_dir_all#workspace.make-room.create-dir-all",
+            "fs.create_dir_all#workspace.make-room.create-dir-all@2",
+            "fs.read_dir#workspace.make-room.read-dir",
+            "fs.file_type#workspace.make-room.file-type",
+            // A directory of the copy that fails to move for another reason.
+            "fs.rename#workspace.rename@3",
+            "fs.read_dir#workspace.fill.read-dir",
+            "fs.read_dir#workspace.fill.read-dir@2",
+            "fs.rename#workspace.fill.rename",
+        ] {
+            let (root, mut lock, copy) = a_built_copy();
+            let open = copy.join("app/build/results/output.bin");
+            let stopped =
+                crate::fault::during(fault, || prepared_while_open(&root, &lock, &carried, open));
+            assert!(
+                matches!(stopped, Err(WorkspaceError::Io { .. })),
+                "{fault}: {stopped:?}"
+            );
+            prepare_cached_workspace(&root, &lock, &[]).unwrap();
+            assert_eq!(
+                fs::read_to_string(copy.join("app/src/A.java")).unwrap(),
+                "two",
+                "{fault}"
+            );
+            assert!(!copy.join("stale.txt").exists(), "{fault}");
+            assert_eq!(transaction_debris(&root), Vec::<String>::new(), "{fault}");
+            lock.release().unwrap();
+            let _ = crate::lifecycle::sweep_trash(&root);
             fs::remove_dir_all(root).unwrap();
         }
     }

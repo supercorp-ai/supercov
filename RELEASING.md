@@ -64,6 +64,52 @@ compatibility corpus (`tests/compat`) runs the `compat` tests alone.
    the pull request, so open it by hand:
    `gh pr create --head compat/record-<v> --title "Record <v> in the compatibility corpus" --fill`.
 
+## The Gradle and Maven plugins
+
+`publish.yml` has a job for each (`packaging/jvm`), and both are off until a
+repository variable turns one on. A job runs the plugin's own tests against the
+release just made, so it comes last, and nothing waits for it.
+
+**Gradle Plugin Portal.** Make an account at <https://plugins.gradle.org>; its
+page has an API key and a secret. The first version is
+[reviewed by hand](https://plugins.gradle.org/docs/publish-plugin), and the
+reviewers may ask for a TXT record on supercov.com.
+
+```sh
+gh secret set GRADLE_PUBLISH_KEY
+gh secret set GRADLE_PUBLISH_SECRET
+gh variable set PUBLISH_GRADLE_PLUGIN --body every
+```
+
+**Maven Central.** Make an account at <https://central.sonatype.com>, claim the
+namespace `com.supercov`, which a TXT record on supercov.com proves, and
+generate a user token. Every file is signed with a PGP key whose public half is
+on a key server:
+
+```sh
+gpg --quick-generate-key "Supercorp <hello@supercorp.ai>" rsa4096 sign never
+gpg --keyserver keyserver.ubuntu.com --send-keys <fingerprint>
+gpg --armor --export-secret-keys <fingerprint> | gh secret set MAVEN_GPG_KEY
+gh secret set MAVEN_GPG_PASSPHRASE
+gh secret set MAVEN_CENTRAL_USERNAME
+gh secret set MAVEN_CENTRAL_PASSWORD
+gh variable set PUBLISH_MAVEN_PLUGIN --body weekly
+```
+
+`every` publishes each release, and `weekly` one where the newest version there
+is a week old. Central takes
+[seven releases a month](https://central.sonatype.org/publish/maven-central-publishing-limits/)
+for free, and asks for a
+[paid plan](https://central.sonatype.org/news/20260908_publisher_tiers_commercial_use/)
+for artifacts it counts as commercial.
+
+Once the first version of both is up, take what says that they are not published
+yet out of `README.md` and `docs/supported-suites.md`, and announce them with a
+fragment in `changelog.d/added`.
+
+`node scripts/publish-jvm-plugins.mjs maven --dry-run` (and `gradle`) makes and
+signs the same files and uploads nothing.
+
 ## The .NET tool and the Dart package
 
 `packaging/nuget` and `packaging/pub` are small launchers: each fetches the

@@ -6489,9 +6489,15 @@ fn printed_commands_name_the_way_supercov_was_started() {
     let run = project.measure(&[]);
     let root = project.root.to_string_lossy().into_owned();
     // The PyPI, Ruby and Rust packages run the binary itself; npm sets the
-    // package root; the Go, Composer, NuGet and pub.dev launchers say so.
+    // package root; the Go, Composer, NuGet and pub.dev launchers say so, and the Gradle and
+    // Maven plugins give the command.
     for (env, command) in [
         (vec![], "supercov"),
+        (vec![("SUPERCOV_LAUNCHER", "")], "supercov"),
+        (
+            vec![("SUPERCOV_LAUNCHER", "'/a cache/supercov'")],
+            "'/a cache/supercov'",
+        ),
         (
             vec![("SUPERCOV_PACKAGE_ROOT", root.as_str())],
             "npx supercov",
@@ -10554,6 +10560,154 @@ fn vitest_loads_each_configuration_by_the_loader_the_command_names() {
     }
 }
 
+/// The packages of a repository, each with its runner started in its own
+/// directory, as `npm test --workspaces` does: two tests of one name in files
+/// of one name are two tests, each a mutant's own judge, and a package's
+/// Vitest reads that package's configuration.
+#[cfg(unix)]
+#[test]
+fn each_package_s_runner_runs_as_its_own_and_its_tests_are_told_apart() {
+    let root = r#"{ "name": "all", "private": true, "workspaces": ["packages/*"] }"#;
+    let assert = "import assert from 'node:assert/strict';\n";
+    let hooked = |from: &str| {
+        format!("{assert}{from}\nconst equal = (_, a, b) => assert.equal(a, b);\nconst t = null;\n")
+    };
+    for (runner, command, head) in [
+        (
+            "vitest",
+            "vitest run",
+            hooked("import { test } from 'vitest';"),
+        ),
+        (
+            "jest",
+            "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js",
+            hooked(""),
+        ),
+        (
+            "mocha",
+            "mocha test/*.js",
+            hooked("import { it as test } from 'mocha';"),
+        ),
+        (
+            "node",
+            "node --test test/index.test.js",
+            hooked("import { test } from 'node:test';"),
+        ),
+        (
+            "ava",
+            "ava",
+            "import test from 'ava';\nconst equal = (t, a, b) => t.is(a, b);\n".to_owned(),
+        ),
+        (
+            "playwright",
+            "playwright test",
+            hooked("import { test } from '@playwright/test';"),
+        ),
+    ] {
+        let package = |name: &str| {
+            format!(
+                r#"{{ "name": "{name}", "version": "1.0.0", "type": "module", "scripts": {{ "test": "{command}" }} }}"#
+            )
+        };
+        let source = |name: &str| {
+            format!(
+                "export function pick(x) {{\n  if (x > 1 && x < 9) return '{name}';\n  return 'no';\n}}\n"
+            )
+        };
+        let args = if runner == "ava" { "t" } else { "" };
+        let test = |given: u32, wanted: &str, more: &str| {
+            format!(
+                "{head}import {{ pick }} from '../src/index.js';\ntest('picks', ({args}) => {{ equal(t, pick({given}), '{wanted}'); {more} }});\n"
+            )
+        };
+        let own = if ["vitest", "playwright"].contains(&runner) {
+            "equal(t, process.env.CONFIGURED, 'a');"
+        } else {
+            ""
+        };
+        let project = linked_project(
+            &format!("packages-{runner}"),
+            &[
+                ("package.json", root),
+                (
+                    "vitest.config.js",
+                    "export default { test: { env: { CONFIGURED: 'root' } } };\n",
+                ),
+                ("packages/a/package.json", &package("a")),
+                (
+                    "packages/a/vitest.config.js",
+                    "export default { test: { env: { CONFIGURED: 'a' } } };\n",
+                ),
+                (
+                    "packages/a/playwright.config.js",
+                    "process.env.CONFIGURED = 'a';\nexport default { testDir: 'test' };\n",
+                ),
+                ("packages/a/src/index.js", &source("a")),
+                ("packages/a/test/index.test.js", &test(5, "a", own)),
+                ("packages/b/package.json", &package("b")),
+                ("packages/b/src/index.js", &source("b")),
+                ("packages/b/test/index.test.js", &test(20, "no", "")),
+            ],
+        );
+        let command = ["npm", "test", "--workspaces"];
+        passes_plainly(&project, &command);
+        project
+            .supercov(&[&["--"], &command[..]].concat())
+            .succeeds();
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        assert_eq!(summary["data"]["tests"], 2, "{runner}: {summary}");
+        if runner == "playwright" {
+            // From the project's root, the configuration a command names.
+            for named in ["packages/a", "packages/a/playwright.config.js"] {
+                let command = ["npx", "playwright", "test", "--config", named];
+                project
+                    .supercov(&[&["--"], &command[..]].concat())
+                    .succeeds();
+                let summary = project.supercov(&["runs", "latest", "--json"]).json();
+                assert_eq!(summary["data"]["tests"], 1, "{named}: {summary}");
+            }
+            project
+                .supercov(&[&["--"], &command[..]].concat())
+                .succeeds();
+        }
+        let judged = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+        let said = judged.stderr();
+        let summary = judged.json()["summary"].clone();
+        assert_eq!(summary["error"], 0, "{runner}: {summary}\n{said}");
+        let listed = project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+            .json();
+        let status = |package: &str, replacement: &str| {
+            listed["data"]["mutants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|mutant| {
+                    mutant["file"] == format!("packages/{package}/src/index.js")
+                        && mutant["replacement"] == replacement
+                })
+                .unwrap_or_else(|| panic!("no {replacement} in {listed}"))["strong"]["status"]
+                .clone()
+        };
+        // Only the package's own test can tell.
+        for (replacement, a, b) in [
+            ("x <= 1", "killed", "survived"),
+            ("x > 1 || x < 9", "survived", "killed"),
+        ] {
+            assert_eq!(
+                status("a", replacement),
+                a,
+                "{runner}: {replacement}: {listed}"
+            );
+            assert_eq!(
+                status("b", replacement),
+                b,
+                "{runner}: {replacement}: {listed}"
+            );
+        }
+    }
+}
+
 /// What a test's fixtures and the hooks around it do is that test's, in
 /// whichever order Vitest runs the hooks, and what tears a file down is the
 /// file's. A test whose `test` has fixtures runs as it does without Supercov:
@@ -11676,6 +11830,50 @@ fn a_build_that_fails_in_the_switched_copy_makes_its_mutants_errors() {
             "{mutant}"
         );
     }
+}
+
+/// A folder named `build` or `dist` that git has files in is source as much as
+/// output: a test that loads one of them runs as it does without Supercov.
+#[test]
+fn a_test_loads_what_git_has_in_a_folder_named_as_output() {
+    let project = Project::empty("tracked-output");
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{ "name": "x", "version": "1.0.0", "scripts": { "build": "node build/make.js", "test": "node --test" } }"#,
+        ),
+        (".gitignore", ".supercov\n/build/made.js\n"),
+        ("build/make.js", "exports.code = 'x = 1';\n"),
+        ("dist/index.js", "exports.built = true;\n"),
+        (
+            "src/a.js",
+            "exports.a = (x) => {\n  return x > 1 ? 2 : 1;\n};\n",
+        ),
+        (
+            "test/a.test.js",
+            "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { a } = require('../src/a.js');\nconst { code } = require('../build/make.js');\nconst { built } = require('../dist/index.js');\ntest('a', () => { equal(a(1), 1); equal(code, 'x = 1'); equal(built, true); });\n",
+        ),
+    ] {
+        project.write(path, text);
+    }
+    project.git(&["init", "-q"]);
+    project.commit("tracked-output");
+    let run = project.supercov(&["--", "npm", "test"]);
+    assert!(!run.stderr().contains("starts without"), "{}", run.stderr());
+    run.succeeds();
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/a.js:2"])
+        .succeeds();
+    assert!(line.contains("test/a.test.js"), "{line}");
+    // What a build made beside them is not in the copy, which is said.
+    project.write("build/made.js", "exports.made = true;\n");
+    let run = project.supercov(&["--", "npm", "test"]);
+    let said = run.stderr();
+    assert!(
+        said.contains("starts without part of `build/`, which this checkout has"),
+        "{said}"
+    );
+    run.succeeds();
 }
 
 #[test]
@@ -14260,6 +14458,38 @@ fn a_module_added_since_the_last_run_is_measured() {
             ],
         );
     }
+}
+
+/// Code for another system is no gap and nothing left unmeasured: a floor of
+/// everything is judged of what this one compiles.
+#[test]
+fn a_module_for_another_system_does_not_keep_a_floor_from_being_judged() {
+    let project = Project::empty("rust-other-system");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "#[cfg(target_os = \"none\")]\npub mod board;\npub fn one() -> u32 {\n    1\n}\n#[test]\nfn is_one() {\n    assert_eq!(one(), 1);\n}\n",
+    );
+    project.write(
+        "src/board.rs",
+        "pub fn led(on: bool) -> u32 {\n    if on { 1 } else { 0 }\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("a board");
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    let files = project
+        .supercov(&["runs", "latest", "scope", "--files"])
+        .succeeds();
+    assert!(
+        files.contains("EXCLUDED  src/board.rs  not compiled by this build"),
+        "{files}"
+    );
+    project
+        .supercov(&["runs", "latest", "check", "--min-lines", "100"])
+        .succeeds();
 }
 
 /// A linked worktree inside the project (`git worktree add`, as an agent's
@@ -25115,6 +25345,32 @@ fn a_run_that_cannot_replace_the_last_copy_says_so() {
     }
 }
 
+/// A last copy that cannot be moved aside, as on Windows one a process has a
+/// file open in, is renewed where it is, and the run measures the project as
+/// it is now.
+#[test]
+fn a_run_whose_last_copy_cannot_be_moved_renews_it_where_it_is() {
+    let project = Project::cart("open-copy");
+    let measured = |env: &[(&str, &str)]| {
+        let ran = project.supercov_with(&["--", "node", "--test"], env);
+        ran.succeeds();
+        let run = project.supercov(&["runs", "latest", "--json"]).json();
+        (ran.stderr(), run["data"]["coverage"].clone())
+    };
+    measured(&[]);
+    project.write(
+        "src/unused.js",
+        "export const unused = () => {\n  return 1;\n};\n",
+    );
+    // Not allowed, by the system's number for it.
+    let refused = if cfg!(windows) { 5 } else { 13 };
+    let fault = format!("fs.rename:{refused}#workspace.rename");
+    let (stderr, coverage) = measured(&[("SUPERCOV_TEST_FAULT", &fault)]);
+    assert!(fired_at(&stderr, "workspace.rename"), "{stderr}");
+    let (_, expected) = measured(&[]);
+    assert_eq!(coverage, expected, "{stderr}");
+}
+
 /// A JavaScript run's own records -- the abandoned runs recovered, the run's
 /// state at each phase, the runtime's settings, the parent-death watchdog,
 /// the evidence gathered and archived, the trash, the publication -- each
@@ -31291,6 +31547,42 @@ console.log("seen=" + JSON.stringify({
     );
     assert_eq!(failed.code(), 1, "{}", failed.stderr());
     assert!(!failed.stdout().contains("seen="), "{}", failed.stdout());
+}
+
+/// Python starts while the project is read, and waits for the plan: the run is
+/// the same as one whose command started afterwards, and a run that fails
+/// before its command has run nothing of it.
+#[cfg(unix)]
+#[test]
+fn python_starts_while_the_project_is_read() {
+    // Not a version manager's script, which is not known to start Python.
+    let real = "import os, sys; print(os.path.realpath(sys.executable), end='')";
+    let mut python = std::process::Command::new("python3");
+    let python = python.args(["-c", real]).output().unwrap();
+    let python = String::from_utf8(python.stdout).unwrap();
+    let project = Project::empty("early-python");
+    project.write("w.py", "def double(n):\n    return n * 2 if n > 1 else n\n");
+    project.write(
+        "test_w.py",
+        "import os, unittest, w\nclass W(unittest.TestCase):\n    def test_double(self):\n        print('gate', os.environ.get('SUPERCOV_GATE'))\n        self.assertEqual(w.double(2), 4)\n",
+    );
+    let command = ["--", &python, "-m", "unittest"];
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let summary = |fault: &str| {
+        let ran = project.supercov_with(&command, &[("SUPERCOV_TEST_FAULT", fault)]);
+        assert_eq!(ran.code(), 0, "{fault}: {}", ran.stderr());
+        let hidden = ran.stdout().contains("gate None");
+        assert!(hidden, "the test sees no gate: {}", ran.stdout());
+        // The gate is made only where the command is one that waits.
+        let made = ran.stderr().contains("test fault at early-gate");
+        assert_eq!(made, !fault.is_empty());
+        project.supercov(&["runs", "latest", "--json"]).json()["data"]["coverage"].clone()
+    };
+    assert_eq!(summary(""), summary("early-gate"));
+    let failed = project.supercov_with(&command, &[("SUPERCOV_SOURCE_ROOTS", "nowhere")]);
+    assert_eq!(failed.code(), 1, "{}", failed.stderr());
+    assert!(!failed.stdout().contains("gate"), "{}", failed.stdout());
 }
 
 /// Modern Node copies NODE_OPTIONS onto test workers' command lines. Programs

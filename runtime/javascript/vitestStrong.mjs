@@ -16,6 +16,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { setImmediate as scheduleTurn } from "node:timers";
 import { isMainThread } from "node:worker_threads";
 import { ownCrypto } from "./atomic.cjs";
+import { vitestId } from "./provenance.cjs";
 import { installCompileCache, saveCompileCache } from "./vitestCache.cjs";
 import { follow } from "./vitestHooks.cjs";
 import * as vitest from "vitest";
@@ -232,7 +233,7 @@ function testBeforeIsOver() {
 function testStarts(task, context) {
     testBeforeIsOver();
     // Without an assignment this is no stage of a strong pass.
-    if (!assignment || killed || (!assignment.wholeFile && !chosen.has(`vitest:${task.id}`)))
+    if (!assignment || killed || (!assignment.wholeFile && !chosen.has(vitestId(task.id))))
         context.skip();
     return monotonicNow();
 }
@@ -251,10 +252,10 @@ function testEnds(task, began, state) {
     const timeout = limitNow || errors.some((error) => runtime.isMutantTimeout?.(error) ||
         /SUPERCOV_MUTANT_TIMEOUT|MutantTimeout/.test(`${error?.name} ${error?.code} ${error?.message}`) ||
         /Test timed out in \d+ms/.test(`${error?.message}`));
-    report({ test: `vitest:${task.id}`, failed: failed || limitNow, timeout, ms: Math.round((monotonicNow() - began) * 100) / 100, hits: hitsNow() });
+    report({ test: vitestId(task.id), failed: failed || limitNow, timeout, ms: Math.round((monotonicNow() - began) * 100) / 100, hits: hitsNow() });
     // A test that fails without the mutant too (its file's baseline says)
     // decides nothing: the copy goes on past it.
-    const failsWithout = !limitNow && assignment.continueAfter?.includes(`vitest:${task.id}`);
+    const failsWithout = !limitNow && assignment.continueAfter?.includes(vitestId(task.id));
     if ((failed || limitNow) && assignment.mutant && !failsWithout) {
         killed = true;
         // The report above is durable before waking the reporter. When the

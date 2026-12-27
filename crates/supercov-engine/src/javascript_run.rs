@@ -1,7 +1,7 @@
 //! Rust-owned JavaScript execution for the public Supercov engine.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -701,7 +701,7 @@ fn start_early(
                 // fault-site: javascript-run.start-early.wait
                 crate::lifecycle::atomic_cache_write(&project, &wait, WAIT.as_bytes()).ok()?;
             }
-            crate::early_start::EarlyStart::begin(
+            crate::early_start::EarlyStart::node(
                 &command,
                 &workspace,
                 environment_with(BTreeMap::new()),
@@ -1025,7 +1025,12 @@ fn run_javascript(
                 let _ = writeln!(
                     diagnostics,
                     "{}",
-                    missing_build_output_note(&missing, &project.unrun_build, &request.command)
+                    missing_build_output_note(
+                        &missing,
+                        workspace,
+                        &project.unrun_build,
+                        &request.command
+                    )
                 );
             }
             cleanup.record(workspace);
@@ -2132,19 +2137,39 @@ pub(crate) const BUILD_OUTPUTS: &[&str] = &[
     "out",
 ];
 
-/// The build output folders this checkout holds that the copy does not.
+/// The build output folders of this checkout that hold what the copy's do
+/// not: one git has something of is there with that alone.
 fn missing_build_output(root: &Path, workspace: &Path) -> Vec<&'static str> {
+    let lacks = |folder: &str| {
+        // fault-site: javascript-run.missing-build-output
+        let entries = crate::fault_fs::read_dir(root.join(folder))
+            .into_iter()
+            .flatten();
+        let copy = workspace.join(folder);
+        !copy.exists()
+            || entries
+                .flatten()
+                .any(|entry| !copy.join(entry.file_name()).exists())
+    };
     BUILD_OUTPUTS
         .iter()
         .copied()
-        .filter(|folder| root.join(folder).is_dir() && !workspace.join(folder).exists())
+        .filter(|folder| root.join(folder).is_dir() && lacks(folder))
         .collect()
 }
 
-fn missing_build_output_note(missing: &[&str], build: &[String], command: &[String]) -> String {
+fn missing_build_output_note(
+    missing: &[&str],
+    workspace: &Path,
+    build: &[String],
+    command: &[String],
+) -> String {
     let folders = missing
         .iter()
-        .map(|folder| format!("`{folder}/`"))
+        .map(|folder| {
+            let part = workspace.join(folder).exists();
+            format!("{}`{folder}/`", if part { "part of " } else { "" })
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!(
@@ -3830,8 +3855,9 @@ fn and_steps(script: &str) -> Option<Vec<String>> {
 
 /// What a strong pass starts: the command itself, which Vitest's and
 /// Playwright's configurations turn into their drivers, or, where a mutant's
-/// candidates ran under a runner of `JAVASCRIPT_JOB_RUNNERS`, the jobs driver with the
-/// command after `--`. It runs on Bun where the command is Bun's. A command
+/// candidates ran under a runner of `JAVASCRIPT_JOB_RUNNERS`, or under
+/// several Vitests, a package's each, which would each take the whole plan
+/// for theirs, the jobs driver with the command after `--`. It runs on Bun where the command is Bun's. A command
 /// that builds and then tests (`build_then_test`) gives the driver its build
 /// (`--build=<words as JSON>`), run once, and its tests' steps as the
 /// command.
@@ -3843,19 +3869,25 @@ fn strong_command(strong: &StrongRun, command: &[String], workspace: &Path) -> V
         return command.to_vec();
     };
     let tests = plan["tests"].as_array().cloned().unwrap_or_default();
-    let jobs = plan["mutants"]
+    let candidates = plan["mutants"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|mutant| mutant.get("decided").is_none_or(serde_json::Value::is_null))
         .flat_map(|mutant| mutant["candidates"].as_array().cloned().unwrap_or_default())
         .filter_map(|candidate| candidate["test"].as_u64())
-        .filter_map(|test| tests.get(test as usize))
-        .any(|test| {
-            crate::strong_driver::JAVASCRIPT_JOB_RUNNERS
-                .contains(&test["runner"].as_str().unwrap_or_default())
-        });
-    if !jobs {
+        .filter_map(|test| tests.get(test as usize));
+    let mut vitests = HashSet::new();
+    let mut jobs = false;
+    for test in candidates {
+        let [runner, id] = ["runner", "id"].map(|name| test[name].as_str().unwrap_or_default());
+        jobs |= crate::strong_driver::JAVASCRIPT_JOB_RUNNERS.contains(&runner);
+        if runner == "vitest" {
+            // `vitest:<package>:<id>` (provenance.cjs).
+            vitests.insert(id.rsplit_once(':').map(|(package, _)| package));
+        }
+    }
+    if !jobs && vitests.len() < 2 {
         return command.to_vec();
     }
     let on_bun = command.first().is_some_and(|program| {

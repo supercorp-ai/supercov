@@ -107,6 +107,21 @@ export function replaceCargoToml(text, from, to) {
   return { text: lines.join("\n"), count };
 }
 
+/**
+ * The Maven plugin's pom.xml, where the project's own version is the one
+ * `<version>` at its level: every plugin and dependency the build uses has its
+ * own deeper.
+ */
+export function replacePom(text, from, to) {
+  let count = 0;
+  const lines = text.split("\n").map((line) => {
+    if (line !== `  <version>${from}</version>`) return line;
+    count += 1;
+    return `  <version>${to}</version>`;
+  });
+  return { text: lines.join("\n"), count };
+}
+
 /** The pub.dev package, whose three files each say the version in a line. */
 export function replaceDartPackage(text, from, to) {
   const line = new RegExp(`^(version: |const version = |This is version )"${escaped(from)}"(;|$|\\. )`, "gm");
@@ -121,6 +136,7 @@ const FILES = [
   { name: "plugins/supercov/.claude-plugin/plugin.json", expected: 1, replace: replacePackageJson },
   { name: "plugins/supercov/plugin.json", expected: 1, replace: replacePackageJson },
   { name: "plugins/supercov/.codex-plugin/plugin.json", expected: 1, replace: replacePackageJson },
+  { name: "packaging/jvm/maven-plugin/pom.xml", expected: 1, replace: replacePom },
   { name: "packaging/pub/pubspec.yaml", expected: 1, replace: replaceDartPackage },
   { name: "packaging/pub/CHANGELOG.md", expected: 1, replace: replaceDartPackage },
   { name: "packaging/pub/lib/src/version.dart", expected: 1, replace: replaceDartPackage },
@@ -143,8 +159,9 @@ export function bump(from, to, root = resolve(import.meta.dirname, "..")) {
     // third-party pin sharing the release's prefix, and now also catches a
     // third-party version that happens to equal the release's own.
     // `"=1.0.0"` is how Cargo pins an exact version, and `ra_ap_syntax` is
-    // pinned that way, so the optional `=` has to be part of the anchor.
-    const pins = (value) => value.match(/(?<="=?)[0-9]+\.[0-9]+\.[0-9]+(?=")/g) ?? [];
+    // pinned that way, so the optional `=` has to be part of the anchor. XML
+    // has its versions between tags.
+    const pins = (value) => value.match(/(?<="=?|<version>)[0-9]+\.[0-9]+\.[0-9]+(?="|<\/version>)/g) ?? [];
     const pinsBefore = pins(before);
     const pinsAfter = pins(after);
     const moved = pinsBefore.filter(

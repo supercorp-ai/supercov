@@ -94,8 +94,10 @@ async function init(args) {
     const { options } = node.parseCLI(["vitest", ...args]);
     // The project's own configuration, read by Supercov's, as runnerEntry.cjs
     // hands it to a command.
+    const { enterVitestPackage, vitestRoot } = createRequire(import.meta.url)("./runnerEntry.cjs");
+    enterVitestPackage(vitestRoot(args), root, fromRoot.resolve("vitest/package.json"));
     if (options.config && resolve(root, String(options.config)) !== resolve(generated))
-        process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG = resolve(root, String(options.config));
+        process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG = resolve(vitestRoot(args), String(options.config));
     delete options.config;
     // Named here they take the place of the config's, Supercov's among them.
     delete options.reporter;

@@ -1,4 +1,7 @@
 * text=auto eol=lf
+# cmd reads a label in a batch file only behind a CR LF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
 
 # Composer installs an archive of the whole repository. These are only for
 # work on Supercov itself.
