@@ -1,0 +1,27 @@
+name: scratch where the threads of a run spend their time
+on:
+  push:
+    branches: [scratch/linkprof]
+concurrency: { group: scratch-linkprof, cancel-in-progress: true }
+permissions: { contents: read }
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - env: { CARGO_PROFILE_MEASURE_DEBUG: "1", CARGO_PROFILE_MEASURE_STRIP: none, RUSTFLAGS: "-C force-frame-pointers=yes" }
+        run: |
+          cargo build -q --profile measure -p supercov
+          mkdir -p out && cp target/measure/supercov out/traced
+      - run: |
+          set +e
+          (sudo apt-get update -q && sudo apt-get install -y -q linux-tools-common linux-tools-$(uname -r)) > /dev/null 2>&1
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_max_sample_rate=50000
+          which perf; perf --version
+          mkdir -p $RUNNER_TEMP/w
+          python3 -I st/prof.py $RUNNER_TEMP/w $GITHUB_WORKSPACE/out/traced 40
