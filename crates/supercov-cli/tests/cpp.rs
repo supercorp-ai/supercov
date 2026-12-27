@@ -119,6 +119,161 @@ fn a_build_of_meson_is_set_up_again_in_the_copy() {
     measures(&[("CC", "cc")]);
 }
 
+/// A compiler with the options of Visual Studio's, for the systems it is not
+/// for.
+#[cfg(unix)]
+const CL: &str = r##"#!/bin/sh
+# Takes the options of cl and says what it does as cl would, with cc for the
+# work. A line with `REFUSED` is an error for as long as a probe is in it: at
+# its first letter, in the column and so many lines below that `REFUSED@9+2`
+# says. `NOTED` is one that only a note says the place of, and with `NEVER` no
+# file is taken that has any of Supercov's.
+set -e
+objects= object= program= stops= checks= includes= flags= sources=
+while [ $# -gt 0 ]; do
+    case $1 in
+    /c) stops=1 ;;
+    /Zs) checks=1 ;;
+    /showIncludes) includes=1 ;;
+    /Fo*) object=${1#/Fo} ;;
+    /Fe*) program=${1#/Fe} ;;
+    /I) flags="$flags -I$2"; shift ;;
+    /I*) flags="$flags -I${1#/I}" ;;
+    /D*) flags="$flags -D${1#/D}" ;;
+    *.c) sources="$sources $1" ;;
+    *.obj) objects="$objects $1" ;;
+    /*.c) sources="$sources $1" ;;
+    esac
+    shift
+done
+failed=0
+for source in $sources; do
+    echo "${source##*/}"
+    [ -z "$includes" ] || echo 'Note: including file: C:/sdk/stdio.h'
+    awk -v file="$source" '
+        /^#line [0-9]+/ { row = $2 - 1; next }
+        { row++ }
+        /REFUSED|NOTED/ && /__scv|__SCV/ {
+            column = 1
+            below = 0
+            if (match($0, /@[0-9]+/)) column = substr($0, RSTART + 1, RLENGTH - 1)
+            if (match($0, /@[0-9]+[+][0-9]+/)) below = substr($0, RSTART + index(substr($0, RSTART), "+"), 1)
+            place = file "(" row + below "," column "): "
+            if (/NOTED/) print "C:/sdk/stdio.h(1): fatal error C1000: refused\n" place "note: by this"
+            else print place "error C2000: refused"
+            bad = 1
+        }
+        /NEVER/ { never = row }
+        /scv_rt[.]h/ { ours = 1 }
+        END {
+            if (never && ours) { print file "(" never "): error C3000: never"; bad = 1 }
+            exit bad
+        }' "$source" || { failed=2; continue; }
+    [ -z "$checks" ] || continue
+    name=${source##*/}
+    case $object in
+    '') to=${name%.c}.obj ;;
+    */) to=$object${name%.c}.obj ;;
+    *) to=$object ;;
+    esac
+    cc -w $flags -c -o "$to" "$source" 2> cl.err || { sed 's/^\([^:]*\):\([0-9]*\):\([0-9]*\): error:/\1(\2,\3): error C1000:/' cl.err; failed=2; continue; }
+    # What the linker would be told.
+    if objcopy -O binary --only-section=.scv --set-section-flags .scv=alloc "$to" cl.scv 2> cl.err; then
+        od -An -v -tu4 -w4 cl.scv | awk '{ printf " /FAILIFMISMATCH:\"scv%d=1\"", $1 }' > cl.told
+        objcopy --remove-section=.scv --add-section .drectve=cl.told "$to"
+    fi
+    objects="$objects $to"
+done
+[ $failed = 0 ] && [ -z "$stops$checks" ] && cc -o "${program:-a.out}" $objects
+exit $failed
+"##;
+
+/// Every way an error can point at a probe: into it, by a note, on its line,
+/// and near it.
+#[cfg(unix)]
+const REFUSED: &str = r##"#include "w.h"
+int doubled(int n)
+{
+    if (n > 7) return 7;   /* REFUSED@16 */
+
+    if (n > 8) {
+        n -= 8;            /* NOTED@9 */
+    }
+
+    if (n > 9) return 9;   /* REFUSED@70 */
+
+
+
+    if (n > 10) return 10; /* REFUSED@1+2 */
+#ifdef ELSEWHERE
+    return 3;
+#endif
+    return n * 2;
+}
+"##;
+
+/// Where the compiler has Visual Studio's options, what it refuses is taken
+/// out by the errors it writes, one file at a time; and a file it takes no
+/// probe in is compiled as it is.
+#[cfg(unix)]
+#[test]
+fn what_a_compiler_like_visual_studio_s_refuses_is_taken_out() {
+    use std::os::unix::fs::PermissionsExt;
+    if !has(&MAKE) {
+        return;
+    }
+    // What Microsoft's own leaves in an object is put there by a tool that
+    // macOS does not have.
+    let microsoft = cfg!(target_os = "linux").then_some("cl");
+    for name in std::iter::once("clang-cl").chain(microsoft) {
+        let tool = format!("tools/{name}");
+        let project = project(
+            name,
+            &[
+                (
+                    "Makefile",
+                    "test: w_test\n\t./w_test\n\nw_test: src/w.c tests/w_test.c\n\t$(CC) /nologo /I src /c src/w.c tests/w_test.c\n\t$(CC) /nologo /Few_test w.obj w_test.obj\n",
+                ),
+                (".gitignore", "cl.*\n"),
+                ("src/w.h", "int doubled(int n);\n"),
+                ("src/w.c", REFUSED),
+                (&tool, CL),
+            ],
+        );
+        let compiler = project.root.join(&tool);
+        std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut paths = vec![project.root.join("tools")];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let paths = std::env::join_paths(paths).unwrap().into_string().unwrap();
+        let measures = || {
+            let compiler = format!("CC={name}");
+            let command = ["--", "make", "test", &compiler];
+            let ran = project.supercov_with(&command, &[("PATH", &paths)]);
+            assert_eq!(ran.code(), 0, "{}", ran.stderr());
+            let file = ["runs", "latest", "file", "src/w.c", "--limit", "0"];
+            project.supercov(&file).succeeds()
+        };
+        let said = measures();
+        contains_all(
+            &said,
+            &["the compiler refuses a probe in 4 statement(s) or function(s) of this file"],
+        );
+        // What it took says what ran.
+        assert!(!said.contains("return n * 2"), "{said}");
+        edit_later(
+            &project,
+            "src/w.c",
+            "return n * 2;",
+            "return n * 2; // NEVER",
+        );
+        let said = measures();
+        contains_all(
+            &said,
+            &["Not measured: the compiler refused this file with probes in it"],
+        );
+    }
+}
+
 /// Whether the run made to fail at `place` did: a fault nothing reaches
 /// would leave the run to pass for any reason.
 fn fired_at(stderr: &str, place: &str) -> bool {
