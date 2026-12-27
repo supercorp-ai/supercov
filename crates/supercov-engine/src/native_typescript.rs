@@ -14,6 +14,7 @@
 //! code alone and with nothing checked.
 
 use crate::ant_build::normalized;
+use crate::dependents::{Dependents, is_store};
 use crate::fault_fs as fs;
 use crate::fault_process::{Launch, Reap};
 use crate::javascript_frontend::{authored_path, rewritten_files};
@@ -24,11 +25,12 @@ use crate::source_view::{
 use crate::threads::both;
 use crate::typescript_imports::json;
 use crate::workspace::{
-    canonicalize_simplified, give_time, keep_time, pathdiff, resolves_to_nothing, unfold_links_to,
+    canonicalize_simplified, give_time, is_generated, keep_time, pathdiff, records_of_builds,
+    records_outside, resolves_to_nothing, unfold_links_to,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -353,6 +355,26 @@ fn is_code(file: &Path) -> bool {
         .any(|code| name.ends_with(code))
 }
 
+/// Makes `to` all that the package at `from` is, so that it finds what it uses
+/// from there.
+fn whole(from: &Path, to: &Path) -> io::Result<()> {
+    mirror(from, to, |entry, to| {
+        let from = entry.path();
+        // fault-site: native-typescript.whole.file-type
+        let kind = fs::file_type(entry)?;
+        if kind.is_symlink() {
+            // fault-site: native-typescript.whole.link
+            point(to, &fs::read_link(&from)?)?;
+        } else if kind.is_dir() {
+            whole(&from, to)?;
+        } else {
+            // fault-site: native-typescript.whole.file
+            link_file(&from, to)?;
+        }
+        Ok(true)
+    })
+}
+
 fn move_to(from: &Path, to: &Path) -> io::Result<()> {
     // fault-site: native-typescript.move-to.create-dir-all
     fs::create_dir_all(to.parent().expect("a file is in a directory"))?;
@@ -408,6 +430,9 @@ struct Layout<'a> {
     workspace: PathBuf,
     /// The files that are as Supercov wrote them, by their path in the project.
     rewritten: BTreeSet<PathBuf>,
+    /// The packages that the copy has whole, and the view too: any other is
+    /// left where it is.
+    dependents: Dependents,
     /// Where the compiler has notes, by the path in the copy's directory.
     notes: BTreeSet<&'a Path>,
     recorded: BTreeSet<PathBuf>,
@@ -448,10 +473,23 @@ impl Layout<'_> {
             let target = self.compile.place.in_view(target.as_os_str());
             // fault-site: native-typescript.layout.link
             point(to, Path::new(&target))?;
-        } else if kind.is_dir() && packages && !name.starts_with('@') {
-            // fault-site: native-typescript.layout.package
-            point(to, &from)?;
+        } else if kind.is_dir()
+            && packages
+            && !(name.starts_with('@')
+                || name == "node_modules"
+                || is_generated(OsStr::new(&*name))
+                || is_store(OsStr::new(&*name)))
+        {
+            // The first name is that of the tree the copy is laid out in.
+            let local = path.components().skip(1).collect::<PathBuf>();
+            if self.dependents.hold(&local) {
+                whole(&from, to)?;
+            } else {
+                // fault-site: native-typescript.layout.package
+                point(to, &from)?;
+            }
         } else if kind.is_dir() {
+            let packages = packages && !is_generated(OsStr::new(&*name));
             self.directory(&path, packages || name == "node_modules")?;
         } else if self.notes.contains(&*path) || name.contains("tsbuildinfo") {
             if !self.compile.wrote(&path) {
@@ -647,10 +685,10 @@ impl Compile<'_> {
     /// Where the copy has what tells that a build in it wrote `notes`. By this
     /// they stay there when the command's files are brought to the project.
     fn record(&self, notes: &Path) -> PathBuf {
-        let records = self.place.workspace().join(".supercov/typescript");
+        let workspace = self.place.workspace();
         match notes.strip_prefix(&self.place.project) {
-            Ok(local) => records.join(local),
-            Err(_) => records.join("outside").join(notes),
+            Ok(local) => records_of_builds(&workspace).join(local),
+            Err(_) => records_outside(&workspace, &self.place.copy.join(notes)),
         }
     }
 
@@ -701,6 +739,7 @@ impl Compile<'_> {
                 .into_iter()
                 .map(PathBuf::from)
                 .collect(),
+            dependents: Dependents::in_copy(&workspace),
             notes: self.notes(),
             recorded: BTreeSet::new(),
             workspace,
@@ -1924,6 +1963,59 @@ mod tests {
         assert_ne!(time(&fixture.view("src/plain.ts")), old);
     }
 
+    /// What was found for the copy: it has `packages` whole.
+    fn found(fixture: &Fixture, packages: &[&str]) {
+        let found = serde_json::json!({
+            "packages": packages, "around": [], "project": null, "built": [],
+        });
+        let at = fixture.copy(".supercov/own-dependents.json");
+        write(&at, &found.to_string());
+    }
+
+    /// A package that uses the project finds the one in the view, where it is
+    /// there itself. Any other is left where it is.
+    #[test]
+    fn a_package_that_the_copy_has_whole_is_whole_in_the_view() {
+        let fixture = build();
+        let whole = ["node_modules/.pnpm/third@1", "node_modules/@acme/whole"];
+        let stored = "node_modules/.pnpm/third@1/node_modules";
+        for (file, text) in [
+            (&*format!("{stored}/third/lib/index.d.ts"), "third"),
+            ("node_modules/.pnpm/other@1/index.d.ts", "other"),
+            ("node_modules/.pnpm/node_modules/hoisted/a.d.ts", "hoisted"),
+            ("node_modules/@acme/whole/index.d.ts", "whole"),
+            ("node_modules/@acme/dep/index.d.ts", "dep"),
+        ] {
+            write(&fixture.copy(file), text);
+        }
+        let own = Path::new("../../../../src");
+        symlink(own, fixture.copy(&format!("{stored}/own"))).unwrap();
+        found(&fixture, &whole);
+        for _ in 0..2 {
+            fixture.run("", &["--noEmit"]);
+            for (path, is_link) in [
+                (whole[0], false),
+                (whole[1], false),
+                (&*format!("{stored}/third"), false),
+                (&*format!("{stored}/own"), true),
+                ("node_modules/.pnpm/other@1", true),
+                ("node_modules/.pnpm/node_modules/hoisted", true),
+                ("node_modules/@acme/dep", true),
+            ] {
+                assert_eq!(fixture.view(path).is_symlink(), is_link, "{path}");
+            }
+            // `third` finds the text of the author by it.
+            for (file, text) in [("third/lib/index.d.ts", "third"), ("own/a.ts", "author")] {
+                let file = fixture.view(&format!("{stored}/{file}"));
+                assert_eq!(fs::read_to_string(file).unwrap(), text);
+            }
+        }
+        // Not found, each is a link.
+        found(&fixture, &[]);
+        fixture.run("", &["--noEmit"]);
+        assert!(whole.iter().all(|at| fixture.view(at).is_symlink()));
+    }
+
     #[test]
     fn without_a_view_the_compiler_runs_as_it_was_started() {
         let fixture = build();
@@ -1943,6 +2035,11 @@ mod tests {
         fixture.run(BUILD, &[]);
         write(&fixture.copy("node_modules/dep/index.d.ts"), "dep");
         symlink("src", fixture.copy("near")).unwrap();
+        let whole = "node_modules/whole";
+        write(&fixture.copy(&format!("{whole}/index.d.ts")), "whole");
+        write(&fixture.copy(&format!("{whole}/lib/a.d.ts")), "whole");
+        symlink("a.d.ts", fixture.copy(&format!("{whole}/lib/link"))).unwrap();
+        found(&fixture, &[whole]);
         for step in [
             "fs.file_type#native-typescript.layout.file-type",
             "fs.read_link#native-typescript.layout.read-link",
@@ -1952,6 +2049,10 @@ mod tests {
             "fs.open_with#native-typescript.layout.time",
             "fs.hard_link#native-typescript.layout.file,fs.metadata#native-typescript.layout.file",
             "fs.write#workspace.record-unfolded",
+            "fs.file_type#native-typescript.whole.file-type",
+            "fs.read_link#native-typescript.whole.link",
+            "fs.symlink#native-typescript.whole.link",
+            "fs.hard_link#native-typescript.whole.file,fs.metadata#native-typescript.whole.file",
         ] {
             let ran = during(step, || fixture.run("exit 3", &["-p", "."]));
             as_it_is(ran, "-p .");
@@ -1961,6 +2062,7 @@ mod tests {
             for made in ["near", "node_modules/dep"] {
                 fs::remove_file(fixture.view(made)).unwrap();
             }
+            fs::remove_dir_all(fixture.view(whole)).unwrap();
         }
         // One that cannot be started says so.
         let gone = fixture.root.join("gone");

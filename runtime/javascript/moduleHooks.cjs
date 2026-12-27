@@ -127,41 +127,87 @@ function noteMissingImport(specifier, parentURL, error) {
 }
 // The checkout the copy was made from. A test can reach it by its own path
 // rather than the copy's: through a link in node_modules to the package
-// (`npm link`, a workspace), or a path the environment names. What it then
-// loads is the project's own build, made from source that was never
-// instrumented: it ran, and no source of the run was credited. The same
-// file in the copy is the one the run measures, so the load is the copy's;
-// a file the copy does not have (its build was not made there) is noted, so
-// the run can say what ran outside it.
+// (`npm link`, a workspace), a path the environment names, or a file of the
+// repository that lies outside the package. What it then loads is the
+// project's own build, made from source that was never instrumented: it ran,
+// and no source of the run was credited. The same file in the copy is the one
+// the run measures, so the load is the copy's; a file the copy does not have
+// (its build was not made there) is noted, so the run can say what ran outside
+// it.
 const CHECKOUT = process.env.SUPERCOV_SOURCE_PROJECT_ROOT;
-const checkoutRoots = (() => {
+// What the copy is of: the repository a package is in, or the project. Where
+// that is copied to, where it is, and where in it the project is.
+const [AROUND, checkoutRoots, PACKAGE] = (() => {
     if (!CHECKOUT || !PROJECT_ROOT || CHECKOUT === PROJECT_ROOT)
-        return [];
-    const roots = [CHECKOUT];
+        return ["", [], ""];
+    const copy = withoutSeparator(PROJECT_ROOT);
+    const roots = [withoutSeparator(CHECKOUT)];
     try {
         const real = realpathSync(CHECKOUT);
-        if (real !== CHECKOUT)
+        if (real !== roots[0])
             roots.push(real);
     }
     catch {
         // As named.
     }
-    return roots.map((root) => withoutSeparator(root) + sep);
+    const [, around, within] = /^(.*[\\/]\.supercov[\\/]workspaces[^\\/]*[\\/][^\\/]+[\\/][^\\/]+)(.*)$/.exec(copy) ?? [];
+    if (!within || !roots.every((root) => root.endsWith(within)))
+        return [copy + sep, roots.map((root) => root + sep), ""];
+    return [around + sep, roots.map((root) => root.slice(0, -within.length) + sep), within.slice(1) + sep];
 })();
-// The file in the copy for a file of the checkout outside it, or undefined
-// for any other file. Dependencies and Supercov's own directory (the copy
-// lies in it) are never the copy's: every dependency's real path is in the
-// checkout too, and is told apart by its first few characters, before
-// anything else is done with it.
 const NESTED = `${sep}node_modules${sep}`;
+// The installed packages that use the project, which its copy has with it
+// (dependents.rs), each by the directory it is in.
+let installed;
+function dependents() {
+    if (!installed) {
+        try {
+            const { packages } = JSON.parse(readFileSync(resolvePath(PROJECT_ROOT, ".supercov/own-dependents.json"), "utf8"));
+            installed = packages.map((path) => `${path.split("/").join(sep)}${sep}`).filter((path) => `${sep}${path}`.includes(NESTED));
+        }
+        catch {
+            // No list: none was found.
+            installed = [];
+        }
+    }
+    return installed;
+}
+// Whether what is at `path` in the copy, outside the package's, is a copy too.
+// Most of it is a link to the repository's, and so is all that is behind one.
+const copies = new Map();
+let realCopy;
+function isCopy(path) {
+    const isReal = (path) => {
+        try {
+            return realpathSync(path).startsWith(realCopy ??= realpathSync(AROUND) + sep);
+        }
+        catch {
+            return false;
+        }
+    };
+    const directory = dirname(path) + sep;
+    if (!copies.has(directory))
+        copies.set(directory, directory === AROUND || isReal(directory));
+    return copies.get(directory) && isReal(path);
+}
+// The file in the copy for a file of the checkout outside it, or undefined
+// for any other file. Supercov's own directory (the copy lies in it) is never
+// the copy's, nor is a dependency that does not use the project: every
+// dependency's real path is in the checkout too, and is told apart by its
+// first few characters, before anything else is done with it.
 function inCopy(file) {
     const root = checkoutRoots.find((root) => file.startsWith(root));
-    if (!root ||
-        file.startsWith(`node_modules${sep}`, root.length) ||
-        file.startsWith(`.supercov${sep}`, root.length) ||
-        file.includes(NESTED, root.length))
+    if (!root)
         return undefined;
-    const copied = resolvePath(PROJECT_ROOT, file.slice(root.length));
+    const at = root.length;
+    const isInstalled = file.startsWith(`node_modules${sep}`, at) || file.includes(NESTED, at);
+    if (isInstalled
+        ? !dependents().some((path) => file.startsWith(path, at))
+        : file.startsWith(`${PACKAGE}.supercov${sep}`, at))
+        return undefined;
+    const copied = AROUND + file.slice(at);
+    if (isInstalled || !file.startsWith(PACKAGE, at))
+        return isCopy(copied) ? copied : undefined;
     if (existsSync(copied))
         return copied;
     if (missingFile) {
@@ -174,20 +220,18 @@ function inCopy(file) {
     }
     return undefined;
 }
-// The checkout's roots as URLs: a resolved module's URL is compared as it
-// is, and only one in the checkout is made a path.
-const checkoutURLs = checkoutRoots.map((root) => withSlash(pathToFileURL(root).href));
+// The checkout's roots as URLs, and Supercov's own directory in each: a
+// resolved module's URL is compared as it is, and only one in the checkout is
+// made a path.
+const checkoutURLs = checkoutRoots.map((root) => [root, `${root}${PACKAGE}.supercov`].map((path) => withSlash(pathToFileURL(path).href)));
 function intoCopy(resolved) {
     const url = resolved?.url;
     if (typeof url !== "string")
         return resolved;
-    const root = checkoutURLs.find((root) => url.startsWith(root));
+    const [root, own] = checkoutURLs.find(([root]) => url.startsWith(root)) ?? [];
     // Every dependency's real path is in the checkout too: told apart by its
     // first few characters, before the URL is made a path.
-    if (!root ||
-        url.startsWith("node_modules/", root.length) ||
-        url.startsWith(".supercov/", root.length) ||
-        url.includes("/node_modules/", root.length))
+    if (!root || url.startsWith(own) || (url.includes("/node_modules/", root.length - 1) && !dependents().length))
         return resolved;
     const copied = inCopy(fileURLToPath(url));
     return copied ? { ...resolved, url: pathToFileURL(copied).href } : resolved;
@@ -864,6 +908,7 @@ module.exports = {
     rememberStart,
     resolve,
     resolveSync,
+    inCopy,
     resolvingInCopy,
     splitMap,
 };
