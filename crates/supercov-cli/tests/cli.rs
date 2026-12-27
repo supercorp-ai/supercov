@@ -24078,10 +24078,10 @@ fn a_ruby_run_whose_own_step_fails_says_so() {
             "fs.file_type@1",
             "fs.read@4",
             "fs.read_dir@5",
-            // Named by its place, to fail each time: what was read while the
-            // suite ran is read again when its last part cannot be.
-            "fs.symlink_metadata#ruby-evidence.read-evidence-directory.metadata",
-            "fs.open#ruby-evidence.read-evidence-directory.open",
+            // Twice: what was read while the suite ran, where it lasted for
+            // that, is read again when its last part cannot be.
+            "fs.symlink_metadata#ruby-evidence.read-evidence-directory.metadata,fs.symlink_metadata#ruby-evidence.read-evidence-directory.metadata@2",
+            "fs.open#ruby-evidence.read-evidence-directory.open,fs.open#ruby-evidence.read-evidence-directory.open@2",
             // The lock and recovery, the inputs digested and captured, the
             // archive's directory, the trash.
             "fs.create_dir_all@1",
