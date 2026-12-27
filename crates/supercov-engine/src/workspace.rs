@@ -2375,6 +2375,27 @@ fn replace_workspace_by<Operations: WorkspaceOperations>(
 /// bytes, and each directory with the same entries. A file that cannot be
 /// read or given a time keeps its own, and a build does its work again.
 pub(crate) fn keep_times(replaced: &Path, workspace: &Path) {
+    let mut files = Vec::new();
+    keep_times_of_directories(replaced, workspace, &mut files);
+    crate::threads::parallel_map(&files, |(before, now)| {
+        if same_bytes(before, now) {
+            let _ = keep_time(before, now);
+        } else if before.exists() {
+            // The copies of macOS and Windows have the project's times, and
+            // an edit made while the last run was building is older there
+            // than what that run built without it. What a build is to go on
+            // from was moved here, and is no longer there.
+            let _ = give_time(now, SystemTime::now());
+        }
+    });
+}
+
+/// The directories' part of [`keep_times`], which adds what files there are.
+fn keep_times_of_directories(
+    replaced: &Path,
+    workspace: &Path,
+    files: &mut Vec<(PathBuf, PathBuf)>,
+) {
     let names = |directory: &Path| {
         // fault-site: workspace.keep-times
         fs::read_dir(directory)
@@ -2393,17 +2414,10 @@ pub(crate) fn keep_times(replaced: &Path, workspace: &Path) {
             .any(|excluded| name == excluded);
         let (before, now) = (replaced.join(name), workspace.join(name));
         match kind {
-            Some(kind) if kind.is_dir() && !ours => keep_times(&before, &now),
-            Some(kind) if kind.is_file() && same_bytes(&before, &now) => {
-                let _ = keep_time(&before, &now);
+            Some(kind) if kind.is_dir() && !ours => {
+                keep_times_of_directories(&before, &now, files);
             }
-            // The copies of macOS and Windows have the project's times, and
-            // an edit made while the last run was building is older there
-            // than what that run built without it. What a build is to go on
-            // from was moved here, and is no longer there.
-            Some(kind) if kind.is_file() && before.exists() => {
-                let _ = give_time(&now, SystemTime::now());
-            }
+            Some(kind) if kind.is_file() => files.push((before, now)),
             _ => {}
         }
     }
