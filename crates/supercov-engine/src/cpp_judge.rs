@@ -675,7 +675,9 @@ pub(crate) fn judge(
     work: &[Work],
     results: &Results,
 ) -> Result<usize, String> {
-    let first = programs.iter().map(|program| program.began).min();
+    // When a program that was not seen itself ran is not known.
+    let seen = programs.iter().map(|program| program.began);
+    let first = seen.filter(|began| *began > 0).min();
     let first = SystemTime::UNIX_EPOCH + Duration::from_nanos(first.unwrap_or_default());
     let inherited =
         crate::rust_runtime::measured_environment(std::env::vars_os(), None, &pass.run_id);
@@ -741,4 +743,116 @@ pub(crate) fn judge(
         let _ = fs::remove_dir_all(&yards);
     }
     Ok(judge.runs.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn program(framework: usize, arguments: &[&str], cases: &[(&str, u64)]) -> Program {
+        let cases = cases.iter().map(|(name, microseconds)| Case {
+            id: format!("suite::{name}"),
+            name: (*name).to_owned(),
+            microseconds: *microseconds,
+        });
+        Program {
+            arguments: arguments.iter().map(|word| (*word).to_owned()).collect(),
+            directory: "/w".into(),
+            framework,
+            milliseconds: 1,
+            cases: cases.collect(),
+            ..Program::default()
+        }
+    }
+
+    fn only(program: Program) -> Runnable {
+        let mut all = runnables(&[program]);
+        assert_eq!(all.len(), 1);
+        all.remove(0)
+    }
+
+    #[test]
+    fn processes_of_one_program_are_one_with_all_their_tests() {
+        let each = [
+            (GOOGLETEST, "--gtest_filter=A.one", "--gtest_filter=A.two"),
+            (DOCTEST, "-tc=A.one", "--test-case=A.two"),
+            (CATCH2, "A.one", "A.two"),
+        ];
+        for (framework, one, two) in each {
+            let programs = [
+                program(framework, &["t", one], &[("A.one", 5)]),
+                program(framework, &["t", two], &[("A.two", 5)]),
+                program(framework, &["t", two], &[("A.two", 5)]),
+                program(framework, &["t", "--other", two], &[("A.two", 5)]),
+                program(framework, &["t"], &[]),
+            ];
+            let all = runnables(&programs);
+            assert_eq!(all.len(), 2, "{one}");
+            assert_eq!(all[0].program.arguments, ["t"]);
+            assert_eq!(all[0].program.cases.len(), 2);
+            assert_eq!(all[0].whole, None);
+            assert_eq!(all[1].program.arguments, ["t", "--other"]);
+        }
+        // Of several tests in one process of Catch2, no word is known to be one.
+        let several = program(CATCH2, &["t", "a"], &[("a", 1), ("b", 1)]);
+        let several = only(several);
+        assert_eq!(several.program.arguments, ["t", "a"]);
+        assert!(!several.selects);
+        assert!(only(program(CATCH2, &["t", "-r", "xml"], &[("a", 1), ("b", 1)])).selects);
+        assert!(!only(program(0, &["t"], &[("t", 1)])).selects);
+    }
+
+    #[test]
+    fn a_framework_is_told_the_tests_in_its_own_words() {
+        let told = |framework: usize, names: &[(&str, u64)]| {
+            let runnable = only(program(framework, &["t"], names));
+            assert_eq!(runnable.arguments(&None), (vec!["t".to_owned()], None));
+            runnable.arguments(&Some((0..names.len() - 1).collect()))
+        };
+        let names = [("a, b[1]", 1), ("c", 1), ("d", 1)];
+        assert_eq!(told(GOOGLETEST, &names).1.unwrap().1, "a, b[1]:c");
+        assert_eq!(told(CATCH2, &names).0[1], "a\\, b\\[1\\],c");
+        assert_eq!(told(DOCTEST, &names).0[1], "--test-case=a? b[1],c");
+        let (_, setting) = told(UNITY, &names);
+        assert_eq!(setting, Some(("SUPERCOV_CPP_TESTS", "a, b[1]\nc".into())));
+        assert_eq!(told(0, &names), (vec!["t".to_owned()], None));
+        // Too many to name: all of them run.
+        let long = "x".repeat(LONGEST);
+        let long = only(program(GOOGLETEST, &["t"], &[(&long, 1), ("a", 1)]));
+        assert_eq!(long.arguments(&Some(vec![0])).1, None);
+        assert_eq!(long.runs(vec![0])[0].1, None);
+    }
+
+    #[test]
+    fn the_quickest_tests_run_first_and_ever_more_of_them_together() {
+        let cases = [("slow", 90_000), ("a", 1_000), ("b", 1_000), ("c", 9_000)];
+        let runnable = only(program(GOOGLETEST, &["t"], &cases));
+        let runs = runnable.runs(vec![0, 1, 2, 3]);
+        let chosen = runs.iter().map(|(_, chosen)| chosen.clone().unwrap());
+        assert_eq!(chosen.collect::<Vec<_>>(), [vec![1, 2], vec![3], vec![0]]);
+        assert!(runs.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        // All the tests there are is the program as the command ran it.
+        let few = only(program(GOOGLETEST, &["t"], &[("a", 1), ("b", 1)]));
+        assert_eq!(few.runs(vec![0, 1])[0].1, None);
+        let whole = only(program(0, &["t"], &[("t", 1)]));
+        assert_eq!(whole.runs(vec![0]).len(), 1);
+    }
+
+    #[test]
+    fn a_name_is_itself_to_ctest() {
+        assert_eq!(regex_escaped("a.b[1]+(c|d)"), r"a\.b\[1\]\+\(c\|d\)");
+    }
+
+    #[test]
+    fn a_run_that_left_tests_out_shows_nothing_by_passing() {
+        let ran = |ended, began| Ran {
+            ended,
+            began,
+            last: String::new(),
+        };
+        assert!(ran(Ended::Passed, 2).complete(&Some(vec![3, 4])));
+        assert!(!ran(Ended::Passed, 1).complete(&Some(vec![3, 4])));
+        assert!(ran(Ended::Passed, 0).complete(&None));
+        assert!(ran(Ended::Failed, 1).complete(&Some(vec![3, 4])));
+    }
 }

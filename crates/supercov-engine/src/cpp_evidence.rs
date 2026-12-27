@@ -1046,6 +1046,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_test_may_only_wrap_its_program() {
+        let test = |name: &str, command: &str| Listed {
+            name: name.to_owned(),
+            command: command.split(' ').map(str::to_owned).collect(),
+            directory: "/w".into(),
+            told: Declared::default(),
+            status: "passed".into(),
+            milliseconds: Some(5),
+            build: "/w".into(),
+        };
+        let tests = vec![
+            test("run", "/bin/bash run.sh /w/all"),
+            test("env", "/usr/bin/env A=b sh x.sh"),
+            test("once", "/bin/x /w/many"),
+            test("again", "/bin/y /w/many"),
+        ];
+        // `run.sh` became the program, and `env` the shell.
+        let run = process(7, &started(1, 10, &["/w/all"]), &[1]);
+        let mut script = started(5, 20, &["./tool"]);
+        script.extend(record(2, 0, 20, "sh\0x.sh\0", &[]));
+        let env = process(8, &script, &[0, 1]);
+        let many = process(9, &started(1, 30, &["/w/many"]), &[0, 0, 1]);
+        let naming = Naming {
+            workspace: Path::new("/w"),
+            builds: &[],
+            files: &[],
+            tests: 0,
+        };
+        let recorded = credit(vec![run, env, many], tests, &naming, &measured(), 0);
+        let programs = recorded.programs.iter();
+        let programs = programs.map(|program| {
+            let seen = if program.began > 0 {
+                "seen"
+            } else {
+                "not seen"
+            };
+            format!("{} {seen}", program.cases[0].name)
+        });
+        assert_eq!(
+            programs.collect::<Vec<_>>(),
+            ["run seen", "env seen", "once not seen", "again not seen"]
+        );
+    }
+
+    #[test]
+    fn only_what_the_command_was_not_given_is_kept() {
+        let given = ["A=secret", "B=1", "C=2"].map(|word| {
+            let (name, value) = word.split_once('=').unwrap();
+            (name.into(), value.into())
+        });
+        let had = ["A=secret", "B=other", "D=4"].map(str::to_owned);
+        assert_eq!(changes(&had, &given), ["B=other", "D=4", "C"]);
+    }
+
     /// The words are ctest 3.29's own, for a test of each kind.
     #[test]
     fn what_ctest_makes_of_a_program_is_how_it_went() {
