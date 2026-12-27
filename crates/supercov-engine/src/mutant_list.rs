@@ -155,6 +155,10 @@ pub fn language_of_path(path: &str) -> Option<&'static str> {
         "dart" => crate::dart_mutants::DART,
         "java" | "kt" | "kts" | "scala" | "groovy" => "jvm",
         "cs" => crate::csharp_mutants::CSHARP,
+        // What Drupal and older code name their PHP files.
+        "php" | "phtml" | "inc" | "module" | "install" | "theme" | "profile" => {
+            crate::php_mutants::PHP
+        }
         _ => return None,
     })
 }
@@ -294,6 +298,7 @@ pub(crate) fn list_from_sources(
             crate::csharp_mutants::CSHARP => crate::csharp_mutants::list_mutants(root, &files),
             crate::dart_mutants::DART => crate::dart_mutants::list_mutants(root, &files),
             crate::python_mutants::PYTHON => crate::python_mutants::list_mutants(root, &files),
+            crate::php_mutants::PHP => crate::php_mutants::list_mutants(root, &files),
             // `language_of_path` names no language but those above and Ruby.
             other => {
                 debug_assert_eq!(other, crate::ruby_mutants::RUBY);
@@ -331,15 +336,23 @@ struct StoredMutants {
 }
 
 /// The id a mutant of `file` has from its span, mutator and descriptor.
+pub(crate) fn spelled_id(
+    file: &str,
+    (line, column): (u32, u32),
+    (end_line, end_column): (u32, u32),
+    mutator: &str,
+    replacement: &str,
+) -> String {
+    format!("{file}:{line}:{column}-{end_line}:{end_column}:{mutator}:{replacement}")
+}
+
 fn mutant_id(file: &str, mutant: &CandidateMutant) -> String {
-    format!(
-        "{file}:{}:{}-{}:{}:{}:{}",
-        mutant.start.0,
-        mutant.start.1,
-        mutant.end.0,
-        mutant.end.1,
-        mutant.mutator,
-        mutant.replacement
+    spelled_id(
+        file,
+        mutant.start,
+        mutant.end,
+        &mutant.mutator,
+        &mutant.replacement,
     )
 }
 
@@ -939,6 +952,8 @@ mod tests {
             ("a.rb", Some("ruby")),
             ("a.go", Some("go")),
             ("A.java", Some("jvm")),
+            ("a.php", Some("php")),
+            ("a.module", Some("php")),
             ("a.txt", None),
             ("Makefile", None),
         ] {

@@ -99,7 +99,7 @@ Inspect a run with small, paginated answers:
   supercov runs <id> --help            every run query
   supercov runs <run-id> [resource]    query one immutable run
 
-Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python; Go and Ruby in preview):
+Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python, PHP; Go and Ruby in preview):
   supercov mutants                     which mutants the tests kill, run by run
   supercov mutants --diff main         only the mutants on changed lines
 
@@ -575,11 +575,12 @@ pub(crate) fn refuse(command: &str, json: bool, message: String, help: &str) -> 
 }
 
 /// The command the reader used to start Supercov. The npm package sets
-/// `SUPERCOV_PACKAGE_ROOT`, the Go launcher sets `SUPERCOV_LAUNCHER=go`, and
-/// the PyPI, Ruby and Rust packages run the binary itself as `supercov`.
+/// `SUPERCOV_PACKAGE_ROOT`, the Go and Composer launchers set `SUPERCOV_LAUNCHER`,
+/// and the PyPI, Ruby and Rust packages run the binary itself as `supercov`.
 pub(crate) fn launcher_command() -> &'static str {
     match std::env::var("SUPERCOV_LAUNCHER").as_deref() {
         Ok("go") => "go run github.com/supercorp-ai/supercov/cmd/supercov@latest",
+        Ok("composer") => "vendor/bin/supercov",
         _ if std::env::var_os("SUPERCOV_PACKAGE_ROOT").is_some() => "npx supercov",
         _ => "supercov",
     }
@@ -4104,7 +4105,7 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
             if soundness_violated(&output) {
                 ExitCode::from(1)
             } else {
-                if latest_summary && has_mutants(&output) {
+                if latest_summary {
                     let cli = launcher_command();
                     println!(
                         "Mutation testing for changed lines: {cli} mutants --diff main (CI guide: {cli} docs ci-mutants)"
@@ -4130,19 +4131,6 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
             ExitCode::from(2)
         }
     }
-}
-
-/// Whether `supercov mutants` reads the language of the run a summary is of.
-fn has_mutants(output: &PublicQueryOutput) -> bool {
-    use supercov_engine::indexed_query::IndexedQueryData;
-    let PublicQueryOutput::Coverage { output, .. } = output else {
-        return false;
-    };
-    let IndexedQueryData::Summary(summary) = &output.data else {
-        return false;
-    };
-    let scope = summary.source_scope.as_ref();
-    scope.is_none_or(|scope| scope.language != "php")
 }
 
 /// Whether `mutants --stryker` found a mutant this run says no test infects

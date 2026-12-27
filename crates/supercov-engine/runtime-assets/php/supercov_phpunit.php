@@ -86,8 +86,12 @@ final class PHPUnit_SupercovTest
         return !$this->early && self::$attempt === $test->id();
     }
 
-    /** @return array{0: string, 1: string, 2?: string, 3?: list<string>} */
-    private static function names(Test $test): array
+    /**
+     * What `PHPUnit_Supercov::begin` is told of a test.
+     *
+     * @return array{0: string, 1: string, 2?: string, 3?: list<string>}
+     */
+    public static function names(Test $test): array
     {
         if (!$test->isTestMethod()) {
             // A `.phpt` file, named by where it is.

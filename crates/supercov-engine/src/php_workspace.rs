@@ -6,13 +6,17 @@ use std::io;
 use std::path::Path;
 
 use crate::fault_fs as fs;
-use crate::php_project::{PreparedPhpProject, RUNTIME, files_below, loading};
+use crate::php_project::{PhpFiles, RUNTIME, files_below, loading};
 use crate::workspace::{canonicalize_simplified, create_link, patiently};
 
-const RUNTIME_FILES: [(&str, &str); 3] = [
+const RUNTIME_FILES: [(&str, &str); 4] = [
     (
         "supercov_runtime.php",
         include_str!("../runtime-assets/php/supercov_runtime.php"),
+    ),
+    (
+        "supercov_shared.php",
+        include_str!("../runtime-assets/php/supercov_shared.php"),
     ),
     (
         "supercov_phpunit.php",
@@ -23,6 +27,48 @@ const RUNTIME_FILES: [(&str, &str); 3] = [
         include_str!("../runtime-assets/php/supercov_phpunit9.php"),
     ),
 ];
+
+/// Those of a copy in which mutants are run. The first has the other's name:
+/// what loads the runtime loads this one.
+const STRONG_FILES: [(&str, &str); 7] = [
+    (
+        "supercov_runtime.php",
+        include_str!("../runtime-assets/php/supercov_strong.php"),
+    ),
+    (
+        "supercov_shared.php",
+        include_str!("../runtime-assets/php/supercov_shared.php"),
+    ),
+    (
+        "supercov_phpunit.php",
+        include_str!("../runtime-assets/php/supercov_phpunit.php"),
+    ),
+    (
+        "supercov_phpunit9.php",
+        include_str!("../runtime-assets/php/supercov_phpunit9.php"),
+    ),
+    (
+        "supercov_strong_phpunit.php",
+        include_str!("../runtime-assets/php/supercov_strong_phpunit.php"),
+    ),
+    (
+        "supercov_strong_phpunit9.php",
+        include_str!("../runtime-assets/php/supercov_strong_phpunit9.php"),
+    ),
+    (
+        "supercov_suite.php",
+        include_str!("../runtime-assets/php/supercov_suite.php"),
+    ),
+];
+
+/// What a copy is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// To say what the tests reach.
+    Coverage,
+    /// To run the tests with mutants: what the linters say is known.
+    Mutants,
+}
 
 /// Packages that read the project's source as text: to say which of its lines
 /// can run, or to judge how it is written.
@@ -77,43 +123,47 @@ fn at<T>(path: &Path, done: io::Result<T>) -> Result<T, String> {
     done.map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Gives the copy of the project at `root`, of which `project` was prepared,
-/// what the run needs. `places` spells the copy's directory and the
-/// project's.
+/// Gives the copy of the project at `root` what the run needs: `rewritten`
+/// are its files that have another text. `places` spells the copy's directory
+/// and the project's.
 pub(crate) fn furnish(
     root: &Path,
     workspace: &Path,
-    project: &PreparedPhpProject,
+    files: &PhpFiles,
+    rewritten: &[(String, Vec<u8>)],
+    purpose: Purpose,
     places: &[(String, String)],
 ) -> Result<(), String> {
+    let runtime_files = match purpose {
+        Purpose::Coverage => RUNTIME_FILES.as_slice(),
+        Purpose::Mutants => STRONG_FILES.as_slice(),
+    };
     let runtime = workspace.join(RUNTIME);
     let evidence = runtime.join("evidence");
     // fault-site: php-workspace.furnish.create-dir-all
     at(&evidence, fs::create_dir_all(&evidence))?;
-    for (name, text) in RUNTIME_FILES {
+    runtime_files.iter().try_for_each(|(name, text)| {
         let file = runtime.join(name);
         // fault-site: php-workspace.furnish.write
-        at(&file, fs::write(&file, text))?;
-    }
-    crate::threads::parallel_map(&project.instrumented, |(file, text)| {
-        rewrite(workspace, file, text)
-    })
-    .into_iter()
-    .collect::<Result<(), _>>()?;
-    for vendor in &project.files.vendors {
+        at(&file, fs::write(&file, text))
+    })?;
+    crate::threads::parallel_map(rewritten, |(file, text)| rewrite(workspace, file, text))
+        .into_iter()
+        .collect::<Result<(), _>>()?;
+    for vendor in &files.vendors {
         link_packages(root, workspace, vendor)?;
         load_runtime(workspace, vendor)?;
         read_authored(workspace, vendor)?;
     }
     let linters = crate::source_tools::tools_and_those_named(LINTERS);
-    let directories = project.files.tools.iter();
+    let directories = files.tools.iter();
     directories
         .flat_map(|directory| {
             linters
                 .iter()
                 .map(move |name| format!("{directory}/{name}"))
         })
-        .try_for_each(|tool| send_home(root, workspace, &tool, places))
+        .try_for_each(|tool| send_home(root, workspace, &tool, purpose, places))
 }
 
 /// Puts `text` in the place of a file of the copy. The file itself is kept
@@ -254,6 +304,7 @@ fn send_home(
     root: &Path,
     workspace: &Path,
     file: &str,
+    purpose: Purpose,
     places: &[(String, String)],
 ) -> Result<(), String> {
     let tool = fs::read(workspace.join(file)).unwrap_or_default();
@@ -262,7 +313,10 @@ fn send_home(
         return Ok(());
     }
     let home = root.join(file);
-    let launcher = launcher(&home.to_string_lossy(), places);
+    let launcher = match purpose {
+        Purpose::Coverage => launcher(&home.to_string_lossy(), places),
+        Purpose::Mutants => "#!/usr/bin/env php\n<?php\n".to_owned(),
+    };
     rewrite(workspace, file, launcher.as_bytes())
 }
 
@@ -364,7 +418,14 @@ mod tests {
         fn furnish(&self) -> Result<(), String> {
             let files = discover_php_files(&self.root, "phpunit", false)?;
             let project = prepare_php_project(&self.workspace, files, None)?;
-            furnish(&self.root, &self.workspace, &project, &self.places)
+            furnish(
+                &self.root,
+                &self.workspace,
+                &project.files,
+                &project.instrumented,
+                Purpose::Coverage,
+                &self.places,
+            )
         }
     }
 
@@ -408,7 +469,15 @@ mod tests {
         write(&workspace, "a.php", "<?php f();");
         let files = discover_php_files(&root, "php a.php", false).unwrap();
         let project = prepare_php_project(&workspace, files, None).unwrap();
-        furnish(&root, &workspace, &project, &[]).unwrap();
+        furnish(
+            &root,
+            &workspace,
+            &project.files,
+            &project.instrumented,
+            Purpose::Coverage,
+            &[],
+        )
+        .unwrap();
         assert!(text(&workspace, "a.php").contains("$h[1]=1;f();"));
         assert!(
             workspace
@@ -678,15 +747,27 @@ mod tests {
         }
     }
 
+    /// Where mutants are tested, a tool of the project that a test starts
+    /// does nothing: its mutants would change what it says.
+    #[test]
+    fn a_tool_does_nothing_where_mutants_are_tested() {
+        let copy = Copied::new(&[("vendor/bin/phpcs", "#!/usr/bin/env php\n<?php run();\n")]);
+        let files = discover_php_files(&copy.root, "phpunit", false).unwrap();
+        let (root, workspace) = (&copy.root, &copy.workspace);
+        furnish(root, workspace, &files, &[], Purpose::Mutants, &copy.places).unwrap();
+        let tool = std::fs::read_to_string(workspace.join("vendor/bin/phpcs")).unwrap();
+        assert_eq!(tool, "#!/usr/bin/env php\n<?php\n");
+    }
+
     /// A directory of a package that reads source is listed before anything
     /// in it is read.
     #[test]
     fn a_package_that_cannot_be_listed_fails_the_run() {
         let copy = Copied::new(&[("vendor/pestphp/pest/src/A.php", "<?php\n")]);
         let files = discover_php_files(&copy.root, "phpunit", false).unwrap();
-        let project = prepare_php_project(&copy.workspace, files, None).unwrap();
         let failed = crate::fault::during("fs.read_dir#php-project.walk.read-dir", || {
-            furnish(&copy.root, &copy.workspace, &project, &copy.places)
+            let (root, workspace) = (&copy.root, &copy.workspace);
+            furnish(root, workspace, &files, &[], Purpose::Mutants, &copy.places)
         });
         let error = failed.unwrap_err();
         assert!(error.starts_with("could not read "), "{error}");

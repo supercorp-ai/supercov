@@ -222,6 +222,9 @@ fn environment(
         ("SUPERCOV_CSHARP_RUN".into(), run.into()),
         (SERVER_VARIABLE.into(), service.name().into()),
         (ALONE_VARIABLE.into(), alone.to_string().into()),
+        // MSBuild keeps processes for the next build, whoever's it is. A
+        // run's end with it, and would take another run's build with them.
+        ("MSBUILDDISABLENODEREUSE".into(), "1".into()),
     ]);
     environment
 }
