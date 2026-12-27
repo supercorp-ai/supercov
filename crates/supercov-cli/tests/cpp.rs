@@ -2,7 +2,6 @@
 //! refuses, and how it ends when a step of its own fails. The tests here are
 //! programs that `make` or `ctest` runs, with no framework to install;
 //! `scripts/cpp-coverage-integration.mjs` runs GoogleTest and the others.
-#![cfg(unix)]
 mod common;
 
 use common::{Project, contains_all};
@@ -26,8 +25,10 @@ fn has(tools: &[&str]) -> bool {
     })
 }
 
-const MAKE: [&str; 2] = ["make", "cc"];
-const CMAKE: [&str; 4] = ["cmake", "ctest", "make", "cc"];
+/// What `make` calls the compiler where it is told of none, and MinGW's name.
+const CC: &str = if cfg!(windows) { "gcc" } else { "cc" };
+const MAKE: [&str; 2] = ["make", CC];
+const CMAKE: [&str; 4] = ["cmake", "ctest", "make", CC];
 
 /// A project of one function in C, the program that tests it, and a makefile
 /// that builds and runs that, committed.
@@ -47,6 +48,11 @@ fn project(label: &str, files: &[(&str, &str)]) -> Project {
     );
     for (file, text) in files {
         project.write(file, text);
+    }
+    if cfg!(windows) {
+        // Its `make` knows no `cc`.
+        let makefile = project.read("Makefile");
+        project.write("Makefile", &format!("CC = {CC}\n{makefile}"));
     }
     project.git(&["init", "-q"]);
     project.commit("fixture");
@@ -125,6 +131,11 @@ fn supercov_test_finds_the_tests_of_a_build() {
     is("out/debug, out/release");
     project.write("build/CMakeCache.txt", "");
     is("ctest --test-dir build");
+    let several = "CMAKE_CONFIGURATION_TYPES:STRING=Release;Debug\n";
+    project.write("build/CMakeCache.txt", several);
+    is("ctest --test-dir build -C Debug");
+    project.edit("build/CMakeCache.txt", ";Debug", "");
+    is("ctest --test-dir build -C Release");
 }
 
 /// Two runs become one of what either reached, which is up to date for as
@@ -286,7 +297,10 @@ fn a_cpp_run_refuses_what_it_cannot_use() {
     let project = project("cpp-refuses", &[]);
     let outside = Project::empty("cpp-refuses-outside");
     let outside = format!("src,{}", outside.root.display());
+    #[cfg(unix)]
     std::os::unix::fs::symlink("src", project.root.join("linked")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir("src", project.root.join("linked")).unwrap();
     for (name, value, named) in [
         ("SUPERCOV_SOURCE_ROOTS", "missing", "missing"),
         ("SUPERCOV_SOURCE_ROOTS", &outside, "outside the project"),
@@ -367,6 +381,7 @@ fn a_cpp_run_whose_inputs_cannot_be_read_again_is_stale() {
 }
 
 /// Ctrl-C ends the run as the signal does, and leaves none behind.
+#[cfg(unix)]
 #[test]
 fn ctrl_c_during_a_cpp_run_publishes_nothing() {
     if !has(&MAKE) {
@@ -480,6 +495,7 @@ fn a_test_went_as_ctest_says_it_did() {
 
 /// The mutants of the latest run by what they are, `9 < to <=`, and how each
 /// went; and what `supercov mutants` printed.
+#[cfg(unix)]
 fn verdicts(project: &Project) -> Vec<String> {
     let listed = project.supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"]);
     let listed = serde_json::from_str::<serde_json::Value>(&listed.succeeds()).unwrap();
@@ -532,6 +548,7 @@ const TESTED: &str = "#include <stdlib.h>\n\
 
 /// Every mutant in one build, run in the program that build made with the
 /// tests that reached it, and said to be what it is.
+#[cfg(unix)]
 #[test]
 fn the_mutants_of_a_build_run_in_its_programs() {
     if !has(&CMAKE) {
@@ -600,6 +617,7 @@ fn the_mutants_of_a_build_run_in_its_programs() {
 
 /// Where the program alone does not say how a test went, or cannot run in a
 /// directory of its own, a mutant's tests run as the command had them.
+#[cfg(unix)]
 #[test]
 fn mutants_run_the_way_their_tests_can() {
     if !has(&CMAKE) {
@@ -684,6 +702,7 @@ fn mutants_run_the_way_their_tests_can() {
 }
 
 /// What a makefile writes a program's output to may be what is tested.
+#[cfg(unix)]
 #[test]
 fn a_command_that_reads_what_a_program_said_judges_its_mutants() {
     if !has(&MAKE) {
@@ -709,6 +728,7 @@ fn a_command_that_reads_what_a_program_said_judges_its_mutants() {
 
 /// A pass that cannot read its plan or write what it found, or whose build
 /// fails, says so; what it only tidies up may fail.
+#[cfg(unix)]
 #[test]
 fn a_cpp_pass_whose_own_step_fails_says_so() {
     if !has(&MAKE) {

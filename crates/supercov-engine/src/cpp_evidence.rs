@@ -18,6 +18,7 @@ use supercov_contracts::{
 
 use crate::coverage_report::{CoverageModelDeclaration, RawTestResult};
 use crate::cpp_manifest::Measured;
+use crate::cpp_msvc::{command_line, letters};
 use crate::fault_fs as fs;
 use crate::owned_evidence::{
     ARM_TAKEN, OwnedEvidence, OwnedTestEvidence, OwnedTestOutcome, PackedVector, ended,
@@ -242,6 +243,8 @@ fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
                 let place = record.name.get(1..).unwrap_or_default();
                 process.redirected |= !place.is_empty() && !place.starts_with(b"/dev/");
             }
+            10 => process.directory = PathBuf::from(letters(record.name)),
+            11 => process.arguments = command_line(&letters(record.name)),
             7 => {
                 let file = String::from_utf8_lossy(record.name).replace('\\', "/");
                 process.file.get_or_insert(file);
@@ -358,6 +361,11 @@ pub(crate) fn listed(text: &str) -> Vec<Listed> {
         };
         if let Some(command) = line.strip_prefix("Command: ") {
             test.command = quoted(command);
+            if cfg!(windows)
+                && let Some(program) = test.command.first_mut()
+            {
+                *program = program.replace('\\', "/");
+            }
         } else if let Some(directory) = line.strip_prefix("Directory: ") {
             test.directory = PathBuf::from(directory);
         } else if let Some(time) = line.strip_prefix("Test time =") {
@@ -471,7 +479,7 @@ impl Naming<'_> {
         let path = if path.starts_with(self.workspace) {
             path
         } else {
-            path.canonicalize().ok()?
+            crate::workspace::canonicalize_simplified(&path).ok()?
         };
         let local = path.strip_prefix(self.workspace).ok()?;
         let builds = self.builds.iter().filter(|build| !build.is_empty());
@@ -482,6 +490,8 @@ impl Naming<'_> {
 
     fn program(&self, process: &Process) -> String {
         let program = process.arguments.first().map_or("", String::as_str);
+        // What it is called everywhere else.
+        let program = program.strip_suffix(".exe").unwrap_or(program);
         let local = self.local(&process.directory.join(program));
         local.unwrap_or_else(|| {
             let name = Path::new(program).file_name().unwrap_or_default();
@@ -504,7 +514,7 @@ impl Naming<'_> {
     /// A test's file, which a compiler may have been given by a path from
     /// where it ran.
     fn file(&self, path: &str) -> Option<String> {
-        if Path::new(path).is_absolute() {
+        if Path::new(path).has_root() {
             return self.local(Path::new(path));
         }
         let path = path.trim_start_matches("./").trim_start_matches("../");
@@ -1010,6 +1020,25 @@ mod tests {
                 "all/A.dies passed: 1 3",
                 "all/all#<outside every test> passed (setup): 2",
             ]
+        );
+    }
+
+    /// Windows tells a program its command line whole, in UTF-16.
+    #[test]
+    fn a_program_of_windows_has_a_whole_command_line() {
+        let wide = |text: &str| {
+            let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+            String::from_utf8(units.collect()).unwrap()
+        };
+        let mut log = record(0, 0, 10, "1 ", &[]);
+        log.extend(record(10, 0, 10, &wide("/w/build"), &[]));
+        log.extend(record(11, 0, 10, &wide(r#""all.exe" "a b" c"#), &[]));
+        let read = process(7, &log, &[0, 1]);
+        assert_eq!(read.directory, Path::new("/w/build"));
+        assert_eq!(read.arguments, ["all.exe", "a b", "c"]);
+        assert_eq!(
+            credited(vec![read], Vec::new(), 0),
+            ["./all a b c passed: 1"]
         );
     }
 

@@ -14,18 +14,20 @@ import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 
 const repository = resolve(import.meta.dirname, '..');
-const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, 'target/debug/supercov');
+const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, `target/debug/supercov${process.platform === 'win32' ? '.exe' : ''}`);
+// `cl` and `clang-cl` have options of their own.
+const microsoft = /(?:^|-)cl(?:\.exe)?$/iu.test(process.env.CC ?? '');
 const temporary = mkdtempSync(resolve(realpathSync.native(tmpdir()), 'supercov-cpp-syntax-zoo-'));
 
 const files = {
-  '.gitignore': '.supercov/\nzoo\ncpp_zoo\n*.o\n',
+  '.gitignore': '.supercov/\nzoo\ncpp_zoo\n*.exe\n*.o\n*.obj\n',
   'Makefile': `CC ?= cc
 CXX ?= c++
 all: zoo cpp_zoo
 zoo: tests/zoo_test.c src/zoo.c
-	$(CC) -std=c99 -pedantic -Wall -Wextra -Werror -Wno-deprecated-non-prototype -o $@ $^
+	$(CC) ${microsoft ? '-nologo -W3 -Fe:$@.exe' : '-std=c99 -pedantic -Wall -Wextra -Werror -Wno-deprecated-non-prototype -o $@'} $^
 cpp_zoo: tests/cpp_zoo_test.cpp src/flow.cpp src/shape.hpp
-	$(CXX) -std=c++17 -pedantic -Wall -Wextra -Werror -pthread -o $@ tests/cpp_zoo_test.cpp src/flow.cpp
+	$(CXX) ${microsoft ? '-nologo -W3 -EHsc -std:c++17 -permissive- $(CXXFLAGS) -Fe:$@.exe' : '-std=c++17 -pedantic -Wall -Wextra -Werror -pthread -o $@'} tests/cpp_zoo_test.cpp src/flow.cpp
 one: all
 	./zoo
 	./cpp_zoo
@@ -60,7 +62,7 @@ int branches(int second)
     }
 #ifdef NEVER
     seen = missing();
-#elif defined(__clang__) || defined(__GNUC__)
+#elif defined(__clang__) || defined(__GNUC__) || defined(_MSC_VER)
     if (seen > 100)
 #ifdef NEVER
         return 0;
