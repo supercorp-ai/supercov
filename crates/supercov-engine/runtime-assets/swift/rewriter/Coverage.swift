@@ -490,7 +490,10 @@ final class Coverage: SyntaxVisitor {
     if let name = named(holder) {
       // `{ }` as a value has nothing to run.
       if items.isEmpty, by == nil, holder.is(ClosureExprSyntax.self) { return }
-      function(holder.range, name, by)
+      // It begins at its own words, and not at the attributes above them.
+      let attributes = holder.asProtocol((any WithAttributesSyntax).self)?.attributes
+      let start = attributes?.lastToken(viewMode: .sourceAccurate)?.nextToken(viewMode: .sourceAccurate)?.range.lowerBound
+      function((start ?? holder.range.lowerBound)..<holder.range.upperBound, name, by)
     }
   }
   private func named(_ holder: Syntax) -> String? {
