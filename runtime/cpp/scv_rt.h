@@ -372,8 +372,10 @@ __SCV_SHARED void __cdecl __scv_start(void) {
     atexit(__scv_finish);
 }
 #ifdef _MSC_VER
+/* Not `.CRT$XCU`, where the program's own globals are: once that is named,
+   Visual Studio 2019 sets them up in another order. */
 #pragma section(".CRT$XCB", read)
-#pragma section(".CRT$XCU", read)
+#pragma section(".CRT$XCT", read)
 __declspec(selectany) __declspec(allocate(".CRT$XCB")) void(__cdecl *__scv_starts)(void) = __scv_start;
 #ifdef _WIN64
 #pragma comment(linker, "/include:__scv_starts")
@@ -489,7 +491,7 @@ __SCV_SHARED void __scv_begins(const char *file, const char *test) {
 #endif
 #define __SCV_PROGRAM(file) \
     static void __cdecl __scv_program(void) { __scv_flush(7, file, __scv_length(file)); } \
-    __SCV_C __declspec(selectany) __declspec(allocate(".CRT$XCU")) void(__cdecl *__scv_programs)(void) = __scv_program; \
+    __SCV_C __declspec(selectany) __declspec(allocate(".CRT$XCT")) void(__cdecl *__scv_programs)(void) = __scv_program; \
     __SCV_KEPT
 #else
 #define __SCV_PROGRAM(file) static __attribute__((constructor)) void __scv_program(void) { __scv_flush(7, file, __scv_length(file)); }

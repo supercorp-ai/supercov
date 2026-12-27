@@ -164,11 +164,15 @@ impl Project {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "supercov-cli-{label}-{}-{}-{nanos}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let (process, count) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        // CMake and MSBuild take no path of more than about 250 characters
+        // there, and the copy Supercov builds in repeats this name.
+        let name = if cfg!(windows) {
+            format!("scv-{process}-{count}-{:x}", nanos % (1 << 40))
+        } else {
+            format!("supercov-cli-{label}-{process}-{count}-{nanos}")
+        };
+        let root = std::env::temp_dir().join(name);
         fs::create_dir(&root).unwrap();
         Self {
             root: root.canonicalize().unwrap(),
@@ -356,6 +360,7 @@ impl Project {
                 command.env_remove(name);
             }
         }
+        with_generator(&mut command);
         command
     }
 
@@ -372,6 +377,18 @@ impl Project {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+}
+
+/// Has CMake build on Windows with Ninja or `make`, and not with a Visual
+/// Studio that may have no compiler. Ninja first: the `gmake` that CMake finds
+/// on GitHub's x64 runners fails in every parallel build.
+pub fn with_generator(command: &mut Command) {
+    if cfg!(windows) && std::env::var_os("CMAKE_GENERATOR").is_none() {
+        let ninja = Command::new("ninja").arg("--version").output();
+        let ninja = ninja.is_ok_and(|ran| ran.status.success());
+        let generator = if ninja { "Ninja" } else { "Unix Makefiles" };
+        command.env("CMAKE_GENERATOR", generator);
     }
 }
 

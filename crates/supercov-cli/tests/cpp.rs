@@ -274,6 +274,56 @@ fn what_a_compiler_like_visual_studio_s_refuses_is_taken_out() {
     }
 }
 
+/// The program is a compiler only where it is started as one of the tools of a
+/// copy, by its path or through `PATH`.
+#[cfg(unix)]
+#[test]
+fn a_compiler_is_known_by_its_name_and_place() {
+    use std::os::unix::process::CommandExt;
+    let project = Project::empty("cpp-tools");
+    let program = std::path::PathBuf::from(env!("CARGO_BIN_EXE_supercov"));
+    for file in ["place.json", "none/place.json", "tools/a", "none/tools/a"] {
+        project.write(file, "{}");
+    }
+    project.write("real/gcc", "no program");
+    project.write("real/cc", "no program");
+    for tool in ["tools/cc", "tools/gcc", "tools/supercov-cl", "other/cc"] {
+        let tool = project.root.join(tool);
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&program, tool).unwrap();
+    }
+    let run = |name: &str, paths: &str, compiling: bool| {
+        let paths = paths.split(':').map(|path| project.root.join(path));
+        let mut command = std::process::Command::new(&program);
+        command.arg0(name.replace('@', &project.root.to_string_lossy()));
+        command.args(["-c", "a.c"]).current_dir(&project.root);
+        command.env("PATH", std::env::join_paths(paths).unwrap());
+        if compiling {
+            command.env("SUPERCOV_CPP_COMPILING", "1");
+        }
+        let ran = command.output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stderr).into_owned();
+        (ran.status.code().unwrap(), said)
+    };
+    let missing = "no such program in PATH";
+    for (name, paths, compiling, code, says) in [
+        ("@/tools/cc", "tools", false, 127, missing),
+        ("@/tools/supercov-cl", "tools", false, 127, missing),
+        // It is there and cannot be started.
+        ("@/tools/gcc", "tools:real", false, 127, "/real/gcc: "),
+        ("@/tools/gcc", "tools:real", true, 127, "/real/gcc: "),
+        ("cc", "real:none/tools:tools", false, 127, "/real/cc: "),
+        // Supercov itself, by whatever name.
+        ("cc", "real:other", false, 2, ""),
+        ("@/other/cc", "tools", false, 2, ""),
+        ("supercov", "tools", false, 2, ""),
+    ] {
+        let (ended, said) = run(name, paths, compiling);
+        assert_eq!(ended, code, "{name} {paths}: {said}");
+        assert!(said.contains(says), "{name} {paths}: {said}");
+    }
+}
+
 /// Whether the run made to fail at `place` did: a fault nothing reaches
 /// would leave the run to pass for any reason.
 fn fired_at(stderr: &str, place: &str) -> bool {
@@ -478,6 +528,7 @@ fn a_cpp_run_whose_own_step_fails_says_so() {
         "fs.open#integrity.digest-paths",
         "fs.read_dir#workspace.recover-cached-workspace",
         "fs.create_dir_all#workspace.walk.create-dir-all",
+        "fs.symlink_metadata#cpp-run.forget-evidence",
         "fs.create_dir_all#cpp-run.evidence",
         "fs.read#cpp-project.prepare.read",
         "fs.create_dir_all#cpp-compiler.make-tools",
@@ -929,7 +980,7 @@ fn a_build_beside_the_sources_goes_on() {
         &[
             (
                 "Makefile",
-                "include config.mk\ncheck: t\n\t$(top)/t\nt: w.o w_test.o\n\t$(CC) -o $@ w.o w_test.o\n\
+                "include config.mk\ncheck: t\n\t$(top)/t\nt: w.o w_test.o\n\t$(CC) -o $@ w.o w_test.o\n\t-ln -sf $@ t.link\n\
                  w.o: src/w.c config.h\n\t$(CC) -c -o $@ src/w.c\n\
                  w_test.o: tests/w_test.c\n\t$(CC) -c -o $@ tests/w_test.c\n\
                  config.h: a.in\n\techo configured; touch $@\n\
@@ -955,6 +1006,85 @@ fn a_build_beside_the_sources_goes_on() {
         assert_eq!(said.contains("src/w.c"), compiled, "{at}: {said}");
         contains_all(&ran.stderr(), &["1 test(s) across 1 source file(s)"]);
     }
+}
+
+/// So does a build that CMake was told to put beside the sources.
+#[test]
+fn a_build_of_cmake_may_be_beside_the_sources() {
+    if !has(&CMAKE) {
+        return;
+    }
+    let project = project("cpp-cmake-beside", &[("CMakeLists.txt", ONE_TEST)]);
+    let mut cmake = std::process::Command::new("cmake");
+    cmake
+        .args(["-S", ".", "-B", "."])
+        .current_dir(&project.root);
+    common::with_generator(&mut cmake);
+    let configured = cmake.output().unwrap();
+    assert!(configured.status.success(), "{configured:?}");
+    let measures = || {
+        let ran = project.supercov(&["--", "ctest"]);
+        ran.succeeds();
+        contains_all(&ran.stderr(), &["1 test(s) across 1 source file(s)"]);
+    };
+    measures();
+    // What cannot be put in the copy, or read there, ends the next run.
+    for fault in [
+        "fs.symlink_metadata#cpp-run.forget-replaced",
+        "fs.read#cpp-run.last-test-log",
+    ] {
+        let ran = project.supercov_with(&["--", "ctest"], &[("SUPERCOV_TEST_FAULT", fault)]);
+        let said = ran.stderr();
+        assert_ne!(ran.code(), 0, "{fault}: {said}");
+        assert!(fired_at(&said, fault.split('#').nth(1).unwrap()), "{said}");
+    }
+    let state = project.root.join(".supercov/workspaces/workspace");
+    let name = project.root.file_name().unwrap().to_string_lossy();
+    let configure = state.join(format!(".{name}.cpp/configure"));
+    let scripts = std::fs::read_dir(&configure).unwrap().flatten();
+    for script in scripts.map(|script| script.path()).collect::<Vec<_>>() {
+        std::fs::remove_file(&script).unwrap();
+        std::fs::create_dir_all(script.join("a")).unwrap();
+    }
+    let ran = project.supercov(&["--", "ctest"]);
+    assert_ne!(ran.code(), 0);
+    assert!(ran.stderr().contains("configure"), "{}", ran.stderr());
+    std::fs::remove_dir_all(configure).unwrap();
+    measures();
+}
+
+const ONE_TEST: &str = "cmake_minimum_required(VERSION 3.16)\nproject(w C)\nenable_testing()\n\
+                        add_executable(w src/w.c tests/w_test.c)\nadd_test(NAME w COMMAND w)\n";
+
+/// Tests that use none of the project's files measure nothing, and a run that
+/// was cut off is cleared away by the next.
+#[test]
+fn a_run_of_no_measured_file_publishes_nothing() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project("cpp-none-measured", &[]);
+    let makefile = "none:\n\t$(CC) -o none tests/none_test.c\n\t./none\n";
+    project.edit(
+        "Makefile",
+        ".PHONY: test\n",
+        &format!(".PHONY: test\n{makefile}"),
+    );
+    project.write("tests/none_test.c", "int main(void) { return 0; }\n");
+    project.write(
+        ".supercov/work/run-gone/state.json",
+        r#"{"id": "run-gone", "pid": 999999999, "root": "", "workspace": "", "startedAt": "unix-ms-1", "updatedAt": "unix-ms-1", "status": "testing"}"#,
+    );
+    let ran = project.supercov(&["--", "make", "none"]);
+    let said = ran.stderr();
+    assert_eq!(ran.code(), 1, "{said}");
+    contains_all(
+        &said,
+        &[
+            "compiled none of the source files",
+            "recovered abandoned run(s)",
+        ],
+    );
 }
 
 /// What a makefile writes a program's output to may be what is tested.
@@ -1062,7 +1192,14 @@ fn a_cpp_pass_whose_own_step_fails_says_so() {
         assert!(!said.contains("panicked at"), "{fault}: {said}");
         (ran.code(), said)
     };
-    for fault in ["fs.read#cpp-strong.plan", "fs.open_with#cpp-strong.open"] {
+    for fault in [
+        "fs.read#cpp-strong.plan",
+        "fs.open_with#cpp-strong.open",
+        "fs.read_dir#cpp-project.walk.read-dir",
+        "fs.create_dir_all#cpp-run.evidence",
+        "fs.read#cpp-mutants.of-the-build",
+        "fs.read#cpp-run.digests-of@3",
+    ] {
         let (code, said) = pass(fault);
         assert_ne!(code, 0, "{fault}: {said}");
     }

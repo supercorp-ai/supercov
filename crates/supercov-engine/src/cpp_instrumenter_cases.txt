@@ -1,0 +1,1007 @@
+What files of C and C++ are compiled as: of each case its language, what it
+is and, below `@=`, how it is written. `HIT` and `KEPT` are probes, and behind
+a `!` is what is said not to be observed.
+@@ C++
+class API B : public C { int f() { return 1; } };
+@=
+class API B : public C { int f() {HIT return 1; } }; __SCV_MARK(1) !code-not-understood
+@@ C++
+consteval int f() { return 1; }
+@=
+consteval int f() { return 1; } __SCV_MARK(0) !consteval-function
+@@ C++
+void f() { void g(); { } } }  ; int h() { return 1; }
+@=
+void f() {HIT void g(); { } } __SCV_MARK(2) }  ; int h() {HIT return 1; }
+@@ C++
+int f(int a) { g(); int h(int b) { return b; } }
+@=
+int f(int a) {HIT g(); int h(int b) {HIT return b; } } __SCV_MARK(2) !code-not-understood
+@@ C++
+void f() { g(); template <class T> struct A { int h() { return 1; } }; k(); }
+@=
+void f() {HIT g(); template <class T> struct A { int h() {HIT return 1; } }; HITk(); } __SCV_MARK(3) !code-not-understood
+@@ C++
+void f() { struct A { int h() { return 1; } }; enum B { C }; k(); }
+@=
+void f() {HIT struct A { int h() {HIT return 1; } }; enum B { C }; k(); } __SCV_MARK(2)
+@@ C
+void f() { extern int a; static int b = 1; int c; typedef int d; ; }
+@=
+void f() {HIT extern int a; static int b = 1; int c; typedef int d; ; } __SCV_MARK(1)
+@@ C++
+void f() { extern int a; static int b = 1; int c; T d; T *e; T &g = c; T h(c); T i(1); T j(int k); T l(); T m(U); T n(const U); T o(g()); }
+@=
+void f() {HIT extern int a; static int b = 1; int c; T d; T *e; HITT &g = c; HITT h(c); HITT i(1); T j(int k); T l(); HITT m(U); T n(const U); HITT o(g()); } __SCV_MARK(6)
+@@ C
+#define BAIL return 1;
+int f(int a) { a++; BAIL a--; a++; }
+@=
+#define BAIL return 1;
+int f(int a) {HIT a++; BAIL a--; a++; } __SCV_MARK(1)
+@@ C
+#define LAB out:;
+int f(int a) { goto out; LAB a--; return a; }
+@=
+#define LAB out:;
+int f(int a) {HIT goto out; LAB a--; HITreturn a; } __SCV_MARK(2)
+@@ C
+#define LAB(x) out: x
+int f(int a) { goto out; LAB(a--); return a; }
+@=
+#define LAB(x) out: x
+int f(int a) {HIT goto out; LAB(a--); HITreturn a; } __SCV_MARK(2) !code-in-a-macro
+@@ C
+#define NO(x)
+int f(int a) { a++; NO(a--;) a++; NO(a--); a++; }
+@=
+#define NO(x)
+int f(int a) {HIT a++; NO(a--;) a++; NO(a--); a++; } __SCV_MARK(1)
+@@ C
+#define EACH(x) for (x = 0; x < 3; x++)
+int f(int a) { EACH(a) { g(); } EACH(a) g(); return a; }
+@=
+#define EACH(x) for (x = 0; x < 3; x++)
+int f(int a) {HIT EACH(a) {HIT g(); } EACH(a) g(); HITreturn a; } __SCV_MARK(3) !branches-in-a-macro
+@@ C
+#define EACH(x) for (x = 0; x < 3; x++)
+#define LOCK(x) int x
+int f(int a) { EACH(a) LOCK(a); EACH(a) if (a) g(); EACH(a) int c = 1; return a; }
+@=
+#define EACH(x) for (x = 0; x < 3; x++)
+#define LOCK(x) int x
+int f(int a) {HIT EACH(a) LOCK(a); EACH(a) if (a) g(); EACH(a) int c = 1; HITreturn a; } __SCV_MARK(2) !code-not-understood !branches-in-a-macro
+@@ C
+int f(int a) { for (;;) a++; while (1) a++; do a++; while (0); do a++; while (1); for (int i = 0; i < 3; i++) if (i) break; while (a) { while (a) break; } while (a) goto x; x: return a; }
+@=
+int f(int a) {HIT for (;;) {HITa++;} HITwhile (1) {HITa++;} HITdo a++; while (0); HITdo a++; while (1); HITfor (int i = 0; ((i < 3)?__SCV_T(7):__SCV_F(8)); i++) if (((i)?__SCV_T(9):__SCV_F(10))) break; HITwhile (((a)?__SCV_T(12):__SCV_F(13))) { while (((a)?__SCV_T(14):__SCV_F(15))) break; } while (((a)?__SCV_T(16):__SCV_F(17))) goto x; x:HIT return a; } __SCV_MARK(19) !loop-without-condition !loop-with-constant-condition !loop-with-constant-condition
+@@ C++
+void f() { while (T *x = g()) h(); while (T *x = g()) { break; } if (T *x = g()) h(); if (T *x = g()) h(); else k(); switch (T x = g()) { case 1: ; } if (int a = 1; a) h(); }
+@=
+void f() {HIT {while (T *x = g()) {HITh();}HIT} while (T *x = g()) {HIT break; } HITif (T *x = g()) {HITh();} else {HIT} HITif (T *x = g()) {HITh();} else {HITk();} HITswitch (T x = g()) {default:HITbreak; case 1:HIT ; } HITif (int a = 1; ((a)?__SCV_T(14):__SCV_F(15))) h(); } __SCV_MARK(16) !condition-declares
+@@ C++
+void f() { while (T *x = g())
+#if A
+h();
+#else
+k();
+#endif
+}
+@=
+void f() {HIT while (T *x = g())
+#if A
+{HITh();}
+#else
+k();
+#endif
+} __SCV_MARK(2)
+#if A
+__SCV_MARK(3)
+#else
+#endif
+#line 7
+ !condition-declares !if-branch-not-read
+@@ C++
+void f() { if (T *x = g())
+#if A
+h();
+#else
+k();
+#endif
+}
+@=
+void f() {HIT if (T *x = g())
+#if A
+{HITh();}
+#else
+k();
+#endif
+} __SCV_MARK(2)
+#if A
+__SCV_MARK(3)
+#else
+#endif
+#line 7
+ !condition-not-observed !if-branch-not-read
+@@ C++
+void f() { if constexpr (A) g(); else h(); if (1) g(); if (0) g(); else h(); if consteval { g(); } if constexpr (true) { g(); } }
+@=
+void f() {HIT if constexpr (A) {HITg();} else {HITh();} HITif (1) {HITg();} HITif (0) {HITg();} else {HITh();} HITif consteval {HIT g(); } HITif constexpr (true) {HIT g(); } } __SCV_MARK(12) !constant-condition !constant-condition !constant-condition
+@@ C++
+void f() { for (int a : b) g(); for (int a : b) { g(a); } for (int a : b)
+#if A
+g();
+#else
+h();
+#endif
+}
+@=
+void f() {HIT {int __scv_f1=0;for (int a : b) {__scv_f1=1;HITg();}if(!__scv_f1){HIT}} HIT{int __scv_f4=0;for (int a : b) {__scv_f4=1;HIT g(a); }if(!__scv_f4){HIT}} HITfor (int a : b)
+#if A
+{HITg();}
+#else
+h();
+#endif
+} __SCV_MARK(8)
+#if A
+__SCV_MARK(9)
+#else
+#endif
+#line 7
+ !condition-not-observed !if-branch-not-read
+@@ C
+void f(int a) {
+#pragma omp parallel for
+for (int i = 0; i < 3; i++) g();
+#pragma GCC ivdep
+while (a) g();
+#pragma GCC other
+while (a) g();
+#pragma clang loop unroll
+while (a) g();
+#pragma clang other
+while (a) g();
+#pragma once
+ g(); }
+@=
+void f(int a) {HIT
+#pragma omp parallel for
+for (int i = 0; i < 3; i++) {HITg();}HIT
+#pragma GCC ivdep
+while (a) {HITg();}
+#pragma GCC other
+HITwhile (((a)?__SCV_T(5):__SCV_F(6))) g();
+#pragma clang loop unroll
+while (a) {HITg();}
+#pragma clang other
+HITwhile (((a)?__SCV_T(9):__SCV_F(10))) g();
+#pragma once
+ g(); } __SCV_MARK(11) !loop-of-a-pragma !loop-of-a-pragma !loop-of-a-pragma
+@@ C++
+void f(int a) {
+#pragma omp parallel for
+for (int i : a) g(); g(); }
+@=
+void f(int a) {HIT
+#pragma omp parallel for
+for (int i : a) {HITg();} HITg(); } __SCV_MARK(3) !condition-not-observed
+@@ C
+void f(int a) { switch (a) { case 1: g(); case 2: h(); break; default: k(); } switch (a) { case 1: switch (a) { default: g(); } } switch (a) g(); case 3: g(); }
+@=
+void f(int a) {HIT switch (a) { case 1:HIT g(); goto __scv_2;case 2:HIT__scv_2:; HITh(); HITbreak; default:HIT k(); } HITswitch (a) {default:HITbreak; case 1:HIT switch (a) { default:HIT g(); } } HITswitch (a) {HITg();} goto __scv_12;case 3:HIT__scv_12:; HITg(); } __SCV_MARK(14)
+@@ C
+#define MORE case 7: g();
+void f(int a) { switch (a) { case 1: g(); break; MORE } }
+@=
+#define MORE case 7: g();
+void f(int a) {HIT switch (a) { case 1:HIT g(); HITbreak; HITMORE } } __SCV_MARK(4) !switch-not-observed
+@@ C++
+constexpr int f(int a) { switch (a) { case 1: a++; case 2: return 2; } return a; }
+@=
+constexpr int f(int a) {KEPT switch (a) { case 1:KEPT a++; case 2:KEPT return 2; } KEPTreturn a; } __SCV_MARK(4) !switch-not-observed
+@@ C++
+constexpr int f(int a) { return a; }
+constexpr int g() { return 1 + 2; }
+constexpr T h() { return {1, 2}; }
+constexpr auto i(int a) { return a; }
+constexpr auto j(int a) { return a + 1; }
+@=
+constexpr int f(int a) { return (__SCV_XE(0),a); } __SCV_MARK(5)
+constexpr int g() { return (__SCV_XE(1),1 + 2); }
+constexpr T h() {KEPT return {1, 2}; }
+constexpr auto i(int a) {KEPT return a; }
+constexpr auto j(int a) { return (__SCV_XE(4),a + 1); }
+@@ C++
+constexpr int f(int a) {
+#if A
+return 1;
+#else
+return a + 2;
+#endif
+}
+@=
+constexpr int f(int a) {
+#if A
+return (__SCV_XE(0),1);
+#else
+return (__SCV_XE(1),a + 2);
+#endif
+} __SCV_MARK(2)
+#if A
+__SCV_MARK(3)
+#else
+__SCV_MARK(4)
+#endif
+#line 7
+
+@@ C
+void f(int a) { switch (a) { case 1: g(); __attribute__((fallthrough)); case 2: h(); } }
+@=
+void f(int a) {HIT switch (a) {default:HITbreak; case 1:HIT g(); goto __scv_2;__attribute__((fallthrough)); case 2:HIT__scv_2:; HITh(); } } __SCV_MARK(5)
+@@ C++
+void f(int a) { switch (a) { case 1: g(); [[fallthrough]]; case 2: h(); [[gnu::fallthrough]]; default: k(); } }
+@=
+void f(int a) {HIT switch (a) { case 1:HIT g(); goto __scv_2;[[fallthrough]]; case 2:HIT__scv_2:; HITh(); goto __scv_4;[[gnu::fallthrough]]; default:HIT__scv_4:; HITk(); } } __SCV_MARK(6)
+@@ C
+void f(int a) { if (a) case 1: g(); }
+@=
+void f(int a) {HIT if (((a)?__SCV_T(1):__SCV_F(2))) case 1: {HITg();} } __SCV_MARK(4)
+@@ C
+void f(int a) { switch (a) { if (a) case 1: g(); h(); } }
+@=
+void f(int a) {HIT switch (a) { HITif (((a)?__SCV_T(2):__SCV_F(3))) case 1: {HITg();} HITh(); } } __SCV_MARK(6) !switch-not-observed
+@@ C
+void f(int a) { switch (a) { if (a) case 1: default: g(); } }
+@=
+void f(int a) {HIT switch (a) { HITif (((a)?__SCV_T(2):__SCV_F(3))) case 1: default: {HITg();} } } __SCV_MARK(5) !switch-not-observed
+@@ C
+void f(int a) { switch (a) case 1: }
+@=
+void f(int a) {HIT switch (a) case 1: } __SCV_MARK(1) !switch-not-observed
+@@ C
+#define EMPTY
+#define UNUSED(x) (void)x;
+void f(int a) { EMPTY g(); a++; UNUSED(a) g(); for (;;) { EMPTY g(); } }
+@=
+#define EMPTY
+#define UNUSED(x) (void)x;
+void f(int a) {HIT EMPTY g(); HITa++; UNUSED(a) g(); for (;;) {HIT EMPTY g(); } } __SCV_MARK(3) !loop-without-condition
+@@ C
+void f(int a) {
+#if A
+#else
+g();
+#endif
+g();
+#if B
+if (a)
+#endif
+g();
+#if C
+g();
+#elif D
+g();
+#endif
+h();
+#if C
+g();
+#else
+g();
+#endif
+h();
+#define X
+h(); }
+@=
+void f(int a) {HIT
+#if A
+#else
+g();
+#endif
+HITg();
+#if B
+HITif (((a)?__SCV_T(3):__SCV_F(4)))
+#endif
+{HITg();}
+#if C
+HITg();
+#elif D
+HITg();
+#endif
+HITh();
+#if C
+HITg();
+#else
+HITg();
+#endif
+HITh();
+#define X
+HITh(); } __SCV_MARK(13)
+#if A
+#else
+__SCV_MARK(15)
+#endif
+#if B
+__SCV_MARK(16)
+#endif
+#if C
+__SCV_MARK(17)
+#elif D
+__SCV_MARK(18)
+#endif
+#if C
+__SCV_MARK(19)
+#else
+__SCV_MARK(20)
+#endif
+#line 24
+
+@@ C
+void f(int a) {
+#if B
+if (a)
+#endif
+{ g(); }
+h(); }
+@=
+void f(int a) {HIT
+#if B
+if (((a)?__SCV_T(1):__SCV_F(2)))
+#endif
+{HIT g(); }
+HITh(); } __SCV_MARK(5)
+#if B
+__SCV_MARK(6)
+#endif
+#line 6
+
+@@ C
+void f(int a) {
+#if B
+if (a)
+#endif
+while (a) g();
+#if B
+if (a)
+#endif
+int b = 1;
+h(); }
+@=
+void f(int a) {HIT
+#if B
+if (((a)?__SCV_T(1):__SCV_F(2)))
+#endif
+{HITwhile (((a)?__SCV_T(4):__SCV_F(5))) g();}
+#if B
+HITif (((a)?__SCV_T(7):__SCV_F(8)))
+#endif
+{HITint b = 1;}
+HITh(); } __SCV_MARK(11)
+#if B
+__SCV_MARK(12)
+#endif
+#if B
+__SCV_MARK(13)
+#endif
+#line 10
+
+@@ C
+#define GUARD(x) int x
+void f(int a) {
+#if B
+if (a)
+#endif
+GUARD(a);
+#if B
+if (a)
+#endif
+g(a);
+#if B
+if (a)
+#endif
+a++;
+}
+@=
+#define GUARD(x) int x
+void f(int a) {HIT
+#if B
+if (((a)?__SCV_T(1):__SCV_F(2)))
+#endif
+{HITGUARD(a);}
+#if B
+HITif (((a)?__SCV_T(5):__SCV_F(6)))
+#endif
+{HITg(a);}
+#if B
+HITif (((a)?__SCV_T(9):__SCV_F(10)))
+#endif
+{HITa++;}
+} __SCV_MARK(12)
+#if B
+__SCV_MARK(13)
+#endif
+#if B
+__SCV_MARK(14)
+#endif
+#if B
+__SCV_MARK(15)
+#endif
+#line 15
+
+@@ C++
+void f() {
+#if B
+if (a)
+#endif
+for (int b : c) g(); }
+@=
+void f() {HIT
+#if B
+if (((a)?__SCV_T(1):__SCV_F(2)))
+#endif
+{HIT{int __scv_f4=0;for (int b : c) {__scv_f4=1;HITg();}if(!__scv_f4){HIT}}} } __SCV_MARK(6)
+#if B
+__SCV_MARK(7)
+#endif
+#line 5
+
+@@ C
+#define DEBUG_ONLY(x) x
+void f(int a) { DEBUG_ONLY(a = 1;) g(); DEBUG_ONLY((a);) g(); }
+@=
+#define DEBUG_ONLY(x) x
+void f(int a) {HIT DEBUG_ONLY(a = 1;) g(); DEBUG_ONLY((a);) HITg(); } __SCV_MARK(2) !statement-not-observed
+@@ C
+void f(int a) { return g(); }
+void f(int a) { x: g(); }
+int z(int a) {
+#if A
+if (a) {
+#else
+if (!a) {
+#endif
+g(); }
+return 1; }
+@=
+void f(int a) {HIT return g(); } __SCV_MARK(8)
+void f(int a) {HIT x:HIT g(); }
+int z(int a) {HIT
+#if A
+if (((a)?__SCV_T(4):__SCV_F(5))) {
+#else
+if (!a) {
+#endif
+HITg(); }
+HITreturn 1; }
+#if A
+__SCV_MARK(9)
+#else
+#endif
+#line 10
+ !if-branch-not-read
+@@ C
+int f(int a) {
+if (a
+#if A
+&& b
+#endif
+) g();
+if (a
+#if A
+|| b
+#endif
+&& c) g(); else h();
+int d = a &&
+#if A
+b;
+#else
+c;
+#endif
+for (;a
+#if A
+&& b
+#endif
+;) g();
+int x = (a
+#if A
++ 1
+#endif
+) ? 1 : 2;
+}
+@=
+int f(int a) {HIT
+if (((a
+#if A
+&& b
+#endif
+)?__SCV_T(1):__SCV_F(2))) g();
+HITif (((a
+#if A
+|| b
+#endif
+&& c)?__SCV_T(4):__SCV_F(5))) g(); else h();
+HITint d = a &&
+#if A
+b;
+#else
+c;
+#endif
+HITfor (;a
+#if A
+&& b
+#endif
+;) {HITg();}
+HITint x = (a
+#if A
++ 1
+#endif
+) ? 1 : 2;
+} __SCV_MARK(10) !decision-not-split !decision-not-split !decision-not-split !decision-not-split !condition-not-observed !if-branch-not-read
+@@ C
+#define BOTH a && b
+#define CMP(a) a > 
+int f(int a) { if (BOTH) g(); if (BOTH && c) g(); if (CMP(a) 1 && c) g(); if (CMP(a) 1) g(); return BOTH || c; }
+@=
+#define BOTH a && b
+#define CMP(a) a > 
+int f(int a) {HIT if (((BOTH)?__SCV_T(1):__SCV_F(2))) g(); HITif (((BOTH && c)?__SCV_T(4):__SCV_F(5))) g(); HITif (((CMP(a) 1 && c)?__SCV_T(7):__SCV_F(8))) g(); HITif (((CMP(a) 1)?__SCV_T(10):__SCV_F(11))) g(); HITreturn BOTH || c; } __SCV_MARK(13) !decision-not-split !decision-not-split !decision-not-split
+@@ C++
+void f() { if (int b = g(); b && CMP) h(); if (int b = 1; a
+#if A
++ 1
+#endif
+) h(); }
+@=
+void f() {HIT if (int b = g(); ((b)?((CMP)?__SCV_T(1):__SCV_F(2)):__SCV_F(3))) h(); HITif (int b = 1;(( a
+#if A
++ 1
+#endif
+)?__SCV_T(5):__SCV_F(6))) h(); } __SCV_MARK(7)
+@@ C
+int f(int a) { return !(a && b) || !!(c && !d) || -a; }
+@=
+int f(int a) {HIT return ((a)?((b)?((c)?((!d)?__SCV_T(1):(( -a )?__SCV_T(2):__SCV_F(3))):((-a)?__SCV_T(4):__SCV_F(5))):__SCV_T(6)):__SCV_T(7)); } __SCV_MARK(8)
+@@ C
+int f(int a) { return (a && b && c && d && e && f && g && h && i && j && k && l && m && n && o && p && q && r && s && t && u && v && w && x && y); }
+@=
+int f(int a) {HIT return (((a && b && c && d && e && f && g && h && i && j && k && l && m && n && o && p && q && r && s && t && u && v && w && x && y)?__SCV_T(1):__SCV_F(2))); } __SCV_MARK(3) !decision-too-wide
+@@ C
+int f(int a) { return (a0 || b0) && (a1 || b1) && (a2 || b2) && (a3 || b3) && (a4 || b4) && (a5 || b5) && (a6 || b6) && (a7 || b7) && (a8 || b8) && (a9 || b9) && (a10 || b10) && (a11 || b11); }
+@=
+int f(int a) {HIT return (((a0 || b0) && (a1 || b1) && (a2 || b2) && (a3 || b3) && (a4 || b4) && (a5 || b5) && (a6 || b6) && (a7 || b7) && (a8 || b8) && (a9 || b9) && (a10 || b10) && (a11 || b11))?__SCV_T(1):__SCV_F(2)); } __SCV_MARK(3) !decision-too-wide
+@@ C++
+int f(int a) { return (a0 || b0) && (a1 || b1) && (a2 || b2) && (a3 || b3) || c == R"(x
+y)"; }
+@=
+int f(int a) {HIT return __SCV_SB(1)(((a0)?__SCV_ON:__SCV_OFF(22)) || ((b0)?__SCV_ON:__SCV_OFF(22))) && (((a1)?__SCV_ON:__SCV_OFF(10)) || ((b1)?__SCV_ON:__SCV_OFF(10))) && (((a2)?__SCV_ON:__SCV_OFF(4)) || ((b2)?__SCV_ON:__SCV_OFF(4))) && (((a3)?__SCV_ON:__SCV_OFF(1)) || ((b3)?__SCV_ON:__SCV_OFF(1))) || ((c == R"(x
+y)")?__SCV_ON:__SCV_OFF(1)) __SCV_SE; } __SCV_MARK(47)
+@@ C++
+int f(int a) { const int b = a && c; static bool d = a || c; constexpr int e = a && c; constinit int h = a && c; return b; }
+@=
+int f(int a) {HIT const int b =  __SCV_W(((a)?((c)?1:~2):~3)); HITstatic bool d =  __SCV_W(((a)?5:((c)?6:~7))); HITconstexpr int e = a && c; HITconstinit int h = a && c; HITreturn b; } __SCV_MARK(11)
+@@ C
+int f(int a) { const int b = a && c; const int g = ({ if (a) h(); 1; }); static int e = 1 && 2; int k[a && c]; return b; }
+@=
+int f(int a) {HIT const int b = ((a)?((c)?__SCV_T(1):__SCV_F(2)):__SCV_F(3)); const int g = ({ HITif (((a)?__SCV_T(5):__SCV_F(6))) h(); HIT1; }); static int e = 1 && 2; int k[a && c]; HITreturn b; } __SCV_MARK(9)
+@@ C++
+int f(int a) { return ({ g(); a; }); }
+int h(int a) { X({ g(); }); X({}); return sizeof(a && b); }
+@=
+int f(int a) {HIT return ({ HITg(); HITa; }); } __SCV_MARK(6)
+int h(int a) {HIT X({ g(); }); HITX({}); HITreturn sizeof(a && b); } !code-in-a-macro
+@@ C++
+struct A { int b = c && d; A() : e(f && g) {} A(int) try : e(f || g) { h(); } catch (...) { k(); } int m[c && d]; };
+@=
+struct A { int b = c && d; A() : e(((f)?((g)?__SCV_T(0):__SCV_F(1)):__SCV_F(2))) {HIT} A(int) try : e(((f)?__SCV_T(4):((g)?__SCV_T(5):__SCV_F(6)))) {HIT h(); } catch (...) {HIT k(); } int m[c && d]; }; __SCV_MARK(9)
+@@ C
+#define TEXT(x) #x
+void f(int a) { TEXT(a && b); TEXT(a); TEXT(a ? 1 : 2); g(a ? b : c); g(1 ? b : c); g(a ?: b); }
+@=
+#define TEXT(x) #x
+void f(int a) {HIT TEXT(a && b); HITTEXT(a); HITTEXT(a ? 1 : 2); HITg(((a)?__SCV_T(4):__SCV_F(5)) ? b : c); HITg(1 ? b : c); HITg(a ?: b); } __SCV_MARK(8) !condition-in-a-macro !condition-in-a-macro
+@@ C++
+#define CATCH_ALL() catch (...) { g(); }
+void f() { try { g(); } CATCH_ALL() try { g(); } catch (int) { h(); } }
+@=
+#define CATCH_ALL() catch (...) { g(); }
+void f() {HIT try { g(); } HITCATCH_ALL() try { g(); } catch (int) { h(); } } __SCV_MARK(2) !code-not-understood
+@@ C++
+void f() { g([] { return 1; }); auto a = [](int b) constexpr { return b + 1; }; struct B { int c() { return 1; } } d; }
+@=
+void f() {HIT g([] {KEPT return 1; }); HITauto a = [](int b) constexpr { return (__SCV_XE(3),b + 1); }; HITstruct B { int c() {HIT return 1; } } d; } __SCV_MARK(6)
+@@ C++
+auto x = [] { return a && b; };
+int () { return 1; }
+namespace n { int f() { return 1; } }
+namespace m = n;
+extern "C" int g() { return 1; }
+extern "C" { int h() { return 1; } }
+int A::B::i() { return 1; }
+A::operator int() { return 1; }
+@=
+auto x = [] {KEPT return  __SCV_W(((a)?((b)?1:~2):~3)); }; __SCV_MARK(10)
+int () {HIT return 1; }
+namespace n { int f() {HIT return 1; } }
+namespace m = n;
+extern "C" int g() {HIT return 1; }
+extern "C" { int h() {HIT return 1; } }
+int A::B::i() {HIT return 1; }
+A::operator int() {HIT return 1; }
+@@ C
+int f(void) { if (a) { return 1; } else { return 2; } g(); }
+int g(void) { if (a) { b(); } else { c(); return 1; } d(); if (a) b = 1; e(); }
+@=
+int f(void) {HIT if (((a)?__SCV_T(1):__SCV_F(2))) { return 1; } else { return 2; } HITg(); } __SCV_MARK(12)
+int g(void) {HIT if (((a)?__SCV_T(5):__SCV_F(6))) { b(); } else { c(); HITreturn 1; } HITd(); HITif (((a)?__SCV_T(10):__SCV_F(11))) b = 1; e(); }
+@@ C++
+int f(int a) { int b = 1; int c = 2.0; int d(1); int e{1}; int *p = q; char s[] = "a"; bool t = true; A u = 1; auto v = 1; b = a; b += c; throw 1; g(); }
+@=
+int f(int a) {HIT int b = 1; int c = 2.0; int d(1); HITint e{1}; HITint *p = q; HITchar s[] = "a"; bool t = true; A u = 1; HITauto v = 1; HITb = a; b += c; throw 1; HITg(); } __SCV_MARK(7)
+@@ C
+void f(int a) {
+#if A
+if (a) { g(); }
+#endif
+else { h(); }
+k(); }
+@=
+void f(int a) {HIT
+#if A
+if (((a)?__SCV_T(1):__SCV_F(2))) { g(); }
+#endif
+else {HIT h(); }
+HITk(); } __SCV_MARK(5)
+#if A
+__SCV_MARK(6)
+#endif
+#line 6
+
+@@ C
+void f(int a) {
+#if A
+if (a) { g(); }
+#endif
+else h();
+k(); }
+@=
+void f(int a) {HIT
+#if A
+if (((a)?__SCV_T(1):__SCV_F(2))) { g(); }
+#endif
+else {HITh();}
+HITk(); } __SCV_MARK(5)
+#if A
+__SCV_MARK(6)
+#endif
+#line 6
+
+@@ C++
+void f(int a) { EACH(i, a) { g(i); } EACH(i, a) g(i); EACH(i, a) a++; EACH(i, a) if (a) g(i); EACH(i, a) LOCK(a); k(); }
+@=
+void f(int a) {HIT EACH(i, a) {HIT g(i); } HITEACH(i, a) {HITg(i);} HITEACH(i, a) a++; HITEACH(i, a) {HITif (((a)?__SCV_T(7):__SCV_F(8))) g(i);} HITEACH(i, a) {HITLOCK(a);} HITk(); } __SCV_MARK(12)
+@@ C
+void f(int a) { EACH(i, a) { g(i); } EACH(i, a) g(i); EACH(i, a) a++; EACH(i, a) if (a) g(i); EACH(i, a) int b = 1; k(); }
+@=
+void f(int a) {HIT EACH(i, a) { g(i); } EACH(i, a) g(i); EACH(i, a) a++; EACH(i, a) if (a) g(i); EACH(i, a) int b = 1; HITk(); } __SCV_MARK(2) !code-not-understood !statement-not-observed
+@@ C
+#define EVERY for (int i = 0; i < 3; i++)
+#define UNTIL(x) while (!(x))
+void f(int a) { EVERY { a++; } EVERY if (a) a++; UNTIL(a > 6 && a < 9) { a++; } UNTIL(a) a++; k(); }
+@=
+#define EVERY for (int i = 0; i < 3; i++)
+#define UNTIL(x) while (!(x))
+void f(int a) {HIT EVERY {HIT a++; } HITEVERY if (a) a++; HITUNTIL(a > 6 && a < 9) {HIT a++; } HITUNTIL(a) {HITa++;} HITk(); } __SCV_MARK(8) !code-not-understood !loop-in-a-macro !loop-in-a-macro !branches-in-a-macro !branches-in-a-macro
+@@ C
+#define LAND(x) x: (void)0
+int f(int a) { goto last; LAND(last); a++; return a; }
+@=
+#define LAND(x) x: (void)0
+int f(int a) {HIT goto last; LAND(last); HITa++; return a; } __SCV_MARK(2) !code-in-a-macro
+@@ C++
+int f(int s) { return call(s,
+#if X
+1);
+#else
+2);
+#endif
+}
+int g(int s) { if (s) call(s,
+#if X
+1);
+#elif Y
+#if Z
+2);
+#endif
+#else
+3);
+#endif
+h(); while (T *a = b()) { c(); call(s,
+#if X
+1);
+#else
+2);
+#endif
+} }
+@=
+int f(int s) {HIT return call(s,
+#if X
+1);
+#else
+2);
+#endif
+} __SCV_MARK(8)
+int g(int s) {HIT if (((s)?__SCV_T(2):__SCV_F(3))) call(s,
+#if X
+1);
+#elif Y
+#if Z
+2);
+#endif
+#else
+3);
+#endif
+{HITh();} HITwhile (T *a = b()) {HIT c(); HITcall(s,
+#if X
+1);
+#else
+2);
+#endif
+} } !condition-declares !if-branch-not-read !if-branch-not-read !if-branch-not-read !if-branch-not-read
+@@ C++
+void f() { X(throw g(), 1); X(return g();); }
+@=
+void f() {HIT X(throw g(), 1); X(return g();); } __SCV_MARK(1) !code-not-understood
+@@ C++
+int f(int a) { if (a) [[likely]] a++; else [[unlikely]] a--; [[unlikely]] return 1; }
+@=
+int f(int a) {HIT if (((a)?__SCV_T(1):__SCV_F(2))) [[likely]] a++; else [[unlikely]] a--; [[unlikely]] return 1; } __SCV_MARK(3)
+@@ C
+#define LOG(x) if (x) puts(#x)
+void f(int a) { LOG(a); LOG(a && b); if (a) LOG(a); else LOG(b); }
+@=
+#define LOG(x) if (x) puts(#x)
+void f(int a) {HIT LOG(a); HITLOG(a && b); HITif (((a)?__SCV_T(3):__SCV_F(4))) LOG(a); else LOG(b); } __SCV_MARK(5) !condition-in-a-macro !branches-in-a-macro
+@@ C
+#define DBG(x)
+void f(int a) { DBG(int b = 1;) DBG({ a++; }) if (a) { DBG(g()); } }
+@=
+#define DBG(x)
+void f(int a) {HIT DBG(int b = 1;) DBG({ a++; }) if (((a)?__SCV_T(1):__SCV_F(2))) { DBG(g()); } } __SCV_MARK(3)
+@@ C
+void f(int a) { switch (a) { case 1: g();
+#if X
+default: h(1,
+#else
+default: h(2,
+#endif
+3); } }
+@=
+void f(int a) {HIT switch (a) { case 1:HIT g();
+#if X
+goto __scv_2;default:HIT__scv_2:; HITh(1,
+#else
+default: h(2,
+#endif
+3); } } __SCV_MARK(4)
+#if X
+__SCV_MARK(5)
+#else
+#endif
+#line 7
+ !switch-not-observed !if-branch-not-read
+@@ C
+void f(int a) { switch (a) { case 1: g(call(
+#if X
+1); break; case 2: g(2);
+#else
+2); break; default: g(3);
+#endif
+} }
+@=
+void f(int a) {HIT switch (a) { case 1:HIT g(call(
+#if X
+1); HITbreak; case 2:HIT g(2);
+#else
+2); break; default: g(3);
+#endif
+} } __SCV_MARK(4)
+#if X
+__SCV_MARK(5)
+#else
+#endif
+#line 7
+ !switch-not-observed !if-branch-not-read
+@@ C
+int a(void) {
+#ifdef X
+return 1;
+#endif
+#define X
+#undef Y
+return 2; }
+int b(void) {
+#ifdef Z
+return 1;
+#endif
+#define W
+return 2; }
+@=
+int a(void) {HIT
+#ifdef X
+return 1;
+#endif
+#define X
+#undef Y
+HITreturn 2; } __SCV_MARK(4)
+#ifdef X
+__SCV_MARK(5)
+#endif
+#line 7
+
+int b(void) {HIT
+#ifdef Z
+return 1;
+#endif
+#define W
+HITreturn 2; }
+#ifdef Z
+__SCV_MARK(6)
+#endif
+#line 13
+
+@@ C
+#line 40 "b.y"
+int a(void) {
+#ifdef X
+return 1;
+#endif
+return 2; }
+# 7 "c.y"
+int b(void) {
+#ifdef X
+return 1;
+#endif
+return 2; }
+#line X
+int c(void) {
+#ifdef X
+return 1;
+#endif
+return 2; }
+@=
+#line 40 "b.y"
+int a(void) {HIT
+#ifdef X
+return 1;
+#endif
+HITreturn 2; } __SCV_MARK(6)
+#ifdef X
+__SCV_MARK(7)
+#endif
+#line 44
+
+# 7 "c.y"
+int b(void) {HIT
+#ifdef X
+return 1;
+#endif
+HITreturn 2; }
+#ifdef X
+__SCV_MARK(8)
+#endif
+#line 11
+
+#line X
+int c(void) {HIT
+#ifdef X
+return 1;
+#endif
+HITreturn 2; }
+#ifdef X
+__SCV_MARK(9)
+#endif
+#line 17
+
+@@ C
+#define A(x) x&&1
+#define B x&&1
+#define C (x)&&1
+#define D(x) x&1
+#define E(x) x& &1
+#define F(x) do { x; } while (0)
+#define G(x) while (x)
+#define H(x) x|
+#define I(x) x ? 1 : 2
+#define J
+#define K(x) x||1
+int a;
+@=
+#define A(x) x&&1
+#define B x&&1
+#define C (x)&&1
+#define D(x) x&1
+#define E(x) x& &1
+#define F(x) do { x; } while (0)
+#define G(x) while (x)
+#define H(x) x|
+#define I(x) x ? 1 : 2
+#define J
+#define K(x) x||1
+int a; __SCV_MARK(0) !branches-in-a-macro !branches-in-a-macro !branches-in-a-macro !branches-in-a-macro
+@@ C
+case 1: ; }
+#else
+#endif
+} void f(void) { case 2: g(); case 3: h(); }
+@=
+case 1: ; }
+#else
+#endif
+} void f(void) { case 2: g(); case 3: h(); }
+@@ C
+int f(int a) { switch (a) case 1: case 2: return 1; switch (a) { x: case 1: g(); y: case 2: h(); } return 0; }
+@=
+int f(int a) {HIT switch (a) case 1: case 2: {HITreturn 1;} HITswitch (a) { x:HIT case 1: {HITg();} y:HIT case 2: {HITh();} } HITreturn 0; } __SCV_MARK(8) !switch-not-observed !switch-not-observed !switch-not-observed
+@@ C mutants
+int f(int a, int b) { g(); a += b; a = a + 1; a++; return !(a && b) || a < 2 || -a; }
+@=
+int f(int a, int b) {HIT (__SCV_M(1)?(void)0:(void)(g())); HIT(__SCV_MB(3,(a),(b))?(a)-=(b):(a += b)); a = (__SCV_MB(4,(a),(1))?__SCV_O(+,-,(a),(1)):(a + 1)); (__SCV_MA(5,(a))?(a)--:(a++)); return (__SCV_IN(6, 3)?(__SCV_K(6)!=!!((__SCV_K(6)!=!!((__SCV_K(7)!=!!((__SCV_K(7)!=!!(!((__SCV_K(8)!=!!((__SCV_K(8)!=!!(a))&&(__SCV_K(8)!=!!(b)))))))||(__SCV_K(7)!=!!(a < 2))))))||(__SCV_K(6)!=!!(-a)))):(((a)?((b)?(((__SCV_M(14)?(a)<=(2):__SCV_K(15)?(a)>=(2):(a < 2)))?__SCV_T(9):(((__SCV_M(16)?+(a):(-a)))?__SCV_T(10):__SCV_F(11))):__SCV_T(12)):__SCV_T(13)))); } __SCV_MARK(17)
+@@ C++ mutants
+int f(int a, int b) { g(); a += b; a = a + 1; a++; if (a && b || !(c && d)) h(); return a < b; }
+@=
+int f(int a, int b) {HIT (::__scv::on<1>()?(void)0:(void)(g())); HIT::__scv::added<3>(a , b); a = ::__scv::add<4>(a , 1); ::__scv::upped<5>(a); if ((::__scv::in<6, 3>()?(__SCV_K(6)!=!!((__SCV_K(6)!=!!((__SCV_K(7)!=!!((__SCV_K(7)!=!!(a))&&(__SCV_K(7)!=!!(b))))))||(__SCV_K(6)!=!!(!((__SCV_K(8)!=!!((__SCV_K(8)!=!!(c))&&(__SCV_K(8)!=!!(d))))))))):(((a)?((b)?__SCV_T(9):(( c )?(( d )?__SCV_F(10):__SCV_T(11)):__SCV_T(12))):((c)?((d)?__SCV_F(13):__SCV_T(14)):__SCV_T(15)))))) (::__scv::on<16>()?(void)0:(void)(h())); HITreturn ::__scv::lt<18>(a , b); } __SCV_MARK(20)
+@@ C++ mutants
+int f(int a) { return a < g(R"(x
+y)") || a && c == R"(x
+y)" || !(c == R"(x
+y)" && b); }
+@=
+int f(int a) {HIT return __SCV_SB(1)((a < g(R"(x
+y)"))?__SCV_ON:__SCV_OFF(1)) || ((a)?__SCV_ON:__SCV_OFF(4)) && ((c == R"(x
+y)")?__SCV_ON:__SCV_OFF(1)) || !(((c == R"(x
+y)")?__SCV_ON:__SCV_OFF(2)) && ((b)?__SCV_ON:__SCV_OFF(1))) __SCV_SE; } __SCV_MARK(9)
+@@ C mutants
+int f(int a) { return 1 + 2 < a + 'b' + 3 && 1 < 2 && p + "a" && !a; assert(a); ({ g(); }); ({ g(); h(); 1; }); G(1); }
+@=
+int f(int a) {HIT return (__SCV_IN(1, 3)?(__SCV_K(1)!=!!((__SCV_K(1)!=!!((__SCV_K(2)!=!!((__SCV_K(2)!=!!((__SCV_K(3)!=!!((__SCV_K(3)!=!!(1 + 2 < a + 'b' + 3))&&(__SCV_K(3)!=!!(1 < 2))))))&&(__SCV_K(2)!=!!(p + "a"))))))&&(__SCV_K(1)!=!!(!a)))):((((__SCV_M(9)?(1 + 2)<=(a + 'b' + 3):__SCV_K(10)?(1 + 2)>=(a + 'b' + 3):(1 + 2 < (__SCV_MB(11,(a + 'b'),(3))?__SCV_O(+,-,(a + 'b'),(3)):((__SCV_MB(12,(a),('b'))?__SCV_O(+,-,(a),('b')):(a + 'b')) + 3)))))?((1 < 2)?((p + "a")?(((__SCV_M(13)!=(!a)))?__SCV_T(4):__SCV_F(5)):__SCV_F(6)):__SCV_F(7)):__SCV_F(8)))); HITassert(a); HIT({ HITg(); }); HIT({ HITg(); HITh(); HIT1; }); HITG(1); } __SCV_MARK(22)
+@@ C++ mutants
+int f(int a) { a + 
+#if A
+1;
+#endif
+a = (b, c); (*p)(); a <=> b; x->y(); }
+@=
+int f(int a) {HIT a + 
+#if A
+1;
+#endif
+{HITa = (b, c);} HIT(::__scv::on<3>()?(void)0:(void)((*p)())); HITa <=> b; HIT(::__scv::on<6>()?(void)0:(void)(x->y())); } __SCV_MARK(7)
+@@ C++
+int f(int a) { if (!!(a && b)) g(); if (!-(a && b)) g(); if (!(!(a || b))) g(); if (not a and b) g(); if (a, b) g(); if (((a))) g(); if (~(a && b)) g(); return ({ a; }) ? 1 : 2; }
+@=
+int f(int a) {HIT if (((a)?((b)?__SCV_T(1):__SCV_F(2)):__SCV_F(3))) g(); HITif (((!-(((a)?((b)?__SCV_T(5):__SCV_F(6)):__SCV_F(7))))?__SCV_T(8):__SCV_F(9))) g(); HITif (((a)?__SCV_T(11):((b)?__SCV_T(12):__SCV_F(13)))) g(); HITif (((not a)?((b)?__SCV_T(15):__SCV_F(16)):__SCV_F(17))) g(); HITif (((a, b)?__SCV_T(19):__SCV_F(20))) g(); HITif (((((a)?__SCV_T(22):__SCV_F(23))))) g(); HITif (((~(((a)?((b)?__SCV_T(25):__SCV_F(26)):__SCV_F(27))))?__SCV_T(28):__SCV_F(29))) g(); HITreturn ((({ HITa; }))?__SCV_T(32):__SCV_F(33)) ? 1 : 2; } __SCV_MARK(34)
+@@ C
+int f(int a) { for (int i = 0, j = a && 1; i < 3 && j; i++, j--) { if (i) continue; g(); } do { g(); } while (a && b); do g(); while (0 ); while (a) goto x; x: while (false) g(); return 1; }
+@=
+int f(int a) {HIT for (int i = 0, j = ((a)?((1)?__SCV_T(1):__SCV_F(2)):__SCV_F(3)); ((i < 3)?((j)?__SCV_T(4):__SCV_F(5)):__SCV_F(6)); i++, j--) { if (((i)?__SCV_T(7):__SCV_F(8))) continue; g(); } do { g(); } while (((a)?((b)?__SCV_T(9):__SCV_F(10)):__SCV_F(11))); do g(); while (0 ); HITwhile (((a)?__SCV_T(13):__SCV_F(14))) goto x; x:HIT while (false) {HITg();} HITreturn 1; } __SCV_MARK(18) !loop-with-constant-condition
+@@ C++
+void f() { try { g(); } catch (int) { h(); return; } catch (...) { } __try { g(); } __except (1) { h(); } __try { g(); } __finally { h(); } co_return 1; }
+@=
+void f() {HIT try { g(); } catch (int) {HIT h(); HITreturn; } catch (...) {HIT } __try {HIT g(); } __except (1) {HIT h(); } __try {HIT g(); } __finally {HIT h(); } HITco_return 1; } __SCV_MARK(9)
+@@ C++
+using namespace a; template <class T> T f(T a) { using namespace b; using b::c; namespace d = e; static_assert(a && b); friend int g(); struct B; enum class C { D }; return a; } static_assert(a && b); template <class T> concept E = a && b;
+@=
+using namespace a; template <class T> T f(T a) {HIT using namespace b; using b::c; namespace d = e; static_assert(a && b); friend int g(); struct B; enum class C { D }; return a; } __SCV_MARK(1) static_assert(a && b); template <class T> concept E = a && b;
+@@ C++
+struct A { template <class T> int f() requires (a && b) { return 1; } int g() noexcept(a && b) = default; int h() = delete; ~A() { k(); } A &operator=(const A &) { return *this; } friend int m() { return 1; } static constexpr int n() { return 1; } };
+@=
+struct A { template <class T> int f() requires (a && b) {HIT return 1; } int g() noexcept(a && b) = default; int h() = delete; ~A() {HIT k(); } A &operator=(const A &) {HIT return *this; } friend int m() {HIT return 1; } static constexpr int n() { return (__SCV_XE(4),1); } }; __SCV_MARK(5)
+@@ C++
+#define CX constexpr
+CX int f() { return 1; }
+auto g = [](int a) CX { return a + 1; };
+CX int h(int a) { if (a && b) return 1; const int c = a && b; return c ? 1 : 2; }
+@=
+#define CX constexpr
+CX int f() { return (__SCV_XE(0),1); } __SCV_MARK(12)
+auto g = [](int a) CX { return (__SCV_XE(1),a + 1); };
+CX int h(int a) {KEPT if ( __SCV_W(((a)?((b)?3:~4):~5))) return 1; const int c =  __SCV_W(((a)?((b)?6:~7):~8)); KEPTreturn  __SCV_W(((c)?10:~11)) ? 1 : 2; }

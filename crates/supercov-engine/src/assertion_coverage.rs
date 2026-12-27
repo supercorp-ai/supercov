@@ -4191,7 +4191,7 @@ mod tests {
                             outcome: true,
                         }],
                     }],
-                    hits: vec!["function".into(), "work".into(), "declined".into()],
+                    hits: vec!["function".into(), "work".into(), "declined".into()].into(),
                     events: Vec::new(),
                     logicals: Vec::new(),
                     ..Default::default()

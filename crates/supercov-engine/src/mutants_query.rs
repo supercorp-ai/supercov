@@ -1623,7 +1623,7 @@ mod tests {
                 attribution: crate::coverage_report::ATTRIBUTION_EXACT.into(),
                 phases: Vec::new(),
                 runtime: vec![RuntimeSnapshot {
-                    hits: vec!["point".into()],
+                    hits: vec!["point".into()].into(),
                     ..Default::default()
                 }],
                 browser: Vec::new(),

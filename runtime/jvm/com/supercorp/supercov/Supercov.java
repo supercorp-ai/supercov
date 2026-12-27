@@ -112,11 +112,25 @@ public final class Supercov {
     /// When the test started, and how long it took; below 0 until it ends.
     final long started = System.nanoTime();
     long millis = -1;
-    final List<int[]> probes = new ArrayList<>();
-    final List<long[]> vectors = new ArrayList<>();
+    /// The probes it reached with their bits, and the decisions it evaluated
+    /// with their keys, each as `packed` writes pairs. A suite of tens of
+    /// thousands of tests keeps every record until its JVM ends, in a heap its
+    /// own build sized without them.
+    byte[] probes = NOTHING;
+    byte[] vectors = NOTHING;
 
     Record(String name) {
       this.name = name;
+    }
+
+    /** Adds what a sweep found to what this record holds. */
+    void add(long[][] swept) {
+      probes = packed(merged(unpacked(probes), swept[0], true));
+      vectors = packed(merged(unpacked(vectors), swept[1], false));
+    }
+
+    boolean empty() {
+      return probes.length == 0 && vectors.length == 0;
     }
 
     void end(String how) {
@@ -128,6 +142,113 @@ public final class Supercov {
     String ended() {
       return setup ? SETUP + status : millis < 0 ? status : status + "@" + millis;
     }
+  }
+
+  private static final byte[] NOTHING = new byte[0];
+
+  /// Each distinct content `packed` returned, by itself: the invocations of a
+  /// parameterized test mostly reach the same code, and hold it once.
+  private static final java.util.Map<java.nio.ByteBuffer, byte[]> shared =
+      new java.util.HashMap<>();
+
+  /**
+   * Pairs in order of their first number, as few bytes: how far each first
+   * number is from the one before, then the second, seven bits to a byte with
+   * the high bit set on all but a number's last.
+   */
+  private static byte[] packed(long[] pairs) {
+    if (pairs.length == 0) {
+      return NOTHING;
+    }
+    // A long takes ten bytes at most.
+    byte[] out = new byte[pairs.length * 10];
+    int size = 0;
+    long before = 0;
+    for (int at = 0; at < pairs.length; at++) {
+      long value = pairs[at];
+      if (at % 2 == 0) {
+        value -= before;
+        before = pairs[at];
+      }
+      while ((value & ~0x7FL) != 0) {
+        out[size++] = (byte) (value | 0x80);
+        value >>>= 7;
+      }
+      out[size++] = (byte) value;
+    }
+    byte[] fitted = java.util.Arrays.copyOf(out, size);
+    java.nio.ByteBuffer key = java.nio.ByteBuffer.wrap(fitted);
+    byte[] known = shared.get(key);
+    if (known != null) {
+      return known;
+    }
+    shared.put(key, fitted);
+    return fitted;
+  }
+
+  /** The pairs {@code packed} wrote. */
+  private static long[] unpacked(byte[] bytes) {
+    int count = 0;
+    for (byte each : bytes) {
+      if (each >= 0) {
+        count++;
+      }
+    }
+    long[] pairs = new long[count];
+    int from = 0;
+    long before = 0;
+    for (int at = 0; at < count; at++) {
+      long value = 0;
+      int shift = 0;
+      while (bytes[from] < 0) {
+        value |= (long) (bytes[from++] & 0x7F) << shift;
+        shift += 7;
+      }
+      value |= (long) bytes[from++] << shift;
+      if (at % 2 == 0) {
+        value += before;
+        before = value;
+      }
+      pairs[at] = value;
+    }
+    return pairs;
+  }
+
+  /**
+   * Two sweeps as one, each in order and none of its pairs twice. With {@code
+   * bits}, a first number in both keeps every bit either saw; without, each
+   * second number seen with it is a pair of its own.
+   */
+  private static long[] merged(long[] left, long[] right, boolean bits) {
+    if (left.length == 0) {
+      return right;
+    }
+    if (right.length == 0) {
+      return left;
+    }
+    long[] out = new long[left.length + right.length];
+    int size = 0;
+    int l = 0;
+    int r = 0;
+    while (l < left.length || r < right.length) {
+      int order;
+      if (l == left.length) {
+        order = 1;
+      } else if (r == right.length) {
+        order = -1;
+      } else {
+        order = Long.compare(left[l], right[r]);
+        if (order == 0 && !bits) {
+          order = Long.compare(left[l + 1], right[r + 1]);
+        }
+      }
+      out[size] = order > 0 ? right[r] : left[l];
+      out[size + 1] = (order > 0 ? 0 : left[l + 1]) | (order < 0 ? 0 : right[r + 1]);
+      size += 2;
+      l += order > 0 ? 0 : 2;
+      r += order < 0 ? 0 : 2;
+    }
+    return java.util.Arrays.copyOf(out, size);
   }
 
   /** Prepares the runtime for a run of decisions this wide each. */
@@ -154,6 +275,7 @@ public final class Supercov {
       runWide.add(new long[0]);
     }
     records.clear();
+    shared.clear();
     outsideRecord = null;
     setups.clear();
     setupRecords.clear();
@@ -282,18 +404,11 @@ public final class Supercov {
       enterSetup(name, runner);
       return;
     }
-    Record previous = records.get(current);
-    int probes = previous.probes.size();
-    int vectors = previous.vectors.size();
-    harvest();
-    List<int[]> between = new ArrayList<>(previous.probes.subList(probes, previous.probes.size()));
-    List<long[]> evaluated =
-        new ArrayList<>(previous.vectors.subList(vectors, previous.vectors.size()));
+    long[][] between = sweep();
+    records.get(current).add(between);
     exitSetup("passed");
     enterSetup(name, runner);
-    Record next = records.get(current);
-    next.probes.addAll(between);
-    next.vectors.addAll(evaluated);
+    records.get(current).add(between);
   }
 
   /// What ran while no test and no test class did: a suite's or an
@@ -371,8 +486,8 @@ public final class Supercov {
     // concurrent suite came to publish nothing at all.
     for (Record earlier : records) {
       earlier.unattributed = true;
-      earlier.probes.clear();
-      earlier.vectors.clear();
+      earlier.probes = NOTHING;
+      earlier.vectors = NOTHING;
     }
     current = -1;
     // Condition state is read-modify-write, so concurrent evaluations lose
@@ -397,33 +512,58 @@ public final class Supercov {
     if (!overlapped) {
       into = current >= 0 && current < records.size() ? records.get(current) : outside();
     }
+    long[][] swept = sweep();
+    if (into != null) {
+      into.add(swept);
+    }
+  }
+
+  /**
+   * Takes what the probes hold and leaves them empty: the probes reached with
+   * their bits, and the decisions evaluated with their keys, as pairs in
+   * order. Once tests ran at once it is nobody's, and only the run-wide
+   * totals take it.
+   */
+  private static long[][] sweep() {
+    long[] probes = new long[64];
+    int reached = 0;
     for (int index = 0; index < HITS.length; index++) {
       int value = HITS[index];
       if (value == 0) {
         continue;
       }
       global[index] |= value;
-      if (into != null) {
-        into.probes.add(new int[] {index, value});
+      if (reached == probes.length) {
+        probes = java.util.Arrays.copyOf(probes, reached * 2);
       }
+      probes[reached] = index;
+      probes[reached + 1] = value & 0xFFFFFFFFL;
+      reached += 2;
       HITS[index] = 0;
     }
+    long[] vectors = new long[16];
+    int evaluated = 0;
     for (int id = 0; id < seen.size(); id++) {
       long[] keys = seen.get(id);
-      if (!overlapped) {
-        for (long key : keys) {
-          if (into != null) {
-            into.vectors.add(new long[] {id, key});
-          }
-          runWide.set(id, including(runWide.get(id), key));
-        }
-      }
       if (keys.length > 0) {
         seen.set(id, new long[0]);
+        java.util.Arrays.sort(keys);
+      }
+      for (long key : overlapped ? new long[0] : keys) {
+        if (evaluated == vectors.length) {
+          vectors = java.util.Arrays.copyOf(vectors, evaluated * 2);
+        }
+        vectors[evaluated] = id;
+        vectors[evaluated + 1] = key;
+        evaluated += 2;
+        runWide.set(id, including(runWide.get(id), key));
       }
       recentFirst[id] = 0L;
       recentSecond[id] = 0L;
     }
+    return new long[][] {
+      java.util.Arrays.copyOf(probes, reached), java.util.Arrays.copyOf(vectors, evaluated)
+    };
   }
 
   /** {@code keys} with {@code key} in it, which may be {@code keys} itself. */
@@ -619,6 +759,13 @@ public final class Supercov {
     }
   }
 
+  private static void putPairs(Output out, long[] pairs) throws IOException {
+    putLong(out, pairs.length / 2);
+    for (long value : pairs) {
+      putLong(out, value);
+    }
+  }
+
   /** Writes the evidence transport the engine reads. */
   public static synchronized void write(String path) throws IOException {
     harvest();
@@ -630,7 +777,7 @@ public final class Supercov {
       // A class whose own work reached nothing has nothing to credit.
       List<Record> written = new ArrayList<>();
       for (Record record : records) {
-        if (!record.setup || !record.probes.isEmpty() || !record.vectors.isEmpty()) {
+        if (!record.setup || !record.empty()) {
           written.add(record);
         }
       }
@@ -657,38 +804,8 @@ public final class Supercov {
           putLong(out, bytes.length);
           out.write(bytes);
         }
-        // A record harvested more than once (a class's setup, around each
-        // of its tests) holds a probe once per harvest: one entry each, with
-        // every bit any harvest saw.
-        // In probe order, as packed longs: a probe's index above its bits,
-        // so sorting orders by index and puts a probe's harvests together.
-        long[] packed = new long[record.probes.size()];
-        for (int at = 0; at < packed.length; at++) {
-          int[] hit = record.probes.get(at);
-          packed[at] = ((long) hit[0] << 32) | (hit[1] & 0xFFFFFFFFL);
-        }
-        java.util.Arrays.sort(packed);
-        int distinct = 0;
-        for (int at = 0; at < packed.length; at++) {
-          if (at == 0 || (packed[at] >>> 32) != (packed[at - 1] >>> 32)) {
-            distinct++;
-          }
-        }
-        putLong(out, distinct);
-        for (int at = 0; at < packed.length; ) {
-          long index = packed[at] >>> 32;
-          int bits = 0;
-          for (; at < packed.length && (packed[at] >>> 32) == index; at++) {
-            bits |= (int) packed[at];
-          }
-          putLong(out, index);
-          putLong(out, bits);
-        }
-        putLong(out, record.vectors.size());
-        for (long[] hit : record.vectors) {
-          putLong(out, hit[0]);
-          putLong(out, hit[1]);
-        }
+        putPairs(out, unpacked(record.probes));
+        putPairs(out, unpacked(record.vectors));
       }
       putLong(out, widths.length);
       for (int id = 0; id < widths.length; id++) {
@@ -779,6 +896,20 @@ public final class Supercov {
     return on(file, index) ? !value : value;
   }
 
+  /**
+   * The value of an {@code instanceof} that binds a name, changed while its mutant is on so that the
+   * match turns round. An instance becomes null, which no type matches. Any other value fails the
+   * cast that binds the name, as it does in the negated bytecode. Null stays unmatched, as without
+   * the mutant: the bytecode goes on with a name that is null, which no pattern can bind.
+   */
+  public static <T> T n(int file, int index, T value, Class<?> type) {
+    if (!on(file, index)) {
+      return value;
+    }
+    // What the cast returns is used: Error Prone refuses one that is not.
+    return type.cast(value) == null ? value : null;
+  }
+
   /** Evaluates a choice made as a statement. */
   public static void v(boolean value) {}
 
@@ -797,6 +928,39 @@ public final class Supercov {
   public static void v(double value) {}
 
   public static void v(Object value) {}
+
+  /** Evaluates a choice that is a lambda's body, which may have to be a value or a statement. */
+  public static boolean body(boolean value) {
+    return value;
+  }
+
+  public static char body(char value) {
+    return value;
+  }
+
+  public static byte body(byte value) {
+    return value;
+  }
+
+  public static short body(short value) {
+    return value;
+  }
+
+  public static int body(int value) {
+    return value;
+  }
+
+  public static long body(long value) {
+    return value;
+  }
+
+  public static float body(float value) {
+    return value;
+  }
+
+  public static double body(double value) {
+    return value;
+  }
 
   public static boolean lt(int file, int index, int a, int b) {
     return on(file, index) ? a <= b : a < b;
@@ -1068,6 +1232,39 @@ public final class Supercov {
 
   public static char rZ(int file, int index, char value) {
     return on(file, index) ? (char) 0 : value;
+  }
+
+  // Each by its own name, for Kotlin, where the source writes the type
+  // returned: a literal (5 of a Long) and a call typed by where it goes
+  // (Json.decodeFromString(text)) take theirs from the parameter, which
+  // overloads leave open.
+
+  public static byte rZB(int file, int index, byte value) {
+    return rZ(file, index, value);
+  }
+
+  public static short rZS(int file, int index, short value) {
+    return rZ(file, index, value);
+  }
+
+  public static char rZC(int file, int index, char value) {
+    return rZ(file, index, value);
+  }
+
+  public static int rZI(int file, int index, int value) {
+    return rZ(file, index, value);
+  }
+
+  public static long rZJ(int file, int index, long value) {
+    return rZ(file, index, value);
+  }
+
+  public static float rZF(int file, int index, float value) {
+    return rZ(file, index, value);
+  }
+
+  public static double rZD(int file, int index, double value) {
+    return rZ(file, index, value);
   }
 
   public static boolean rT(int file, int index, boolean value) {
@@ -1696,6 +1893,44 @@ public final class Supercov {
     return value;
   }
 
+  // By name, as rZI and the rest.
+
+  public static boolean wrZ(int slot, boolean value) {
+    return wr(slot, value);
+  }
+
+  public static byte wrB(int slot, byte value) {
+    return wr(slot, value);
+  }
+
+  public static short wrS(int slot, short value) {
+    return wr(slot, value);
+  }
+
+  public static char wrC(int slot, char value) {
+    return wr(slot, value);
+  }
+
+  public static int wrI(int slot, int value) {
+    return wr(slot, value);
+  }
+
+  public static long wrJ(int slot, long value) {
+    return wr(slot, value);
+  }
+
+  public static float wrF(int slot, float value) {
+    return wr(slot, value);
+  }
+
+  public static double wrD(int slot, double value) {
+    return wr(slot, value);
+  }
+
+  public static <T> T wrL(int slot, T value) {
+    return wr(slot, value);
+  }
+
   /**
    * A Kotlin expression body was evaluated: `ran` (`jvm_strong::reach_probe`
    * places the call; its mutants have no statement point to say so).
@@ -1873,25 +2108,18 @@ public final class Supercov {
 
   /** Sweeps the array into one window and appends it, if it reached anything. */
   private static synchronized void window(File file, long[] start) {
-    Record record = new Record("window");
-    records.add(record);
-    current = records.size() - 1;
-    harvest();
-    records.remove(records.size() - 1);
-    current = -1;
+    long[][] swept = sweep();
     long end = System.currentTimeMillis();
-    if (!record.probes.isEmpty() || !record.vectors.isEmpty()) {
-      StringBuilder line = new StringBuilder(64 + record.probes.size() * 12);
+    if (swept[0].length > 0 || swept[1].length > 0) {
+      StringBuilder line = new StringBuilder(64 + swept[0].length * 6);
       line.append("{\"start\":").append(start[0]).append(",\"end\":").append(end);
       line.append(",\"probes\":[");
-      for (int index = 0; index < record.probes.size(); index++) {
-        int[] hit = record.probes.get(index);
-        line.append(index > 0 ? "," : "").append(hit[0]).append(',').append(hit[1]);
+      for (int index = 0; index < swept[0].length; index++) {
+        line.append(index > 0 ? "," : "").append(swept[0][index]);
       }
       line.append("],\"vectors\":[");
-      for (int index = 0; index < record.vectors.size(); index++) {
-        long[] hit = record.vectors.get(index);
-        line.append(index > 0 ? "," : "").append(hit[0]).append(',').append(hit[1]);
+      for (int index = 0; index < swept[1].length; index++) {
+        line.append(index > 0 ? "," : "").append(swept[1][index]);
       }
       line.append("]}\n");
       try (FileOutputStream out = new FileOutputStream(file, true)) {
