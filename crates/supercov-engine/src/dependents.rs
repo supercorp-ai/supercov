@@ -149,7 +149,8 @@ impl Dependents {
         let shared = shared.filter(|(_, package)| found.contains(package));
         uses.extend(packages.named(shared.collect(), command));
         let reached = reached(uses, &users);
-        found.retain(|package| reached.contains(package));
+        // The copy has those that are developed in the project as it is.
+        found.retain(|package| reached.contains(package) && !packages.is_ours(package));
         let in_copy = |package: &PathBuf| used.contains(package) || found.contains(package);
         let around = levels.iter().skip(1).filter_map(|level| {
             let modules = level.directory.join(MODULES);
@@ -182,8 +183,10 @@ impl Dependents {
         let path = workspace.join(IN_COPY);
         // fault-site: dependents.leave-in.create-dir-all
         fs::create_dir_all(path.parent().expect("it is in Supercov's own directory"))?;
+        // A path that is no text cannot be written: then it finds none.
+        let text = serde_json::to_vec(self).unwrap_or_default();
         // fault-site: dependents.leave-in.write
-        fs::write(&path, serde_json::to_vec(self)?)
+        fs::write(&path, text)
     }
 
     /// Whether the package at `path` is one of them.
@@ -282,7 +285,9 @@ impl Packages {
                 continue;
             }
             let ends = ["", ".js", ".ts", "/index.js", "/index.ts"];
-            let mut files = ends.iter().map(|end| format!("{entry}{end}"));
+            let files = ends.iter().map(|end| format!("{entry}{end}"));
+            // `"main": "."` is the package itself, not the file system's root.
+            let mut files = files.map(|file| file.trim_start_matches('/').to_owned());
             let Some(file) = files.find(|file| root.join(file).is_file()) else {
                 continue;
             };
@@ -415,9 +420,10 @@ impl Packages {
             users.extend(self.stored(&store));
         }
         if named {
-            for level in levels {
-                users.extend(self.side_by_side(level.directory, &level.names, levels));
-            }
+            let in_each = levels.iter();
+            users.extend(
+                in_each.flat_map(|level| self.side_by_side(level.directory, &level.names, levels)),
+            );
             // Each package of the project's own has some to itself, too.
             let own = self.own_links(&root.join(MODULES), &self.project.join(MODULES));
             for (_, local) in own {
@@ -449,7 +455,7 @@ impl Packages {
     fn stored(&self, store: &Path) -> Users {
         // fault-site: dependents.store
         let entries = fs::read_dir(self.tree.join(store)).into_iter().flatten();
-        let entries = entries.filter_map(|entry| Some(store.join(entry.ok()?.file_name())));
+        let entries = entries.flatten().map(|entry| store.join(entry.file_name()));
         let entries = entries.collect::<Vec<_>>();
         let uses = parallel_map(&entries, |entry| {
             self.names(entry).all.into_values().collect()
@@ -560,9 +566,7 @@ impl Packages {
             }
             let uses = self.uses(&package, &names, levels);
             next.extend(uses.iter().cloned());
-            if !self.is_ours(&package) {
-                users.insert(package, uses);
-            }
+            users.insert(package, uses);
         }
     }
 
@@ -616,30 +620,32 @@ struct Listed {
 
 fn listed(modules: &Path) -> Listed {
     let mut found = Listed::default();
-    let mut directories = vec![PathBuf::new()];
-    while let Some(directory) = directories.pop() {
+    found.add(modules, Path::new(""));
+    found
+}
+
+impl Listed {
+    /// Adds what is in `directory` of `modules`: that itself, or a scope.
+    fn add(&mut self, modules: &Path, directory: &Path) {
         // fault-site: dependents.listed
-        let entries = fs::read_dir(modules.join(&directory)).into_iter().flatten();
+        let entries = fs::read_dir(modules.join(directory)).into_iter().flatten();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let path = directory.join(&name);
             if begins(&name, b'.') {
                 continue;
             }
-            let Ok(kind) = fs::file_type(&entry) else {
-                continue;
-            };
-            if kind.is_symlink() {
-                let to = fs::read_link(entry.path()).ok();
-                found.links.extend(to.map(|to| (path, to)));
-            } else if kind.is_dir() && begins(&name, b'@') {
-                directories.push(path);
-            } else if kind.is_dir() {
-                found.packages.push(path);
+            match fs::file_type(&entry) {
+                Ok(kind) if kind.is_symlink() => {
+                    let to = fs::read_link(entry.path()).ok();
+                    self.links.extend(to.map(|to| (path, to)));
+                }
+                Ok(kind) if kind.is_dir() && begins(&name, b'@') => self.add(modules, &path),
+                Ok(kind) if kind.is_dir() => self.packages.push(path),
+                _ => {}
             }
         }
     }
-    found
 }
 
 fn begins(name: &OsStr, with: u8) -> bool {
@@ -695,23 +701,25 @@ fn is_published(manifest: &Value) -> bool {
 /// runs.
 fn code_in(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let mut directories = vec![PathBuf::new()];
-    while let Some(directory) = directories.pop() {
-        // fault-site: dependents.code-in
-        let entries = fs::read_dir(root.join(&directory)).into_iter().flatten();
-        for entry in entries.flatten() {
-            let path = directory.join(entry.file_name());
-            if is_left_out(&path) {
-                continue;
-            }
-            match fs::file_type(&entry) {
-                Ok(kind) if kind.is_dir() => directories.push(path),
-                Ok(kind) if kind.is_file() && has_code(&path) => found.push(entry.path()),
-                _ => {}
-            }
+    add_code(root, Path::new(""), &mut found);
+    found
+}
+
+/// Adds those in `directory` of `root`.
+fn add_code(root: &Path, directory: &Path, found: &mut Vec<PathBuf>) {
+    // fault-site: dependents.code-in
+    let entries = fs::read_dir(root.join(directory)).into_iter().flatten();
+    for entry in entries.flatten() {
+        let path = directory.join(entry.file_name());
+        if is_left_out(&path) {
+            continue;
+        }
+        match fs::file_type(&entry) {
+            Ok(kind) if kind.is_dir() => add_code(root, &path, found),
+            Ok(kind) if kind.is_file() && has_code(&path) => found.push(entry.path()),
+            _ => {}
         }
     }
-    found
 }
 
 /// Whether the file at `path` is code, or one that tells a tool what to do.
@@ -947,6 +955,7 @@ mod tests {
         assert!(own.hold(Path::new("packages/helper")));
         assert!(!own.hold(Path::new("packages/own")));
         assert!(own.have(Path::new("packages/own")));
+        assert!(own.have(Path::new("packages/helper")));
         assert!(!own.have(Path::new("packages/other")));
         assert!(own.any_in(Path::new("packages")));
         assert!(own.any_in(Path::new("node_modules/.pnpm")));
@@ -971,7 +980,7 @@ mod tests {
                 ("node_modules/third/package.json", peer),
                 (
                     "node_modules/@s/fourth/package.json",
-                    r#"{"dependencies": {"third": "1"}}"#,
+                    r#"{"dependencies": {"third": "1", "own": "1"}}"#,
                 ),
                 // One in it needs what is beside it, or in between.
                 (
@@ -1007,6 +1016,7 @@ mod tests {
             &[
                 ("node_modules/own", "../packages/own"),
                 ("node_modules/helper", "../packages/helper"),
+                ("node_modules/a-link", "a-file"),
             ],
         );
         let hoisted = [
@@ -1024,6 +1034,38 @@ mod tests {
         ];
         assert_eq!(own.packages, paths(&found));
         assert_eq!(own.around, paths(&["node_modules"]));
+    }
+
+    /// What a package uses that is developed in the project itself, the
+    /// project uses.
+    #[test]
+    fn a_package_in_the_project_is_the_projects_own() {
+        let uses = |name: &str| format!(r#"{{"dependencies": {{"{name}": "*"}}}}"#);
+        let (part, helper, own) = (uses("part"), uses("helper"), uses("own"));
+        let tree = tree(
+            &[
+                ("packages/own/package.json", &part),
+                ("packages/own/part/package.json", &helper),
+                ("packages/helper/package.json", &own),
+            ],
+            &[
+                ("packages/own/node_modules/part", "../part"),
+                ("node_modules/own", "../packages/own"),
+                ("node_modules/helper", "../packages/helper"),
+            ],
+        );
+        let found = of(&tree, "packages/own", &VITEST);
+        assert_eq!(found.packages, paths(&["packages/helper"]));
+        // What cannot be listed has nothing in it, and what cannot be read
+        // names nothing: that is the manifest of `part`.
+        for fault in [
+            "fs.read_dir#dependents.listed",
+            "fs.read#dependents.manifest@4",
+        ] {
+            let _ = std::fs::remove_file(tree.join("packages/own").join(KEPT));
+            let found = || of(&tree, "packages/own", &VITEST).packages;
+            assert_eq!(crate::fault::during(fault, found), paths(&[]), "{fault}");
+        }
     }
 
     /// What was found of the npm packages is kept until something is installed
@@ -1051,6 +1093,11 @@ mod tests {
             &[("node_modules/.modules.yaml", "layoutVersion: 5\n")],
         );
         assert_eq!(find(), first);
+        // A store that cannot be listed has nothing, but what is linked from
+        // the project's own packages.
+        std::fs::remove_file(&kept).unwrap();
+        let unlisted = crate::fault::during("fs.read_dir#dependents.store", find);
+        assert_eq!(unlisted.packages, paths(&[]));
         // Kept or not, it is found.
         std::fs::remove_file(&kept).unwrap();
         for fault in [
@@ -1131,14 +1178,15 @@ mod tests {
                     .into(),
             ),
             ("node_modules/third/package.json".into(), format!("{{{uses}}}")),
-            // What is installed, what is built and what holds no code is not
-            // looked at.
+            // What is installed, what is built, what holds no code and what a
+            // link leads to is not looked at.
             ("packages/own/node_modules/x/x.js".into(), "'lint-own'".into()),
             ("packages/own/dist/x.js".into(), "'lint-own'".into()),
             ("packages/own/notes.txt".into(), "lint-own".into()),
         ];
         let own = || "../../own".to_owned();
         let mut links = vec![
+            ("packages/own/linked.js".to_owned(), "dist/x.js".to_owned()),
             ("packages/published/node_modules/own".to_owned(), own()),
             ("packages/private/node_modules/own".to_owned(), own()),
         ];
@@ -1243,6 +1291,29 @@ mod tests {
                 "npx vitest",
                 Some(""),
             ),
+            // Its own directory is a way to name its index, and what names no
+            // file at all has no source.
+            (
+                r#"{"main": "."}"#,
+                vec!["index.js", "dist/index.js"],
+                "npx vitest",
+                Some(""),
+            ),
+            (
+                r#"{"main": "./"}"#,
+                vec![
+                    "index.js:module.exports = require('./dist/own.cjs');",
+                    "dist/own.cjs",
+                ],
+                "npx vitest",
+                Some("dist"),
+            ),
+            (
+                r#"{"main": null}"#,
+                vec!["index.js", "dist/index.js"],
+                "npx vitest",
+                Some(""),
+            ),
             // `out` is in the copy as it is.
             (
                 r#"{"main": "out/index.js"}"#,
@@ -1304,6 +1375,12 @@ mod tests {
             (
                 r#"{"exports": {"./*": {"types": "./gone/*.ts", "default": "./dist/*.js"}}}"#,
                 vec!["dist/a.js"],
+                "npx vitest",
+                None,
+            ),
+            (
+                r#"{"exports": {".": "./dist/a.js", "./*": "./*.json"}}"#,
+                vec!["dist/a.js", "a.json"],
                 "npx vitest",
                 None,
             ),
@@ -1375,7 +1452,15 @@ mod tests {
         found.leave_in(&copy).unwrap();
         assert_eq!(Dependents::in_copy(&copy), found);
         let read = || Dependents::in_copy(&copy);
-        let read = crate::fault::during("fs.read#dependents.in-copy", read);
-        assert_eq!(read, Dependents::default());
+        let unread = crate::fault::during("fs.read#dependents.in-copy", read);
+        assert_eq!(unread, Dependents::default());
+        // A path that is no text cannot be left there.
+        use std::os::unix::ffi::OsStrExt;
+        let unwritten = Dependents {
+            packages: [PathBuf::from(OsStr::from_bytes(b"packages/\xff"))].into(),
+            ..Dependents::default()
+        };
+        unwritten.leave_in(&copy).unwrap();
+        assert_eq!(read(), Dependents::default());
     }
 }

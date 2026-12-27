@@ -350,8 +350,8 @@ struct LaidOut {
 impl LaidOut {
     fn new(root: &Path, workspace: PathBuf, beside: &Beside) -> Self {
         let mut operations = TimedOperations { newest: UNIX_EPOCH };
-        // fault-site: workspace.laid-out
-        let _ = fs::create_dir_all(workspace.parent().expect("workspace parent"));
+        // Where that cannot be made the copy cannot, and says so.
+        let _ = std::fs::create_dir_all(workspace.parent().expect("workspace parent"));
         let whole = link_repository_around(root, &workspace, beside, &mut operations);
         Self {
             root: root.to_owned(),
