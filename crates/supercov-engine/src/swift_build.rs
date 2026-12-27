@@ -242,9 +242,9 @@ fn place_of(copy: &Path, directory: &str) -> PathBuf {
     copy.join(STATE).join(name)
 }
 
-/// The packages that the builds of a copy left something of, each with the
-/// directory it is kept in.
-pub(crate) fn packages_of(copy: &Path) -> Vec<(PathBuf, Package)> {
+/// The directories that the builds of a copy keep what they know in, one for
+/// each package.
+fn places_in(copy: &Path) -> Vec<PathBuf> {
     // fault-site: swift-build.packages-of
     let entries = fs::read_dir(copy.join(STATE)).into_iter().flatten();
     let mut places = entries
@@ -252,6 +252,12 @@ pub(crate) fn packages_of(copy: &Path) -> Vec<(PathBuf, Package)> {
         .collect::<Vec<_>>();
     places.sort();
     places
+}
+
+/// The packages that the builds of a copy left something of, each with the
+/// directory it is kept in.
+pub(crate) fn packages_of(copy: &Path) -> Vec<(PathBuf, Package)> {
+    places_in(copy)
         .into_iter()
         .filter_map(|place| {
             let state = fs::read(place.join("state.json")).ok()?;
@@ -259,6 +265,9 @@ pub(crate) fn packages_of(copy: &Path) -> Vec<(PathBuf, Package)> {
         })
         .collect()
 }
+
+/// Names the files that a build which failed put back.
+const UNDONE: &str = "undone.json";
 
 /// What the builds of a copy left in it: that is of no use to the project.
 pub(crate) struct Outputs {
@@ -284,6 +293,11 @@ impl Outputs {
             outputs.written.insert(directory.join("Package.resolved"));
             outputs.directories.push(directory.join(OURS));
             outputs.directories.push(PathBuf::from(package.output));
+        }
+        for place in places_in(copy) {
+            let undone = fs::read(place.join(UNDONE)).unwrap_or_default();
+            let undone = serde_json::from_slice::<Vec<PathBuf>>(&undone);
+            outputs.written.extend(undone.unwrap_or_default());
         }
         outputs
     }
@@ -968,7 +982,12 @@ package.targets += [
                 let _ = fs::copy(self.authored(path), file);
             }
         }
+        let _ = fs::remove_dir_all(self.directory.join(OURS));
         let _ = fs::remove_dir_all(&self.place);
+        // They are newer than when the command began, and not by its doing.
+        let undone = self.package.written.keys().collect::<Vec<_>>();
+        let undone = serde_json::to_vec(&undone).expect("plain data serializes");
+        let _ = write(&self.place.join(UNDONE), &undone);
     }
 
     /// Readies the package and builds it: whether it was built already, and
@@ -1119,7 +1138,7 @@ pub fn stand_in(arguments: &[OsString]) -> i32 {
                 return 1;
             }
             Err(why) => {
-                eprintln!("[supercov] this package is built as it is, and not measured: {why}");
+                eprintln!("[supercov] this is built as it is, and not measured: {why}");
             }
         }
     }

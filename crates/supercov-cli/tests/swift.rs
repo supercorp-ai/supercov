@@ -655,12 +655,14 @@ fn a_package_that_cannot_be_readied_is_built_as_it_is() {
         contains_all(
             &said,
             &[
-                "[supercov] this package is built as it is, and not measured: ",
+                "[supercov] this is built as it is, and not measured: ",
                 "Build ",
                 "no run was published",
             ],
         );
         assert!(!said.contains("panicked at"), "{fault}: {said}");
+        // What was rewritten and put back is not the command's.
+        assert!(!said.contains("back to the project"), "{fault}: {said}");
     }
     project.supercov(&CHECKS).succeeds();
 }
