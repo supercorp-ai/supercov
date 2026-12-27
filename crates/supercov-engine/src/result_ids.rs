@@ -70,9 +70,14 @@ pub(crate) fn repeated<'a>(
 /// Writes records with a reference for each id of the table.
 pub(crate) struct Packer<'a> {
     places: FastMap<&'a str, i64>,
-    /// The list the results' hits are places in, and the place in the table
-    /// of each of its names.
-    listed: Option<(&'a Arc<[String]>, Vec<Option<i64>>)>,
+    listed: Option<Listed<'a>>,
+}
+
+/// The list the results' hits are places in.
+struct Listed<'a> {
+    names: &'a Arc<[String]>,
+    /// Each name's place in the table.
+    places: Vec<Option<i64>>,
 }
 
 impl<'a> Packer<'a> {
@@ -85,7 +90,10 @@ impl<'a> Packer<'a> {
             .find_map(|snapshot| snapshot.hits.names())
             .map(|names| {
                 let of = |name: &String| places.get(name.as_str()).copied();
-                (names, names.iter().map(of).collect())
+                Listed {
+                    names,
+                    places: names.iter().map(of).collect(),
+                }
             });
         Self { places, listed }
     }
@@ -187,7 +195,7 @@ struct PackedHits<'a> {
 impl Serialize for PackedHits<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let listed = self.packer.listed.as_ref();
-        let placed = listed.and_then(|(names, of)| {
+        let placed = listed.and_then(|Listed { names, places: of }| {
             let places = self.hits.places_in(names)?.iter();
             // Of the table, all of them, or it names them as it does others.
             let places = places.map(|place| of[*place as usize].map(|place| place as u128));
