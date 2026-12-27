@@ -1063,9 +1063,9 @@ and one of them fails with it again by itself. Any other answer could come from
 something an earlier mutant left behind, so that mutant is tried again in a
 start of its own. Code that a UI test reaches is judged by your whole command.
 
-`SUPERCOV_STRONG_WORKERS` sets how many mutants run at once; an app or a
-simulator takes them one by one. The default is half the processors, since most
-test processes keep more than one busy.
+`SUPERCOV_STRONG_WORKERS` sets how many mutants run at once; an app that is
+started for its tests takes them one by one. The default is half the processors,
+since most test processes keep more than one busy.
 
 Limits:
 

@@ -82,7 +82,7 @@ impl Host {
 
     /// Whether two of them would be in each other's way.
     fn is_alone(&self) -> bool {
-        self.app.is_some() || self.device.is_some()
+        self.app.is_some()
     }
 }
 
