@@ -429,13 +429,13 @@ fn the_platform_listener_attributes_coverage_without_touching_test_source() {
     let root = temporary("junit");
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../runtime/jvm/com/supercorp/supercov/Supercov.java");
-    let listener = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../runtime/jvm/com/supercorp/supercov/SupercovListener.java");
-    write(
-        &root,
-        "com/supercorp/supercov/SupercovListener.java",
-        &std::fs::read_to_string(listener).expect("listener source"),
-    );
+    for name in ["SupercovListener.java", "SupercovNames.java"] {
+        write(
+            &root,
+            &format!("com/supercorp/supercov/{name}"),
+            &std::fs::read_to_string(runtime.with_file_name(name)).expect("listener source"),
+        );
+    }
 
     let mut next = 0;
     let mut decisions = 0;
@@ -501,6 +501,7 @@ public final class SupercovConfig {{
             ".",
             "com/supercorp/supercov/Supercov.java",
             "com/supercorp/supercov/SupercovListener.java",
+            "com/supercorp/supercov/SupercovNames.java",
             "com/supercorp/supercov/SupercovConfig.java",
             "Calculator.java",
             "CalculatorTest.java",

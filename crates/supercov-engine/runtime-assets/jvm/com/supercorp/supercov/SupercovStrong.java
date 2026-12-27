@@ -452,16 +452,16 @@ public final class SupercovStrong implements PostDiscoveryFilter, TestExecutionL
     }
   }
 
-  // --- Names, as SupercovListener writes them ---------------------------------
+  // --- Names, as SupercovListener writes them --------------------------------
 
   private static String name(TestPlan plan, TestIdentifier identifier) {
-    return SupercovListener.name(plan, identifier);
+    return SupercovNames.name(plan, identifier);
   }
 
   /** A discovered descriptor's name, as `name` gives its identifier's. */
   static String name(TestDescriptor descriptor) {
     StringBuilder qualified =
-        new StringBuilder(SupercovListener.invocation(null, TestIdentifier.from(descriptor)));
+        new StringBuilder(SupercovNames.invocation(null, TestIdentifier.from(descriptor)));
     TestDescriptor current = descriptor;
     while (true) {
       TestDescriptor parent = current.getParent().orElse(null);
@@ -469,7 +469,7 @@ public final class SupercovStrong implements PostDiscoveryFilter, TestExecutionL
         break;
       }
       qualified.insert(
-          0, SupercovListener.containerName(null, TestIdentifier.from(parent)) + "#");
+          0, SupercovNames.containerName(null, TestIdentifier.from(parent)) + "#");
       current = parent;
     }
     return Supercov.printable(qualified.toString());
