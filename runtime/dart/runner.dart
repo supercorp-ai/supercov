@@ -276,8 +276,13 @@ void work(List<TestFile> files, Json job, bool engine, void Function(Object) tel
 
 late final Socket _socket;
 
-/// Sends the pass a line.
-void answer(Json result) => _socket.writeln(jsonEncode(result));
+/// What JSON escapes, and half of a character that UTF-16 writes as two.
+final _escape = RegExp(r'\\(?:u[dD][89a-fA-F][0-9a-fA-F]{2}|.)');
+
+/// Sends the pass a line. A test may fail with half of a character in what it
+/// says, which other readers of JSON refuse.
+void answer(Json result) => _socket.writeln(jsonEncode(result)
+    .replaceAllMapped(_escape, (found) => found[0]!.length > 2 ? r'\ufffd' : found[0]!));
 
 /// Connects to the pass, and gives [start] each job. [single] says that this
 /// process runs one job and ends.
