@@ -20,6 +20,8 @@ const reports = {
   python: { covered: /^TOTAL\s.*\s[1-9][\d.]*%/m },
   go: { file: 'cover.out', covered: /^\S+:\S+ \d+ [1-9]\d*$/m },
   ruby: { file: 'coverage/.last_run.json', covered: /"line":\s*[1-9]/ },
+  // gcovr's table, and that of llvm-cov.
+  cpp: { covered: /^TOTAL\s.*\s[1-9][\d.]*%/m },
   // PHPUnit's summary.
   php: { covered: /^\s*Lines:\s+[1-9]/m },
   // Istanbul's, V8's and Node's own table.
@@ -38,6 +40,9 @@ const edits = {
   go: (round) => `\nfunc supercovEdited() int { return ${round} }\n`,
   ruby: (round) => `\nmodule SupercovEdited\n  def self.value\n    ${round}\n  end\nend\n`,
   php: (round) => `\nfunction supercov_edited(): int\n{\n    return ${round};\n}\n`,
+  // Inline: a header is part of many files.
+  cpp: (round) => `\ninline int supercov_edited() {\n  return ${round};\n}\n`,
+  c: (round) => `\nint supercov_edited(void);\nint supercov_edited(void) {\n  return ${round};\n}\n`,
   js: (round) => `\nfunction supercovEdited() {\n  return ${round};\n}\n`,
   jvm: (round) => `\n  static int supercovEdited() {\n    return ${round};\n  }\n`,
   // Exported: a compiler told to refuse unused functions does.
@@ -51,7 +56,7 @@ const edits = {
 const firstEdit = (Math.floor(Date.now() / 1000) % 1_000_000) * 1000;
 
 const editedText = (language, file, text, round) => {
-  const kind = { '.kt': 'kotlin', '.ts': 'typescript' }[extname(file)] ?? language;
+  const kind = { '.c': 'c', '.kt': 'kotlin', '.ts': 'typescript' }[extname(file)] ?? language;
   const at = kind === 'jvm' ? text.lastIndexOf('}') : text.length;
   return text.slice(0, at) + edits[kind](firstEdit + round) + text.slice(at);
 };
@@ -63,6 +68,55 @@ const simplecov = '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0
 // plain run has none.
 const pcov = (source) => `php -d extension=pcov.so -d pcov.enabled=1 -d pcov.directory=${source} vendor/bin/phpunit --colors=never --coverage-text`;
 const xdebug = 'XDEBUG_MODE=coverage php -d zend_extension=xdebug.so vendor/bin/phpunit --colors=never --coverage-text';
+
+// A project of CMake, built again and tested by one command, as whoever
+// edits it does. Its own tool is a build with the compiler's coverage on, in
+// a build directory of its own: gcov through gcovr with GCC, llvm-cov with
+// Clang, neither with MC/DC, which GCC has from version 14 on.
+const cmake = ({ options = '', before = '', source, programs, ...rest }) => {
+  const both = (compiler, flags) => `${before}cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ${compiler} -DCMAKE_C_FLAGS="${flags}" -DCMAKE_CXX_FLAGS="${flags}" ${options}`;
+  const test = 'sh -c "cmake --build build -j4 && ctest --test-dir build -j4"';
+  const gcc = '-DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13';
+  const clang = '-DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18';
+  const filters = source.map((path) => `--filter '${path}'`).join(' ');
+  return {
+    gcc: {
+      ...rest, test,
+      setup: both(gcc, ''),
+      nativeSetup: `python3 -m venv .venv && .venv/bin/pip install -q gcovr==8.3 && rm -r build && ${both(gcc, '--coverage')}`,
+      native: `find build -name '*.gcda' -delete && ${test} && .venv/bin/gcovr -r . --gcov-executable gcov-13 -j 4 ${filters} build`,
+    },
+    clang: {
+      ...rest, test,
+      setup: both(clang, ''),
+      nativeSetup: `rm -r build && ${both(clang, '-fprofile-instr-generate -fcoverage-mapping')}`,
+      native: `rm -rf profiles && LLVM_PROFILE_FILE="$PWD/profiles/%p-%m.profraw" ${test} && llvm-profdata-18 merge -sparse -o all.profdata profiles/*.profraw && llvm-cov-18 report -instr-profile=all.profdata $(find build -type f -executable -name '${programs}' -printf '-object %p ')`,
+    },
+  };
+};
+
+const fmt = cmake({
+  edit: 'src/os.cc', source: ['include/', 'src/'], programs: '*-test',
+  options: '-DFMT_DOC=OFF', repo: 'https://github.com/fmtlib/fmt', ref: '11.0.2',
+});
+const yaml = cmake({
+  edit: 'src/tag.cpp', source: ['include/', 'src/'], programs: 'yaml-cpp-tests',
+  options: '-DYAML_CPP_BUILD_TOOLS=OFF -DYAML_CPP_BUILD_TESTS=ON', repo: 'https://github.com/jbeder/yaml-cpp', ref: '0.8.0',
+});
+const leveldb = cmake({
+  edit: 'util/status.cc', source: ['db/', 'table/', 'util/', 'port/', 'helpers/', 'include/'], programs: '*_test*',
+  before: 'git submodule update -q --init --depth 1 third_party/googletest && ',
+  options: '-DLEVELDB_BUILD_BENCHMARKS=OFF', repo: 'https://github.com/google/leveldb', ref: '1.23',
+});
+const cjson = cmake({
+  edit: 'cJSON.c', source: ['cJSON'], programs: '*_test*',
+  options: '-DENABLE_CJSON_UTILS=ON', repo: 'https://github.com/DaveGamble/cJSON', ref: 'v1.7.18',
+});
+// All in headers, so an edit compiles every test again.
+const cli11 = cmake({
+  edit: 'include/CLI/Version.hpp', source: ['include/'], programs: '*Test',
+  options: '-DCLI11_BUILD_EXAMPLES=OFF -DCLI11_BUILD_DOCS=OFF', repo: 'https://github.com/CLIUtils/CLI11', ref: 'v2.4.2',
+});
 
 const psr7 = {
   edit: 'src/Rfc7230.php',
@@ -174,6 +228,16 @@ const projects = {
     setup: 'COMPOSER_ROOT_VERSION=1.x-dev composer update --no-interaction --no-progress --quiet',
     test: 'vendor/bin/phpunit',
   },
+  'cpp-fmt': fmt.gcc,
+  'cpp-fmt-clang': fmt.clang,
+  'cpp-yaml': yaml.gcc,
+  'cpp-yaml-clang': yaml.clang,
+  'cpp-leveldb': leveldb.gcc,
+  'cpp-leveldb-clang': leveldb.clang,
+  'cpp-cjson': cjson.gcc,
+  'cpp-cjson-clang': cjson.clang,
+  'cpp-cli11': cli11.gcc,
+  'cpp-cli11-clang': cli11.clang,
   // One project per runner: Vitest, Jest, node:test and Mocha.
   'js-ufo': {
     edit: 'src/utils.ts',
