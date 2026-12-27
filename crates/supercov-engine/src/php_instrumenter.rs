@@ -375,7 +375,7 @@ pub(crate) fn range(node: &impl HasSpan) -> (usize, usize) {
 
 /// Whether a statement does something as the code runs, so a test can reach
 /// it or not.
-fn executable(statement: &Statement) -> bool {
+pub(crate) fn executable(statement: &Statement) -> bool {
     !matches!(
         statement,
         Statement::OpeningTag(_)

@@ -705,13 +705,12 @@ fn assess(root: &Path, run: &StoredRun, options: &Options) -> Result<Value, Stri
     let written = &inputs.inputs.language;
     let language = coverage::Language::from_manifest(written).ok_or_else(|| {
         let written = match written.as_str() {
-            "php" => "PHP",
             "dart" => "Dart",
             "cpp" => "C and C++",
             _ => "C#",
         };
         format!(
-            "assertions are not assessed for {written} yet, only for JavaScript, TypeScript, Python, Ruby, Go, Rust, Java and Kotlin"
+            "assertions are not assessed for {written} yet, only for JavaScript, TypeScript, Python, Ruby, Go, Rust, Java, Kotlin and PHP"
         )
     })?;
     let population = coverage::population_from(root, &input, &inputs.inputs.files, language);
