@@ -232,9 +232,8 @@ impl EarlyStart {
             && environment.get(OsStr::new(NODE_OPTIONS)) == Some(&self.node_options)
             && program.as_ref() == Some(&self.program);
         // The rest is what the run began it with.
-        debug_assert!(
-            self.command[1..] == spec.arguments && Path::new(&self.directory) == spec.cwd
-        );
+        debug_assert_eq!(self.command[1..], spec.arguments);
+        debug_assert_eq!(Path::new(&self.directory), spec.cwd);
         if !same {
             return None;
         }
@@ -326,6 +325,19 @@ mod tests {
         // A version manager's, whose Node goes by the folder.
         assert_eq!(found("node --test", &["managed", "bin"]), None);
         assert_eq!(found("npx mocha", &["managed", "bin"]), None);
+        // One whose Node is another program by that name.
+        std::fs::create_dir(root.join("shims")).unwrap();
+        std::os::unix::fs::symlink(root.join("bin/make"), root.join("shims/node")).unwrap();
+        assert_eq!(found("node --test", &["shims", "bin"]), None);
+        // One found from wherever Supercov is, which the copy is not.
+        let bin = root.join("bin");
+        let from_here = Path::new(&"../".repeat(64)).join(bin.strip_prefix("/").unwrap());
+        let command = words("node --test");
+        assert_eq!(
+            node_program(&command, &copy, Some(from_here.as_os_str())),
+            None
+        );
+        assert!(!starts_with(&root, b"#!"), "a directory");
         // A script with no Node to run it.
         std::fs::copy(root.join("bin/npx"), root.join("managed/npx")).unwrap();
         std::fs::remove_file(root.join("managed/node")).unwrap();

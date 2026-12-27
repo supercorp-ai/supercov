@@ -2232,7 +2232,7 @@ impl ProcessSupervisor {
         let early = self
             .early
             .lock()
-            .unwrap_or_else(|held| held.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some((child, guard, marker)) = early.and_then(|early| early.go_on(spec)) {
             return Ok((child, guard, marker, Relays(Vec::new())));
