@@ -1,0 +1,334 @@
+/* What Supercov's copy of a C or C++ source needs to record what ran: one byte
+   for each probe, one array of them for each process, and a log of what each
+   test wrote into it.
+
+   This is the first thing every measured file reads, so it includes nothing of
+   the system's, and it has to compile as C89 and as C++98. The functions of the
+   C library are declared under names of our own. */
+#ifndef __SCV_RT_H
+#define __SCV_RT_H
+#include "scv_size.h"
+
+#ifdef __cplusplus
+#define __SCV_BOOL bool
+#define __SCV_ON true
+#define __SCV_NO false
+#else
+#define __SCV_BOOL _Bool
+#define __SCV_ON 1
+#define __SCV_NO 0
+#endif
+
+/* Which `#if`s the compiler kept: a number in a section of the object file. */
+#if defined(__APPLE__)
+#define __SCV_MARK(n) __asm__(".pushsection __DATA,__scv,regular,no_dead_strip\n.long " #n "\n.popsection");
+#elif defined(__arm__)
+#define __SCV_MARK(n) __asm__(".pushsection .scv,\"\",%progbits\n.long " #n "\n.popsection");
+#else
+#define __SCV_MARK(n) __asm__(".pushsection .scv,\"\",@progbits\n.long " #n "\n.popsection");
+#endif
+
+#if defined(__STDC_HOSTED__) && !__STDC_HOSTED__
+/* A program without a C library has nowhere to write to. */
+static __attribute__((unused)) unsigned char __scv_h[__SCV_N];
+#define __SCV_PROGRAM(file)
+#else
+
+#ifdef __APPLE__
+#define __SCV_NAMED(name) __asm__("_" name)
+#define __SCV_PAGE 16384
+#else
+#define __SCV_NAMED(name) __asm__(name)
+#define __SCV_PAGE 65536
+#endif
+#if defined(__APPLE__) && !defined(__clang__)
+#define __SCV_FIRST(what) what
+#else
+#define __SCV_FIRST(what) what(101)
+#endif
+#define __SCV_SHARED __attribute__((weak, visibility("default")))
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+__extension__ typedef unsigned long long __scv_wide;
+
+/* Aligned to a page of any system, so that a file can be mapped over it. */
+__attribute__((weak, visibility("default"), aligned(__SCV_PAGE))) unsigned char __scv_h[__SCV_N];
+
+/* 0 whether it is set up, 1 the log, 2 the process it belongs to, 3 whether a
+   test framework reports to it, 4 which, 5 one more than its exit status. */
+__SCV_SHARED int __scv_s[8];
+/* When the last record was written. */
+__SCV_SHARED __scv_wide __scv_t;
+
+extern char *__scv_getenv(const char *) __SCV_NAMED("getenv");
+extern int __scv_open(const char *, int, ...) __SCV_NAMED("open");
+extern int __scv_close(int) __SCV_NAMED("close");
+extern int __scv_ftruncate(int, long) __SCV_NAMED("ftruncate");
+extern long __scv_read(int, void *, unsigned long) __SCV_NAMED("read");
+extern long __scv_write(int, const void *, unsigned long) __SCV_NAMED("write");
+extern void *__scv_mmap(void *, unsigned long, int, int, int, long) __SCV_NAMED("mmap");
+extern int __scv_getpid(void) __SCV_NAMED("getpid");
+extern int __scv_getppid(void) __SCV_NAMED("getppid");
+extern int __scv_clock(int, void *) __SCV_NAMED("clock_gettime");
+extern char *__scv_getcwd(char *, unsigned long) __SCV_NAMED("getcwd");
+
+__SCV_SHARED __scv_wide __scv_now(int clock) {
+    long t[2];
+    if (__scv_clock(clock, t)) return 0;
+    return (__scv_wide)t[0] * 1000000000u + (__scv_wide)t[1];
+}
+
+/* `value` in digits at the end of `text`. */
+__SCV_SHARED unsigned __scv_digits(char *text, unsigned at, __scv_wide value) {
+    char digits[24];
+    unsigned count = 0;
+    do {
+        digits[count++] = (char)('0' + (int)(value % 10));
+        value /= 10;
+    } while (value);
+    while (count) text[at++] = digits[--count];
+    return at;
+}
+
+__SCV_SHARED unsigned __scv_length(const char *text) {
+    unsigned length = 0;
+    while (text && text[length]) length++;
+    return length;
+}
+
+/* One record: what ran since the last, under a name. A forked child writes into
+   the same array, and its parent reports for it. */
+__SCV_SHARED void __scv_flush(unsigned kind, const char *name, unsigned length) {
+    unsigned head[8], ids[1024];
+    unsigned long i, count = 0;
+    __scv_wide now;
+    if (__scv_s[1] <= 0 || __scv_s[2] != __scv_getpid()) return;
+    now = __scv_now(0);
+    for (i = 0; i < __SCV_N / 8; i++) {
+        if (((__scv_wide *)(void *)__scv_h)[i]) {
+            unsigned k;
+            for (k = 0; k < 8; k++) count += __scv_h[i * 8 + k] != 0;
+        }
+    }
+    head[0] = kind;
+    head[1] = length;
+    head[2] = (unsigned)count;
+    head[3] = (unsigned)__scv_s[4];
+    head[4] = (unsigned)__scv_t;
+    head[5] = (unsigned)(__scv_t >> 32);
+    head[6] = (unsigned)now;
+    head[7] = (unsigned)(now >> 32);
+    if (__scv_write(__scv_s[1], head, sizeof head) < 0) return;
+    if (length && __scv_write(__scv_s[1], name, length) < 0) return;
+    count = 0;
+    for (i = 0; i < __SCV_N / 8; i++) {
+        if (((__scv_wide *)(void *)__scv_h)[i]) {
+            unsigned k;
+            for (k = 0; k < 8; k++) {
+                if (!__scv_h[i * 8 + k]) continue;
+                ids[count++] = (unsigned)(i * 8 + k);
+                if (count == 1024) {
+                    if (__scv_write(__scv_s[1], ids, sizeof ids) < 0) return;
+                    count = 0;
+                }
+            }
+            ((__scv_wide *)(void *)__scv_h)[i] = 0;
+        }
+    }
+    if (count && __scv_write(__scv_s[1], ids, count * sizeof *ids) < 0) return;
+    __scv_t = __scv_now(0);
+}
+
+#ifdef __linux__
+/* The command lines of what started this process: a test may be a script. */
+__SCV_SHARED void __scv_ancestors(void) {
+    char path[64], text[4096];
+    int pid = __scv_getppid(), depth, file;
+    for (depth = 0; depth < 12 && pid > 1; depth++) {
+        unsigned at = 0, to;
+        long length;
+        const char *prefix = "/proc/";
+        while (*prefix) path[at++] = *prefix++;
+        at = __scv_digits(path, at, (__scv_wide)pid);
+        to = at;
+        for (prefix = "/cmdline"; *prefix;) path[at++] = *prefix++;
+        path[at] = 0;
+        file = __scv_open(path, 0x80000);
+        if (file < 0) return;
+        length = __scv_read(file, text, sizeof text);
+        __scv_close(file);
+        if (length < 0) return;
+        __scv_flush(2, text, (unsigned)length);
+        at = to;
+        for (prefix = "/stat"; *prefix;) path[at++] = *prefix++;
+        path[at] = 0;
+        file = __scv_open(path, 0x80000);
+        if (file < 0) return;
+        length = __scv_read(file, text, sizeof text - 1);
+        __scv_close(file);
+        /* `1 (a name) S 2 …`, and the name may hold anything. */
+        while (length > 0 && text[length - 1] != ')') length--;
+        if (length <= 0) return;
+        for (pid = 0, length += 3; text[length] >= '0' && text[length] <= '9'; length++) {
+            pid = pid * 10 + (text[length] - '0');
+        }
+    }
+}
+#endif
+
+#ifdef __linux__
+extern __attribute__((weak)) int __scv_on_exit(void (*)(int, void *), void *) __SCV_NAMED("on_exit");
+__SCV_SHARED void __scv_exits(int status, void *nothing) {
+    (void)nothing;
+    __scv_s[5] = (status & 255) + 1;
+}
+#endif
+
+/* Runs before anything of the program does, once for each file of it: the first
+   one counts. */
+__attribute__((weak, visibility("default"), __SCV_FIRST(constructor))) void __scv_start(int argc, char **argv) {
+    char path[4096];
+    const char *folder;
+    unsigned at = 0, end;
+    int i, file, pid;
+    if (__scv_s[0]) return;
+    __scv_s[0] = 1;
+    folder = __scv_getenv("SUPERCOV_CPP_EVIDENCE");
+    if (!folder) return;
+    pid = __scv_getpid();
+    while (folder[at] && at < 4000) {
+        path[at] = folder[at];
+        at++;
+    }
+    path[at++] = '/';
+    at = __scv_digits(path, at, (__scv_wide)pid);
+    path[at++] = '-';
+    at = __scv_digits(path, at, __scv_now(0));
+    path[at++] = '.';
+    end = at;
+    path[end] = 'm';
+    path[end + 1] = 0;
+#ifdef __APPLE__
+    file = __scv_open(path, 0x1000A02, 0600);
+#else
+    file = __scv_open(path, 0x800C2, 0600);
+#endif
+    if (file < 0) return;
+    /* What a process that is killed ran is in the file all the same. */
+    if (!__scv_ftruncate(file, __SCV_N)) __scv_mmap(__scv_h, __SCV_N, 3, 0x11, file, 0);
+    __scv_close(file);
+    path[end] = 'l';
+#ifdef __APPLE__
+    __scv_s[1] = __scv_open(path, 0x1000A09, 0600);
+#else
+    __scv_s[1] = __scv_open(path, 0x804C1, 0600);
+#endif
+    __scv_s[2] = pid;
+    __scv_t = __scv_now(0);
+    at = __scv_digits(path, 0, (__scv_wide)__scv_getppid());
+    path[at++] = ' ';
+    if (!__scv_getcwd(path + at, sizeof path - at)) path[at] = 0;
+    __scv_flush(0, path, __scv_length(path));
+    for (i = 0; i < argc; i++) __scv_flush(1, argv[i], __scv_length(argv[i]));
+#ifdef __linux__
+    __scv_ancestors();
+    if (__scv_on_exit) __scv_on_exit(__scv_exits, 0);
+#endif
+}
+
+__attribute__((weak, visibility("default"), __SCV_FIRST(destructor))) void __scv_finish(void) {
+    char text[24];
+    if (__scv_s[0] != 1) return;
+    __scv_s[0] = 2;
+    /* The status it ends with, where the C library says. */
+    __scv_flush(6, text, __scv_s[5] ? __scv_digits(text, 0, (__scv_wide)(unsigned)(__scv_s[5] - 1)) : 0);
+}
+
+/* What the hooks of the test frameworks call. */
+__SCV_SHARED int __scv_reports(int framework) {
+    if (__scv_s[3]) return 0;
+    __scv_s[3] = 1;
+    __scv_s[4] = framework;
+    return 1;
+}
+/* What ran until now ran outside of the test that begins, for the suite named
+   first if any. */
+__SCV_SHARED void __scv_outside(const char *suite) { __scv_flush(3, suite, __scv_length(suite)); }
+/* The file a test is in, on a line of its own, and what it is called. */
+__SCV_SHARED void __scv_begins(const char *file, const char *test) {
+    char text[4096];
+    unsigned at = 0;
+    while (file && *file && at < 2048) text[at++] = *file++;
+    text[at++] = '\n';
+    while (test && *test && at < sizeof text) text[at++] = *test++;
+    __scv_flush(4, text, at);
+}
+/* At the end of a file with a `main`: the program is of this file. */
+#define __SCV_PROGRAM(file) static __attribute__((constructor)) void __scv_program(void) { __scv_flush(7, file, __scv_length(file)); }
+/* `p` for one that passed, `f` that failed, `s` that was skipped. */
+__SCV_SHARED void __scv_ends(char how) { __scv_flush(5, &how, 1); }
+
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+/* Threads that keep writing to one line of memory wait for each other, so where
+   a project starts any, a probe reads before it writes. */
+#ifdef __SCV_THREADS
+#define __SCV_HIT(n) (__scv_h[n] || (__scv_h[n] = 1))
+#define __SCV_X(n) if (!__scv_h[n]) __scv_h[n] = 1
+#else
+#define __SCV_HIT(n) (__scv_h[n] = 1)
+#define __SCV_X(n) (void)(__scv_h[n] = 1)
+#endif
+#define __SCV_T(n) ((void)__SCV_HIT(n), __SCV_ON)
+#define __SCV_F(n) ((void)__SCV_HIT(n), __SCV_NO)
+
+/* A decision with too many ways to write each out: every condition adds what
+   tells it apart, and the sum is the number of the way. */
+#define __SCV_SB(n) __extension__({ unsigned __scv_n = (n); __SCV_BOOL __scv_r = (
+#define __SCV_SE ); (void)__SCV_HIT(__scv_n); __scv_r; })
+#define __SCV_OFF(by) (__scv_n += (by), __SCV_NO)
+
+#ifdef __cplusplus
+/* The same where the compiler may run the code by itself. */
+#ifdef __has_builtin
+#if __has_builtin(__builtin_is_constant_evaluated)
+#define __SCV_CONSTANT __builtin_is_constant_evaluated()
+#endif
+#elif defined(__GNUC__) && __GNUC__ == 9
+#define __SCV_CONSTANT __builtin_is_constant_evaluated()
+#endif
+#ifndef __SCV_CONSTANT
+#define __SCV_CONSTANT false
+#endif
+#define __SCV_XE(n) (__SCV_CONSTANT ? (void)0 : (void)__SCV_HIT(n))
+#define __SCV_XK(n) __SCV_XE(n)
+#define __SCV_SEK ); __SCV_XE(__scv_n); __scv_r; })
+extern "C++" {
+namespace __scv {
+/* Which way a condition went: its number if it held, else the complement. */
+#if __cplusplus >= 201103L
+constexpr
+#endif
+inline __attribute__((always_inline)) bool way(int n) {
+    return __SCV_XE(n < 0 ? ~n : n), n >= 0;
+}
+}
+}
+#define __SCV_W ::__scv::way
+#else
+/* A header may be both C and C++. */
+static __inline__ __attribute__((unused, always_inline)) _Bool __scv_way(int n) {
+    (void)__SCV_HIT(n < 0 ? ~n : n);
+    return n >= 0;
+}
+#define __SCV_W __scv_way
+#define __SCV_XK(n) __SCV_X(n)
+#define __SCV_SEK __SCV_SE
+#endif
+#endif

@@ -1,0 +1,1 @@
+- **PHP: assertion coverage.** `supercov runs latest assertions assess` asks of each PHP statement your PHPUnit or Pest tests ran whether one of them would fail if it were changed. It shows Jev the test with its `setUp` or `beforeEach`, its data provider and the project's own helper classes.

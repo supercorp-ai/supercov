@@ -1,0 +1,375 @@
+//! What a C or C++ run is measured against, once it was built.
+//!
+//! Only a build says which files are part of a program and which of their
+//! `#if`s a compiler kept, so what there is to cover is known after the tests
+//! ran: what no compiler read is not the tests' to reach.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde_json::{Value, json};
+
+use crate::coverage_report::{CoverageManifest, PointMeta};
+use crate::cpp_compiler::Compiled;
+use crate::cpp_instrumenter::{CppFile, CppLimitation};
+use crate::cpp_project::{Dropped, PreparedCppProject, State};
+use crate::fault_fs as fs;
+use crate::go_instrumenter::{GoProbe, GoProbeTarget, stable_obligation_id};
+use crate::source_discovery::{ExplicitSourceRoots, automatic_scope};
+
+/// A run's obligations, and what each number of the run's proves of them.
+#[derive(Debug)]
+pub(crate) struct Measured {
+    pub(crate) manifest: CoverageManifest,
+    pub(crate) probes: BTreeMap<u64, GoProbe>,
+    pub(crate) widths: Vec<u8>,
+    /// The probes each number proves.
+    pub(crate) proven: HashMap<u32, Vec<u32>>,
+    /// The decision and the vector of each number that is a way through one.
+    pub(crate) ways: HashMap<u32, (u32, u64)>,
+    /// How many files a compiler read.
+    pub(crate) files: usize,
+}
+
+/// What a compiler is known to have done with a part of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Compiled,
+    LeftOut,
+    /// Nothing says, and none of it ran.
+    Unknown,
+    /// The compiler refused what would say so, and none of it ran.
+    Refused,
+}
+
+/// What compilers wrote down of the objects that are there now.
+pub(crate) fn compiled(state: &State) -> Vec<Compiled> {
+    // fault-site: cpp-manifest.compiled
+    let entries = fs::read_dir(state.marks()).into_iter().flatten().flatten();
+    let paths = entries.map(|entry| entry.path()).collect::<Vec<_>>();
+    let read = crate::threads::parallel_map(&paths, |path| {
+        let compiled = serde_json::from_slice::<Compiled>(&fs::read(path).ok()?).ok()?;
+        compiled.object.exists().then_some(compiled)
+    });
+    read.into_iter().flatten().collect()
+}
+
+/// The innermost region that holds two, whose outer ones come before them.
+fn around_both(file: &CppFile, mut one: usize, mut other: usize) -> usize {
+    while one != other {
+        let inner = one.max(other);
+        let outer = file.regions[inner].outer.unwrap_or_default();
+        (one, other) = (one.min(other), outer);
+    }
+    one
+}
+
+/// The fate of each region of `file`: `marks` is what was compiled of it, and
+/// `ran` says of a number whether it was written.
+fn fates(
+    file: &CppFile,
+    marks: &BTreeSet<u32>,
+    refused: &BTreeSet<u32>,
+    ran: impl Fn(u32) -> bool,
+) -> Vec<Fate> {
+    let mut reached = vec![false; file.regions.len()];
+    let points = file
+        .points
+        .iter()
+        .map(|point| (point.region, &point.numbers));
+    let arms = file.branches.iter().flat_map(|branch| &branch.arms);
+    let arms = arms.map(|arm| (arm.region, &arm.numbers));
+    // The first statement in an `#if` may be known by the number of the one
+    // before it: a number is only of the region that holds all it is for.
+    let mut homes = BTreeMap::<u32, usize>::new();
+    for (region, numbers) in points.chain(arms) {
+        for number in numbers {
+            let home = homes.entry(*number).or_insert(region);
+            *home = around_both(file, *home, region);
+        }
+    }
+    for (number, home) in homes {
+        reached[home] |= ran(number);
+    }
+    // What runs was compiled, and so was what is around it.
+    for region in (0..reached.len()).rev() {
+        if let Some(outer) = file.regions[region].outer.filter(|_| reached[region]) {
+            reached[outer] = true;
+        }
+    }
+    let mut fates = Vec::with_capacity(file.regions.len());
+    for (region, reached) in file.regions.iter().zip(reached) {
+        let outer = region.outer.map(|outer: usize| fates[outer]);
+        fates.push(match outer {
+            _ if reached => Fate::Compiled,
+            Some(Fate::LeftOut) => Fate::LeftOut,
+            _ if region.marked && marks.contains(&region.number) => Fate::Compiled,
+            _ if region.marked && refused.contains(&region.number) => Fate::Refused,
+            _ if region.marked => Fate::LeftOut,
+            _ => Fate::Unknown,
+        });
+    }
+    fates
+}
+
+struct Builder<'a> {
+    out: Measured,
+    first: u32,
+    /// Whether some object holds the file without probes: what did not write
+    /// its number may have run there.
+    unseen: bool,
+    ran: &'a BTreeSet<u32>,
+}
+
+impl Builder<'_> {
+    fn probe(&mut self, target: GoProbeTarget, numbers: &[u32]) {
+        let id = self.out.probes.len() as u64;
+        self.out.probes.insert(id, GoProbe { id, target, at: 0 });
+        for number in numbers {
+            let proven = self.out.proven.entry(self.first + number);
+            proven.or_default().push(id as u32);
+        }
+    }
+
+    /// Something of a file that is there and cannot be measured.
+    fn limitation(&mut self, meta: &PointMeta, kind: &str, reason: &str, blocking: bool) {
+        let mut value = json!({
+            "id": format!("{}:{kind}", meta.id),
+            "kind": kind,
+            "file": meta.file,
+            "source": meta.source,
+            "line": meta.line,
+            "column": meta.column,
+            "reason": reason,
+        });
+        if !blocking {
+            value["blocking"] = false.into();
+        }
+        self.out.manifest.limitations.push(value);
+    }
+
+    /// Whether none of `numbers` says what became of what they are for.
+    fn unsaid(&self, numbers: &[u32]) -> bool {
+        let mut written = numbers.iter().map(|number| self.first + number);
+        numbers.is_empty() || self.unseen && !written.any(|number| self.ran.contains(&number))
+    }
+
+    fn file(&mut self, file: CppFile, fates: &[Fate], dropped: &BTreeSet<u32>) {
+        let kept = |numbers: &[u32]| {
+            let kept = numbers.iter().filter(|number| !dropped.contains(number));
+            kept.copied().collect::<Vec<_>>()
+        };
+        let none = |numbers: &[u32], kept: &[u32]| !numbers.is_empty() && kept.is_empty();
+        let mut unknown = None::<(PointMeta, usize)>;
+        let mut refused = None::<(PointMeta, usize)>;
+        let count = |first: &mut Option<(PointMeta, usize)>, meta: PointMeta| {
+            first.get_or_insert((meta, 0)).1 += 1;
+        };
+        for point in file.points {
+            if fates[point.region] == Fate::LeftOut {
+                continue;
+            }
+            let numbers = kept(&point.numbers);
+            if fates[point.region] == Fate::Unknown {
+                count(&mut unknown, point.meta.clone());
+            } else if fates[point.region] == Fate::Refused || none(&point.numbers, &numbers) {
+                count(&mut refused, point.meta.clone());
+            }
+            if fates[point.region] != Fate::Compiled || self.unsaid(&numbers) {
+                self.out.manifest.unmeasured.push(point.meta.id.clone());
+            }
+            let id = point.meta.id.clone();
+            let target = match point.meta.kind {
+                crate::coverage_analysis::PointKind::Function => GoProbeTarget::Function { id },
+                _ => GoProbeTarget::Statement { id },
+            };
+            self.probe(target, &numbers);
+            self.out.manifest.points.push(point.meta);
+        }
+        for decision in file.decisions {
+            if fates[decision.region] == Fate::LeftOut {
+                continue;
+            }
+            let index = self.out.widths.len() as u32;
+            self.out.widths.push(decision.meta.conditions.len() as u8);
+            let unknown = fates[decision.region] != Fate::Compiled || self.unseen;
+            if unknown || dropped.contains(&decision.first) {
+                self.out.manifest.unmeasured.push(decision.meta.id.clone());
+            } else {
+                for (number, vector) in (self.first + decision.first..).zip(decision.vectors) {
+                    self.out.ways.insert(number, (index, vector));
+                }
+            }
+            self.out.manifest.decisions.push(decision.meta);
+        }
+        for mut branch in file.branches {
+            let mut alternatives = Vec::new();
+            for (alternative, arm) in branch.meta.alternatives.drain(..).zip(branch.arms) {
+                if fates[arm.region] == Fate::LeftOut {
+                    continue;
+                }
+                let numbers = kept(&arm.numbers);
+                if fates[arm.region] != Fate::Compiled || self.unsaid(&numbers) {
+                    self.out.manifest.unmeasured.push(alternative.id.clone());
+                }
+                let target = GoProbeTarget::Alternative {
+                    branch: branch.meta.id.clone(),
+                    alternative: alternative.id.clone(),
+                };
+                self.probe(target, &numbers);
+                alternatives.push(alternative);
+            }
+            if !alternatives.is_empty() {
+                branch.meta.alternatives = alternatives;
+                self.out.manifest.branches.push(branch.meta);
+            }
+        }
+        for CppLimitation { value, region } in file.limitations {
+            if fates[region] == Fate::Compiled {
+                self.out.manifest.limitations.push(value);
+            }
+        }
+        if let Some((meta, count)) = unknown {
+            let reason = format!(
+                "nothing says whether a compiler kept {count} statement(s) or function(s) here, and none of them ran: they are in a part of the file that an `#if` decides on"
+            );
+            self.limitation(&meta, "not-known-to-be-compiled", &reason, false);
+        }
+        if let Some((meta, count)) = refused {
+            let reason = format!(
+                "the compiler refuses a probe in {count} statement(s) or function(s) of this file, this one first, so it is not known whether they ran"
+            );
+            self.limitation(&meta, "probe-refused", &reason, true);
+        }
+    }
+}
+
+const UNREAD: &str = "not compiled in this run";
+const EMPTY: &str = "nothing in it runs";
+
+/// A file that some object could only be compiled from as its author wrote
+/// it, or that every one was (`whole`).
+fn plain_limitation(source: &str, whole: bool) -> Value {
+    let mut value = json!({
+        "id": stable_obligation_id("cpp", source, "compiled-without-probes", 0, 0),
+        "kind": "compiled-without-probes",
+        "file": source,
+        "source": source,
+        "line": 1,
+        "column": 1,
+        "reason": "the compiler refused this file with probes in it, or one that includes it, so that was compiled as it is and what it runs is not recorded",
+    });
+    if whole {
+        value["wholeFile"] = true.into();
+    }
+    value
+}
+
+/// The dropped numbers of `file`, those of a whole decision for its first.
+fn without(file: &CppFile, dropped: Option<&BTreeSet<u32>>) -> BTreeSet<u32> {
+    let mut without = dropped.cloned().unwrap_or_default();
+    for decision in &file.decisions {
+        if without.contains(&decision.first) {
+            without.extend(decision.first..decision.first + decision.vectors.len() as u32);
+        }
+    }
+    without
+}
+
+/// What the run is measured against: `ran` holds every number written.
+pub(crate) fn measure(
+    project: &mut PreparedCppProject,
+    compiled: &[Compiled],
+    dropped: &Dropped,
+    ran: &BTreeSet<u32>,
+    roots: Option<&ExplicitSourceRoots>,
+) -> Result<Measured, String> {
+    let mut marks = BTreeMap::<&str, BTreeSet<u32>>::new();
+    for (file, (digest, numbers)) in compiled.iter().flat_map(|object| &object.files) {
+        if project.digests.get(file) == Some(digest) {
+            marks.entry(file).or_default().extend(numbers);
+        }
+    }
+    let mut builder = Builder {
+        out: Measured {
+            manifest: CoverageManifest {
+                metrics: None,
+                decisions: Vec::new(),
+                points: Vec::new(),
+                branches: Vec::new(),
+                limitations: Vec::new(),
+                unmeasured: Vec::new(),
+                scope: None,
+                assertion_sites: Vec::new(),
+                probe_tables: BTreeMap::new(),
+            },
+            probes: BTreeMap::new(),
+            widths: Vec::new(),
+            proven: HashMap::new(),
+            ways: HashMap::new(),
+            files: 0,
+        },
+        first: 0,
+        unseen: false,
+        ran,
+    };
+    let plain = compiled.iter().flat_map(|object| &object.plain);
+    let plain = plain.map(String::as_str).collect::<BTreeSet<_>>();
+    let none = BTreeSet::new();
+    let mut read = Vec::new();
+    let mut unread = Vec::new();
+    for (path, first, file) in std::mem::take(&mut project.planned) {
+        let numbers = marks.get(path.as_str()).unwrap_or(&none);
+        let refused = dropped.get(&path);
+        let refused = refused.filter(|(digest, _)| project.digests.get(&path) == Some(digest));
+        let refused = without(&file, refused.map(|(_, numbers)| numbers));
+        let mut fates = fates(&file, numbers, &refused, |number| {
+            ran.contains(&(first + number))
+        });
+        let reached = fates.contains(&Fate::Compiled);
+        builder.unseen = plain.contains(path.as_str());
+        if builder.unseen {
+            let limitation = plain_limitation(&path, !reached);
+            builder.out.manifest.limitations.push(limitation);
+            if !reached {
+                fates.fill(Fate::Compiled);
+            }
+        }
+        // Of a file whose whole is not known nothing is, unless some ran.
+        if !fates.contains(&Fate::Compiled) && !fates.contains(&Fate::Refused) {
+            // A file of declarations leaves no mark.
+            let empty = file.points.is_empty() && file.branches.is_empty();
+            unread.push((path, if empty { EMPTY } else { UNREAD }));
+            continue;
+        }
+        builder.first = first;
+        builder.file(file, &fates, &refused);
+        read.push(path);
+    }
+    let mut out = builder.out;
+    out.files = read.len();
+    let scope = match roots {
+        Some(roots) => {
+            let mut excluded = project.files.excluded.clone();
+            excluded.extend(unread);
+            roots
+                .scope(&read, &excluded)
+                .map_err(|error| error.to_string())?
+        }
+        None => automatic_scope(
+            read.into_iter()
+                .map(|file| (file, "C or C++ source of the build".into())),
+            unread
+                .into_iter()
+                .map(|(file, reason)| (file, reason.to_owned()))
+                .chain(
+                    project
+                        .files
+                        .excluded
+                        .iter()
+                        .map(|(file, reason)| (file.clone(), (*reason).to_owned())),
+                ),
+        ),
+    };
+    out.manifest.scope = Some(serde_json::to_value(scope).expect("plain data serializes"));
+    Ok(out)
+}

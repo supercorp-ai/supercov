@@ -282,7 +282,7 @@ enum Columns {
     Utf16FromOne,
     /// Python, Ruby and Rust: from 0, in bytes.
     BytesFromZero,
-    /// Go, Java, Kotlin, PHP, C# and Dart: from 1, in bytes.
+    /// Go, Java, Kotlin, PHP, C#, Dart, C and C++: from 1, in bytes.
     BytesFromOne,
 }
 
@@ -293,6 +293,7 @@ fn columns_of(file: &str) -> Columns {
         "go" | "java" | "kt" | "php" | "inc" | "module" | "phtml" | "cs" | "dart" => {
             Columns::BytesFromOne
         }
+        ending if crate::cpp_project::is_source_ending(ending) => Columns::BytesFromOne,
         _ => Columns::Utf16FromOne,
     }
 }
