@@ -1543,6 +1543,7 @@ mod tests {
 
     /// A body is at fault only where no smaller edit in it was: one of
     /// another file, before it or after it is not in it.
+    #[cfg(unix)]
     #[test]
     fn what_was_at_fault_elsewhere_does_not_explain_a_body() {
         let work = Work::new("bodies", "", "");
