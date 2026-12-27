@@ -13,13 +13,20 @@
 //! byte. The reader puts the ids back as it reads each record, byte for byte
 //! what an archive without the table holds, so nothing else sees them.
 
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    sync::Arc,
+};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::ser::{CharEscape, Formatter};
 
 use crate::{
-    coverage_report::{CoverageManifest, RawTestResult},
+    coverage_report::{
+        ComparisonSnapshot, CoverageManifest, DecisionSnapshot, LogicalSnapshot, RawTestResult,
+        RuntimeEvent, RuntimeSnapshot, ServerRecord, TestResultRecord,
+    },
+    hits::Hits,
     interned::FastMap,
 };
 
@@ -61,17 +68,49 @@ pub(crate) fn repeated<'a>(
 }
 
 /// Writes records with a reference for each id of the table.
-pub(crate) struct Packer<'a>(FastMap<&'a str, i64>);
+pub(crate) struct Packer<'a> {
+    places: FastMap<&'a str, i64>,
+    listed: Option<Listed<'a>>,
+}
+
+/// The list the results' hits are places in.
+struct Listed<'a> {
+    names: &'a Arc<[String]>,
+    /// Each name's place in the table: none where it has none, or is written
+    /// with an escape, which a reference to it would leave out.
+    places: Vec<Option<i64>>,
+}
 
 impl<'a> Packer<'a> {
-    pub(crate) fn new(ids: &[&'a str]) -> Self {
-        Self(ids.iter().copied().zip(0..).collect())
+    pub(crate) fn new(ids: &[&'a str], results: &'a [RawTestResult]) -> Self {
+        let places = ids.iter().copied().zip(0..).collect::<FastMap<_, _>>();
+        // A frontend's results share one list.
+        let listed = results
+            .iter()
+            .flat_map(|result| &result.runtime)
+            .find_map(|snapshot| snapshot.hits.names())
+            .map(|names| {
+                let escaped = |byte| matches!(byte, b'"' | b'\\' | 0..0x20);
+                let of = |name: &String| {
+                    let place = places.get(name.as_str()).copied();
+                    place.filter(|_| !name.bytes().any(escaped))
+                };
+                Listed {
+                    names,
+                    places: names.iter().map(of).collect(),
+                }
+            });
+        Self { places, listed }
     }
 
-    pub(crate) fn pack(&self, record: &impl Serialize) -> Vec<u8> {
+    pub(crate) fn pack_result(&self, result: &RawTestResult) -> Vec<u8> {
+        self.pack(&packed(result, self))
+    }
+
+    fn pack(&self, record: &impl Serialize) -> Vec<u8> {
         let mut bytes = Vec::new();
         let formatter = References {
-            places: &self.0,
+            places: &self.places,
             previous: 0,
             at_start: false,
             held: None,
@@ -85,7 +124,106 @@ impl<'a> Packer<'a> {
     }
 }
 
-/// Compact JSON, except that a string that is an id is a reference to it.
+/// `result` as it is, except that hits known by their place are written by it.
+fn packed<'a>(
+    result: &'a RawTestResult,
+    packer: &'a Packer<'a>,
+) -> TestResultRecord<PackedSnapshot<'a>, PackedSnapshot<'a>, &'a [ServerRecord]> {
+    let snapshots = |snapshots: &'a [RuntimeSnapshot]| {
+        let packed = |snapshot| PackedSnapshot::new(snapshot, packer);
+        snapshots.iter().map(packed).collect()
+    };
+    TestResultRecord {
+        test_id: result.test_id.clone(),
+        scope: result.scope.clone(),
+        test: result.test.clone(),
+        test_file: result.test_file.clone(),
+        title: result.title.clone(),
+        retry: result.retry,
+        status: result.status.clone(),
+        expected_status: result.expected_status.clone(),
+        flaky: result.flaky,
+        provenance: result.provenance.clone(),
+        role: result.role.clone(),
+        attribution: result.attribution.clone(),
+        phases: result.phases.clone(),
+        runtime: snapshots(&result.runtime),
+        browser: snapshots(&result.browser),
+        server: &result.server,
+        span: result.span,
+        duration_ms: result.duration_ms,
+    }
+}
+
+/// A [`RuntimeSnapshot`], written as it writes itself but for its hits.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackedSnapshot<'a> {
+    decisions: &'a [DecisionSnapshot],
+    hits: PackedHits<'a>,
+    events: &'a [RuntimeEvent],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    logicals: &'a [LogicalSnapshot],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    comparisons: &'a [ComparisonSnapshot],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase_id: Option<&'a str>,
+}
+
+impl<'a> PackedSnapshot<'a> {
+    fn new(snapshot: &'a RuntimeSnapshot, packer: &'a Packer<'a>) -> Self {
+        // All of it: a field added there is to be written here.
+        let RuntimeSnapshot {
+            decisions,
+            hits,
+            events,
+            logicals,
+            comparisons,
+            phase_id,
+        } = snapshot;
+        Self {
+            decisions,
+            hits: PackedHits { hits, packer },
+            events,
+            logicals,
+            comparisons,
+            phase_id: phase_id.as_deref(),
+        }
+    }
+}
+
+struct PackedHits<'a> {
+    hits: &'a Hits,
+    packer: &'a Packer<'a>,
+}
+
+/// A hit by its place in the table, or by its name where it has none.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum PackedHit<'a> {
+    Place(u128),
+    Name(&'a str),
+}
+
+impl Serialize for PackedHits<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let listed = self.packer.listed.as_ref();
+        let placed = listed.and_then(|Listed { names, places }| {
+            let hits = self.hits.places_in(names)?.iter().map(|hit| *hit as usize);
+            Some(hits.map(|hit| match places[hit] {
+                Some(place) => PackedHit::Place(place as u128),
+                None => PackedHit::Name(&names[hit]),
+            }))
+        });
+        match placed {
+            Some(hits) => serializer.collect_seq(hits),
+            None => self.hits.serialize(serializer),
+        }
+    }
+}
+
+/// Compact JSON, except that a string that is an id is a reference to it, and
+/// so is a `u128`, which no record holds: a place in the table.
 struct References<'p, 'a> {
     places: &'p FastMap<&'a str, i64>,
     previous: i64,
@@ -101,6 +239,14 @@ impl References<'_, '_> {
         self.held
             .take()
             .map_or(Ok(()), |(id, _)| writer.write_all(id.as_bytes()))
+    }
+
+    fn refer<W: ?Sized + Write>(&mut self, writer: &mut W, place: i64) -> io::Result<()> {
+        let distance = place - self.previous;
+        self.previous = place;
+        writer.write_all(&[REFERENCE])?;
+        // Zigzag: the sign in the lowest bit, so a step back is short too.
+        write_number(writer, ((distance << 1) ^ (distance >> 63)) as u64)
     }
 }
 
@@ -136,12 +282,14 @@ impl Formatter for References<'_, '_> {
 
     fn end_string<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
         if let Some((_, place)) = self.held.take() {
-            let distance = place - self.previous;
-            self.previous = place;
-            writer.write_all(&[REFERENCE])?;
-            // Zigzag: the sign in the lowest bit, so a step back is short too.
-            write_number(writer, ((distance << 1) ^ (distance >> 63)) as u64)?;
+            self.refer(writer, place)?;
         }
+        writer.write_all(b"\"")
+    }
+
+    fn write_u128<W: ?Sized + Write>(&mut self, writer: &mut W, place: u128) -> io::Result<()> {
+        writer.write_all(b"\"")?;
+        self.refer(writer, place as i64)?;
         writer.write_all(b"\"")
     }
 }
@@ -202,6 +350,7 @@ impl Ids {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coverage_analysis::McdcVector;
 
     fn unpacked(ids: &[&str], record: &[u8]) -> Option<String> {
         let ids = Ids::read(&serde_json::to_vec(ids).unwrap()).unwrap();
@@ -223,7 +372,7 @@ mod tests {
             "point:0007": {"id": "point:0399", "n": -3.5, "none": null},
             "other": ["", "point", "point:0001\n", "\"point:0001", "point:0001\"point:0002", "é\u{1}"],
         });
-        let packed = Packer::new(&ids).pack(&record);
+        let packed = Packer::new(&ids, &[]).pack(&record);
         assert!(packed.len() < 160, "{}", packed.len());
         assert_eq!(
             unpacked(&ids, &packed).unwrap(),
@@ -231,6 +380,86 @@ mod tests {
         );
         let plain = br#"{"hits":["elsewhere"]}"#;
         assert_eq!(unpacked(&ids, plain).unwrap().as_bytes(), plain);
+    }
+
+    /// Hits known by place are written as the same hits by name are: those of
+    /// the shared list, of another list, and of one that has names the table has
+    /// not, or that are written with an escape; and everything else of a result beside them.
+    #[test]
+    fn hits_by_place_are_written_as_by_name() {
+        let ids = ["a", "b", "c", "c \"x\"", "c\\", "c\n", "d"];
+        let names: Arc<[String]> = [
+            "b",
+            "c",
+            "c \"x\"",
+            "c\\",
+            "c\n",
+            "elsewhere",
+            "\u{7f}\u{e9}",
+            "d",
+        ]
+        .map(String::from)
+        .into();
+        let other: Arc<[String]> = ["a".to_owned()].into();
+        let snapshot = |hits: Hits| RuntimeSnapshot {
+            decisions: vec![DecisionSnapshot {
+                id: "d".into(),
+                vectors: vec![McdcVector {
+                    values: vec![Some(true), None],
+                    outcome: true,
+                }],
+            }],
+            hits,
+            events: vec![RuntimeEvent {
+                event_type: "hit".into(),
+                id: "a".into(),
+                vector: None,
+                timestamp_ms: 3,
+                phase_id: Some("p".into()),
+                environment: "server".into(),
+            }],
+            logicals: vec![LogicalSnapshot {
+                id: "c".into(),
+                vectors: Vec::new(),
+            }],
+            comparisons: vec![ComparisonSnapshot {
+                id: "site".into(),
+                outcomes: vec!["lt".into()],
+            }],
+            phase_id: Some("p".into()),
+        };
+        let result = |name: &str, runtime: Vec<RuntimeSnapshot>| RawTestResult {
+            browser: runtime.clone(),
+            runtime,
+            ..serde_json::from_value(serde_json::json!({
+                "test": name, "status": "passed", "role": "test", "durationMs": 4,
+                "provenance": {"runner": "r", "kind": "unit", "source": "s"},
+            }))
+            .unwrap()
+        };
+        let results = [
+            result(
+                "all",
+                vec![
+                    snapshot(Hits::at(&names, vec![0, 1, 7])),
+                    snapshot(Hits::at(&other, vec![0])),
+                    snapshot(vec!["a".to_owned()].into()),
+                    snapshot(Hits::at(&names, (0..8).collect())),
+                    RuntimeSnapshot::default(),
+                ],
+            ),
+            result("none", Vec::new()),
+        ];
+        let packer = Packer::new(&ids, &results);
+        assert!(packer.listed.is_some());
+        for result in &results {
+            let packed = packer.pack_result(result);
+            assert_eq!(packed, Packer::new(&ids, &[]).pack(result));
+            assert_eq!(
+                unpacked(&ids, &packed).unwrap(),
+                serde_json::to_string(result).unwrap()
+            );
+        }
     }
 
     /// Takes `room` bytes, then fails.
@@ -255,12 +484,12 @@ mod tests {
     #[test]
     fn a_writer_that_fails_anywhere_fails_the_record() {
         let ids = ["a", "b"];
-        let packer = Packer::new(&ids);
+        let packer = Packer::new(&ids, &[]);
         let record = ["b", "a\n", "c"];
         let write = |room| {
             let mut writer = Full { room };
             let formatter = References {
-                places: &packer.0,
+                places: &packer.places,
                 previous: 0,
                 at_start: false,
                 held: None,

@@ -82,6 +82,10 @@ const SERVICES_FILE: &str = "META-INF/services/org.junit.platform.launcher.TestE
 
 const LISTENER_CLASS: &str = "com.supercorp.supercov.SupercovListener";
 
+/// What a test of the platform is called, for the listener and the driver.
+const NAMES_SOURCE: &str =
+    include_str!("../runtime-assets/jvm/com/supercorp/supercov/SupercovNames.java");
+
 /// The strong pass's driver.
 const STRONG_SOURCE: &str =
     include_str!("../runtime-assets/jvm/com/supercorp/supercov/SupercovStrong.java");
@@ -227,11 +231,15 @@ const ON_THE_PLATFORM: Frameworks = Frameworks {
 fn frameworks(build_file: &str) -> Option<Frameworks> {
     let testng = build_file.contains("testng");
     // The platform is what Jupiter, Vintage, Kotest and Spock all run on.
+    // Kotest's assertions run on anything: Clikt and Mordant use them on
+    // JUnit 4.
     let platform = [
         "junit-jupiter",
         "junit-platform",
         "junit-vintage",
-        "kotest",
+        "kotest-runner",
+        "kotest-framework",
+        "io.kotest.multiplatform",
         "spock",
     ]
     .iter()
@@ -296,7 +304,7 @@ fn imported_frameworks(
     let platform = any(&[
         "org.junit.jupiter.",
         "org.junit.platform.",
-        "io.kotest.",
+        "io.kotest.core.",
         "spock.",
     ]);
     let testng = any(&["org.testng."]);
@@ -1049,7 +1057,41 @@ fn maven_with_test_artifacts(
     }
 }
 
+/// What a module of a pom reads to run its tests on the class path.
+const CLASS_PATH_PROPERTY: &str = "<surefire.useModulePath>false</surefire.useModulePath>";
+
+/// What the user is told of it.
+const ON_THE_CLASS_PATH: &str = "ran a named Java module's tests on the class path";
+
+/// A pom whose tests run on the class path. Surefire patches the tests of a
+/// module with a `module-info.java` into it, and Java reads the listener's
+/// `META-INF/services` from no named module: Logback ran 206 tests and
+/// recorded none. Nothing where the pom chooses a path itself.
+fn maven_on_the_class_path(pom: &str) -> Option<String> {
+    if pom.contains("useModulePath") {
+        return None;
+    }
+    if let Some(at) = project_section_end(pom, "properties") {
+        return Some(format!(
+            "{}  {CLASS_PATH_PROPERTY}\n  {}",
+            &pom[..at],
+            &pom[at..]
+        ));
+    }
+    let at = pom.rfind("</project>")?;
+    Some(format!(
+        "{}  <properties>\n    {CLASS_PATH_PROPERTY}\n  </properties>\n{}",
+        &pom[..at],
+        &pom[at..]
+    ))
+}
+
 /// Where the project's own `<dependencies>` ends.
+fn project_dependencies_end(pom: &str) -> Option<usize> {
+    project_section_end(pom, "dependencies")
+}
+
+/// Where a section of the project's own ends, such as its `<dependencies>`.
 ///
 /// Not simply the last one. A pom's `<dependencyManagement>` holds a
 /// `<dependencies>` too, and so does every `<profile>` and every `<plugin>`;
@@ -1057,7 +1099,7 @@ fn maven_with_test_artifacts(
 /// something else to ask for rather than something the project depends on, so
 /// the module compiles exactly as it did before and the listener still cannot
 /// find the API it implements. Depth is what tells them apart.
-fn project_dependencies_end(pom: &str) -> Option<usize> {
+fn project_section_end(pom: &str, section: &str) -> Option<usize> {
     const NESTED: [&str; 4] = ["dependencyManagement", "profiles", "build", "reporting"];
     let bytes = pom.as_bytes();
     let mut depth = 0usize;
@@ -1080,7 +1122,7 @@ fn project_dependencies_end(pom: &str) -> Option<usize> {
             } else if !tag.ends_with('/') {
                 depth += 1;
             }
-        } else if name == "dependencies" && tag.starts_with('/') && depth == 0 {
+        } else if name == section && tag.starts_with('/') && depth == 0 {
             return Some(start);
         }
     }
@@ -1151,12 +1193,32 @@ fn gradle_with_launcher(
     // has no test source set and no configurations to add to -- is left alone.
     let mut body = String::new();
     if launcher {
-        body.push_str("        dependencies {\n");
-        body.push_str(&dependency(
+        // The version is a preference: the launcher goes with the JUnit the
+        // build ends up with, which a rule of its own may have lowered from
+        // what its files say.
+        let declared = dependency(
             "            ",
             "testImplementation",
-            coordinate("org.junit.platform", LAUNCHER_ARTIFACT, platform.clone()),
-        ));
+            coordinate("org.junit.platform", LAUNCHER_ARTIFACT, None),
+        );
+        let declared = match &platform {
+            Some(version) if kotlin => {
+                format!(
+                    "{} {{ version {{ prefer(\"{version}\") }} }}\n",
+                    declared.trim_end()
+                )
+            }
+            Some(version) => {
+                let declared =
+                    declared
+                        .trim_end()
+                        .replacen("testImplementation '", "testImplementation('", 1);
+                format!("{declared}) {{ version {{ prefer '{version}' }} }}\n")
+            }
+            None => declared,
+        };
+        body.push_str("        dependencies {\n");
+        body.push_str(&declared);
         body.push_str("        }\n");
     }
     if !junit4.is_empty() {
@@ -1522,6 +1584,23 @@ fn without_error_prone(build_file: &str) -> String {
     updated
 }
 
+/// Whether a Gradle build names Error Prone's plugin, in its root's script or
+/// its version catalog.
+fn names_error_prone(workspace: &Path) -> bool {
+    [
+        "build.gradle.kts",
+        "build.gradle",
+        "gradle/libs.versions.toml",
+    ]
+    .iter()
+    .filter_map(|name| fs::read_to_string(workspace.join(name)).ok())
+    .any(|text| {
+        ["net.ltgt.errorprone", "gradle-errorprone-plugin"]
+            .iter()
+            .any(|name| text.contains(name))
+    })
+}
+
 /// What makes a Gradle build run its tests each time it is started.
 ///
 /// Gradle skips a test task it finds up to date, or takes its result from the
@@ -1552,27 +1631,74 @@ fn gradle_tests_always_run(kotlin: bool) -> String {
         "\n// Added by Supercov: a test task Gradle finds up to date runs no test, and a\n// test that does not run records no coverage.\nallprojects {{\n{}{}}}\n{}",
         tasks("org.gradle.api.tasks.testing.Test"),
         tasks("org.gradle.api.tasks.JavaExec"),
-        java_compiles_for_its_target(kotlin),
+        java_compiles_in_the_copy(kotlin),
     )
 }
 
-/// What lets a Kotlin module that targets an older JVM than its JDK compile
-/// Supercov's Java. Such a build may set the target of its Java tasks alone,
-/// which nothing minds while it has no Java, and `javac` refuses a source
-/// level above the target. Set once every script has run, so that it is the
-/// last word and nothing is left to do as the task starts, which the
-/// configuration cache would refuse.
-fn java_compiles_for_its_target(kotlin: bool) -> String {
-    let class = "org.gradle.api.tasks.compile.JavaCompile";
-    let class = if kotlin {
-        format!("<{class}>()")
+/// What lets the copy's Java compile. Set once every script has run, so that
+/// it is the last word.
+///
+/// A Kotlin module that targets an older JVM than its JDK may set the target
+/// of its Java tasks alone, which nothing minds while it has no Java, and
+/// `javac` refuses a source level above the target. Nothing is left of that to
+/// do as the task starts, which the configuration cache would refuse.
+///
+/// And a build that fails on any warning would fail on one about Supercov's
+/// own code, as [`without_warnings_as_errors`] says, and Error Prone goes for
+/// what [`without_error_prone`] says. A plugin of the build may add either as
+/// well as a script, and through an argument provider: what one gives is
+/// known, and may be asked for, only as the task runs.
+fn java_compiles_in_the_copy(kotlin: bool) -> &'static str {
+    if kotlin {
+        GRADLE_JAVA_KOTLIN
     } else {
-        format!("({class})")
-    };
-    format!(
-        "gradle.projectsEvaluated {{\n    allprojects {{\n        tasks.withType{class}.configureEach {{\n            if (org.gradle.api.JavaVersion.toVersion(sourceCompatibility) > org.gradle.api.JavaVersion.toVersion(targetCompatibility)) {{\n                sourceCompatibility = targetCompatibility\n            }}\n        }}\n    }}\n}}\n"
-    )
+        GRADLE_JAVA_GROOVY
+    }
 }
+
+const GRADLE_JAVA_KOTLIN: &str = r#"gradle.projectsEvaluated {
+    allprojects {
+        tasks.withType<org.gradle.api.tasks.compile.JavaCompile>().configureEach {
+            if (org.gradle.api.JavaVersion.toVersion(sourceCompatibility) > org.gradle.api.JavaVersion.toVersion(targetCompatibility)) {
+                sourceCompatibility = targetCompatibility
+            }
+            options.compilerArgs = options.compilerArgs.filterNot { it == "-Werror" || it.startsWith("-Xplugin:ErrorProne") }
+            if (options.compilerArgumentProviders.isNotEmpty()) {
+                doFirst {
+                    val providers = (this as org.gradle.api.tasks.compile.JavaCompile).options.compilerArgumentProviders
+                    val given = providers.toList()
+                    providers.clear()
+                    given.forEach { one ->
+                        providers.add(org.gradle.process.CommandLineArgumentProvider { one.asArguments().filterNot { it == "-Werror" || it.startsWith("-Xplugin:ErrorProne") } })
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+
+const GRADLE_JAVA_GROOVY: &str = r#"gradle.projectsEvaluated {
+    allprojects {
+        tasks.withType(org.gradle.api.tasks.compile.JavaCompile).configureEach {
+            if (org.gradle.api.JavaVersion.toVersion(sourceCompatibility) > org.gradle.api.JavaVersion.toVersion(targetCompatibility)) {
+                sourceCompatibility = targetCompatibility
+            }
+            options.compilerArgs = options.compilerArgs.findAll { !(it.toString() ==~ /-Werror|-Xplugin:ErrorProne.*/) }
+            if (!options.compilerArgumentProviders.isEmpty()) {
+                doFirst { task ->
+                    def providers = task.options.compilerArgumentProviders
+                    def given = providers.collect()
+                    providers.clear()
+                    given.each { one ->
+                        providers.add({ one.asArguments().findAll { !(it.toString() ==~ /-Werror|-Xplugin:ErrorProne.*/) } } as org.gradle.process.CommandLineArgumentProvider)
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
 
 /// The Gradle builds a project's modules with tests belong to, by directory:
 /// the project's own, `.`, and each one below it, an included build or
@@ -1602,6 +1728,30 @@ fn gradle_builds(workspace: &Path, modules: &[JvmModule]) -> BTreeSet<String> {
         .into_iter()
         .chain(below.map(str::to_owned))
         .collect()
+}
+
+/// Beside Gradle's saved configuration in a copy: the copy that saved it.
+const CONFIGURATION_OWNER: &str = ".gradle/supercov-configuration";
+
+/// Leaves a Gradle build of the copy the configuration it saved itself, and
+/// none another directory did. Gradle's configuration cache holds every path
+/// in full and is taken up again wherever it is found, so with the project's
+/// own the copy's build ran the tests in the project, where nothing is
+/// measured, and took every file for up to date.
+fn keep_own_configuration(workspace: &Path, build: &str) -> Result<(), String> {
+    let directory = workspace.join(build);
+    let owner = directory.join(CONFIGURATION_OWNER);
+    let this = workspace.to_string_lossy();
+    if fs::read_to_string(&owner).is_ok_and(|owner| owner == this) {
+        return Ok(());
+    }
+    let saved = directory.join(".gradle/configuration-cache");
+    if saved.exists() {
+        // fault-site: jvm-run.keep-own-configuration.remove
+        fs::remove_dir_all(&saved).map_err(|error| format!("{}: {error}", saved.display()))?;
+    }
+    // fault-site: jvm-run.keep-own-configuration.write
+    write(&owner, &this)
 }
 
 /// The root script of one of a project's Gradle builds, as the copy has it.
@@ -1941,6 +2091,15 @@ fn instrument_prepared(
         });
         let text = with_catalog(&text, &catalog);
         let found = frameworks(&text)
+            // A build can name Kotest without its runner (a bundle of the
+            // catalog, a plugin of its own); its tests say whether they are
+            // Kotest's.
+            .filter(|_| {
+                !(text.contains("kotest")
+                    && imported
+                        .iter()
+                        .any(|name| name.starts_with("io.kotest.core.")))
+            })
             .or_else(|| {
                 imported_frameworks(&imported, || {
                     build != JvmBuild::Gradle || asks_for_the_platform(workspace, &project.files)
@@ -2061,6 +2220,7 @@ fn instrument_prepared(
             )?;
             if frameworks.platform || frameworks.junit4 {
                 write(&test.join("SupercovListener.java"), LISTENER_SOURCE)?;
+                write(&test.join("SupercovNames.java"), NAMES_SOURCE)?;
                 if strong.is_some() {
                     // fault-site: jvm-run.instrument-workspace.strong-driver
                     write(&test.join("SupercovStrong.java"), STRONG_SOURCE)?;
@@ -2102,6 +2262,9 @@ fn instrument_prepared(
     if ignores_jvm_target_mismatch(workspace, build, &project.files)? {
         relaxed.push("let Kotlin and Java compile for different JVM versions");
     }
+    if build == JvmBuild::Gradle && names_error_prone(workspace) {
+        relaxed.push("switched Error Prone off");
+    }
     let source_checks = if build == JvmBuild::Maven {
         source_checks(workspace)
     } else {
@@ -2126,29 +2289,40 @@ fn instrument_prepared(
             for module in modules
                 .iter()
                 .filter(|module| module.has_tests && !modular.contains(&module.directory))
-                // A TestNG module needs none of this: it already depends on
-                // the framework its own listener implements, and the launcher
-                // would only change which provider the build chooses.
-                .filter(|module| module.frameworks.platform || module.frameworks.junit4)
             {
-                let pom = workspace.join(&module.directory).join("pom.xml");
+                let directory = workspace.join(&module.directory);
+                let pom = directory.join("pom.xml");
                 let Ok(existing) = fs::read_to_string(&pom) else {
                     continue;
                 };
-                // A JUnit 4 module also needs the engine that runs JUnit 4
-                // tests on the platform; without it the launcher would find no
-                // engine at all.
-                let platform =
-                    maven_launcher_version(&workspace.join(&module.directory), &existing);
-                let updated = if module.frameworks.junit4 {
+                // A TestNG module needs no launcher: it already depends on
+                // the framework its own listener implements, and the launcher
+                // would only change which provider the build chooses. A JUnit
+                // 4 module also needs the engine that runs JUnit 4 tests on
+                // the platform; without it the launcher would find no engine
+                // at all.
+                let platform = maven_launcher_version(&directory, &existing);
+                let launched = if module.frameworks.junit4 {
                     added_vintage = true;
                     maven_with_vintage(&existing, platform)
-                } else {
+                } else if module.frameworks.platform {
                     maven_with_launcher(&existing, platform)
+                } else {
+                    None
                 };
-                if let Some(updated) = updated {
-                    write(&pom, &updated)?;
+                if launched.is_some() {
                     added_launcher = vec!["pom.xml".to_owned()];
+                }
+                let on_class_path = directory
+                    .join("src/main/java/module-info.java")
+                    .exists()
+                    .then(|| maven_on_the_class_path(launched.as_ref().unwrap_or(&existing)))
+                    .flatten();
+                if on_class_path.is_some() && !relaxed.contains(&ON_THE_CLASS_PATH) {
+                    relaxed.push(ON_THE_CLASS_PATH);
+                }
+                if let Some(updated) = on_class_path.or(launched) {
+                    write(&pom, &updated)?;
                 }
             }
         }
@@ -2161,6 +2335,7 @@ fn instrument_prepared(
                 .collect::<Vec<_>>();
             gradle_builds(workspace, &modules).iter().try_for_each(
                 |build| -> Result<(), String> {
+                    keep_own_configuration(workspace, build)?;
                     let script = gradle_script(workspace, build, &tested);
                     // fault-site: jvm-run.instrument-workspace.write-3
                     write(&workspace.join(&script.name), &script.text)?;
@@ -2211,6 +2386,7 @@ fn instrument_prepared(
                     .join("target/test-classes")
                     .join(FILTER_SERVICES_FILE),
             );
+            // fault-site: jvm-run.instrument-workspace.services
             write(
                 &resources.join(SERVICES_FILE),
                 &format!("{LISTENER_CLASS}\n"),
@@ -2497,9 +2673,10 @@ fn without_ids(classpath: &str) -> String {
     out
 }
 
-/// A test a second JVM ran under a name another already reported -- a class
-/// two `<junit>` tasks run, or two filesets both match -- is a run of its
-/// own, numbered: two runs cannot share a name.
+/// A test that ran under a name another already reported -- a class two
+/// `<junit>` tasks or two of surefire's executions run, a failed test run
+/// again, two tests with one display name -- is a run of its own, numbered:
+/// two runs cannot share a name.
 fn number_repeated_runs(forked: &mut [crate::owned_evidence::OwnedEvidence]) {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for evidence in forked.iter_mut() {
@@ -2598,13 +2775,13 @@ fn instrument_ant(
         &sources.join(PACKAGE_DIRECTORY).join("SupercovConfig.java"),
         &config,
     )?;
-    // fault-site: jvm-run.instrument-ant.write-4
-    write(
-        &listener_sources
-            .join(PACKAGE_DIRECTORY)
-            .join("SupercovListener.java"),
-        LISTENER_SOURCE,
-    )?;
+    for (name, text) in [
+        ("SupercovListener.java", LISTENER_SOURCE),
+        ("SupercovNames.java", NAMES_SOURCE),
+    ] {
+        // fault-site: jvm-run.instrument-ant.write-4
+        write(&listener_sources.join(PACKAGE_DIRECTORY).join(name), text)?;
+    }
     // fault-site: jvm-run.instrument-ant.write-5
     write(
         &listener_sources
@@ -3378,9 +3555,7 @@ pub fn run_direct_jvm(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut forked = forked;
-            if instrumented.build == JvmBuild::Ant {
-                number_repeated_runs(&mut forked);
-            }
+            number_repeated_runs(&mut forked);
             let mut evidence = merge_evidence(forked);
             merge_setups(&mut evidence);
             outcomes.extend(evidence.tests.iter().map(|test| {
@@ -4352,6 +4527,74 @@ mod tests {
         );
     }
 
+    /// The tests of a named Java module run on the class path in the copy,
+    /// where the listener is found, unless the pom chooses a path itself.
+    #[test]
+    fn a_named_module_s_tests_run_on_the_class_path() {
+        let property = "<surefire.useModulePath>false</surefire.useModulePath>";
+        let run = |pom: &str, named: &[&str]| {
+            let root = temporary_root("class-path");
+            write(&root.join("pom.xml"), pom).unwrap();
+            for file in named {
+                write(&root.join(file), "module app {}\n").unwrap();
+            }
+            // A second named module is said once with the first.
+            write(&root.join("more/pom.xml"), pom).unwrap();
+            for file in named {
+                write(&root.join("more").join(file), "module more {}\n").unwrap();
+            }
+            write(
+                &root.join("more/src/test/java/more/MoreTest.java"),
+                "package more;\n\nclass MoreTest {}\n",
+            )
+            .unwrap();
+            write(
+                &root.join("src/main/java/app/Api.java"),
+                "package app;\n\nclass Api { int size() { return 1; } }\n",
+            )
+            .unwrap();
+            write(
+                &root.join("src/test/java/app/ApiTest.java"),
+                "package app;\n\nclass ApiTest {}\n",
+            )
+            .unwrap();
+            let command = ["mvn".to_owned(), "test".to_owned()];
+            let instrumented =
+                instrument_workspace(&root, &root.join("evidence"), &command, false, None, None)
+                    .expect("instrument");
+            let text = fs::read_to_string(root.join("pom.xml")).unwrap();
+            fs::remove_dir_all(&root).ok();
+            (text, instrumented.relaxed == [ON_THE_CLASS_PATH])
+        };
+        let info = ["src/main/java/module-info.java"];
+        for framework in ["junit-jupiter", "testng"] {
+            let pom = format!(
+                "<project><build><properties></properties></build><dependencies><dependency><artifactId>{framework}</artifactId></dependency></dependencies></project>"
+            );
+            let (text, said) = run(&pom, &info);
+            assert!(
+                text.contains(&format!(
+                    "<properties>\n    {property}\n  </properties>\n</project>"
+                )),
+                "{text}"
+            );
+            assert!(said);
+            assert!(!run(&pom, &[]).1);
+        }
+        let (text, _) = run(
+            "<project><properties>\n    <a>1</a>\n  </properties></project>",
+            &info,
+        );
+        assert!(
+            text.contains(&format!("<a>1</a>\n    {property}\n  </properties>")),
+            "{text}"
+        );
+        let own = "<project><properties><surefire.useModulePath>true</surefire.useModulePath></properties></project>";
+        let (text, said) = run(own, &info);
+        assert!(!text.contains(property) && !said, "{text}");
+        assert_eq!(maven_on_the_class_path("<project/>"), None);
+    }
+
     /// A test two batches both run is reported twice, the second numbered.
     #[test]
     fn a_test_run_again_is_numbered() {
@@ -4609,6 +4852,8 @@ mod tests {
             "{kotlin}"
         );
         assert!(kotlin.contains("\nallprojects {\n"), "{kotlin}");
+        assert!(groovy.contains("/-Werror|-Xplugin:ErrorProne.*/"));
+        assert!(kotlin.contains("\"-Xplugin:ErrorProne\""));
         for (script, java) in [
             (groovy, "(org.gradle.api.tasks.compile.JavaCompile)"),
             (kotlin, "<org.gradle.api.tasks.compile.JavaCompile>()"),
@@ -4854,10 +5099,7 @@ mod tests {
         // A version catalog, by reference.
         let catalog = "[versions]\njunit = \"5.11.3\"\n\n[libraries]\njunit-jupiter = { module = \"org.junit.jupiter:junit-jupiter\", version.ref = \"junit\" }\n";
         let updated = gradle_with_launcher("plugins { id 'java' }\n", false, catalog, &[]).unwrap();
-        assert!(
-            updated.contains("junit-platform-launcher:1.11.3"),
-            "{updated}"
-        );
+        assert!(updated.contains("prefer '1.11.3'"), "{updated}");
         // Under the BOM, the launcher takes the version the BOM gives it.
         let bom = gradle_with_launcher(
             "dependencies { testImplementation(platform('org.junit:junit-bom:5.11.3')) }\n",
@@ -4866,10 +5108,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(
-            bom.contains("'org.junit.platform:junit-platform-launcher:1.11.3'"),
-            "{bom}"
-        );
+        assert!(bom.contains("prefer '1.11.3'"), "{bom}");
         // A version the script computes is the BOM's to give.
         let computed = gradle_with_launcher(
             "dependencies { testImplementation(platform(\"org.junit:junit-bom:$junit\")) }\n",
@@ -4957,7 +5196,7 @@ mod tests {
             gradle_with_launcher(groovy, false, "", &[]).expect("the launcher is missing");
         assert!(
             updated
-                .contains("testImplementation 'org.junit.platform:junit-platform-launcher:1.10.2'"),
+                .contains("testImplementation('org.junit.platform:junit-platform-launcher') { version { prefer '1.10.2' } }"),
             "{updated}"
         );
         // The project's own block survives: Gradle merges what we append.
@@ -4973,7 +5212,7 @@ mod tests {
         let updated = gradle_with_launcher(runtime_only, false, "", &[])
             .expect("a runtime-only declaration does not reach the compiler");
         assert!(
-            updated.contains("testImplementation 'org.junit.platform:junit-platform-launcher"),
+            updated.contains("testImplementation('org.junit.platform:junit-platform-launcher')"),
             "{updated}"
         );
         assert!(
@@ -4985,7 +5224,7 @@ mod tests {
         let updated = gradle_with_launcher(kotlin, true, "", &[]).expect("the launcher is missing");
         assert!(
             updated.contains(
-                "\"testImplementation\"(\"org.junit.platform:junit-platform-launcher:1.10.2\")"
+                "\"testImplementation\"(\"org.junit.platform:junit-platform-launcher\") { version { prefer(\"1.10.2\") } }"
             ),
             "the Kotlin DSL has no typed accessor inside allprojects:\n{updated}"
         );
@@ -5443,6 +5682,37 @@ mod tests {
             ] {
                 assert_eq!(made(script, test), expected, "{name} {script} {test}");
             }
+        }
+        // Kotest's assertions run on any framework, its specs on the platform
+        // alone, whatever the build calls either.
+        let asserted = format!("{kotlin_test}import io.kotest.matchers.shouldBe\n");
+        let spec =
+            "import io.kotest.core.spec.style.StringSpec\n\nclass ApiTest : StringSpec({})\n";
+        for (named, test, vintage) in [
+            ("io.kotest:kotest-assertions-core:5.9.1", &*asserted, true),
+            (
+                "junit:junit:4.13.2\")\n    testImplementation(\"io.kotest:kotest-assertions-core:5.9.1",
+                &*asserted,
+                true,
+            ),
+            ("io.kotest:kotest-runner-junit5:5.9.1", spec, false),
+            (
+                "junit:junit:4.13.2\")\n    testImplementation(\"io.kotest:kotest:4.0",
+                spec,
+                false,
+            ),
+        ] {
+            let (root, instrumented) = kotlin_module(
+                (
+                    "build.gradle.kts",
+                    &format!("dependencies {{\n    testImplementation(\"{named}\")\n}}\n"),
+                ),
+                &["src/main/kotlin/app/Api.kt"],
+                ("src/test/kotlin/app/ApiTest.kt", test),
+                "gradle test",
+            );
+            assert_eq!(instrumented.added_vintage, vintage, "{named}");
+            fs::remove_dir_all(&root).ok();
         }
         // Maven has no such choice to make: the pom names the variant.
         let (root, instrumented) = kotlin_module(
@@ -6205,6 +6475,7 @@ mod tests {
             "jvm-run.instrument-workspace.write-3",
             "jvm-run.instrument-workspace.write-4",
             "jvm-run.instrument-workspace.write-5",
+            "jvm-run.instrument-workspace.services",
             "jvm-run.instrument-workspace.kotlin-conditions",
             "jvm-run.instrument-workspace.jvm-target",
         ] {
@@ -6216,6 +6487,65 @@ mod tests {
             assert!(failed.is_err(), "{fault}");
             fs::remove_dir_all(&root).ok();
         }
+    }
+
+    /// The copy of a Gradle build that runs Error Prone goes without it, and
+    /// the run says so.
+    #[test]
+    fn a_gradle_build_with_error_prone_is_told_the_copy_goes_without() {
+        let plugin = "plugins { id 'java'; id 'net.ltgt.errorprone' version '4.1.0' }\n";
+        let named = "[libraries]\nerrorprone = { module = \"net.ltgt.gradle:gradle-errorprone-plugin\", version = \"4.1.0\" }\n";
+        for (script, catalog, off) in [
+            (plugin, "", true),
+            ("plugins { id 'java' }\n", named, true),
+            ("plugins { id 'java' }\n", "", false),
+        ] {
+            let root = temporary_root("error-prone");
+            write(&root.join("build.gradle"), script).unwrap();
+            write(&root.join("gradle/libs.versions.toml"), catalog).unwrap();
+            java_module(&root, "app", true);
+            let instrumented =
+                instrument_workspace(&root, &root.join("evidence"), &[], false, None, None)
+                    .expect("instrument");
+            assert_eq!(
+                instrumented.relaxed.contains(&"switched Error Prone off"),
+                off,
+                "{script} {catalog}"
+            );
+            fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    /// The copy's Gradle takes up no configuration saved in the project, whose
+    /// paths would lead back to it, and keeps the one it saved itself.
+    #[test]
+    fn a_copy_keeps_only_the_configuration_it_saved() {
+        let root = temporary_root("configuration-cache");
+        write(&root.join("settings.gradle"), "include 'app'\n").unwrap();
+        write(&root.join("build.gradle"), "plugins { id 'java' }\n").unwrap();
+        java_module(&root, "app", true);
+        let entry = root.join(".gradle/configuration-cache/key/entry.bin");
+        let other = root.join(".gradle/8.12/checksums.bin");
+        write(&entry, "the project's").unwrap();
+        write(&other, "kept").unwrap();
+        let prepare =
+            || instrument_workspace(&root, &root.join("evidence"), &[], false, None, None);
+        let fault = "fs.remove_dir_all#jvm-run.keep-own-configuration.remove";
+        assert!(crate::fault::during(fault, prepare).is_err());
+        let fault = "fs.write#jvm-run.keep-own-configuration.write";
+        assert!(crate::fault::during(fault, prepare).is_err());
+        prepare().expect("instrument");
+        assert!(!entry.exists() && other.exists());
+        write(&entry, "the copy's").unwrap();
+        prepare().expect("instrument");
+        assert!(entry.exists());
+        // Carried to a copy elsewhere, it is another directory's again.
+        let elsewhere = temporary_root("configuration-elsewhere");
+        fs::remove_dir_all(&elsewhere).ok();
+        fs::rename(&root, &elsewhere).unwrap();
+        keep_own_configuration(&elsewhere, ".").unwrap();
+        assert!(!elsewhere.join(".gradle/configuration-cache").exists());
+        fs::remove_dir_all(&elsewhere).ok();
     }
 
     /// An Ant build's copy: the runtime goes into the source root holding
@@ -6471,6 +6801,26 @@ mod tests {
         assert!(resources("both", SERVICES_FILE));
         assert!(resources("both", TESTNG_SERVICES_FILE));
         assert!(!resources("named", SERVICES_FILE));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A Maven module without tests is measured, and its pom left alone.
+    #[test]
+    fn a_maven_module_without_tests_keeps_its_pom() {
+        let root = temporary_root("maven-no-tests");
+        let pom = "<project><artifactId>a</artifactId></project>";
+        write(&root.join("pom.xml"), pom).unwrap();
+        write(
+            &root.join("src/main/java/app/A.java"),
+            "package app;\n\nclass A {\n    int f(int x) {\n        return x;\n    }\n}\n",
+        )
+        .unwrap();
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &[], false, None, None)
+                .expect("instrument");
+        assert_eq!(instrumented.project.instrumented.len(), 1);
+        assert!(instrumented.added_launcher.is_empty());
+        assert_eq!(fs::read_to_string(root.join("pom.xml")).unwrap(), pom);
         fs::remove_dir_all(&root).ok();
     }
 
