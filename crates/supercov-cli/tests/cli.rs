@@ -28449,6 +28449,10 @@ fn a_title_that_is_no_whole_text_loses_no_run() {
             .supercov(&["runs", "latest", "test", title])
             .succeeds();
         contains_all(&ran, &[title, "outcome passed", "/fee."]);
+        // unittest's mutants need `fork`, which Windows has not.
+        if cfg!(windows) && command[0] == "python3" {
+            continue;
+        }
         let judged = project
             .supercov(&[&["mutants", "--"], command].concat())
             .succeeds();
