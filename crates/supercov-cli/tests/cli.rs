@@ -31199,6 +31199,13 @@ console.log("seen=" + JSON.stringify({
         assert!(!early, "{fault}");
         assert_eq!(again, third, "{fault}");
     }
+    // Without the file it would wait in, it is started when all is ready.
+    let wait = project.root.join(".supercov/workspaces/wait.cjs");
+    std::fs::remove_file(&wait).unwrap();
+    let fault = "fs.rename#javascript-run.start-early.wait";
+    let (early, again) = seen(&[("SUPERCOV_TEST_FAULT", fault)]);
+    assert!(!early && !wait.exists());
+    assert_eq!(again, third);
     // A run that fails before its command leaves no process waiting.
     let failed = project.supercov_with(
         &["--", "seen"],

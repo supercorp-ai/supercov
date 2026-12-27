@@ -698,6 +698,7 @@ fn start_early(
             let watchdog = watchdog?;
             const WAIT: &str = include_str!("../runtime-assets/javascript/wait.cjs");
             if std::fs::read_to_string(&wait).ok().as_deref() != Some(WAIT) {
+                // fault-site: javascript-run.start-early.wait
                 crate::lifecycle::atomic_cache_write(&project, &wait, WAIT.as_bytes()).ok()?;
             }
             crate::early_start::EarlyStart::begin(

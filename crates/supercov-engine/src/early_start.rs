@@ -126,7 +126,7 @@ impl EarlyStart {
         let program = node_program(command, cwd, path)?;
         let directory = cwd.to_str()?.to_owned();
         let command = command.iter().map(OsString::from).collect::<Vec<_>>();
-        let (reader, gate) = io::pipe().ok()?;
+        let (reader, gate) = crate::fault::io("early-gate", io::ErrorKind::Other, io::pipe).ok()?;
         let wait = crate::javascript_run::node_option_value(&wait.display().to_string());
         let marker = supervision_marker();
         let descriptor = reader.as_raw_fd();
@@ -212,5 +212,112 @@ impl Drop for EarlyStart {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
+
+    use super::*;
+
+    fn words(command: &str) -> Vec<String> {
+        command.split(' ').map(str::to_owned).collect()
+    }
+
+    /// A directory of programs by their first line, and a Node.
+    fn programs() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "supercov-early-start-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (file, text) in [
+            ("bin/node", "ELF"),
+            ("bin/npx", "#!/usr/bin/env node\nrun()\n"),
+            ("bin/make", "ELF"),
+            ("bin/pnpm", "#!/bin/sh\nexec node\n"),
+            ("managed/node", "#!/bin/sh\nexec chosen\n"),
+            ("copy/bin/mocha", "#!/usr/bin/env node\nrun()\n"),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn only_a_node_program_that_reads_nothing_first_starts_early() {
+        let root = programs();
+        let copy = root.join("copy");
+        let found = |command: &str, path: &[&str]| {
+            let path = std::env::join_paths(path.iter().map(|part| root.join(part))).unwrap();
+            node_program(&words(command), &copy, Some(&path))
+        };
+        let bin = |name: &str| Some(root.join("bin").join(name));
+        assert_eq!(found("npx mocha --require x", &["bin"]), bin("npx"));
+        assert_eq!(found("node --test", &["bin"]), bin("node"));
+        assert_eq!(
+            found(
+                "node --import tsx --test test/a.ts --test-timeout=5",
+                &["bin"]
+            ),
+            bin("node")
+        );
+        for command in [
+            // A script it makes a whole path of, a file it reads.
+            "node test.js",
+            "node --test --env-file=.env",
+            "node --test -r ./setup.cjs",
+            // Not Node, or not known to be.
+            "make test",
+            "pnpm test",
+            "absent",
+            // The copy's own.
+            "bin/mocha",
+        ] {
+            assert_eq!(found(command, &["bin"]), None, "{command}");
+        }
+        // A version manager's, whose Node goes by the folder.
+        assert_eq!(found("node --test", &["managed", "bin"]), None);
+        assert_eq!(found("npx mocha", &["managed", "bin"]), None);
+        // A script with no Node to run it.
+        std::fs::copy(root.join("bin/npx"), root.join("managed/npx")).unwrap();
+        std::fs::remove_file(root.join("managed/node")).unwrap();
+        assert_eq!(found("npx mocha", &["managed"]), None);
+        assert_eq!(node_program(&[], &copy, None), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_process_that_cannot_start_early_is_left_for_later() {
+        let root = programs();
+        let copy = root.join("copy");
+        let begin = |copy: &Path, options: &str| {
+            let environment = [("PATH", root.join("bin").into_os_string())];
+            let environment = environment
+                .into_iter()
+                .chain([(NODE_OPTIONS, options.into())]);
+            let environment = environment.map(|(name, value)| (name.into(), value));
+            let nowhere = Path::new("/nowhere");
+            EarlyStart::begin(
+                &words("npx mocha"),
+                copy,
+                environment.collect(),
+                "",
+                nowhere,
+                nowhere,
+            )
+        };
+        assert!(begin(&copy, "--no-warnings").is_none());
+        let unnamed = PathBuf::from(OsString::from_vec(b"/copy-\xff".to_vec()));
+        assert!(begin(&unnamed, "").is_none());
+        for fault in ["early-gate", "parent-death-pipe"] {
+            assert!(crate::fault::during(fault, || begin(&copy, "")).is_none());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
