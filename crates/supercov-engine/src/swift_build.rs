@@ -476,6 +476,39 @@ impl Build<'_> {
         Ok(kept)
     }
 
+    /// Has every file here be the project's own or this build's: the same code
+    /// may be built by `swift test` and by Xcode, and each rewrites it.
+    fn claim(&mut self) -> Result<(), String> {
+        let mut others = packages_of(self.copy);
+        others.retain(|(place, _)| *place != self.place);
+        if others.is_empty() {
+            return Ok(());
+        }
+        for (place, other) in &others {
+            for (path, written) in &other.written {
+                let file = self.copy.join(path);
+                if is(&file, &written.to) {
+                    // fault-site: swift-build.claim
+                    fs::copy(place.join("authored").join(path), &file)
+                        .map_err(|error| failed(&file, error))?;
+                }
+            }
+        }
+        // What another build put back is written to again.
+        let package = &mut self.package;
+        let given_up = |path: &String, written: &Written| is(&self.copy.join(path), &written.from);
+        for (path, _) in package
+            .written
+            .extract_if(.., |path, it| given_up(path, it))
+        {
+            package.built.clear();
+            if let Some(source) = package.files.get_mut(&path) {
+                source.of.clear();
+            }
+        }
+        Ok(())
+    }
+
     /// Reads what the package is made of: from its manifest as the project has
     /// it, whose answer is kept for as long as that and its files are the same.
     fn describe(&mut self) -> Result<(), String> {
@@ -1085,6 +1118,7 @@ package.targets += [
     /// what the build said. What the package is made of is known before it is
     /// built, and so are the edits the compiler refuses.
     fn all(&mut self) -> Result<(bool, Said), String> {
+        self.claim()?;
         self.describe()?;
         self.ask()?;
         self.rewrite()?;

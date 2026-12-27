@@ -165,6 +165,61 @@ fn an_xcode_build_and_its_tests_may_be_two_commands() {
     assert!(!project.root.join("out/derived").exists());
 }
 
+/// A package that both `swift test` and Xcode test is rewritten by each from
+/// what the project has, and not from what the other made of it.
+#[test]
+fn a_package_is_measured_the_same_by_swift_and_by_xcode() {
+    if !xcode_is_here() {
+        return;
+    }
+    let project = Project::empty("xcode-package");
+    project.write(".gitignore", ".supercov/\n.build/\n");
+    project.write(
+        "Package.swift",
+        "// swift-tools-version:6.0
+import PackageDescription
+let package = Package(
+  name: \"Toll\", platforms: [.macOS(.v14)], products: [.library(name: \"Toll\", targets: [\"Toll\"])],
+  targets: [.target(name: \"Toll\"), .testTarget(name: \"TollTests\", dependencies: [\"Toll\"])])
+",
+    );
+    project.write(
+        "Sources/Toll/Toll.swift",
+        "public func toll(_ axles: Int) -> Int {
+  if axles > 2 {
+    return 9
+  }
+  return 4
+}
+",
+    );
+    project.write(
+        "Tests/TollTests/TollTests.swift",
+        "import Testing
+import Toll
+@Test func car() { #expect(toll(2) == 4) }
+",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("package");
+    let swift = ["--", "swift", "test"];
+    let xcode = "-- xcodebuild test -scheme Toll -destination platform=macOS";
+    let xcode = xcode.split(' ').collect::<Vec<_>>();
+    let measured = |command: &[&str]| {
+        project.supercov(command).succeeds();
+        let file = ["runs", "latest", "file", "Sources/Toll/Toll.swift"];
+        let said = project.supercov(&file).succeeds();
+        // All but the name of the run.
+        let lines = said.lines().filter(|line| !line.contains("run_"));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let first = measured(&swift);
+    assert!(first.contains('3'), "{first}");
+    for command in [&xcode[..], &swift, &xcode] {
+        assert_eq!(measured(command), first, "{command:?}");
+    }
+}
+
 /// What cannot be measured is built and tested as it is, and what does not
 /// compile fails as it does.
 #[test]
