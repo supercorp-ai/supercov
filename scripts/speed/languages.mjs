@@ -40,7 +40,7 @@ const edits = {
   go: (round) => `\nfunc supercovEdited() int { return ${round} }\n`,
   ruby: (round) => `\nmodule SupercovEdited\n  def self.value\n    ${round}\n  end\nend\n`,
   php: (round) => `\nfunction supercov_edited(): int\n{\n    return ${round};\n}\n`,
-  csharp: (round) => `\ninternal static class SupercovEdited\n{\n    internal static int Value() => ${round};\n}\n`,
+  csharp: (round) => `\nstatic class SupercovEdited\n{\n    internal static int Value() => ${round};\n}\n`,
   js: (round) => `\nfunction supercovEdited() {\n  return ${round};\n}\n`,
   jvm: (round) => `\n  static int supercovEdited() {\n    return ${round};\n  }\n`,
   // Exported: a compiler told to refuse unused functions does.
