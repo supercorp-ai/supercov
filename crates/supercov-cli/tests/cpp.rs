@@ -98,11 +98,13 @@ fn a_build_of_meson_is_set_up_again_in_the_copy() {
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let paths = std::env::join_paths(paths).unwrap().into_string().unwrap();
     let measures = |variables: &[(&str, &str)]| {
-        let mut settings = vec![("PATH", paths.as_str())];
-        settings.extend(variables);
-        let ran = project.supercov_with(&["--", "meson", "test", "-C", "build"], &settings);
-        assert_eq!(ran.code(), 0, "{}", ran.stderr());
-        let said = ran.stderr();
+        let mut command = project.supercov_command(&["--", "meson", "test", "-C", "build"]);
+        // A compiler named to these tests would be named to Meson.
+        command.env_remove("CC").env_remove("CXX");
+        command.env("PATH", &paths).envs(variables.iter().copied());
+        let ran = command.output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{said}");
         assert!(said.contains("coverage: 1 test(s) across 1"), "{said}");
     };
     measures(&[]);
