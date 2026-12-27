@@ -6,11 +6,15 @@ one machine, each from a checkout to its last verdict.
 
 Mull runs as its CTest tutorial has it: its compiler plugin and Clang's
 coverage in the build, a configuration file, and `mull-runner` once for each
-test program, all of one cache. With it Mull takes what one program did with a
-mutant for what the next would do, so its verdicts are those of one more run
-without. leveldb's tests write to files of one name, so its workers each
-get a directory of their own (apart.sh). Supercov runs as `supercov mutants --
-ctest`, with Clang and with GCC.
+test program, all of one cache. leveldb's tests write to files of one name, so
+its workers each get a directory of their own (apart.sh). Supercov runs as
+`supercov mutants -- ctest`, with Clang and with GCC.
+
+Mull's verdicts are those of one more run, which no time counts. As in its
+tutorial it takes what one program did with a mutant for what the next would
+do, passes over some that the tests reach, and has workers that write to one
+file (CLI11's too) fail each other's tests. So there it runs every mutant in
+every program, without the cache and the coverage, each worker apart.
 
 Needs Mull with its plugin, Clang, GCC, CMake, Ninja, Catch2 2 and SUPERCOV_BIN.
 """
@@ -119,8 +123,8 @@ def programs(build):
             yield test["name"], test["command"], values.get("WORKING_DIRECTORY", str(build)), given
 
 
-def mull(project, source, work, log, cached=True):
-    """Seconds, and a verdict for each place and mutator."""
+def mull(project, source, work, log, whole=False):
+    """Seconds, and a verdict for each place and mutator: every program's if `whole`."""
     build = work / "mull"
     shutil.rmtree(build, ignore_errors=True)
     settings = work / "mull.yml"
@@ -130,7 +134,7 @@ def mull(project, source, work, log, cached=True):
         lines += ["excludePaths:", *(f"  - '{path}'" for path in project["not_product"])]
     settings.write_text("\n".join(lines) + "\n")
     plugin = f"-O0 -fpass-plugin=/usr/lib/mull-ir-frontend-{LLVM} -g -grecord-command-line"
-    flags = f"{plugin} -fprofile-instr-generate -fcoverage-mapping"
+    flags = plugin if whole else f"{plugin} -fprofile-instr-generate -fcoverage-mapping"
     env = {"MULL_CONFIG": str(settings)}
     command = configured(project, source, build, "clang", flags, ["-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"])
     seconds = timed(command, log, env=env)
@@ -144,12 +148,12 @@ def mull(project, source, work, log, cached=True):
         runner = [
             "mull-runner", "--allow-surviving", "--no-output", "--include-not-covered", "--workers", JOBS,
             "--reporters", "SQLite", "--report-dir", reports, "--report-name", str(index),
-            *(["--cache-path", cache] if cached else ["--no-cache"]),
+            *(["--no-cache"] if whole else ["--cache-path", cache]),
             # Without this a program that takes 3 s is left out.
             "--timeout", "120000",
         ]
         around = {}
-        if project.get("apart"):
+        if whole or project.get("apart"):
             apart = work / "apart"
             shutil.rmtree(apart, ignore_errors=True)
             apart.mkdir()
@@ -246,9 +250,8 @@ def main():
             times[tool].append(round(seconds, 1))
             verdicts.setdefault(tool, found)
             print(name, tool, times[tool][-1], len(found), flush=True)
-    seconds, theirs = mull(project, source, work, out / "mull-whole.log", cached=False)
-    times["mull without its cache"].append(round(seconds, 1))
-    print(name, "mull without its cache", round(seconds, 1), len(theirs), flush=True)
+    seconds, theirs = mull(project, source, work, out / "mull-whole.log", whole=True)
+    print(name, "mull, every mutant in every program", round(seconds, 1), len(theirs), flush=True)
     verdicts["mull"] = theirs
     summary = {"project": name, "commit": project["commit"][:7], "seconds": times}
     summary["mutants"] = {tool: len(found) for tool, found in verdicts.items()}
@@ -256,7 +259,8 @@ def main():
         ours = verdicts[compiler]
         table, differ = collections.Counter(), []
         for at, verdict in sorted(theirs.items()):
-            other = ours.get(at, "not listed")
+            # Without coverage Mull does not know what no test reaches.
+            other = ours.get(at, "not listed").replace("not reached", "survived")
             table[verdict if other == verdict else f"{verdict} / {other}"] += 1
             if other != verdict:
                 differ.append(f"{at[0]}:{at[1]}:{at[2]} {at[3]}: Mull {verdict}, Supercov {other}")
