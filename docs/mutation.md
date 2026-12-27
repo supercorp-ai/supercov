@@ -1445,24 +1445,28 @@ that survives there runs them all.
 On GitHub's `ubuntu-24.04` runners (4 CPUs, .NET 10), 2026-12-27, both tools
 one after the other on one machine, Stryker.NET with as many tests at once as
 it was fastest with. Supercov's time is its measured run and the pass, builds
-included, the first time and then again:
+included, the first time and then again
+(`.github/workflows/mutation-csharp.yml`):
 
-| Project | Mutants | Stryker.NET | Supercov, first / again |
-| --- | ---: | ---: | ---: |
-| GuardClauses (xUnit) | 225 | 81.2 s | 20.3 / 11.3 s |
-| MoreLINQ (NUnit) | 2,198 | 240.8 s | 89.9 / 70.2 s |
-| FluentValidation (xUnit) | 4,744 | 2,028.5 s | 115.6 / 105.4 s |
-| Polly.Core (xUnit) | 1,047 | 1,097.6 s | 196.5 / 178.5 s |
-| Serilog (xUnit) | 2,087 | 651.7 s | 301.1 / 287.3 s |
+| Project | Mutants | Joined | The same | Stryker.NET | Supercov, first / again | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GuardClauses (xUnit) | 284 | 271 | 271 | 63.9 s | 16.5 / 9.1 s | 3.9x |
+| MoreLINQ (NUnit) | 2,424 | 2,171 | 2,155 | 238.8 s | 88.4 / 69.5 s | 2.7x |
+| FluentValidation (xUnit) | 4,871 | 4,605 | 4,598 | 2,468.6 s | 141.8 / 132.5 s | 17.4x |
+| Polly.Core (xUnit) | 1,051 | 937 | 937 | 851.4 s | 178.4 / 180.3 s | 4.8x |
+| Serilog (xUnit) | 2,358 | 2,175 | 2,057 | 620.4 s | 269.3 / 275.2 s | 2.3x |
 
-Of the mutants both tools judged, GuardClauses' 225 and MoreLINQ's 2,091 got
-the same verdict from both, and so did 4,546 of FluentValidation's 4,553, 989
-of Polly's 990 and 1,921 of Serilog's 2,034. The others were written into the
-source, one at a time, and the project's own tests run on it. They gave
-Supercov's verdict on all but one, which does not compile when written out.
-Stryker.NET counts 112 of Serilog's as killed by a test that compares compiled
-code, which any mutant switch changes; five of FluentValidation's are in a file
-that its test project compiles into itself.
+The last column is how many times as long Stryker.NET took as Supercov did the
+first time. Joined are the mutants that both tools gave a verdict on, so none
+that one of them could not compile.
+
+Each of the 141 that differ was written into the source, and the project's own
+tests run on it: 137 times they gave Supercov's verdict, and four do not
+compile when written out. Serilog's are killed for Stryker.NET by a test that
+compares compiled code, which any mutant's switch changes. MoreLINQ's are
+seven that Stryker.NET gave up waiting for and the tests pass with, and nine in
+a file that the test project compiles into itself, as five of
+FluentValidation's are.
 
 Where the tests of a web application cannot be set up twice in one process,
 Supercov takes longer than Stryker.NET: 1.4x as long on eShopOnWeb.
