@@ -1,7 +1,7 @@
 // What a failing test prints is what it prints without Supercov: the same
 // file, line and column under every failure, and no frame of Supercov's.
 //
-//   node scripts/failure-output.mjs python ruby go rust php csharp node ava tap
+//   node scripts/failure-output.mjs python ruby go rust php csharp dart node ava tap
 //
 // Each language gets the same small project: a function that refuses a short
 // key, a test that meets the refusal, and a test whose comparison fails. Its
@@ -280,6 +280,24 @@ const languages = {
     assert.deepEqual(lines(binary, ['--', 'cargo', 'test', '--', '--ignored'], { passes: true }), ignored, 'cargo test -- --ignored');
     console.log('[failure-output] cargo test reads as it does without Supercov');
   },
+};
+
+languages.dart = () => {
+  const root = project({
+    'pubspec.yaml': 'name: shop\npublish_to: none\n\nenvironment:\n  sdk: ^3.0.0\n\ndev_dependencies:\n  test: ^1.24.0\n',
+    // A `switch` and a loop first, whose probes stand before the lines below.
+    'lib/crypto.dart': "int kind(String key) {\n  for (final length in [0, 4]) {\n    if (key.length == length || length > 9) return length;\n  }\n  return switch (key.length) { > 9 => 2, _ => 1 };\n}\n\nString seal(String key, String body) {\n  if (key.length < 4) {\n    throw ArgumentError('key too short');\n  }\n  return kind(key) == 4 ? body.toUpperCase() : body;\n}\n",
+    'test/crypto_test.dart': "import 'package:shop/crypto.dart';\nimport 'package:test/test.dart';\n\nvoid main() {\n  test('refuses a short key', () => expect(seal('ab', 'x'), 'X'));\n  test('compares', () {\n    expect(seal('abcd', 'y'), 'Z');\n  });\n}\n",
+  });
+  // On Windows Flutter's `dart` is a batch file, which node starts by a shell.
+  const dart = process.platform === 'win32' ? 'dart.exe' : 'dart';
+  const got = spawnSync(dart, ['pub', 'get'], { cwd: root, encoding: 'utf8' });
+  assert.equal(got.status, 0, `failure-output needs Dart on PATH: ${got.error ?? got.stderr}`);
+  compare('dart test', root, dart, ['test', '--reporter=expanded', '--concurrency=1'], {
+    // A probe moves what follows it on its line, never to another line.
+    tidy: (line) => line.replace(/^\d\d:\d\d /u, '').replace(/( \d+):\d+ *(?= |$)/u, '$1'),
+    expects: [/^ *package:shop\/crypto\.dart 10 +seal$/u, /^ *test[\\/]crypto_test\.dart 7 +main\.<fn>$/u],
+  });
 };
 
 languages.php = () => {

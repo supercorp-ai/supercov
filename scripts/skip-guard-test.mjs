@@ -28,6 +28,7 @@ const required = {
   'test:jvm': ['SUPERCOV_REQUIRE_JVM'],
   'test:php': ['SUPERCOV_REQUIRE_PHP'],
   'test:csharp': ['SUPERCOV_REQUIRE_DOTNET'],
+  'test:dart': ['SUPERCOV_REQUIRE_DART'],
 };
 
 // A step is its `- run:` line and everything indented under it up to the next
