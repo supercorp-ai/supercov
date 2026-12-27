@@ -39,6 +39,7 @@ mod cpp_judge;
 mod cpp_lex;
 mod cpp_macros;
 mod cpp_manifest;
+mod cpp_msvc;
 pub mod cpp_mutants;
 pub mod cpp_natives;
 mod cpp_outline;

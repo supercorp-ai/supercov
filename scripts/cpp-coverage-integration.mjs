@@ -198,20 +198,23 @@ try {
 /** Programs that are tests by themselves, and what a build may ask of one. */
 function withoutAFramework() {
   const project = configured('program', []);
-  measured(project, ['ctest', '--test-dir', 'build']);
+  // Visual Studio's builds are of several configurations.
+  const several = /^CMAKE_CONFIGURATION_TYPES/mu.test(readFileSync(resolve(project, 'build/CMakeCache.txt'), 'utf8'));
+  const ctest = ['ctest', '--test-dir', 'build', ...(several ? ['-C', 'Debug'] : [])];
+  measured(project, ctest);
   assert.deepEqual(outcomes(project), { passed: 6, failed: 0, skipped: 0 });
   assertScenarios(project, { scenarios: PLAIN });
 
   // Again with nothing changed: nothing is compiled again.
-  const again = measured(project, ['ctest', '--test-dir', 'build']);
-  assert.doesNotMatch(`${again.stdout}${again.stderr}`, /Building C/u);
+  const again = measured(project, ctest);
+  assert.doesNotMatch(`${again.stdout}${again.stderr}`, several ? /number\.c\b/u : /Building C/u);
   assertScenarios(project, { scenarios: PLAIN });
 
   if (!windows) {
-    assertMutants(project, ['ctest', '--test-dir', 'build'], Object.values(LIVE));
+    assertMutants(project, ctest, Object.values(LIVE));
     // The copy has the programs of a run without mutants by then: they are
     // built once more.
-    measured(project, ['ctest', '--test-dir', 'build']);
+    measured(project, ctest);
   }
 
   // What a makefile builds and runs, and none of CMake's.
@@ -229,7 +232,7 @@ function withoutAFramework() {
   writeFileSync(words, `${readFileSync(words, 'utf8')}\nALWAYS int five()\n{\n    return 5;\n}\nstatic_assert(five() == 5, "five");\n`);
   const lists = resolve(project, 'CMakeLists.txt');
   writeFileSync(lists, `${readFileSync(lists, 'utf8')}\ntarget_compile_definitions(numbers PRIVATE ALWAYS=constexpr)\n`);
-  measured(project, ['ctest', '--test-dir', 'build']);
+  measured(project, ctest);
   assert.deepEqual(outcomes(project), { passed: 6, failed: 0, skipped: 0 });
   assert.deepEqual(testsOf(project, 'src/words.cpp:10'), ['word']);
   const limitations = query(project, ['file', 'src/words.cpp']).gapLines.flatMap((line) => line.limitations);

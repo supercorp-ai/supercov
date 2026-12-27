@@ -26,6 +26,8 @@ endfunction()
 
 if(FRAMEWORK STREQUAL "googletest")
   set(GOOGLETEST_VERSION "v1.15.2" CACHE STRING "")
+  # On Windows the library has to use the C library the tests do.
+  set(gtest_force_shared_crt ON CACHE BOOL "")
   FetchContent_Declare(googletest
     URL https://github.com/google/googletest/archive/refs/tags/${GOOGLETEST_VERSION}.tar.gz)
   FetchContent_MakeAvailable(googletest)
