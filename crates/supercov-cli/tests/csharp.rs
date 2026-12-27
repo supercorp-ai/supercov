@@ -312,7 +312,7 @@ fn tested(label: &str, framework: &str) -> Project {
 }
 
 const TESTS: [&str; 4] = ["--", "dotnet", "test", "tests/Checks"];
-const PASS: [&str; 5] = ["runs", "latest", "mutants", "test", "--all"];
+const PASS: [&str; 4] = ["runs", "latest", "mutants", "test"];
 
 /// Each mutant's verdict in the latest run, without its file, and why.
 fn verdicts(project: &Project) -> BTreeMap<String, (String, String)> {

@@ -190,3 +190,77 @@ impl Drop for Worker {
         let _ = fs::remove_file(&self.log);
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use serde_json::json;
+
+    use super::*;
+
+    /// Asks a process that does as `script` says, in a shell: what it said.
+    fn asked(script: &str, limit: Duration, stopped: bool) -> Said {
+        let made = tempfile::tempdir().unwrap();
+        let dotnet = made.path().join("dotnet");
+        std::fs::write(&dotnet, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&dotnet, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tests = Tests {
+            dotnet,
+            directory: made.path().to_owned(),
+            assembly: "Checks".into(),
+            own: vec!["Shop".into()],
+            environment: vec![("PATH".into(), "/bin:/usr/bin".into())],
+            logs: made.path().to_owned(),
+        };
+        let mut worker = Worker::start(&tests, 7).unwrap();
+        let said = worker.ask(&json!({ "do": "run" }), limit, &|| stopped);
+        assert!(made.path().join("tests-7.log").is_file());
+        drop(worker);
+        assert!(!made.path().join("tests-7.log").exists());
+        said
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_process_says_what_came_of_a_mutant() {
+        let answers = r#"read asked; case "$asked $*" in *run*exec*--runtimeconfig*Checks.dll" Shop") echo '{"ran":3,"killer":"Tests.One","sure":"yes"}';; esac; sleep 60"#;
+        let Said::Answer(answer) = asked(answers, LONG, false) else {
+            panic!("no answer");
+        };
+        assert_eq!((answer.ran, answer.sure.as_str()), (3, "yes"));
+        assert_eq!(answer.killer.as_deref(), Some("Tests.One"));
+    }
+
+    #[test]
+    fn a_process_that_says_nothing_hangs_ended_or_is_stopped() {
+        for (script, limit, stopped, expected) in [
+            // The test it was running, or what runs outside them.
+            (
+                r#"echo '{"hangs":"Tests.One"}'; sleep 60"#,
+                LONG,
+                false,
+                "Hangs(Some(\"Tests.One\"))",
+            ),
+            (
+                r#"echo '{"hangs":""}'; sleep 60"#,
+                LONG,
+                false,
+                "Hangs(None)",
+            ),
+            ("sleep 60", Duration::from_millis(150), false, "Hangs(None)"),
+            ("sleep 60", LONG, true, "Stopped"),
+            // Its first words, not where they were said from.
+            (
+                "printf 'Thrown: no\\n\\n   at A\\n at B\\n at C\\n at D\\n' >&2",
+                LONG,
+                false,
+                "Ended(\"Thrown: no at A at B at C\")",
+            ),
+        ] {
+            let said = asked(script, limit, stopped);
+            assert_eq!(format!("{said:?}"), expected, "{script}");
+        }
+    }
+}
