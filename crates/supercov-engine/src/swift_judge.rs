@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::child_signal_guard::{ChildSignalGuard, register_group, status};
+use crate::child_signal_guard::{
+    ChildSignalGuard, kill_group, process_group, register_group, status,
+};
 use crate::fault_fs as fs;
 use crate::fault_process::Launch as _;
 use crate::strong_driver::{PHASE, STOPPED_AT};
@@ -457,6 +459,7 @@ fn workers() -> usize {
 
 /// How much memory one test process may take before it is taken for one that
 /// does not end: its part of the machine's, and no less than one gigabyte.
+#[cfg(unix)]
 fn memory_of_one(workers: usize) -> u64 {
     // SAFETY: `sysconf` reads no memory of this program's.
     let (pages, size) = unsafe {
@@ -467,6 +470,12 @@ fn memory_of_one(workers: usize) -> u64 {
     };
     let whole = u64::try_from(pages).unwrap_or_default() * u64::try_from(size).unwrap_or_default();
     (whole / (workers as u64 + 1)).max(1 << 30)
+}
+
+/// Swift is not measured where this is not known.
+#[cfg(not(unix))]
+fn memory_of_one(_workers: usize) -> u64 {
+    u64::MAX
 }
 
 /// How much memory a process has, where the system says it.
@@ -485,13 +494,18 @@ fn memory_of(pid: u32) -> Option<u64> {
     (failed == 0).then(|| unsafe { usage.assume_init() }.ri_phys_footprint)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn memory_of(pid: u32) -> Option<u64> {
     let said = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
     let pages = said.split(' ').nth(1)?.parse::<u64>().ok()?;
     // SAFETY: `sysconf` reads no memory of this program's.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     Some(pages * u64::try_from(size).ok()?)
+}
+
+#[cfg(not(unix))]
+fn memory_of(_pid: u32) -> Option<u64> {
+    None
 }
 
 /// The environment that `swift test` gives the tests it starts, as far as they
@@ -1050,7 +1064,7 @@ pub(crate) fn watched(
         return failed("no pipe could be made".into());
     };
     command.stdin(Stdio::null()).stdout(write).stderr(other);
-    std::os::unix::process::CommandExt::process_group(command, 0);
+    process_group(command);
     let started = Instant::now();
     // fault-site: swift-judge.start
     let launched = command.launch();
@@ -1107,7 +1121,7 @@ pub(crate) fn watched(
         }
     };
     // What it started and left behind would keep the pipe open.
-    kill_group(child.id());
+    kill_group(&mut child);
     if status.is_none() {
         let _ = child.wait();
     }
@@ -1123,14 +1137,6 @@ pub(crate) fn watched(
         }
     };
     (ended, heard.ran)
-}
-
-fn kill_group(leader: u32) {
-    // SAFETY: a negative number names the group that the child leads, made
-    // for it when it was started; one that is gone is no error.
-    unsafe {
-        libc::kill(-leader.cast_signed(), libc::SIGKILL);
-    }
 }
 
 #[cfg(test)]
