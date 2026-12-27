@@ -18,3 +18,8 @@ export function nativeTarballName(packageName, version) {
 export function nativeChecksumName(packageName) {
   return `${nativePackageStem(packageName)}.checksums.json`;
 }
+
+// How large the program may be, compressed as every channel ships it. It holds
+// each language's grammar, instrumenter and runtime, so every new language
+// makes it larger. Look at what grew before raising this.
+export const compressedBinaryLimit = 20 * 1024 * 1024;
