@@ -812,8 +812,12 @@ fn run_javascript(
     // Supercov's runtime is written while the project is read and copied.
     let beside =
         crate::workspace::beside_copy(&root, cleanup.lock()).map_err(|error| error.to_string())?;
-    let at = beside("dependencies");
-    let dependencies = crate::workspace::Dependencies::start(&root, &request.command, at);
+    let dependencies = crate::workspace::Dependencies::start(
+        &root,
+        &request.command,
+        beside("dependencies"),
+        prior_workspace.clone(),
+    );
     let runtime = RuntimeFiles::start(beside("runtime"), &collector_id);
     let repository = crate::workspace::WorkspaceRepository::start(&root, beside("repository"));
     let environment = std::env::vars().collect::<BTreeMap<_, _>>();

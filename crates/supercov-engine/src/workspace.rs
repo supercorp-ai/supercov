@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fault_fs::{self as fs, OpenOptions};
 use crate::lifecycle::{LifecycleError, ProjectLock, remove_scratch_tree_deferred};
+use crate::links::{Links, remove};
 use crate::source_view::sorted_entries;
 
 pub(crate) const WORKSPACE_MARKER: &str = ".supercov-workspace-store";
@@ -223,7 +224,7 @@ pub(crate) fn file_url_from_slash_path(slash_path: &str) -> String {
     url
 }
 
-fn io_error(path: &Path, source: io::Error) -> WorkspaceError {
+pub(crate) fn io_error(path: &Path, source: io::Error) -> WorkspaceError {
     WorkspaceError::Io {
         path: path.to_owned(),
         source,
@@ -300,6 +301,7 @@ fn link_repository_around<Operations: WorkspaceOperations>(
         return Vec::new();
     };
     let mut around = Around {
+        root,
         beside,
         tree: &tree,
         copy: tree_around(workspace, &project),
@@ -366,6 +368,7 @@ pub(crate) struct Whole {
 
 /// What is around a package's copy, as it is laid out.
 struct Around<'a, Operations> {
+    root: &'a Path,
     #[cfg_attr(windows, allow(dead_code))]
     beside: &'a Beside,
     tree: &'a Path,
@@ -380,6 +383,11 @@ struct Around<'a, Operations> {
 impl<Operations: WorkspaceOperations> Around<'_, Operations> {
     /// Lays out what `directory` of the tree has, except the project.
     fn level(&mut self, directory: &Path) {
+        // The last run's `node_modules`, where the checkout has none now.
+        let modules = directory.join("node_modules");
+        if fs::symlink_metadata(self.tree.join(&modules)).is_err() {
+            let _ = remove(self.root, &self.copy.join(&modules));
+        }
         // fault-site: workspace.link-repository-around
         let entries = fs::read_dir(self.tree.join(directory))
             .into_iter()
@@ -410,15 +418,15 @@ impl<Operations: WorkspaceOperations> Around<'_, Operations> {
         }
     }
 
+    /// Makes the copy's `local` what it is to be, whatever the last run left
+    /// there.
     fn entry(&mut self, local: &Path) {
         let (from, to) = (self.tree.join(local), self.copy.join(local));
-        if fs::symlink_metadata(&to).is_ok() {
-            return;
-        }
         #[cfg(unix)]
         if self.is_made(local, &from, &to) {
             return;
         }
+        let _ = remove(self.root, &to);
         let directory = fs::metadata(&from).is_ok_and(|metadata| metadata.is_dir());
         // Windows: a file link needs a privilege a junction does not.
         if create_link(&from, &to, directory).is_err() && !directory {
@@ -438,21 +446,19 @@ impl<Operations: WorkspaceOperations> Around<'_, Operations> {
             return false;
         }
         let made = self.written_down(to).and_then(|()| {
+            if names {
+                return Linking::of(self.root, self.beside, local).modules(from, to);
+            }
+            // fault-site: workspace.around.remove
+            remove(self.root, to)?;
             if whole {
                 return self.whole(local, from, to);
             }
             // fault-site: workspace.around.create-dir
             fs::create_dir(to).map_err(|error| io_error(to, error))?;
-            if names {
-                let mut linking = Linking::of(self.beside, local, to);
-                return link_modules(from, &mut linking);
-            }
             self.level(local);
             Ok(())
         });
-        if made.is_err() {
-            let _ = fs::remove_file(to).or_else(|_| fs::remove_dir_all(to));
-        }
         made.is_ok()
     }
 
@@ -974,7 +980,7 @@ fn copy_project<Operations: WorkspaceOperations>(
                 Some(dependencies) => dependencies.place(&to)?,
                 None => {
                     let beside = Beside::linked(roots.canonical_source);
-                    let own = link_dependencies(roots.source, &beside, &to)?;
+                    let own = link_dependencies(roots.source, &beside, None, &to)?;
                     (own.unwrap_or_default(), beside)
                 }
             };
@@ -1306,7 +1312,8 @@ fn link_nested_node_modules(
     for package in entries {
         let link = destination.join(package.file_name());
         if package.file_name() == ".bin" && package.path().is_dir() {
-            link_tools(&package.path(), &link, |_| None)?;
+            // fault-site: workspace.link-nested-node-modules.tools
+            link_tools(&package.path(), Links::at(source, link)?, |_| None)?;
             continue;
         }
         // fault-site: workspace.link-nested-node-modules.create-link
@@ -1397,11 +1404,12 @@ fn link_own_packages(
 /// A `node_modules` as it is made for a copy.
 #[cfg_attr(windows, allow(dead_code))]
 struct Linking<'a> {
+    /// The project in whose store the copy is.
+    root: &'a Path,
     packages: &'a Packages,
     dependents: &'a Dependents,
     /// Which one it is, by its path in the tree.
     modules: &'a Path,
-    made: &'a Path,
     /// The entries that lead to a package in the copy.
     here: BTreeSet<PathBuf>,
     /// The project's own, to be linked later.
@@ -1409,15 +1417,55 @@ struct Linking<'a> {
 }
 
 impl<'a> Linking<'a> {
-    fn of(beside: &'a Beside, modules: &'a Path, made: &'a Path) -> Self {
+    fn of(root: &'a Path, beside: &'a Beside, modules: &'a Path) -> Self {
         Self {
+            root,
             packages: &beside.packages,
             dependents: &beside.dependents,
             modules,
-            made,
             here: BTreeSet::new(),
             own: Vec::new(),
         }
+    }
+
+    /// Makes `made` what the copy has for the `node_modules` at `source`. One
+    /// that the last run left there is corrected. Where that fails, as for
+    /// what a command let nobody remove, it is made anew.
+    fn modules(&mut self, source: &Path, made: &Path) -> Result<(), WorkspaceError> {
+        let is_there = fs::symlink_metadata(made).is_ok();
+        let linked = self.link_modules(source, made);
+        if linked.is_ok() || !is_there {
+            return linked;
+        }
+        // fault-site: workspace.link-modules.anew
+        remove(self.root, made)?;
+        self.here.clear();
+        self.own.clear();
+        self.link_modules(source, made)
+    }
+
+    fn link_modules(&mut self, source: &Path, made: &Path) -> Result<(), WorkspaceError> {
+        // fault-site: workspace.link-modules.directory
+        let mut links = Links::at(self.root, made.to_owned())?;
+        let mut tools = None;
+        // fault-site: workspace.link-modules.read-dir
+        for entry in sorted_entries(source).map_err(|error| io_error(source, error))? {
+            let target = entry.path();
+            if entry.file_name() == ".bin"
+                && fs::metadata(&target).is_ok_and(|metadata| metadata.is_dir())
+            {
+                tools = Some(target);
+            } else {
+                self.entry(&entry, &mut links)?;
+            }
+        }
+        if let Some(tools) = tools {
+            // fault-site: workspace.link-modules.tools
+            let to = links.directory(".bin".as_ref())?;
+            link_tools(&tools, to, |tool| self.tool_here(tool))?;
+        }
+        // fault-site: workspace.link-modules.done
+        links.done()
     }
 
     /// What `tool`, a link in the project's `.bin`, says, where that leads to
@@ -1443,34 +1491,36 @@ impl Linking<'_> {
         self.modules.parent() == Some(&self.packages.project)
     }
 
-    fn entry(&mut self, entry: &fs::DirEntry) -> Result<(), WorkspaceError> {
+    fn entry(&mut self, entry: &fs::DirEntry, links: &mut Links<'_>) -> Result<(), WorkspaceError> {
         let name = PathBuf::from(entry.file_name());
         if self.dependents.any_in(&self.modules.join(&name)) {
-            self.store(entry)
+            self.store(entry, links)
         } else {
-            self.package(entry, &name)
+            self.package(entry, &name, links)
         }
     }
 
-    /// Links one entry at `link`, its path in the `node_modules`, to the
-    /// project's entry. A scope directory (`@acme/`) is mirrored and its
-    /// packages linked the same way.
-    fn package(&mut self, entry: &fs::DirEntry, link: &Path) -> Result<(), WorkspaceError> {
+    /// Links one entry to the project's, in `links`. Its path in the
+    /// `node_modules` is `link`. A scope directory (`@acme/`) is mirrored and
+    /// its packages linked the same way.
+    fn package(
+        &mut self,
+        entry: &fs::DirEntry,
+        link: &Path,
+        links: &mut Links<'_>,
+    ) -> Result<(), WorkspaceError> {
         let (target, at) = (entry.path(), self.modules.join(link));
-        let to = &self.made.join(link);
+        let name = &entry.file_name();
         let kind = fs::file_type(entry).map_err(|error| io_error(&target, error))?;
-        let scope = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with('@'));
-        if scope && kind.is_dir() {
-            // fault-site: workspace.link-package.create-dir-all
-            fs::create_dir_all(to).map_err(|error| io_error(to, error))?;
+        if is_scope(name) && kind.is_dir() {
+            // fault-site: workspace.link-package.scope
+            let mut links = links.directory(name)?;
             // fault-site: workspace.link-package.read-dir
-            let packages = sorted_entries(&target).map_err(|error| io_error(&target, error))?;
-            return packages
-                .iter()
-                .try_for_each(|package| self.package(package, &link.join(package.file_name())));
+            for package in sorted_entries(&target).map_err(|error| io_error(&target, error))? {
+                self.package(&package, &link.join(package.file_name()), &mut links)?;
+            }
+            // fault-site: workspace.link-package.scope-done
+            return links.done();
         }
         if kind.is_symlink() {
             // fault-site: workspace.link-package.read-link
@@ -1487,7 +1537,7 @@ impl Linking<'_> {
                     text
                 };
                 // fault-site: workspace.link-package.create-link-in-copy
-                return create_link(&text, to, false).map_err(|error| io_error(to, error));
+                return links.link(name, &text);
             }
             if self.is_the_projects()
                 && let Ok(resolved) = canonicalize_simplified(&target)
@@ -1506,53 +1556,106 @@ impl Linking<'_> {
                     local: local.to_owned(),
                     entry: target,
                 });
+                // fault-site: workspace.link-package.free-own
+                return links.free(name).map(drop);
+            }
+        } else if self.dependents.hold(&at) {
+            // fault-site: workspace.link-package.free-whole
+            if linked_directory(&target, &links.free(name)?) {
+                self.here.insert(link.into());
                 return Ok(());
             }
-        } else if self.dependents.hold(&at) && linked_directory(&target, to) {
-            self.here.insert(link.into());
-            return Ok(());
         }
         // fault-site: workspace.link-package.create-link
-        create_link(&target, to, false).map_err(|error| io_error(to, error))
+        links.link(name, &target)
     }
 
     /// The store at `entry`, of which the copy has one package or more whole:
     /// a link to each of the others.
-    fn store(&mut self, entry: &fs::DirEntry) -> Result<(), WorkspaceError> {
+    fn store(&mut self, entry: &fs::DirEntry, links: &mut Links<'_>) -> Result<(), WorkspaceError> {
         let (store, name) = (entry.path(), PathBuf::from(entry.file_name()));
-        let made = self.made.join(&name);
-        // fault-site: workspace.link-store.create-dir
-        fs::create_dir(&made).map_err(|error| io_error(&made, error))?;
+        // fault-site: workspace.link-store.directory
+        let mut links = links.directory(name.as_os_str())?;
         // fault-site: workspace.link-store.read-dir
         for package in sorted_entries(&store).map_err(|error| io_error(&store, error))? {
-            let (target, local) = (package.path(), name.join(package.file_name()));
-            let to = self.made.join(&local);
+            let (target, own_name) = (package.path(), &package.file_name());
+            let local = name.join(own_name);
             // What every package finds is links to the others.
-            let shared = package.file_name() == "node_modules";
-            let whole = shared || self.dependents.hold(&self.modules.join(&local));
-            if whole && linked_directory(&target, &to) {
-                let within = if shared {
-                    local
-                } else {
-                    local.join("node_modules")
-                };
-                self.own_in_store(&within)?;
+            if own_name == "node_modules" {
+                self.shared(&target, &local, &mut links)?;
                 continue;
             }
+            if self.dependents.hold(&self.modules.join(&local)) {
+                // fault-site: workspace.link-store.free
+                let to = links.free(own_name)?;
+                if linked_directory(&target, &to) {
+                    self.own_in_store(&to.join("node_modules"), &local.join("node_modules"))?;
+                    continue;
+                }
+            }
             // fault-site: workspace.link-store.create-link
-            create_link(&target, &to, false).map_err(|error| io_error(&to, error))?;
+            links.link(own_name, &target)?;
         }
-        Ok(())
+        // fault-site: workspace.link-store.done
+        links.done()
     }
 
-    /// Takes the links to the project's own packages out of `within`, a
-    /// directory of a store the copy has whole: they are linked later.
-    fn own_in_store(&mut self, within: &Path) -> Result<(), WorkspaceError> {
+    /// Makes in `links` what `source` is, a directory of links in a store,
+    /// with each link as it is there. `within` is its path in the
+    /// `node_modules`.
+    fn shared(
+        &mut self,
+        source: &Path,
+        within: &Path,
+        links: &mut Links<'_>,
+    ) -> Result<(), WorkspaceError> {
+        let name = within.file_name().expect("a directory has a name");
+        // fault-site: workspace.link-shared.directory
+        let mut links = links.directory(name)?;
+        // fault-site: workspace.link-shared.read-dir
+        for entry in sorted_entries(source).map_err(|error| io_error(source, error))? {
+            let (target, name) = (entry.path(), &entry.file_name());
+            let link = within.join(name);
+            // fault-site: workspace.link-shared.read-link
+            let Ok(text) = fs::read_link(&target) else {
+                if is_scope(name) {
+                    self.shared(&target, &link, &mut links)?;
+                } else if name == ".bin" {
+                    // fault-site: workspace.link-shared.tools
+                    link_tools(&target, links.directory(name)?, |_| None)?;
+                } else {
+                    // fault-site: workspace.link-shared.create-link
+                    links.link(name, &target)?;
+                }
+                continue;
+            };
+            if self.is_the_projects()
+                && let Some(local) = self.packages.own(&self.modules.join(&link), &text)
+            {
+                // fault-site: workspace.link-shared.free-own
+                links.free(name)?;
+                self.own.push(OwnPackage {
+                    link,
+                    local,
+                    entry: target,
+                });
+            } else {
+                // fault-site: workspace.link-shared.create-link-in-copy
+                links.link(name, &text)?;
+            }
+        }
+        // fault-site: workspace.link-shared.done
+        links.done()
+    }
+
+    /// Takes the links to the project's own packages out of `there`, a
+    /// directory of links the copy has whole: they are linked later. `within`
+    /// is its path in the `node_modules`.
+    fn own_in_store(&mut self, there: &Path, within: &Path) -> Result<(), WorkspaceError> {
         if !self.is_the_projects() {
             return Ok(());
         }
-        let there = self.made.join(within);
-        for (link, local) in self.packages.own_links(&there, &self.modules.join(within)) {
+        for (link, local) in self.packages.own_links(there, &self.modules.join(within)) {
             let made = there.join(&link);
             // fault-site: workspace.link-store.remove-link
             fs::remove_file(&made).map_err(|error| io_error(&made, error))?;
@@ -1566,8 +1669,8 @@ impl Linking<'_> {
 
 #[cfg(windows)]
 impl Linking<'_> {
-    fn entry(&mut self, entry: &fs::DirEntry) -> Result<(), WorkspaceError> {
-        let (target, to) = (entry.path(), self.made.join(entry.file_name()));
+    fn entry(&mut self, entry: &fs::DirEntry, links: &mut Links<'_>) -> Result<(), WorkspaceError> {
+        let (target, to) = (entry.path(), links.free(&entry.file_name())?);
         let file_type = fs::file_type(entry).map_err(|error| io_error(&target, error))?;
         let resolved = if file_type.is_symlink() {
             canonicalize_simplified(&target).map_err(|error| io_error(&target, error))?
@@ -1587,25 +1690,10 @@ impl Linking<'_> {
     }
 }
 
-/// Links what the `node_modules` at `source` has into the one that `linking`
-/// makes.
-fn link_modules(source: &Path, linking: &mut Linking<'_>) -> Result<(), WorkspaceError> {
-    let mut tools = None;
-    // fault-site: workspace.link-modules.read-dir
-    for entry in sorted_entries(source).map_err(|error| io_error(source, error))? {
-        let target = entry.path();
-        if entry.file_name() == ".bin"
-            && fs::metadata(&target).is_ok_and(|metadata| metadata.is_dir())
-        {
-            tools = Some(target);
-        } else {
-            linking.entry(&entry)?;
-        }
-    }
-    tools.map_or(Ok(()), |tools| {
-        let here = |tool: &Path| linking.tool_here(tool);
-        link_tools(&tools, &linking.made.join(".bin"), here)
-    })
+/// Whether `name`, in a `node_modules`, is a scope's: `@acme`.
+#[cfg(unix)]
+fn is_scope(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"@")
 }
 
 /// The workspace's own `node_modules/.bin`: every tool of the project's, and
@@ -1617,23 +1705,23 @@ fn link_modules(source: &Path, linking: &mut Linking<'_>) -> Result<(), Workspac
 /// `here` gives the text of a link that holds in the copy as it is.
 fn link_tools(
     tools: &Path,
-    to: &Path,
+    mut to: Links<'_>,
     #[cfg_attr(windows, allow(unused_variables))] here: impl Fn(&Path) -> Option<PathBuf>,
 ) -> Result<(), WorkspaceError> {
-    // fault-site: workspace.link-tools.create-dir-all
-    fs::create_dir_all(to).map_err(|error| io_error(to, error))?;
     let judges = crate::source_tools::source_tools();
     let binary = crate::source_tools::launching_binary();
     // fault-site: workspace.link-tools.read-dir
     for entry in sorted_entries(tools).map_err(|error| io_error(tools, error))? {
-        let (tool, link) = (entry.path(), to.join(entry.file_name()));
-        let launcher = binary.as_deref().and_then(|binary| {
-            crate::source_tools::launcher_for(&judges, binary, tools, &entry.file_name())
-        });
+        let (tool, name) = (entry.path(), &entry.file_name());
+        let launcher = binary
+            .as_deref()
+            .and_then(|binary| crate::source_tools::launcher_for(&judges, binary, tools, name));
         if let Some(launcher) = launcher {
+            // fault-site: workspace.link-tools.free
+            let to = to.free(name)?;
             // fault-site: workspace.link-tools.write-launcher
-            crate::source_tools::write_launcher(&link, &launcher)
-                .map_err(|error| io_error(&link, error))?;
+            crate::source_tools::write_launcher(&to, &launcher)
+                .map_err(|error| io_error(&to, error))?;
             continue;
         }
         // A link, where one needs no privilege. On Windows the shims are
@@ -1641,22 +1729,25 @@ fn link_tools(
         // the workspace's `node_modules` has a link for.
         #[cfg(unix)]
         // fault-site: workspace.link-tools.create-link
-        create_link(&here(&tool).unwrap_or(tool), &link, false)
-            .map_err(|error| io_error(&link, error))?;
+        to.link(name, &here(&tool).unwrap_or(tool))?;
         #[cfg(windows)]
         if fs::metadata(&tool).is_ok_and(|metadata| metadata.is_file()) {
-            copy_file(&tool, &link)?;
+            copy_file(&tool, &to.free(name)?)?;
         }
     }
-    Ok(())
+    // fault-site: workspace.link-tools.done
+    to.done()
 }
 
-/// Links the dependencies of the project at `root` into a `node_modules` it
-/// makes at `destination`, and returns those the caller has to link itself
-/// ([`link_own_packages`]). Nothing, where the project has no dependencies.
+/// Makes `destination` the `node_modules` of the copy of the project at
+/// `root`, a link to each of its dependencies, and returns those the caller
+/// has to link itself ([`link_own_packages`]). Nothing, where the project has
+/// no dependencies. It takes that of `last`, the copy that this one replaces,
+/// if it has one: hardly anything in it changes.
 fn link_dependencies(
     root: &Path,
     beside: &Beside,
+    #[cfg_attr(windows, allow(unused_variables))] last: Option<&Path>,
     destination: &Path,
 ) -> Result<Option<Vec<OwnPackage>>, WorkspaceError> {
     let source = root.join("node_modules");
@@ -1686,15 +1777,20 @@ fn link_dependencies(
     } else {
         return Err(WorkspaceError::UnsafePath(source));
     };
-    // fault-site: workspace.link-dependencies.create-dir-all
-    fs::create_dir_all(destination).map_err(|error| io_error(destination, error))?;
+    // Windows has junctions and copies of files in it, which say less of what
+    // they were made from.
+    #[cfg(unix)]
+    if let Some(last) = last {
+        // fault-site: workspace.link-dependencies.take-the-last
+        let _ = fs::rename(last.join("node_modules"), destination);
+    }
     let modules = beside.packages.project.join("node_modules");
-    let mut linking = Linking::of(beside, &modules, destination);
+    let mut linking = Linking::of(root, beside, &modules);
     let none = Dependents::default();
     if elsewhere {
         linking.dependents = &none;
     }
-    link_modules(&source, &mut linking)?;
+    linking.modules(&source, destination)?;
     Ok(Some(linking.own))
 }
 
@@ -1791,13 +1887,13 @@ struct Linked {
 
 impl Dependencies {
     /// Starts linking those of the project at `root`, a path without links,
-    /// for a run of `command`.
-    pub(crate) fn start(root: &Path, command: &[String], at: PathBuf) -> Self {
+    /// for a run of `command` whose copy replaces `last`.
+    pub(crate) fn start(root: &Path, command: &[String], at: PathBuf, last: PathBuf) -> Self {
         let (root, command) = (root.to_owned(), command.to_owned());
         Self(Ahead::start(at, move |at| {
             crate::fault::aside(|| {
                 let beside = Beside::of(&root, &command);
-                let own = link_dependencies(&root, &beside, at)?;
+                let own = link_dependencies(&root, &beside, Some(&last), at)?;
                 Ok(Linked { beside, own })
             })
         }))
@@ -3532,7 +3628,8 @@ pub fn prune_cached_workspace_sources(
 /// project, and a view the project itself once more: Vitest's includes
 /// followed the links and ran a monorepo's other apps' tests too, and after a
 /// run that had linted the project, Vitest and Jest ran each of its tests
-/// twice. Best effort, as making them is.
+/// twice. No runner looks for tests in a `node_modules`, and the next run
+/// corrects the one that is there. Best effort, as making them is.
 fn clear_around(root: &Path, workspace: &Path) {
     let copy = copy_directory_of(workspace).expect("a workspace lies in its copy");
     for view in crate::source_view::beside(&copy) {
@@ -3548,16 +3645,13 @@ fn clear_around(root: &Path, workspace: &Path) {
         // fault-site: workspace.clear-around.read-dir
         for entry in fs::read_dir(level).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path_down.contains(&path.as_path()) {
-                continue;
+            // fault-site: workspace.clear-around.file-type
+            let directory = fs::file_type(&entry).is_ok_and(|kind| kind.is_dir());
+            let kept = directory && path.ends_with("node_modules");
+            if !kept && !path_down.contains(&path.as_path()) {
+                // fault-site: workspace.clear-around.remove
+                let _ = remove(root, &path);
             }
-            // fault-site: workspace.clear-around.symlink-metadata
-            let _ = if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
-                remove_scratch_tree_deferred(root, &path).is_ok()
-            } else {
-                let removed = fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
-                removed.is_ok()
-            };
         }
     }
 }
@@ -3719,8 +3813,9 @@ fn relink_unfolded(tree: &Path, workspace: &Path) {
     paths.sort_by_key(|path| path.components().count());
     for path in paths {
         let path = tree.join(path);
-        // Never the directories the copy itself is in.
-        if workspace.starts_with(&path) {
+        // Never the directories the copy itself is in. What is a directory of
+        // links is corrected where it is (`Around`).
+        if workspace.starts_with(&path) || path.ends_with("node_modules") {
             continue;
         }
         match fs::symlink_metadata(&path) {
@@ -4501,6 +4596,7 @@ mod tests {
                 link_dependencies(
                     &root,
                     &Beside::linked(&root),
+                    None,
                     &workspace.join("node_modules"),
                 )
             });
@@ -4517,6 +4613,7 @@ mod tests {
                 link_dependencies(
                     &linked_root,
                     &Beside::linked(&linked_root),
+                    None,
                     &workspace.join("node_modules"),
                 )
             });
@@ -5934,7 +6031,8 @@ mod tests {
     ) -> Result<TimedCopy, WorkspaceError> {
         let at = beside_copy(root, lock).unwrap()("dependencies");
         let canonical = canonicalize_simplified(root).unwrap();
-        let dependencies = Dependencies::start(&canonical, &[], at.clone());
+        let last = cached_workspace_path(root, lock);
+        let dependencies = Dependencies::start(&canonical, &[], at.clone(), last);
         let copy = prepare_timed_workspace(root, lock, left, dependencies);
         assert!(!at.exists(), "nothing is left beside the copy");
         copy
@@ -6812,8 +6910,9 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     }
 
+    /// A run that was killed left what its command wrote beside the copy.
     #[test]
-    fn what_already_stands_beside_a_package_copy_is_left_as_it_is() {
+    fn what_was_left_beside_a_package_copy_is_made_anew() {
         let repository = project();
         fs::create_dir_all(repository.join(".git")).unwrap();
         fs::write(repository.join("tsconfig.base.json"), "{}").unwrap();
@@ -6823,14 +6922,14 @@ mod tests {
         let workspace = prepare_isolated_workspace(&root, "run", &lock).unwrap();
         let beside = workspace.join("../../tsconfig.base.json");
         fs::remove_file(&beside).unwrap();
-        fs::write(&beside, "the copy's own").unwrap();
+        fs::write(&beside, "a test's").unwrap();
         link_repository_around(
             &root,
             &workspace,
             &Beside::linked(&root),
             &mut SystemWorkspaceOperations,
         );
-        assert_eq!(fs::read_to_string(&beside).unwrap(), "the copy's own");
+        assert_eq!(fs::read_to_string(&beside).unwrap(), "{}");
         lock.release().unwrap();
         fs::remove_dir_all(repository).unwrap();
     }
@@ -7637,7 +7736,8 @@ mod tests {
         let root = project();
         let file = root.join("package.json");
         let linked =
-            link_dependencies(&file, &Beside::linked(&file), &root.join("workspace")).map(drop);
+            link_dependencies(&file, &Beside::linked(&file), None, &root.join("workspace"))
+                .map(drop);
         assert_eq!(
             matches!(linked, Err(WorkspaceError::Io { .. })),
             cfg!(unix),
@@ -8275,12 +8375,20 @@ mod tests {
     fn a_package_that_cannot_be_copied_is_the_checkouts() {
         let tree = repository();
         let root = tree.join("packages/own");
+        // One that is in a directory of its own.
+        for (link, to) in [
+            ("packages/own/node_modules/kit", "../../../tools/kit"),
+            ("tools/kit/node_modules/own", "../../../packages/own"),
+        ] {
+            fs::create_dir_all(tree.join(link).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, tree.join(link)).unwrap();
+        }
+        fs::write(tree.join("tools/kit/package.json"), "{}").unwrap();
         let command = ["npx", "vitest"].map(String::from);
         let beside = Beside::of(&root, &command);
-        let elsewhere = repository();
         let copy = |fault: &str| {
             // As a run's copy lies: `.supercov/workspaces/<copy>/<tree>/<project>`.
-            let made = elsewhere.join(".supercov/workspaces/workspace");
+            let made = root.join(".supercov/workspaces/workspace");
             let _ = fs::remove_dir_all(&made);
             let workspace = made.join("tree/packages/own");
             fs::create_dir_all(&workspace).unwrap();
@@ -8290,21 +8398,38 @@ mod tests {
             (made.join("tree"), whole.len())
         };
         let (around, whole) = copy("");
-        assert_eq!(whole, 1);
+        assert_eq!(whole, 2);
         assert_eq!(text_of(&around.join("node_modules")), "no link");
+        assert_eq!(text_of(&around.join("tools")), "no link");
         for (fault, left) in [
             ("fs.write#workspace.record-unfolded", "packages/helper"),
-            ("fs.write#workspace.record-unfolded@2", "node_modules"),
-            ("fs.create_dir#workspace.around.create-dir", "node_modules"),
+            ("fs.create_dir#workspace.around.create-dir", "tools"),
+            (
+                "fs.create_dir_all#workspace.link-modules.directory",
+                "node_modules",
+            ),
             (
                 "fs.read_dir#workspace.link-modules.read-dir",
                 "node_modules",
             ),
             (
-                "fs.create_dir#workspace.link-store.create-dir",
+                "fs.create_dir_all#workspace.link-modules.tools",
+                "node_modules",
+            ),
+            (
+                "fs.create_dir_all#workspace.link-store.directory",
                 "node_modules",
             ),
             ("fs.read_dir#workspace.link-store.read-dir", "node_modules"),
+            (
+                "fs.create_dir_all#workspace.link-shared.directory",
+                "node_modules",
+            ),
+            ("fs.read_dir#workspace.link-shared.read-dir", "node_modules"),
+            (
+                "fs.symlink#workspace.link-shared.create-link-in-copy",
+                "node_modules",
+            ),
             (
                 "fs.symlink#workspace.link-store.create-link",
                 "node_modules",
@@ -8334,14 +8459,15 @@ mod tests {
                 tree.join(left).to_str().unwrap(),
                 "{fault}"
             );
-            assert_eq!(whole, usize::from(left == "node_modules"), "{fault}");
+            let copied = if left == "node_modules" { 2 } else { 1 };
+            assert_eq!(whole, copied, "{fault}");
         }
         // Another checkout has no copy, whatever it uses.
         fs::remove_dir_all(tree.join("packages/helper/.git")).unwrap();
         let text = "gitdir: /repository/.git/worktrees/helper\n";
         fs::write(tree.join("packages/helper/.git"), text).unwrap();
         let (around, whole) = copy("");
-        assert_eq!(whole, 0);
+        assert_eq!(whole, 1);
         assert_eq!(
             text_of(&around.join("packages/helper")),
             tree.join("packages/helper").to_str().unwrap()
@@ -8364,7 +8490,7 @@ mod tests {
         let made = elsewhere.join("made");
         let link = |fault: &str| {
             let _ = fs::remove_dir_all(&made);
-            crate::fault::during(fault, || link_dependencies(&tree, &beside, &made))
+            crate::fault::during(fault, || link_dependencies(&tree, &beside, None, &made))
         };
         let mut own = link("").unwrap().unwrap();
         own.sort_by(|left, right| left.link.cmp(&right.link));
@@ -8394,7 +8520,7 @@ mod tests {
         let kept = link("directory-clone,fs.create_dir#workspace.link.create-dir").unwrap();
         assert_eq!(kept.map(|own| own.len()), Some(2));
         for fault in [
-            "fs.create_dir_all#workspace.link-package.create-dir-all",
+            "fs.create_dir_all#workspace.link-package.scope",
             "fs.read_dir#workspace.link-package.read-dir",
             "fs.remove_file#workspace.link-store.remove-link",
         ] {

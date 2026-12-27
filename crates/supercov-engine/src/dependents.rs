@@ -353,12 +353,19 @@ impl Packages {
     pub(crate) fn own_links(&self, there: &Path, modules: &Path) -> Vec<(PathBuf, PathBuf)> {
         let links = listed(there).links.into_iter();
         let own = links.filter_map(|(name, to)| {
-            let Leads::Own(local) = self.leads(&modules.join(&name), &to) else {
-                return None;
-            };
-            Some((name, local.strip_prefix(&self.project).ok()?.to_owned()))
+            let local = self.own(&modules.join(&name), &to)?;
+            Some((name, local))
         });
         own.collect()
+    }
+
+    /// Where in the project the package is that `link`, which says `to`, leads
+    /// to, if it is one of the project's own.
+    pub(crate) fn own(&self, link: &Path, to: &Path) -> Option<PathBuf> {
+        let Leads::Own(local) = self.leads(link, to) else {
+            return None;
+        };
+        local.strip_prefix(&self.project).ok().map(Path::to_owned)
     }
 
     /// What `package` finds in its own `node_modules`.
