@@ -1193,12 +1193,32 @@ fn gradle_with_launcher(
     // has no test source set and no configurations to add to -- is left alone.
     let mut body = String::new();
     if launcher {
-        body.push_str("        dependencies {\n");
-        body.push_str(&dependency(
+        // The version is a preference: the launcher goes with the JUnit the
+        // build ends up with, which a rule of its own may have lowered from
+        // what its files say.
+        let declared = dependency(
             "            ",
             "testImplementation",
-            coordinate("org.junit.platform", LAUNCHER_ARTIFACT, platform.clone()),
-        ));
+            coordinate("org.junit.platform", LAUNCHER_ARTIFACT, None),
+        );
+        let declared = match &platform {
+            Some(version) if kotlin => {
+                format!(
+                    "{} {{ version {{ prefer(\"{version}\") }} }}\n",
+                    declared.trim_end()
+                )
+            }
+            Some(version) => {
+                let declared =
+                    declared
+                        .trim_end()
+                        .replacen("testImplementation '", "testImplementation('", 1);
+                format!("{declared}) {{ version {{ prefer '{version}' }} }}\n")
+            }
+            None => declared,
+        };
+        body.push_str("        dependencies {\n");
+        body.push_str(&declared);
         body.push_str("        }\n");
     }
     if !junit4.is_empty() {
@@ -4892,10 +4912,7 @@ mod tests {
         // A version catalog, by reference.
         let catalog = "[versions]\njunit = \"5.11.3\"\n\n[libraries]\njunit-jupiter = { module = \"org.junit.jupiter:junit-jupiter\", version.ref = \"junit\" }\n";
         let updated = gradle_with_launcher("plugins { id 'java' }\n", false, catalog, &[]).unwrap();
-        assert!(
-            updated.contains("junit-platform-launcher:1.11.3"),
-            "{updated}"
-        );
+        assert!(updated.contains("prefer '1.11.3'"), "{updated}");
         // Under the BOM, the launcher takes the version the BOM gives it.
         let bom = gradle_with_launcher(
             "dependencies { testImplementation(platform('org.junit:junit-bom:5.11.3')) }\n",
@@ -4904,10 +4921,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(
-            bom.contains("'org.junit.platform:junit-platform-launcher:1.11.3'"),
-            "{bom}"
-        );
+        assert!(bom.contains("prefer '1.11.3'"), "{bom}");
         // A version the script computes is the BOM's to give.
         let computed = gradle_with_launcher(
             "dependencies { testImplementation(platform(\"org.junit:junit-bom:$junit\")) }\n",
@@ -4995,7 +5009,7 @@ mod tests {
             gradle_with_launcher(groovy, false, "", &[]).expect("the launcher is missing");
         assert!(
             updated
-                .contains("testImplementation 'org.junit.platform:junit-platform-launcher:1.10.2'"),
+                .contains("testImplementation('org.junit.platform:junit-platform-launcher') { version { prefer '1.10.2' } }"),
             "{updated}"
         );
         // The project's own block survives: Gradle merges what we append.
@@ -5011,7 +5025,7 @@ mod tests {
         let updated = gradle_with_launcher(runtime_only, false, "", &[])
             .expect("a runtime-only declaration does not reach the compiler");
         assert!(
-            updated.contains("testImplementation 'org.junit.platform:junit-platform-launcher"),
+            updated.contains("testImplementation('org.junit.platform:junit-platform-launcher')"),
             "{updated}"
         );
         assert!(
@@ -5023,7 +5037,7 @@ mod tests {
         let updated = gradle_with_launcher(kotlin, true, "", &[]).expect("the launcher is missing");
         assert!(
             updated.contains(
-                "\"testImplementation\"(\"org.junit.platform:junit-platform-launcher:1.10.2\")"
+                "\"testImplementation\"(\"org.junit.platform:junit-platform-launcher\") { version { prefer(\"1.10.2\") } }"
             ),
             "the Kotlin DSL has no typed accessor inside allprojects:\n{updated}"
         );
