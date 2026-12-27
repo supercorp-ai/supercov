@@ -20,7 +20,7 @@ counts and verdicts can be compared with that tool's:
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
-| C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Unity, `ctest` and any test program, on Linux and macOS |
+| C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity, `ctest` and any test program, on Linux and macOS |
 
 Each language was validated against its tool on public projects (see
 [Compared with the established tools](#compared-with-the-established-tools)).
@@ -618,7 +618,7 @@ no mutants shows none of this.
 | Ruby | RSpec, Minitest, test-unit, Cucumber |
 | PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
 | Dart | `dart test`, `flutter test` |
-| C, C++ | GoogleTest, Catch2, doctest, Unity, `ctest`, any other test program |
+| C, C++ | GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity, `ctest`, any other test program |
 
 ### JavaScript and TypeScript
 

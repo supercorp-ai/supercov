@@ -463,10 +463,16 @@ pub fn drives(language: &str, runner: &str) -> bool {
         crate::mutant_list::JVM => JVM_RUNNERS.contains(&runner),
         crate::go_mutants::GO => runner == "go-test",
         crate::dart_mutants::DART => matches!(runner, "dart-test" | "flutter-test"),
-        #[cfg(unix)]
         crate::cpp_mutants::CPP => matches!(
             runner,
-            "program" | "googletest" | "catch2" | "doctest" | "unity" | "ctest"
+            "program"
+                | "googletest"
+                | "catch2"
+                | "doctest"
+                | "unity"
+                | "boost-test"
+                | "cpputest"
+                | "ctest"
         ),
         // Python's and Ruby's drivers fork the loaded suite for each job,
         // which Windows cannot: there their mutants are not run.

@@ -59,6 +59,8 @@ const FRAMEWORKS = [
   { name: 'Catch2 3', option: 'catch2', runner: 'catch2', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', live: [larger, low, high], skips: 1 },
   { name: 'Catch2 2', option: 'catch2-v2', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'catch2', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', live: [larger, low, high], skips: 0 },
   { name: 'doctest', option: 'doctest', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'doctest', named: (name) => name, more: ['sections of one'], zero: 'sections of one', empty: 'sections of one', live: [larger, low, high], skips: 0 },
+  { name: 'Boost.Test', option: 'boost', runner: 'boost-test', named: (name) => `numbers/${name}`, more: ['limits/_0'], zero: 'limits/_0', live: [larger, low, high], skips: 1 },
+  { name: 'CppUTest', option: 'cpputest', settings: ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'], runner: 'cpputest', named: (name) => `Numbers.${name}`, more: [], live: Object.values(LIVE), skips: 0 },
   { name: 'Unity', option: 'unity', runner: 'unity', named: (name) => `test_${name}`, scenarios: ['inside', 'negative', 'positive', 'total'], more: [], live: [positive, low, high, negative], skips: 1 },
 ].filter(({ name }) => asked(name));
 
@@ -170,7 +172,7 @@ try {
     // was skipped ran nothing.
     measured(project, [...ctest, '-C', 'Failing', '-R', 'failing'], 8);
     assert.deepEqual(outcomes(project), { passed: 1, failed: 1, skipped: skips });
-    assert.deepEqual(testsOf(project, 'src/number.c:6'), [option === 'googletest' ? 'Failing.passes' : named('passes')]);
+    assert.deepEqual(testsOf(project, 'src/number.c:6'), [option === 'googletest' ? 'Failing.passes' : option === 'boost' ? 'passes' : named('passes')]);
 
     // Its process ends in the middle of the second: the first passed, and
     // the third never ran.

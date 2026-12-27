@@ -31,6 +31,8 @@ const GOOGLETEST: usize = 1;
 const CATCH2: usize = 2;
 const DOCTEST: usize = 3;
 const UNITY: usize = 4;
+const BOOST: usize = 5;
+const CPPUTEST: usize = 6;
 
 /// What the names of Supercov's own settings for a program begin with.
 const OWN: &str = "SUPERCOV_CPP_";
@@ -91,25 +93,41 @@ fn escaped(name: &str) -> String {
     out
 }
 
-/// Which of a program's arguments says what tests it runs.
-fn selection(program: &Program) -> Option<usize> {
+/// Which of a program's arguments say what tests it runs.
+fn selection(program: &Program) -> Vec<usize> {
     let arguments = &program.arguments;
     let starts = |names: &[&str]| {
         let named = |argument: &String| names.iter().any(|name| argument.starts_with(name));
-        arguments.iter().skip(1).position(named).map(|at| at + 1)
+        let first = arguments.iter().skip(1).position(named);
+        first.map(|at| at + 1).into_iter().collect()
+    };
+    // An option and what it takes may be one word or two.
+    let all = |names: &[&str]| {
+        let mut found = Vec::new();
+        let mut at = 1;
+        while at < arguments.len() && arguments[at] != "--" {
+            let named = names.iter().find(|name| arguments[at].starts_with(**name));
+            let words = named.map_or(0, |name| 1 + usize::from(arguments[at] == **name));
+            found.extend((at..at + words).filter(|at| *at < arguments.len()));
+            at += words.max(1);
+        }
+        found
     };
     match program.framework {
+        BOOST => all(&["--run_test", "-t"]),
+        CPPUTEST => all(&["-sg", "-g", "-sn", "-n", "-st", "-t"]),
         GOOGLETEST => starts(&["--gtest_filter="]),
         DOCTEST => starts(&["--test-case=", "-tc=", "--dt-test-case=", "-dt-tc="]),
         CATCH2 => {
             let [case] = &program.cases[..] else {
-                return None;
+                return Vec::new();
             };
             let plain = |text: &str| text.replace('\\', "");
             let same = |argument: &String| plain(argument) == plain(&case.name);
-            arguments.iter().skip(1).position(same).map(|at| at + 1)
+            let named = arguments.iter().skip(1).position(same);
+            named.map(|at| at + 1).into_iter().collect()
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -117,7 +135,7 @@ fn selection(program: &Program) -> Option<usize> {
 /// those it is given besides.
 fn takes_names(framework: usize, arguments: &[String]) -> bool {
     match framework {
-        GOOGLETEST | DOCTEST | UNITY => true,
+        GOOGLETEST | DOCTEST | UNITY | BOOST | CPPUTEST => true,
         // A word may be what an option before it takes, or tests to run.
         CATCH2 => {
             let words = arguments.windows(2);
@@ -127,6 +145,9 @@ fn takes_names(framework: usize, arguments: &[String]) -> bool {
         _ => false,
     }
 }
+
+/// The most letters an argument has around the name of a test.
+const AROUND: usize = 12;
 
 /// What a process is run with again, without what is Supercov's.
 fn own(environment: &[String]) -> Vec<String> {
@@ -140,8 +161,7 @@ fn runnables(programs: &[Program]) -> Vec<Runnable> {
     let mut out = Vec::<Runnable>::new();
     for program in programs.iter().filter(|program| !program.cases.is_empty()) {
         let mut rest = program.arguments.clone();
-        let selected = selection(program);
-        if let Some(at) = selected {
+        for at in selection(program).into_iter().rev() {
             rest.remove(at);
         }
         let environment = own(&program.environment);
@@ -230,7 +250,7 @@ impl Runnable {
         runs.push((start + cost, chunk));
         let runs = runs.into_iter().map(|(cost, mut chunk)| {
             chunk.sort_unstable();
-            let length = chunk.iter().map(|at| cases[*at].name.len() + 2);
+            let length = chunk.iter().map(|at| cases[*at].name.len() + AROUND);
             let every = chunk.len() == cases.len() && self.whole.is_some();
             let whole = every || length.sum::<usize>() > LONGEST;
             (cost, (!whole).then_some(chunk))
@@ -253,7 +273,7 @@ impl Runnable {
                 .collect::<Vec<_>>(),
         };
         // Without names it runs every test it has.
-        if names.iter().map(|name| name.len() + 2).sum::<usize>() > LONGEST {
+        if names.iter().map(|name| name.len() + AROUND).sum::<usize>() > LONGEST {
             return (arguments, None);
         }
         match self.program.framework {
@@ -272,6 +292,18 @@ impl Runnable {
                 (arguments, None)
             }
             UNITY => (arguments, Some(("SUPERCOV_CPP_TESTS", names.join("\n")))),
+            // In front: what is after `--` is the tests' own.
+            BOOST => {
+                let names = names.into_iter().map(|name| format!("--run_test={name}"));
+                arguments.splice(1..1, names);
+                (arguments, None)
+            }
+            CPPUTEST => {
+                let names = names.into_iter().filter_map(|name| name.split_once('.'));
+                let names = names.flat_map(|(group, name)| ["-sg", group, "-sn", name]);
+                arguments.splice(1..1, names.map(str::to_owned));
+                (arguments, None)
+            }
             _ => (arguments, None),
         }
     }
@@ -699,6 +731,8 @@ mod tests {
             (GOOGLETEST, "--gtest_filter=A.one", "--gtest_filter=A.two"),
             (DOCTEST, "-tc=A.one", "--test-case=A.two"),
             (CATCH2, "A.one", "A.two"),
+            (BOOST, "--run_test=A/one", "-tA/two"),
+            (CPPUTEST, "-sgA", "-nother"),
         ];
         for (framework, one, two) in each {
             let programs = [
@@ -715,6 +749,11 @@ mod tests {
             assert_eq!(all[0].whole, None);
             assert_eq!(all[1].program.arguments, ["t", "--other"]);
         }
+        let boost = ["t", "--run_test", "A", "-l", "all", "--", "-t", "x"];
+        let boost = only(program(BOOST, &boost, &[("A/one", 1)]));
+        assert_eq!(boost.program.arguments, ["t", "-l", "all", "--", "-t", "x"]);
+        let cpputest = program(CPPUTEST, &["t", "-sg", "A", "-v", "-sn"], &[("A.one", 1)]);
+        assert_eq!(only(cpputest).program.arguments, ["t", "-v"]);
         // Of several tests in one process of Catch2, no word is known to be one.
         let several = program(CATCH2, &["t", "a"], &[("a", 1), ("b", 1)]);
         let several = only(several);
@@ -738,6 +777,12 @@ mod tests {
         let (_, setting) = told(UNITY, &names);
         assert_eq!(setting, Some(("SUPERCOV_CPP_TESTS", "a, b[1]\nc".into())));
         assert_eq!(told(0, &names), (vec!["t".to_owned()], None));
+        let names = [("a/one", 1), ("two", 1), ("d", 1)];
+        let boost = ["t", "--run_test=a/one", "--run_test=two"];
+        assert_eq!(told(BOOST, &names).0, boost);
+        let names = [("A.one", 1), ("B.two", 1), ("B.d", 1)];
+        let cpputest = ["t", "-sg", "A", "-sn", "one", "-sg", "B", "-sn", "two"];
+        assert_eq!(told(CPPUTEST, &names).0, cpputest);
         // Too many to name: all of them run.
         let long = "x".repeat(LONGEST);
         let long = only(program(GOOGLETEST, &["t"], &[(&long, 1), ("a", 1)]));

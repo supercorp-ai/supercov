@@ -30,15 +30,17 @@ const OUTSIDE: &str = "#<outside every test>";
 
 /// The runners by the numbers the hooks report as, then ctest's own tests and
 /// programs that no test framework or ctest names.
-const RUNNERS: [&str; 6] = [
+const RUNNERS: [&str; 8] = [
     "program",
     "googletest",
     "catch2",
     "doctest",
     "unity",
+    "boost-test",
+    "cpputest",
     "ctest",
 ];
-const CTEST: usize = 5;
+const CTEST: usize = 7;
 
 /// How the test frameworks of C and C++ attribute what they record.
 pub fn cpp_declaration() -> FrontendRunDeclaration {
@@ -79,7 +81,7 @@ pub fn cpp_coverage_model() -> CoverageModelDeclaration {
         measured: vec![
             "owned C and C++ statements and function entries".into(),
             "owned atomic condition vectors and decision outcomes".into(),
-            "exact per-test attribution for GoogleTest, Catch2, doctest, Unity and tests of ctest".into(),
+            "exact per-test attribution for GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity and tests of ctest".into(),
         ],
         not_measured: vec![
             "files and parts of files that no compiler of the run read, copies of other projects, and what a macro stands for".into(),

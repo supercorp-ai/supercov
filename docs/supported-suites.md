@@ -1244,9 +1244,15 @@ and include the exact command and runner output when opening an issue.
 | GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2026, or newer | Yes |
 | Catch2 2 and 3 | Exact per test case; its sections count together | — | Yes |
 | doctest 2.4 or newer | Exact per test case; its subcases count together | — | Yes |
+| Boost.Test 1.59 or newer | Exact per test case, each of its data and types its own | — | Yes |
+| CppUTest 3.8 or newer | Exact per test | — | Yes |
 | Unity | Exact per test | — | Yes |
 | Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Yes |
 | Any other program your command runs | Exact per program | — | Yes |
+
+A program of Qt Test, CppUnit, cmocka, Criterion or Check is one test, or as
+many as `ctest` has for it: these frameworks tell nobody which test runs, or
+Supercov does not listen to them yet.
 
 Linux, macOS and Windows: there with Visual Studio's `cl`, clang-cl and MinGW's
 GCC, through Ninja, `make` or CMake's Visual Studio generator. Visual Studio
