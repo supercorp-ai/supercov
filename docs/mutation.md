@@ -18,6 +18,7 @@ counts and verdicts can be compared with that tool's:
 | Java, Kotlin | PIT 1.17.1, its default mutators | Full, under JUnit 5, JUnit 4, Kotest, Spock and TestNG, with Maven, Gradle and Ant |
 | Go | Gremlins 0.6.0, every mutator | Full, under `go test` |
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
+| PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
 | C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Unity, `ctest` and any test program, on Linux and macOS |
 
@@ -615,6 +616,7 @@ no mutants shows none of this.
 | Java, Kotlin | JUnit 5, JUnit 4 (through Vintage and under Ant's `<junit>`), Kotest, Spock, TestNG; Maven, Gradle, Ant |
 | Go | `go test` |
 | Ruby | RSpec, Minitest, test-unit, Cucumber |
+| PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
 | Dart | `dart test`, `flutter test` |
 | C, C++ | GoogleTest, Catch2, doctest, Unity, `ctest`, any other test program |
 
@@ -935,6 +937,38 @@ Cucumber 12 only. A method holding syntax the port does not convert yet (a
 heredoc, a constant pattern) is skipped, and named. A switched file loaded
 before Supercov's runtime (a gemspec that requires the library under `bundle
 exec`) has its mutants recorded `error`.
+
+### PHP
+
+Each worker has a copy of the project with every mutant in its sources,
+switched off, and starts your command there once. Where PHPUnit or Pest would
+begin with the tests, the loaded suite stays, and each mutant runs in a fork
+of it, against its candidate tests, stopping at the first that fails. ParaTest,
+`pest --parallel` and `php artisan test --parallel` run as PHPUnit or Pest
+here: the pass shares out the work itself. A mutant of a method's visibility
+or of anything else no switch can stand in gets a file of its own.
+
+- **Extensions**: neither PCOV nor Xdebug is needed. With `pcntl` and `posix`,
+  which most PHP builds for Linux and macOS have (Docker's official images do
+  not: `docker-php-ext-install pcntl`), a mutant costs a fork. Without them,
+  and on Windows, each starts your command again: the same verdicts, slower.
+- **What counts as a kill**: a failed test, or an exit code your settings give
+  a run without failures (`failOnRisky`, `failOnWarning`). A test that fails
+  without the mutant too, in the same order after the same tests, kills
+  nothing.
+- **Loops**: a loop that runs a million turns more than the test needs is a
+  `timeout` at once, without waiting for a time limit.
+- **Tests that share something outside the project**, a database say: each
+  worker sets `TEST_TOKEN`, as ParaTest does, which Laravel reads for a
+  database of its own. Where tests still fail beside each other, the pass runs
+  one mutant at a time, and says so.
+- `@infection-ignore-all` in your sources is obeyed. `infection.json` is not
+  read.
+
+Limits: a mutant of code that runs before the first test (a data provider, a
+bootstrap file) starts your command again for every group of tests. Under
+PHPUnit 8 or 9 as a PHAR, PHPUnit 10.0, Codeception, Behat and PHPSpec the
+mutants are listed and not run.
 
 ### Dart and Flutter
 

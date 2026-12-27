@@ -350,8 +350,8 @@ Usage: supercov mutants [options] [-- <test command>]
 Mutation-tests the project: lists the mutants of every source the tests ran,
 as each language's established tool makes them (StrykerJS for JavaScript and
 TypeScript, cargo-mutants for Rust, PIT for Java and Kotlin, mutmut for
-Python, Gremlins for Go, mutant for Ruby, Mull for C and C++), runs each
-against only the tests that run its code, and saves the verdicts (killed, survived, timeout) into the run.
+Python, Infection for PHP, Gremlins for Go, mutant for Ruby, Mull for C and C++),
+runs each against only the tests that run its code, and saves the verdicts (killed, survived, timeout) into the run.
 It reads the latest run, and measures one first, with the latest run's test
 command or the one after --, when there is none, the checkout changed since,
 or it is a plain run (supercov -- <tests>), which does nothing for mutants
@@ -441,9 +441,9 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
         .as_ref()
         .is_none_or(|run| crate::checkout_comparison(&root, run).stale);
     let valued = !stale
-        && latest.as_ref().is_some_and(|run| {
-            supercov_engine::strong_plan::run_recorded_mutant_values(&run.evidence_path)
-        });
+        && latest
+            .as_ref()
+            .is_some_and(|run| supercov_engine::strong_plan::plans_as_it_is(&run.evidence_path));
     // A shard's verdicts go into a run of its own. On an unchanged checkout
     // the latest run can be one restored from an earlier round, and every
     // job of this round would save into its own copy of it: copies of one
@@ -1078,7 +1078,7 @@ fn continued_run<'a>(
                 && run.metadata.command == command
                 && run.metadata.integrity.fingerprint == latest.metadata.integrity.fingerprint
         })
-        .filter(|run| supercov_engine::strong_plan::run_recorded_mutant_values(&run.evidence_path))
+        .filter(|run| supercov_engine::strong_plan::plans_as_it_is(&run.evidence_path))
         .collect::<Vec<_>>();
     runs.sort_by(|left, right| right.metadata.started_at.cmp(&left.metadata.started_at));
     if let Some(run) = runs
@@ -1868,7 +1868,7 @@ pub(crate) fn run_plan(
         .map(|plan| (plan, planned.file_wall_ms))
         .ok_or_else(|| {
             format!(
-                "run {} listed no mutants and measured no source to list them from: supercov mutants reads JavaScript, TypeScript, Python, Ruby, Go, Rust, Java and Kotlin",
+                "run {} listed no mutants and measured no source to list them from: supercov mutants reads JavaScript, TypeScript, Python, Ruby, Go, Rust, Java, Kotlin and PHP",
                 run.id
             )
         })
@@ -4727,7 +4727,7 @@ mod tests {
         use supercov_engine::strong_plan::{
             Candidate, CandidateReason, PlannedMutant, PlannedTest,
         };
-        let tests = ["jest", "phpunit", "vitest-browser"]
+        let tests = ["jest", "behat", "vitest-browser"]
             .map(|runner| PlannedTest {
                 id: runner.into(),
                 file: None,
@@ -4797,7 +4797,7 @@ mod tests {
         assert_eq!(
             counted,
             std::collections::BTreeMap::from([
-                ("phpunit".to_owned(), 2),
+                ("behat".to_owned(), 2),
                 ("vitest-browser".to_owned(), 1)
             ])
         );
@@ -4810,7 +4810,7 @@ mod tests {
                 "notRun": counted},
         }));
         assert!(
-            text.contains("  2 mutant(s) not run: no strong driver for phpunit\n")
+            text.contains("  2 mutant(s) not run: no strong driver for behat\n")
                 && text.contains("  1 mutant(s) not run: no strong driver for vitest-browser\n"),
             "{text}"
         );
