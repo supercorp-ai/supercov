@@ -2,11 +2,16 @@
 // compare.php <project> <tool> <out-dir>: the times of run-job.sh's rounds,
 // and the verdicts of the first round side by side.
 //
-// Infection's mutants and Supercov's are matched by file, line and mutator.
-// Where one line has several of one mutator, the numbers of detected ones are
-// compared, so a place agrees when both tools detect as many. Pest names no
-// mutant it caught, so of Pest only the totals are kept.
+// Infection's mutants and Supercov's are matched by file, line and mutator,
+// and those left by file and mutator: of an expression on several lines
+// Infection names the first. A mutant no test reaches is Supercov's alone,
+// since Infection does not list it. Where one place has several of one
+// mutator, the numbers of detected ones are compared, so it agrees when both
+// tools detect as many. Pest names no mutant it caught, so of Pest only the
+// totals are kept.
 declare(strict_types=1);
+
+ini_set('memory_limit', '-1');
 
 [, $project, $tool, $out] = $argv;
 
@@ -38,11 +43,14 @@ foreach ($seconds as $name => $each) {
     }
 }
 
-$detects = ['killed' => true, 'timeout' => true, 'survived' => false, 'no-coverage' => false];
+$detects = ['killed' => true, 'timeout' => true, 'survived' => false];
 $counts = $ours = [];
 foreach (rows("{$out}/supercov-0.jsonl") as $mutant) {
     $status = $mutant['strong']['status'] ?? $mutant['status'];
     $counts['supercov'][$status] = ($counts['supercov'][$status] ?? 0) + 1;
+    if ($status === 'no-coverage') {
+        continue;
+    }
     $ours["{$mutant['file']}:{$mutant['span']['start'][0]} {$mutant['mutator']}"][] = $status;
 }
 $summary = ['project' => $project, 'seconds' => $seconds, 'counts' => &$counts];
@@ -63,19 +71,29 @@ if ($tool === 'infection') {
     $infection = ['killed' => true, 'timeouted' => true, 'errored' => true, 'syntaxErrors' => true, 'escaped' => false, 'uncovered' => false];
     $joined = $agree = 0;
     $summary['disagreements'] = $summary['onlyOne'] = [];
-    foreach ($theirs + $ours as $place => $_) {
-        $a = $ours[$place] ?? [];
-        $b = $theirs[$place] ?? [];
-        if (count($a) !== count($b)) {
-            $summary['onlyOne'][$place] = ['supercov' => $a, 'infection' => $b];
-            continue;
+    $wide = static fn (string $place): string => preg_replace('/:\d+ /', ' ', $place);
+    foreach (['by line', 'by file'] as $pass) {
+        $left = [[], []];
+        foreach ($theirs + $ours as $place => $_) {
+            $a = $ours[$place] ?? [];
+            $b = $theirs[$place] ?? [];
+            if (count($a) !== count($b)) {
+                if ($pass === 'by file') {
+                    $summary['onlyOne'][$place] = ['supercov' => $a, 'infection' => $b];
+                    continue;
+                }
+                $left[0][$wide($place)] = array_merge($left[0][$wide($place)] ?? [], $a);
+                $left[1][$wide($place)] = array_merge($left[1][$wide($place)] ?? [], $b);
+                continue;
+            }
+            $joined += count($a);
+            $apart = abs(count(array_filter($a, static fn ($s): bool => $detects[$s] ?? false)) - count(array_filter($b, static fn ($s): bool => $infection[$s] ?? false)));
+            $agree += count($a) - $apart;
+            if ($apart > 0) {
+                $summary['disagreements'][$place] = ['supercov' => $a, 'infection' => $b];
+            }
         }
-        $joined += count($a);
-        $apart = abs(count(array_filter($a, static fn ($s): bool => $detects[$s] ?? false)) - count(array_filter($b, static fn ($s): bool => $infection[$s] ?? false)));
-        $agree += count($a) - $apart;
-        if ($apart > 0) {
-            $summary['disagreements'][$place] = ['supercov' => $a, 'infection' => $b];
-        }
+        [$ours, $theirs] = $left;
     }
     $summary['join'] = ['joined' => $joined, 'agree' => $agree];
 } else {
