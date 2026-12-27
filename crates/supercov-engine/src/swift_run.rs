@@ -125,7 +125,7 @@ fn environment(
     // A test of Supercov's own runs in the command of another run.
     let inherited = std::env::vars_os()
         .filter(|(name, _)| !name.to_string_lossy().starts_with("SUPERCOV_SWIFT_"));
-    let path = path_without(home, &std::env::var_os("PATH").unwrap_or_default());
+    let path = path_without(&std::env::var_os("PATH").unwrap_or_default());
     let first = std::iter::once(home.join("bin"));
     let path = std::env::join_paths(first.chain(std::env::split_paths(&path)))
         .map_err(|error| format!("{}: {error}", home.display()))?;

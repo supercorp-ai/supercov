@@ -66,7 +66,7 @@ pub(crate) fn version() -> String {
 /// Where Supercov keeps its part, with its sources in it: another version has
 /// a place of its own.
 pub(crate) fn home(root: &Path) -> Result<PathBuf, String> {
-    let home = root.join(".supercov/cache/swift").join(version());
+    let home = root.join(CACHE).join(version());
     made_whole(&home, |making| {
         let stand_ins = [("bin/swift", STAND_IN), ("bin/xcrun", XCRUN)];
         let stand_ins = &stand_ins[..if cfg!(target_os = "macos") { 2 } else { 1 }];
@@ -104,17 +104,23 @@ pub(crate) fn text_of(name: &str) -> &'static str {
     found.expect("a file of Supercov's own").1
 }
 
-/// `path` without the directory of the stand-in.
-pub(crate) fn path_without(home: &Path, path: &OsStr) -> OsString {
-    let bin = home.join("bin");
-    let rest = std::env::split_paths(path).filter(|directory| *directory != bin);
+/// Where a project has what [`home`] makes of each version.
+const CACHE: &str = ".supercov/cache/swift";
+
+/// `path` without the stand-ins' directories: this run's, and one's that this
+/// run is a command of.
+pub(crate) fn path_without(path: &OsStr) -> OsString {
+    let is_ours = |directory: &PathBuf| {
+        let cache = directory.parent().and_then(Path::parent);
+        directory.ends_with("bin") && cache.is_some_and(|cache| cache.ends_with(CACHE))
+    };
+    let rest = std::env::split_paths(path).filter(|directory| !is_ours(directory));
     std::env::join_paths(rest).unwrap_or_default()
 }
 
 /// The environment that Swift gets: none of a run's own variables, for SwiftPM
 /// reads every manifest again where one is not as it was.
 pub(crate) fn environment_of(
-    home: &Path,
     inherited: impl Iterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
     inherited
@@ -123,7 +129,7 @@ pub(crate) fn environment_of(
             !name.starts_with("SUPERCOV_SWIFT_") && name != crate::rust_runtime::RUN_ID_ENV
         })
         .map(|(name, value)| match name == "PATH" {
-            true => (name, path_without(home, &value)),
+            true => (name, path_without(&value)),
             false => (name, value),
         })
         .collect()
@@ -247,8 +253,8 @@ fn run(
     if let Some(directory) = directory {
         command.current_dir(directory);
     }
-    // fault-site: swift-tools.run
     let output = command
+        // fault-site: swift-tools.run
         .launch_output()
         .map_err(|error| format!("{program}: {error}"))?;
     if output.status.success() {

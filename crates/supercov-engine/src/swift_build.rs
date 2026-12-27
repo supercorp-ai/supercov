@@ -262,6 +262,7 @@ pub(crate) fn packages_of(copy: &Path) -> Vec<(PathBuf, Package)> {
 
 /// What the builds of a copy left in it: that is of no use to the project.
 pub(crate) struct Outputs {
+    copy: PathBuf,
     written: BTreeSet<PathBuf>,
     directories: Vec<PathBuf>,
 }
@@ -269,6 +270,7 @@ pub(crate) struct Outputs {
 impl Outputs {
     pub(crate) fn of(copy: &Path) -> Self {
         let mut outputs = Self {
+            copy: copy.to_owned(),
             written: BTreeSet::new(),
             directories: Vec::new(),
         };
@@ -288,9 +290,12 @@ impl Outputs {
 
     pub(crate) fn hold(&self, path: &Path) -> bool {
         let mut directories = self.directories.iter();
+        // A package that was not measured is built too.
+        let mut around = path.ancestors().filter(|it| !it.as_os_str().is_empty());
         self.written.contains(path)
             || directories
                 .any(|directory| !directory.as_os_str().is_empty() && path.starts_with(directory))
+            || around.any(|directory| crate::swift_project::is_output(&self.copy.join(directory)))
     }
 }
 
@@ -825,8 +830,8 @@ package.targets += [
                 .envs(environment.map(|(name, value)| (name, value)))
                 .current_dir(self.from)
                 .stdin(Stdio::null());
-            // fault-site: swift-build.build
             let output = command
+                // fault-site: swift-build.build
                 .launch_output()
                 .map_err(|error| format!("swift build: {error}"))?;
             let said = [output.stdout, output.stderr].concat();
@@ -1035,7 +1040,7 @@ fn offset_of(bytes: &[u8], line: usize, column: usize) -> usize {
 pub fn stand_in(arguments: &[OsString]) -> i32 {
     let of = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let home = of(HOME_VARIABLE).unwrap_or_default();
-    let environment = environment_of(&home, std::env::vars_os());
+    let environment = environment_of(std::env::vars_os());
     let mut arguments = arguments.to_vec();
     if let (Some(copy), Ok(from)) = (of(COPY_VARIABLE), std::env::current_dir()) {
         match ready(&home, &copy, &from, &environment, &mut arguments) {

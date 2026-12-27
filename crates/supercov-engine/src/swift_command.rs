@@ -22,8 +22,9 @@ const TESTS_VALUED: [&str; 15] = [
     "--xunit-output",
 ];
 
-/// Those without one.
-const TESTS_ONLY: [&str; 15] = [
+/// Those without one, and those of `swift run`.
+const TESTS_ONLY: [&str; 18] = [
+    "--debugger",
     "--disable-swift-testing",
     "--disable-testable-imports",
     "--disable-xctest",
@@ -34,6 +35,8 @@ const TESTS_ONLY: [&str; 15] = [
     "--list-tests",
     "--no-parallel",
     "--parallel",
+    "--repl",
+    "--run",
     "--show-code-coverage-path",
     "--show-codecov-path",
     "--show-coverage-path",
@@ -41,17 +44,39 @@ const TESTS_ONLY: [&str; 15] = [
     "-l",
 ];
 
-/// Options with a value that say what is built, of those this reads.
-const VALUED: [&str; 9] = [
+/// Options with a value that they all have.
+const VALUED: [&str; 31] = [
+    "--arch",
     "--build-path",
     "--build-system",
+    "--cache-path",
+    "--config-path",
     "--configuration",
+    "--default-registry-url",
+    "--experimental-codesize-profile-output-dir",
+    "--explicit-target-dependency-import-check",
+    "--jobs",
+    "--manifest-cache",
+    "--netrc-file",
     "--package-path",
+    "--pkg-config-path",
+    "--resolver-fingerprint-checking",
+    "--resolver-signing-entity-checking",
+    "--sanitize",
     "--scratch-path",
+    "--sdk",
+    "--security-path",
+    "--swift-sdk",
+    "--swift-sdks-path",
+    "--toolset",
     "--traits",
+    "--triple",
     "-Xcc",
+    "-Xcxx",
+    "-Xlinker",
     "-Xswiftc",
     "-c",
+    "-j",
 ];
 
 /// A `swift build`, `swift run` or `swift test`.
@@ -95,12 +120,12 @@ impl Launch {
             package: ".".into(),
             ..Self::default()
         };
-        // What a program that is run is given is its own.
-        if verb == "run" {
-            return Some(launch);
-        }
         let mut rest = words.iter();
         while let Some(word) = rest.next() {
+            // The program to run: what comes after it is its own.
+            if verb == "run" && !word.starts_with('-') {
+                break;
+            }
             let (name, written) = match word.split_once('=') {
                 Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
                 _ => (word.as_str(), None),
