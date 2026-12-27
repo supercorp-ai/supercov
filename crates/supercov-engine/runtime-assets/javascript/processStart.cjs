@@ -414,7 +414,7 @@ function start(npm) {
     // Set later, some by the adapters: here already, so that a program that
     // lists what `process` holds sees none of them.
     for (const name of ["__SUPERCOV_DIRECT_RUNTIME__", "__SUPERCOV_FAILURE_OUTPUT__", "__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS__",
-        "__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS_NOTED__", "__SUPERCOV_DIAGNOSTIC_REPORTER__", "__SUPERCOV_VITEST_CONFIG_LOADER__", "__SUPERCOV_VITEST_PROJECTS__",
+        "__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS_NOTED__", "__SUPERCOV_DIAGNOSTIC_REPORTER__", "__SUPERCOV_VITEST_CONFIG_LOADER__", "__SUPERCOV_VITEST_PACKAGE_CONFIG__", "__SUPERCOV_VITEST_PROJECTS__",
         "__SUPERCOV_SERVE_FROM_COPY__", "__SUPERCOV_IN_COPY__",
         Symbol.for("supercov.nodeTestEntry")])
         Object.defineProperty(process, name, { value: process[name], configurable: true, writable: true, enumerable: false });
@@ -579,18 +579,24 @@ function appendJsonLineSync(path, data) {
 // of one guest share even a pid: there each process has a file of its own.
 const SHARES_FILES = process.env.SUPERCOV_EXECUTION_LOG_SHARD === undefined && !inContainer;
 let lastFile = {};
-/** A test file as its records name it: from the working directory. */
+const projectRoot = process.env.SUPERCOV_PROJECT_ROOT;
+/**
+ * A test file as its records name it (provenance.cjs, `testFileName`): from
+ * the project's root where it is in it, or from the working directory.
+ */
 function localFile(file) {
     if (!file)
         return undefined;
     // A process mostly names one file, for each of its tests.
-    const directory = process.cwd();
-    if (file !== lastFile.file || directory !== lastFile.directory) {
-        const absolute = file.startsWith("file:") ? fileURLToPath(file) : file;
+    const given = String(file);
+    const absolute = given === lastFile.file ? lastFile.absolute : given.startsWith("file:") ? fileURLToPath(given) : given;
+    const directory = projectRoot && absolute.startsWith(projectRoot + sep) ? projectRoot : process.cwd();
+    if (given !== lastFile.file || directory !== lastFile.directory) {
         // Mostly the rest of its path, unless there is something to work out in it.
         const rest = sep === "/" && absolute.startsWith(`${directory}/`) ? absolute.slice(directory.length) : "/.";
         lastFile = {
-            file,
+            file: given,
+            absolute,
             directory,
             local: rest.includes("/.") || rest.includes("//") || rest.endsWith("/")
                 ? relativePath(directory, absolute).split(sep).join("/")

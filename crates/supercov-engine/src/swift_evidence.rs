@@ -141,17 +141,18 @@ impl Recorded {
 }
 
 /// A test's name as `sc_test_index` was told it, and what runs it.
-fn named(told: &str) -> Option<(String, &'static str)> {
+fn named(told: &str) -> (String, &'static str) {
     if let Some(id) = told.strip_prefix("t:") {
-        return Some((without_place(id).to_owned(), SWIFT_TESTING));
+        return (without_place(id).to_owned(), SWIFT_TESTING);
     }
     // `-[Module.Class test]` on a Mac, and `Class.test` elsewhere.
-    let (class, name) = told.strip_prefix("x:")?.split_once('|')?;
+    let told = told.trim_start_matches("x:");
+    let (class, name) = told.split_once('|').unwrap_or_default();
     let name = name.trim_end_matches(']');
     let method = name
         .rsplit_once([' ', '.'])
         .map_or(name, |(_, method)| method);
-    Some((format!("{class}/{method}"), XCTEST))
+    (format!("{class}/{method}"), XCTEST)
 }
 
 /// `Module.Suite/test()/File.swift:1:2` without where it is.
@@ -164,9 +165,10 @@ fn without_place(id: &str) -> &str {
 
 /// The `File.swift` and the `1` of such a name.
 fn place_in(id: &str) -> Option<(String, usize)> {
-    let (file, rest) = id.rsplit_once('/')?.1.split_once(':')?;
-    let line = rest.split_once(':').map_or(rest, |(line, _)| line);
-    let line = line.parse().ok();
+    let place = id.rsplit_once('/').map_or("", |(_, place)| place);
+    let mut parts = place.split(':');
+    let file = parts.next().unwrap_or_default();
+    let line = parts.next().and_then(|line| line.parse().ok());
     line.map(|line| (file.to_owned(), line))
 }
 
@@ -335,10 +337,7 @@ pub(crate) fn read_swift_evidence(
             recorded.outside.extend(outside.map(|probe| base + probe));
             for (told, end, probes) in tests {
                 let probes = probes.into_iter().map(|probe| base + probe);
-                let Some((name, runner)) = named(&told) else {
-                    recorded.outside.extend(probes);
-                    continue;
-                };
+                let (name, runner) = named(&told);
                 let test = recorded.test(&name, runner);
                 test.probes.extend(probes);
                 test.place = place_in(&told);
@@ -486,24 +485,18 @@ mod tests {
         for (told, name) in [
             (
                 "t:Shop.Suite/adds()/A.swift:1:2",
-                Some(("Shop.Suite/adds()", SWIFT_TESTING)),
+                ("Shop.Suite/adds()", SWIFT_TESTING),
             ),
-            ("t:Shop.`a / b`()", Some(("Shop.`a / b`()", SWIFT_TESTING))),
-            ("t:Shop.one()", Some(("Shop.one()", SWIFT_TESTING))),
+            ("t:Shop.`a / b`()", ("Shop.`a / b`()", SWIFT_TESTING)),
+            ("t:Shop.one()", ("Shop.one()", SWIFT_TESTING)),
             (
                 "x:Shop.Tests|-[Shop.Tests testOne]",
-                Some(("Shop.Tests/testOne", XCTEST)),
+                ("Shop.Tests/testOne", XCTEST),
             ),
-            (
-                "x:Shop.Tests|Tests.testOne",
-                Some(("Shop.Tests/testOne", XCTEST)),
-            ),
-            ("x:cut short", None),
-            ("", None),
+            ("x:Shop.Tests|Tests.testOne", ("Shop.Tests/testOne", XCTEST)),
         ] {
-            let read = named(told);
-            let read = read.as_ref().map(|(name, runner)| (name.as_str(), *runner));
-            assert_eq!(read, name, "{told}");
+            let (read, runner) = named(told);
+            assert_eq!((read.as_str(), runner), name, "{told}");
         }
     }
 

@@ -6472,9 +6472,15 @@ fn printed_commands_name_the_way_supercov_was_started() {
     let run = project.measure(&[]);
     let root = project.root.to_string_lossy().into_owned();
     // The PyPI, Ruby and Rust packages run the binary itself; npm sets the
-    // package root; the Go, Composer, NuGet and pub.dev launchers say so.
+    // package root; the Go, Composer, NuGet and pub.dev launchers say so, and the Gradle and
+    // Maven plugins give the command.
     for (env, command) in [
         (vec![], "supercov"),
+        (vec![("SUPERCOV_LAUNCHER", "")], "supercov"),
+        (
+            vec![("SUPERCOV_LAUNCHER", "'/a cache/supercov'")],
+            "'/a cache/supercov'",
+        ),
         (
             vec![("SUPERCOV_PACKAGE_ROOT", root.as_str())],
             "npx supercov",
@@ -10534,6 +10540,154 @@ fn vitest_loads_each_configuration_by_the_loader_the_command_names() {
         );
         let summary = project.supercov(&["runs", "latest", "--json"]).json();
         assert_eq!(summary["data"]["tests"], 2, "{summary}");
+    }
+}
+
+/// The packages of a repository, each with its runner started in its own
+/// directory, as `npm test --workspaces` does: two tests of one name in files
+/// of one name are two tests, each a mutant's own judge, and a package's
+/// Vitest reads that package's configuration.
+#[cfg(unix)]
+#[test]
+fn each_package_s_runner_runs_as_its_own_and_its_tests_are_told_apart() {
+    let root = r#"{ "name": "all", "private": true, "workspaces": ["packages/*"] }"#;
+    let assert = "import assert from 'node:assert/strict';\n";
+    let hooked = |from: &str| {
+        format!("{assert}{from}\nconst equal = (_, a, b) => assert.equal(a, b);\nconst t = null;\n")
+    };
+    for (runner, command, head) in [
+        (
+            "vitest",
+            "vitest run",
+            hooked("import { test } from 'vitest';"),
+        ),
+        (
+            "jest",
+            "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js",
+            hooked(""),
+        ),
+        (
+            "mocha",
+            "mocha test/*.js",
+            hooked("import { it as test } from 'mocha';"),
+        ),
+        (
+            "node",
+            "node --test test/index.test.js",
+            hooked("import { test } from 'node:test';"),
+        ),
+        (
+            "ava",
+            "ava",
+            "import test from 'ava';\nconst equal = (t, a, b) => t.is(a, b);\n".to_owned(),
+        ),
+        (
+            "playwright",
+            "playwright test",
+            hooked("import { test } from '@playwright/test';"),
+        ),
+    ] {
+        let package = |name: &str| {
+            format!(
+                r#"{{ "name": "{name}", "version": "1.0.0", "type": "module", "scripts": {{ "test": "{command}" }} }}"#
+            )
+        };
+        let source = |name: &str| {
+            format!(
+                "export function pick(x) {{\n  if (x > 1 && x < 9) return '{name}';\n  return 'no';\n}}\n"
+            )
+        };
+        let args = if runner == "ava" { "t" } else { "" };
+        let test = |given: u32, wanted: &str, more: &str| {
+            format!(
+                "{head}import {{ pick }} from '../src/index.js';\ntest('picks', ({args}) => {{ equal(t, pick({given}), '{wanted}'); {more} }});\n"
+            )
+        };
+        let own = if ["vitest", "playwright"].contains(&runner) {
+            "equal(t, process.env.CONFIGURED, 'a');"
+        } else {
+            ""
+        };
+        let project = linked_project(
+            &format!("packages-{runner}"),
+            &[
+                ("package.json", root),
+                (
+                    "vitest.config.js",
+                    "export default { test: { env: { CONFIGURED: 'root' } } };\n",
+                ),
+                ("packages/a/package.json", &package("a")),
+                (
+                    "packages/a/vitest.config.js",
+                    "export default { test: { env: { CONFIGURED: 'a' } } };\n",
+                ),
+                (
+                    "packages/a/playwright.config.js",
+                    "process.env.CONFIGURED = 'a';\nexport default { testDir: 'test' };\n",
+                ),
+                ("packages/a/src/index.js", &source("a")),
+                ("packages/a/test/index.test.js", &test(5, "a", own)),
+                ("packages/b/package.json", &package("b")),
+                ("packages/b/src/index.js", &source("b")),
+                ("packages/b/test/index.test.js", &test(20, "no", "")),
+            ],
+        );
+        let command = ["npm", "test", "--workspaces"];
+        passes_plainly(&project, &command);
+        project
+            .supercov(&[&["--"], &command[..]].concat())
+            .succeeds();
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        assert_eq!(summary["data"]["tests"], 2, "{runner}: {summary}");
+        if runner == "playwright" {
+            // From the project's root, the configuration a command names.
+            for named in ["packages/a", "packages/a/playwright.config.js"] {
+                let command = ["npx", "playwright", "test", "--config", named];
+                project
+                    .supercov(&[&["--"], &command[..]].concat())
+                    .succeeds();
+                let summary = project.supercov(&["runs", "latest", "--json"]).json();
+                assert_eq!(summary["data"]["tests"], 1, "{named}: {summary}");
+            }
+            project
+                .supercov(&[&["--"], &command[..]].concat())
+                .succeeds();
+        }
+        let judged = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+        let said = judged.stderr();
+        let summary = judged.json()["summary"].clone();
+        assert_eq!(summary["error"], 0, "{runner}: {summary}\n{said}");
+        let listed = project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+            .json();
+        let status = |package: &str, replacement: &str| {
+            listed["data"]["mutants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|mutant| {
+                    mutant["file"] == format!("packages/{package}/src/index.js")
+                        && mutant["replacement"] == replacement
+                })
+                .unwrap_or_else(|| panic!("no {replacement} in {listed}"))["strong"]["status"]
+                .clone()
+        };
+        // Only the package's own test can tell.
+        for (replacement, a, b) in [
+            ("x <= 1", "killed", "survived"),
+            ("x > 1 || x < 9", "survived", "killed"),
+        ] {
+            assert_eq!(
+                status("a", replacement),
+                a,
+                "{runner}: {replacement}: {listed}"
+            );
+            assert_eq!(
+                status("b", replacement),
+                b,
+                "{runner}: {replacement}: {listed}"
+            );
+        }
     }
 }
 
@@ -25123,6 +25277,32 @@ fn a_run_that_cannot_replace_the_last_copy_says_so() {
         assert!(stderr.contains("injected fault at fs"), "{fault}: {stderr}");
         project.supercov(&["--", "node", "--test"]).succeeds();
     }
+}
+
+/// A last copy that cannot be moved aside, as on Windows one a process has a
+/// file open in, is renewed where it is, and the run measures the project as
+/// it is now.
+#[test]
+fn a_run_whose_last_copy_cannot_be_moved_renews_it_where_it_is() {
+    let project = Project::cart("open-copy");
+    let measured = |env: &[(&str, &str)]| {
+        let ran = project.supercov_with(&["--", "node", "--test"], env);
+        ran.succeeds();
+        let run = project.supercov(&["runs", "latest", "--json"]).json();
+        (ran.stderr(), run["data"]["coverage"].clone())
+    };
+    measured(&[]);
+    project.write(
+        "src/unused.js",
+        "export const unused = () => {\n  return 1;\n};\n",
+    );
+    // Not allowed, by the system's number for it.
+    let refused = if cfg!(windows) { 5 } else { 13 };
+    let fault = format!("fs.rename:{refused}#workspace.rename");
+    let (stderr, coverage) = measured(&[("SUPERCOV_TEST_FAULT", &fault)]);
+    assert!(fired_at(&stderr, "workspace.rename"), "{stderr}");
+    let (_, expected) = measured(&[]);
+    assert_eq!(coverage, expected, "{stderr}");
 }
 
 /// A JavaScript run's own records -- the abandoned runs recovered, the run's

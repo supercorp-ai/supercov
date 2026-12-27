@@ -2,7 +2,8 @@
 // Verify a published release on every channel, from the registries
 // themselves: npm (the primary package, each native it pins, and a real
 // `npx` run), PyPI (a wheel per native, and a real `uvx` run), RubyGems,
-// crates.io's three crates, and the GitHub release's assets and notes.
+// crates.io's three crates, and the GitHub release's assets and notes. It
+// says which version the Gradle and Maven plugins are at.
 //
 // `publish.yml` succeeding is not the release being readable: npm's cache has
 // lagged a native package by sixteen minutes after its publish job passed, and
@@ -86,6 +87,18 @@ try {
   for (const crate of crates) {
     const found = await json(`https://crates.io/api/v1/crates/${crate}/${version}`);
     check(found?.version?.num === version, `crates.io ${crate} ${version}`);
+  }
+
+  // The Gradle and Maven plugins, once their registries have one: which is
+  // their newest. Maven Central gets a release a week, and a cache in front of
+  // either is some minutes behind.
+  for (const [registry, metadata] of [
+    ["Gradle Plugin Portal", "https://plugins.gradle.org/m2/com/supercov/com.supercov.gradle.plugin/maven-metadata.xml"],
+    ["Maven Central", "https://repo1.maven.org/maven2/com/supercov/supercov-maven-plugin/maven-metadata.xml"],
+  ]) {
+    const response = await fetch(metadata, { headers: { "user-agent": "supercov-release-check", "cache-control": "no-cache" } }).catch(() => undefined);
+    const newest = response?.ok && /<release>(.*)<\/release>/u.exec(await response.text())?.[1];
+    if (newest) ok(`${registry}'s newest plugin is ${newest}`);
   }
 
   // The GitHub release: every asset, and the notes it was published with.

@@ -983,6 +983,81 @@ npx supercov -- ./gradlew test
 npx supercov -- ./mvnw verify
 ```
 
+### Gradle and Maven plugins
+
+> The plugins are not on the Gradle Plugin Portal and Maven Central yet. Until
+> they are, the commands above do the same.
+
+One line adds Supercov to a build, and nothing else has to be installed. The
+first task that needs the binary downloads it, checks it against the SHA-256
+the plugin carries, and keeps it for every later build on the machine. The
+numbers are the ones `npx supercov -- ./gradlew test` and `npx supercov -- mvn
+test` give.
+
+With Gradle 7.6 or newer, in `settings.gradle.kts` or `settings.gradle`, below
+`pluginManagement` where there is one:
+
+```kotlin
+plugins { id("com.supercov") version "VERSION" }
+```
+
+With Maven 3.6.3 or newer, among the `<plugins>` of the root `pom.xml`:
+
+```xml
+<plugin><groupId>com.supercov</groupId><artifactId>supercov-maven-plugin</artifactId><version>VERSION</version></plugin>
+```
+
+| | Gradle | Maven |
+| --- | --- | --- |
+| Run the tests and say what they cover | `./gradlew supercovTest` | `mvn supercov:test` |
+| Say which lines of your change no test runs | `./gradlew supercovChanges` | `mvn supercov:changes` |
+| Say which [mutants](mutation.md) of your change no test kills | `./gradlew supercovMutants` | `mvn supercov:mutants` |
+| Run any other command | `./gradlew supercov --args="runs latest gaps"` | `mvn supercov:run -Dsupercov.args="runs latest gaps"` |
+
+The second and third read the last run, and run the tests first where there is
+none or a file changed since. What you give the build goes to the tests as
+well: `-P`, `-D`, `-x`, `-pl` and `--offline` do what they do without Supercov.
+
+Your change is everything since the branch it left: the one a pull request
+merges into in CI, and the repository's default branch elsewhere. CI needs the
+history for that, `fetch-depth: 0` with `actions/checkout`:
+
+```yaml
+- uses: actions/checkout@v6
+  with:
+    fetch-depth: 0
+- run: ./gradlew supercovChanges -Psupercov.minChangedLines=80
+```
+
+The settings are properties. Give one on the command line, `-P` with Gradle and
+`-D` with Maven, or keep it in `gradle.properties` or the POM's `<properties>`:
+
+| Setting | What it says |
+| --- | --- |
+| `supercov.testTasks` (Gradle), `supercov.testGoals` (Maven) | What runs the tests, with any options: `check`, or `verify -Pslow`. `test` where it is not set. |
+| `supercov.base` | The branch or commit your change left. |
+| `supercov.minChangedLines` | The percentage of the changed lines the tests have to run. Fewer fail `supercovChanges`. |
+| `supercov.failOn` | The verdicts that fail `supercovMutants`: `survived`, `no-coverage`, `timeout`, `error`, or several with commas between. |
+| `supercov.downloadUrl` | A mirror that has the release's archives, for machines that do not reach GitHub or npm. |
+| `supercov.binary` | A Supercov binary on this machine, in place of a download. |
+
+To have the tasks in every build on your machine and change no project, put an
+init script in `~/.gradle/init.d/supercov.gradle`:
+
+```groovy
+initscript {
+    repositories { gradlePluginPortal() }
+    dependencies { classpath 'com.supercov:supercov-gradle-plugin:VERSION' }
+}
+apply plugin: com.supercov.gradle.SupercovPlugin
+```
+
+Maven needs only the goal's full name:
+
+```sh
+mvn com.supercov:supercov-maven-plugin:VERSION:test
+```
+
 ### Ant and Ivy
 
 A project with a `build.xml` (and no Maven or Gradle build) is an Ant build.
@@ -1354,6 +1429,44 @@ touched, and the copy signs what it builds as your project does.
 - `archive`, `analyze` and an `xcodebuild` that only builds are not touched.
 - `supercov test` does not choose a scheme for you: give it the command.
 
+### Against Swift's own coverage
+
+Five public packages on GitHub's `ubuntu-24.04` runners (4 CPUs) with Swift
+6.4.4, 2026-12-27, their whole `swift test` each time, and each package's
+times on one machine
+(`.github/workflows/mutation-swift.yml`). Medians, in seconds, plain /
+`swift test --enable-code-coverage` / Supercov:
+
+| Package | Tests | First run | Run again | After an edit |
+| --- | ---: | ---: | ---: | ---: |
+| swift-log | 177 | 16.8 / 16.1 / 27.0 | 1.5 / 1.6 / 2.0 | 9.4 / 9.6 / 12.4 |
+| swift-algorithms | 224 | 12.3 / 11.9 / 23.2 | 3.5 / 3.4 / 3.8 | 8.3 / 8.4 / 9.6 |
+| swift-argument-parser | 268 | 40.9 / 40.3 / 51.2 | 3.7 / 4.0 / 5.4 | 27.8 / 26.7 / 31.4 |
+| Vapor | 584 | 386 / 405 / 417 | 14.0 / 25.9 / 24.6 | 74.7 / 85.5 / 70.0 |
+| swift-collections | 286 | 306 / 315 / 336 | 265 / 271 / 277 | 283 / 290 / 298 |
+
+Supercov's times include branches, MC/DC and each test's own coverage, which
+Swift's coverage does not have. Vapor's tests take a different time each run,
+and crashed in three of nine plain ones.
+
+Of the 30,431 lines that both measure, 30,296 (99.6%) read the same. The rest
+are these:
+
+- `else { return nil }`, `case .none: return 0` and other code on a line with
+  what was looked at before it: Swift's coverage counts the line as run,
+  Supercov only once that code did. `else { fatalError() }` is one of them.
+- Lines that a test reached in a process that then crashed, as an exit test's
+  does: Swift's coverage loses them.
+- Lines that ran and that Swift's coverage has as never run: some that follow
+  an untested `if` in a result builder, some in generic code, and some in
+  programs that the tests start.
+- Lines that run in some runs and not in others, in packages whose tests run in
+  parallel or on random data.
+
+In two of the packages a marker was written on the lines that differ and the
+tests were run. In all 37 places that do the same in each run, the marker
+agreed with Supercov.
+
 A few things to know:
 
 - `swift test` in a script, a Makefile or `sh -c` is measured too. For a package
@@ -1361,6 +1474,10 @@ A few things to know:
   `swift test` itself.
 - A condition given to a function as an `@autoclosure` that never looks at it
   still counts as run.
+- On Linux, `swift build` itself crashes now and then in Swift 6.4.0, 6.4.1 and
+  6.4.4, with `_dispatch_event_loop_drain` in what it prints, and Supercov then
+  publishes no run. [It is Swift's own](https://github.com/swiftlang/swift-build/issues/1786):
+  use 6.4.3, or run the command again.
 - When a test crashes the process, what it ran until then is kept, and the
   tests after it do not run, as without Supercov.
 

@@ -79,6 +79,8 @@ runs:
         </settings>
         EOF
         fi
+        # Maven's wrapper reads no settings, and fetches Maven itself.
+        echo "MVNW_REPOURL=https://maven-central.storage-download.googleapis.com/maven2" >> "$GITHUB_ENV"
         # Gradle fetches Central from the same mirror: its builds and their
         # plugins' artifacts (the plugin portal sends those to Central) went
         # to Central itself, and a Kotlin test's build got 429 for

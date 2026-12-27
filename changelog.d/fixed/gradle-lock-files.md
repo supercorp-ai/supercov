@@ -1,0 +1,1 @@
+- Java and Kotlin: on Windows a project is measured while Gradle runs in it, as where a Gradle task starts Supercov. The run ended with "another process has locked a portion of the file", for a lock file of Gradle's that the measured copy has no use for.

@@ -12,11 +12,11 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
-import { dirname, relative, resolve, sep } from "node:path";
+import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as standardPlaywright from "@playwright/test";
 import * as coverageRuntime from "./runtime.mjs";
-import { inferTestProvenance, specFile, testTags } from "./provenance.cjs";
+import { inferTestProvenance, playwrightTestId, specFile, testFileName, testTags } from "./provenance.cjs";
 import { appendJsonLineDurableSync, appendJsonLineSync, ownCrypto } from "./atomic.cjs";
 import { expandSnapshot, mergeSnapshots, columnarEvents, eventsOfColumns, keepSnapshotText, recordLine } from "./snapshots.mjs";
 import { COVERAGE_DOCUMENT_PHASE_COOKIE, COVERAGE_DOCUMENT_PHASE_SITE_COOKIE, COVERAGE_PHASE_HEADER, COVERAGE_PHASE_COOKIE, COVERAGE_PHASE_SITE_COOKIE, COVERAGE_SCOPE_COOKIE, COVERAGE_SCOPE_HEADER, COVERAGE_SCOPE_SITE_COOKIE, COVERAGE_CARRIER_ENV, encodeCoverageCarrier, encodeCoverageScope, serverEvidenceDirectory, serverEvidencePath, startDocumentInPhase, } from "./transport.cjs";
@@ -1999,18 +1999,18 @@ function executionScope(testInfo) {
     const runId = currentRunId();
     const workerId = `pid-${process.pid}-${processInstanceToken}-worker-${testInfo.workerIndex}`;
     const testKey = createHash("sha256")
-        .update(testInfo.testId)
+        .update(playwrightTestId(testInfo.testId))
         .digest("hex")
         .slice(0, 24);
     const attemptId = createHash("sha256")
-        .update(`${runId}\0${workerId}\0${testInfo.testId}\0${testInfo.retry}`)
+        .update(`${runId}\0${workerId}\0${playwrightTestId(testInfo.testId)}\0${testInfo.retry}`)
         .digest("hex")
         .slice(0, 24);
     return {
         version: 1,
         runId,
         workerId,
-        testId: testInfo.testId,
+        testId: playwrightTestId(testInfo.testId),
         testKey,
         retry: testInfo.retry,
         attemptId,
@@ -2187,11 +2187,9 @@ const instrumentedFixtures = {
                     // Emit an artifact even when this test touched no application source.
                     // A complete test-to-coverage matrix must also identify tests that are
                     // removable without changing coverage.
-                    const testFile = relative(process.cwd(), specFile(testInfo))
-                        .split(sep)
-                        .join("/");
+                    const testFile = testFileName(specFile(testInfo));
                     const payload = {
-                        testId: testInfo.testId,
+                        testId: playwrightTestId(testInfo.testId),
                         scope,
                         test: testInfo.titlePath.join(" > "),
                         testFile,

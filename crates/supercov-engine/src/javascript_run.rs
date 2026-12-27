@@ -1,7 +1,7 @@
 //! Rust-owned JavaScript execution for the public Supercov engine.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -3855,8 +3855,9 @@ fn and_steps(script: &str) -> Option<Vec<String>> {
 
 /// What a strong pass starts: the command itself, which Vitest's and
 /// Playwright's configurations turn into their drivers, or, where a mutant's
-/// candidates ran under a runner of `JAVASCRIPT_JOB_RUNNERS`, the jobs driver with the
-/// command after `--`. It runs on Bun where the command is Bun's. A command
+/// candidates ran under a runner of `JAVASCRIPT_JOB_RUNNERS`, or under
+/// several Vitests, a package's each, which would each take the whole plan
+/// for theirs, the jobs driver with the command after `--`. It runs on Bun where the command is Bun's. A command
 /// that builds and then tests (`build_then_test`) gives the driver its build
 /// (`--build=<words as JSON>`), run once, and its tests' steps as the
 /// command.
@@ -3868,19 +3869,25 @@ fn strong_command(strong: &StrongRun, command: &[String], workspace: &Path) -> V
         return command.to_vec();
     };
     let tests = plan["tests"].as_array().cloned().unwrap_or_default();
-    let jobs = plan["mutants"]
+    let candidates = plan["mutants"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|mutant| mutant.get("decided").is_none_or(serde_json::Value::is_null))
         .flat_map(|mutant| mutant["candidates"].as_array().cloned().unwrap_or_default())
         .filter_map(|candidate| candidate["test"].as_u64())
-        .filter_map(|test| tests.get(test as usize))
-        .any(|test| {
-            crate::strong_driver::JAVASCRIPT_JOB_RUNNERS
-                .contains(&test["runner"].as_str().unwrap_or_default())
-        });
-    if !jobs {
+        .filter_map(|test| tests.get(test as usize));
+    let mut vitests = HashSet::new();
+    let mut jobs = false;
+    for test in candidates {
+        let [runner, id] = ["runner", "id"].map(|name| test[name].as_str().unwrap_or_default());
+        jobs |= crate::strong_driver::JAVASCRIPT_JOB_RUNNERS.contains(&runner);
+        if runner == "vitest" {
+            // `vitest:<package>:<id>` (provenance.cjs).
+            vitests.insert(id.rsplit_once(':').map(|(package, _)| package));
+        }
+    }
+    if !jobs && vitests.len() < 2 {
         return command.to_vec();
     }
     let on_bun = command.first().is_some_and(|program| {

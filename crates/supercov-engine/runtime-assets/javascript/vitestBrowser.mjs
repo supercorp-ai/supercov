@@ -18,7 +18,10 @@ const { commands } = browserContext;
 // A strong pass's job (strongJob.cjs): its mutant is switched on here,
 // before the test file's imports, and only its tests run, none after its
 // first failure. The browser has no environment: node hands both over.
-const strong = typeof commands.__supercovStrongJob === "function" ? await commands.__supercovStrongJob() : null;
+const told = typeof commands.__supercovStart === "function" ? await commands.__supercovStart() : null;
+const strong = told?.strong;
+// As provenance.cjs makes it, in node.
+const vitestId = (id) => told?.package ? `vitest:${told.package}:${id}` : `vitest:${id}`;
 let strongFailed = false;
 if (strong) {
     const at = strong.mutant.lastIndexOf("#");
@@ -37,7 +40,7 @@ function strongSelects(task) {
     if (!(strong.file in files))
         return !(strong.job.known ?? []).includes(strong.file);
     const tests = files[strong.file];
-    return tests === null || tests.includes(`vitest:${task.id}`);
+    return tests === null || tests.includes(vitestId(task.id));
 }
 const attempts = new Map();
 function attemptStatus(state) {
@@ -88,7 +91,7 @@ async function sendFileWork(file, id, title) {
     if (!snapshot.hits.length && !snapshot.decisions.length)
         return;
     await sendEvidence({
-        testId: `vitest:${file.id}:${id}`,
+        testId: vitestId(`${file.id}:${id}`),
         test: `${file.name} > ${title}`,
         projectName: file.projectName,
         title,
@@ -110,7 +113,7 @@ async function testStarts(task, context) {
     else
         await sendFileWork(task.file, `between:${started}`, "between tests");
     started += 1;
-    const testId = `vitest:${task.id}`;
+    const testId = vitestId(task.id);
     const retry = attempts.get(testId) ?? 0;
     attempts.set(testId, retry + 1);
     const testKey = await testKeyOf(testId);
@@ -152,7 +155,7 @@ async function testEnds(task, scope, state) {
     };
     activateCoverageScope();
     // What runs from here to the next test is the file's.
-    resetCoverage(`vitest:${task.file.id}:between`);
+    resetCoverage(vitestId(`${task.file.id}:between`));
     await sendEvidence(payload, `vitest-${task.id}-${scope.retry}`);
 }
 async function fileEnds(file) {
