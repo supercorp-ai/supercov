@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::interned::Id;
+use crate::interned::{Id, IdList};
 use crate::{
     agent_json::pagination,
     coverage_analysis::{CoverageSummary, is_independence_pair},
@@ -1546,7 +1546,7 @@ pub struct CoverageDecisionCondition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub witness: Option<[crate::coverage_analysis::McdcVector; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub witness_tests: Option<[Vec<Id>; 2]>,
+    pub witness_tests: Option<[IdList; 2]>,
     /// For a condition not covered: the values it was never seen to take.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_outcomes: Option<Vec<String>>,
@@ -1621,6 +1621,12 @@ fn selector_location(selector: &str) -> Option<(&str, usize, Option<usize>)> {
     Some((prefix, last, None))
 }
 
+/// Those of `tests` that are `selected`.
+fn among(tests: &IdList, selected: &BTreeSet<String>) -> IdList {
+    let tests = tests.iter().filter(|test| selected.contains(test.as_str()));
+    tests.cloned().collect()
+}
+
 fn selected_decision(
     decision: crate::coverage_report::DecisionResult,
     selected: Option<&BTreeSet<String>>,
@@ -1632,9 +1638,7 @@ fn selected_decision(
         .vector_observations
         .into_iter()
         .filter_map(|mut observation| {
-            observation
-                .tests
-                .retain(|test| selected.contains(test.as_str()));
+            observation.tests = among(&observation.tests, selected);
             (!observation.tests.is_empty()).then_some(observation)
         })
         .collect::<Vec<_>>();
@@ -1677,11 +1681,7 @@ fn selected_decision(
         vectors,
         vector_observations,
         conditions,
-        tests: decision
-            .tests
-            .into_iter()
-            .filter(|test| selected.contains(test.as_str()))
-            .collect(),
+        tests: among(&decision.tests, selected),
         confidence: decision.confidence,
     }
 }
@@ -2577,10 +2577,10 @@ pub fn coverage_file_detail_from(
         {
             let original_tests = original.conditions[condition.index]
                 .witness_tests
-                .clone()
-                .unwrap_or_default()
-                .into_iter()
+                .iter()
                 .flatten()
+                .flatten()
+                .cloned()
                 .collect::<Vec<_>>();
             let observed = filtered
                 .vector_observations

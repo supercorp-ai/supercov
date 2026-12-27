@@ -16,7 +16,7 @@ use crate::{
     coverage_report::{
         CoverageModel, CoverageReport, CoverageView, TransportStats, coverage_summary_for_tests,
     },
-    interned::Id,
+    interned::{Id, IdList},
     query_index::{QueryIndex, QueryIndexError, QueryIndexSection},
 };
 
@@ -214,7 +214,13 @@ struct StringRelations {
     /// the (offset, count) pair the record stores, so two records naming the
     /// same run can share one copy of it and nothing downstream can tell.
     interned: crate::interned::FastMap<Vec<u32>, (u64, u64)>,
+    /// Where a list several records of a view name lies, by its address,
+    /// each held so that no other list can have it: found without looking up
+    /// its ids again.
+    lists: Lists,
 }
+
+type Lists = crate::interned::FastMap<usize, (IdList, (u64, u64))>;
 
 impl StringRelations {
     /// Append a run of interned strings, or point at an identical one already
@@ -237,12 +243,16 @@ impl StringRelations {
         self.push_run(run)
     }
 
-    fn push_ids(&mut self, values: &[Id], strings: &mut StringTable) -> (u64, u64) {
-        let mut run = Vec::with_capacity(values.len());
-        for value in values {
-            run.push(strings.intern_shared(value));
+    fn push_ids(&mut self, values: &IdList, strings: &mut StringTable) -> (u64, u64) {
+        let address = values.as_ptr() as usize;
+        if let Some((_, place)) = self.lists.get(&address) {
+            return *place;
         }
-        self.push_run(run)
+        let ids = values.iter().map(|value| strings.intern_shared(value));
+        let run = ids.collect();
+        let place = self.push_run(run);
+        self.lists.insert(address, (values.clone(), place));
+        place
     }
 
     fn push_run(&mut self, run: Vec<u32>) -> (u64, u64) {
@@ -1729,7 +1739,7 @@ struct AnchorInput<'a> {
     column: usize,
     covered: bool,
     conditions: Option<(usize, usize)>,
-    tests: &'a [Id],
+    tests: &'a IdList,
 }
 
 fn anchor_record(
@@ -1854,7 +1864,7 @@ struct HitMetadataInput<'a> {
     label: Option<&'a str>,
     alternative: Option<&'a str>,
     source: &'a str,
-    tests: &'a [Id],
+    tests: &'a IdList,
 }
 
 fn hit_metadata_record(
@@ -2001,7 +2011,7 @@ fn decision_condition_record(
         put_u64(&mut record, 16, usize_u64(first));
         put_u64(&mut record, 24, usize_u64(second));
     }
-    let empty = [Vec::new(), Vec::new()];
+    let empty = Default::default();
     let witness_tests = condition.witness_tests.as_ref().unwrap_or(&empty);
     for (offset, values) in [(32, &witness_tests[0]), (48, &witness_tests[1])] {
         let (relation_offset, relation_count) = relations.push_ids(values, strings);
@@ -2072,6 +2082,7 @@ pub fn coverage_index_sections(
         report.passed_is_whole,
         Some(&report.view),
         |view| (view, &[]),
+        |_| {},
     )?;
     sections.extend(mutation_sections(report.mutation.as_ref())?);
     Ok(sections)
@@ -2107,7 +2118,13 @@ where
     V: std::borrow::Borrow<crate::coverage_report::CoverageView>,
     E: From<CoverageIndexError>,
 {
-    sections_from(views, passed_is_whole, None, |view| (view.borrow(), &[]))
+    sections_from(
+        views,
+        passed_is_whole,
+        None,
+        |view| (view.borrow(), &[]),
+        drop,
+    )
 }
 
 /// Where the whole view's own records lie in each section, as (start, end)
@@ -2217,9 +2234,14 @@ pub(crate) fn sections_for_views<'r, E: From<CoverageIndexError>>(
     views: impl IntoIterator<Item = Result<(CoverageViewId, crate::coverage_report::IndexView<'r>), E>>,
     passed_is_whole: bool,
 ) -> Result<Vec<QueryIndexSection>, E> {
-    sections_from(views, passed_is_whole, None, |built| {
-        (&built.view, &built.phases)
-    })
+    sections_from(
+        views,
+        passed_is_whole,
+        None,
+        |built| (&built.view, &built.phases),
+        // Its lists and names are many, and nobody waits for them.
+        |built| crate::threads::background(move || drop(built.view)),
+    )
 }
 
 fn sections_from<'r, V, E>(
@@ -2227,6 +2249,7 @@ fn sections_from<'r, V, E>(
     passed_is_whole: bool,
     whole_view: Option<&CoverageView>,
     parts: impl Fn(&V) -> (&CoverageView, &[PhaseRow<'r>]),
+    let_go: impl Fn(V),
 ) -> Result<Vec<QueryIndexSection>, E>
 where
     E: From<CoverageIndexError>,
@@ -2315,6 +2338,7 @@ where
     // Where each test's lines and hits lie among the whole view's records,
     // for the passed view's records of the test to be found alike.
     let mut whole_tests = HashMap::<String, [(usize, usize); 3]>::new();
+    let no_tests = IdList::default();
     for item in views {
         let (id, owned) = item?;
         // Written with the whole view's, below.
@@ -2658,7 +2682,7 @@ where
                         column: branch.meta.column,
                         covered: branch.covered,
                         conditions: None,
-                        tests: &[],
+                        tests: &no_tests,
                     },
                     &mut strings,
                     &mut relations,
@@ -2850,6 +2874,9 @@ where
             mark_also_passed(&mut test_hits, hits, TEST_HIT_RECORD_SIZE);
             mark_also_passed(&mut test_decisions, decisions, TEST_DECISION_RECORD_SIZE);
         }
+        // Of this view's lists alone: the next has its own.
+        relations.lists.clear();
+        let_go(owned);
     }
     let (variant, model) =
         model_of_all.ok_or(CoverageIndexError::InvalidRecord("no view of every test"))?;
@@ -3355,7 +3382,7 @@ impl<'a> CoverageIndex<'a> {
         }
     }
 
-    fn relation_ids(&self, offset: u64, count: u64) -> Result<Vec<Id>, CoverageIndexError> {
+    fn relation_ids(&self, offset: u64, count: u64) -> Result<IdList, CoverageIndexError> {
         Ok(self
             .relation_strings(offset, count)?
             .into_iter()
@@ -5562,12 +5589,12 @@ mod tests {
         for line in &mut report.view.lines {
             line.measured = false;
             line.covered = false;
-            line.tests.clear();
+            line.tests = IdList::default();
         }
         for point in &mut report.view.points {
             point.measured = false;
             point.covered = false;
-            point.tests.clear();
+            point.tests = IdList::default();
         }
         let selected = Selected::default();
         for filter in [None, Some(&selected)] {
@@ -5681,10 +5708,14 @@ mod tests {
         let copies = original.clone();
         let separate: Vec<Id> = original.iter().map(|id| Id::from(id.as_str())).collect();
         for values in [&original[..], &copies, &separate, &separate[1..], &[]] {
-            assert_eq!(
-                shared_relations.push_ids(values, &mut shared_strings),
-                text_relations.push(values, &mut text_strings),
-            );
+            let list = values.iter().cloned().collect::<IdList>();
+            let again = list.clone();
+            for list in [&list, &again] {
+                assert_eq!(
+                    shared_relations.push_ids(list, &mut shared_strings),
+                    text_relations.push(values, &mut text_strings),
+                );
+            }
         }
         // The table owns references to cached allocations even after callers
         // drop theirs, so a later ID cannot reuse an earlier cache address.
