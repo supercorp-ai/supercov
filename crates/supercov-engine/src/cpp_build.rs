@@ -781,9 +781,18 @@ pub(crate) fn is_of_the_copy(workspace: &Path, relative: &Path) -> bool {
         }
     }
     let path = workspace.join(relative);
+    let has = |text: &[u8], what: &[u8]| memchr::memmem::find(text, what).is_some();
+    // What a test says may name the copy; a makefile there that does is of
+    // no use in the project.
+    let says = relative.extension().is_some_and(|ending| {
+        let own = ["log", "txt"].iter().chain(&REPORTS);
+        own.into_iter().any(|own| ending.eq_ignore_ascii_case(own))
+    });
     is_built(&path)
-        // Made of sources with probes: one file of a whole library.
-        || fs::read(&path).is_ok_and(|text| memchr::memmem::find(&text, b"__SCV_").is_some())
+        || fs::read(&path).is_ok_and(|text| {
+            // Made of sources with probes: one file of a whole library.
+            has(&text, b"__SCV_") || !says && has(&text, workspace.to_string_lossy().as_bytes())
+        })
 }
 
 #[cfg(test)]

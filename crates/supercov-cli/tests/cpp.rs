@@ -774,10 +774,11 @@ fn a_build_beside_the_sources_goes_on() {
         &[
             (
                 "Makefile",
-                "check: t\n\t./t\nt: w.o w_test.o\n\t$(CC) -o $@ w.o w_test.o\n\
+                "include config.mk\ncheck: t\n\t$(top)/t\nt: w.o w_test.o\n\t$(CC) -o $@ w.o w_test.o\n\
                  w.o: src/w.c config.h\n\t$(CC) -c -o $@ src/w.c\n\
                  w_test.o: tests/w_test.c\n\t$(CC) -c -o $@ tests/w_test.c\n\
-                 config.h: a.in\n\techo configured; touch $@\n.PHONY: check\n",
+                 config.h: a.in\n\techo configured; touch $@\n\
+                 config.mk: config.h\n\techo configured; echo top = $(CURDIR) > $@\n.PHONY: check\n",
             ),
             ("a.in", ""),
             ("src/w.c", "int two(int n) { return n == 2; }\n"),
