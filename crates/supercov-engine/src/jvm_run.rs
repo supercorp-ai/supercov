@@ -1584,6 +1584,23 @@ fn without_error_prone(build_file: &str) -> String {
     updated
 }
 
+/// Whether a Gradle build names Error Prone's plugin, in its root's script or
+/// its version catalog.
+fn names_error_prone(workspace: &Path) -> bool {
+    [
+        "build.gradle.kts",
+        "build.gradle",
+        "gradle/libs.versions.toml",
+    ]
+    .iter()
+    .filter_map(|name| fs::read_to_string(workspace.join(name)).ok())
+    .any(|text| {
+        ["net.ltgt.errorprone", "gradle-errorprone-plugin"]
+            .iter()
+            .any(|name| text.contains(name))
+    })
+}
+
 /// What makes a Gradle build run its tests each time it is started.
 ///
 /// Gradle skips a test task it finds up to date, or takes its result from the
@@ -1627,9 +1644,10 @@ fn gradle_tests_always_run(kotlin: bool) -> String {
 /// do as the task starts, which the configuration cache would refuse.
 ///
 /// And a build that fails on any warning would fail on one about Supercov's
-/// own code, as [`without_warnings_as_errors`] says. A plugin of the build may
-/// add `-Werror` as well as a script, and through an argument provider: what
-/// one gives is known, and may be asked for, only as the task runs.
+/// own code, as [`without_warnings_as_errors`] says, and Error Prone goes for
+/// what [`without_error_prone`] says. A plugin of the build may add either as
+/// well as a script, and through an argument provider: what one gives is
+/// known, and may be asked for, only as the task runs.
 fn java_compiles_in_the_copy(kotlin: bool) -> &'static str {
     if kotlin {
         GRADLE_JAVA_KOTLIN
@@ -1644,14 +1662,14 @@ const GRADLE_JAVA_KOTLIN: &str = r#"gradle.projectsEvaluated {
             if (org.gradle.api.JavaVersion.toVersion(sourceCompatibility) > org.gradle.api.JavaVersion.toVersion(targetCompatibility)) {
                 sourceCompatibility = targetCompatibility
             }
-            options.compilerArgs = options.compilerArgs.filter { it != "-Werror" }
+            options.compilerArgs = options.compilerArgs.filterNot { it == "-Werror" || it.startsWith("-Xplugin:ErrorProne") }
             if (options.compilerArgumentProviders.isNotEmpty()) {
                 doFirst {
                     val providers = (this as org.gradle.api.tasks.compile.JavaCompile).options.compilerArgumentProviders
                     val given = providers.toList()
                     providers.clear()
                     given.forEach { one ->
-                        providers.add(org.gradle.process.CommandLineArgumentProvider { one.asArguments().filter { it != "-Werror" } })
+                        providers.add(org.gradle.process.CommandLineArgumentProvider { one.asArguments().filterNot { it == "-Werror" || it.startsWith("-Xplugin:ErrorProne") } })
                     }
                 }
             }
@@ -1666,14 +1684,14 @@ const GRADLE_JAVA_GROOVY: &str = r#"gradle.projectsEvaluated {
             if (org.gradle.api.JavaVersion.toVersion(sourceCompatibility) > org.gradle.api.JavaVersion.toVersion(targetCompatibility)) {
                 sourceCompatibility = targetCompatibility
             }
-            options.compilerArgs = options.compilerArgs.findAll { it.toString() != '-Werror' }
+            options.compilerArgs = options.compilerArgs.findAll { !(it.toString() ==~ /-Werror|-Xplugin:ErrorProne.*/) }
             if (!options.compilerArgumentProviders.isEmpty()) {
                 doFirst { task ->
                     def providers = task.options.compilerArgumentProviders
                     def given = providers.collect()
                     providers.clear()
                     given.each { one ->
-                        providers.add({ one.asArguments().findAll { it.toString() != '-Werror' } } as org.gradle.process.CommandLineArgumentProvider)
+                        providers.add({ one.asArguments().findAll { !(it.toString() ==~ /-Werror|-Xplugin:ErrorProne.*/) } } as org.gradle.process.CommandLineArgumentProvider)
                     }
                 }
             }
@@ -2243,6 +2261,9 @@ fn instrument_prepared(
     }
     if ignores_jvm_target_mismatch(workspace, build, &project.files)? {
         relaxed.push("let Kotlin and Java compile for different JVM versions");
+    }
+    if build == JvmBuild::Gradle && names_error_prone(workspace) {
+        relaxed.push("switched Error Prone off");
     }
     let source_checks = if build == JvmBuild::Maven {
         source_checks(workspace)
@@ -4831,6 +4852,8 @@ mod tests {
             "{kotlin}"
         );
         assert!(kotlin.contains("\nallprojects {\n"), "{kotlin}");
+        assert!(groovy.contains("/-Werror|-Xplugin:ErrorProne.*/"));
+        assert!(kotlin.contains("\"-Xplugin:ErrorProne\""));
         for (script, java) in [
             (groovy, "(org.gradle.api.tasks.compile.JavaCompile)"),
             (kotlin, "<org.gradle.api.tasks.compile.JavaCompile>()"),
@@ -6462,6 +6485,33 @@ mod tests {
                 instrument_workspace(&root, &root.join("evidence"), &[], true, None, None)
             });
             assert!(failed.is_err(), "{fault}");
+            fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    /// The copy of a Gradle build that runs Error Prone goes without it, and
+    /// the run says so.
+    #[test]
+    fn a_gradle_build_with_error_prone_is_told_the_copy_goes_without() {
+        let plugin = "plugins { id 'java'; id 'net.ltgt.errorprone' version '4.1.0' }\n";
+        let named = "[libraries]\nerrorprone = { module = \"net.ltgt.gradle:gradle-errorprone-plugin\", version = \"4.1.0\" }\n";
+        for (script, catalog, off) in [
+            (plugin, "", true),
+            ("plugins { id 'java' }\n", named, true),
+            ("plugins { id 'java' }\n", "", false),
+        ] {
+            let root = temporary_root("error-prone");
+            write(&root.join("build.gradle"), script).unwrap();
+            write(&root.join("gradle/libs.versions.toml"), catalog).unwrap();
+            java_module(&root, "app", true);
+            let instrumented =
+                instrument_workspace(&root, &root.join("evidence"), &[], false, None, None)
+                    .expect("instrument");
+            assert_eq!(
+                instrumented.relaxed.contains(&"switched Error Prone off"),
+                off,
+                "{script} {catalog}"
+            );
             fs::remove_dir_all(&root).ok();
         }
     }

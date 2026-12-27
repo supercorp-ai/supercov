@@ -16,3 +16,4 @@
     name: the copy takes the version the build settles on.
   - Gradle builds that fail on any warning of the Java compiler, wherever they
     say so: a warning about Supercov's own code no longer fails the copy.
+    Error Prone is switched off there too, as in Maven builds.
