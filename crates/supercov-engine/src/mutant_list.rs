@@ -152,6 +152,7 @@ pub fn language_of_path(path: &str) -> Option<&'static str> {
         "rs" => RUST,
         "rb" => "ruby",
         "go" => "go",
+        "dart" => crate::dart_mutants::DART,
         "java" | "kt" | "kts" | "scala" | "groovy" => "jvm",
         // What Drupal and older code name their PHP files.
         "php" | "phtml" | "inc" | "module" | "install" | "theme" | "profile" => {
@@ -293,6 +294,7 @@ pub(crate) fn list_from_sources(
             }
             RUST => list_rust_mutants(root, &files),
             crate::go_mutants::GO => crate::go_mutants::list_mutants(root, &files),
+            crate::dart_mutants::DART => crate::dart_mutants::list_mutants(root, &files),
             crate::python_mutants::PYTHON => crate::python_mutants::list_mutants(root, &files),
             crate::php_mutants::PHP => crate::php_mutants::list_mutants(root, &files),
             // `language_of_path` names no language but those above and Ruby.

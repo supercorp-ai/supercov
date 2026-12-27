@@ -19,6 +19,7 @@ counts and verdicts can be compared with that tool's:
 | Go | Gremlins 0.6.0, every mutator | Full, under `go test` |
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
+| Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
 
 Each language was validated against its tool on public projects (see
 [Compared with the established tools](#compared-with-the-established-tools)).
@@ -61,7 +62,7 @@ switched on and records what the established tools record:
 | `timeout` | A test hit its time, evaluation or JVM heap limit with the mutant in place |
 | `no-coverage` | No test ran the mutated code |
 | `equivalent` | No test can tell it from the original, proven before running it; left out of the score |
-| `unviable` | The mutant does not compile (Rust and Go); counted apart and left out of the score |
+| `unviable` | The mutant does not compile (Rust, Go and Dart); counted apart and left out of the score |
 | `unplaceable` | No switch could be placed for it in the pass's build (JavaScript), so it was not run; counted apart and left out of the score |
 | `error` | The pass could not give it a verdict, with the reason; left out of the score |
 
@@ -228,7 +229,7 @@ mutants the tests let survive.
   nothing its imports load and its code can name; for a Rust test, nothing
   its own function can name in any Rust file (a trait implementation's
   method counts where its type is named, as the language calls it
-  unnamed); for a Python or Ruby test, no code its imports load; for any other (a Playwright test, a mutant a
+  unnamed); for a Python, Ruby or Dart test, no code its imports load; for any other (a Playwright test, a mutant a
   server starts with), `runs latest tests affected` finds it unaffected and
   no code but tests' changed. The summary says how many verdicts were kept,
   from which runs and commits (`26 verdict(s) kept from run r5 (commit
@@ -614,6 +615,7 @@ no mutants shows none of this.
 | Go | `go test` |
 | Ruby | RSpec, Minitest, test-unit, Cucumber |
 | PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
+| Dart | `dart test`, `flutter test` |
 
 ### JavaScript and TypeScript
 
@@ -964,6 +966,34 @@ Limits: a mutant of code that runs before the first test (a data provider, a
 bootstrap file) starts your command again for every group of tests. Under
 PHPUnit 8 or 9 as a PHAR, PHPUnit 10.0, Codeception, Behat and PHPSpec the
 mutants are listed and not run.
+
+### Dart and Flutter
+
+A package's test files are compiled once, into one program that holds every
+mutant, and that program stays up. Under `dart test` one process runs many
+mutants at a time, each in isolates of its own; under `flutter test` there is
+an engine for each core. A mutant's candidate tests run first, those of the
+quickest file before others, and then the rest of those files, since a test
+that does not reach a change can still see what it left behind. A run ends at
+the first test that fails. One that never ends is stopped by how often its
+loops turn, and one that waits for something that no longer comes as soon as
+nothing is left to happen, so neither waits for the clock.
+
+A mutant the compiler refuses is `unviable`. Where the language demands a
+constant, as in a default value, the mutant is built on its own. One that a
+test starting an isolate or a Dart program could reach there is on in those
+too. What a test catches after an unusually long time is tried again with
+little else running, and a test that failed once without a mutant has to catch
+the same mutant five times over in new processes.
+
+Mutants that nobody would write a test for are left out: those in `toString`,
+`hashCode`, `props`, `debugFillProperties`, `dispose` and `main`, calls that
+only write a log, and assertions.
+
+Limits: the Dart VM runs the tests, whatever `--platform` says, so tests that
+need a browser or a device have their mutants recorded `error`. Dart records
+no values during a measured run, so the weak report tells reached from
+not reached and no more.
 
 ## Compared with the established tools
 
