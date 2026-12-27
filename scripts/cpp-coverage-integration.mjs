@@ -12,7 +12,7 @@
 // that ctest starts one by one; a makefile; and a file whose probes the
 // compiler refuses.
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -193,6 +193,12 @@ try {
   }
 
   if (asked('program')) withoutAFramework();
+} catch (error) {
+  // Why a compiler refused a probe is what most failures come down to.
+  for (const file of readdirSync(temporary, { recursive: true })) {
+    if (/(?:refused|repaired)\.log$/u.test(file)) console.error(`${file}\n${readFileSync(resolve(temporary, file), 'utf8')}`);
+  }
+  throw error;
 } finally {
   rmSync(temporary, { recursive: true, force: true, maxRetries: 5 });
 }

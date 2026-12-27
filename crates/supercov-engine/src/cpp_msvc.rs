@@ -155,6 +155,21 @@ impl Asked {
         asked
     }
 
+    /// Whether Clang takes the objects away once they are linked: it keeps
+    /// them only where it is told a place for them. Two of one name would be
+    /// one there.
+    pub(crate) fn loses_its_objects(&self, arguments: &[OsString]) -> bool {
+        let sources = self.sources.iter().map(|index| &arguments[*index]);
+        let names = sources.map(|source| self.object(&source.to_string_lossy()));
+        let names = names.collect::<std::collections::BTreeSet<_>>();
+        self.compiles
+            && self.objects.is_none()
+            && names.len() == self.sources.len()
+            && !arguments
+                .iter()
+                .any(|argument| argument == "/c" || argument == "-c")
+    }
+
     /// The object of a source, from the directory the compiler runs in.
     pub(crate) fn object(&self, source: &str) -> PathBuf {
         // `/Tcfile.c`, where the option is one word with the file.

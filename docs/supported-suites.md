@@ -44,8 +44,8 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
 that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go, Ruby,
-PHP, Dart, C and C++ are fully supported (the strong pass of Python, Ruby, C and
-C++ on Linux and macOS), each validated against its tool on public projects. The
+PHP, Dart, C and C++ are fully supported (the strong pass of Python and
+Ruby on Linux and macOS), each validated against its tool on public projects. The
 Mutation testing column of
 each runner table below says whether that runner's tests run against mutants.
 A runner without a strong driver still gets the mutants list and the weak
@@ -1060,6 +1060,16 @@ They are left as they are, and the run names each: whether a `try` completed
 in a function that returns by reference, an arrow function that does (`fn&`),
 and a `?->` inside a string.
 
+Measuring costs less than PHPUnit's own line coverage does, on suites that
+take a second or two (4 CPUs, PHP 8.5, medians of five, 2026-12-27; how many
+times as long as the plain suite each takes):
+
+| Project | PHPUnit with PCOV | PHPUnit with Xdebug | Supercov |
+| --- | ---: | ---: | ---: |
+| guzzle/psr7 | 3.2x | 8.3x | 1.6x |
+| nikic/PHP-Parser | 7.8x | | 1.8x |
+| laravel/pennant | 1.9x | | 1.1x |
+
 Composer's scripts are followed, so `composer test` works as it does for you.
 Static analysers and formatters in the same script (PHPStan, Psalm, Rector,
 PHP-CS-Fixer, Pint and others in `vendor/bin`) read and fix the project's own
@@ -1244,7 +1254,7 @@ and include the exact command and runner output when opening an issue.
 | GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2026, or newer | Yes |
 | Catch2 2 and 3 | Exact per test case; its sections count together | — | Yes |
 | doctest 2.4 or newer | Exact per test case; its subcases count together | — | Yes |
-| Boost.Test 1.59 or newer | Exact per test case, each of its data and types its own | — | Yes |
+| Boost.Test 1.60 or newer | Exact per test case, each of its data and types its own | — | Yes |
 | CppUTest 3.8 or newer | Exact per test | — | Yes |
 | Unity | Exact per test | — | Yes |
 | Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Yes |
@@ -1258,7 +1268,7 @@ Linux, macOS and Windows: there with Visual Studio's `cl`, clang-cl and MinGW's
 GCC, through Ninja, `make` or CMake's Visual Studio generator. Visual Studio
 builds are of several configurations: name yours as you would without Supercov
 (`supercov -- ctest --test-dir build -C Debug`). Its ClangCL toolset is not
-measured: use clang-cl with Ninja. Mutation testing runs on Linux and macOS.
+measured: use clang-cl with Ninja.
 
 Run the command you test with: `supercov -- ctest --test-dir build`,
 `supercov -- ./build/tests/all`, `supercov -- make test`, or a script of your
