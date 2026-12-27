@@ -46,14 +46,14 @@ fn written(name: &[u8]) -> String {
 
 /// How a file's names are read: its namespace, and what it imports.
 #[derive(Default)]
-pub(super) struct Names {
+pub(crate) struct Names {
     namespace: String,
     imports: HashMap<String, String>,
 }
 
 impl Names {
     /// Takes note of a `namespace` or a `use`.
-    pub(super) fn read(&mut self, node: &Node) {
+    pub(crate) fn read(&mut self, node: &Node) {
         match node {
             Node::Namespace(namespace) => {
                 self.namespace = namespace
@@ -91,7 +91,7 @@ impl Names {
     }
 
     /// A class's name in full.
-    pub(super) fn full(&self, name: &Identifier) -> String {
+    pub(crate) fn full(&self, name: &Identifier) -> String {
         let name = written(name.value());
         if let Some(name) = name.strip_prefix('\\') {
             return name.to_owned();
@@ -279,7 +279,10 @@ impl Classes {
             if classes.known.contains_key(&key) || !asked.insert(key) {
                 continue;
             }
-            match composer.source_of(&name) {
+            match composer
+                .file_of(&name)
+                .and_then(|file| std::fs::read(file).ok())
+            {
                 Some(source) => named.extend(classes.add(Read::of(&name, &source))),
                 None => lost.push(name),
             }
@@ -346,7 +349,7 @@ fn elsewhere(root: &Path, files: &[String], lost: &[String]) -> Vec<Read> {
 
 /// Where Composer's autoloaders look for a class.
 #[derive(Default)]
-struct Composer {
+pub(crate) struct Composer {
     /// Where each class is that has a file of its own named for it, by its
     /// name in lower case.
     files: HashMap<String, PathBuf>,
@@ -357,7 +360,7 @@ struct Composer {
 
 impl Composer {
     /// The autoloaders in and above the directories of `files`.
-    fn of(root: &Path, files: &[String]) -> Self {
+    pub(crate) fn of(root: &Path, files: &[String]) -> Self {
         let mut found = Self::default();
         let directories = files
             .iter()
@@ -388,9 +391,10 @@ impl Composer {
         found
     }
 
-    fn source_of(&self, name: &str) -> Option<Vec<u8>> {
+    /// The file a class is in, by its name in full.
+    pub(crate) fn file_of(&self, name: &str) -> Option<PathBuf> {
         if let Some(file) = self.files.get(&name.to_ascii_lowercase()) {
-            return std::fs::read(file).ok();
+            return Some(file.clone());
         }
         self.prefixes.iter().find_map(|(prefix, directory, whole)| {
             let rest = name.strip_prefix(prefix.as_str())?;
@@ -401,7 +405,7 @@ impl Composer {
             } else {
                 rest.replace('\\', "/")
             };
-            std::fs::read(directory.join(path + ".php")).ok()
+            Some(directory.join(path + ".php")).filter(|file| file.is_file())
         })
     }
 }
