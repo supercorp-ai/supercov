@@ -847,9 +847,11 @@ impl Trial<'_> {
         developer.unwrap_or(Path::new("/")).to_owned()
     }
 
+    /// How long `tests` took: no longer than the whole command, though each
+    /// that ran beside others waited for them too.
     pub(crate) fn took(&self, tests: &[usize]) -> Duration {
         let took = tests.iter().map(|test| self.tests[*test].milliseconds);
-        Duration::from_millis(took.sum())
+        Duration::from_millis(took.sum()).min(self.whole)
     }
 
     /// Runs one test process with the mutant of that number on.

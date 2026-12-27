@@ -2,8 +2,8 @@
 //!
 //! Xcode plans a build before it starts one, and writes the plan down: every
 //! file of every target with the compiler's own words, for the platform that is
-//! asked for and with all settings in place. So a build is started, stopped
-//! once its plan is there, and the one that follows goes by the same plan.
+//! asked for and with all settings in place. So a build is started, stopped at
+//! its first step, and the one that follows goes by the same plan.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -28,8 +28,11 @@ pub(crate) struct Compiled {
     pub(crate) words: Vec<String>,
 }
 
-/// Said before the path of the plan.
+/// Said before the path of the plan, which is not all there yet.
 const PLANNED: &str = "Build description path: ";
+
+/// The part of a plan with the command of each step.
+const COMMANDS: &str = "task-store.msgpack";
 
 /// Has `xcodebuild` plan what `words` ask for, whose build goes to `derived`.
 pub(crate) fn plan(
@@ -62,11 +65,13 @@ pub(crate) fn plan(
     if let Some(output) = child.stdout.take() {
         let mut output = BufReader::new(output);
         let mut line = Vec::new();
-        while plan.is_none() && output.read_until(b'\n', &mut line).unwrap_or_default() > 0 {
+        let mut is_there = false;
+        while !is_there && output.read_until(b'\n', &mut line).unwrap_or_default() > 0 {
+            // What is said after its path is said once it is written.
+            is_there = is_written(plan.as_deref());
             let text = String::from_utf8_lossy(&line);
-            plan = text
-                .strip_prefix(PLANNED)
-                .map(|path| PathBuf::from(path.trim_end()));
+            let path = text.strip_prefix(PLANNED);
+            plan = path.map(|path| PathBuf::from(path.trim_end())).or(plan);
             said.append(&mut line);
         }
         if plan.is_some() {
@@ -84,11 +89,17 @@ pub(crate) fn plan(
     };
     let manifest = serde_json::from_slice(&read("manifest.json")?)
         .map_err(|error| format!("{}: {error}", plan.display()))?;
-    let found = compiled(&manifest, &read("task-store.msgpack")?);
+    let found = compiled(&manifest, &read(COMMANDS)?);
     if found.is_empty() {
         return Err("Xcode's plan of the build has no Swift in it".into());
     }
     Ok(found)
+}
+
+/// Whether all of a plan is there: its commands are the last of it.
+fn is_written(plan: Option<&Path>) -> bool {
+    let store = plan.and_then(|plan| fs::metadata(plan.join(COMMANDS)).ok());
+    store.is_some_and(|store| store.len() > 0)
 }
 
 /// Has a build end as a terminal's Ctrl-C does.
