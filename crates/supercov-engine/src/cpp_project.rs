@@ -616,6 +616,11 @@ impl State {
     pub(crate) fn evidence(&self) -> PathBuf {
         self.0.join("evidence")
     }
+    /// Removes what the programs of a run with mutants wrote, once it is read:
+    /// it has their whole environment.
+    pub(crate) fn forget_evidence(&self, root: &Path) {
+        let _ = crate::lifecycle::remove_scratch_tree_deferred(root, &self.evidence());
+    }
     pub(crate) fn marks(&self) -> PathBuf {
         self.0.join("marks")
     }

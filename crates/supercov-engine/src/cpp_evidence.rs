@@ -7,6 +7,7 @@
 //! ended itself (`runtime/cpp/scv_rt.h`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -306,14 +307,11 @@ pub(crate) struct Listed {
     pub(crate) name: String,
     pub(crate) command: Vec<String>,
     pub(crate) directory: PathBuf,
-    /// The build file it is declared in.
-    pub(crate) file: Option<PathBuf>,
+    pub(crate) told: Declared,
     pub(crate) status: String,
     pub(crate) milliseconds: Option<u64>,
-    /// The directory ctest ran it from, and whether its properties say how it
-    /// went, not the program's exit code.
+    /// The directory ctest ran it from.
     pub(crate) build: PathBuf,
-    pub(crate) judged: bool,
 }
 
 /// The words of a command as ctest writes it: each in quotes.
@@ -369,28 +367,29 @@ pub(crate) fn listed(text: &str) -> Vec<Listed> {
                 .map(|seconds| (seconds * 1000.0).round() as u64);
         } else if line == "Output:" {
             printed = true;
-        } else if line.starts_with("Test Passed.") {
-            test.status = "passed".into();
-        } else if line.starts_with("Test Skipped.") || line.starts_with("Test Not Run") {
+        } else if line == "Test Passed." || line == "Test Pass Reason:" {
+            // It says so of one it did not run too, which has no command.
+            let ran = test
+                .command
+                .first()
+                .is_some_and(|program| !program.is_empty());
+            test.status = if ran { "passed" } else { "skipped" }.into();
+        } else if line.starts_with("Skip regular expression found") {
             test.status = "skipped".into();
         }
     }
     tests
 }
 
-/// Where each test in the text of a `CTestTestfile.cmake` is declared.
-pub(crate) fn declared(text: &str) -> BTreeMap<String, PathBuf> {
-    let one = |line: &str| {
-        let rest = line.strip_prefix("set_tests_properties(")?;
-        let (name, rest) = rest.split_once(" PROPERTIES ")?;
-        let (_, places) = rest.split_once("_BACKTRACE_TRIPLES \"")?;
-        // `[=[a name]=]`, or as it is.
-        let name = name.trim_start_matches(['[', '=']);
-        let name = name.trim_end_matches([']', '=']).trim_matches('"');
-        let (file, _) = places.split_once(';')?;
-        Some((name.to_owned(), PathBuf::from(file)))
-    };
-    text.lines().filter_map(one).collect()
+/// The name of the test a line of a `CTestTestfile.cmake` is of, and the
+/// properties it gives that.
+fn properties(line: &str) -> Option<(String, &str)> {
+    let rest = line.strip_prefix("set_tests_properties(")?;
+    let (name, rest) = rest.split_once(" PROPERTIES ")?;
+    // `[=[a name]=]`, or as it is.
+    let name = name.trim_start_matches(['[', '=']);
+    let name = name.trim_end_matches([']', '=']).trim_matches('"');
+    Some((name.to_owned(), rest))
 }
 
 /// Properties of ctest's by which a program that exits well may have failed.
@@ -402,19 +401,31 @@ const JUDGING: [&str; 5] = [
     "WILL_FAIL",
 ];
 
-/// The tests in the text of a `CTestTestfile.cmake` that ctest itself has to
-/// judge.
-pub(crate) fn judged(text: &str) -> BTreeSet<String> {
-    let judged = |line: &&str| JUDGING.iter().any(|property| line.contains(property));
-    let lines = text.lines().filter(judged);
-    let names = lines.filter_map(|line| {
-        let rest = line.strip_prefix("set_tests_properties(")?;
-        let name = rest.split_once(" PROPERTIES ")?.0;
-        let name = name.trim_start_matches(['[', '=']);
-        let name = name.trim_end_matches([']', '=']).trim_matches('"');
-        Some(name.to_owned())
-    });
-    names.collect()
+/// What a `CTestTestfile.cmake` says of a test.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Declared {
+    /// The build file it is declared in.
+    pub(crate) file: Option<PathBuf>,
+    /// The exit code that says it was skipped: ctest's log has it as passed.
+    pub(crate) skipping: Option<i32>,
+    /// Whether ctest has to say how it went.
+    pub(crate) judged: bool,
+}
+
+/// The tests in the text of a `CTestTestfile.cmake` that it says more of.
+pub(crate) fn declared(text: &str) -> BTreeMap<String, Declared> {
+    let one = |line: &str| {
+        let (name, rest) = properties(line)?;
+        let of = |property: &str| Some(rest.split_once(property)?.1.split_once('"')?.0);
+        let place = of("_BACKTRACE_TRIPLES \"").and_then(|place| Some(place.split_once(';')?.0));
+        let told = Declared {
+            file: place.map(PathBuf::from),
+            skipping: of("SKIP_RETURN_CODE \"").and_then(|code| code.parse().ok()),
+            judged: JUDGING.iter().any(|property| rest.contains(property)),
+        };
+        Some((name, told))
+    };
+    text.lines().filter_map(one).collect()
 }
 
 /// What the run has to say of a test, or of what ran outside each.
@@ -510,7 +521,7 @@ impl Listed {
     /// the product, or where it is declared.
     fn file(&self, naming: &Naming, process: Option<&Process>) -> Option<String> {
         let program = process.and_then(|process| naming.file(process.file.as_ref()?));
-        let declared = || naming.local(self.file.as_ref()?);
+        let declared = || naming.local(self.told.file.as_ref()?);
         let is_a_test = |file: &String| naming.files[..naming.tests].contains(file);
         program
             .clone()
@@ -548,11 +559,31 @@ pub(crate) struct CppRecorded {
     pub(crate) programs: Vec<Program>,
 }
 
+/// What of a process's environment is not as `command` was given it: `NAME` for
+/// one it has not. Only this is written down, as the rest may hold secrets.
+pub(crate) fn changes(environment: &[String], command: &[(OsString, OsString)]) -> Vec<String> {
+    let same = command.iter().map(|(name, value)| {
+        let (name, value) = (name.to_string_lossy(), value.to_string_lossy());
+        (name.into_owned(), value.into_owned())
+    });
+    let mut given = same.collect::<BTreeMap<_, _>>();
+    let mut out = Vec::new();
+    for word in environment {
+        let (name, value) = word.split_once('=').unwrap_or((word, ""));
+        if given.remove(name).as_deref() != Some(value) {
+            out.push(word.clone());
+        }
+    }
+    out.extend(given.into_keys());
+    out
+}
+
 /// A program the command ran tests with, and what it takes to run it again.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(crate) struct Program {
     pub(crate) arguments: Vec<String>,
     pub(crate) directory: PathBuf,
+    /// As `changes` has it, once it is kept.
     pub(crate) environment: Vec<String>,
     /// By the number its framework reports as.
     pub(crate) framework: usize,
@@ -703,15 +734,23 @@ pub(crate) fn credit(
                 programs.push(Program {
                     arguments: test.command.clone(),
                     directory: test.directory.clone(),
-                    judged: test.judged.then(|| (test.name.clone(), test.build.clone())),
+                    judged: test
+                        .told
+                        .judged
+                        .then(|| (test.name.clone(), test.build.clone())),
                     redirected: false,
                     ..Program::of(&process).with(".", &test.name, test.milliseconds)
                 });
             }
+            let skipped = test.told.skipping.is_some() && test.told.skipping == process.exit;
             let entry = Entry {
                 file: test.file(naming, Some(&process)),
                 runner: CTEST,
-                status: test.status.clone(),
+                status: if skipped {
+                    "skipped".into()
+                } else {
+                    test.status.clone()
+                },
                 milliseconds: test.milliseconds,
                 reached: process.rest,
                 ..Entry::default()
@@ -950,8 +989,8 @@ mod tests {
             "9/9 Test: printed\n<end of output>\nTest time =   0.25 sec\nTest Passed.\n",
             "2/3 Testing: two\n2/3 Test: two\nCommand: \"/bin/sh\" \"run.sh\"\n",
             "Directory: /w/build\nOutput:\n<end of output>\nTest time =   1.00 sec\nTest Failed.\n",
-            "3/3 Testing: three\n3/3 Test: three\nCommand: \"/w/build/none\"\n",
-            "Directory: /w/build\nOutput:\n<end of output>\nTest time =   0.00 sec\nTest Skipped.\n",
+            "3/3 Testing: three\n3/3 Test: three\nCommand: \"\"\n",
+            "Directory: /w/build\nOutput:\n<end of output>\nTest time =   0.00 sec\nTest Passed.\n",
         );
         let tests = listed(text);
         assert_eq!(tests.len(), 3);
@@ -974,6 +1013,48 @@ mod tests {
         );
     }
 
+    /// The words are ctest 3.29's own, for a test of each kind.
+    #[test]
+    fn what_ctest_makes_of_a_program_is_how_it_went() {
+        let how = |why: &str| {
+            let text = format!(
+                "1/1 Test: t\nCommand: \"/w/t\"\nDirectory: /w\nOutput:\n<end of output>\nTest time =   0.01 sec\n{why}\n"
+            );
+            listed(&text)[0].status.clone()
+        };
+        assert_eq!(how("Test Passed."), "passed");
+        assert_eq!(how("Test Failed."), "failed");
+        let because = |how: &str, why: &str| format!("Test {how} Reason:\n{why} Regex=[yes]");
+        let required = "Required regular expression";
+        assert_eq!(
+            how(&because("Pass", &format!("{required} found."))),
+            "passed"
+        );
+        let missed = because("Fail", &format!("{required} not found."));
+        assert_eq!(how(&missed), "failed");
+        let skipped = because("Pass", "Skip regular expression found in output.");
+        assert_eq!(how(&skipped), "skipped");
+        let text = "set_tests_properties(t PROPERTIES  SKIP_RETURN_CODE \"77\" TIMEOUT \"6\")\n\
+            set_tests_properties(u PROPERTIES  TIMEOUT \"6\")\n";
+        let told = declared(text);
+        assert_eq!(told["t"].skipping, Some(77));
+        assert_eq!(told["u"], Declared::default());
+        let ended = |exit: &str| {
+            let mut log = started(1, 10, &["/w/t"]);
+            log.extend(record(6, 0, 20, exit, &[]));
+            let test = Listed {
+                name: "t".into(),
+                command: vec!["/w/t".into()],
+                status: "passed".into(),
+                told: told["t"].clone(),
+                ..Listed::default()
+            };
+            credited(vec![process(1, &log, &[])], vec![test], 0)
+        };
+        assert_eq!(ended("77"), ["./t skipped: "]);
+        assert_eq!(ended("0"), ["./t passed: "]);
+    }
+
     #[test]
     fn a_test_s_file_is_its_program_s_or_where_it_is_declared() {
         let text = concat!(
@@ -985,7 +1066,7 @@ mod tests {
             "set_tests_properties(three PROPERTIES  TIMEOUT \"6\")\n",
         );
         let places = declared(text);
-        assert_eq!(places.len(), 2);
+        assert_eq!(places.len(), 3);
         let files = ["tests/a_test.cc".to_owned(), "src/tool.c".to_owned()];
         let naming = Naming {
             workspace: Path::new("/w"),
@@ -997,7 +1078,7 @@ mod tests {
             let mut log = started(1, 10, &["all"]);
             log.extend(record(7, 0, 10, std::str::from_utf8(program).unwrap(), &[]));
             let test = Listed {
-                file: places.get(test).cloned(),
+                told: places.get(test).cloned().unwrap_or_default(),
                 ..Listed::default()
             };
             test.file(&naming, Some(&process(7, &log, &[])))

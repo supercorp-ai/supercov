@@ -33,6 +33,9 @@ const CATCH2: usize = 2;
 const DOCTEST: usize = 3;
 const UNITY: usize = 4;
 
+/// What the names of Supercov's own settings for a program begin with.
+const OWN: &str = "SUPERCOV_CPP_";
+
 /// More names than this are not given to a process.
 const LONGEST: usize = 100_000;
 
@@ -119,9 +122,9 @@ fn takes_names(framework: usize, arguments: &[String]) -> bool {
     }
 }
 
-/// What a process is run with again: what it had, without what is Supercov's.
+/// What a process is run with again, without what is Supercov's.
 fn own(environment: &[String]) -> Vec<String> {
-    let own = |word: &&String| !word.starts_with("SUPERCOV_CPP_");
+    let own = |word: &&String| !word.starts_with(OWN);
     environment.iter().filter(own).cloned().collect()
 }
 
@@ -434,14 +437,23 @@ impl Judge<'_> {
             named.to_owned()
         };
         let mut command = Command::new(binary);
+        let given = self.environment.iter();
+        let given = given.filter(|(name, _)| !name.to_string_lossy().starts_with(OWN));
         command.arg0(&arguments[0]).env_clear();
+        for (name, value) in given {
+            match value.to_str().filter(|_| runnable.script) {
+                Some(value) => command.env(name, placed(value)),
+                None => command.env(name, value),
+            };
+        }
         for argument in &arguments[1..] {
             command.arg(placed(argument));
         }
         for word in &program.environment {
-            if let Some((name, value)) = word.split_once('=') {
-                command.env(name, placed(value));
-            }
+            match word.split_once('=') {
+                Some((name, value)) => command.env(name, placed(value)),
+                None => command.env_remove(word),
+            };
         }
         // What memory a program is given holds, as `FILLED` has it for variables.
         let tunes = |word: &String| word.starts_with("GLIBC_TUNABLES=");

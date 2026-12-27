@@ -43,10 +43,8 @@ pub(crate) struct Yard {
     began: SystemTime,
 }
 
-/// A file's times are a little behind the clock.
-fn now() -> SystemTime {
-    SystemTime::now() - Duration::from_millis(20)
-}
+/// How far a file's times may be behind the clock.
+const BEHIND: Duration = Duration::from_millis(20);
 
 /// Whether a file changed since. No program can set this time: some give what
 /// they write the time of what they read.
@@ -71,10 +69,10 @@ impl Yard {
     pub(crate) fn new(root: PathBuf, first: SystemTime) -> Self {
         let yard = Self {
             root,
-            first,
+            first: first - BEHIND,
             known: BTreeMap::new(),
             used: BTreeSet::new(),
-            began: now(),
+            began: SystemTime::now() - BEHIND,
         };
         // fault-site: cpp-yard.new
         let _ = fs::create_dir_all(yard.temporary());
@@ -119,7 +117,7 @@ impl Yard {
     }
 
     pub(crate) fn begin(&mut self) {
-        self.began = now();
+        self.began = SystemTime::now() - BEHIND;
     }
 
     /// Whether the tests wrote this, or something in it.
@@ -309,7 +307,7 @@ mod tests {
         std::fs::write(root_of.join("beside.txt"), "beside").unwrap();
         // The project's own is older than the tests' first run.
         std::thread::sleep(Duration::from_millis(60));
-        let first = now() + Duration::from_millis(20);
+        let first = SystemTime::now();
         std::fs::create_dir_all(root_of.join("tests/out")).unwrap();
         std::fs::write(root_of.join("tests/out/log"), "first").unwrap();
         std::fs::write(root_of.join("tests/last"), "first").unwrap();

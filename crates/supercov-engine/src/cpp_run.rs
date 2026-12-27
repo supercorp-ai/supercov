@@ -14,8 +14,8 @@ use std::time::{Instant, SystemTime};
 use crate::cpp_build::{Says, builds, configured_in, environment, is_built, recording};
 use crate::cpp_compiler::{Place, make_tools};
 use crate::cpp_evidence::{
-    CppRecorded, Naming, cpp_coverage_model, cpp_declaration, credit, declared, everything, judged,
-    listed, name_kinds, read_processes,
+    CppRecorded, Declared, Naming, changes, cpp_coverage_model, cpp_declaration, credit, declared,
+    everything, listed, name_kinds, read_processes,
 };
 use crate::cpp_manifest::{Measured, compiled, measure};
 use crate::cpp_mutants::{BuiltMutants, of_the_build};
@@ -412,10 +412,9 @@ impl InCopy<'_> {
                 let text = fs::read(&log).map_err(said)?;
                 let mut ran = listed(&String::from_utf8_lossy(&text));
                 let build = workspace.join(build);
-                let (places, judged) = places_of_tests(&build);
+                let told = declared_in(&build);
                 for test in &mut ran {
-                    test.file = places.get(&test.name).cloned();
-                    test.judged = judged.contains(&test.name);
+                    test.told = told.get(&test.name).cloned().unwrap_or_default();
                     test.build.clone_from(&build);
                 }
                 tests.extend(ran);
@@ -443,13 +442,17 @@ impl InCopy<'_> {
             files: &files,
             tests: project.files.tests.len(),
         };
-        let recorded = credit(processes, tests, &naming, &measured, exit_code);
+        let mut recorded = credit(processes, tests, &naming, &measured, exit_code);
         if self.mutates {
+            for program in &mut recorded.programs {
+                program.environment = changes(&program.environment, &environment);
+            }
+            // Nothing asks a run's record how to run its programs again.
             Again {
                 command: self.command.to_vec(),
                 digests: digests_of(root, &project.files)?,
                 numbers: listed.numbers,
-                programs: recorded.programs.clone(),
+                programs: std::mem::take(&mut recorded.programs),
             }
             .keep(&state)?;
         }
@@ -524,7 +527,6 @@ pub fn run_direct_cpp(
         let ran = copy.run(files, diagnostics, &recorded_in)?;
         let publication_started = ran.ended;
         let (measured, recorded, exit_code) = (ran.measured, ran.recorded, ran.exit_code);
-        std::mem::forget((ran.state, ran.workspace));
         let mut run = build_frontend_run(OwnedRunInputs {
             declaration: cpp_declaration(),
             manifest: &measured.manifest,
@@ -592,6 +594,9 @@ pub fn run_direct_cpp(
             publish_archived_run(&root, &metadata, &archive_path, archived).map_err(said)?;
         // fault-site: cpp-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(said)?;
+        if copy.mutates {
+            ran.state.forget_evidence(&root);
+        }
         let tests = recorded.outcomes.iter().filter(|outcome| !outcome.setup);
         let result = DirectCppRunResult {
             run_id: request.run_id.clone(),
@@ -616,25 +621,22 @@ pub fn run_direct_cpp(
     result.and_then(|result| release.map(|()| result))
 }
 
-/// Why a command that ran left nothing to publish.
-/// Where each of ctest's tests is declared, by what CMake wrote for ctest in
-/// `build` and the directories that names, and which only ctest can judge.
-fn places_of_tests(build: &Path) -> (BTreeMap<String, PathBuf>, BTreeSet<String>) {
-    let mut places = BTreeMap::new();
-    let mut only = BTreeSet::new();
+/// What CMake wrote for ctest of each test in `build` and the directories that
+/// names.
+fn declared_in(build: &Path) -> BTreeMap<String, Declared> {
+    let mut tests = BTreeMap::new();
     let mut left = vec![build.to_path_buf()];
     while let Some(directory) = left.pop() {
-        // fault-site: cpp-run.places-of-tests
+        // fault-site: cpp-run.declared-in
         let text = fs::read_to_string(directory.join("CTestTestfile.cmake")).unwrap_or_default();
-        places.extend(declared(&text));
-        only.extend(judged(&text));
+        tests.extend(declared(&text));
         let below = text.lines().filter_map(|line| {
             let name = line.strip_prefix("subdirs(")?.strip_suffix(')')?;
             Some(directory.join(name.trim_matches('"')))
         });
         left.extend(below);
     }
-    (places, only)
+    tests
 }
 
 /// Waits for the second to end in which something was last compiled. Some
@@ -656,6 +658,7 @@ fn wait_out(state: &State) {
     }
 }
 
+/// Why a command that ran left nothing to publish.
 fn nothing_recorded(command: &str, exit_code: i32) -> String {
     if exit_code == 0 {
         return format!(

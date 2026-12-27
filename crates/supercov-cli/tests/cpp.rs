@@ -439,6 +439,45 @@ fn a_change_reaches_the_tests_that_ran_it() {
     assert_eq!(affected(), format!("{of_a}{of_b}"));
 }
 
+/// A test that `ctest` judges by its properties went as `ctest` says, not as
+/// its program ended.
+#[test]
+fn a_test_went_as_ctest_says_it_did() {
+    if !has(&CMAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-ctest-judges",
+        &[
+            (
+                "tests/w_test.c",
+                "#include <stdio.h>\n#include <stdlib.h>\nint doubled(int);\nint main(int count, char **words) {\nif (count > 2) puts(words[2]);\nreturn doubled(1) == 2 ? atoi(words[1]) : 1;\n}\n",
+            ),
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.16)\nproject(w C)\nenable_testing()\n\
+                 add_executable(w src/w.c tests/w_test.c)\n\
+                 add_test(NAME said COMMAND w 3 yes)\nadd_test(NAME fails COMMAND w 3)\n\
+                 add_test(NAME skips COMMAND w 0 skip)\nadd_test(NAME off COMMAND w 1)\n\
+                 set_tests_properties(said PROPERTIES PASS_REGULAR_EXPRESSION yes)\n\
+                 set_tests_properties(skips PROPERTIES SKIP_REGULAR_EXPRESSION skip)\n\
+                 set_tests_properties(fails PROPERTIES WILL_FAIL TRUE)\n\
+                 set_tests_properties(off PROPERTIES DISABLED TRUE)\n",
+            ),
+        ],
+    );
+    project
+        .supercov(&["--", "ctest", "--test-dir", "build"])
+        .succeeds();
+    let summary = project.supercov(&["runs", "latest", "--json"]).json();
+    let outcomes = &summary["data"]["testOutcomes"];
+    assert_eq!(
+        (&outcomes["passed"], &outcomes["skipped"]),
+        (&2.into(), &2.into()),
+        "{outcomes}"
+    );
+}
+
 /// The mutants of the latest run by what they are, `9 < to <=`, and how each
 /// went; and what `supercov mutants` printed.
 fn verdicts(project: &Project) -> Vec<String> {
@@ -513,7 +552,7 @@ fn the_mutants_of_a_build_run_in_its_programs() {
         ],
     );
     let command = ["mutants", "--", "ctest", "--test-dir", "build"];
-    let ran = project.supercov(&command);
+    let ran = project.supercov_with(&command, &[("W_SECRET", "value")]);
     contains_all(
         &ran.stderr(),
         &["[supercov] ran 7 mutant(s) of C and C++ in"],
@@ -531,6 +570,13 @@ fn the_mutants_of_a_build_run_in_its_programs() {
     let said = verdicts(&project);
     let said = said.iter().map(|row| row.split(" (").next().unwrap());
     assert_eq!(said.collect::<Vec<_>>(), expected);
+    // What the programs ran with may be secret, and is written down nowhere.
+    let kept = std::process::Command::new("grep")
+        .args(["-rlF", "W_SECRET", ".supercov"])
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&kept.stdout), "");
     // The programs of a run without mutants are not those to run.
     project
         .supercov(&["--", "ctest", "--test-dir", "build"])
@@ -594,7 +640,9 @@ fn mutants_run_the_way_their_tests_can() {
                 "tests/wrote.c",
                 &main(
                     "wrote",
-                    "if (!wrote(2)) return 1; if (!access(\"left\", F_OK)) return 3; fclose(fopen(\"left\", \"w\")); return 0;",
+                    "FILE *file = fopen(\"left\", \"r\"); if (file && getc(file) != 'y') return 3; if (file) fclose(file);\n\
+                     file = fopen(\"left\", \"w\"); fputs(\"n\", file); fclose(file); if (!wrote(2)) return 1;\n\
+                     file = fopen(\"left\", \"w\"); fputs(\"y\", file); fclose(file); return 0;",
                 ),
             ),
             (
