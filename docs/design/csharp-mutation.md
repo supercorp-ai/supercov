@@ -63,8 +63,15 @@ candidate for it.
 
 ## Against Stryker.NET
 
-Lists of the same commits by both, 2026-12-27. Only in Stryker.NET's: changes
-that do not compile, and blocks around those.
+Lists of the same commits by both, 2026-12-27. Nearly all that is only in
+Stryker.NET's does not compile: mostly the block of a method that has to
+return something. The rest is `x is A or B` made `x is not A or B`, which C#
+reads as `(not A) or B`.
 
 | Project | In both | Only Stryker.NET's | Only Supercov's |
 | --- | ---: | ---: | ---: |
+| GuardClauses | 284 | 1 | 0 |
+| MediatR | 837 | 15 | 0 |
+| MoreLINQ | 2,424 | 77 | 0 |
+| Polly.Core | 1,032 | 53 | 0 |
+| Serilog | 2,358 | 103 | 0 |
