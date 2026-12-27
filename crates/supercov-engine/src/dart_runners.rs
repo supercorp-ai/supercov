@@ -101,6 +101,23 @@ struct Job {
     given: Instant,
     /// How many processes ended with it.
     crashes: usize,
+    /// Whether it did not end in time, also by its process's own clock.
+    late: bool,
+}
+
+impl Job {
+    /// Whether the end of its process, which was stopped or crashed, is its
+    /// doing. Which of the jobs there did it is not known, only which were
+    /// late: another may have held them all up. The code as it is runs next to
+    /// many mutants that may do it, so it takes more to blame that.
+    fn blamed(&mut self, alone: bool, stopped: bool) -> bool {
+        if stopped && !self.late {
+            return false;
+        }
+        self.crashes += 1;
+        let mutant = self.data["mutant"] != 0;
+        alone || self.crashes > if mutant { 1 } else { 5 } || mutant && self.late
+    }
 }
 
 struct Runner {
@@ -294,6 +311,7 @@ impl Runners {
             answer,
             given: Instant::now(),
             crashes: 0,
+            late: false,
         };
         state.waiting.push_back(job);
         self.shared.next(&mut state);
@@ -413,8 +431,12 @@ impl Shared {
             self.replace(&mut state);
             let tick = look % TICK == 0;
             for runner in state.runners.values_mut() {
-                let late = |job: &Job| job.given.elapsed() > job.wall + LATE;
-                if runner.flying.iter().any(late) && !runner.stopped {
+                let flying = runner.flying.iter_mut();
+                let late = flying
+                    .filter(|job| job.given.elapsed() > job.wall + LATE)
+                    .map(|job| job.late = true)
+                    .count();
+                if late > 0 && !runner.stopped {
                     runner.stopped = true;
                     stop(&mut runner.child);
                 } else if let Some(socket) = runner.socket.as_mut()
@@ -455,12 +477,12 @@ impl Shared {
             }
             let alone = runner.flying.len() == 1;
             for mut job in runner.flying {
-                job.crashes += 1;
-                if alone || job.crashes > 1 {
-                    let outcome = if runner.stopped { "late" } else { "crash" };
+                if job.blamed(alone, runner.stopped) {
+                    let outcome = if job.late { "late" } else { "crash" };
                     let outcome = Outcome::of(outcome, format!("the process ended: {status}"));
                     let _ = job.answer.send(Ok(outcome));
                 } else {
+                    job.late = false;
                     state.waiting.push_front(job);
                 }
             }
@@ -576,4 +598,35 @@ fn stop(child: &mut Child) {
 #[cfg(not(unix))]
 fn stop(child: &mut Child) {
     let _ = child.kill();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_is_blamed_for_the_end_of_its_process_only_where_it_may_have_done_it() {
+        let job = |mutant: usize, late| Job {
+            id: 0,
+            data: serde_json::json!({ "mutant": mutant }),
+            wall: Duration::ZERO,
+            answer: std::sync::mpsc::channel().0,
+            given: Instant::now(),
+            crashes: 0,
+            late,
+        };
+        // Its process was stopped for another that was late.
+        let mut beside = job(1, false);
+        assert!((0..9).all(|_| !beside.blamed(false, true)));
+        assert!(job(1, true).blamed(false, true));
+        // Nobody knows which one crashed it: the second time tells.
+        let mut one = job(1, false);
+        assert_eq!([(); 2].map(|()| one.blamed(false, false)), [false, true]);
+        assert!(job(1, false).blamed(true, false));
+        // The code as it is.
+        let mut plain = job(0, true);
+        let said = [(); 6].map(|()| plain.blamed(false, true));
+        assert_eq!(said, [false, false, false, false, false, true]);
+        assert!(job(0, true).blamed(true, true));
+    }
 }
