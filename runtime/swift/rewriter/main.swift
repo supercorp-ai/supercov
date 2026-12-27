@@ -26,7 +26,9 @@ struct Job: Decodable {
   let files: [File]
   /// Whether to say how decisions came out, and not only what ran.
   let branches: Bool
-  let configs: [StaticBuildConfiguration]
+  /// Whether to put the mutants into the files, and no probes.
+  let mutants: Bool
+  let configs: [Facts]
   /// What `canImport` may answer yes to.
   let modules: [String]
   /// The project's other files: `files` may use what these declare.
@@ -37,34 +39,57 @@ struct Job: Decodable {
   let next: Int
 }
 
+/// What the compiler says of itself and of what it builds for. Swift 6.2 has no type for it.
+struct Facts: Decodable {
+  struct Version: Decodable { let components: [Int] }
+  let customConditions, features, attributes: Set<String>
+  let targetOSs, targetArchitectures, targetEnvironments, targetRuntimes: Set<String>
+  let targetPointerAuthenticationSchemes, targetObjectFileFormats: Set<String>
+  let targetPointerBitWidth: Int
+  let targetAtomicBitWidths: [Int]
+  let endianness: String
+  let languageMode, compilerVersion: Version
+}
+
 /// The compiler's own facts, plus which modules it could import.
 struct Config: BuildConfiguration {
-  var facts: StaticBuildConfiguration
+  let facts: Facts
   let modules: Set<String>
-  func isCustomConditionSet(name: String) throws -> Bool { try facts.isCustomConditionSet(name: name) }
-  func hasFeature(name: String) throws -> Bool { try facts.hasFeature(name: name) }
-  func hasAttribute(name: String) throws -> Bool { try facts.hasAttribute(name: name) }
-  func canImport(importPath: [(TokenSyntax, String)], version: CanImportVersion) throws -> Bool { modules.contains(importPath.first?.1 ?? "") }
-  func isActiveTargetOS(name: String) throws -> Bool { try facts.isActiveTargetOS(name: name) }
-  func isActiveTargetArchitecture(name: String) throws -> Bool { try facts.isActiveTargetArchitecture(name: name) }
-  func isActiveTargetEnvironment(name: String) throws -> Bool { try facts.isActiveTargetEnvironment(name: name) }
-  func isActiveTargetRuntime(name: String) throws -> Bool { try facts.isActiveTargetRuntime(name: name) }
-  func isActiveTargetPointerAuthentication(name: String) throws -> Bool { try facts.isActiveTargetPointerAuthentication(name: name) }
-  func isActiveTargetObjectFormat(name: String) throws -> Bool { try facts.isActiveTargetObjectFormat(name: name) }
+  func isCustomConditionSet(name: String) -> Bool { name.first == "$" ? facts.features.contains(String(name.dropFirst())) : facts.customConditions.contains(name) }
+  func hasFeature(name: String) -> Bool { facts.features.contains(name) }
+  func hasAttribute(name: String) -> Bool { facts.attributes.contains(name) }
+  func canImport(importPath: [(TokenSyntax, String)], version: CanImportVersion) -> Bool { modules.contains(importPath.first?.1 ?? "") }
+  func isActiveTargetOS(name: String) -> Bool { facts.targetOSs.contains(name) }
+  func isActiveTargetArchitecture(name: String) -> Bool { facts.targetArchitectures.contains(name) }
+  func isActiveTargetEnvironment(name: String) -> Bool { facts.targetEnvironments.contains(name) }
+  func isActiveTargetRuntime(name: String) -> Bool { facts.targetRuntimes.contains(name) }
+  func isActiveTargetPointerAuthentication(name: String) -> Bool { facts.targetPointerAuthenticationSchemes.contains(name) }
+  /// By the name that Swift 6.2 has for it, and by that of later ones.
+  func isActiveTargetObjectFileFormat(name: String) -> Bool { facts.targetObjectFileFormats.contains(name) }
+  func isActiveTargetObjectFormat(name: String) -> Bool { facts.targetObjectFileFormats.contains(name) }
   var targetPointerBitWidth: Int { facts.targetPointerBitWidth }
   var targetAtomicBitWidths: [Int] { facts.targetAtomicBitWidths }
-  var endianness: Endianness { facts.endianness }
-  var languageVersion: VersionTuple { facts.languageVersion }
-  var compilerVersion: VersionTuple { facts.compilerVersion }
+  var endianness: Endianness { Endianness(rawValue: facts.endianness) ?? .little }
+  var languageVersion: VersionTuple { VersionTuple(components: facts.languageMode.components) }
+  var compilerVersion: VersionTuple { VersionTuple(components: facts.compilerVersion.components) }
 }
 
 struct Rewritten: Encodable {
   /// The file's numbers are `room` from `base` on, of which it uses the first `slots`.
   let base, room, slots: Int
   let records: Records
+  let mutants: [Mutant]
   /// The edits by name, and where each is in the rewritten text.
   let groups: [String]
   let places: [[Int]]
+}
+/// What is to become of one file.
+struct Work {
+  let edits: Edits
+  let slots: Int
+  let records: Records
+  let mutants: [Mutant]
+  let shown: Bool
 }
 struct Answer: Encodable {
   let next: Int
@@ -92,33 +117,38 @@ do {
   for tree in every where tree.description.contains("operator ") || tree.description.contains("precedencegroup ") { table.addSourceFile(tree) { _ in } }
   for found in inParallel(every.count, { at in let survey = Survey(); survey.walk(every[at]); return survey.found }) { project.add(found) }
 
-  let visitors: [Coverage] = inParallel(sources.count) { at in
+  let works: [Work] = inParallel(sources.count) { at in
     let file = job.files[at], source = sources[at]
-    let text = String(decoding: source, as: UTF8.self)
+    let text = String(decoding: source, as: UTF8.self), skip = Set(file.skip)
+    let tree = table.foldAll(trees[at], errorHandler: { _ in }), config = Config(facts: job.configs[file.config], modules: Set(job.modules))
+    let mutants = Mutants(source: source, config: config, skip: job.mutants ? skip : [])
+    mutants.walk(tree)
+    mutants.finish()
+    if job.mutants { return Work(edits: mutants.edits, slots: mutants.found.count, records: Records(), mutants: mutants.found, shown: mutants.shown) }
     let moves = ["~Copyable", "consuming ", ".take()", "Mutex"].contains { text.contains($0) }
-    let visitor = Coverage(config: Config(facts: job.configs[file.config], modules: Set(job.modules)), skip: Set(file.skip), moves: moves, script: file.from.hasSuffix("/main.swift"), branches: job.branches)
-    visitor.walk(table.foldAll(trees[at], errorHandler: { _ in }))
+    let visitor = Coverage(config: config, skip: skip, moves: moves, script: file.from.hasSuffix("/main.swift"), branches: job.branches)
+    visitor.walk(tree)
     visitor.finish()
-    return visitor
+    return Work(edits: visitor.edits, slots: visitor.slots, records: visitor.records, mutants: mutants.found, shown: visitor.shown)
   }
 
   // A file keeps its numbers while they still fit, so that only edited files change.
   var next = job.next
-  let numbers: [(base: Int, room: Int)] = zip(job.files, visitors).map { file, visitor in
-    if visitor.slots <= file.room { return (file.base, file.room) }
-    let room = (visitor.slots + visitor.slots / 4 + 15) / 16 * 16
+  let numbers: [(base: Int, room: Int)] = zip(job.files, works).map { file, work in
+    if work.slots <= file.room { return (file.base, file.room) }
+    let room = (work.slots + work.slots / 4 + 15) / 16 * 16
     defer { next += room }
     return (next, room)
   }
 
   let written: [Result<Rewritten, any Error>] = inParallel(sources.count) { at in
     Result {
-      let visitor = visitors[at]
-      let (body, places) = visitor.edits.render(sources[at], base: numbers[at].base)
-      let head = visitor.slots == 0 ? [] : Array("\(visitor.shown || shared(sources[at]) ? "public" : "internal") import SupercovProbes; ".utf8)
+      let work = works[at]
+      let (body, places) = work.edits.render(sources[at], base: numbers[at].base)
+      let head = work.slots == 0 ? [] : Array("\(work.shown || shared(sources[at]) ? "public" : "internal") import SupercovProbes; ".utf8)
       try Data(head + body).write(to: URL(fileURLWithPath: job.files[at].to))
-      return Rewritten(base: numbers[at].base, room: numbers[at].room, slots: visitor.slots, records: visitor.records,
-                       groups: visitor.edits.groups, places: places.map { [$0.0 + head.count, $0.1 + head.count] })
+      return Rewritten(base: numbers[at].base, room: numbers[at].room, slots: work.slots, records: work.records, mutants: work.mutants,
+                       groups: work.edits.groups, places: places.map { [$0.0 + head.count, $0.1 + head.count] })
     }
   }
   let cases = zip(tests, parsed(tests)).map { source, tree in let finder = Cases(source); finder.walk(tree); return finder.found }

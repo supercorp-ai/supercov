@@ -356,7 +356,7 @@ Supercov uses exact per-test attribution where an adapter is available. For othe
 | JUnit 5, JUnit 4, Kotest, Spock and TestNG | Exact per test | PIT's mutants |
 | PHPUnit, Pest and ParaTest | Exact per test | Not yet |
 | xUnit, NUnit and MSTest | Exact per test, tests that run at the same time included | Not yet |
-| XCTest and Swift Testing, in a Swift package | Exact per test, tests that run at the same time included | Not yet |
+| XCTest and Swift Testing, in a Swift package | Exact per test, tests that run at the same time included | Muter's mutants |
 | RSpec | Exact example and before/example/after phase identity | mutant's mutants |
 | Minitest and test-unit | Exact test and setup/test/teardown identity | mutant's mutants |
 | Cucumber | Exact scenario and hook-phase identity | mutant's mutants |

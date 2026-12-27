@@ -327,7 +327,7 @@ struct StoredMutants {
 }
 
 /// The id a mutant of `file` has from its span, mutator and descriptor.
-fn mutant_id(file: &str, mutant: &CandidateMutant) -> String {
+pub(crate) fn mutant_id(file: &str, mutant: &CandidateMutant) -> String {
     format!(
         "{file}:{}:{}-{}:{}:{}:{}",
         mutant.start.0,

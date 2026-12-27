@@ -28,8 +28,8 @@ use crate::swift_map::Measured;
 /// What ran outside every test.
 const OUTSIDE: &str = "#<outside every test>";
 
-const XCTEST: &str = "xctest";
-const SWIFT_TESTING: &str = "swift-testing";
+pub(crate) const XCTEST: &str = "xctest";
+pub(crate) const SWIFT_TESTING: &str = "swift-testing";
 
 /// How Swift's test frameworks attribute what they record.
 pub fn swift_declaration() -> FrontendRunDeclaration {
@@ -97,24 +97,26 @@ fn legible(text: &str) -> String {
 
 /// What the run has to say of a test, or of what ran outside all of them.
 #[derive(Debug, Default)]
-struct Record {
+pub(crate) struct Record {
     package: String,
     class: String,
     method: String,
     file: Option<String>,
-    runner: &'static str,
+    pub(crate) runner: &'static str,
     tags: Vec<String>,
-    status: &'static str,
-    milliseconds: Option<u64>,
+    pub(crate) status: &'static str,
+    pub(crate) milliseconds: Option<u64>,
     /// The probes of the whole run that it reached.
-    probes: BTreeSet<usize>,
+    pub(crate) probes: BTreeSet<usize>,
+    /// The name of its file and the line it begins on, where it says so.
+    pub(crate) place: Option<(String, usize)>,
 }
 
 /// What the processes of a run left, by each test's name.
 #[derive(Debug, Default)]
 pub(crate) struct Recorded {
-    tests: BTreeMap<String, Record>,
-    outside: BTreeSet<usize>,
+    pub(crate) tests: BTreeMap<String, Record>,
+    pub(crate) outside: BTreeSet<usize>,
 }
 
 impl Recorded {
@@ -155,6 +157,13 @@ fn without_place(id: &str) -> &str {
         Some((name, place)) if place.contains(".swift:") => name,
         _ => id,
     }
+}
+
+/// The `File.swift` and the `1` of such a name.
+fn place_in(id: &str) -> Option<(String, usize)> {
+    let mut parts = id.rsplit_once('/')?.1.split(':');
+    let (file, line) = (parts.next()?, parts.next()?);
+    Some((file.to_owned(), line.parse().ok()?))
 }
 
 /// How many bytes a test's marks are read at a time.
@@ -339,6 +348,7 @@ pub(crate) fn read_swift_evidence(
                 };
                 let test = recorded.test(&name, runner);
                 test.probes.extend(probes);
+                test.place = place_in(&told);
                 if let Some((status, milliseconds)) = end {
                     // How it ended last is how it ended.
                     test.status = status;

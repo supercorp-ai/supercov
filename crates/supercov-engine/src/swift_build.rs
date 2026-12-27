@@ -26,8 +26,8 @@ use crate::fault_process::Launch as _;
 use crate::swift_command::{Launch, Traits};
 use crate::swift_project::MANIFEST;
 use crate::swift_tools::{
-    CLIENT_VARIABLE, COPY_VARIABLE, HOME_VARIABLE, LINES_VARIABLE, Toolchain, environment_of,
-    found, text_of, version,
+    CLIENT_VARIABLE, COPY_VARIABLE, HOME_VARIABLE, LINES_VARIABLE, PASS_VARIABLE, Toolchain,
+    environment_of, found, text_of, version,
 };
 
 /// Where the copy keeps what builds of its packages leave.
@@ -101,7 +101,8 @@ impl Target {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Refused {
     of: String,
-    edits: BTreeSet<String>,
+    /// Each with what the compiler said of it.
+    edits: BTreeMap<String, String>,
 }
 
 /// A file in the place of the project's own, by the digests of the two.
@@ -117,6 +118,8 @@ pub(crate) struct Source {
     room: u32,
     pub(crate) slots: u32,
     pub(crate) records: Records,
+    /// In the order of their numbers.
+    pub(crate) mutants: Vec<Mutant>,
     groups: Vec<String>,
     places: Vec<(usize, usize)>,
     /// What it was rewritten from and without.
@@ -133,6 +136,28 @@ pub(crate) struct Records {
     pub(crate) branches: Vec<Branch>,
     pub(crate) decisions: Vec<Decision>,
     pub(crate) limits: Vec<Limit>,
+}
+
+/// A change that a test should notice, and what became of it in this build
+/// (`runtime/swift/rewriter/Mutants.swift`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Mutant {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) name: String,
+    pub(crate) text: String,
+    /// The mark that says its code ran.
+    pub(crate) by: u32,
+    pub(crate) placed: bool,
+    /// Whether it is itself what the compiler refused.
+    pub(crate) refused: bool,
+}
+
+impl Mutant {
+    /// The name of the edit that puts it into its file.
+    fn edit(&self) -> String {
+        format!("m:{}:{}:{}", self.start, self.end, self.name)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -344,6 +369,28 @@ struct Build<'a> {
     package: Package,
     /// Whether to say how decisions came out, and not only what ran.
     branches: bool,
+    /// Whether to put the mutants in, and no probes.
+    mutants: bool,
+}
+
+/// A package that was built, for whoever runs its tests.
+pub(crate) struct Built {
+    pub(crate) copy: PathBuf,
+    pub(crate) launch: Launch,
+    pub(crate) toolchain: Toolchain,
+    /// Where the command runs.
+    pub(crate) from: PathBuf,
+    /// Where the package is kept.
+    pub(crate) place: PathBuf,
+    pub(crate) package: Package,
+}
+
+impl Package {
+    /// What the compiler said of a mutant that it refused.
+    pub(crate) fn said_of(&self, file: &str, mutant: &Mutant) -> Option<&str> {
+        let refused = self.refused.get(file)?;
+        refused.edits.get(&mutant.edit()).map(String::as_str)
+    }
 }
 
 impl Build<'_> {
@@ -572,21 +619,35 @@ impl Build<'_> {
     /// `words` that targets are compiled with.
     fn ask(&mut self) -> Result<(), String> {
         let targets = self.package.targets.iter().filter(|it| it.is_measured());
-        let words = targets.map(|target| &target.words).collect::<BTreeSet<_>>();
+        let words = targets.clone().map(|target| &target.words);
+        let words = words.collect::<BTreeSet<_>>();
         let mut facts = BTreeMap::new();
+        let mut names = None;
         for words in words {
             let key = words.join(" ");
             let known = self.package.facts.remove(&key);
-            let known = known.map_or_else(
-                || {
-                    let mut asked = vec!["-frontend", "-print-static-build-config"];
-                    asked.extend(words.iter().map(String::as_str));
-                    let output = self.toolchain.run("swiftc", &asked, None)?;
-                    serde_json::from_slice(&output.stdout)
-                        .map_err(|error| format!("swiftc -print-static-build-config: {error}"))
-                },
-                Ok::<_, String>,
-            )?;
+            let mut asked = vec!["-frontend", "-print-static-build-config"];
+            asked.extend(words.iter().map(String::as_str));
+            let told = || {
+                let output = self.toolchain.run("swiftc", &asked, None).ok()?;
+                serde_json::from_slice(&output.stdout).ok()
+            };
+            // One that was told holds for any source, and one that was asked
+            // for holds for the names that the sources had then.
+            let known = known.filter(|known| known["asked"].is_null()).or_else(told);
+            let known = match known {
+                Some(known) => known,
+                None => {
+                    let paths = targets.clone().flat_map(|target| &target.sources);
+                    let names = names.get_or_insert_with(|| {
+                        let texts = paths.filter_map(|path| self.bytes(path).ok());
+                        texts
+                            .flat_map(|text| crate::swift_facts::asked_of(&text))
+                            .collect()
+                    });
+                    crate::swift_facts::ask(self.toolchain, &self.place, words, names)?
+                }
+            };
             facts.insert(key, known);
         }
         self.package.facts = facts;
@@ -653,10 +714,11 @@ impl Build<'_> {
                 let from = digest(&bytes);
                 let refused = self.package.refused.get(path);
                 let refused = refused.filter(|refused| refused.of == format!("{version} {from}"));
-                let refused = refused.map(|refused| &refused.edits);
-                let of = digest(
-                    format!("{version} {from} {words} {refused:?} {}", self.branches).as_bytes(),
-                );
+                let refused =
+                    refused.map(|refused| refused.edits.keys().cloned().collect::<Vec<_>>());
+                let mode = (self.branches, self.mutants);
+                let of =
+                    digest(format!("{version} {from} {words} {refused:?} {mode:?}").as_bytes());
                 kept.insert(path.clone());
                 let known = self.package.files.get(path);
                 if known.is_some_and(|known| known.of == of)
@@ -670,7 +732,7 @@ impl Build<'_> {
                     continue;
                 }
                 let (base, room) = known.map_or((0, 0), |known| (known.base, known.room));
-                let skip = refused.cloned().unwrap_or_default();
+                let skip = refused.unwrap_or_default();
                 jobs.push(json!({
                     "from": self.keep(path, &bytes)?,
                     "to": self.copy.join(path),
@@ -708,6 +770,7 @@ impl Build<'_> {
         let job = json!({
             "files": jobs,
             "branches": self.branches,
+            "mutants": self.mutants,
             "configs": self.package.facts.values().collect::<Vec<_>>(),
             "modules": self.modules(),
             "others": others,
@@ -894,18 +957,20 @@ package.targets += [
             if refused.of != of {
                 *refused = Refused {
                     of,
-                    edits: BTreeSet::new(),
+                    edits: BTreeMap::new(),
                 };
             }
             let around = source.groups.iter().zip(&source.places);
             let around = around.filter(|(_, (start, end))| *start <= at && at <= *end);
             let mut around = around
-                .filter(|(name, _)| !refused.edits.contains(*name))
+                .filter(|(name, _)| !refused.edits.contains_key(*name))
                 .collect::<Vec<_>>();
             around.sort_by_key(|(_, (start, end))| end - start);
             if *times > 2 {
                 any |= !around.is_empty();
-                let names = around.iter().map(|(name, _)| (*name).clone());
+                let names = around
+                    .iter()
+                    .map(|(name, _)| ((*name).clone(), message.to_owned()));
                 refused.edits.extend(names);
                 continue;
             }
@@ -913,21 +978,21 @@ package.targets += [
                 continue;
             };
             if name.starts_with("f:") {
-                bodies.push((path, (*name).clone(), **place));
+                bodies.push((path, (*name).clone(), **place, message));
                 continue;
             }
-            refused.edits.insert((*name).clone());
+            refused.edits.insert((*name).clone(), message.to_owned());
             small.push((path, at));
             any = true;
         }
         // Where something in it was, the rest may be what followed from that.
-        for (path, name, (start, end)) in bodies {
+        for (path, name, (start, end), message) in bodies {
             let explained = small
                 .iter()
                 .any(|(file, at)| *file == path && start <= *at && *at <= end);
             if !explained {
                 let refused = self.package.refused.entry(path).or_default();
-                any |= refused.edits.insert(name);
+                any |= refused.edits.insert(name, message.to_owned()).is_none();
             }
         }
         any
@@ -962,7 +1027,12 @@ package.targets += [
         let built = if is_built {
             Ok(Vec::new())
         } else {
-            eprintln!("[supercov] building the copy with probes");
+            let what = if self.mutants {
+                "its mutants"
+            } else {
+                "probes"
+            };
+            eprintln!("[supercov] building the copy with {what}");
             self.build()?
         };
         self.package.built = match built {
@@ -1088,10 +1158,17 @@ pub fn stand_in(arguments: &[OsString]) -> i32 {
     let home = of(HOME_VARIABLE).unwrap_or_default();
     let environment = environment_of(std::env::vars_os());
     let mut arguments = arguments.to_vec();
+    let pass = std::env::var_os(PASS_VARIABLE).map(PathBuf::from);
     if let (Some(copy), Ok(from)) = (of(COPY_VARIABLE), std::env::current_dir()) {
-        match ready(&home, &copy, &from, &environment, &mut arguments) {
+        let mutants = pass.is_some();
+        match ready(&home, &copy, &from, &environment, &mut arguments, mutants) {
             Ok(None) => {}
-            Ok(Some(said)) => {
+            Ok(Some(Ok(built))) => {
+                if let Some(results) = pass.filter(|_| built.launch.tests) {
+                    return crate::swift_judge::judge(built, &results, &arguments);
+                }
+            }
+            Ok(Some(Err(said))) => {
                 use std::io::Write as _;
                 let _ = std::io::stderr().write_all(&said);
                 return 1;
@@ -1129,8 +1206,8 @@ fn instead(mut command: Command, swift: &Path) -> i32 {
     }
 }
 
-/// Builds the package that `arguments` are about, with probes in it: `None`
-/// where Swift can do what it was asked, and what the build said where the
+/// Builds the package that `arguments` are about, with probes in it or its
+/// mutants: `None` where they are about none, and what the build said where the
 /// project does not compile.
 fn ready(
     home: &Path,
@@ -1138,7 +1215,8 @@ fn ready(
     from: &Path,
     environment: &[(OsString, OsString)],
     arguments: &mut Vec<OsString>,
-) -> Result<Option<Vec<u8>>, String> {
+    mutants: bool,
+) -> Result<Option<Result<Built, Vec<u8>>>, String> {
     let words = arguments.iter().map(|word| word.to_string_lossy());
     let words = words.map(std::borrow::Cow::into_owned).collect::<Vec<_>>();
     let Some(launch) = Launch::read(&words) else {
@@ -1174,7 +1252,12 @@ fn ready(
         },
         directory,
         branches: std::env::var_os(LINES_VARIABLE).is_none(),
+        mutants,
     };
+    if mutants {
+        // What an earlier `swift test` of the same command recorded.
+        let _ = fs::remove_dir_all(evidence_in(&build.place));
+    }
     // How long the last run's took is not of this one.
     if !evidence_in(&build.place).is_dir() {
         build.package.took = 0;
@@ -1187,7 +1270,7 @@ fn ready(
     });
     let (is_built, built) = done.inspect_err(|_| build.undo())?;
     match built {
-        Err(said) => return Ok(Some(said)),
+        Err(said) => return Ok(Some(Err(said))),
         Ok(said) => {
             use std::io::Write as _;
             let _ = std::io::stderr().write_all(&said);
@@ -1218,7 +1301,15 @@ fn ready(
                 .for_each(drop),
         }
     }
-    Ok(None)
+    let Build { place, package, .. } = build;
+    Ok(Some(Ok(Built {
+        copy: copy.to_owned(),
+        launch,
+        toolchain,
+        from: from.to_owned(),
+        place,
+        package,
+    })))
 }
 
 /// The variables that a stand-in finds its run by.
@@ -1337,6 +1428,7 @@ mod tests {
             room: 0,
             slots: 0,
             records: Records::default(),
+            mutants: Vec::new(),
             groups: ["f:0", "c:1", "s:2", "f:11"].map(str::to_owned).to_vec(),
             places: vec![(0, 9), (1, 8), (2, 5), (11, 20)],
             of: String::new(),
@@ -1352,7 +1444,7 @@ mod tests {
                 "a.swift".into(),
                 Refused {
                     of: "another text".into(),
-                    edits: ["s:2".to_owned()].into(),
+                    edits: [("s:2".to_owned(), "no".to_owned())].into(),
                 },
             )]),
             ..Package::default()
@@ -1367,6 +1459,7 @@ mod tests {
             directory: root.clone(),
             package,
             branches: true,
+            mutants: false,
         };
         let mut errors = BTreeMap::new();
         let mut blamed = |places: &[(usize, usize)]| {
@@ -1379,7 +1472,7 @@ mod tests {
             let said = said.collect::<String>() + "/elsewhere.swift:1:1: error: no\n";
             let any = build.blame(&said, &mut errors);
             let refused = &build.package.refused["a.swift"].edits;
-            (any, refused.iter().cloned().collect::<Vec<_>>().join(" "))
+            (any, refused.keys().cloned().collect::<Vec<_>>().join(" "))
         };
         // The body of the first line is not at fault for what is in it, and
         // what was refused of another text is forgotten.

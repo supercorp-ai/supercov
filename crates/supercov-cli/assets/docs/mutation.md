@@ -18,6 +18,7 @@ counts and verdicts can be compared with that tool's:
 | Java, Kotlin | PIT 1.17.1, its default mutators | Full, under JUnit 5, JUnit 4, Kotest, Spock and TestNG, with Maven, Gradle and Ant |
 | Go | Gremlins 0.6.0, every mutator | Full, under `go test` |
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
+| Swift | Muter 17, all eight operators | Full, under XCTest and Swift Testing with `swift test`, on Linux and macOS |
 
 Each language was validated against its tool on public projects (see
 [Compared with the established tools](#compared-with-the-established-tools)).
@@ -60,7 +61,7 @@ switched on and records what the established tools record:
 | `timeout` | A test hit its time, evaluation or JVM heap limit with the mutant in place |
 | `no-coverage` | No test ran the mutated code |
 | `equivalent` | No test can tell it from the original, proven before running it; left out of the score |
-| `unviable` | The mutant does not compile (Rust and Go); counted apart and left out of the score |
+| `unviable` | The mutant does not compile (Rust, Go and Swift); counted apart and left out of the score |
 | `unplaceable` | No switch could be placed for it in the pass's build (JavaScript), so it was not run; counted apart and left out of the score |
 | `error` | The pass could not give it a verdict, with the reason; left out of the score |
 
@@ -612,6 +613,7 @@ no mutants shows none of this.
 | Java, Kotlin | JUnit 5, JUnit 4 (through Vintage and under Ant's `<junit>`), Kotest, Spock, TestNG; Maven, Gradle, Ant |
 | Go | `go test` |
 | Ruby | RSpec, Minitest, test-unit, Cucumber |
+| Swift | XCTest, Swift Testing; `swift test` |
 
 ### JavaScript and TypeScript
 
@@ -930,6 +932,41 @@ Cucumber 12 only. A method holding syntax the port does not convert yet (a
 heredoc, a constant pattern) is skipped, and named. A switched file loaded
 before Supercov's runtime (a gemspec that requires the library under `bundle
 exec`) has its mutants recorded `error`.
+
+### Swift
+
+A package is built once with every mutant in it, in a copy of its own that the
+next pass builds on. Your command's tests run there without a mutant first.
+Then each mutant gets a test process of its own, with the mutant on from its
+start, that runs only the tests that reach it and ends at the first failure.
+
+A failure counts when the test that failed fails again by itself and the same
+tests pass without the mutant. A failure that also comes without a mutant now
+and then has to come back five times. Tests that only pass together with the
+rest of their suite run with it, and tests that need everything run as your own
+command runs them.
+
+The mutants are Muter's, by its names: `RelationalOperatorReplacement` (`==` to
+`!=`, `<` to `>=`), `ConditionalBoundaryReplacement` (`<` to `<=`),
+`ArithmeticOperatorReplacement` (`+` to `-`), `ChangeLogicalConnector` (`&&` to
+`||`), `SwapTernary`, `SwapBooleanLiteral`, `SwapRangeOperator` (`...` to `..<`)
+and `RemoveSideEffects` (a call whose result nobody uses). Muter leaves out what
+its index of the project cannot show to compile. Supercov needs no index: it
+builds every mutant, and what the compiler refuses is `unviable`, with what it
+said.
+
+`SUPERCOV_STRONG_WORKERS` sets how many mutants run at once. The default is half
+the processors, since most test processes keep more than one busy.
+
+Limits:
+
+- The first value of a stored property, a default argument, an enum's raw value
+  and code at a file's top level have no mutants: no choice can be made there
+  while the program runs.
+- A mutant that code outside every test reached too, such as work on a dispatch
+  queue, runs your whole command where the tests that reach it let it live.
+- A run records no values, so the weak report tells reached from not reached
+  and no more.
 
 ## Compared with the established tools
 

@@ -33,7 +33,7 @@ npx supercov -- swift test
 | PHP | Available | `npx supercov -- vendor/bin/phpunit` | Not yet |
 | C# | Available | `npx supercov -- dotnet test` | Not yet |
 | Dart and Flutter | Available | `npx supercov -- flutter test` | Not yet |
-| Swift | Available | `npx supercov -- swift test` | Not yet |
+| Swift | Available | `npx supercov -- swift test` | Muter 17's mutants |
 | Zig | Coming soon | — | — |
 | C | Coming soon | — | — |
 
@@ -44,8 +44,8 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 `npx supercov mutants -- <test command>` lists the mutants the language's
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
-that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go and
-Ruby are fully supported (Python's and Ruby's strong pass on Linux and
+that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go, Ruby
+and Swift are fully supported (Python's and Ruby's strong pass on Linux and
 macOS), each validated against its tool on public projects. The
 Mutation testing column of
 each runner table below says whether that runner's tests run against mutants.
@@ -1217,9 +1217,9 @@ npx supercov -- flutter test
 
 | Runner | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| Swift Testing, with `swift test` | Exact per test, tests that run at the same time included | Swift 6.2 or newer | Not yet |
-| XCTest, with `swift test` | Exact per test, `--parallel` included | Swift 6.2 or newer | Not yet |
-| A program of a package, with `swift run` | Aggregate: its coverage counts run-wide | Swift 6.2 or newer | Not yet |
+| Swift Testing, with `swift test` | Exact per test, tests that run at the same time included | Swift 6.2 or newer | Yes |
+| XCTest, with `swift test` | Exact per test, `--parallel` included | Swift 6.2 or newer | Yes |
+| A program of a package, with `swift run` | Aggregate: its coverage counts run-wide | Swift 6.2 or newer | No: it has no tests to run |
 | `xcodebuild test`, simulators and devices | Not measured yet | — | Not yet |
 
 Swift is measured on Linux and macOS, and not on Windows yet.
@@ -1273,6 +1273,7 @@ A few things to know:
 npx supercov -- swift test
 npx supercov -- swift test --parallel
 npx supercov -- swift test --filter ParserTests
+npx supercov mutants -- swift test
 ```
 
 ## Containers, VMs, and remote execution

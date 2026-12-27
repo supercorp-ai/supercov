@@ -27,6 +27,10 @@ pub(crate) const CLIENT_VARIABLE: &str = "SUPERCOV_SWIFT_CLIENT";
 pub(crate) const COPY_VARIABLE: &str = "SUPERCOV_SWIFT_COPY";
 pub(crate) const HOME_VARIABLE: &str = "SUPERCOV_SWIFT_HOME";
 pub(crate) const LINES_VARIABLE: &str = "SUPERCOV_SWIFT_LINES_ONLY";
+/// Set in a mutation pass: where its verdicts go, with its plan beside them.
+pub(crate) const PASS_VARIABLE: &str = "SUPERCOV_SWIFT_PASS";
+/// The number of the mutant that is on, as the runtime reads it.
+pub(crate) const MUTANT_VARIABLE: &str = "SUPERCOV_SWIFT_MUTANT";
 
 macro_rules! sources {
     ($($path:literal),* $(,)?) => {
@@ -35,13 +39,14 @@ macro_rules! sources {
 }
 
 /// Supercov's part, as it lies on the user's machine.
-const SOURCES: [(&str, &str); 8] = sources![
+const SOURCES: [(&str, &str); 9] = sources![
     "package/SupercovProbes.swift",
     "package/SupercovTests.swift",
     "package/sc.c",
     "package/sc.h",
     "rewriter/Coverage.swift",
     "rewriter/Edits.swift",
+    "rewriter/Mutants.swift",
     "rewriter/Project.swift",
     "rewriter/main.swift",
 ];

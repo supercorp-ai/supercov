@@ -14,6 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::fault_fs as fs;
 use crate::frontend_protocol::validate_frontend_report_request;
 use crate::integrity::{FrontendIntegrityInputs, create_explicit_run_integrity};
 use crate::lifecycle::{
@@ -35,9 +36,9 @@ use crate::swift_map::{Measured, measured};
 use crate::swift_project::{SwiftFiles, discover_swift_files, swift_integrity_inputs};
 use crate::swift_tools::{home, path_without};
 use crate::workspace::{
-    Asked, CommandOutputs, cached_workspace_path, canonicalize_simplified, console_names,
-    describe_command_outputs, keep_times, recover_cached_workspace, replace_workspace_as_asked,
-    sync_outputs_of, workspace_output_baseline,
+    Asked, CommandOutputs, canonicalize_simplified, console_names, describe_command_outputs,
+    keep_times, recover_cached_workspace, replace_workspace_as_asked, sync_outputs_of,
+    workspace_output_baseline,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,8 +89,26 @@ fn integrity_of(
         .map_err(|error| error.to_string())
 }
 
+/// What a copy's builds are for. Each is compiled from other sources, so the
+/// copy of one is kept while a run makes the other's in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Coverage,
+    Mutants,
+}
+
+/// Where a copy says what it was built for, and where the project keeps the
+/// copies whose place another has.
+const PURPOSE: &str = ".supercov/swift-purpose";
+const KEPT: &str = ".supercov/cache/swift/kept";
+
 /// Copies the project, and gives the copy what the last run built in its own.
-fn copied(root: &Path, lock: &ProjectLock, files: &SwiftFiles) -> Result<(), String> {
+pub(crate) fn copied(
+    root: &Path,
+    lock: &ProjectLock,
+    files: &SwiftFiles,
+    purpose: Purpose,
+) -> Result<PathBuf, String> {
     // Swift packages keep sources in directories that are a build's output
     // elsewhere.
     let own = files.sources.iter().chain(&files.tests);
@@ -102,23 +121,48 @@ fn copied(root: &Path, lock: &ProjectLock, files: &SwiftFiles) -> Result<(), Str
     };
     let (workspace, replaced) = replace_workspace_as_asked(root, lock, &files.outputs, asked)
         .map_err(|error| error.to_string())?;
-    let Some(replaced) = replaced else {
-        return Ok(());
+    let purpose = format!("{purpose:?}");
+    // fault-site: swift-run.purpose
+    fs::create_dir_all(workspace.join(".supercov"))
+        .and_then(|()| fs::write(workspace.join(PURPOSE), &purpose))
+        .map_err(|error| format!("{}: {error}", workspace.display()))?;
+    let kept = |purpose: &str| {
+        let name = format!("{}-{purpose}", lock.copy());
+        root.join(KEPT).join(name)
     };
-    // A build compiles what is newer than what it made: what is as it was
-    // keeps the time it had. What was built comes after, times and all.
-    keep_times(&replaced, &workspace);
-    carry(&replaced, &workspace);
-    // fault-site: swift-run.copied
-    remove_scratch_tree_deferred(root, &replaced)
-        .map(drop)
-        .map_err(|error| error.to_string())
+    let before = replaced.as_ref();
+    let before = before.and_then(|replaced| fs::read_to_string(replaced.join(PURPOSE)).ok());
+    let mut left = replaced.into_iter().collect::<Vec<_>>();
+    if before.as_ref() != Some(&purpose) {
+        if let (Some(before), Some(replaced)) = (before, left.first()) {
+            // One that cannot be kept is built again.
+            let _ = fs::create_dir_all(root.join(KEPT));
+            if fs::rename(replaced, kept(&before)).is_ok() {
+                left.clear();
+            }
+        }
+        left.extend(Some(kept(&purpose)).filter(|kept| kept.is_dir()));
+    }
+    if let Some(replaced) = left.last() {
+        // A build compiles what is newer than what it made: what is as it was
+        // keeps the time it had. What was built comes after, times and all.
+        keep_times(replaced, &workspace);
+        carry(replaced, &workspace);
+    }
+    for replaced in left {
+        // fault-site: swift-run.copied
+        remove_scratch_tree_deferred(root, &replaced)
+            .map(drop)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(workspace)
 }
 
 /// The variables the command runs with: `home` is Supercov's part of a Swift
 /// build, and `copy` where the project is copied to.
-fn environment(
-    request: &DirectSwiftRunRequest,
+pub(crate) fn environment(
+    program: &Path,
+    run_id: &str,
     home: &Path,
     copy: &Path,
 ) -> Result<Vec<(OsString, OsString)>, String> {
@@ -132,10 +176,10 @@ fn environment(
     let mut environment = crate::rust_runtime::measured_environment(
         inherited.filter(|(name, _)| name != "PATH"),
         None,
-        &request.run_id,
+        run_id,
     );
     environment.push(("PATH".into(), path));
-    environment.extend(variables(&request.program, copy, home));
+    environment.extend(variables(program, copy, home));
     Ok(environment)
 }
 
@@ -184,15 +228,14 @@ pub fn run_direct_swift(
         let workspace_started = Instant::now();
         recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
         let home = home(&root)?;
-        let workspace = cached_workspace_path(&root, &lock);
-        copied(&root, &lock, &files)?;
+        let workspace = copied(&root, &lock, &files, Purpose::Coverage)?;
         crate::workspace::keep_supercov_out_of_scans(&workspace);
         let workspace_preparation_ms = elapsed_ms(workspace_started);
 
         let roots = ExplicitSourceRoots::from_environment_in(&root, &workspace, &ambient)
             .map_err(|error| error.to_string())?;
         let names = console_names(&root, &workspace);
-        let environment = environment(request, &home, &workspace)?;
+        let environment = environment(&request.program, &request.run_id, &home, &workspace)?;
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         let _ = writeln!(
             diagnostics,
@@ -286,7 +329,8 @@ pub fn run_direct_swift(
             .map_err(|error| error.to_string())?;
         let archive_path = work_directory.join("evidence.raw.gz");
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
-        let entries = published.archive_entries();
+        let mut entries = published.archive_entries();
+        entries.push(crate::swift_mutants::listed(&packages, &measured)?);
         let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
         let metadata = RunMetadata {
             id: request.run_id.clone(),

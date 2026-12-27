@@ -356,6 +356,9 @@ pub const STRONG_RUNNERS: &[&str] = &[
     "minitest",
     "test-unit",
     "cucumber",
+    // Swift's (`swift_judge`): a test process for each mutant.
+    "xctest",
+    "swift-testing",
 ];
 
 /// The JavaScript runners whose strong pass is `strongJobs.mjs`: each job
@@ -424,6 +427,8 @@ const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
     "minitest",
     "test-unit",
     "cucumber",
+    "xctest",
+    "swift-testing",
 ];
 
 pub fn drives(language: &str, runner: &str) -> bool {
@@ -444,6 +449,8 @@ pub fn drives(language: &str, runner: &str) -> bool {
         crate::ruby_mutants::RUBY => {
             matches!(runner, "rspec" | "minitest" | "test-unit" | "cucumber")
         }
+        #[cfg(unix)]
+        crate::swift_mutants::SWIFT => matches!(runner, "xctest" | "swift-testing"),
         _ => false,
     }
 }
@@ -479,6 +486,7 @@ pub fn has_driver(language: &str) -> bool {
             | crate::go_mutants::GO
             | crate::python_mutants::PYTHON
             | crate::ruby_mutants::RUBY
+            | crate::swift_mutants::SWIFT
     )
 }
 
@@ -547,6 +555,7 @@ pub fn run_strong_pass(
         }
         crate::python_mutants::PYTHON => crate::python_strong::run_strong_python(pass, diagnostics),
         crate::ruby_mutants::RUBY => crate::ruby_run::run_strong_ruby(pass, diagnostics),
+        crate::swift_mutants::SWIFT => crate::swift_strong::run_strong_swift(pass, diagnostics),
         other => Err(format!("no strong mutation driver for {other} yet")),
     }
 }
