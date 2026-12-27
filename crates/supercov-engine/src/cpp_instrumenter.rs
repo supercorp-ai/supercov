@@ -418,14 +418,40 @@ fn statements(block: Node) -> Vec<Node> {
 /// has none such: it reads the `switch` as an error, and all that follows in
 /// the block as this label's.
 fn is_of_a_bare_switch(label: Node) -> bool {
-    label.prev_sibling().is_some_and(|before| {
+    is_behind(label, |before| {
         let begins = before.child(0).is_some_and(|word| word.kind() == "switch");
-        let bare = before.is_error() && begins && before.child_count() == 2;
-        let last = before.child_count().checked_sub(1);
-        let ends = last.and_then(|last| before.child(last));
-        let empty = before.kind() == "case_statement" && ends.is_some_and(|end| end.kind() == ":");
-        bare || empty && is_of_a_bare_switch(before)
+        before.is_error() && begins && before.child_count() == 2
     })
+}
+
+/// Whether this label is what an `if` or a loop without braces runs, behind
+/// one more: `if (a) case 1: case 2: b();`. To the grammar the first is all of
+/// it.
+fn is_of_the_one_before(label: Node) -> bool {
+    is_behind(label, |before| {
+        let labels = ["case_statement", "labeled_statement"];
+        !labels.contains(&before.kind()) && ends_in_a_colon(before)
+    })
+}
+
+/// Whether what is right before this label, but for labels with nothing behind
+/// them, is `such`.
+fn is_behind(label: Node, such: fn(Node) -> bool) -> bool {
+    label.prev_sibling().is_some_and(|before| {
+        let empty = before.kind() == "case_statement" && ends_in_a_colon(before);
+        such(before) || empty && is_behind(before, such)
+    })
+}
+
+fn ends_in_a_colon(node: Node) -> bool {
+    std::iter::successors(Some(node), last_child)
+        .last()
+        .is_some_and(|last| last.kind() == ":")
+}
+
+fn last_child<'t>(node: &Node<'t>) -> Option<Node<'t>> {
+    let count = node.child_count();
+    count.checked_sub(1).and_then(|last| node.child(last))
 }
 
 fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
@@ -649,7 +675,8 @@ impl<'s> Collector<'s> {
 
     /// Whether what a node begins with is in the file, not in a macro.
     fn is_written(&self, node: Node) -> bool {
-        let range = node.start_byte()..node.start_byte() + 2;
+        let end = self.source.len().min(node.start_byte() + 2);
+        let range = node.start_byte()..end;
         self.source[range.clone()] == self.masked.text[range]
     }
 
@@ -986,11 +1013,11 @@ impl<'s> Collector<'s> {
                 || before.kind == TokenKind::Directive
                 || before.kind == TokenKind::Word && !matches!(word, b"return" | b"case" | b"goto")
         });
-        let begins = self.lexed.tokens.get(first);
+        let tokens = &self.lexed.tokens[first..self.token_at(end)];
+        let begins = tokens.first().map(|token| token.start);
+        let ends = tokens.last().map(|token| token.end);
         follows
-            && end > start
-            && begins.is_some_and(|token| token.start == start)
-            && self.lexed.tokens[self.token_at(end) - 1].end == end
+            && (begins, ends) == (Some(start), Some(end))
             && self.lexed.text(first) != b"else"
             && self.together(start, end)
     }
@@ -1097,7 +1124,7 @@ impl<'s> Collector<'s> {
         }
         let name = String::from_utf8_lossy(self.source_of(at));
         let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-        (function.kind() == "function_definition" && !name.is_empty()).then_some(name)
+        (function.kind() == "function_definition").then_some(name)
     }
 
     fn function(&mut self, node: Node) {
@@ -1274,14 +1301,19 @@ impl<'s> Collector<'s> {
             _ if holds(*declarator, &["call_expression"], &[]) => true,
             _ if !self.cpp || native => false,
             "pointer_declarator" | "reference_declarator" => false,
-            // `T a(b);` is a variable, or a function that takes a `b`.
+            // `T a(b);` and `T a(b());` are variables, or functions that take
+            // a `b`.
             "function_declarator" => {
                 let given = declarator.child_by_field_name("parameters");
                 let given = given.map(statements).unwrap_or_default();
-                let bare = |one: &Node| {
-                    let of = one.child_by_field_name("type");
-                    one.named_child_count() == 1
-                        && of.is_some_and(|of| of.kind() == "type_identifier")
+                let names = ["type_identifier", "qualified_identifier"];
+                let called = ["type_identifier", "qualified_identifier", "template_type"];
+                let bare = |one: &Node| match children(*one).as_slice() {
+                    [of] => names.contains(&of.kind()),
+                    [of, more] => {
+                        called.contains(&of.kind()) && more.kind() == "abstract_function_declarator"
+                    }
+                    _ => false,
                 };
                 !given.is_empty() && given.iter().all(bare)
             }
@@ -1998,7 +2030,7 @@ impl<'s> Collector<'s> {
         let start = node.start_byte();
         let colon = child_of_kind(node, ":");
         let past = colon.expect("the grammar asks for it").end_byte();
-        if is_of_a_bare_switch(node) {
+        if is_of_a_bare_switch(node) || is_of_the_one_before(node) {
             return self.case_alone(node);
         }
         let number = self.numbers(start, 1);
@@ -2091,7 +2123,11 @@ impl<'s> Collector<'s> {
             let word = token.kind == TokenKind::Word;
             let part = match name {
                 b"[" | b"(" | b"__attribute__" | b"clang" | b"gnu" => from.is_some(),
-                b":" => from.is_some() && b":" == self.lexed.text(index + 1),
+                // Of `gnu::fallthrough`, not of a label.
+                b":" => {
+                    let colon = |index: &usize| self.lexed.text(*index) == b":";
+                    from.is_some() && [index.saturating_sub(1), index + 1].iter().any(colon)
+                }
                 b"]" | b")" | b";" => from.is_none(),
                 _ => word && from.is_none() && self.macros.falls_through(name),
             };
@@ -2953,5 +2989,79 @@ mod tests {
         assert_eq!(on(8).len(), 1);
         assert!(!on(2).contains(&on(8)[0]) && !(1..3).contains(&on(8)[0]));
         assert!(on(15).iter().all(|number| on(15).len() == 1 && *number > 5));
+    }
+
+    /// What a file is compiled as, each probe as `HIT`, and what is said not
+    /// to be observed.
+    fn planned(cpp: bool, mutates: bool, source: &str) -> String {
+        let source = source.as_bytes();
+        let mut macros = Macros::default();
+        macros.collect(source);
+        macros.classify();
+        let plan = instrument("a", source, cpp, &macros, mutates);
+        let written = crate::cpp_writer::write(source, &plan.edits, 0, &BTreeSet::new());
+        let mut text = String::from_utf8_lossy(&written.text).into_owned();
+        for probe in ["__SCV_XK(", "__SCV_X("] {
+            let hit = if probe.contains('K') { "KEPT" } else { "HIT" };
+            while let Some((before, after)) = text.split_once(probe) {
+                text = format!("{before}{hit}{}", after.split_once(");").unwrap().1);
+            }
+        }
+        let limits = plan.limitations.iter();
+        let limits = limits.map(|limit| format!(" !{}", limit.value["kind"].as_str().unwrap()));
+        format!("{text}{}", limits.collect::<String>())
+    }
+
+    /// Whether each case is C++, whether it has mutants, the file and what it
+    /// is written as.
+    fn cases() -> impl Iterator<Item = (bool, bool, &'static str, &'static str)> {
+        let cases = include_str!("cpp_instrumenter_cases.txt");
+        cases.split("\n@@ ").skip(1).map(|case| {
+            let (language, case) = case.split_once('\n').unwrap();
+            let (source, expected) = case.split_once("\n@=\n").unwrap();
+            let mutates = language.ends_with("mutants");
+            (language.starts_with("C++"), mutates, source, expected)
+        })
+    }
+
+    #[test]
+    fn each_shape_of_code_is_written_as_it_should_be() {
+        for (cpp, mutates, source, expected) in cases() {
+            let planned = planned(cpp, mutates, source);
+            assert_eq!(planned.trim_end(), expected.trim_end(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_ends_anywhere_is_read() {
+        for (cpp, mutates, source, _) in cases() {
+            for end in 0..source.len() {
+                planned(cpp, mutates, &source[..end]);
+            }
+        }
+        assert_eq!(planned(false, true, "int a;"), "int a;");
+    }
+
+    #[test]
+    fn what_no_mark_says_was_left_out_may_have_been_compiled() {
+        let region = |outer, number, marked| CppRegion {
+            outer,
+            number,
+            marked,
+        };
+        let file = CppFile {
+            regions: vec![
+                region(None, 5, true),
+                region(Some(0), 6, true),
+                region(Some(1), 7, false),
+            ],
+            ..CppFile::default()
+        };
+        let compiled = |region, marks: &[u32]| {
+            let marks = marks.iter().copied().collect();
+            file.is_compiled(region, &marks)
+        };
+        assert!(compiled(2, &[5, 6]) && compiled(1, &[5, 6]) && compiled(0, &[5]));
+        assert!(!compiled(2, &[5]) && !compiled(1, &[6]));
     }
 }
