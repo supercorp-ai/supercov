@@ -84,7 +84,7 @@ const cmake = ({ options = '', before = '', source, programs, ...rest }) => {
       ...rest, test,
       setup: both(gcc, ''),
       nativeSetup: `python3 -m venv .venv && .venv/bin/pip install -q gcovr==8.3 && rm -r build && ${both(gcc, '--coverage')}`,
-      native: `find build -name '*.gcda' -delete && ${test} && .venv/bin/gcovr -r . --gcov-executable gcov-13 -j 4 ${filters} build`,
+      native: `find build -name '*.gcda' -delete && ${test} && .venv/bin/gcovr -r . --gcov-executable gcov-13 -j 4 --merge-mode-functions=separate ${filters} build`,
     },
     clang: {
       ...rest, test,
@@ -105,7 +105,7 @@ const yaml = cmake({
 });
 const leveldb = cmake({
   edit: 'util/status.cc', source: ['db/', 'table/', 'util/', 'port/', 'helpers/', 'include/'], programs: '*_test*',
-  before: 'git submodule update -q --init --depth 1 third_party/googletest && ',
+  before: 'git submodule update -q --init --depth 1 && ',
   options: '-DLEVELDB_BUILD_BENCHMARKS=OFF', repo: 'https://github.com/google/leveldb', ref: '1.23',
 });
 const cjson = cmake({
