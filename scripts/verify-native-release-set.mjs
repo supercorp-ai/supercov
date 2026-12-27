@@ -4,6 +4,7 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import {
+  compressedBinaryLimit,
   nativeChecksumName,
   nativeTarballName,
 } from "./native-package-names.mjs";
@@ -88,7 +89,7 @@ for (const target of registry.targets) {
   assert.equal(checksum.npmTarball.bytes, statSync(tarball).size, `${target.package} tarball size`);
   assert.equal(checksum.npmTarball.sha256, sha256(tarball), `${target.package} tarball digest`);
   assert(
-    checksum.binary.gzipBytes <= 15 * 1024 * 1024,
+    checksum.binary.gzipBytes <= compressedBinaryLimit,
     `${target.package} exceeds the compressed binary gate`,
   );
   // The wheel and the gem carry this same binary for PyPI and RubyGems; the
