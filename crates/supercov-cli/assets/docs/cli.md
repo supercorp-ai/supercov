@@ -1281,7 +1281,9 @@ only gained functions -- a new test beside the others in a Go or Python test
 file, a new helper in a source file -- since code written before cannot have
 run them: in JavaScript, TypeScript and Python a plain function, in Go a
 plain `func` other than `init`, `main` and `TestMain` (a method can change
-which interfaces its type satisfies). A test that did not
+which interfaces its type satisfies). A C or C++ header is a part of every
+file that includes it, so a changed macro or type in one reaches the tests that
+ran code of those files. A test that did not
 pass in the run is listed regardless.
 
 `--names` prints one affected test name per line and `--files` one test file
