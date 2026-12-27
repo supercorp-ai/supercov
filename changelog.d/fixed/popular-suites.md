@@ -1,0 +1,6 @@
+- **JavaScript: more test suites pass under Supercov as they do without it.** Tests of zod, XState, Vite and the AI SDK failed only when they were measured. The next five entries are what they did.
+- JavaScript: a test can delete or replace any built-in, or set its own clock, while your code runs. Supercov used some of them in the middle of the test and failed, or timed the test by the fake clock.
+- JavaScript: a function of yours can be sent as text (`fn.toString()`) to a worker, a page or another process. The text of a measured function named things that exist only under Supercov. In `supercov mutants`, the mutants that such a test catches were listed as survived.
+- JavaScript: a test that compiles your sources with TypeScript's API gets the type errors and declarations it gets without Supercov. It got no errors at all.
+- JavaScript, on Node 24 and newer: a promise that a test freezes no longer ends the process.
+- JavaScript and Python: a test whose title contains half of a surrogate pair no longer makes the whole run unreadable. Nor does a PHP data set whose name is not valid text.
