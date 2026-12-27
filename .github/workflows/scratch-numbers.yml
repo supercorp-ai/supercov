@@ -1,0 +1,60 @@
+name: scratch numbered snapshots
+on:
+  push:
+    branches: [scratch/numbers]
+concurrency: { group: scratch-numbers, cancel-in-progress: true }
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: |
+          mkdir -p out
+          cargo build -q --profile measure -p supercov && cp target/measure/supercov out/new
+          git checkout -q 6adf958f4
+          cargo build -q --profile measure -p supercov && cp target/measure/supercov out/old
+      - uses: actions/upload-artifact@v4
+        with: { name: out, path: out }
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: i18n, ruby: "3.3", repo: ruby-i18n/i18n, ref: v1.14.6, setup: "bundle config set --local path vendor/bundle && bundle install --quiet", test: "bundle exec rake test TESTOPTS=--seed=1" }
+          - { name: jinja, repo: pallets/jinja, ref: "3.1.4", setup: "python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3 trio", test: ".venv/bin/python -m pytest -q -p no:cacheprovider" }
+          - { name: cobra, repo: spf13/cobra, ref: v1.8.1, setup: "go mod download", test: "go test -count=1 ./..." }
+          - { name: urfave, repo: urfave/cli, ref: v2.27.5, setup: "go mod download", test: "go test -count=1 ./..." }
+          - { name: commons-csv, repo: apache/commons-csv, ref: rel/commons-csv-1.12.0, setup: "mvn -q -B -Drat.skip -Djapicmp.skip -Dmaven.javadoc.skip install", test: "mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Djacoco.skip test" }
+          - { name: semver, repo: dtolnay/semver, ref: "1.0.23", setup: "cargo fetch", test: "cargo test" }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { name: out, path: "${{ runner.temp }}/out" }
+      - if: matrix.ruby
+        uses: ruby/setup-ruby@v1
+        with: { ruby-version: "${{ matrix.ruby }}" }
+      - name: compare
+        env: { MEASURED: "${{ matrix.test }}", LC_ALL: C.UTF-8 }
+        run: |
+          chmod +x $RUNNER_TEMP/out/old $RUNNER_TEMP/out/new; mkdir -p $RUNNER_TEMP/ans; W=$PWD; R=$RUNNER_TEMP
+          git clone -q --depth 1 --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }} $R/p; cd $R/p
+          ${{ matrix.setup }}
+          n=0
+          for b in old new old new; do n=$((n+1))
+            $R/out/$b -- $MEASURED > $R/log 2>&1 || tail -40 $R/log
+            grep -E "coverage|timings" $R/log | head -3
+            id=$(ls -t .supercov/runs | grep run_ | head -1)
+            node $W/scripts/speed/answers.mjs $R/out/$b $PWD $id $R/ans/ans-$n.json | tail -1
+          done
+          python3 -I $W/st/cmp.py $R/ans | cut -c1-700; bad=${PIPESTATUS[0]}
+          # One checkout and store for both: what a run keeps is read by either.
+          rm -rf .supercov
+          python3 -I $W/st/lin.py 15 $R/out/old $R/p $R/out/new $R/p "$MEASURED"
+          exit $bad
