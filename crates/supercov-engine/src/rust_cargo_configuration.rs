@@ -10,11 +10,12 @@
 use crate::fault_fs as fs;
 use crate::fault_process::Launch;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
     str::FromStr,
+    sync::{Mutex, PoisonError},
 };
 
 use cargo_config2::cargo_home_with_cwd;
@@ -621,16 +622,41 @@ fn compiler_command_plan(
     })
 }
 
+/// What `ask` returns for `command`, one that asks the compiler something:
+/// its answer is the same for as long as this process runs. A run asked for
+/// its compiler's host and `cfg` before it instrumented, before it built and
+/// after, 15 ms or more each time.
+fn asked_once(
+    mut command: Command,
+    ask: impl FnOnce(&mut Command) -> std::io::Result<Output>,
+) -> std::io::Result<Output> {
+    static ANSWERS: Mutex<BTreeMap<Vec<OsString>, Output>> = Mutex::new(BTreeMap::new());
+    let question = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    let answers = || ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(answer) = answers().get(&question) {
+        return Ok(answer.clone());
+    }
+    let answer = ask(&mut command)?;
+    if answer.status.success() {
+        answers().insert(question, answer.clone());
+    }
+    Ok(answer)
+}
+
 fn compiler_host(
     root: &Path,
     compiler: &RustCargoCompilerCommandPlan,
 ) -> Result<String, RustCargoConfigurationError> {
-    let output = compiler
-        .command(root)
-        .arg("-vV")
+    let mut command = compiler.command(root);
+    command.arg("-vV");
+    let output = asked_once(command, |command| {
         // fault-site: rust-cargo-configuration.compiler-host
-        .launch_output()
-        .map_err(|error| io_error(&compiler.rustc.resolve(root), error))?;
+        command.launch_output()
+    })
+    .map_err(|error| io_error(&compiler.rustc.resolve(root), error))?;
     if !output.status.success() {
         return Err(RustCargoConfigurationError::Invalid(format!(
             "Cargo's configured compiler command failed while resolving its host with status {}: {}",
@@ -688,13 +714,15 @@ fn target_cfg(
             )
         }
     };
-    let output = compiler
-        .command(execution_root)
+    let mut command = compiler.command(execution_root);
+    command
         .args(["--print", "cfg", "--target"])
-        .arg(&target_argument)
+        .arg(&target_argument);
+    let output = asked_once(command, |command| {
         // fault-site: rust-cargo-configuration.target-cfg
-        .launch_output()
-        .map_err(|error| io_error(&compiler.rustc.resolve(execution_root), error))?;
+        command.launch_output()
+    })
+    .map_err(|error| io_error(&compiler.rustc.resolve(execution_root), error))?;
     if !output.status.success() {
         return Err(RustCargoConfigurationError::Invalid(format!(
             "Cargo's configured compiler command failed while resolving cfg values for target {} with status {}: {}",

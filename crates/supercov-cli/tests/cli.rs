@@ -23472,7 +23472,8 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // nextest's version, rustc after initial source discovery,
                 // the test list, Cargo's metadata, the run.
                 "spawn#rust-owned-nextest.run-nextest.launch-output-1 => rust-owned-nextest.run-nextest.launch-output-1",
-                "spawn#rust-cargo-configuration.compiler-host@2 => rust-cargo-configuration.compiler-host",
+                // An answer is kept, a failure is not: both askings fail.
+                "spawn#rust-cargo-configuration.compiler-host=2 => rust-cargo-configuration.compiler-host",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-2 => rust-owned-nextest.run-nextest.launch-output-2",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-3 => rust-owned-nextest.run-nextest.launch-output-3",
                 "spawn#child-signal-guard.status => child-signal-guard.status",
