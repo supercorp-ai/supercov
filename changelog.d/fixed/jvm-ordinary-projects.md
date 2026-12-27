@@ -15,6 +15,7 @@
   - Maven modules whose parent has a parent of its own, and JUnit dependencies
     declared on one line in a Gradle script.
   - Kotlin calls with one type argument (`listOf<String>("a")`), which were read as two comparisons, and `else if … ->` in a `when`.
+  - Kotlin `when` branches that start with `!i…` (`!initialized ->`), and `!a!!.b()`, whose mutants did not compile.
   - Gradle builds whose version catalog names JUnit's BOM and whose modules do not all use it.
   - `supercov mutants`: tests that are part of a named Java module.
   - Maven builds that turn on Kotlin's incremental compiler.

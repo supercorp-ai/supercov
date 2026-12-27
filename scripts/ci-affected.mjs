@@ -462,6 +462,11 @@ const WORKFLOWS = {
       gates: ['side_by_side_jvm'],
       testFiles: ['crates/supercov-engine/tests/jvm_frontend.rs', 'crates/supercov-engine/tests/jvm_run.rs'],
     },
+    csharp: {
+      os: EVERY_OS,
+      gates: ['csharp_coverage', 'failure_output_csharp', 'side_by_side_csharp'],
+      testFiles: ['crates/supercov-cli/tests/csharp.rs'],
+    },
   },
   next: { application: { gates: ['next_playwright'], paths: ['tests/fixtures/next-playwright/**', 'scripts/jev-stand-in.mjs'] } },
   react: { focused: { gates: ['react_hydration', 'rust_vitest_projects'], paths: ['examples/react-verification/**'] } },
