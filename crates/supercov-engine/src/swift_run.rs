@@ -119,7 +119,7 @@ pub(crate) fn copied(
         linked: &[],
         kept: &kept.into_iter().collect::<Vec<_>>(),
     };
-    let (workspace, replaced) = replace_workspace_as_asked(root, lock, &files.outputs, asked)
+    let (workspace, replaced) = replace_workspace_as_asked(root, lock, &[], &files.outputs, asked)
         .map_err(|error| error.to_string())?;
     let purpose = format!("{purpose:?}");
     // fault-site: swift-run.purpose

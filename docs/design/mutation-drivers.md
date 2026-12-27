@@ -64,7 +64,7 @@ instrumented file's mutants:
   then names every language listed. `mutantSet` is the one set, or the sets
   joined with `, `. A list of JavaScript alone writes neither map, as every
   list did before. Language names: `javascript`, `python`, `rust`, `ruby`,
-  `go`, `jvm`, `php`, `swift`.
+  `go`, `jvm`, `php`, `csharp`, `dart`, `swift`.
 - `id` is left out where it is
   `<file>:<startLine>:<startCol>-<endLine>:<endCol>:<mutator>:<replacement>`,
   which a reader works out again. Lines are 1-based, columns as the

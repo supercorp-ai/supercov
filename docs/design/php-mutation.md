@@ -47,6 +47,8 @@ one of these:
   some of Infection's mutants there.
 - An anonymous class that extends nothing is still looked up in the interfaces
   it implements, so a method that has to be public stays so.
+- A method of a class whose parent, or a parent of that, is declared under a
+  condition (`if (interface_exists(…))`) keeps its visibility.
 
 ## Switches
 
@@ -56,6 +58,11 @@ number:
 - an expression: `($__sm===7?(mutant):(original))`, nested where one holds
   another.
 - a statement: `{if($__sm===8){mutant}else{original}}`.
+
+A line with three or more switches asks one question first, `$__sm>=7&&$__sm<=19`,
+and is as it was for every other mutant. Without that the innermost loop of
+sebastian/diff looked at 40 switches a turn and took 2.9 times as long, and a
+mutant that survives there runs that loop to the end; with it 1.6 times.
 
 `$__sm` is the function's own copy of `\PHPUnit_Supercov::$m`, read once where
 the function begins. Each loop also counts its turns, whatever is on:
@@ -144,6 +151,10 @@ rule here comes from one of them:
 
 ## Validation
 
+- The lists were compared one by one on fourteen projects (Symfony, Laravel's
+  framework, PHPUnit, Composer, Doctrine's ORM and DBAL, Carbon, Monolog, Twig,
+  Mockery, Guzzle, Pest, Nette's utils and PHP-Parser): over 500,000 mutants
+  are the same, and six have none of the reasons above.
 - On five projects each mutant of Infection's was also put into a plain copy of
   the project by hand, and the project's own command run with
   `--fail-on-risky --fail-on-warning`. Of 12,980 places (one mutator on one

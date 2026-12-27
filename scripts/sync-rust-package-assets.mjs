@@ -157,6 +157,7 @@ const mappings = [
     "compiler/Generators.cs",
     "compiler/Hooks.cs",
     "compiler/Library.cs",
+    "compiler/Mutants.cs",
     "compiler/Program.cs",
     "compiler/Renderer.cs",
     "compiler/Sample.cs",
@@ -200,6 +201,7 @@ const mappings = [
     "runner.dart",
     "supercov.dart",
   ]),
+  ...runtimeFiles("cpp", ["scv_hook.h", "scv_rt.h"]),
   ...runtimeFiles("php", [
     "supercov_runtime.php",
     "supercov_phpunit.php",

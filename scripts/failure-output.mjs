@@ -1,7 +1,7 @@
 // What a failing test prints is what it prints without Supercov: the same
 // file, line and column under every failure, and no frame of Supercov's.
 //
-//   node scripts/failure-output.mjs python ruby go rust php csharp dart swift node ava tap
+//   node scripts/failure-output.mjs python ruby go rust php csharp dart cpp swift node ava tap
 //
 // Each language gets the same small project: a function that refuses a short
 // key, a test that meets the refusal, and a test whose comparison fails. Its
@@ -348,6 +348,19 @@ languages.csharp = () => {
     const run = spawnSync(binary, ['runs', 'latest', '--json'], { cwd: root, encoding: 'utf8' });
     assert.equal(JSON.parse(run.stdout).data.testOutcomes.failed, 3, `${tested}: each test is told apart\n${run.stdout}`);
   }
+};
+
+// `assert` prints its argument as it is written, with the file and the line:
+// one in the measured file, one in the test, and an exception nobody catches.
+languages.cpp = () => {
+  const root = project({
+    'Makefile': 'CXX ?= c++\nall_tests: tests/crypto_test.cpp src/crypto.cpp\n\t@$(CXX) -std=c++11 -o $@ $^\n\ntest: refuses compares throws\nrefuses compares throws: all_tests\n\t@./all_tests $@\n.PHONY: test refuses compares throws\n',
+    'src/crypto.cpp': '#include <cassert>\n#include <cstring>\n#include <stdexcept>\n\nint seal(const char *key, int body)\n{\n    assert(std::strlen(key) >= 4 && "key too short" && body != 7);\n    if (body < 0 || body > 9)\n        throw std::out_of_range(__FILE__);\n    return body + 1;\n}\n',
+    'tests/crypto_test.cpp': '#include <cassert>\n#include <string>\n\nint seal(const char *key, int body);\n\nint main(int, char **words)\n{\n    const std::string which = words[1];\n    if (which == "refuses")\n        return seal("ab", 1);\n    if (which == "throws")\n        return seal("abcd", 10);\n    assert(seal("abcd", 1) == 3);\n}\n',
+  });
+  compare('assert', root, 'make', ['-k', 'test'], {
+    expects: [/\bcrypto\.cpp.*\b7\b/u, /\bcrypto_test\.cpp.*\b13\b/u, /src\/crypto\.cpp$/u],
+  });
 };
 
 // XCTest's failures and Swift Testing's, and an error that a test throws. A
