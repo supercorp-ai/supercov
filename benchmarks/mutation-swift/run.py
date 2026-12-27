@@ -59,7 +59,7 @@ def said(label):
 
 
 def median(prefix):
-    times = [row["seconds"] for row in ROWS if re.fullmatch(re.escape(prefix) + r"-\d+(-\d+)?", row["label"])]
+    times = [row["seconds"] for row in ROWS if row["code"] == 0 and re.fullmatch(re.escape(prefix) + r"-\d+(-\d+)?", row["label"])]
     return round(statistics.median(times), 1) if times else None
 
 
@@ -225,7 +225,7 @@ def prepare(copy, refused):
                 elsewhere.add(os.path.relpath(file, copy + "_mutated"))
                 continue
             name, at, operator = mutants[number]
-            off = wanted.setdefault(name, {}).setdefault(original(added[name], at - 1), set())
+            off = wanted.setdefault(name, {}).setdefault(original(added[name], at), set())
             new += operator not in off
             off.add(operator)
         # What Muter's own import breaks is no mutant's fault.
@@ -326,10 +326,11 @@ def mutants():
         report = report or next((it for it in done if isinstance(it, dict)), None)
     SUMMARY["mutants seconds"] = {"muter": median("muter-mutants"), "supercov": median("supercov-mutants")}
     SUMMARY["supercov verdicts"] = dict(collections.Counter((row.get("strong") or {}).get("status") for row in rows))
-    if report:
-        SUMMARY["joined"], differ = join(report, rows, added)
-        print(json.dumps(SUMMARY["joined"]), flush=True)
-        SUMMARY["differ"] = by_hand(differ)
+    if not report:
+        raise SystemExit("muter gave no report")
+    SUMMARY["joined"], differ = join(report, rows, added)
+    print(json.dumps(SUMMARY["joined"]), flush=True)
+    SUMMARY["differ"] = by_hand(differ)
 
 
 os.makedirs(OUT, exist_ok=True)
