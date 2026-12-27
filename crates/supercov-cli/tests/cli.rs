@@ -6395,7 +6395,7 @@ fn printed_commands_name_the_way_supercov_was_started() {
     let run = project.measure(&[]);
     let root = project.root.to_string_lossy().into_owned();
     // The PyPI, Ruby and Rust packages run the binary itself; npm sets the
-    // package root; the Go launcher says so.
+    // package root; the Go and Composer launchers say so.
     for (env, command) in [
         (vec![], "supercov"),
         (
@@ -6405,6 +6405,10 @@ fn printed_commands_name_the_way_supercov_was_started() {
         (
             vec![("SUPERCOV_LAUNCHER", "go")],
             "go run github.com/supercorp-ai/supercov/cmd/supercov@latest",
+        ),
+        (
+            vec![("SUPERCOV_LAUNCHER", "composer")],
+            "vendor/bin/supercov",
         ),
     ] {
         let summary = project.supercov_with(&["runs", "latest"], &env).succeeds();
