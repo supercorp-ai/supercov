@@ -503,12 +503,17 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).cpp.os }}
-        # What each system comes with, and the oldest GCC measured.
-        compiler: [clang, gcc, gcc-9]
+        # What each system comes with, and the oldest GCC measured. On Windows
+        # `clang` is clang-cl, `gcc` is MinGW's, and `cl` is Visual Studio's.
+        compiler: [clang, gcc, gcc-9, cl]
         exclude:
           - { os: macos-latest, compiler: gcc }
           - { os: macos-latest, compiler: gcc-9 }
+          - { os: macos-latest, compiler: cl }
+          - { os: ubuntu-latest, compiler: cl }
           - { os: ubuntu-24.04-arm, compiler: gcc-9 }
+          - { os: ubuntu-24.04-arm, compiler: cl }
+          - { os: windows-latest, compiler: gcc-9 }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -525,7 +530,35 @@ jobs:
       - run: cargo build -p supercov
       - if: matrix.compiler == 'gcc-9'
         run: sudo apt-get update -q && sudo apt-get install -yq g++-9
-      - run: npm run test:cpp
+      # Windows has one more settings script to run before `cl`.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $of = @{ clang = 'clang-cl', 'clang-cl'; gcc = 'gcc', 'g++'; cl = 'cl', 'cl' }['${{ matrix.compiler }}']
+          if ('${{ matrix.compiler }}' -ne 'gcc') {
+            $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+            cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|VSCMD_[^=]*)=' } >> $env:GITHUB_ENV
+          }
+          "CC=$($of[0])", "CXX=$($of[1])", 'CMAKE_GENERATOR=Ninja', 'CMAKE_BUILD_TYPE=Release' >> $env:GITHUB_ENV
+          # The runner's clang-cl is older than its standard library asks for.
+          if ('${{ matrix.compiler }}' -eq 'clang') { 'CXXFLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' >> $env:GITHUB_ENV }
+      - if: runner.os == 'Windows' && matrix.compiler != 'gcc'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          node scripts/cpp-coverage-integration.mjs
+          node scripts/cpp-syntax-zoo.mjs
+          # What CMake makes for Visual Studio itself.
+          if [ "$CC" = cl ]; then env -u CMAKE_GENERATOR -u CC -u CXX node scripts/cpp-coverage-integration.mjs program; fi
+        env:
+          SUPERCOV_REQUIRE_CPP: "1"
+      - if: runner.os == 'Windows' && matrix.compiler == 'gcc'
+        run: npm run test:cpp
+        timeout-minutes: 15
+        env:
+          SUPERCOV_REQUIRE_CPP: "1"
+      - if: runner.os != 'Windows'
+        run: npm run test:cpp
         timeout-minutes: 15
         env:
           SUPERCOV_REQUIRE_CPP: "1"
