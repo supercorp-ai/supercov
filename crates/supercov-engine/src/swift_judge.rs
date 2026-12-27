@@ -551,6 +551,7 @@ fn bundles_of(built: &Built) -> Vec<Bundle> {
     let said = built.toolchain.run("swift", &words, Some(&built.from));
     let said = said.map(|said| String::from_utf8_lossy(&said.stdout).trim().to_owned());
     // Without any, only the user's own command can run the tests.
+    // fault-site: swift-judge.bundles
     let entries = said.ok().and_then(|place| fs::read_dir(place).ok());
     let mut bundles = entries
         .into_iter()
@@ -739,8 +740,11 @@ impl Trial<'_> {
     }
 
     fn asked(&self, mutant: &Judged, by_suite: bool) -> Said {
-        let mut unclear = false;
-        for start in self.starts_of(&mutant.tests, by_suite) {
+        let starts = self.starts_of(&mutant.tests, by_suite);
+        // One whose bundle is nowhere to be found cannot be started by itself.
+        let started = starts.iter().map(|start| start.tests.len()).sum::<usize>();
+        let mut unclear = started < mutant.tests.len();
+        for start in starts {
             match self.twice_late(&start, mutant.number) {
                 Ended::Passed => {}
                 Ended::Short => unclear = true,

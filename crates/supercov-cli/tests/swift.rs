@@ -1189,21 +1189,30 @@ final class ShopTests: XCTestCase {
     std::fs::write(format!("{tries}first"), "x").unwrap();
     let pass = ["runs", "latest", "mutants", "test"];
     let said = all(&project.supercov_with(&pass, &environment));
-    assert_eq!(
-        fared(&project),
-        [
-            "2 RelationalOperatorReplacement: killed",
-            "6 RelationalOperatorReplacement: killed",
-            "10 ConditionalBoundaryReplacement: survived",
-            "10 RelationalOperatorReplacement: killed",
-        ],
-        "{said}"
-    );
+    let judged = [
+        "2 RelationalOperatorReplacement: killed",
+        "6 RelationalOperatorReplacement: killed",
+        "10 ConditionalBoundaryReplacement: survived",
+        "10 RelationalOperatorReplacement: killed",
+    ];
+    assert_eq!(fared(&project), judged, "{said}");
     // After the run and the pass's own: the first fails, passes without its
     // mutant and fails again; the second is late twice, and late without its
     // mutant; the third fails twice; and the second passes with nothing beside.
-    let tries = std::fs::read_to_string(format!("{tries}warm")).unwrap();
-    assert_eq!(tries.len(), 11);
+    let warm = format!("{tries}warm");
+    assert_eq!(std::fs::read_to_string(&warm).unwrap().len(), 11);
+
+    // Tests that cannot be started by themselves are by the whole command.
+    std::fs::write(format!("{tries}first"), "xx").unwrap();
+    let ran = project.supercov_with(&["--", "swift", "test"], &environment);
+    ran.succeeds();
+    let lost = ("SUPERCOV_TEST_FAULT", "fs.read_dir#swift-judge.bundles");
+    let said = all(&project.supercov_with(&pass, &[&environment[..], &[lost]].concat()));
+    assert_eq!(fared(&project), judged, "{said}");
+    // The command does not say which test noticed.
+    let listed = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
+    let mutants = listed.json()["data"]["mutants"].to_string();
+    assert!(!mutants.contains("ShopTests/test"), "{mutants}");
 }
 
 /// Supercov's own program stands in for `swift`, first on the path: a run that
