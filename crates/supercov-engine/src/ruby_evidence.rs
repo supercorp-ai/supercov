@@ -1558,6 +1558,7 @@ impl RubyFrontendRun {
 
 /// Join the runtime's evidence directory with the ahead-of-run manifest into
 /// a protocol-conformant frontend run.
+#[allow(clippy::too_many_arguments)]
 pub fn build_ruby_frontend_run(
     manifest: &CoverageManifest,
     plan: &RubyProbePlan,
