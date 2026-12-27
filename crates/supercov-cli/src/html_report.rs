@@ -289,7 +289,7 @@ pub(crate) fn run_mutants(
     filter: Option<&supercov_engine::coverage_report::TestFilter>,
     diff: Option<supercov_engine::change_diff::ChangeDiff>,
 ) -> Result<Option<supercov_engine::mutation_report::Section>, String> {
-    let container = crate::open_query_index_for(run, filter)
+    let container = crate::open_query_index_for(run, filter, CoverageViewId::All)
         .map_err(|error| format!("could not open run {}: {error}", run.id))?;
     let index = CoverageIndex::new(&container)
         .map_err(|error| format!("could not read run {}: {error}", run.id))?;
@@ -471,7 +471,7 @@ fn build_run(
     );
     let stale = comparison.stale;
     let stale_reasons = comparison.reasons;
-    let container = match crate::open_query_index_for(run, filter) {
+    let container = match crate::open_query_index_for(run, filter, CoverageViewId::All) {
         Ok(container) => container,
         Err(supercov_engine::run_store::RunIndexError::Report(
             supercov_engine::coverage_report::ReportError::NoTestMatches(_),

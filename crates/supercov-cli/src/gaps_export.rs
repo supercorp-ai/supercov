@@ -193,11 +193,11 @@ fn file_details(
     let inventory = super::public_run_inventory(root).map_err(|error| error.to_string())?;
     let stored = supercov_engine::run_store::select_run(&inventory, Some(&request.run_id))
         .expect("the gaps query read this run");
-    let container = super::open_query_index_for(stored, request.test_filter().as_ref())
+    let view = request.view().expect("the gaps query read this view");
+    let container = super::open_query_index_for(stored, request.test_filter().as_ref(), view)
         .map_err(|error| error.to_string())?;
     let index = supercov_engine::coverage_index::CoverageIndex::new(&container)
         .map_err(|error| error.to_string())?;
-    let view = request.view().expect("the gaps query read this view");
     let read = supercov_engine::coverage_query::FileDetailSource::read(&index, view)
         .map_err(|error| format!("{error:?}"))?;
     // Each file the gaps named is one of the run's.
