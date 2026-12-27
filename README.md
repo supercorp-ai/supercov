@@ -185,8 +185,9 @@ node-tap, `bun:test` and Vitest Browser Mode; cargo-mutants for Rust, under
 JUnit 4, Kotest, Spock and TestNG with Maven, Gradle and Ant; mutmut for
 Python, under pytest and `python -m unittest`; Gremlins for Go, under `go
 test`; mutant for Ruby, under RSpec, Minitest, test-unit and Cucumber;
-Infection for PHP, under PHPUnit, Pest and ParaTest; and Stryker.NET for C#,
-under xUnit, NUnit and MSTest. The run already knows which tests reach
+Infection for PHP, under PHPUnit, Pest and ParaTest; Stryker.NET for C#, under
+xUnit, NUnit and MSTest; and Muter for Swift, under XCTest and Swift Testing.
+The run already knows which tests reach
 each mutant and which never change its value, so a mutant no test reaches or
 infects is decided without running anything, and the rest run only against
 the tests that can kill them. A plain run costs nothing more. See
