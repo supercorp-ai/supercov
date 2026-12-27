@@ -2701,10 +2701,21 @@ fn integration_choice() {
             ),
         )
         .unwrap();
-        fs::create_dir_all(root.join("src/arm")).unwrap();
+        fs::create_dir_all(root.join("src/arm/within")).unwrap();
         fs::create_dir_all(root.join("src/inline")).unwrap();
-        fs::write(root.join("src/arm.rs"), "mod below;\npub fn a() {}\n").unwrap();
-        for file in ["arm/below", "inline/deep", "both", "extra", "arm_tests"] {
+        fs::write(
+            root.join("src/arm.rs"),
+            "mod below;\nmod within {\n    mod leaf;\n}\npub fn a() {}\n",
+        )
+        .unwrap();
+        for file in [
+            "arm/below",
+            "arm/within/leaf",
+            "inline/deep",
+            "both",
+            "extra",
+            "arm_tests",
+        ] {
             fs::write(root.join(format!("src/{file}.rs")), "pub fn f() {}\n").unwrap();
         }
         let cfg =
@@ -2712,6 +2723,7 @@ fn integration_choice() {
         let left_out = [
             "src/arm.rs",
             "src/arm/below.rs",
+            "src/arm/within/leaf.rs",
             "src/arm_tests.rs",
             "src/inline/deep.rs",
         ];
@@ -2740,7 +2752,10 @@ fn integration_choice() {
                 .collect::<Vec<_>>();
             assert_eq!(excluded, left_out);
             let kept = fs::read_to_string(root.join("src/arm.rs")).unwrap();
-            assert_eq!(kept, "mod below;\npub fn a() {}\n");
+            assert_eq!(
+                kept,
+                "mod below;\nmod within {\n    mod leaf;\n}\npub fn a() {}\n"
+            );
         }
         fs::remove_dir_all(root).unwrap();
     }

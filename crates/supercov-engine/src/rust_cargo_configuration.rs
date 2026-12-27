@@ -691,14 +691,15 @@ pub(crate) fn recall_answers(root: &Path) {
     if (&kept.version, &kept.bootstrap) != (&now.version, &now.bootstrap) {
         return;
     }
-    let mut answers = answers();
-    for (target, cfg) in kept.cfg {
-        answers.entry(cfg_question(&target)).or_insert(Output {
+    let told = kept.cfg.into_iter().map(|(target, cfg)| {
+        let answer = Output {
             status: Default::default(),
             stdout: cfg.into_bytes(),
             stderr: Vec::new(),
-        });
-    }
+        };
+        (cfg_question(&target), answer)
+    });
+    answers().extend(told);
 }
 
 /// Keep what this run was told for the next one of `root`.
