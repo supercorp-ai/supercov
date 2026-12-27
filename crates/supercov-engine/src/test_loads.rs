@@ -10,6 +10,8 @@
 //! What cannot be read is said: an import whose path is computed, or one that
 //! resolves to nothing Supercov can name, leaves the answer open, and an open
 //! answer is "it may load anything".
+use crate::dart_outline::DartLoads;
+use crate::dart_project::resolve as resolve_dart;
 use crate::fault_fs as fs;
 use std::{
     cell::RefCell,
@@ -57,6 +59,7 @@ const EXTENSIONS: [&str; 9] = [
 pub fn reads_imports(file: &str) -> bool {
     file.ends_with(".py")
         || file.ends_with(".rb")
+        || file.ends_with(".dart")
         || EXTENSIONS[..8]
             .iter()
             .any(|extension| file.ends_with(extension))
@@ -73,6 +76,9 @@ pub struct Imports {
     parsed: RefCell<BTreeMap<String, Option<Vec<Specifier>>>>,
     python: RefCell<BTreeMap<String, Option<Vec<PythonImport>>>>,
     ruby: RefCell<BTreeMap<String, Option<Vec<RubyRequire>>>>,
+    dart: RefCell<BTreeMap<String, Option<DartLoads>>>,
+    /// Where each Dart package of the checkout is, by its name.
+    dart_packages: std::cell::OnceCell<Vec<(String, String)>>,
     rust: RefCell<BTreeMap<String, Option<crate::rust_reads::Outline>>>,
     /// What each file a test names by path names in turn, read once.
     named: RefCell<BTreeMap<String, Vec<String>>>,
@@ -116,6 +122,8 @@ impl Imports {
             parsed: RefCell::new(BTreeMap::new()),
             python: RefCell::new(BTreeMap::new()),
             ruby: RefCell::new(BTreeMap::new()),
+            dart: RefCell::default(),
+            dart_packages: std::cell::OnceCell::new(),
             rust: RefCell::new(BTreeMap::new()),
             named: RefCell::new(BTreeMap::new()),
             paths: RefCell::default(),
@@ -348,6 +356,10 @@ impl Imports {
                 self.ruby_loads(&file, &mut loads, &mut queue);
                 continue;
             }
+            if file.ends_with(".dart") {
+                self.dart_loads(&file, &mut loads, &mut queue);
+                continue;
+            }
             if named {
                 let found = self.named_by_script(&file, &mut loads);
                 queue.extend(found);
@@ -449,6 +461,78 @@ impl Imports {
                 }
             }
         }
+    }
+
+    /// What a Dart file loads: what it imports, exports and is made of, each
+    /// that a condition may choose, and every Dart file a string of it names,
+    /// which may be started as a program. A test loads the
+    /// `flutter_test_config.dart` above it too. Another package's code is not
+    /// the project's; an isolate or a program started without such a
+    /// name leaves the answer open.
+    fn dart_loads(&self, file: &str, loads: &mut Loads, queue: &mut VecDeque<String>) {
+        let exists = |path: Option<String>| path.filter(|path| self.root.join(path).is_file());
+        let above = crate::dart_project::upwards(file)
+            .skip(1)
+            .collect::<Vec<_>>();
+        if file.ends_with("_test.dart") {
+            let config = |directory| resolve_dart(directory, "flutter_test_config.dart");
+            queue.extend(above.iter().filter_map(|at| exists(config(at))));
+        }
+        let mut known = self.dart.borrow_mut();
+        let read = known.entry(file.to_owned()).or_insert_with(|| {
+            let source = fs::read_to_string(self.root.join(file)).ok()?;
+            crate::dart_outline::loads(&source)
+        });
+        let Some(read) = read else {
+            loads
+                .open
+                .get_or_insert_with(|| format!("{file} could not be read"));
+            return;
+        };
+        let directory = above.first().copied().unwrap_or_default();
+        for uri in &read.uris {
+            let found = match uri.split_once(':') {
+                None => vec![resolve_dart(directory, uri)],
+                Some(("package", path)) => {
+                    let (package, path) = path.split_once('/').unwrap_or((path, ""));
+                    let packages = self.dart_packages().iter();
+                    packages
+                        .filter(|(name, _)| name == package)
+                        .map(|(_, at)| resolve_dart(at, &format!("lib/{path}")))
+                        .collect()
+                }
+                Some(_) => Vec::new(),
+            };
+            for path in found {
+                match exists(path) {
+                    Some(next) => queue.push_back(next),
+                    None => {
+                        loads.open.get_or_insert_with(|| {
+                            format!("{file} imports '{uri}', which Supercov cannot find")
+                        });
+                    }
+                }
+            }
+        }
+        for name in &read.named {
+            queue.extend(above.iter().filter_map(|at| exists(resolve_dart(at, name))));
+        }
+        if read.starts {
+            loads
+                .open
+                .get_or_insert_with(|| format!("{file} starts code that no string of it names"));
+        }
+    }
+
+    fn dart_packages(&self) -> &[(String, String)] {
+        self.dart_packages.get_or_init(|| {
+            let files = crate::dart_project::discover_dart_files(&self.root, false);
+            let packages = files.unwrap_or_default().packages;
+            packages
+                .into_iter()
+                .map(|(at, pubspec)| (pubspec.name, at))
+                .collect()
+        })
     }
 
     /// What a Ruby file loads: what it requires by a literal path, relative
@@ -1603,6 +1687,70 @@ fn reads() { let _ = "data.json"; }
             "{e2e:?}"
         );
         assert!(imports.loads(["tests/odd/test_c.py"]).open.is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_dart_test_loads_what_it_imports_across_the_packages_there_are() {
+        let root = project(&[
+            ("pubspec.yaml", "name: _\nworkspace:\n  - app\n  - core\n"),
+            ("app/pubspec.yaml", "name: app\n"),
+            ("core/pubspec.yaml", "name: core\n"),
+            (
+                "app/lib/app.dart",
+                "export 'src/a.dart' if (dart.library.io) 'src/b.dart';\n",
+            ),
+            ("app/lib/src/a.dart", "import 'package:core/core.dart';\n"),
+            ("app/lib/src/b.dart", "part 'c.dart';\n"),
+            ("app/lib/src/c.dart", "part of 'b.dart';\nfinal c = 1;\n"),
+            ("app/lib/src/unused.dart", "final u = 1;\n"),
+            (
+                "core/lib/core.dart",
+                "import 'dart:io';\nimport 'package:path/path.dart';\n",
+            ),
+            (
+                "app/test/flutter_test_config.dart",
+                "import 'helpers.dart';\n",
+            ),
+            ("app/test/helpers.dart", "final h = 1;\n"),
+            (
+                "app/test/unit/a_test.dart",
+                "import '../../lib/app.dart';\nmain() { run('bin/tool.dart'); }\n",
+            ),
+            ("app/bin/tool.dart", "main() {}\n"),
+            (
+                "app/test/isolate_test.dart",
+                "main() => Isolate.spawnUri(f(), [], 1);\n",
+            ),
+            ("app/test/broken_test.dart", "main( {\n"),
+            ("app/test/gone_test.dart", "import 'gone.g.dart';\n"),
+        ]);
+        let imports = Imports::new(&root);
+        let loads = imports.loads(["app/test/unit/a_test.dart"]);
+        assert_eq!(loads.open, None);
+        assert_eq!(
+            loads.files.into_iter().collect::<Vec<_>>(),
+            [
+                "app/bin/tool.dart",
+                "app/lib/app.dart",
+                "app/lib/src/a.dart",
+                "app/lib/src/b.dart",
+                "app/lib/src/c.dart",
+                "app/test/flutter_test_config.dart",
+                "app/test/helpers.dart",
+                "app/test/unit/a_test.dart",
+                "core/lib/core.dart",
+            ]
+        );
+        for (file, why) in [
+            ("isolate", "starts code that no string of it names"),
+            ("broken", "could not be read"),
+            ("gone", "imports 'gone.g.dart', which Supercov cannot find"),
+        ] {
+            let file = format!("app/test/{file}_test.dart");
+            let open = imports.loads([file.as_str()]).open;
+            assert_eq!(open, Some(format!("{file} {why}")));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
