@@ -590,11 +590,13 @@ impl Trial<'_> {
     fn judge_all(&self, judged: &[Judged], workers: usize) -> usize {
         #[cfg(target_os = "macos")]
         let judged = self.many_at_once(judged, workers);
+        #[cfg(target_os = "macos")]
+        let judged = judged.as_slice();
         // Those whose failure did not come again are looked at with nothing
         // else running.
         let alone = Mutex::new(Vec::new());
         let killed = Mutex::new(Vec::new());
-        crate::threads::parallel_map_up_to(&judged, workers, |mutant| {
+        crate::threads::parallel_map_up_to(judged, workers, |mutant| {
             if self.results.stopped() {
                 return;
             }
