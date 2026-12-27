@@ -51,11 +51,15 @@ if [[ " $MODES " == *" tests "* ]]; then
   rm -rf .supercov/workspaces # http4k includes every directory with a build file
   touch "$RUNNER_TEMP/plain"; started=$SECONDS
   # Apache RAT counts what the run before left in .supercov.
-  MAVEN_OPTS="-Drat.skip=true -Djacoco.skip=true" JAVA_TOOL_OPTIONS="-javaagent:$BIN/jacocoagent.jar=destfile=$RUNNER_TEMP/jacoco.exec,append=true,classdumpdir=$RUNNER_TEMP/classes,includes=$includes" \
+  if [ "$name" = caffeine ]; then
     timeout 1800 "${test[@]}" > "$out/plain-test.log" 2>&1
+  else MAVEN_OPTS="-Drat.skip=true -Djacoco.skip=true" JAVA_TOOL_OPTIONS="-javaagent:$BIN/jacocoagent.jar=destfile=$RUNNER_TEMP/jacoco.exec,append=true,classdumpdir=$RUNNER_TEMP/classes,includes=$includes" \
+    timeout 1800 "${test[@]}" > "$out/plain-test.log" 2>&1
+  fi
   say "plain-test exit $?, $(python3 "$root/wide/tests.py" . "$RUNNER_TEMP/plain") in $((SECONDS - started)) s"
   sleep 1; touch "$RUNNER_TEMP/measured"
   measure test "${test[@]}"
+  find . -name 'TEST-*.xml' -printf '%h\n' | sort | uniq -c | head -20; ls -la "$RUNNER_TEMP/plain" "$RUNNER_TEMP/measured"; find . -name 'TEST-*.xml' -printf '%t %p\n' | tail -4
   say "test reports $(python3 "$root/wide/tests.py" .supercov "$RUNNER_TEMP/measured" inside)"
   "$BIN/supercov" runs latest --json > "$out/latest.json" 2>> "$log"
   node -e 'const {data:d}=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const c=d.coverage;console.log("RESULT",process.argv[2],"recorded",d.tests,"tests",JSON.stringify(d.testOutcomes),"attribution",JSON.stringify(d.testAttribution),"lines",c.lines.covered+"/"+c.lines.total,"branches",c.branches.covered+"/"+c.branches.total,"conditions",c.coveredConditions+"/"+c.conditions,"files",d.sourceScope.included)' "$out/latest.json" "$name" || tail -20 "$log"
