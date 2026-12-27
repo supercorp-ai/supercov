@@ -695,6 +695,9 @@ fn mutants_run_the_way_their_tests_can() {
     is("here", "killed");
     is("wrote", "killed");
     is("once", "error (`");
+    let once = said.iter().find(|said| said.contains("once.c")).unwrap();
+    let why = "also fails without a mutant (exit status: 3)";
+    assert!(once.contains(why), "{once}");
     is("run", "killed");
 }
 

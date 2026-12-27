@@ -13,11 +13,21 @@ use std::time::{Duration, Instant};
 
 use crate::fault_process::Launch;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ended {
     Passed,
-    Failed,
+    /// As the system says it: `exit status: 1`.
+    Failed(String),
     TimedOut,
+}
+
+/// Whether what the child said at its end is that it passed.
+fn failed_or_passed(status: std::io::Result<std::process::ExitStatus>) -> Ended {
+    match status {
+        Ok(status) if status.success() => Ended::Passed,
+        Ok(status) => Ended::Failed(status.to_string()),
+        Err(error) => Ended::Failed(error.to_string()),
+    }
 }
 
 /// The memory a program may have at first.
@@ -104,8 +114,9 @@ impl Watch {
         }
         command.process_group(0);
         // fault-site: cpp-limits.run
-        let Ok(mut child) = command.launch() else {
-            return Ended::Failed;
+        let mut child = match command.launch() {
+            Ok(child) => child,
+            Err(error) => return Ended::Failed(error.to_string()),
         };
         let leader = child.id().cast_signed();
         let registered = crate::child_signal_guard::register_group(&child);
@@ -129,11 +140,10 @@ impl Watch {
         Tree(leader).stop();
         drop(registered);
         match child.wait() {
-            Ok(status) if status.success() => Ended::Passed,
             Ok(status) if matches!(status.signal(), Some(libc::SIGPROF | libc::SIGKILL)) => {
                 Ended::TimedOut
             }
-            _ => Ended::Failed,
+            status => failed_or_passed(status),
         }
     }
 }
@@ -160,20 +170,18 @@ impl Watch {
     /// on its memory if it is `limited`.
     pub(crate) fn run(&self, mut command: Command, processor: Duration, limited: bool) -> Ended {
         let memory = limited.then_some(MEMORY);
-        let Ok(job) = crate::process_supervision::JobHandle::limited(processor, memory) else {
-            return Ended::Failed;
+        let job = match crate::process_supervision::JobHandle::limited(processor, memory) {
+            Ok(job) => std::sync::Arc::new(job),
+            Err(error) => return Ended::Failed(error.to_string()),
         };
-        let job = std::sync::Arc::new(job);
         // fault-site: cpp-limits.run-in-a-job
-        let Ok(mut child) = command.launch() else {
-            return Ended::Failed;
+        let mut child = match command.launch() {
+            Ok(child) => child,
+            Err(error) => return Ended::Failed(error.to_string()),
         };
         if job.assign(&child).is_err() {
             // One that has ended already is in no job.
-            return match child.wait() {
-                Ok(status) if status.success() => Ended::Passed,
-                _ => Ended::Failed,
-            };
+            return failed_or_passed(child.wait());
         }
         let running = || self.0.lock().expect("what runs");
         let watched = (Instant::now() + wall(processor), Tree(job.clone()));
@@ -182,9 +190,8 @@ impl Watch {
         running().remove(&child.id());
         job.terminate();
         match status {
-            Ok(status) if status.success() => Ended::Passed,
             Ok(status) if status.code().is_some_and(|code| OVER.contains(&code)) => Ended::TimedOut,
-            _ => Ended::Failed,
+            status => failed_or_passed(status),
         }
     }
 }

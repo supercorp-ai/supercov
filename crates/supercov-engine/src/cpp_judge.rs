@@ -309,8 +309,8 @@ struct Judge<'a> {
     environment: Vec<(OsString, OsString)>,
     /// One at a time runs what is not one of the programs.
     commands: Mutex<()>,
-    /// Whether these tests pass without a mutant.
-    controls: Mutex<HashMap<(usize, Chosen, usize), bool>>,
+    /// Why these tests do not pass without a mutant, or nothing where they do.
+    controls: Mutex<HashMap<(usize, Chosen, usize), Option<String>>>,
     results: &'a Results,
     runs: AtomicUsize,
 }
@@ -469,28 +469,35 @@ impl Judge<'_> {
         command
     }
 
-    /// Whether these tests pass in this way without a mutant.
-    fn sound(&self, at: usize, chosen: &Chosen, way: usize) -> bool {
+    /// Why these tests do not pass in this way without a mutant, or nothing
+    /// where they do.
+    fn unsound(&self, at: usize, chosen: &Chosen, way: usize) -> Option<String> {
         let key = (at, chosen.clone(), way);
-        let known = |controls: &Mutex<HashMap<_, bool>>| {
-            controls.lock().expect("the controls").get(&key).copied()
+        let known = |controls: &Mutex<HashMap<_, _>>| {
+            controls.lock().expect("the controls").get(&key).cloned()
         };
         if let Some(known) = known(&self.controls) {
             return known;
         }
         let ran = self.execute(at, chosen, way, None);
-        let sound = ran.ended == Ended::Passed && ran.complete(chosen);
+        let why = match &ran.ended {
+            Ended::Passed if ran.complete(chosen) => None,
+            Ended::Passed => Some("not all of its tests ran".to_owned()),
+            Ended::Failed(how) => Some(how.clone()),
+            Ended::TimedOut => Some("it took too long".to_owned()),
+        };
         // What a stop ended says nothing of the tests.
         if !self.results.stopped() {
             let mut controls = self.controls.lock().expect("the controls");
-            controls.insert(key, sound);
+            controls.insert(key, why.clone());
         }
-        sound
+        why
     }
 
     /// How these tests end with the mutant, or nothing where they fail
     /// without it as well; and the way that said so.
-    fn run(&self, at: usize, chosen: &Chosen, on: On) -> Option<(Ran, usize)> {
+    fn run(&self, at: usize, chosen: &Chosen, on: On) -> Result<(Ran, usize), String> {
+        let mut why = None;
         let way = self.programs[at].way.load(Ordering::Relaxed);
         let ways = [PRIVATE, ROOMY, ALONE]
             .into_iter()
@@ -499,18 +506,22 @@ impl Judge<'_> {
         for (chosen, way) in part.chain(ways.map(|way| (None, way))) {
             let ran = self.execute(at, &chosen, way, on);
             if self.results.stopped() {
-                return None;
+                break;
             }
-            let shown = ran.complete(&chosen) && ran.ended == Ended::Passed
-                || ran.ended != Ended::Passed && self.sound(at, &chosen, way);
+            let shown = if ran.ended == Ended::Passed {
+                ran.complete(&chosen)
+            } else {
+                why = self.unsound(at, &chosen, way);
+                why.is_none()
+            };
             if shown {
                 self.programs[at].way.fetch_max(way, Ordering::Relaxed);
-                return Some((ran, way));
+                return Ok((ran, way));
             }
         }
         // The next mutant need not find out again.
         self.programs[at].way.fetch_max(ALONE, Ordering::Relaxed);
-        None
+        Err(why.unwrap_or_else(|| "not all of its tests ran".into()))
     }
 
     /// A mutant's verdict, and the program and the way that reached it.
@@ -537,9 +548,12 @@ impl Judge<'_> {
         for (_, at, chosen) in runs {
             let program = &self.programs[at].program;
             out.tests += chosen.as_ref().map_or(program.cases.len(), Vec::len) as u64;
-            let Some((ran, way)) = self.run(at, &chosen, on) else {
-                unsound = Some(at);
-                continue;
+            let (ran, way) = match self.run(at, &chosen, on) {
+                Ok(ran) => ran,
+                Err(why) => {
+                    unsound = Some((at, why));
+                    continue;
+                }
             };
             if ran.ended != Ended::Passed {
                 let of_that_name = |case: &&Case| case.name == ran.last;
@@ -554,11 +568,11 @@ impl Judge<'_> {
             }
         }
         if by.is_none()
-            && let Some(at) = unsound
+            && let Some((at, why)) = unsound
         {
             let program = self.programs[at].program.arguments.join(" ");
             out.status = "error".into();
-            out.reason = Some(format!("`{program}` also fails without a mutant"));
+            out.reason = Some(format!("`{program}` also fails without a mutant ({why})"));
         } else if none {
             out.status = "error".into();
             out.reason = Some("nothing says how its tests are run".into());
@@ -775,6 +789,6 @@ mod tests {
         assert!(ran(Ended::Passed, 2).complete(&Some(vec![3, 4])));
         assert!(!ran(Ended::Passed, 1).complete(&Some(vec![3, 4])));
         assert!(ran(Ended::Passed, 0).complete(&None));
-        assert!(ran(Ended::Failed, 1).complete(&Some(vec![3, 4])));
+        assert!(ran(Ended::Failed(String::new()), 1).complete(&Some(vec![3, 4])));
     }
 }
