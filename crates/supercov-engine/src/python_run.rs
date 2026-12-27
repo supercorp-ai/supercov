@@ -911,6 +911,14 @@ pub(crate) fn run_supervised(
     let options = SupervisionOptions::from_environment().map_err(|error| error.to_string())?;
     let execution = execute_plan(plan, options, diagnostics, |_, _| Ok(()))
         .map_err(|error| error.to_string())?;
+    uninterrupted(execution, then)
+}
+
+/// A command that ran to its end; `then` is what comes of one that did not.
+pub(crate) fn uninterrupted(
+    execution: crate::orchestration::ExecutionResult,
+    then: &str,
+) -> Result<crate::orchestration::ExecutionResult, String> {
     if let Some(signal) = execution.interrupted_signal {
         return Err(format!(
             "the test command was interrupted by {}; {then}",
