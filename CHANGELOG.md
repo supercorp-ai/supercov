@@ -1,5 +1,56 @@
 # Changelog
 
+## 5.3.0
+
+**Added**
+
+- **C#: coverage and mutation testing.** `supercov -- dotnet test` says which lines, branches and MC/DC conditions each test of xUnit, NUnit and MSTest reached, on the .NET 8 SDK and newer. `supercov mutants -- dotnet test` tries the changes Stryker.NET would make, compiled once with all of them in it. F#, Visual Basic and Razor are not measured.
+- **PHP: coverage, mutation testing and assertion coverage.** `supercov -- vendor/bin/phpunit`, `vendor/bin/pest` or `php artisan test`, with PHPUnit 8 to 13, Pest and ParaTest on PHP 7.4 and newer. It needs neither Xdebug nor PCOV. `supercov mutants` makes Infection's mutants.
+- PHP: `composer require --dev supercorp-ai/supercov` puts Supercov at `vendor/bin/supercov`.
+- **Dart and Flutter: coverage and mutation testing.** `supercov -- dart test` or `supercov -- flutter test`, with Dart 3.0 and Flutter 3.10 and newer, widget tests and isolates included. `supercov mutants` compiles all mutants into one program. Tests in a browser or on a device are not measured.
+- **C and C++: coverage and mutation testing.** `supercov -- ctest --test-dir build`, `meson test`, `make test`, `make check` or your own test program, with GCC, Clang, Visual Studio, clang-cl and MinGW. The tests of GoogleTest, Catch2, doctest, Boost.Test, CppUTest and Unity are told apart. There is no build file to edit.
+- **Swift: coverage and mutation testing.** `supercov -- swift test` with Swift 6.2 and newer on Linux and macOS, and `supercov -- xcodebuild test ...` with Xcode 26.3 and newer, on the Mac and in simulators. `supercov mutants` makes the changes that Muter makes. Physical devices are not measured.
+- Nothing is added to your project in any of these languages. Assertion coverage is there for PHP, and not yet for the others.
+
+**Changed**
+
+- **TypeScript: suites compiled by ts-node or ts-jest take less time.** Each file is checked and compiled once. NestJS's own tests take 15 s; they took 29, and take 26 without Supercov.
+- **Ruby: suites run faster under Supercov, most of all those of many short tests.** An edit no longer makes Ruby compile the files after the edited one again. i18n's suite takes 1.12 s after an edit, where it took 1.28.
+- JavaScript and Python runs are shorter: the command's process starts while Supercov prepares the copy it runs in, instead of afterwards.
+- JavaScript: what each test reached is recorded as a few bytes of text, and projects with many installed packages start faster.
+- JavaScript and TypeScript: a test run that fails ends as soon as one that passes. It took 3 to 6 seconds more in large suites.
+- **The first question about a run is answered sooner**, in about half the time for jsoup, Jinja and Hono.
+- Every language: saving a run is faster, and one whose command writes a large report ends sooner.
+
+**Fixed**
+
+- **Go, Java and Kotlin: branch coverage counts the two outcomes of a compound condition once.** It counted those of `a && b` twice, so your branch percentages change, up or down: a file that read 3/6 reads 2/4, with the same outcomes missing. In suites whose tests run in parallel, such a condition no longer reads as never true and never false.
+- **Kotlin: the lines inside a lambda written over several lines are counted.** Coverage of a Kotlin project may go up or down.
+- **Python and Ruby: a mutant is no longer reported killed because another mutant's test wrote or deleted the same file.** Where your tests write files in the project, each worker runs them in a copy of it.
+- **Files that git tracks in a folder named `build`, `dist`, `target`, `coverage` or the like are in the copy your tests run in.** A test that loads one failed, and a Go project with a package named `build` did not compile.
+- **Java and Kotlin: more projects are measured.** Of 31 public projects tried, 7 stopped before their first test, and 13 with `supercov mutants`.
+  - Conditions, `when` branches, annotated statements and calls that did not compile in the copy now do.
+  - Gradle builds with the configuration cache on, a version catalog, an earlier JUnit, Error Prone, or a `pom.xml` beside them.
+  - Maven modules with a `module-info.java`, a parent of a parent, or Kotlin's incremental compiler.
+  - Kotlin Multiplatform modules, in their JVM target, and tests that use only `kotlin.test`'s annotations.
+  - Large suites no longer run out of memory, and tests that share a display name no longer end the run.
+  - A file that does not compile with Supercov's probes is left out and named, instead of stopping the run.
+- **Java and Kotlin: one mutant the compiler refuses no longer ends `supercov mutants`**, and Java code that matches patterns can be mutated.
+- **Monorepos: each package's Vitest and Playwright run with that package's own configuration** (`npm test --workspaces`, `pnpm -r test`). They ran with the root's. Projects of a `vitest.workspace` file are found again.
+- Monorepos: a shared package that your tests load finds the measured copy of yours, configurations that build paths from `__dirname` work, and tests of one name in two packages are two tests.
+- **Vitest: tests with fixtures (`test.extend`) can be measured.** Every test of a file that uses them failed.
+- **JavaScript: a reporter can be named in the test command.** With `--reporter` or `--reporters`, Supercov lost how the tests ended.
+- Vitest: teardowns and `afterAll` count as covered, the terminal shows what it shows without Supercov, and an environment of your own without `self` works.
+- JavaScript: a test can replace built-ins, set its own clock, freeze a promise on Node 24, or send a function as text to a worker. zod, XState, Vite and the AI SDK had tests that failed only when measured.
+- **TypeScript: a type error in your code stops the command as it does without Supercov**, with ts-node, `tsc`, `vue-tsc` and TypeScript 7. A build with `checkJs` no longer fails on errors your files do not have.
+- Biome, oxlint, dprint, cspell, knip, type-coverage and dependency-cruiser read your source as you wrote it, in a monorepo's packages too, and leave no copy behind that Vitest or Jest would run.
+- A source file that your command generates before it checks it (`node gen.mjs && biome check`) is read as it is by then.
+- Rust: a run no longer fails where rustup still has part of the toolchain to install, nor on a `match` with an arm for another system. On macOS and Windows a file you edit during a build is always compiled again.
+- JavaScript, Python and PHP: a test title that is not valid text no longer makes the run unreadable.
+- Go, Java and Kotlin: a skipped test is no longer listed as one that left no evidence.
+- An answer with `--filter passed` or `--filter failed` could come from an analysis an earlier version had kept.
+- Windows: a run no longer ends with "Access is denied" or a locked file while Gradle has one open, `supercov test` starts a Gradle or Maven wrapper, and `.supercov/.trash` is emptied.
+
 ## 5.2.14
 
 **Changed**
