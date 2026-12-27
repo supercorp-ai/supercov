@@ -14,3 +14,5 @@
     class path, where the listener is found.
   - Gradle builds that lower JUnit to an earlier version than their files
     name: the copy takes the version the build settles on.
+  - Gradle builds that fail on any warning of the Java compiler, wherever they
+    say so: a warning about Supercov's own code no longer fails the copy.
