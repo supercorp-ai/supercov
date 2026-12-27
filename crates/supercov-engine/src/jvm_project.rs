@@ -453,11 +453,10 @@ fn walk(walked: &mut Walk, directory: &Path) -> Result<(), String> {
     // fault-site: jvm-project.walk
     let entries = crate::fault_fs::read_dir(directory)
         .map_err(|error| format!("could not read {}: {error}", directory.display()))?;
-    let mut sorted = entries
+    let entries = entries
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("could not read {}: {error}", directory.display()))?;
-    sorted.sort_by_key(std::fs::DirEntry::path);
-    for entry in sorted {
+    for entry in entries {
         let path = entry.path();
         let relative = path
             .strip_prefix(root)
