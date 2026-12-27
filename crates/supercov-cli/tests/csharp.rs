@@ -389,6 +389,28 @@ fn a_csharp_run_s_mutants_are_tried() {
         own.collect::<Vec<_>>()
     };
     assert_eq!(statuses(&verdicts(&project)), statuses(&judged));
+
+    // Where a step of the pass fails, it says which. Its mutants are errors,
+    // not survivors, where only the tests of one project cannot be tried.
+    for (fault, code) in [
+        ("fs.read#csharp-strong.plan", 1),
+        ("fs.open_with#csharp-strong.results", 1),
+        ("fs.create_dir_all#csharp-strong.copy-directory.create", 2),
+        ("fs.read_dir#csharp-strong.copy-directory.read", 2),
+        ("fs.copy#csharp-strong.copy-directory.copy", 2),
+        ("fs.create_dir_all#csharp-strong.switch.create-dir-all", 2),
+        ("fs.write#csharp-strong.switch.write", 2),
+        ("fs.read#csharp-strong.switch.report", 2),
+        ("fs.read#csharp-strong.recorded", 2),
+        ("fs.open_with#csharp-worker.start.log", 2),
+        ("spawn#csharp-worker.start", 2),
+    ] {
+        let pass = project.supercov_with(&PASS, &[("SUPERCOV_TEST_FAULT", fault)]);
+        let said = pass.stderr();
+        let (_, name) = fault.split_once('#').unwrap();
+        assert!(fired_at(&said, name), "{fault}: {said}");
+        assert_eq!(pass.code(), code, "{fault}: {said}");
+    }
 }
 
 /// The command's exit code is the run's, and what ran in one that failed is

@@ -263,7 +263,7 @@ try {
   // no test finds, and of how many a test does.
   const pass = run(binary, ['runs', 'latest', 'mutants', 'test'], project, { SAMPLE_ALONE: 'true' });
   assert.equal(pass.status, 0, `${pass.stdout}${pass.stderr}`);
-  const { mutants } = query(project, ['mutants', '--limit', '0']);
+  const mutants = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], project).trim().split('\n').map((line) => JSON.parse(line));
   const verdicts = {};
   for (const { id, status, strong } of mutants) (verdicts[strong?.status ?? status] ??= []).push(id);
   const known = JSON.parse(readFileSync(resolve(repository, 'tests/fixtures/csharp-coverage-verdicts.json'), 'utf8'));
