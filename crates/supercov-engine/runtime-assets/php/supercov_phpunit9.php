@@ -30,21 +30,27 @@ final class PHPUnit_SupercovListener implements TestListener
 
     public function startTest(Test $test): void
     {
+        PHPUnit_Supercov::begin(...self::names($test));
+    }
+
+    /** What `PHPUnit_Supercov::begin` is told of a test. */
+    public static function names(Test $test): array
+    {
         $class = get_class($test);
         if (!$test instanceof TestCase) {
             // A `.phpt` file, named by where it is.
-            PHPUnit_Supercov::begin('', (string) $test->getName());
-        } elseif (strncmp($class, 'PHPUnit\\', 8) === 0) {
+            return ['', (string) $test->getName()];
+        }
+        if (strncmp($class, 'PHPUnit\\', 8) === 0) {
             // It stands for a test that cannot be made, and says for which.
-            PHPUnit_Supercov::begin($test->toString(), '');
-        } elseif (method_exists($class, 'getPrintableTestCaseName')) {
+            return [$test->toString(), ''];
+        }
+        if (method_exists($class, 'getPrintableTestCaseName')) {
             // Pest: a class it made up, for a file and descriptions somebody wrote.
             $name = $test->getPrintableTestCaseName() . '::' . $test->getName();
-            PHPUnit_Supercov::begin($name, self::file($class), 'p', self::groups($test));
-        } else {
-            $name = $class . '::' . $test->getName();
-            PHPUnit_Supercov::begin($name, self::file($class), 't', self::groups($test));
+            return [$name, self::file($class), 'p', self::groups($test)];
         }
+        return [$class . '::' . $test->getName(), self::file($class), 't', self::groups($test)];
     }
 
     /** The groups somebody named: PHPUnit has some of its own among them. */
