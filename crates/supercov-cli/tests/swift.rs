@@ -782,7 +782,7 @@ fn a_swift_command_that_runs_no_source_publishes_nothing() {
         ),
         (
             &["--", "swift", "--version"],
-            "no Swift package was built in Supercov's copy of the project",
+            "Supercov measured no build of a Swift package or an Xcode project in its copy",
         ),
         (
             &["--", "swift", "test"],
