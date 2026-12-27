@@ -39,7 +39,7 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
 
     string? Chosen(SyntaxNode n)
     {
-        if (HasNoCode(n) || IsExcluded(n)) return Quiet(n);
+        if (HasNoCode(n) || IsExcluded(n, Model)) return Quiet(n);
         if (IsExpressionTree(n))
         {
             map.Limitations[(n.Span, "csharp-expression-tree")] = "the code is data for a query provider, which must find it as it is written";
@@ -91,7 +91,7 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
 
     string Listed(StatementSyntax s, string before = "")
     {
-        if (HasNoCode(s) || IsExcluded(s)) return Lead(s) + before + Strip(s, Quiet(s)) + Trail(s);
+        if (HasNoCode(s) || IsExcluded(s, Model)) return Lead(s) + before + Strip(s, Quiet(s)) + Trail(s);
         return Lead(s) + before + Probe(s) + Strip(s, Inner(s)) + Trail(s);
     }
 
@@ -342,34 +342,6 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
         AnonymousFunctionExpressionSyntax f => Owner(f) is { } m && !Returns(m),
         _ => false,
     };
-
-    /// <summary>A parameter that receives an argument's source text must still receive the original text.</summary>
-    string? Captured(InvocationExpressionSyntax i)
-    {
-        if (Model.GetSymbolInfo(i).Symbol is not IMethodSymbol m) return null;
-        var full = m.ReducedFrom ?? m;
-        string? more = null;
-        foreach (var p in m.Parameters)
-        {
-            var a = p.GetAttributes().FirstOrDefault(x => x.AttributeClass?.Name == "CallerArgumentExpressionAttribute");
-            if (a == null || a.ConstructorArguments.Length == 0 || a.ConstructorArguments[0].Value is not string about) continue;
-            ExpressionSyntax? Given(string name, int position)
-            {
-                foreach (var x in i.ArgumentList.Arguments) if (x.NameColon?.Name.Identifier.ValueText == name) return x.Expression;
-                return position < i.ArgumentList.Arguments.Count && i.ArgumentList.Arguments[position].NameColon == null ? i.ArgumentList.Arguments[position].Expression : null;
-            }
-            if (Given(p.Name, p.Ordinal) != null) continue;
-            var target = m.Parameters.FirstOrDefault(x => x.Name == about);
-            var e = target != null ? Given(about, target.Ordinal)
-                : m.ReducedFrom != null && full.Parameters[0].Name == about && i.Expression is MemberAccessExpressionSyntax r ? r.Expression : null;
-            if (e != null) more += $", {p.Name}: {SymbolDisplay.FormatLiteral(e.ToString(), true)}";
-        }
-        if (more == null) return null;
-        var l = i.ArgumentList;
-        var text = new StringBuilder(Render(i.Expression)).Append(Token(l.OpenParenToken));
-        foreach (var c in l.Arguments.GetWithSeparators()) text.Append(c.IsNode ? Render(c.AsNode()!) : Token(c.AsToken()));
-        return text.Append(Lead(l.CloseParenToken)).Append(l.Arguments.Count == 0 ? more[2..] : more).Append(')').Append(Trail(l.CloseParenToken)).ToString();
-    }
 
     // ---- decisions
 

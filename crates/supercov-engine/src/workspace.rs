@@ -422,6 +422,22 @@ pub fn copy_path(root: &Path, copy: usize) -> Result<PathBuf, WorkspaceError> {
         .join(copy_layout(root)?))
 }
 
+/// The project's copies that there are.
+pub(crate) fn copies(root: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(workspace_container(root))
+        .into_iter()
+        .flatten();
+    let numbers = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let number = name.strip_prefix("workspace")?.strip_prefix('-');
+        number.map_or(Some(1), |number| number.parse::<usize>().ok())
+    });
+    let numbers = numbers.collect::<BTreeSet<_>>().into_iter();
+    numbers
+        .filter_map(|copy| copy_path(root, copy).ok())
+        .collect()
+}
+
 pub fn isolated_workspace_path(root: &Path, run_id: &str) -> Result<PathBuf, WorkspaceError> {
     if run_id.is_empty()
         || run_id == "."
@@ -460,7 +476,7 @@ pub(crate) fn owned_workspace_path(path: &Path) -> bool {
             .is_ok_and(|contents| contents == WORKSPACE_MARKER_CONTENTS)
 }
 
-fn ensure_container(root: &Path) -> Result<PathBuf, WorkspaceError> {
+pub(crate) fn ensure_container(root: &Path) -> Result<PathBuf, WorkspaceError> {
     let container = workspace_container(root);
     let mut created = false;
     match fs::symlink_metadata(&container) {
@@ -1747,28 +1763,23 @@ pub(crate) fn replace_cached_workspace(
     root: &Path,
     lock: &ProjectLock,
 ) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
-    replace_workspace_as_asked(root, lock, &BTreeSet::new(), Asked::default())
+    replace_workspace_as_asked(root, lock, &[], &BTreeSet::new(), Asked::default())
 }
 
-/// [`replace_cached_workspace`] with what a language's copy has otherwise,
-/// and without the project's own files and directories in `left`.
+/// [`replace_cached_workspace`] for a build that goes on from the last one's
+/// files: `reuse_paths` are moved out of the last copy, and `left` is not
+/// copied from the project, by its paths with `/` between the parts.
 pub(crate) fn replace_workspace_as_asked(
     root: &Path,
     lock: &ProjectLock,
+    reuse_paths: &[PathBuf],
     left: &BTreeSet<String>,
     asked: Asked<'_>,
 ) -> Result<(PathBuf, Option<PathBuf>), WorkspaceError> {
-    swap_in_copy(
-        root,
-        lock,
-        &[],
-        left,
-        asked,
-        None,
-        &mut SystemWorkspaceOperations,
-    )
-    .inspect(|copy| let_copy_be_scanned(&copy.workspace))
-    .map(|copy| (copy.workspace, copy.replaced))
+    let mut operations = SystemWorkspaceOperations;
+    swap_in_copy(root, lock, reuse_paths, left, asked, None, &mut operations)
+        .inspect(|copy| let_copy_be_scanned(&copy.workspace))
+        .map(|copy| (copy.workspace, copy.replaced))
 }
 
 /// Gives what a copy holds unchanged from the one it replaced the time it had
@@ -1800,8 +1811,9 @@ pub(crate) fn keep_times(replaced: &Path, workspace: &Path) {
             }
             // The copies of macOS and Windows have the project's times, and
             // an edit made while the last run was building is older there
-            // than what that run built without it.
-            Some(kind) if kind.is_file() => {
+            // than what that run built without it. What a build is to go on
+            // from was moved here, and is no longer there.
+            Some(kind) if kind.is_file() && before.exists() => {
                 let _ = give_time(&now, SystemTime::now());
             }
             _ => {}
@@ -2418,6 +2430,8 @@ pub fn sync_command_outputs(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandOutputs {
     CSharp,
+    Cpp,
+    Swift,
     JavaScript,
     Dart,
     Go,
@@ -2650,6 +2664,7 @@ pub fn sync_outputs_of(
     let mut built_directories = BuiltDirectories::new(root);
     let mut cargo_targets = CargoTargets::new(workspace);
     let mut gradle_projects = BTreeMap::new();
+    let swift_builds = crate::swift_build::Outputs::of(workspace);
     let mut dotnet_builds = crate::csharp_project::Builds::of(workspace);
     for (relative, state) in &current {
         if baseline.entries.get(relative) == Some(state)
@@ -2688,6 +2703,11 @@ pub fn sync_outputs_of(
                         built_directories.add(relative);
                     }
                 }
+                CommandOutputs::Cpp => {
+                    if crate::cpp_build::is_of_the_copy(workspace, relative) {
+                        built.insert(relative.clone());
+                    }
+                }
                 CommandOutputs::CSharp => {
                     if dotnet_builds.made(relative) {
                         built.insert(relative.clone());
@@ -2696,6 +2716,11 @@ pub fn sync_outputs_of(
                 CommandOutputs::Dart => {
                     if kept_by_dart_s_tools(workspace, relative) {
                         continue;
+                    }
+                }
+                CommandOutputs::Swift => {
+                    if swift_builds.hold(relative) {
+                        built.insert(relative.clone());
                     }
                 }
                 CommandOutputs::Go => {
@@ -7658,6 +7683,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(root.join("latin1.txt")).unwrap(), b"caf\xe9");
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// What Dart's and Flutter's tools keep for themselves stays in the copy,
+    /// and so does what is in the project already. A report somebody writes to
+    /// `build` does not, nor what is in the `build` of something else.
+    #[test]
+    fn what_dart_s_tools_keep_stays_in_the_copy() {
+        let (root, workspace) = writeback_fixture("dart");
+        let baseline = workspace_output_baseline(&workspace).unwrap();
+        fs::write(root.join("same.g.dart"), "1").unwrap();
+        fs::write(root.join("same.bin"), b"\xff").unwrap();
+        // One that says where it is.
+        let place = |at: &Path| format!("sdk={}\n", at.join("sdk").display());
+        fs::write(root.join("same.properties"), place(&root)).unwrap();
+        fs::write(workspace.join("same.properties"), place(&workspace)).unwrap();
+        for (file, text) in [
+            ("a/pubspec.yaml", b"name: a".as_slice()),
+            ("a/pubspec.lock", b"1"),
+            ("a/.dart_tool/kept", b"1"),
+            ("a/build/app/kept", b"1"),
+            ("a/build/.last_build_id", b"1"),
+            ("a/build/some/a.dill", b"1"),
+            ("a/build/report/kept.html", b"1"),
+            ("b/build/app/other", b"1"),
+            ("same.g.dart", b"1"),
+            ("same.bin", b"\xff"),
+        ] {
+            let path = workspace.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let none = BTreeSet::new();
+        let kind = CommandOutputs::Dart;
+        let sync = sync_outputs_of(kind, &root, &workspace, &baseline, &none).unwrap();
+        let synced = [
+            "a/build/report/kept.html",
+            "a/pubspec.yaml",
+            "b/build/app/other",
+        ];
+        assert_eq!(sync.synced_paths, synced.map(PathBuf::from));
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 

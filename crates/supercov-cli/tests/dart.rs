@@ -161,6 +161,7 @@ fn a_dart_run_whose_own_step_fails_says_so() {
         "fs.create_dir_all@1",
         "fs.create_dir_all#lifecycle.recover-abandoned-runs",
         "fs.read_dir#dart-project.walk.read-dir",
+        "fs.read_dir#workspace.recover-cached-workspace",
         "fs.read#source-capture.capture.read",
         "fs.open#integrity.digest-paths",
         "fs.read_to_string#dart-project.prepare.read",

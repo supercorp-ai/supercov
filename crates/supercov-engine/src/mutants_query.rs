@@ -221,16 +221,12 @@ pub struct MutantsSummary {
 
 impl MutantsSummary {
     pub fn of(status: MutantCounts, untestable: usize) -> Self {
-        let score = |denominator: usize| {
-            (denominator > 0).then(|| {
-                (status.infected as f64 / denominator as f64 * 10_000.0).round() / 10_000.0
-            })
-        };
+        let (weak_score, weak_score_reached) = status.scores();
         Self {
             mutants: status.total(),
             untestable,
-            weak_score: score(status.infected + status.not_infected + status.not_reached),
-            weak_score_reached: score(status.infected + status.not_infected),
+            weak_score,
+            weak_score_reached,
             mutation_score: None,
             strong: None,
             log_only_survivors: None,
@@ -694,7 +690,7 @@ pub struct CoverageMutantsQueryOptions<'a> {
     pub limit: usize,
 }
 
-const NO_LIST: &str = "This run has no mutants listed. A JavaScript or TypeScript run lists them from its sources the first time they are asked for, while the sources are as the run measured them; a run of another language has none. supercov mutants measures the checkout again where it changed, and tests its mutants.";
+const NO_LIST: &str = "This run has no mutants listed. They are listed from the run's sources the first time they are asked for, while those are as the run measured them. supercov mutants measures the checkout again where it changed, and tests its mutants.";
 
 pub fn coverage_mutants_query(
     index: &CoverageIndex<'_>,
@@ -1281,6 +1277,16 @@ mod tests {
             0,
         );
         assert_eq!((none.weak_score, none.weak_score_reached), (None, None));
+        // Nothing reached is known not to be infected, and no more is known
+        // where no value was recorded.
+        for (unknown, score) in [(0, Some(0.0)), (3, None)] {
+            let counts = MutantCounts {
+                not_reached: 2,
+                unknown,
+                ..MutantCounts::default()
+            };
+            assert_eq!(MutantsSummary::of(counts, 0).weak_score, score);
+        }
         // A strong pass's verdicts: counted, and scored over the decided.
         let verdict = |status: &str| serde_json::json!({ "status": status });
         let strong = BTreeMap::from([

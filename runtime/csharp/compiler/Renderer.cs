@@ -153,7 +153,7 @@ abstract class Renderer(SyntaxTree tree, SemanticModel model)
     };
 
     /// <summary>Attributes, default parameter values, enum values and constants have no code that runs.</summary>
-    protected static bool HasNoCode(SyntaxNode n) =>
+    public static bool HasNoCode(SyntaxNode n) =>
         n is AttributeListSyntax or ParameterListSyntax or BracketedParameterListSyntax or EnumDeclarationSyntax or UsingDirectiveSyntax || IsConst(n);
 
     protected static SyntaxList<AttributeListSyntax> Attributes(SyntaxNode n) => n switch
@@ -165,12 +165,40 @@ abstract class Renderer(SyntaxTree tree, SemanticModel model)
     };
 
     /// <summary>Whether `[ExcludeFromCodeCoverage]` is on it, or on another part of the same type.</summary>
-    protected bool IsExcluded(SyntaxNode n) =>
+    public static bool IsExcluded(SyntaxNode n, SemanticModel model) =>
         Attributes(n) is { Count: > 0 } lists && lists.Any(l => l.Attributes.Any(a => a.Name.ToString().Split('.')[^1] is "ExcludeFromCodeCoverage" or "ExcludeFromCodeCoverageAttribute"))
-        || n is TypeDeclarationSyntax t && t.Modifiers.Any(SyntaxKind.PartialKeyword) && Model.GetDeclaredSymbol(t) is { } type && Excludes(type);
+        || n is TypeDeclarationSyntax t && t.Modifiers.Any(SyntaxKind.PartialKeyword) && model.GetDeclaredSymbol(t) is { } type && Excludes(type);
 
     public static bool Excludes(ISymbol symbol) => symbol.GetAttributes().Any(a => a.AttributeClass?.Name == "ExcludeFromCodeCoverageAttribute");
 
     protected static bool Declares(SyntaxNode n) =>
         n.DescendantNodesAndSelf(x => x is not AnonymousFunctionExpressionSyntax and not SwitchExpressionArmSyntax).Any(x => x is SingleVariableDesignationSyntax);
+
+    /// <summary>A parameter that receives an argument's source text must still receive the original text.</summary>
+    protected string? Captured(InvocationExpressionSyntax i)
+    {
+        if (Model.GetSymbolInfo(i).Symbol is not IMethodSymbol m) return null;
+        var full = m.ReducedFrom ?? m;
+        string? more = null;
+        foreach (var p in m.Parameters)
+        {
+            var a = p.GetAttributes().FirstOrDefault(x => x.AttributeClass?.Name == "CallerArgumentExpressionAttribute");
+            if (a == null || a.ConstructorArguments.Length == 0 || a.ConstructorArguments[0].Value is not string about) continue;
+            ExpressionSyntax? Given(string name, int position)
+            {
+                foreach (var x in i.ArgumentList.Arguments) if (x.NameColon?.Name.Identifier.ValueText == name) return x.Expression;
+                return position < i.ArgumentList.Arguments.Count && i.ArgumentList.Arguments[position].NameColon == null ? i.ArgumentList.Arguments[position].Expression : null;
+            }
+            if (Given(p.Name, p.Ordinal) != null) continue;
+            var target = m.Parameters.FirstOrDefault(x => x.Name == about);
+            var e = target != null ? Given(about, target.Ordinal)
+                : m.ReducedFrom != null && full.Parameters[0].Name == about && i.Expression is MemberAccessExpressionSyntax r ? r.Expression : null;
+            if (e != null) more += $", {p.Name}: {SymbolDisplay.FormatLiteral(e.ToString(), true)}";
+        }
+        if (more == null) return null;
+        var l = i.ArgumentList;
+        var text = new StringBuilder(Render(i.Expression)).Append(Token(l.OpenParenToken));
+        foreach (var c in l.Arguments.GetWithSeparators()) text.Append(c.IsNode ? Render(c.AsNode()!) : Token(c.AsToken()));
+        return text.Append(Lead(l.CloseParenToken)).Append(l.Arguments.Count == 0 ? more[2..] : more).Append(')').Append(Trail(l.CloseParenToken)).ToString();
+    }
 }

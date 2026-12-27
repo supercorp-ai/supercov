@@ -153,7 +153,9 @@ pub fn language_of_path(path: &str) -> Option<&'static str> {
         "rb" => "ruby",
         "go" => "go",
         "dart" => crate::dart_mutants::DART,
+        ending if crate::cpp_project::is_source_ending(ending) => crate::cpp_mutants::CPP,
         "java" | "kt" | "kts" | "scala" | "groovy" => "jvm",
+        "cs" => crate::csharp_mutants::CSHARP,
         // What Drupal and older code name their PHP files.
         "php" | "phtml" | "inc" | "module" | "install" | "theme" | "profile" => {
             crate::php_mutants::PHP
@@ -294,7 +296,9 @@ pub(crate) fn list_from_sources(
             }
             RUST => list_rust_mutants(root, &files),
             crate::go_mutants::GO => crate::go_mutants::list_mutants(root, &files),
+            crate::csharp_mutants::CSHARP => crate::csharp_mutants::list_mutants(root, &files),
             crate::dart_mutants::DART => crate::dart_mutants::list_mutants(root, &files),
+            crate::cpp_mutants::CPP => crate::cpp_mutants::list_mutants(root, &files),
             crate::python_mutants::PYTHON => crate::python_mutants::list_mutants(root, &files),
             crate::php_mutants::PHP => crate::php_mutants::list_mutants(root, &files),
             // `language_of_path` names no language but those above and Ruby.
@@ -344,7 +348,7 @@ pub(crate) fn spelled_id(
     format!("{file}:{line}:{column}-{end_line}:{end_column}:{mutator}:{replacement}")
 }
 
-fn mutant_id(file: &str, mutant: &CandidateMutant) -> String {
+pub(crate) fn mutant_id(file: &str, mutant: &CandidateMutant) -> String {
     spelled_id(
         file,
         mutant.start,
@@ -706,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn a_go_file_s_mutants_are_listed_from_its_source_after_the_run() {
+    fn a_go_and_a_dart_file_s_mutants_are_listed_from_their_source_after_the_run() {
         let root = std::env::temp_dir().join(format!("supercov-list-go-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let source = "package p\n\nfunc f(a int) int { return a + 1 }\n";
@@ -718,14 +722,20 @@ mod tests {
             .into_iter()
             .map(|point| point.id)
             .collect();
+        let source = "f(a) => a + 1;\n";
+        std::fs::write(root.join("a.dart"), source).unwrap();
+        let dart = crate::dart_instrumenter::build_dart_obligations("a.dart", source, true);
+        let dart = dart.unwrap().manifest.points.into_iter();
         // A language that lists nothing after a run, and a file of none.
         let recorded = BTreeMap::from([
             ("a.go".to_owned(), points),
+            ("a.dart".to_owned(), dart.map(|point| point.id).collect()),
             ("b.cob".to_owned(), Default::default()),
             ("notes.txt".to_owned(), Default::default()),
         ]);
         let listed = list_from_sources(&root, &recorded);
-        assert_eq!(listed.mutants.files.keys().collect::<Vec<_>>(), ["a.go"]);
+        let files = listed.mutants.files.keys();
+        assert_eq!(files.collect::<Vec<_>>(), ["a.dart", "a.go"]);
         assert!(listed.changed.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -950,6 +960,7 @@ mod tests {
             ("a.rb", Some("ruby")),
             ("a.go", Some("go")),
             ("A.java", Some("jvm")),
+            ("a.dart", Some("dart")),
             ("a.php", Some("php")),
             ("a.module", Some("php")),
             ("a.txt", None),

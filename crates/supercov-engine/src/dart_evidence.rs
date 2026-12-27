@@ -164,13 +164,14 @@ fn time(low: u32, high: u32) -> u64 {
 /// Text as a report can hold it, whose names have no line breaks in them.
 fn legible(text: &[u8]) -> String {
     let mut written = String::with_capacity(text.len());
-    for character in String::from_utf8_lossy(text).chars() {
+    let text = String::from_utf8_lossy(text);
+    text.chars().for_each(|character| {
         if character.is_control() {
             written.extend(character.escape_default());
         } else {
             written.push(character);
         }
-    }
+    });
     written
 }
 
@@ -364,13 +365,13 @@ fn unreported(isolates: &[Isolate], file: &str) -> Option<serde_json::Value> {
 
 /// Says what kind each test is of: the one a tag names, or else its directory.
 pub(crate) fn name_kinds(results: &mut [RawTestResult]) {
-    for result in results {
+    results.iter_mut().for_each(|result| {
         let by_tag = crate::test_kind::from_tags(&result.provenance.tags);
         let kind = by_tag.unwrap_or_else(|| {
             crate::test_kind::from_path_where(result.test_file.as_deref(), KINDS)
         });
         result.provenance.kind = kind.into();
-    }
+    });
 }
 
 /// Reads what the isolates of a run wrote in `directory`. `exit_code` is how
@@ -911,14 +912,21 @@ mod tests {
             .ended(2, PASSED, 6)
             .test(3, "b", 6)
             .ended(3, PASSED, 7);
+        // Its last one was in the middle of it as the isolate died.
         let two = Written::testing("test/a_test.dart", 0)
             .test(1, "b", 1)
-            .ended(1, SKIPPED, 1);
+            .ended(1, SKIPPED, 1)
+            .test(2, "c", 1)
+            .ended(2, PASSED, 2)
+            .test(3, "c", 2)
+            .ended(3, FAILED, 4)
+            .test(4, "c", 4);
         assert_eq!(
             run.lines(&[one, two]),
             [
                 "test/a_test.dart a failed 5 [] [f(); g(x && y);]",
                 "test/a_test.dart b passed 1 [] []",
+                "test/a_test.dart c failed 3 [] []",
             ]
         );
     }
@@ -1006,12 +1014,15 @@ mod tests {
                 .frame(b'T', &[3, 1, 0, 0, 3000, 0], "ab_test.dart b")
                 .ended(3, PASSED, 4)
                 .frame(b'T', &[4, 9, 0, 0, 3000, 0], "c")
-                .ended(4, PASSED, 4)]),
+                .ended(4, PASSED, 4)
+                .test(5, "_test.dart d", 4)
+                .ended(5, PASSED, 5)]),
             [
                 "test/a_test.dart a passed 1 [] []",
                 "test/more/b_test.dart b passed 1 [] [f();]",
                 "test/more/b_test.dart ab_test.dart b passed 1 [] []",
                 " c passed 1 [] []",
+                "test/a_test.dart _test.dart d passed 1 [] []",
                 ". #<outside every test> passed - setup [] [h((x || y) && z);]",
             ]
         );
@@ -1079,6 +1090,7 @@ mod tests {
         let mut isolate = Written::testing("test/a_test.dart", 0)
             .test(1, "a", 1)
             .reached(1, &[0, 900])
+            .reached(1, &[])
             .reached(7, &[1])
             .ended(7, PASSED, 1)
             .frame(b'G', &[7], "none")

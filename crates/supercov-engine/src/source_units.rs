@@ -765,6 +765,11 @@ pub fn code(path: &str, source: &str) -> Option<Code> {
         "php" => crate::php_outline::outline(source),
         "cs" => Some(crate::csharp_outline::outline(source)),
         "dart" => crate::dart_outline::outline(source),
+        "c" => Some(crate::cpp_outline::outline(source, false)),
+        ending if crate::cpp_project::is_source_ending(ending) => {
+            Some(crate::cpp_outline::outline(source, true))
+        }
+        "swift" => Some(crate::swift_outline::outline(source)),
         _ => return None,
     }?;
     Some(build(source, outline))
