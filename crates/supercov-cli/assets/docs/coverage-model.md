@@ -65,7 +65,7 @@ other language Supercov measures.
 A decision is not only the condition of an `if` or a loop. `&&` and `||` used
 as a value are decisions too:
 
-- In Java, Kotlin, C#, Dart, Go and Rust every operand is a boolean, so `ok = a && b`
+- In Java, Kotlin, C#, Dart, Swift, Go and Rust every operand is a boolean, so `ok = a && b`
   is a decision over `a` and `b`. In PHP the two give a boolean whatever their
   operands are, so it is one there too, as it is in C and C++.
 - In JavaScript, TypeScript, Python and Ruby, `&&` and `||` (`and`/`or`)
@@ -237,7 +237,9 @@ as a link, counts what the tests run of either copy. In a Dart or Flutter
 project it is the `lib`, `bin` and `web` of each package, generated files left
 out. In a C or C++ project it is what the build compiled, headers included, less
 tests, examples, benchmarks and copies of other projects (`third_party/`,
-`vendor/`, submodules).
+`vendor/`, submodules). In a Swift package it is the sources of the targets the
+package describes that are no tests; example programs, plugins and packages it
+depends on are left out.
 
 Inside the roots, tests, fixtures, tool scripts and configuration files are
 still recognised by their path and left out. A root you name settles what it
