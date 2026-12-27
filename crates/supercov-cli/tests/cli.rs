@@ -10448,6 +10448,272 @@ fn vitest_loads_each_configuration_by_the_loader_the_command_names() {
     }
 }
 
+/// What a test's fixtures and the hooks around it do is that test's, in
+/// whichever order Vitest runs the hooks, and what tears a file down is the
+/// file's. A test whose `test` has fixtures runs as it does without Supercov:
+/// Vitest reads which fixtures a hook asks for from the hook's own text. And
+/// what only a fixture, a hook or a teardown looks at detects its mutants.
+#[cfg(unix)]
+#[test]
+fn what_fixtures_and_hooks_run_is_their_tests_or_their_files() {
+    // Each function is called at one place alone.
+    let stages = [
+        ("body", ["first"].as_slice()),
+        ("fixtureUp", &["first", "second"]),
+        ("fixtureDown", &["first", "second"]),
+        ("before", &["first", "second"]),
+        ("after", &["first", "second"]),
+        ("returned", &["first", "second"]),
+        ("aroundDown", &["first", "second"]),
+        ("finished", &["second"]),
+        ("allDown", &["after the tests"]),
+        ("allReturned", &["after the tests"]),
+        ("fileFixtureDown", &["after the tests"]),
+        ("aroundAllDown", &["after the tests"]),
+    ];
+    let source: String = stages
+        .iter()
+        .map(|(name, _)| format!("export const {name} = (a, b) => a + b;\n"))
+        .collect();
+    let test = r#"import { afterAll, afterEach, aroundAll, aroundEach, beforeAll, beforeEach, onTestFinished, test as base } from "vitest";
+import * as stages from "../src/stages.js";
+const reach = (name) => {
+  if (stages[name](1, 2) !== 3) throw new Error(name);
+};
+const test = base.extend({
+  one: async ({}, use) => {
+    reach("fixtureUp");
+    await use(1);
+    reach("fixtureDown");
+  },
+  whole: [async ({}, use) => {
+    await use(1);
+    reach("fileFixtureDown");
+  }, { scope: "file" }],
+});
+beforeAll(() => () => reach("allReturned"));
+beforeEach(() => {
+  reach("before");
+  return () => reach("returned");
+});
+afterEach(() => reach("after"));
+afterAll(() => reach("allDown"));
+aroundEach(async (run) => {
+  await run();
+  reach("aroundDown");
+});
+aroundAll(async (run) => {
+  await run();
+  reach("aroundAllDown");
+});
+test("first", ({ one }) => reach("body"));
+test("second", ({ one, whole }) => {
+  onTestFinished(() => reach("finished"));
+});
+"#;
+    for order in ["stack", "list", "parallel"] {
+        let project = linked_project(
+            &format!("vitest-fixtures-{order}"),
+            &[
+                (
+                    "package.json",
+                    r#"{ "name": "fixtures", "type": "module" }"#,
+                ),
+                (
+                    "vitest.config.js",
+                    &format!(
+                        "export default {{ test: {{ sequence: {{ hooks: '{order}' }} }} }};\n"
+                    ),
+                ),
+                ("src/stages.js", &source),
+                ("test/stages.test.js", test),
+            ],
+        );
+        project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
+        for (line, (name, tests)) in stages.iter().enumerate() {
+            let place = format!("src/stages.js:{}", line + 1);
+            let said = project
+                .supercov(&["runs", "latest", "line", &place, "--json"])
+                .json();
+            let mut found: Vec<_> = said["data"]["tests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|test| test["name"].as_str().unwrap().to_owned())
+                .collect();
+            found.sort();
+            // The module itself, which declares each, was loaded by the file.
+            found.retain(|test| !test.ends_with("module setup"));
+            assert!(
+                found.len() == tests.len()
+                    && found
+                        .iter()
+                        .zip(*tests)
+                        .all(|(test, of)| test.ends_with(of)),
+                "{order} {name}: {said}"
+            );
+        }
+        project
+            .supercov(&["mutants", "--", "npx", "vitest", "run"])
+            .succeeds();
+        let statuses = strong_statuses(&project);
+        assert!(
+            statuses.len() >= stages.len() && statuses.values().all(|status| status == "killed"),
+            "{order}: {statuses:?}"
+        );
+    }
+}
+
+/// `--reporter` takes the place of every reporter a configuration names. Each
+/// project's tests are measured all the same, what is to fail or left out is
+/// said as Vitest judges it, and mutants are decided.
+#[cfg(unix)]
+#[test]
+fn vitest_is_measured_whichever_reporter_its_command_names() {
+    let test = |name: &str, sum: i32| {
+        format!(
+            "import {{ expect, test }} from 'vitest';\nimport {{ {name} }} from '../../src/sums.js';\ntest('{name} passes', () => expect({name}(4, 2)).toBe({sum}));\ntest.fails('{name} is to fail', () => expect({name}(4, 2)).toBe(0));\ntest.skip('{name} is left out', () => {{}});\n"
+        )
+    };
+    let project = linked_project(
+        "vitest-named-reporter",
+        &[
+            ("package.json", r#"{ "name": "named", "type": "module" }"#),
+            (
+                "vitest.config.js",
+                "const of = (name) => ({ extends: true, test: { name, include: [`test/${name}/*.test.js`] } });\nexport default { test: { projects: [of('plus'), of('minus')] } };\n",
+            ),
+            (
+                "src/sums.js",
+                "export const plus = (a, b) => a + b;\nexport const minus = (a, b) => a - b;\n",
+            ),
+            ("test/plus/plus.test.js", &test("plus", 6)),
+            ("test/minus/minus.test.js", &test("minus", 2)),
+        ],
+    );
+    for (options, projects) in [
+        ([].as_slice(), ["plus", "minus"].as_slice()),
+        (&["--reporter=dot"], &["plus", "minus"]),
+        (&["--reporter", "verbose", "--project=plus"], &["plus"]),
+        (
+            &[
+                "--reporter=default",
+                "--reporter=json",
+                "--outputFile=said.json",
+            ],
+            &["plus", "minus"],
+        ),
+    ] {
+        let command = [&["npx", "vitest", "run"], options].concat();
+        passes_plainly(&project, &command);
+        project
+            .supercov(&[&["--"], &command[..]].concat())
+            .succeeds();
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        assert_eq!(
+            summary["data"]["tests"],
+            projects.len() * 3,
+            "{command:?}: {summary}"
+        );
+        for name in projects {
+            for (test, says) in [
+                ("passes", "passed"),
+                ("is to fail", "passed"),
+                ("is left out", "skipped"),
+            ] {
+                let said = project
+                    .supercov(&["runs", "latest", "test", &format!("{name} {test}")])
+                    .stdout();
+                assert!(said.contains(says), "{command:?}: {said}");
+            }
+        }
+    }
+    project
+        .supercov(&["mutants", "--", "npx", "vitest", "run", "--reporter=dot"])
+        .succeeds();
+    let statuses = strong_statuses(&project);
+    assert!(
+        !statuses.is_empty() && statuses.values().all(|status| status == "killed"),
+        "{statuses:?}"
+    );
+}
+
+/// Jest's `--reporters` and Playwright's `--reporter` do the same: how each
+/// test ended is still recorded, and a mutant its tests detect is killed.
+#[cfg(unix)]
+#[test]
+fn jest_and_playwright_are_measured_whichever_reporter_their_command_names() {
+    let jest = linked_project(
+        "jest-named-reporter",
+        &[
+            ("package.json", r#"{ "name": "named" }"#),
+            (
+                "src/plus.js",
+                "module.exports.plus = (a, b) => {\n  return a + b;\n};\n",
+            ),
+            (
+                "test/plus.test.js",
+                "const { plus } = require('../src/plus.js');\ntest('adds', () => expect(plus(4, 2)).toBe(6));\ntest.failing('is to fail', () => expect(plus(4, 2)).toBe(1));\ntest.skip('is left out', () => {});\n",
+            ),
+        ],
+    );
+    let playwright = linked_project(
+        "playwright-named-reporter",
+        &[
+            ("package.json", r#"{ "name": "named", "type": "module" }"#),
+            (
+                "playwright.config.js",
+                "export default { testDir: 'test' };\n",
+            ),
+            (
+                "src/plus.js",
+                "export const plus = (a, b) => {\n  return a + b;\n};\n",
+            ),
+            (
+                "test/plus.spec.js",
+                "import { expect, test } from '@playwright/test';\nimport { plus } from '../src/plus.js';\ntest('adds', () => expect(plus(4, 2)).toBe(6));\ntest('is to fail', () => { test.fail(); expect(plus(4, 2)).toBe(1); });\ntest.skip('is left out', () => {});\n",
+            ),
+        ],
+    );
+    for (project, commands) in [
+        (
+            &jest,
+            [
+                ["npx", "jest", "--reporters=default"].as_slice(),
+                &["npx", "jest", "--reporters", "summary"],
+            ],
+        ),
+        (
+            &playwright,
+            [
+                &["npx", "playwright", "test", "--reporter=dot"],
+                &["npx", "playwright", "test", "--reporter", "line,dot"],
+            ],
+        ),
+    ] {
+        for command in commands {
+            passes_plainly(project, command);
+            project.supercov(&[&["--"], command].concat()).succeeds();
+            for (test, says) in [
+                ("adds", "passed"),
+                ("is to fail", "passed"),
+                ("is left out", "skipped"),
+            ] {
+                let said = project.supercov(&["runs", "latest", "test", test]).stdout();
+                assert!(said.contains(says), "{command:?}: {said}");
+            }
+        }
+        project
+            .supercov(&[&["mutants", "--"], commands[0]].concat())
+            .succeeds();
+        let statuses = strong_statuses(project);
+        assert!(
+            !statuses.is_empty() && statuses.values().all(|status| status == "killed"),
+            "{commands:?}: {statuses:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn mocha_tests_are_attributed_one_by_one_and_selected_by_grep() {

@@ -7,7 +7,7 @@
 // in the browser -- resolve a path against the project root, infer provenance,
 // write a file -- it hands to node over Vitest's browser command channel, so
 // that contract has one implementation.
-import { afterEach, beforeEach } from "vitest";
+import * as vitest from "vitest";
 import { coverageSnapshot, activateCoverageScope, resetCoverage, setActiveMutant, takeNodeAssertionPhases, } from "./runtime.mjs";
 // Vitest exposes the command channel at "vitest/browser" from v4 and at
 // "@vitest/browser/context" before that. Both are tried so a project is not
@@ -40,8 +40,6 @@ function strongSelects(task) {
     return tests === null || tests.includes(`vitest:${task.id}`);
 }
 const attempts = new Map();
-const activeScopes = new Map();
-const emittedSetupFiles = new Set();
 function attemptStatus(state) {
     if (state === "pass")
         return "passed";
@@ -84,33 +82,34 @@ async function sendEvidence(payload, suffix) {
         throw error;
     }
 }
-beforeEach(async (context) => {
-    const task = context.task;
-    if (strong && ((strong.job.bail && strongFailed) || !strongSelects(task))) {
-        context.skip();
+// What the file did while none of its tests ran (vitest.mjs).
+async function sendFileWork(file, id, title) {
+    const snapshot = coverageSnapshot();
+    if (!snapshot.hits.length && !snapshot.decisions.length)
         return;
-    }
-    // Module imports and shared setup execute before the first test. Save
-    // them before resetCoverage clears the snapshot, with a setup identity
-    // rather than crediting that execution to the first test.
-    if (!emittedSetupFiles.has(task.file.id)) {
-        const setupSnapshot = coverageSnapshot();
-        if (setupSnapshot.hits.length || setupSnapshot.decisions.length) {
-            await sendEvidence({
-                testId: `vitest:${task.file.id}:setup`,
-                test: `${task.file.name} > module setup`,
-                projectName: task.file.projectName,
-                title: "module setup",
-                retry: 0,
-                status: "passed",
-                role: "setup",
-                runtime: [setupSnapshot],
-                browser: [],
-                server: [],
-            }, `vitest-${task.file.id}-setup`);
-        }
-        emittedSetupFiles.add(task.file.id);
-    }
+    await sendEvidence({
+        testId: `vitest:${file.id}:${id}`,
+        test: `${file.name} > ${title}`,
+        projectName: file.projectName,
+        title,
+        retry: 0,
+        status: "passed",
+        role: "setup",
+        runtime: [snapshot],
+        browser: [],
+        server: [],
+    }, `vitest-${file.id}-${id.replace(":", "-")}`);
+}
+// How many attempts of tests this file has started.
+let started = 0;
+async function testStarts(task, context) {
+    if (strong && ((strong.job.bail && strongFailed) || !strongSelects(task)))
+        context.skip();
+    if (started === 0)
+        await sendFileWork(task.file, "setup", "module setup");
+    else
+        await sendFileWork(task.file, `between:${started}`, "between tests");
+    started += 1;
     const testId = `vitest:${task.id}`;
     const retry = attempts.get(testId) ?? 0;
     attempts.set(testId, retry + 1);
@@ -124,37 +123,71 @@ beforeEach(async (context) => {
         retry,
         attemptId: `${testKey}-${retry}`,
     };
-    activeScopes.set(task.id, scope);
     activateCoverageScope(scope);
     resetCoverage(testId);
-});
-afterEach(async (context) => {
-    const task = context.task;
-    const scope = activeScopes.get(task.id);
-    if (strong && task.result?.state === "fail")
+    return scope;
+}
+async function testEnds(task, scope, state) {
+    if (strong && state === "fail")
         strongFailed = true;
-    const retry = scope?.retry ?? task.result?.retryCount ?? 0;
     // Node relativises the test file Vitest reports and infers provenance, so
     // both environments describe a test the same way and neither trusts the
     // browser realm to say which file it was.
     const payload = {
-        testId: scope?.testId ?? `vitest:${task.id}`,
-        ...(scope ? { scope } : {}),
+        testId: scope.testId,
+        scope,
         test: [...titlePath(task)].join(" > "),
         projectName: task.file?.projectName,
         title: task.name,
-        retry,
-        // A test still running in its afterEach has passed so far; a job
-        // reads its outcome from this record.
-        status: strong && task.result?.state === "run" ? "passed" : attemptStatus(task.result?.state),
-        ...(scope ? { phases: takeNodeAssertionPhases(scope) } : {}),
+        retry: scope.retry,
+        // One that is run again (`repeats`) still runs, and has passed so far;
+        // a job reads its outcome from this record.
+        status: strong && state === "run" ? "passed" : attemptStatus(state),
+        phases: takeNodeAssertionPhases(scope),
         // Browser-mode evidence is a runtime snapshot like node's: the code
         // under test runs in the same realm as the probes.
         runtime: [coverageSnapshot()],
         browser: [],
         server: [],
     };
-    await sendEvidence(payload, `vitest-${task.id}-${retry}`);
-    activeScopes.delete(task.id);
     activateCoverageScope();
-});
+    // What runs from here to the next test is the file's.
+    resetCoverage(`vitest:${task.file.id}:between`);
+    await sendEvidence(payload, `vitest-${task.id}-${scope.retry}`);
+}
+async function fileEnds(file) {
+    if (started === 0)
+        await sendFileWork(file, "setup", "module setup");
+    else
+        await sendFileWork(file, "after", "after the tests");
+}
+// vitestHooks.cjs says what these tell of, and why the suite is given them.
+if (vitest.aroundEach) {
+    const suite = vitest.TestRunner.getCurrentSuite();
+    suite.on("aroundEach", (run, context) => testStarts(context.task, context)
+        .then((scope) => run().then(() => testEnds(context.task, scope, context.task.result?.state))));
+    suite.on("aroundAll", (run, file) => run().then(() => fileEnds(file)));
+} else {
+    // The suite's own module is not one Vitest before 4.1 serves to a browser.
+    // Its `beforeEach` takes no function that names its parameter.
+    let file;
+    let attempt;
+    async function attemptEnds(ended, state = ended.task.result?.state) {
+        if (ended !== attempt)
+            return;
+        attempt = undefined;
+        await testEnds(ended.task, ended.scope, state);
+    }
+    vitest.beforeEach(async function () {
+        const [context] = arguments;
+        const { task } = context;
+        file = task.file;
+        if (attempt?.task === task)
+            await attemptEnds(attempt, task.result.state === "run" ? "fail" : undefined);
+        attempt = undefined;
+        const current = { task, scope: await testStarts(task, context) };
+        attempt = current;
+        context.onTestFinished(() => attemptEnds(current));
+    });
+    vitest.afterAll(() => file && fileEnds(file));
+}
