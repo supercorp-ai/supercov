@@ -2587,6 +2587,9 @@ fn could_not_measure(error: &str) -> ExitCode {
 fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
     let command_started = Instant::now();
     let command_ms = || command_started.elapsed().as_secs_f64() * 1000.0;
+    // Before there is another thread.
+    #[cfg(target_vendor = "apple")]
+    supercov_engine::leaks::given();
     if command.is_empty() {
         eprintln!("Usage: supercov -- <test command>");
         return ExitCode::from(2);

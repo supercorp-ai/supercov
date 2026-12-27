@@ -2312,6 +2312,12 @@ pub(crate) struct MadeFrontend<'a> {
     anew: bool,
 }
 
+/// What each Node process of a copy's command imports first.
+#[cfg(unix)]
+pub(crate) fn preload(workspace: &Path) -> PathBuf {
+    workspace.join(RUNTIME_DIRECTORY).join("register.mjs")
+}
+
 /// What a run knows of its copy once its frontend is in place.
 #[derive(Debug)]
 pub(crate) struct PreparedJavascriptFrontend {
