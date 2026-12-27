@@ -10537,6 +10537,154 @@ fn vitest_loads_each_configuration_by_the_loader_the_command_names() {
     }
 }
 
+/// The packages of a repository, each with its runner started in its own
+/// directory, as `npm test --workspaces` does: two tests of one name in files
+/// of one name are two tests, each a mutant's own judge, and a package's
+/// Vitest reads that package's configuration.
+#[cfg(unix)]
+#[test]
+fn each_package_s_runner_runs_as_its_own_and_its_tests_are_told_apart() {
+    let root = r#"{ "name": "all", "private": true, "workspaces": ["packages/*"] }"#;
+    let assert = "import assert from 'node:assert/strict';\n";
+    let hooked = |from: &str| {
+        format!("{assert}{from}\nconst equal = (_, a, b) => assert.equal(a, b);\nconst t = null;\n")
+    };
+    for (runner, command, head) in [
+        (
+            "vitest",
+            "vitest run",
+            hooked("import { test } from 'vitest';"),
+        ),
+        (
+            "jest",
+            "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js",
+            hooked(""),
+        ),
+        (
+            "mocha",
+            "mocha test/*.js",
+            hooked("import { it as test } from 'mocha';"),
+        ),
+        (
+            "node",
+            "node --test test/index.test.js",
+            hooked("import { test } from 'node:test';"),
+        ),
+        (
+            "ava",
+            "ava",
+            "import test from 'ava';\nconst equal = (t, a, b) => t.is(a, b);\n".to_owned(),
+        ),
+        (
+            "playwright",
+            "playwright test",
+            hooked("import { test } from '@playwright/test';"),
+        ),
+    ] {
+        let package = |name: &str| {
+            format!(
+                r#"{{ "name": "{name}", "version": "1.0.0", "type": "module", "scripts": {{ "test": "{command}" }} }}"#
+            )
+        };
+        let source = |name: &str| {
+            format!(
+                "export function pick(x) {{\n  if (x > 1 && x < 9) return '{name}';\n  return 'no';\n}}\n"
+            )
+        };
+        let args = if runner == "ava" { "t" } else { "" };
+        let test = |given: u32, wanted: &str, more: &str| {
+            format!(
+                "{head}import {{ pick }} from '../src/index.js';\ntest('picks', ({args}) => {{ equal(t, pick({given}), '{wanted}'); {more} }});\n"
+            )
+        };
+        let own = if ["vitest", "playwright"].contains(&runner) {
+            "equal(t, process.env.CONFIGURED, 'a');"
+        } else {
+            ""
+        };
+        let project = linked_project(
+            &format!("packages-{runner}"),
+            &[
+                ("package.json", root),
+                (
+                    "vitest.config.js",
+                    "export default { test: { env: { CONFIGURED: 'root' } } };\n",
+                ),
+                ("packages/a/package.json", &package("a")),
+                (
+                    "packages/a/vitest.config.js",
+                    "export default { test: { env: { CONFIGURED: 'a' } } };\n",
+                ),
+                (
+                    "packages/a/playwright.config.js",
+                    "process.env.CONFIGURED = 'a';\nexport default { testDir: 'test' };\n",
+                ),
+                ("packages/a/src/index.js", &source("a")),
+                ("packages/a/test/index.test.js", &test(5, "a", own)),
+                ("packages/b/package.json", &package("b")),
+                ("packages/b/src/index.js", &source("b")),
+                ("packages/b/test/index.test.js", &test(20, "no", "")),
+            ],
+        );
+        let command = ["npm", "test", "--workspaces"];
+        passes_plainly(&project, &command);
+        project
+            .supercov(&[&["--"], &command[..]].concat())
+            .succeeds();
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        assert_eq!(summary["data"]["tests"], 2, "{runner}: {summary}");
+        if runner == "playwright" {
+            // From the project's root, the configuration a command names.
+            for named in ["packages/a", "packages/a/playwright.config.js"] {
+                let command = ["npx", "playwright", "test", "--config", named];
+                project
+                    .supercov(&[&["--"], &command[..]].concat())
+                    .succeeds();
+                let summary = project.supercov(&["runs", "latest", "--json"]).json();
+                assert_eq!(summary["data"]["tests"], 1, "{named}: {summary}");
+            }
+            project
+                .supercov(&[&["--"], &command[..]].concat())
+                .succeeds();
+        }
+        let judged = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+        let said = judged.stderr();
+        let summary = judged.json()["summary"].clone();
+        assert_eq!(summary["error"], 0, "{runner}: {summary}\n{said}");
+        let listed = project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+            .json();
+        let status = |package: &str, replacement: &str| {
+            listed["data"]["mutants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|mutant| {
+                    mutant["file"] == format!("packages/{package}/src/index.js")
+                        && mutant["replacement"] == replacement
+                })
+                .unwrap_or_else(|| panic!("no {replacement} in {listed}"))["strong"]["status"]
+                .clone()
+        };
+        // Only the package's own test can tell.
+        for (replacement, a, b) in [
+            ("x <= 1", "killed", "survived"),
+            ("x > 1 || x < 9", "survived", "killed"),
+        ] {
+            assert_eq!(
+                status("a", replacement),
+                a,
+                "{runner}: {replacement}: {listed}"
+            );
+            assert_eq!(
+                status("b", replacement),
+                b,
+                "{runner}: {replacement}: {listed}"
+            );
+        }
+    }
+}
+
 /// What a test's fixtures and the hooks around it do is that test's, in
 /// whichever order Vitest runs the hooks, and what tears a file down is the
 /// file's. A test whose `test` has fixtures runs as it does without Supercov:

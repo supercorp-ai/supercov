@@ -83,6 +83,7 @@ for (const script of [
   "node-test-integration.mjs",
   "generic-build-integration.mjs",
   "next-integration.mjs",
+  "vitest-workspace-file-integration.mjs",
   "distributed-merge-integration.mjs",
   "agent-query-eval.mjs",
 ]) {

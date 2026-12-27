@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { inferTestProvenance, specFile, testTags } from "./provenance.cjs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { inferTestProvenance, playwrightTestId, specFile, testFileName, testTags } from "./provenance.cjs";
 import { appendJsonLineDurableSync, appendJsonLineSync, ownCrypto } from "./atomic.cjs";
 // Before a test can replace one of its functions.
 ownCrypto();
@@ -80,11 +80,9 @@ export default class SupercovPlaywrightReporter {
                 : GENERATED_EVIDENCE_DIRECTORY);
         if (!evidenceDirectory)
             return;
-        const testFile = relative(process.cwd(), specFile(test))
-            .split(sep)
-            .join("/");
+        const testFile = testFileName(specFile(test));
         const payload = {
-            testId: test.id,
+            testId: playwrightTestId(test.id),
             test: test.titlePath().filter(Boolean).join(" > "),
             testFile,
             title: test.title,

@@ -1250,7 +1250,7 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
     let original = serde_json::to_string(&original).expect("plain data serializes");
     format!(
         "import {{ createRequire }} from 'node:module';\n\
-         import {{ pathToFileURL }} from 'node:url';\n\
+         import {{ fileURLToPath, pathToFileURL }} from 'node:url';\n\
          // Resolve from the actual runner and original configuration, whose\n\
          // package may be nested and have no dependencies hoisted to the root.\n\
          // Resolving through Vitest's real entry also supports strict pnpm.\n\
@@ -1260,7 +1260,11 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
          // what one imports as an ES module, CommonJS too.\n\
          const supercovImport = new Function('url', 'return import(url)');\n\
          const supercovRequire = createRequire(import.meta.url);\n\
-         const supercovAnchors = [process.argv[1], process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG || discoveredConfig].filter(Boolean);\n\
+         // A package's own, where Vitest started in one (runnerEntry.cjs).\n\
+         const originalConfig = process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG || (process.__SUPERCOV_VITEST_PACKAGE_CONFIG__ ?? discoveredConfig);\n\
+         // Beside this file, wherever that is: not in the working directory.\n\
+         const supercovFile = (path) => resolve(dirname(fileURLToPath(import.meta.url)), path);\n\
+         const supercovAnchors = [process.argv[1], originalConfig].filter(Boolean);\n\
          const supercovResolvers = [...supercovAnchors.map(file => createRequire(resolve(file))), supercovRequire];\n\
          const supercovLoadVite = async () => {{\n\
            for (const from of supercovResolvers) {{\n\
@@ -1293,20 +1297,34 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
          const viteNamespace = await supercovLoadVite();\n\
          import {{ existsSync }} from 'node:fs';\n\
          import {{ dirname, resolve }} from 'node:path';\n\
-         // The reporters Vitest takes where nothing names one: 5 tells which,\n\
-         // and 4.1 has a quieter one for an agent that runs it.\n\
-         const supercovDefaultReporters = async () => {{\n\
-           const others = process.env.GITHUB_ACTIONS === 'true' ? ['github-actions'] : [];\n\
+         // The Vitest that runs, by its manifest, and its version.\n\
+         const supercovVitest = () => {{\n\
            for (const from of supercovResolvers) {{\n\
              let manifest;\n\
              try {{ manifest = from.resolve('vitest/package.json'); }} catch {{ continue; }}\n\
              const vitest = createRequire(manifest);\n\
              const [major, minor] = vitest(manifest).version.split('.').map(Number);\n\
-             if (major > 4) return (await supercovImport(pathToFileURL(resolve(dirname(manifest), 'dist/config.js')).href)).configDefaults.reporters;\n\
-             if (major === 4 && minor > 0 && (await supercovImport(pathToFileURL(vitest.resolve('std-env')).href)).isAgent) return ['agent', ...others];\n\
-             break;\n\
+             return {{ manifest, vitest, major, minor }};\n\
            }}\n\
+           return {{}};\n\
+         }};\n\
+         // The reporters Vitest takes where nothing names one: 5 tells which,\n\
+         // and 4.1 has a quieter one for an agent that runs it.\n\
+         const supercovDefaultReporters = async () => {{\n\
+           const others = process.env.GITHUB_ACTIONS === 'true' ? ['github-actions'] : [];\n\
+           const {{ manifest, vitest, major, minor }} = supercovVitest();\n\
+           if (major > 4) return (await supercovImport(pathToFileURL(resolve(dirname(manifest), 'dist/config.js')).href)).configDefaults.reporters;\n\
+           if (major === 4 && minor > 0 && (await supercovImport(pathToFileURL(vitest.resolve('std-env')).href)).isAgent) return ['agent', ...others];\n\
            return ['default', ...others];\n\
+         }};\n\
+         // Before 4 Vitest looks for a file of projects beside its\n\
+         // configuration, which is this one, or in its root where it has none.\n\
+         const supercovWorkspaceFile = () => {{\n\
+           if (!(supercovVitest().major < 4)) return undefined;\n\
+           const beside = originalConfig ? dirname(resolve(originalConfig)) : supercovFile(`../${{process.env.SUPERCOV_VITEST_PACKAGE ?? ''}}`);\n\
+           return ['vitest.workspace', 'vitest.projects']\n\
+             .flatMap(name => ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs', 'json'].map(extension => resolve(beside, `${{name}}.${{extension}}`)))\n\
+             .find(existsSync);\n\
          }};\n\
          const supercovNodeSetup = supercovStrong ? 'vitestStrong.mjs' : 'vitest.mjs';\n\
          const vite = viteNamespace.default ?? viteNamespace;\n\
@@ -1317,13 +1335,13 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
          const supercovBrowserMode = (config) => Boolean(config?.test?.browser?.enabled);\n\
          const supercovSetupFile = (config) =>\n\
            supercovBrowserMode(config)\n\
-             ? '.supercov/node_modules/vitestBrowser.mjs'\n\
-             : `.supercov/node_modules/${{supercovNodeSetup}}`;\n\
+             ? supercovFile('node_modules/vitestBrowser.mjs')\n\
+             : supercovFile(`node_modules/${{supercovNodeSetup}}`);\n\
          // Evidence leaves the browser over Vitest's own command channel, so\n\
          // the command is registered only for the mode that uses it.\n\
          const supercovBrowserTest = (config) =>\n\
            supercovBrowserMode(config)\n\
-             ? {{ browser: {{ commands: supercovBrowserCommands(process.cwd()) }} }}\n\
+             ? {{ browser: {{ commands: supercovBrowserCommands() }} }}\n\
              : {{}};\n\
          // A server finds each file in this copy that is there, and serves\n\
          // what lies around the project. A browser's is made from this file\n\
@@ -1335,8 +1353,8 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
          // environment after Vitest has loaded file/glob/inline configs and\n\
          // applied --project, preserving the runner's own config semantics.\n\
          const configureProjects = (projects) => {{\n\
-           const nodeSetup = resolve(process.cwd(), `.supercov/node_modules/${{supercovNodeSetup}}`);\n\
-           const browserSetup = resolve(process.cwd(), '.supercov/node_modules/vitestBrowser.mjs');\n\
+           const nodeSetup = supercovFile(`node_modules/${{supercovNodeSetup}}`);\n\
+           const browserSetup = supercovFile('node_modules/vitestBrowser.mjs');\n\
            for (const project of projects ?? []) {{\n\
              const test = project.config;\n\
              const browser = Boolean(test.browser?.enabled);\n\
@@ -1344,7 +1362,7 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
              test.setupFiles = [setup, ...(test.setupFiles ?? []).filter(file => file !== nodeSetup && file !== browserSetup)];\n\
              test.maxConcurrency = 1;\n\
              if (browser) {{\n\
-               const commands = supercovBrowserCommands(process.cwd());\n\
+               const commands = supercovBrowserCommands();\n\
                test.browser.commands = {{ ...test.browser.commands, ...commands }};\n\
                // Browser instances can already exist when reporters initialize.\n\
                // Their parent generates the browser command exports.\n\
@@ -1369,17 +1387,18 @@ fn vitest_config(workspace: &Path, project: &CoverageProject) -> String {
            if (configured.length && collecting) process.__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS__?.('Vitest');\n\
          }};\n\
          export default async function supercovVitestConfig(env) {{\n\
-           const originalPath = process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG || discoveredConfig;\n\
            // By the loader the command names, as Vitest loaded this one.\n\
-           const loaded = originalPath ? await loadConfigFromFile(env, originalPath, process.cwd(), undefined, undefined, process.__SUPERCOV_VITEST_CONFIG_LOADER__) : undefined;\n\
+           const loaded = originalConfig ? await loadConfigFromFile(env, originalConfig, process.cwd(), undefined, undefined, process.__SUPERCOV_VITEST_CONFIG_LOADER__) : undefined;\n\
            const config = mergeConfig(loaded?.config ?? {{}}, {{\n\
-             cacheDir: resolve(process.cwd(), '.supercov/vitest-cache'),\n\
+             cacheDir: resolve(supercovFile('vitest-cache'), process.env.SUPERCOV_VITEST_PACKAGE ?? ''),\n\
              plugins: [{{ name: 'supercov:copy', configureServer: serveFromCopy }}],\n\
-             test: {{ setupFiles: [resolve(process.cwd(), supercovSetupFile(loaded?.config))], maxConcurrency: 1, ...supercovBrowserTest(loaded?.config) }},\n\
+             test: {{ setupFiles: [supercovSetupFile(loaded?.config)], maxConcurrency: 1, ...supercovBrowserTest(loaded?.config) }},\n\
            }});\n\
            supercovSkipCoverageThresholds(config.test?.coverage);\n\
            const configuredReporters = loaded?.config?.test?.reporters;\n\
            config.test ??= {{}};\n\
+           const workspace = config.test.projects || config.test.workspace ? undefined : supercovWorkspaceFile();\n\
+           if (workspace) config.test.workspace = workspace;\n\
            config.test.reporters = supercovStrong\n\
              ? [new SupercovReporter(configureProjects)]\n\
              : configuredReporters\n\
@@ -1489,51 +1508,15 @@ fn playwright_adapter(text: &str, project: &CoverageProject) -> String {
 
 /// The configuration Playwright runs with in the copy: the project's own,
 /// its paths in the copy, and Supercov's reporter.
-fn playwright_config(workspace: &Path, project: &CoverageProject) -> String {
-    let original = relocated_project_file(workspace, project, project.playwright_config.as_ref());
-    let original_import = if let Some(original) = &original {
-        // Relocated into the workspace by `relocated_project_file`.
-        let relative = original
-            .strip_prefix(workspace)
-            .expect("a relocated file is in the workspace")
-            .to_string_lossy()
-            .replace('\\', "/");
-        let specifier =
-            serde_json::to_string(&format!("../{relative}")).expect("plain data serializes");
-        // Playwright requires a config that is CommonJS and imports one that
-        // is a module. Importing a TypeScript config of a package without
-        // `"type": "module"` left its `import` statements in a module Node
-        // then ran as CommonJS ("Cannot use import statement outside a
-        // module", Playwright 1.60 on Node 24), so the wrapper loads the
-        // config the way Playwright itself would.
-        format!(
-            "import {{ existsSync, readFileSync }} from 'node:fs';\n\
-             import {{ createRequire }} from 'node:module';\n\
-             const originalFile = fileURLToPath(new URL({specifier}, import.meta.url));\n\
-             const originalIsModule = (() => {{\n\
-               if (/\\.m[jt]s$/.test(originalFile)) return true;\n\
-               if (/\\.c[jt]s$/.test(originalFile)) return false;\n\
-               for (let folder = dirname(originalFile); ; folder = dirname(folder)) {{\n\
-                 const manifest = resolve(folder, 'package.json');\n\
-                 if (existsSync(manifest)) {{\n\
-                   try {{ return JSON.parse(readFileSync(manifest, 'utf8')).type === 'module'; }} catch {{ return false; }}\n\
-                 }}\n\
-                 if (dirname(folder) === folder) return false;\n\
-               }}\n\
-             }})();\n\
-             // A library the config calls can look for the config where the\n\
-             // command says it is (playwright-bdd keeps its generated specs\n\
-             // beside it): Playwright has read its arguments, and they name\n\
-             // the project's own again.\n\
-             const configArgument = process.argv.lastIndexOf(process.env.SUPERCOV_GENERATED_PLAYWRIGHT_CONFIG);\n\
-             if (configArgument > 2 && process.argv[configArgument - 1] === '--config') process.argv[configArgument] = originalFile;\n\
-             const original = originalIsModule\n\
-               ? (await import(pathToFileURL(originalFile).href)).default\n\
-               : createRequire(import.meta.url)(originalFile);\n"
-        )
-    } else {
-        "const original = {};\n".into()
-    };
+fn playwright_config(project: &CoverageProject) -> String {
+    // From the copy's root, as the copy is seen from where the config runs: a
+    // test runner `docker exec` starts in a container the copy is mounted
+    // into sees it elsewhere, and found no tests in the host's path.
+    let discovered = project
+        .playwright_config
+        .as_ref()
+        .map(|config| within_project(project, config))
+        .map(|path| path.to_string_lossy().replace('\\', "/"));
     // A TypeScript config in a CommonJS package is transpiled to CommonJS and
     // imported here as its module namespace, `{ __esModule: true, default }`,
     // not as the config. Spreading the namespace lost `testDir`, `use` and
@@ -1541,14 +1524,47 @@ fn playwright_config(workspace: &Path, project: &CoverageProject) -> String {
     // namespace is unwrapped; a config that merely has a `default` key is not.
     format!(
         "import './node_modules/register.mjs';\n\
+         import {{ existsSync, readFileSync }} from 'node:fs';\n\
+         import {{ createRequire }} from 'node:module';\n\
          import {{ dirname, isAbsolute, relative, resolve }} from 'node:path';\n\
          import {{ fileURLToPath, pathToFileURL }} from 'node:url';\n\
-         {original_import}\
+         const runtimeProjectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');\n\
+         // This Playwright's own, where it is another than the run found, or a\n\
+         // directory without one (playwrightEntry.cjs).\n\
+         const originalPath = process.env.SUPERCOV_PLAYWRIGHT_OWN_CONFIG ?? {discovered};\n\
+         const originalFile = originalPath && !originalPath.endsWith('/') ? resolve(runtimeProjectRoot, originalPath) : undefined;\n\
+         const originalDirectory = originalFile ? dirname(originalFile) : resolve(runtimeProjectRoot, originalPath);\n\
+         // Playwright requires a config that is CommonJS and imports one that\n\
+         // is a module. Importing a TypeScript config of a package without\n\
+         // `\"type\": \"module\"` left its `import` statements in a module Node\n\
+         // then ran as CommonJS (\"Cannot use import statement outside a\n\
+         // module\", Playwright 1.60 on Node 24), so the wrapper loads the\n\
+         // config the way Playwright itself would.\n\
+         const originalIsModule = (() => {{\n\
+           if (!originalFile || /\\.c[jt]s$/.test(originalFile)) return false;\n\
+           if (/\\.m[jt]s$/.test(originalFile)) return true;\n\
+           for (let folder = originalDirectory; ; folder = dirname(folder)) {{\n\
+             const manifest = resolve(folder, 'package.json');\n\
+             if (existsSync(manifest)) {{\n\
+               try {{ return JSON.parse(readFileSync(manifest, 'utf8')).type === 'module'; }} catch {{ return false; }}\n\
+             }}\n\
+             if (dirname(folder) === folder) return false;\n\
+           }}\n\
+         }})();\n\
+         // A library the config calls can look for the config where the\n\
+         // command says it is (playwright-bdd keeps its generated specs\n\
+         // beside it): Playwright has read its arguments, and they name\n\
+         // the project's own again.\n\
+         const configArgument = process.argv.lastIndexOf(process.env.SUPERCOV_GENERATED_PLAYWRIGHT_CONFIG);\n\
+         if (originalFile && configArgument > 2 && process.argv[configArgument - 1] === '--config') process.argv[configArgument] = originalFile;\n\
+         const original = !originalFile\n\
+           ? {{}}\n\
+           : originalIsModule\n\
+           ? (await import(pathToFileURL(originalFile).href)).default\n\
+           : createRequire(import.meta.url)(originalFile);\n\
          const configExport = original && original.__esModule === true && Object.prototype.hasOwnProperty.call(original, 'default') ? original.default : original;\n\
          const resolvedValue = typeof configExport === 'function' ? await configExport({{ command: 'test', mode: 'test' }}) : configExport;\n\
          const resolved = resolvedValue ?? {{}};\n\
-         const runtimeProjectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');\n\
-         const originalDirectory = resolve(runtimeProjectRoot, {});
          const sourceProjectRoot = process.env.SUPERCOV_SOURCE_PROJECT_ROOT;\n\
          const runtimePath = value => {{\n\
            if (!value) return value;\n\
@@ -1579,6 +1595,12 @@ fn playwright_config(workspace: &Path, project: &CoverageProject) -> String {
              const directory = resolve(process.cwd(), process.env.SUPERCOV_EVIDENCE_DIR);\n\
              mkdirSync(directory, {{ recursive: true }});\n\
              const file = resolve(directory, 'playwright-configuration.json');\n\
+             // Several configurations' together, each by its name.\n\
+             if (process.env.SUPERCOV_PLAYWRIGHT_OWN_CONFIG !== undefined) {{\n\
+               const before = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {{}};\n\
+               const all = before.supercovConfigurations ?? (existsSync(file) ? {{ '': before }} : {{}});\n\
+               text = JSON.stringify({{ supercovConfigurations: {{ ...all, [originalPath]: JSON.parse(text) }} }});\n\
+             }}\n\
              writeFileSync(`${{file}}.${{process.pid}}`, text);\n\
              renameSync(`${{file}}.${{process.pid}}`, file);\n\
            }} catch {{}}\n\
@@ -1604,29 +1626,17 @@ fn playwright_config(workspace: &Path, project: &CoverageProject) -> String {
          export default supercovStrong\n\
            ? (await import('./node_modules/playwrightStrong.mjs')).strongConfig(normalized, runtimeProjectRoot, resolve(runtimeProjectRoot, '.supercov/node_modules/playwrightStrongReporter.mjs'))\n\
            : {{ ...normalized, reporter: [...reporters, [coverageReporter]] }};\n",
-        // Relative to the copy, as it is seen from where the config runs: a
-        // test runner `docker exec` starts in a container the copy is mounted
-        // into sees it elsewhere, and found no tests in the host's path.
-        serde_json::to_string(
-            &original
-                .as_ref()
-                .and_then(|path| path.parent())
-                .unwrap_or(workspace)
-                .strip_prefix(workspace)
-                .expect("a relocated file is in the workspace")
-                .to_string_lossy()
-                .replace('\\', "/")
-        )
-        .expect("plain data serializes")
+        discovered = serde_json::to_string(&discovered.unwrap_or_default())
+            .expect("plain data serializes"),
     )
 }
 
 /// The commands a browser hands its evidence to Node with, in Vitest's
 /// Browser Mode.
 const VITEST_COMMANDS: &str = "import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';\n\
-import { relative, resolve, sep } from 'node:path';\n\
+import { resolve } from 'node:path';\n\
 import { atomicWriteFileSync } from './node_modules/atomic.cjs';\n\
-import { inferTestProvenance } from './node_modules/provenance.cjs';\n\
+import { inferTestProvenance, testFileName } from './node_modules/provenance.cjs';\n\
 // Browser Mode runs the test file in the browser, where none of this is\n\
 // reachable: no node:fs to write evidence, no project root to relativise a\n\
 // path against, no env to read. Vitest's own browser command channel carries\n\
@@ -1635,7 +1645,7 @@ import { inferTestProvenance } from './node_modules/provenance.cjs';\n\
 // awaited as part of the test, and node learns the test file from Vitest\n\
 // rather than from the browser realm, which cannot be trusted to name it.\n\
 const supercovEvidenceSuffix = /^[A-Za-z0-9._-]+$/;\n\
-export function supercovBrowserCommands(root) {\n\
+export function supercovBrowserCommands() {\n\
   return {\n\
     __supercovEvidence(context, payload, suffix) {\n\
       const evidenceDirectory = process.env['SUPERCOV_EVIDENCE_DIR'];\n\
@@ -1646,7 +1656,7 @@ export function supercovBrowserCommands(root) {\n\
       if (typeof suffix !== 'string' || !supercovEvidenceSuffix.test(suffix))\n\
         throw new Error('Supercov refused an unusable evidence suffix: ' + suffix);\n\
       const absolute = context.testPath;\n\
-      const testFile = absolute ? relative(root, absolute).split(sep).join('/') : undefined;\n\
+      const testFile = absolute ? testFileName(absolute) : undefined;\n\
       const projectName = payload.projectName ?? context.project?.name;\n\
       delete payload.projectName;\n\
       // The browser has no environment to read, so the run identity is stamped\n\
@@ -1661,21 +1671,24 @@ export function supercovBrowserCommands(root) {\n\
           explicitKind: process.env['SUPERCOV_TEST_KIND'],\n\
         }),\n\
       });\n\
-      const directory = resolve(root, evidenceDirectory, suffix);\n\
+      // Two packages' files can have one id.\n\
+      const inPackage = (process.env.SUPERCOV_VITEST_PACKAGE ?? '').replace(/[^A-Za-z0-9]/g, character => '_' + character.charCodeAt(0));\n\
+      const directory = resolve(evidenceDirectory, inPackage + suffix);\n\
       mkdirSync(directory, { recursive: true });\n\
       atomicWriteFileSync(resolve(directory, 'mcdc.json'), JSON.stringify(complete) + '\\n');\n\
     },\n\
-    // A strong pass's job (strongJob.cjs): which mutant the browser switches\n\
-    // on before the test file loads, and which of its tests run.\n\
-    __supercovStrongJob(context) {\n\
+    // The package Vitest started in, and a strong pass's job (strongJob.cjs):\n\
+    // which mutant the browser switches on before the test file loads, and\n\
+    // which of its tests run.\n\
+    __supercovStart(context) {\n\
       const path = process.env['SUPERCOV_STRONG_JOB'];\n\
-      if (!path) return null;\n\
       const absolute = context.testPath;\n\
-      return {\n\
+      const strong = path ? {\n\
         mutant: process.env['SUPERCOV_ACTIVE_MUTANT'] ?? '-',\n\
-        file: absolute ? relative(root, absolute).split(sep).join('/') : undefined,\n\
+        file: absolute ? testFileName(absolute) : undefined,\n\
         job: JSON.parse(readFileSync(path, 'utf8')),\n\
-      };\n\
+      } : undefined;\n\
+      return { package: process.env['SUPERCOV_VITEST_PACKAGE'], strong };\n\
     },\n\
     // The mutant passed its hit limit in the browser, which can write nothing.\n\
     __supercovMutantTimeout(context, mutant) {\n\
@@ -2545,9 +2558,7 @@ impl MadeFrontend<'_> {
             (AUTHORED_SIZES.into(), sizes.into()),
             (
                 PLAYWRIGHT_CONFIG.into(),
-                playwright_config(workspace, self.project)
-                    .into_bytes()
-                    .into(),
+                playwright_config(self.project).into_bytes().into(),
             ),
             (
                 VITEST_CONFIG.into(),
@@ -3706,7 +3717,7 @@ for (const x of [1]) { break; }\n";
         // Evidence leaves the browser over Vitest's own command channel. The
         // dev-server endpoint this replaced was reachable by anything loaded in
         // that realm and took the test file's identity on the browser's word.
-        assert!(adapter.contains("export function supercovBrowserCommands(root)"));
+        assert!(adapter.contains("export function supercovBrowserCommands()"));
         assert!(adapter.contains("__supercovEvidence(context, payload, suffix)"));
         assert!(adapter.contains("const absolute = context.testPath;"));
         assert!(!adapter.contains("configureServer"), "{adapter}");
@@ -3737,10 +3748,10 @@ for (const x of [1]) { break; }\n";
         .unwrap();
         let config = vitest_config(&workspace, &project);
         assert!(config.contains("config?.test?.browser?.enabled"));
-        assert!(config.contains("'.supercov/node_modules/vitestBrowser.mjs'"));
-        assert!(config.contains("`.supercov/node_modules/${supercovNodeSetup}`"));
+        assert!(config.contains("supercovFile('node_modules/vitestBrowser.mjs')"));
+        assert!(config.contains("supercovFile(`node_modules/${supercovNodeSetup}`)"));
         // The command exists only for the mode that uses it.
-        assert!(config.contains("browser: { commands: supercovBrowserCommands(process.cwd()) }"));
+        assert!(config.contains("browser: { commands: supercovBrowserCommands() }"));
         assert!(config.contains("...supercovBrowserTest(loaded?.config)"));
     }
 

@@ -5,7 +5,7 @@
 // probe a test reaches is counted as background. Node runs this from
 // register.mjs before the CLI parses argv; Bun loads no Node preload, so its
 // adapter does instead.
-const { dirname, resolve } = require("node:path");
+const { dirname, relative, resolve, sep } = require("node:path");
 const { files, installRuntime, modules } = require("./processStart.cjs");
 const { existsSync, readFileSync, realpathSync } = files;
 
@@ -19,6 +19,58 @@ function takeOperands() {
     return at < 0 ? [] : process.argv.splice(at);
 }
 
+/** The directory a Vitest command runs in: `--root`'s, or its own. */
+function vitestRoot(args) {
+    for (const [index, argument] of args.entries()) {
+        const [, value] = /^(?:--root|-r)(?:=(.*))?$/.exec(argument) ?? [undefined, undefined];
+        if (value !== undefined || argument === "--root" || argument === "-r")
+            return resolve(value ?? args[index + 1] ?? "");
+    }
+    return process.cwd();
+}
+
+/**
+ * Vitest started in `root`, a directory of the project: the package's own
+ * tests, by its own configuration. Tests' ids say the package
+ * (provenance.cjs), and the generated config loads the configuration Vitest
+ * finds there: `false` for none, and nothing said where it is the project's.
+ */
+function enterVitestPackage(root, project, entrypoint) {
+    const inside = relative(project, root).split(sep).join("/");
+    process.__SUPERCOV_VITEST_PACKAGE_CONFIG__ = undefined;
+    delete process.env.SUPERCOV_VITEST_PACKAGE;
+    if (!inside || inside === ".." || inside.startsWith("../") || resolve(root) !== resolve(project, inside))
+        return;
+    process.env.SUPERCOV_VITEST_PACKAGE = inside;
+    // Someone's own choice for the run.
+    if (process.env.SUPERCOV_VITEST_CONFIG)
+        return;
+    // From 5 on Vitest looks nowhere else; before, in each directory above.
+    let above = true;
+    try {
+        const { version } = JSON.parse(readFileSync(resolve(dirname(realpathSync(entrypoint)), "package.json"), "utf8"));
+        above = Number(version.split(".")[0]) < 5;
+    }
+    catch {
+        // One of another layout.
+    }
+    for (let directory = root; directory !== project; directory = dirname(directory)) {
+        for (const name of ["vitest.config", "vite.config"]) {
+            for (const extension of ["ts", "mts", "cts", "js", "mjs", "cjs"]) {
+                const config = resolve(directory, `${name}.${extension}`);
+                if (existsSync(config)) {
+                    process.__SUPERCOV_VITEST_PACKAGE_CONFIG__ = config;
+                    return;
+                }
+            }
+        }
+        if (!above) {
+            process.__SUPERCOV_VITEST_PACKAGE_CONFIG__ = false;
+            return;
+        }
+    }
+}
+
 /** Point a Vitest process at the run's generated config. */
 function useGeneratedVitestConfig(entrypoint) {
     const generatedVitestConfig = process.env.SUPERCOV_GENERATED_VITEST_CONFIG;
@@ -29,14 +81,20 @@ function useGeneratedVitestConfig(entrypoint) {
     // the Jest matcher registry symbol and intentionally cannot coexist there.
     process.env.SUPERCOV_INSIDE_VITEST = "1";
     const operands = takeOperands();
+    const root = vitestRoot(process.argv.slice(2));
+    const project = dirname(dirname(resolve(generatedVitestConfig)));
+    enterVitestPackage(root, project, entrypoint);
     let originalConfig;
+    // Started again with this run's configuration, it keeps the one it named.
+    let named = false;
     for (let index = 2; index < process.argv.length; index += 1) {
         const argument = process.argv[index];
         if (argument === "--config" || argument === "-c") {
             const configured = process.argv[index + 1];
             const resolvedConfig = configured
-                ? resolve(process.cwd(), configured)
+                ? resolve(root, configured)
                 : undefined;
+            named = true;
             if (resolvedConfig && resolvedConfig !== resolve(generatedVitestConfig)) {
                 originalConfig = resolvedConfig;
             }
@@ -44,7 +102,8 @@ function useGeneratedVitestConfig(entrypoint) {
             index -= 1;
         }
         else if (argument?.startsWith("--config=")) {
-            const resolvedConfig = resolve(process.cwd(), argument.slice("--config=".length));
+            const resolvedConfig = resolve(root, argument.slice("--config=".length));
+            named = true;
             if (resolvedConfig !== resolve(generatedVitestConfig)) {
                 originalConfig = resolvedConfig;
             }
@@ -71,6 +130,10 @@ function useGeneratedVitestConfig(entrypoint) {
     if (originalConfig) {
         process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG = originalConfig;
     }
+    else if (!named) {
+        // The command that started this one may have named one of its own.
+        delete process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG;
+    }
     process.argv.push("--config", generatedVitestConfig);
     // Reporters named here take the place of all a config has, and with them
     // went Supercov's own, which sets up the projects a config lists, says how
@@ -93,12 +156,18 @@ function useGeneratedVitestConfig(entrypoint) {
     // from collecting the others (its adapter would skip their tests).
     const job = process.env.SUPERCOV_STRONG_JOB;
     if (job) {
+        let files;
         try {
-            process.argv.push(...Object.keys(JSON.parse(readFileSync(job, "utf8")).files ?? {}));
+            files = Object.keys(JSON.parse(readFileSync(job, "utf8")).files ?? {});
         }
         catch {
             // Without its job the adapter runs every test.
         }
+        const here = files?.map((file) => relative(root, resolve(project, file)).split(sep).join("/")).filter((file) => !file.startsWith("../"));
+        // Another package's: nothing of this one's runs.
+        if (files?.length && !here.length)
+            process.exit(0);
+        process.argv.push(...here ?? []);
     }
     process.argv.push(...operands);
     if (process.env.SUPERCOV_DEBUG === "1") {
@@ -244,4 +313,4 @@ function useGeneratedJestConfig() {
     process.argv.push("--config", generatedJestConfig, ...operands);
 }
 
-module.exports = { adaptRunnerEntry, takeOperands, useGeneratedJestConfig };
+module.exports = { adaptRunnerEntry, enterVitestPackage, takeOperands, useGeneratedJestConfig, vitestRoot };

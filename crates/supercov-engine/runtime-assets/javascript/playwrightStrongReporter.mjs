@@ -12,7 +12,7 @@
 import { appendFileSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { specFile } from "./provenance.cjs";
+import { playwrightTestId, specFile } from "./provenance.cjs";
 import { attemptPath, baselineOf, entries, invocation, EVERYWHERE, firstWords, stripAnsi, giveVerdict, key, loadPass, outcomeOf, placeOf, queuedWork, ranByRequests, readJson, reasonOf, serialFile, settleAttempt, strongPass, unreached, verdictOf, withoutCopy, writeJson } from "./playwrightStrong.mjs";
 
 // How often, at most, the status file is written.
@@ -99,11 +99,11 @@ export default class SupercovPlaywrightStrongReporter {
             copies += 1;
             if (withoutCopy(test.titlePath()).copy)
                 continue;
-            writeJson(`${this.pass.round}/originals/${key(placeOf(test))}`, test.id);
-            if (this.work.tests[test.id]?.jobs) {
-                this.held.push(test.id);
+            writeJson(`${this.pass.round}/originals/${key(playwrightTestId(placeOf(test)))}`, playwrightTestId(test.id));
+            if (this.work.tests[playwrightTestId(test.id)]?.jobs) {
+                this.held.push(playwrightTestId(test.id));
                 if (serialFile(specFile(test)))
-                    this.serial.add(test.id);
+                    this.serial.add(playwrightTestId(test.id));
             }
         }
         this.copies = copies;
@@ -137,7 +137,7 @@ export default class SupercovPlaywrightStrongReporter {
         if (!this.begun && this.work?.kind !== "alone")
             markStartedWithoutMutant(this.pass);
         this.begun = true;
-        this.running.set(test.id, { title: test.title, begunAt: Date.now() });
+        this.running.set(playwrightTestId(test.id), { title: test.title, begunAt: Date.now() });
         this.writeStatus(false);
     }
     onError(error) {
@@ -158,8 +158,8 @@ export default class SupercovPlaywrightStrongReporter {
     onTestEnd(test, result) {
         if (!this.pass)
             return;
-        this.running.delete(test.id);
-        const path = attemptPath(this.pass, invocation(), test.id);
+        this.running.delete(playwrightTestId(test.id));
+        const path = attemptPath(this.pass, invocation(), playwrightTestId(test.id));
         let attempt;
         try {
             attempt = readJson(path);

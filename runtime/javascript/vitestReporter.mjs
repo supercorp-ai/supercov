@@ -6,19 +6,18 @@ import { setImmediate } from "node:timers";
 import { fileURLToPath } from "node:url";
 // Supercov's own files as this process has them, past Node's loader.
 const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
-const { inferTestProvenance, testTags } = part("./provenance.cjs");
+const { inferTestProvenance, testFileName, testTags, vitestId } = part("./provenance.cjs");
 const { appendEvidenceRecords, writeFileWhole, ownCrypto } = part("./atomic.cjs");
 // Before a test can replace one of its functions.
 ownCrypto();
 let lastModule = {};
 function sourcePath(moduleId) {
     // Vitest tells of one test after another of a module.
-    const directory = process.cwd();
-    if (moduleId !== lastModule.moduleId || directory !== lastModule.directory) {
+    if (moduleId !== lastModule.moduleId) {
         const absolute = moduleId.startsWith("file:")
             ? fileURLToPath(moduleId)
             : moduleId;
-        lastModule = { moduleId, directory, path: relative(directory, absolute).split(sep).join("/") };
+        lastModule = { moduleId, path: testFileName(absolute) };
     }
     return lastModule.path;
 }
@@ -161,7 +160,7 @@ export default class SupercovVitestReporter {
         const testFile = sourcePath(testCase.module.moduleId);
         const retry = diagnostic?.retryCount ?? 0;
         const payload = {
-            testId: `vitest:${testCase.id}`,
+            testId: vitestId(testCase.id),
             test: testCase.fullName,
             testFile,
             title: testCase.name,
@@ -207,7 +206,7 @@ export default class SupercovVitestReporter {
                 }
                 const expectedFailure = Boolean(task.fails ?? task.options?.fails);
                 const payload = {
-                    testId: `vitest:${task.id ?? names.join(" > ")}`,
+                    testId: vitestId(task.id ?? names.join(" > ")),
                     test: names.join(" > "),
                     testFile,
                     title: task.name ?? names.at(-1) ?? "test",

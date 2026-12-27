@@ -12,18 +12,9 @@
 // null. A file in `known` (every test file of the measured run) and not in
 // `files` runs none. Any other file -- a helper the runner loads as a test
 // file, a file the measured run did not have -- runs as written.
-const { relative, sep } = require("node:path");
-const { fileURLToPath } = require("node:url");
-const { readFileSync } = require("./processStart.cjs").files;
+const { files: { readFileSync }, localFile } = require("./processStart.cjs");
 
 const jobKey = Symbol.for("supercov.strongJob");
-
-function localFile(file) {
-    if (!file)
-        return undefined;
-    const absolute = String(file).startsWith("file:") ? fileURLToPath(file) : String(file);
-    return relative(process.cwd(), absolute).split(sep).join("/");
-}
 
 function read() {
     const path = typeof process !== "undefined" ? process.env?.SUPERCOV_STRONG_JOB : undefined;

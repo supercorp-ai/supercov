@@ -1,0 +1,3 @@
+- In a repository of packages, each package's Vitest and Playwright now run with that package's own configuration (`npm test --workspaces`, `pnpm -r test`, `playwright test -c <config>`). They ran with the root's, which failed or ran the wrong tests.
+- JavaScript tests of one name, in files of one name in two packages, are now two tests, each with its own coverage and mutants. They were recorded as one.
+- Vitest 2 and 3: projects listed in a `vitest.workspace` file are found again. Every test file ran with the root configuration alone, or `--project` found none.
