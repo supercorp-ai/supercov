@@ -1,0 +1,20 @@
+diff --git a/tests/conftest.py b/tests/conftest.py
+index e225ab9..e8f8f88 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -47,3 +47,15 @@ def choice_loader(dict_loader, package_loader):
+ def prefix_loader(filesystem_loader, dict_loader):
+     """returns a PrefixLoader"""
+     return loaders.PrefixLoader({"a": filesystem_loader, "b": dict_loader})
++
++
++import gc
++import random
++
++gc.disable()
++
++
++@pytest.fixture(autouse=True)
++def seeded():
++    random.seed(0)
++    yield

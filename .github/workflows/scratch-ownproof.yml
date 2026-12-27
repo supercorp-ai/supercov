@@ -1,0 +1,58 @@
+name: scratch own time
+on:
+  push:
+    branches: [scratch/ownproof]
+concurrency: { group: scratch-ownproof, cancel-in-progress: true }
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: |
+          mkdir -p out
+          cargo build -q --profile measure -p supercov && cp target/measure/supercov out/new
+          git checkout -q 5ea677a7d601990a234ae4304ed81993536bfe63
+          cargo build -q --profile measure -p supercov && cp target/measure/supercov out/old
+      - uses: actions/upload-artifact@v4
+        with: { name: out, path: out }
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: markdown-it, repo: markdown-it/markdown-it, ref: "14.1.0", setup: "npm install --no-audit --no-fund --silent", test: "npx mocha --ignore test/pathological.mjs --ignore test/cjs.js" }
+          - { name: express, repo: expressjs/express, ref: "v5.1.0", setup: "npm install --no-audit --no-fund --silent && sudo sysctl -q -w net.ipv4.tcp_max_tw_buckets=0", test: "npm test" }
+          - { name: commander, repo: tj/commander.js, ref: "v12.1.0", setup: "npm ci --no-audit --no-fund --silent && npm i --silent --no-save jest", test: "npx jest" }
+          - { name: ufo, repo: unjs/ufo, ref: "v1.5.4", setup: "npx --yes pnpm@9.15.4 install --frozen-lockfile", test: "npx vitest run" }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { name: out, path: "${{ runner.temp }}/out" }
+      - if: matrix.ruby
+        uses: ruby/setup-ruby@v1
+        with: { ruby-version: "${{ matrix.ruby }}" }
+      - name: compare
+        env: { MEASURED: "${{ matrix.test }}", LC_ALL: C.UTF-8 }
+        run: |
+          chmod +x $RUNNER_TEMP/out/old $RUNNER_TEMP/out/new; mkdir -p $RUNNER_TEMP/ans; W=$PWD; R=$RUNNER_TEMP
+          git clone -q --depth 1 --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }} $R/p; cd $R/p
+          ${{ matrix.setup }}
+          n=0
+          for b in old new old new; do n=$((n+1))
+            $R/out/$b -- $MEASURED > $R/log 2>&1 || tail -40 $R/log
+            grep -E "coverage|timings" $R/log | head -3
+            id=$(ls -t .supercov/runs | grep run_ | head -1)
+            node $W/scripts/speed/answers.mjs $R/out/$b $PWD $id $R/ans/ans-$n.json | tail -1
+          done
+          python3 -I $W/st/cmp.py $R/ans | cut -c1-700; bad=${PIPESTATUS[0]}
+          # One checkout and store for both: what a run keeps is read by either.
+          rm -rf .supercov
+          python3 -I $W/st/lin.py 25 $R/out/old $R/p $R/out/new $R/p "$MEASURED"
+          exit $bad
