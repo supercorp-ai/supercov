@@ -50,6 +50,11 @@ const TOGETHER: usize = 1000;
 /// How often a failure has to come back that has also come without a mutant.
 const TIMES: usize = 5;
 
+/// How many times the tests of a mutant are run with it and without it, where
+/// they fail now and then, and how many of those have to fail for it to count.
+const TRIED: usize = 10;
+const OFTEN: usize = TIMES - 2;
+
 /// How often a test process is looked at.
 const LOOK: Duration = Duration::from_millis(5);
 
@@ -549,6 +554,7 @@ fn bundles_of(built: &Built) -> Vec<Bundle> {
     let said = built.toolchain.run("swift", &words, Some(&built.from));
     let said = said.map(|said| String::from_utf8_lossy(&said.stdout).trim().to_owned());
     // Without any, only the user's own command can run the tests.
+    // fault-site: swift-judge.bundles
     let entries = said.ok().and_then(|place| fs::read_dir(place).ok());
     let mut bundles = entries
         .into_iter()
@@ -639,11 +645,12 @@ impl Trial<'_> {
         for (mutant, line) in alone {
             let started = Instant::now();
             let mut said = self.tried(mutant);
-            // Where no test fails by itself, they are to each time they run.
-            if let Said::Killed { by, .. } = &said
-                && !self.again(mutant, *by)
-            {
-                said = self.not_each_time(mutant).unwrap_or(said);
+            let compares = match &said {
+                Said::Killed { by, .. } => !self.again(mutant, *by),
+                said => *said == Said::Survived && !line.is_empty(),
+            };
+            if compares {
+                said = self.compared(mutant, false);
             }
             if !line.is_empty() && !matches!(said, Said::Killed { .. }) {
                 self.noise
@@ -671,9 +678,7 @@ impl Trial<'_> {
             }
             doubts += 1;
             let started = Instant::now();
-            if let Some(said) = self.not_each_time(mutant) {
-                self.record(mutant, &said, started);
-            }
+            self.record(mutant, &self.compared(mutant, true), started);
         }
         doubts
     }
@@ -686,10 +691,29 @@ impl Trial<'_> {
         ended.any(|ended| matches!(ended, Ended::Late(_)))
     }
 
-    /// What is said of a mutant whose tests failed twice, once they do not.
-    fn not_each_time(&self, mutant: &Judged) -> Option<Said> {
-        let mut said = (2..TIMES).map(|_| self.tried(mutant));
-        said.find(|said| !matches!(said, Said::Killed { .. } | Said::Late(_)))
+    /// What is said of a mutant whose tests may have failed by chance. What
+    /// they do can hang on chance with it, as the order of a set does, and it
+    /// is what makes them fail then: so they are to fail several times with it
+    /// and never without it, unless they failed `each_time` and still do.
+    fn compared(&self, mutant: &Judged, each_time: bool) -> Said {
+        let (mut noticed, mut other) = (Vec::new(), Vec::new());
+        while noticed.len() < OFTEN && other.len() <= TRIED - OFTEN {
+            match self.tried(mutant) {
+                said @ (Said::Killed { .. } | Said::Late(_)) => noticed.push(said),
+                said => other.push(said),
+            }
+        }
+        let without = Judged {
+            id: mutant.id,
+            number: NONE,
+            tests: mutant.tests.clone(),
+            outside: mutant.outside,
+        };
+        let is_its_own = noticed.len() == OFTEN
+            && (each_time && other.is_empty()
+                || (0..TRIED).all(|_| self.tried(&without) == Said::Survived));
+        let said = if is_its_own { noticed } else { other };
+        said.into_iter().next_back().unwrap_or(Said::Survived)
     }
 
     pub(crate) fn record(&self, mutant: &Judged, said: &Said, started: Instant) {
@@ -733,8 +757,11 @@ impl Trial<'_> {
     }
 
     fn asked(&self, mutant: &Judged, by_suite: bool) -> Said {
-        let mut unclear = false;
-        for start in self.starts_of(&mutant.tests, by_suite) {
+        let starts = self.starts_of(&mutant.tests, by_suite);
+        // One whose bundle is nowhere to be found cannot be started by itself.
+        let started = starts.iter().map(|start| start.tests.len()).sum::<usize>();
+        let mut unclear = started < mutant.tests.len();
+        for start in starts {
             match self.twice_late(&start, mutant.number) {
                 Ended::Passed => {}
                 Ended::Short => unclear = true,
@@ -1090,6 +1117,17 @@ pub(crate) fn watched(
     };
     command.stdin(Stdio::null()).stdout(write).stderr(other);
     process_group(command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: it only sets a limit of the new process.
+        unsafe {
+            command.pre_exec(|| {
+                crate::child_signal_guard::leave_no_core();
+                Ok(())
+            });
+        }
+    }
     let started = Instant::now();
     // fault-site: swift-judge.start
     let launched = command.launch();
@@ -1263,6 +1301,12 @@ mod tests {
         let most = u64::MAX;
         let passed = "echo 'Executed 2 tests, with 0 failures'";
         assert_eq!(sh(passed, 9, most, true), (Ended::Passed, 2));
+        // A crash is over at once, whatever would keep what it leaves.
+        #[cfg(target_os = "linux")]
+        {
+            let limited = "grep -Eq 'core file size +1 +1 ' /proc/self/limits";
+            assert_eq!(sh(limited, 9, most, true).0, Ended::Passed);
+        }
         // What closed its output has not ended.
         let quiet = "exec >&- 2>&-; sleep 0.1";
         assert_eq!(sh(quiet, 9, most, true), (Ended::Passed, 0));

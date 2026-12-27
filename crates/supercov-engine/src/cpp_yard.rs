@@ -207,9 +207,8 @@ impl Yard {
             let (_, levels) = &self.known[&directory];
             let inner = levels.iter().skip(1);
             let inner = inner.map(|level| level.private.file_name()).chain([None]);
-            for (level, inner) in levels.iter().zip(inner) {
-                self.put_back(level, inner.map(OsString::from));
-            }
+            let levels = levels.iter().zip(inner);
+            levels.for_each(|(level, inner)| self.put_back(level, inner.map(OsString::from)));
         }
     }
 
@@ -241,13 +240,15 @@ impl Yard {
 
     /// Whether this is what [`Self::place`] put there for a link.
     fn is_a_link(&self, entry: &std::fs::DirEntry) -> bool {
-        let Ok(about) = entry.metadata() else {
-            return false;
-        };
-        // Nothing tells a file from another name of it, but one that a run put
-        // there is new.
-        let named = cfg!(windows) && about.is_file() && !changed(&about, self.began);
-        about.is_symlink() || named
+        about(&entry.path()).is_some_and(|about| {
+            // Nothing tells a file from another name of it, but one that a run
+            // put there is new.
+            #[cfg(windows)]
+            if about.is_file() && !changed(&about, self.began) {
+                return true;
+            }
+            about.is_symlink()
+        })
     }
 
     /// A link to the original, or a real copy with its times.
@@ -263,12 +264,9 @@ impl Yard {
             }
             Some(about) if about.is_file() && about.len() < LARGE => {
                 // fault-site: cpp-yard.place.copy
-                if fs::copy(original, private).is_ok()
-                    && let Ok(file) = std::fs::File::options().append(true).open(private)
-                    && let Ok(time) = about.modified()
-                {
-                    let _ = file.set_modified(time);
-                }
+                let _ = fs::copy(original, private)
+                    .and_then(|_| std::fs::File::options().append(true).open(private))
+                    .and_then(|file| about.modified().and_then(|time| file.set_modified(time)));
             }
             _ => link(original, private),
         }
@@ -306,7 +304,8 @@ impl Yard {
 }
 
 fn link(original: &Path, private: &Path) {
-    if cfg!(windows) && original.is_file() {
+    #[cfg(windows)]
+    if original.is_file() {
         // Another drive has no names for it.
         let _ = std::fs::hard_link(original, private)
             .or_else(|_| fs::copy(original, private).map(drop));
@@ -321,17 +320,111 @@ fn remove(path: &Path) {
     // fault-site: cpp-yard.remove
     let _ = if about.as_ref().is_some_and(|about| about.is_dir()) {
         fs::remove_dir_all(path)
-    } else if cfg!(windows) && about.is_some_and(|about| about.is_symlink()) {
-        // A junction goes as a directory does.
-        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
     } else {
-        fs::remove_file(path)
+        // A junction goes as a directory does.
+        #[cfg(windows)]
+        let gone = fs::remove_dir(path).or_else(|_| fs::remove_file(path));
+        #[cfg(not(windows))]
+        let gone = fs::remove_file(path);
+        gone
     };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever a run does to a place, the next one finds it as it was.
+    #[test]
+    fn a_yard_is_put_back_whatever_became_of_it() {
+        let root =
+            std::env::temp_dir().join(format!("supercov-cpp-odd-yard-{}", std::process::id()));
+        let project = root.join("project");
+        let tests = project.join("tests");
+        std::fs::create_dir_all(tests.join("Testing")).unwrap();
+        std::fs::write(project.join("beside"), "beside").unwrap();
+        std::fs::write(tests.join("Testing/log"), "log").unwrap();
+        std::fs::write(tests.join("large"), "").unwrap();
+        let large = std::fs::File::options()
+            .write(true)
+            .open(tests.join("large"));
+        large.unwrap().set_len(LARGE).unwrap();
+        for made in ["made/deep", "empty", "bare"] {
+            std::fs::create_dir_all(tests.join(made)).unwrap();
+        }
+        for (file, text) in [
+            ("made/deep/a", "a"),
+            ("made/b", "b"),
+            ("one", "one"),
+            ("two", "two"),
+        ] {
+            std::fs::write(tests.join(file), text).unwrap();
+        }
+        let project = crate::workspace::canonicalize_simplified(project).unwrap();
+        let tests = project.join("tests");
+        let mut yard = Yard::new(root.join("yard"), SystemTime::UNIX_EPOCH + BEHIND);
+        yard.restore();
+
+        // Names of places, and what is none.
+        let within = tests.to_string_lossy().into_owned();
+        let private = yard.enter(&tests);
+        let at = private.to_string_lossy().into_owned();
+        for (value, expected) in [
+            (within.clone(), at.clone()),
+            (format!("--out={within}/one"), format!("--out={at}/one")),
+            ("a=b".to_owned(), "a=b".to_owned()),
+            ("one".to_owned(), "one".to_owned()),
+            ("/no/such/place".to_owned(), "/no/such/place".to_owned()),
+        ] {
+            let put = yard.path(&value, &project).replace('\\', "/");
+            assert_eq!(put, expected.replace('\\', "/"));
+        }
+
+        // A link is never what the tests wrote, nor is anything past the most
+        // that is looked at.
+        assert!(!yard.written(&private.join("Testing"), &mut MOST.clone()));
+        assert!(!yard.written(&tests.join("one"), &mut 0));
+        assert!(yard.written(&tests.join("one"), &mut 1));
+
+        std::thread::sleep(Duration::from_millis(60));
+        yard.begin();
+        yard.enter(&tests);
+        let swap = |file: &str| {
+            remove(&private.join(file));
+            std::fs::create_dir_all(private.join(file)).unwrap();
+        };
+        swap("one");
+        remove(&private.join("made"));
+        std::fs::write(private.join("made"), "now a file").unwrap();
+        remove(&private.join("empty"));
+        link(&tests.join("two"), &private.join("empty"));
+        remove(&private.join("Testing"));
+        std::fs::write(private.join("Testing"), "now a file").unwrap();
+        remove(&private.join("../beside"));
+        yard.restore();
+        let read = |name: &str| std::fs::read_to_string(private.join(name)).ok();
+        assert_eq!(read("one").as_deref(), Some("one"));
+        assert_eq!(read("two").as_deref(), Some("two"));
+        assert_eq!(read("made/deep/a").as_deref(), Some("a"));
+        assert_eq!(read("Testing/log").as_deref(), Some("log"));
+        assert_eq!(read("../beside").as_deref(), Some("beside"));
+
+        // The whole place gone, and an original that is no more.
+        yard.begin();
+        yard.enter(&tests);
+        remove(&private);
+        yard.restore();
+        assert_eq!(read("one").as_deref(), Some("one"));
+        yard.reset(&tests.join("none"), &private.join("one"));
+        yard.reset(&tests.join("bare"), &private.join("bare"));
+        // What is neither a file nor a directory has no copy.
+        let (odd, kept) = (root.join("odd"), private.join("kept"));
+        link(&tests.join("one"), &odd);
+        yard.place(&odd, &kept, true);
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "one");
+        yard.reset(&tests.join("one"), &private.join("none"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_yard_is_as_it_was_after_each_run() {

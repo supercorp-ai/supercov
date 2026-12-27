@@ -26,14 +26,14 @@ pub enum PhaseKind {
     Test,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ExecutionPhase {
     pub name: String,
     pub kind: PhaseKind,
     pub command: CommandSpec,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ExecutionPlan {
     pub preparation: Vec<ExecutionPhase>,
     pub test: ExecutionPhase,

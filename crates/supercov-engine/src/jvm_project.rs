@@ -31,15 +31,13 @@ const EXCLUDED_DIRECTORIES: &[&str] = &[
     "target",
 ];
 
-/// Files that pin what the build resolves to.
+/// Files that pin what the build resolves to, beside every Gradle script: one
+/// under another name is applied by path, or is a plugin of the build's own
+/// (`buildSrc/src/main/kotlin/conventions.gradle.kts`).
 const DEPENDENCY_FILES: &[&str] = &[
-    "build.gradle",
-    "build.gradle.kts",
     "gradle.properties",
     "libs.versions.toml",
     "pom.xml",
-    "settings.gradle",
-    "settings.gradle.kts",
     "gradle-wrapper.properties",
     "build.xml",
     "build.properties",
@@ -95,24 +93,104 @@ pub enum JvmBuild {
     Plain,
 }
 
-pub fn detect_build(root: &Path) -> JvmBuild {
-    if root.join("pom.xml").is_file() {
-        return JvmBuild::Maven;
-    }
-    for name in [
-        "build.gradle",
-        "build.gradle.kts",
-        "settings.gradle",
-        "settings.gradle.kts",
-    ] {
-        if root.join(name).is_file() {
-            return JvmBuild::Gradle;
+/// The build in `root` that `command` runs. Some projects keep files of more
+/// than one: a `pom.xml` for its users beside the Gradle build it is
+/// developed with. There it is the one the command starts, and the first of
+/// Maven, Gradle and Ant where the command does not say.
+pub fn detect_build(root: &Path, command: &[String]) -> JvmBuild {
+    const FILES: [(JvmBuild, &[&str]); 3] = [
+        (JvmBuild::Maven, &["pom.xml"]),
+        (
+            JvmBuild::Gradle,
+            &[
+                "build.gradle",
+                "build.gradle.kts",
+                "settings.gradle",
+                "settings.gradle.kts",
+            ],
+        ),
+        (JvmBuild::Ant, &["build.xml"]),
+    ];
+    let started = started_build(command);
+    let present = FILES
+        .iter()
+        .filter(|(_, names)| names.iter().any(|name| root.join(name).is_file()))
+        .map(|(build, _)| *build)
+        .collect::<Vec<_>>();
+    present
+        .iter()
+        .find(|build| started == Some(**build))
+        .or(present.first())
+        .copied()
+        .unwrap_or(JvmBuild::Plain)
+}
+
+/// The build tool a command names (`./gradlew test`, `mvn -o verify`), or a
+/// shell's one argument does (`sh -c "cd app && ./gradlew test"`); none for a
+/// script or a `make` target that starts one by itself.
+fn started_build(command: &[String]) -> Option<JvmBuild> {
+    command
+        .iter()
+        .flat_map(|argument| argument.split_whitespace())
+        .find_map(|word| {
+            let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+            let name = name
+                .strip_suffix(".bat")
+                .or(name.strip_suffix(".cmd"))
+                .unwrap_or(name);
+            match name {
+                "mvn" | "mvnw" | "mvnd" => Some(JvmBuild::Maven),
+                "gradle" | "gradlew" => Some(JvmBuild::Gradle),
+                "ant" => Some(JvmBuild::Ant),
+                _ => None,
+            }
+        })
+}
+
+/// The tasks a Gradle command runs, as it names them: its arguments less the
+/// flags and their values.
+pub(crate) fn gradle_tasks(command: &[String]) -> Vec<&str> {
+    let mut tasks = Vec::new();
+    let mut value = false;
+    for argument in command.get(1..).unwrap_or_default() {
+        if std::mem::take(&mut value) {
+            continue;
+        }
+        if argument.starts_with('-') {
+            // Flags whose value is the next argument; `-x :a:test` excludes a
+            // task rather than asking for it.
+            value = matches!(
+                argument.as_str(),
+                "-x" | "--exclude-task"
+                    | "--tests"
+                    | "-p"
+                    | "--project-dir"
+                    | "-c"
+                    | "--settings-file"
+                    | "-I"
+                    | "--init-script"
+                    | "-g"
+                    | "--gradle-user-home"
+            );
+        } else {
+            tasks.push(argument.as_str());
         }
     }
-    if root.join("build.xml").is_file() {
-        return JvmBuild::Ant;
+    tasks
+}
+
+/// The module a `src/main/...` or `src/test/...` path belongs to.
+///
+/// The build root for a single-project build, and the subdirectory holding
+/// that source set otherwise. Derived from the paths themselves rather than
+/// from the build file, because Maven's `<modules>` and Gradle's
+/// `settings.gradle` say the same thing in two languages and the layout says
+/// it in one.
+pub(crate) fn module_of(relative: &str) -> String {
+    match relative.find("src/") {
+        Some(0) | None => ".".to_owned(),
+        Some(at) => relative[..at].trim_end_matches('/').to_owned(),
     }
-    JvmBuild::Plain
 }
 
 /// Whether `relative` of a Gradle build in `root` is one of its projects: it
@@ -164,22 +242,26 @@ fn language_of(name: &str) -> Option<JvmLanguage> {
     None
 }
 
+/// The source set a path is in, `src/<sourceSet>/<language>/...`: `main`,
+/// `test`, or a custom one a project defined.
+pub(crate) fn source_set_of(relative: &str) -> Option<&str> {
+    let mut parts = relative.split('/').skip_while(|part| *part != "src");
+    parts.next()?;
+    parts.next()
+}
+
 /// Maven and Gradle both mean the same thing by these paths, and have for
 /// long enough that the convention is more reliable than any name-based guess.
 fn role(relative: &str) -> Option<&'static str> {
-    // `src/<sourceSet>/<language>/...`, where the source set is `main`,
-    // `test`, or a custom one a project defined.
-    let mut parts = relative.split('/').skip_while(|part| *part != "src");
-    parts.next()?;
-    Some(match parts.next()? {
+    Some(match source_set_of(relative)? {
         "test" | "integrationTest" | "testFixtures" => "test",
         "main" => "main",
         // A Kotlin Multiplatform project names its source sets by target:
         // `jvmMain` builds for the JVM and nothing else, so it is measured
         // like any other main. `commonMain` builds for every target the
         // project declares, and a probe there is a call to a runtime that
-        // exists only on the JVM -- so it is measured only where the JVM
-        // is the only target, which `discover_jvm_files` decides.
+        // exists only on the JVM -- so it is measured only where the command
+        // builds it for the JVM alone (`shared_is_built_for_the_jvm`).
         "jvmMain" => "main",
         "commonMain" => "common",
         // Tests are never instrumented on the JVM -- attribution comes
@@ -282,47 +364,92 @@ impl AntLayout {
     }
 }
 
-/// Whether the JVM is the only target this build produces.
-///
-/// A Kotlin Multiplatform build compiles `commonMain` for every target it
-/// declares. Instrumenting it inserts a call to a runtime that exists on the
-/// JVM and nowhere else, so where anything but the JVM is declared that source
-/// is left alone: losing its coverage is a cost, and breaking the build that
-/// produces the other targets is not a trade worth making.
-fn targets_only_the_jvm(root: &Path) -> bool {
-    let mut text = String::new();
-    for name in ["build.gradle.kts", "build.gradle", "pom.xml"] {
-        if let Ok(own) = crate::fault_fs::read_to_string(root.join(name)) {
-            text.push_str(&own);
-            text.push('\n');
-        }
-    }
-    ![
-        "js(",
-        "wasmJs(",
-        "wasmWasi(",
-        "linuxX64(",
-        "macosX64(",
-        "macosArm64(",
-        "mingwX64(",
-        "iosArm64(",
-        "iosX64(",
-        "iosSimulatorArm64(",
-        "watchos",
-        "tvos",
-        "androidNativeArm64(",
-    ]
-    .iter()
-    .any(|target| text.contains(target))
+/// The names a build script calls with arguments or a block: `jvm()`,
+/// `js(IR) {`, `wasmJs {`.
+fn called(script: &str) -> impl Iterator<Item = &str> {
+    script.match_indices(['(', '{']).map(|(at, _)| {
+        let before = script[..at].trim_end_matches([' ', '\t']);
+        let name = |c: char| c.is_alphanumeric() || c == '_';
+        &before[before.trim_end_matches(name).len()..]
+    })
 }
 
-fn walk(
-    root: &Path,
-    directory: &Path,
-    ant: Option<&AntLayout>,
-    files: &mut JvmFiles,
-) -> Result<(), String> {
-    let jvm_only = targets_only_the_jvm(root);
+/// Whether the code that a Kotlin Multiplatform module's targets share is
+/// built for the JVM alone.
+///
+/// `commonMain` is compiled for every target the module declares.
+/// Instrumenting it inserts a call to a runtime that exists on the JVM and
+/// nowhere else, so where the command builds another target too that source is
+/// left alone: losing its coverage is a cost, and breaking the build that
+/// produces the other targets is not a trade worth making. `jvmTest` builds
+/// the JVM's alone whatever the others are, and so does the `test` of a JVM
+/// module that uses this one, unless Android, whose tests are run by a `test`
+/// as well, is among them.
+fn shared_is_built_for_the_jvm(root: &Path, module: &str, command: &[String]) -> bool {
+    // The root's script may declare the targets of every module.
+    let scripts = [root.to_owned(), root.join(module)]
+        .iter()
+        .flat_map(|directory| ["build.gradle.kts", "build.gradle"].map(|name| directory.join(name)))
+        .filter_map(|script| crate::fault_fs::read_to_string(script).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Targets a plugin of the project's own declares leave their source sets.
+    // fault-site: jvm-project.shared-is-built-for-the-jvm
+    let source_sets = crate::fault_fs::read_dir(root.join(module).join("src"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.strip_suffix("Main").map(str::to_owned)
+        })
+        .filter(|target| !matches!(target.as_str(), "common" | "jvm"))
+        .collect::<Vec<_>>();
+    let android = called(&scripts)
+        .chain(source_sets.iter().map(String::as_str))
+        .any(|target| matches!(target, "android" | "androidTarget" | "androidLibrary"));
+    let another = called(&scripts).any(|target| {
+        matches!(target, "js" | "wasmJs" | "wasmWasi")
+            || [
+                "ios",
+                "macos",
+                "tvos",
+                "watchos",
+                "linux",
+                "mingw",
+                "androidNative",
+            ]
+            .iter()
+            .any(|family| target.starts_with(family))
+    });
+    if !android && !another && source_sets.is_empty() {
+        return true;
+    }
+    let tasks = gradle_tasks(command);
+    started_build(command) == Some(JvmBuild::Gradle)
+        && !tasks.is_empty()
+        && tasks.iter().all(|task| {
+            let task = task.rsplit(':').next().unwrap_or(task);
+            matches!(task, "clean" | "compileKotlinJvm" | "compileTestKotlinJvm")
+                || task
+                    .strip_prefix("jvm")
+                    .is_some_and(|rest| rest.starts_with(char::is_uppercase))
+                || !android && matches!(task, "test" | "classes" | "testClasses")
+        })
+}
+
+/// A walk over a project's tree.
+struct Walk<'a> {
+    root: &'a Path,
+    command: &'a [String],
+    ant: Option<AntLayout>,
+    /// Of each Multiplatform module met, whether its shared code is measured.
+    shared: std::collections::BTreeMap<String, bool>,
+    files: JvmFiles,
+}
+
+fn walk(walked: &mut Walk, directory: &Path) -> Result<(), String> {
+    let root = walked.root;
     // fault-site: jvm-project.walk
     let entries = crate::fault_fs::read_dir(directory)
         .map_err(|error| format!("could not read {}: {error}", directory.display()))?;
@@ -345,42 +472,64 @@ fn walk(
         if file_type.is_dir() {
             if EXCLUDED_DIRECTORIES.contains(&name.as_str())
                 || name.starts_with('.')
-                || ant.is_some_and(|ant| AntLayout::under(&ant.outputs, &relative))
+                || walked
+                    .ant
+                    .as_ref()
+                    .is_some_and(|ant| AntLayout::under(&ant.outputs, &relative))
             {
-                files
+                walked
+                    .files
                     .excluded
                     .push((relative, "build output or tooling directory"));
                 continue;
             }
-            walk(root, &path, ant, files)?;
+            walk(walked, &path)?;
             continue;
         }
         if !file_type.is_file() {
             continue;
         }
-        if DEPENDENCY_FILES.contains(&name.as_str()) {
-            files.dependency_files.push(PathBuf::from(&relative));
+        if DEPENDENCY_FILES.contains(&name.as_str())
+            || [".gradle", ".gradle.kts"]
+                .iter()
+                .any(|script| name.ends_with(script))
+        {
+            walked.files.dependency_files.push(PathBuf::from(&relative));
             continue;
         }
         if CONFIGURATION_FILES.contains(&name.as_str()) {
-            files.configuration_files.push(PathBuf::from(&relative));
+            walked
+                .files
+                .configuration_files
+                .push(PathBuf::from(&relative));
             continue;
         }
         let Some(language) = language_of(&name) else {
             continue;
         };
-        let role = match ant {
+        let role = match &walked.ant {
             Some(ant) => ant.role(&relative),
             None => role(&relative),
         };
+        let files = &mut walked.files;
         match role {
             Some("main") => files.sources.push((relative, language)),
             Some("test") => files.tests.push((relative, language)),
-            Some("common") if jvm_only => files.sources.push((relative, language)),
-            Some("common") => files.excluded.push((
-                relative,
-                "shared with a target that has no Supercov runtime",
-            )),
+            Some("common") => {
+                let module = module_of(&relative);
+                let measured = *walked
+                    .shared
+                    .entry(module.clone())
+                    .or_insert_with(|| shared_is_built_for_the_jvm(root, &module, walked.command));
+                if measured {
+                    files.sources.push((relative, language));
+                } else {
+                    files.excluded.push((
+                        relative,
+                        "shared with a target that has no Supercov runtime",
+                    ));
+                }
+            }
             // `role` names nothing else.
             Some(_) => files
                 .excluded
@@ -394,10 +543,17 @@ fn walk(
     Ok(())
 }
 
-pub fn discover_jvm_files(root: &Path) -> Result<JvmFiles, String> {
-    let mut files = JvmFiles::default();
-    let ant = (detect_build(root) == JvmBuild::Ant).then(|| AntLayout::of(root));
-    walk(root, root, ant.as_ref(), &mut files)?;
+/// A project's sources, tests and build files, as `command` builds them.
+pub fn discover_jvm_files(root: &Path, command: &[String]) -> Result<JvmFiles, String> {
+    let mut walked = Walk {
+        root,
+        command,
+        ant: (detect_build(root, command) == JvmBuild::Ant).then(|| AntLayout::of(root)),
+        shared: Default::default(),
+        files: JvmFiles::default(),
+    };
+    walk(&mut walked, root)?;
+    let mut files = walked.files;
     files.sources.sort();
     files.tests.sort();
     files.dependency_files.sort();
@@ -429,23 +585,49 @@ fn unparseable_limitation(file: &str, reason: &str) -> serde_json::Value {
     })
 }
 
+/// A file whose instrumented copy the project's build refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The file stays as written. Otherwise it goes without its mutants'
+    /// value probes only.
+    pub whole: bool,
+    /// The line and what the build said there.
+    pub said: String,
+}
+
+/// The files a measured run's build refused, by name.
+pub type Refused = BTreeMap<String, Refusal>;
+
 pub fn prepare_jvm_project(
     root: &Path,
+    command: &[String],
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
+) -> Result<PreparedJvmProject, String> {
+    prepare_jvm_project_without(root, command, roots, &Refused::new())
+}
+
+/// [`prepare_jvm_project`], leaving out what an earlier build `refused`.
+pub fn prepare_jvm_project_without(
+    root: &Path,
+    command: &[String],
+    roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
+    refused: &Refused,
 ) -> Result<PreparedJvmProject, String> {
     // A run that lists its mutants places a value probe at each mutant that
     // can take one, and keeps the list.
     let listing = std::env::var("SUPERCOV_MUTANTS").is_ok_and(|value| value == "1");
-    prepare_listing(root, roots, listing)
+    prepare_listing(root, command, roots, listing, refused)
 }
 
 /// [`prepare_jvm_project`], listing the mutants where `listing`.
 fn prepare_listing(
     root: &Path,
+    command: &[String],
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     listing: bool,
+    refused: &Refused,
 ) -> Result<PreparedJvmProject, String> {
-    let mut files = discover_jvm_files(root)?;
+    let mut files = discover_jvm_files(root, command)?;
     if let Some(roots) = roots {
         roots.narrow(
             &mut files.sources,
@@ -502,6 +684,13 @@ fn prepare_listing(
         Some(crate::jvm_instrumenter::parse(text, *language))
     });
     for (((relative, language), (text, _)), tree) in files.sources.iter().zip(&texts).zip(trees) {
+        let refusal = refused.get(relative);
+        if let Some(refusal) = refusal.filter(|refusal| refusal.whole) {
+            manifest
+                .limitations
+                .push(refused_limitation(relative, &refusal.said));
+            continue;
+        }
         let (Some(source), Some(tree)) = (text, tree) else {
             let reason = "file could not be read as UTF-8";
             manifest
@@ -531,7 +720,10 @@ fn prepare_listing(
                 let mut edits = obligations.edits;
                 let mut plain = false;
                 if let (Some(index), Some(mutants)) = (&index, &mut mutants) {
-                    let found = crate::jvm_mutants::enumerate(source, &tree, *language, index);
+                    let mut found = crate::jvm_mutants::enumerate(source, &tree, *language, index);
+                    if refusal.is_some() {
+                        found.iter_mut().for_each(|mutant| mutant.probe = None);
+                    }
                     let mut listed = found
                         .iter()
                         .map(|mutant| {
@@ -575,54 +767,62 @@ fn prepare_listing(
             }
         }
     }
-    let scope =
-        match roots {
-            Some(roots) => {
-                let kept = files
+    let scope = match roots {
+        Some(roots) => {
+            let kept = files
+                .sources
+                .iter()
+                .map(|(file, _)| file.clone())
+                .collect::<Vec<_>>();
+            roots
+                .scope(&kept, &files.excluded)
+                .map_err(|error| error.to_string())?
+        }
+        None => {
+            let left_out = |file: &String| {
+                if unparseable.iter().any(|(path, _)| path == file) {
+                    return Some("could not be parsed");
+                }
+                refused
+                    .get(file)
+                    .filter(|refusal| refusal.whole)
+                    .map(|_| "did not compile with Supercov's probes")
+            };
+            let named = |language: &JvmLanguage| match language {
+                JvmLanguage::Java => "Java",
+                JvmLanguage::Kotlin => "Kotlin",
+            };
+            crate::source_discovery::automatic_scope(
+                files
                     .sources
                     .iter()
-                    .map(|(file, _)| file.clone())
-                    .collect::<Vec<_>>();
-                roots
-                    .scope(&kept, &files.excluded)
-                    .map_err(|error| error.to_string())?
-            }
-            None => {
-                let unread = |file: &String| unparseable.iter().any(|(path, _)| path == file);
-                let named = |language: &JvmLanguage| match language {
-                    JvmLanguage::Java => "Java",
-                    JvmLanguage::Kotlin => "Kotlin",
-                };
-                crate::source_discovery::automatic_scope(
-                    files.sources.iter().filter(|(file, _)| !unread(file)).map(
-                        |(file, language)| {
-                            (
-                                file.clone(),
-                                format!("{} application source", named(language)),
-                            )
-                        },
-                    ),
-                    files
-                        .sources
-                        .iter()
-                        .filter(|(file, _)| unread(file))
-                        .map(|(file, _)| (file.clone(), "could not be parsed".to_owned()))
-                        .chain(
-                            files
-                                .tests
-                                .iter()
-                                .map(|(file, _)| (file.clone(), "test file".to_owned())),
+                    .filter(|(file, _)| left_out(file).is_none())
+                    .map(|(file, language)| {
+                        (
+                            file.clone(),
+                            format!("{} application source", named(language)),
                         )
-                        .chain(
-                            files
-                                .excluded
-                                .iter()
-                                .filter(|(file, _)| language_of(file).is_some())
-                                .map(|(file, reason)| (file.clone(), (*reason).to_owned())),
-                        ),
-                )
-            }
-        };
+                    }),
+                files
+                    .sources
+                    .iter()
+                    .filter_map(|(file, _)| Some((file.clone(), left_out(file)?.to_owned())))
+                    .chain(
+                        files
+                            .tests
+                            .iter()
+                            .map(|(file, _)| (file.clone(), "test file".to_owned())),
+                    )
+                    .chain(
+                        files
+                            .excluded
+                            .iter()
+                            .filter(|(file, _)| language_of(file).is_some())
+                            .map(|(file, reason)| (file.clone(), (*reason).to_owned())),
+                    ),
+            )
+        }
+    };
     manifest.scope = Some(serde_json::to_value(scope).expect("plain data serializes"));
     Ok(PreparedJvmProject {
         root: root.to_owned(),
@@ -634,6 +834,22 @@ fn prepare_listing(
         unparseable,
         mutants,
         value_sites,
+    })
+}
+
+/// A file the build refused with Supercov's probes in it, named in the
+/// manifest as one that does not parse is.
+fn refused_limitation(file: &str, said: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": crate::go_instrumenter::stable_obligation_id(LANGUAGE, file, "refused", 0, 0),
+        "kind": "file-does-not-compile-instrumented",
+        "file": file,
+        "source": file,
+        "line": 1,
+        "column": 1,
+        "reason": format!(
+            "the build refused it with Supercov's probes ({said}), so the run used it as written; the file carries no obligations and nothing in it counts towards this run"
+        ),
     })
 }
 
@@ -733,7 +949,7 @@ mod tests {
             fs::create_dir_all(root.join(relative).parent().unwrap()).unwrap();
             fs::write(root.join(relative), text).unwrap();
         }
-        let files = discover_jvm_files(&root).unwrap();
+        let files = discover_jvm_files(&root, &[]).unwrap();
         let names = |list: &[(String, JvmLanguage)]| {
             list.iter()
                 .map(|(name, _)| name.clone())
@@ -756,7 +972,7 @@ mod tests {
             r#"<project><target name="t"><javac srcdir="checks" destdir="out/tests"/><junit><batchtest><fileset dir="out/tests"/></batchtest></junit></target></project>"#,
         )
         .unwrap();
-        let files = discover_jvm_files(&root).unwrap();
+        let files = discover_jvm_files(&root, &[]).unwrap();
         assert_eq!(names(&files.sources), ["src/etc/testcases/src1/Data.java"]);
         assert_eq!(names(&files.tests), ["checks/app/CalcTest.java"]);
         // Nor does one that also compiles from a path made at run time.
@@ -765,7 +981,7 @@ mod tests {
             r#"<project><target name="t"><javac srcdir="java" destdir="out/classes"><src refid="made.at.run.time"/></javac><javac srcdir="checks" destdir="out/tests"/><junit><batchtest><fileset dir="out/tests"/></batchtest></junit></target></project>"#,
         )
         .unwrap();
-        let files = discover_jvm_files(&root).unwrap();
+        let files = discover_jvm_files(&root, &[]).unwrap();
         assert_eq!(
             names(&files.sources),
             ["java/app/Calc.java", "src/etc/testcases/src1/Data.java"]
@@ -773,7 +989,7 @@ mod tests {
         fs::write(root.join("build.xml"), "<project/>").unwrap();
         fs::create_dir_all(root.join("src/test/java")).unwrap();
         fs::write(root.join("src/test/java/T.java"), "class T {}").unwrap();
-        let files = discover_jvm_files(&root).unwrap();
+        let files = discover_jvm_files(&root, &[]).unwrap();
         assert_eq!(names(&files.tests), ["src/test/java/T.java"]);
         fs::remove_dir_all(root).unwrap();
     }
@@ -820,9 +1036,12 @@ mod tests {
             "class Dep { int g() { return 1; } }",
         );
 
-        let project =
-            prepare_jvm_project(&root, Some(&explicit_roots(&root, &["src/main/java/app"])))
-                .unwrap();
+        let project = prepare_jvm_project(
+            &root,
+            &[],
+            Some(&explicit_roots(&root, &["src/main/java/app"])),
+        )
+        .unwrap();
         assert_eq!(
             project
                 .files
@@ -863,7 +1082,7 @@ mod tests {
         );
         write(&root, "Loose.java", "class Loose {}");
         let scope: crate::source_discovery::SourceScope = serde_json::from_value(
-            prepare_jvm_project(&root, None)
+            prepare_jvm_project(&root, &[], None)
                 .unwrap()
                 .manifest
                 .scope
@@ -923,7 +1142,7 @@ mod tests {
         );
         write(&root, "src/test/kotlin/app/ApiTest.kt", "class ApiTest");
 
-        let files = discover_jvm_files(&root).unwrap();
+        let files = discover_jvm_files(&root, &[]).unwrap();
         assert_eq!(
             files.sources,
             [
@@ -947,7 +1166,7 @@ mod tests {
                 ),
             ]
         );
-        assert_eq!(detect_build(&root), JvmBuild::Maven);
+        assert_eq!(detect_build(&root, &[]), JvmBuild::Maven);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -973,7 +1192,7 @@ mod tests {
         )
         .unwrap();
 
-        let files = discover_jvm_files(&root).unwrap();
+        let files = discover_jvm_files(&root, &[]).unwrap();
         assert_eq!(files.sources.len(), 1);
         assert_eq!(files.sources[0].0, "src/main/java/app/Api.java");
         assert!(
@@ -986,7 +1205,7 @@ mod tests {
             "src/jmh/java/app/Bench.java".to_owned(),
             "a source set that is neither main nor test"
         )));
-        assert_eq!(detect_build(&root), JvmBuild::Gradle);
+        assert_eq!(detect_build(&root, &[]), JvmBuild::Gradle);
         assert!(
             files
                 .dependency_files
@@ -1011,7 +1230,7 @@ mod tests {
             "class Broken { void f( {",
         );
 
-        let project = prepare_jvm_project(&root, None).unwrap();
+        let project = prepare_jvm_project(&root, &[], None).unwrap();
         assert_eq!(project.unparseable.len(), 1);
         assert!(project.unparseable[0].0.ends_with("Broken.java"));
         // And the hole it leaves is declared, not merely printed: a
@@ -1039,7 +1258,7 @@ mod tests {
         assert!(!project.probes.is_empty());
         // A file that is no text is reported the same way.
         fs::write(root.join("src/main/java/app/Bytes.java"), [0xff, 0xfe]).unwrap();
-        let project = prepare_jvm_project(&root, None).unwrap();
+        let project = prepare_jvm_project(&root, &[], None).unwrap();
         assert!(
             project
                 .unparseable
@@ -1057,7 +1276,7 @@ mod tests {
             "fs.read_dir@2",
         ] {
             assert!(
-                crate::fault::during(fault, || discover_jvm_files(&root)).is_err(),
+                crate::fault::during(fault, || discover_jvm_files(&root, &[])).is_err(),
                 "{fault}"
             );
         }
@@ -1065,8 +1284,9 @@ mod tests {
     }
 
     /// A run that lists its mutants gives a Kotlin expression body whose
-    /// mutants nothing else places a reach probe, `kotlin.run`; a Java
-    /// file has no expression bodies, and none of its mutants takes one.
+    /// mutants nothing else places a reach probe, a call of the runtime's
+    /// helper; a Java file has no expression bodies, and none of its mutants
+    /// takes one.
     #[test]
     fn a_listing_run_probes_a_kotlin_expression_body() {
         let root = fixture("kotlin-reach");
@@ -1087,7 +1307,7 @@ mod tests {
             "src/main/java/app/Half.java",
             "package app;\n\nclass Half { static int half(int n) { return n / 2; } }\n",
         );
-        let project = prepare_listing(&root, None, true).unwrap();
+        let project = prepare_listing(&root, &[], None, true, &Refused::new()).unwrap();
         let rewritten = |file: &str| {
             project
                 .instrumented
@@ -1097,11 +1317,13 @@ mod tests {
                 .unwrap_or_default()
         };
         assert!(
-            rewritten("src/main/kotlin/app/Twice.kt").contains("kotlin.run {"),
+            rewritten("src/main/kotlin/app/Twice.kt").contains(crate::kotlin_conditions::REACHED),
             "{}",
             rewritten("src/main/kotlin/app/Twice.kt")
         );
-        assert!(!rewritten("src/main/java/app/Half.java").contains("kotlin.run"));
+        assert!(
+            !rewritten("src/main/java/app/Half.java").contains(crate::kotlin_conditions::CALLED)
+        );
         let listed = project.mutants.expect("a listing run keeps its mutants");
         assert!(listed["src/main/kotlin/app/Twice.kt"].iter().any(|mutant| {
             mutant
@@ -1109,8 +1331,32 @@ mod tests {
                 .as_deref()
                 .is_some_and(|probe| probe.ends_with("#reach"))
         }));
+        // A file its build refused goes without its value probes, its mutants
+        // still listed; refused again, it is as written and named.
+        let half = "src/main/java/app/Half.java";
+        assert!(listed[half].iter().any(|mutant| mutant.probe.is_some()));
+        let refusal = |whole| {
+            Refused::from([(
+                half.to_owned(),
+                Refusal {
+                    whole,
+                    said: "line 3: no".into(),
+                },
+            )])
+        };
+        let without = prepare_listing(&root, &[], None, true, &refusal(false)).unwrap();
+        assert!(without.instrumented.iter().any(|(file, _)| file == half));
+        let left = &without.mutants.unwrap()[half];
+        assert_eq!(left.len(), listed[half].len());
+        assert!(left.iter().all(|mutant| mutant.probe.is_none()));
+        let without = prepare_listing(&root, &[], None, true, &refusal(true)).unwrap();
+        assert!(without.instrumented.iter().all(|(file, _)| file != half));
+        assert!(!without.mutants.unwrap().contains_key(half));
+        assert!(without.manifest.limitations.iter().any(|limitation| {
+            limitation["kind"] == "file-does-not-compile-instrumented" && limitation["file"] == half
+        }));
         // Not listing: no mutants, no reach probe.
-        let plain = prepare_listing(&root, None, false).unwrap();
+        let plain = prepare_listing(&root, &[], None, false, &Refused::new()).unwrap();
         assert!(plain.mutants.is_none());
         fs::remove_dir_all(root).unwrap();
     }
@@ -1121,10 +1367,10 @@ mod tests {
         // project that proved nothing is worse than refusing to start.
         let root = fixture("empty");
         write(&root, "pom.xml", "<project/>");
-        assert!(prepare_jvm_project(&root, None).is_err());
+        assert!(prepare_jvm_project(&root, &[], None).is_err());
         // Tests alone are something to run.
         write(&root, "src/test/java/app/ApiTest.java", "class ApiTest {}");
-        let project = prepare_jvm_project(&root, None).unwrap();
+        let project = prepare_jvm_project(&root, &[], None).unwrap();
         assert!(project.files.sources.is_empty());
         assert_eq!(project.files.tests.len(), 1);
         fs::remove_dir_all(root).unwrap();
@@ -1149,7 +1395,7 @@ mod tests {
             fs::create_dir_all(full.parent().unwrap()).unwrap();
             fs::write(full, body).unwrap();
         }
-        let files = discover_jvm_files(&root).expect("discovery");
+        let files = discover_jvm_files(&root, &[]).expect("discovery");
         assert_eq!(
             files
                 .sources
@@ -1182,7 +1428,7 @@ mod tests {
             "kotlin {\n    jvm()\n    js(IR) { nodejs() }\n}\n",
         )
         .unwrap();
-        let files = discover_jvm_files(&root).expect("discovery");
+        let files = discover_jvm_files(&root, &[]).expect("discovery");
         assert_eq!(
             files
                 .sources
@@ -1200,6 +1446,156 @@ mod tests {
             "{:?}",
             files.excluded
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn words(command: &str) -> Vec<String> {
+        command.split(' ').map(str::to_owned).collect()
+    }
+
+    /// A project that keeps files of several builds is of the one its
+    /// command starts, by whatever path or through a shell, and of the first
+    /// of them where the command does not say.
+    #[test]
+    fn a_build_is_the_one_the_command_starts() {
+        let root = fixture("several-builds");
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(detect_build(&root, &words("mvn test")), JvmBuild::Plain);
+        for (file, build) in [
+            ("build.xml", JvmBuild::Ant),
+            ("settings.gradle.kts", JvmBuild::Gradle),
+            ("pom.xml", JvmBuild::Maven),
+        ] {
+            write(&root, file, "");
+            assert_eq!(detect_build(&root, &words("make test")), build, "{file}");
+        }
+        for (command, build) in [
+            ("./gradlew test", JvmBuild::Gradle),
+            ("gradlew.bat test", JvmBuild::Gradle),
+            ("C:\\app\\gradlew.bat test", JvmBuild::Gradle),
+            ("gradle -p app test", JvmBuild::Gradle),
+            ("./mvnw.cmd verify", JvmBuild::Maven),
+            ("mvnd verify", JvmBuild::Maven),
+            ("/usr/bin/ant test", JvmBuild::Ant),
+            ("./test.sh", JvmBuild::Maven),
+        ] {
+            assert_eq!(detect_build(&root, &words(command)), build, "{command}");
+        }
+        let shell = ["sh", "-c", "cd app && ./gradlew test"].map(str::to_owned);
+        assert_eq!(detect_build(&root, &shell), JvmBuild::Gradle);
+        // One it has no files of is not what it starts.
+        fs::remove_file(root.join("settings.gradle.kts")).unwrap();
+        assert_eq!(detect_build(&root, &shell), JvmBuild::Maven);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What a Gradle command asks for: no flag, no flag's value, and no task
+    /// it leaves out.
+    #[test]
+    fn a_gradle_command_names_its_tasks() {
+        for (command, tasks) in [
+            ("gradle", vec![]),
+            ("gradle --info", vec![]),
+            ("gradle test", vec!["test"]),
+            (
+                "gradle -x :a:lint :a:test --tests Some.name jvmTest -q",
+                vec![":a:test", "jvmTest"],
+            ),
+            (
+                "gradle -p app --settings-file s.gradle.kts check",
+                vec!["check"],
+            ),
+            ("gradle test -I", vec!["test"]),
+        ] {
+            assert_eq!(gradle_tasks(&words(command)), tasks, "{command}");
+        }
+        assert!(gradle_tasks(&[]).is_empty());
+    }
+
+    /// A Multiplatform module's shared code calls the runtime only where
+    /// every target the command builds it for is the JVM.
+    #[test]
+    fn shared_code_is_measured_where_the_command_builds_it_for_the_jvm_alone() {
+        const JVM: &str = "kotlin { jvm() }";
+        const JS: &str = "kotlin {\n    jvm()\n    js (IR) { nodejs() }\n}";
+        const ANDROID: &str = "kotlin { jvm(); androidTarget() }\nandroid { }";
+        for (script, source_sets, command, measured) in [
+            (JVM, "commonMain jvmMain", "make test", true),
+            (JVM, "commonMain", "gradle build", true),
+            // Another target, by the script or by the source set a plugin of
+            // the project's own left.
+            (JS, "commonMain", "gradle build", false),
+            (JS, "commonMain", "gradle test", true),
+            (JS, "commonMain", "gradle clean :app:jvmTest", true),
+            (JS, "commonMain", "gradle jvmTest jsTest", false),
+            (JS, "commonMain", "gradle jvm", false),
+            (
+                JS,
+                "commonMain",
+                "gradle compileKotlinJvm testClasses",
+                true,
+            ),
+            (JS, "commonMain", "gradle", false),
+            (JS, "commonMain", "make test", false),
+            (
+                "kotlin { jvm(); wasmJs { } }\nmy_task { }",
+                "commonMain",
+                "gradle build",
+                false,
+            ),
+            (
+                "kotlin { jvm(); iosX64() }",
+                "commonMain",
+                "gradle build",
+                false,
+            ),
+            (JVM, "commonMain nativeMain", "gradle build", false),
+            (JVM, "commonMain nativeMain", "gradle test", true),
+            // Android's own `test` builds it for Android too.
+            (ANDROID, "commonMain", "gradle test", false),
+            (ANDROID, "commonMain", "gradle jvmTest", true),
+            (JVM, "commonMain androidMain", "gradle classes", false),
+        ] {
+            let root = fixture("shared");
+            write(&root, "app/build.gradle.kts", script);
+            for source_set in source_sets.split(' ') {
+                write(&root, &format!("app/src/{source_set}/kotlin/A.kt"), "");
+            }
+            let why = format!("{script} {source_sets} {command}");
+            assert_eq!(
+                shared_is_built_for_the_jvm(&root, "app", &words(command)),
+                measured,
+                "{why}"
+            );
+            // And so where the root's script declares the targets.
+            fs::rename(root.join("app/build.gradle.kts"), root.join("build.gradle")).unwrap();
+            assert_eq!(
+                shared_is_built_for_the_jvm(&root, "app", &words(command)),
+                measured,
+                "{why}"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+        // A module whose sources cannot be listed has no other target there.
+        assert!(shared_is_built_for_the_jvm(Path::new("/absent"), ".", &[]));
+    }
+
+    /// Every Gradle script says what the build resolves to: one applied by
+    /// path, and a plugin of the build's own.
+    #[test]
+    fn every_gradle_script_is_a_dependency_file() {
+        let root = fixture("scripts");
+        let scripts = [
+            "build.gradle.kts",
+            "buildSrc/src/main/kotlin/conventions.gradle.kts",
+            "gradle/versions.gradle",
+        ];
+        for script in scripts {
+            write(&root, script, "");
+        }
+        write(&root, "gradle/versions.txt", "");
+        let files = discover_jvm_files(&root, &[]).unwrap();
+        assert_eq!(files.dependency_files, scripts.map(PathBuf::from));
         fs::remove_dir_all(root).unwrap();
     }
 }

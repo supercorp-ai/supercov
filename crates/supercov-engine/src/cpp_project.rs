@@ -374,8 +374,8 @@ pub fn discover_cpp_files(root: &Path, roots: bool) -> Result<CppFiles, String> 
     let judged = crate::threads::parallel_map(&sources, |(file, outside)| {
         judge(root, file, *outside, roots)
     });
-    for ((file, _), judged) in sources.into_iter().zip(judged) {
-        let (reason, threads) = judged?;
+    let judged = judged.into_iter().collect::<Result<Vec<_>, _>>()?;
+    for ((file, _), (reason, threads)) in sources.into_iter().zip(judged) {
         files.threads |= threads;
         match reason {
             None => files.sources.push(file),
@@ -597,8 +597,9 @@ fn keep(path: &Path, text: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     // fault-site: cpp-project.keep
-    fs::create_dir_all(path.parent().unwrap_or(path)).map_err(said(path))?;
-    fs::write(path, text).map_err(said(path))
+    fs::create_dir_all(path.parent().unwrap_or(path))
+        .and_then(|()| fs::write(path, text))
+        .map_err(said(path))
 }
 
 impl State {
@@ -648,7 +649,7 @@ impl State {
 
     pub(crate) fn plan(&self, file: &str) -> Option<Plan> {
         // fault-site: cpp-project.state-plan
-        let bytes = fs::read(self.plan_path(file)).ok()?;
+        let bytes = fs::read(self.plan_path(file)).unwrap_or_default();
         serde_json::from_slice(&bytes).ok()
     }
 
@@ -673,10 +674,10 @@ impl State {
         let begins = &written.text[..shift];
         let front = [begins, self.front(&plan.runtime).as_bytes()].concat();
         let text = [front.as_slice(), body, program(source).as_bytes()].concat();
-        for mark in &mut written.marks {
+        written.marks.iter_mut().for_each(|mark| {
             mark.start = mark.start.saturating_sub(shift);
             mark.end = mark.end.saturating_sub(shift);
-        }
+        });
         written.text = text;
         (written, front.len())
     }
@@ -821,18 +822,14 @@ pub(crate) fn prepare_cpp_project(
         };
         let dropped = dropped.get(*file).map_or(&none, |(_, dropped)| dropped);
         let (written, _) = state.text(source, &plan, dropped);
-        state.keep_plan(file, &plan)?;
-        keep(&state.original(file), source)?;
+        let kept = state.keep_plan(file, &plan);
+        kept.and_then(|()| keep(&state.original(file), source))?;
         if written.text == *source {
             return Ok(None);
         }
-        replace(&workspace.join(file), &written.text)?;
-        Ok::<_, String>(Some((*file).clone()))
+        replace(&workspace.join(file), &written.text).map(|()| Some((*file).clone()))
     });
-    let mut rewritten = Vec::new();
-    for file in written {
-        rewritten.extend(file?);
-    }
+    let written = written.into_iter().collect::<Result<Vec<_>, _>>()?;
     let hooks = crate::threads::parallel_map(&files.tests, |file| {
         let name = file.rsplit('/').next().unwrap_or(file);
         if !is_unit(name) {
@@ -844,27 +841,24 @@ pub(crate) fn prepare_cpp_project(
         if is_a_module(&source) {
             return Ok(None);
         }
-        replace(
-            &workspace.join(file),
-            &state.hooked(&source, ending(name) != "c", &runtime),
-        )?;
-        Ok::<_, String>(Some(file.clone()))
+        let hooked = state.hooked(&source, ending(name) != "c", &runtime);
+        replace(&workspace.join(file), &hooked).map(|()| Some(file.clone()))
     });
-    for file in hooks {
-        rewritten.extend(file?);
-    }
+    let hooks = hooks.into_iter().collect::<Result<Vec<_>, String>>()?;
+    let rewritten = written.into_iter().chain(hooks).flatten().collect();
     let size = format!("#define __SCV_N {}\n{threads}{switches}", layout.size);
-    for (name, text) in [
+    let mut headers = [
         ("scv_size.h", size.as_str()),
         ("scv_rt.h", RUNTIME),
         ("scv_win.h", WINDOWS),
         ("scv_hook.h", HOOK),
         ("scv_mut.h", SWITCHES),
-    ] {
-        keep(&state.runtime(&runtime).join(name), text.as_bytes())?;
-    }
-    state.keep_json("layout.json", &layout)?;
-    state.keep_json(DROPPED, &dropped)?;
+    ]
+    .into_iter();
+    headers
+        .try_for_each(|(name, text)| keep(&state.runtime(&runtime).join(name), text.as_bytes()))
+        .and_then(|()| state.keep_json("layout.json", &layout))
+        .and_then(|()| state.keep_json(DROPPED, &dropped))?;
     let planned = files.sources.iter().zip(planned);
     let planned = planned.map(|(file, planned)| (file.clone(), layout.files[file].0, planned));
     Ok(PreparedCppProject {
@@ -887,11 +881,10 @@ impl State {
 pub(crate) fn replace(path: &Path, text: &[u8]) -> Result<(), String> {
     let mode = fs::metadata(path).map(|metadata| metadata.permissions());
     // fault-site: cpp-project.replace
-    fs::remove_file(path).map_err(said(path))?;
-    fs::write(path, text).map_err(said(path))?;
-    if let Ok(mode) = mode {
-        let _ = fs::set_permissions(path, mode);
-    }
+    fs::remove_file(path)
+        .and_then(|()| fs::write(path, text))
+        .map_err(said(path))?;
+    let _ = mode.and_then(|mode| fs::set_permissions(path, mode));
     Ok(())
 }
 
@@ -909,5 +902,273 @@ mod tests {
         assert!(!has("int main(int, char **);"));
         assert!(!has("int f() { return g(main(1, 0), 2) + main; }"));
         assert!(!has("int domain() { return 0; }"));
+    }
+
+    /// A directory of a test's own, with `files` in it.
+    fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let name = format!("supercov-cpp-project-{name}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        for (file, text) in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_project_s_files_are_told_apart() {
+        let root = project(
+            "files",
+            &[
+                (
+                    ".gitmodules",
+                    "[submodule \"x\"]\n\tpath = lib/other/\n\turl = a\npaths\n",
+                ),
+                (".hidden/a.c", ""),
+                ("CMakeCache.txt", ""),
+                ("CMakeFiles/a.c", ""),
+                ("CMakeLists.txt", ""),
+                ("a.cmake", ""),
+                ("build/CMakeCache.txt", ""),
+                ("conanfile.txt", ""),
+                ("deps/conanfile.txt", ""),
+                ("deps/CMakeLists.txt", ""),
+                ("deps/z.c", "pthread_create();"),
+                ("examples/e.c", ""),
+                ("lib/other/o.c", ""),
+                ("node_modules/n.c", ""),
+                ("notes.md", ""),
+                ("src/ATest.cpp", ""),
+                ("src/ATests.cpp", ""),
+                ("src/a.c", "pthread_create();"),
+                ("src/a_test.c", ""),
+                ("src/framework.c", "#include <gtest/gtest.h>\n"),
+                ("src/m.cc", "export module m;\n"),
+                ("src/m2.cc", " module;\nint a;"),
+                ("src/none.cc", "module_of(1);\nint module\n"),
+                ("src/objective.h", "@interface A\n"),
+                ("src/test-a.c", ""),
+                ("src/unity.h", ""),
+                ("unit-test/u.c", ""),
+                ("my_tests/u.c", ""),
+                ("tests/t.c", ""),
+            ],
+        );
+        let of = |roots| {
+            let files = discover_cpp_files(&root, roots).unwrap();
+            let excluded = files.excluded.iter();
+            let excluded = excluded.map(|(file, reason)| format!("{file}: {reason}"));
+            (files.sources.join(" "), excluded.collect::<Vec<_>>(), files)
+        };
+        let (sources, excluded, files) = of(false);
+        assert_eq!(sources, "src/a.c src/none.cc");
+        assert_eq!(
+            excluded,
+            [
+                "deps/z.c: third-party code",
+                "examples/e.c: example",
+                "lib/other/o.c: third-party code",
+                "my_tests/u.c: test file",
+                "src/ATest.cpp: test file",
+                "src/ATests.cpp: test file",
+                "src/a_test.c: test file",
+                "src/framework.c: test file",
+                "src/m.cc: C++ module",
+                "src/m2.cc: C++ module",
+                "src/objective.h: Objective-C",
+                "src/test-a.c: test file",
+                "src/unity.h: third-party code",
+                "tests/t.c: test file",
+                "unit-test/u.c: test file",
+            ]
+        );
+        assert_eq!(files.builds, ["build", ""]);
+        assert_eq!(files.products, ["CMakeFiles"]);
+        assert_eq!(
+            files.dependency_files,
+            [".gitmodules", "conanfile.txt"].map(PathBuf::from)
+        );
+        assert_eq!(
+            files.configuration_files,
+            ["CMakeLists.txt", "a.cmake"].map(PathBuf::from)
+        );
+        assert!(files.threads);
+        // Named roots leave out no more than tests and what is not C or C++.
+        assert_eq!(
+            of(true).0,
+            "deps/z.c examples/e.c lib/other/o.c src/a.c src/none.cc"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+
+        for (files, builds) in [
+            (&["Makefile", "src/a.c"][..], true),
+            (&["Makefile", "a.py"], false),
+            (&["a.c"], false),
+            (&["configure"], true),
+            (&[], false),
+        ] {
+            let files = files.iter().map(|file| (*file, "")).collect::<Vec<_>>();
+            let root = project("built", &files);
+            assert_eq!(has_a_build(&root), builds, "{files:?}");
+            assert!(discover_cpp_files(&root, false).unwrap().tests.is_empty());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_header_says_whether_it_is_of_cpp() {
+        for (source, cpp) in [
+            ("int a;\n", false),
+            (
+                "#ifdef __cplusplus\nextern \"C\" {\n#if X\nclass A {\n#endif\n#endif\nint a;",
+                false,
+            ),
+            (
+                "#ifdef __cplusplus\nclass A {\n#else\nint a;\n#endif",
+                false,
+            ),
+            (
+                "#ifdef __cplusplus\n#if A\n#else\n#endif\n#define A\n#endif\nclass A {};",
+                true,
+            ),
+            (
+                "#ifndef __cplusplus\nint a;\n#else\nclass A {};\n#endif",
+                true,
+            ),
+            ("#if !defined(__cplusplus)\nclass A {};\n#endif", true),
+            ("#if A\nclass A {};\n#endif", true),
+            (
+                "int class; // virtual\nconst char *a = \"virtual\", b = 'v';",
+                false,
+            ),
+            ("virtual int a();", true),
+            ("template <int> int a;", true),
+            ("enum class A { b };", true),
+            ("namespace a { }", true),
+            ("std::string a;", true),
+            ("asm(\"a\" ::\"b\");", false),
+        ] {
+            assert_eq!(speaks_cpp(source.as_bytes()), cpp, "{source}");
+        }
+        let of = |files: &[(&str, &str)]| {
+            let named = files.iter().map(|(file, text)| ((*file).to_owned(), *text));
+            let named = named.collect::<Vec<_>>();
+            let files = named.iter().map(|(file, text)| (file, text.as_bytes()));
+            are_cpp(&files.collect::<Vec<_>>())
+        };
+        assert_eq!(of(&[("a.h", ""), ("a.cc", "")]), [true, true]);
+        assert_eq!(of(&[("a.h", ""), ("a.c", "")]), [false, false]);
+        assert_eq!(
+            of(&[("a.h", ""), ("a.c", ""), ("b.cc", "")]),
+            [false, false, true]
+        );
+        assert_eq!(of(&[("a.h", "std::a b;"), ("b.hpp", "")]), [true, true]);
+    }
+
+    #[test]
+    fn numbers_are_kept_until_most_are_nobody_s() {
+        let names = ["a", "b"].map(str::to_owned);
+        let mut layout = Layout::default();
+        layout.place(&[]);
+        assert_eq!(layout, Layout::default());
+        layout.place(&[(&names[0], 100_000), (&names[1], 10)]);
+        assert_eq!(layout.files["b"], (125_000, 26));
+        let size = layout.size;
+        layout.place(&[(&names[0], 100_000), (&names[1], 20)]);
+        assert_eq!((layout.files["b"], layout.size), ((125_000, 26), size));
+        layout.place(&[(&names[1], 20)]);
+        assert_eq!((layout.files["b"], layout.size), ((0, 36), STEP));
+        layout.place(&[(&names[1], 20)]);
+        assert_eq!(layout.files["b"], (0, 36));
+    }
+
+    /// What cannot be written says which file it was.
+    #[test]
+    fn a_project_is_prepared_or_says_what_it_could_not_write() {
+        let root = project(
+            "prepared",
+            &[
+                ("src/a.c", "int a(int b) { return b; }\n"),
+                ("src/nothing.h", "int a(int b);\n"),
+                ("tests/m_test.cc", "export module m;\n"),
+                (
+                    "tests/t.c",
+                    "#include \"unity.h\"\nint main(void) { return 0; }\n",
+                ),
+                ("tests/t.h", "int t;\n"),
+            ],
+        );
+        // A file no report could name is left as it is.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"\xff.c");
+            std::fs::write(root.join(name), "int b;\n").unwrap();
+        }
+        let prepared = |blocked: &[(&str, bool)]| {
+            let copy = project("copied", &[]);
+            let state = State(copy.join("state"));
+            let work = copy.join("work");
+            for file in [
+                "src/a.c",
+                "src/nothing.h",
+                "tests/m_test.cc",
+                "tests/t.c",
+                "tests/t.h",
+            ] {
+                let to = work.join(file);
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                std::fs::copy(root.join(file), to).unwrap();
+            }
+            for (path, directory) in blocked {
+                let path = copy.join(path);
+                if path.is_file() {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                std::fs::create_dir_all(if *directory {
+                    &path
+                } else {
+                    path.parent().unwrap()
+                })
+                .unwrap();
+                if !directory {
+                    std::fs::write(path, "").unwrap();
+                }
+            }
+            let files = discover_cpp_files(&root, false).unwrap();
+            let done = prepare_cpp_project(&work, &state, files, None, false);
+            let plans = [
+                state.plan("src/a.c").is_some(),
+                state.plan("none").is_some(),
+            ];
+            let hooked = std::fs::read_to_string(work.join("tests/t.c")).unwrap_or_default();
+            std::fs::remove_dir_all(copy).unwrap();
+            (done.map(|done| done.rewritten.join(" ")), plans, hooked)
+        };
+        let (rewritten, plans, hooked) = prepared(&[]);
+        assert_eq!(rewritten.as_deref(), Ok("src/a.c tests/t.c"));
+        assert_eq!(plans, [true, false]);
+        assert!(hooked.contains("__scv_unity") && hooked.contains("__SCV_PROGRAM"));
+        for (path, directory, named) in [
+            ("state/plan", false, "a.c.json"),
+            ("state/original/src/a.c", true, "a.c"),
+            ("state/include", false, "scv_size.h"),
+            ("state/layout.json", true, "layout.json"),
+            (
+                concat!("state/dropped-", env!("CARGO_PKG_VERSION"), ".json"),
+                true,
+                "dropped-",
+            ),
+            ("work/src/a.c", true, "a.c"),
+            ("work/tests/t.c", true, "t.c"),
+        ] {
+            let said = prepared(&[(path, directory)]).0.unwrap_err();
+            assert!(said.contains(named), "{path}: {said}");
+        }
+        let at = root.join("none");
+        assert!(replace(&at, b"").unwrap_err().contains("none"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

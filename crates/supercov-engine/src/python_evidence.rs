@@ -16,6 +16,8 @@
 //! frontend protocol; the runtime never computes a verdict.
 
 use crate::fault_fs as fs;
+use crate::hits::Hits;
+use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -1476,7 +1478,7 @@ impl<'a> ManifestIndex<'a> {
 /// thousand over and over.
 struct SlotIds<'a> {
     /// Every id a byte names, in order.
-    ids: Vec<&'a str>,
+    ids: Arc<[String]>,
     /// Whether the manifest has each of `ids`.
     known: Vec<bool>,
     /// The obligation of each position before the regions, in `ids`.
@@ -1542,7 +1544,7 @@ impl<'a> SlotIds<'a> {
                         .collect(),
                 })
                 .collect(),
-            ids,
+            ids: ids.into_iter().map(str::to_owned).collect(),
         }
     }
 
@@ -1609,24 +1611,26 @@ fn snapshot(
             ranks
                 .iter()
                 .filter(|rank| !slots.known[**rank as usize])
-                .map(|rank| slots.ids[*rank as usize]),
+                .map(|rank| slots.ids[*rank as usize].as_str()),
         )
         .next();
     if let Some(id) = unknown {
         return Err(PythonEvidenceError::UnknownObligation(id.to_owned()));
     }
-    // In order already, with the few reported hits after them: sorting
+    // In order already. A few phases report hits of their own beside: sorting
     // finds the runs and merges them.
-    let mut hits = ranks
-        .iter()
-        .map(|rank| slots.ids[*rank as usize])
-        .chain(observations.hits.iter().map(String::as_str))
-        .collect::<Vec<_>>();
-    if !observations.hits.is_empty() {
+    let hits = if observations.hits.is_empty() {
+        Hits::at(&slots.ids, ranks)
+    } else {
+        let mut hits = ranks
+            .iter()
+            .map(|rank| slots.ids[*rank as usize].as_str())
+            .chain(observations.hits.iter().map(String::as_str))
+            .collect::<Vec<_>>();
         hits.sort_unstable();
         hits.dedup();
-    }
-    let hits = hits.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        hits.into_iter().map(str::to_owned).collect()
+    };
     vectors.extend(observations.vectors.iter().flat_map(|(id, observed)| {
         observed
             .iter()
@@ -2325,7 +2329,7 @@ fn build_from_evidence(
         raw_results
             .iter()
             .flat_map(|raw| raw.runtime.iter())
-            .flat_map(|snapshot| snapshot.hits.iter().map(String::as_str))
+            .flat_map(|snapshot| snapshot.hits.iter())
             .collect::<crate::interned::FastSet<&str>>()
     });
     for limitation in limitations.values() {
@@ -3845,7 +3849,7 @@ pub(crate) mod tests {
                 .runtime
                 .iter()
                 .filter(|snapshot| snapshot.phase_id.as_deref() == Some(phase))
-                .flat_map(|snapshot| snapshot.hits.iter().cloned())
+                .flat_map(|snapshot| snapshot.hits.iter().map(str::to_owned))
                 .collect()
         };
 

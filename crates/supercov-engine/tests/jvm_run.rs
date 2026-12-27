@@ -312,6 +312,12 @@ dependencies {
 test {
     useJUnitPlatform()
 }
+
+// No warning passes, as a script says it and as a plugin does.
+compileJava {
+    options.compilerArgs += ['-Xlint:all', '-Werror']
+    options.compilerArgumentProviders.add({ ['-Werror'] } as CommandLineArgumentProvider)
+}
 "#;
 
 fn gradle_fixture(root: &Path) {
@@ -427,7 +433,7 @@ fn gradle_junit4_fixture(root: &Path) {
     write(
         root,
         "core/build.gradle.kts",
-        "plugins { java }\n\nrepositories { mavenCentral() }\n\ndependencies {\n    testImplementation(libs.junit)\n}\n",
+        "plugins { java }\n\nrepositories { mavenCentral() }\n\ndependencies {\n    testImplementation(libs.junit)\n}\n\n// No warning passes, as a script says it and as a plugin does.\ntasks.compileJava {\n    options.compilerArgs.addAll(listOf(\"-Xlint:all\", \"-Werror\"))\n    options.compilerArgumentProviders.add(CommandLineArgumentProvider { listOf(\"-Werror\") })\n}\n",
     );
     write(root, "core/src/main/java/app/Calculator.java", SOURCE);
     write(

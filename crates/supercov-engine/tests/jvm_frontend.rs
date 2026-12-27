@@ -201,6 +201,11 @@ const KOTLIN_SOURCE: &str = r#"object Classify {
 }
 "#;
 
+/// What instrumented Kotlin calls around its conditions, beside it as in a
+/// run's copy.
+const KOTLIN_CONDITIONS: &str =
+    include_str!("../runtime-assets/jvm/com/supercorp/supercov/SupercovConditions.kt");
+
 fn kotlinc() -> Option<PathBuf> {
     // Through the shared lookup, which knows that on Windows this is a .bat
     // and that a bare name there resolves to .exe and nothing else.
@@ -279,6 +284,7 @@ fun main() {{
         ),
     );
 
+    write(&root, "SupercovConditions.kt", KOTLIN_CONDITIONS);
     let compile = Command::new(&kotlinc)
         .args([
             "-cp",
@@ -287,6 +293,7 @@ fun main() {{
             "classes",
             "Classify.kt",
             "Harness.kt",
+            "SupercovConditions.kt",
             "-nowarn",
         ])
         .current_dir(&root)
@@ -367,10 +374,15 @@ const UNDER_TEST: &str = r#"public class Calculator {
         if (a == 0) return "zero";
         return "small";
     }
+
+    public static String unused() {
+        return "never";
+    }
 }
 "#;
 
 const SUITE: &str = r#"import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -383,6 +395,18 @@ class CalculatorTest {
     @Test
     void loudAndLargeIsBig() {
         assertEquals("BIG", Calculator.size(20, true));
+    }
+
+    @Test
+    @DisplayName("same name")
+    void first() {
+        assertEquals("small", Calculator.size(2, false));
+    }
+
+    @Test
+    @DisplayName("same name")
+    void second() {
+        assertEquals("zero", Calculator.size(0, true));
     }
 
     @Test
@@ -409,13 +433,13 @@ fn the_platform_listener_attributes_coverage_without_touching_test_source() {
     let root = temporary("junit");
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../runtime/jvm/com/supercorp/supercov/Supercov.java");
-    let listener = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../runtime/jvm/com/supercorp/supercov/SupercovListener.java");
-    write(
-        &root,
-        "com/supercorp/supercov/SupercovListener.java",
-        &std::fs::read_to_string(listener).expect("listener source"),
-    );
+    for name in ["SupercovListener.java", "SupercovNames.java"] {
+        write(
+            &root,
+            &format!("com/supercorp/supercov/{name}"),
+            &std::fs::read_to_string(runtime.with_file_name(name)).expect("listener source"),
+        );
+    }
 
     let mut next = 0;
     let mut decisions = 0;
@@ -481,6 +505,7 @@ public final class SupercovConfig {{
             ".",
             "com/supercorp/supercov/Supercov.java",
             "com/supercorp/supercov/SupercovListener.java",
+            "com/supercorp/supercov/SupercovNames.java",
             "com/supercorp/supercov/SupercovConfig.java",
             "Calculator.java",
             "CalculatorTest.java",
@@ -543,6 +568,14 @@ public final class SupercovConfig {{
         named.contains(&"CalculatorTest#loudAndLargeIsBig()".to_owned()),
         "{named:?}"
     );
+
+    // Two tests given one display name are told apart by their methods.
+    for method in ["first", "second"] {
+        assert!(
+            named.contains(&format!("CalculatorTest#same name ({method}())")),
+            "{named:?}"
+        );
+    }
 
     // How each test ended travels with what it covered, because a failing or
     // skipped test's coverage is not evidence that anything works. A disabled
@@ -627,17 +660,17 @@ public final class SupercovConfig {{
         supercov_engine::coverage_report::analyze_coverage_results(&run.request).expect("report");
     let summary = &report.filters.passed.summary;
     assert_eq!(summary.conditions, 2, "one decision of two conditions");
-    // `if (a > 10 && loud)` went both ways, and `if (a == 0)` only when `a`
-    // was: four outcomes, each counted once.
+    // `if (a > 10 && loud)` and `if (a == 0)` both went both ways: four
+    // outcomes, each counted once.
     assert_eq!(
         (summary.branches.covered, summary.branches.total),
-        (3, 4),
+        (4, 4),
         "{:?}",
         report.view.branches
     );
     assert!(summary.lines.covered > 0);
-    // `size` returns "small" only for a value neither test passes, so a report
-    // claiming everything covered would be the wrong answer.
+    // No test calls `unused`, so a report claiming everything covered would be
+    // the wrong answer.
     assert!(
         summary.lines.covered < summary.lines.total,
         "{}/{}",
@@ -733,6 +766,109 @@ public class Driver {
         vec![("first", 1), ("second", 1), ("third", 1)],
         "every test that produced the vector should carry it"
     );
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A suite of tens of thousands of tests keeps what each reached until its JVM
+/// ends, in a heap its build sized without Supercov: Commons Lang runs 57,450
+/// in 512 MB, and ran out after 10,484.
+#[test]
+fn many_tests_fit_in_the_heap_their_build_gave_them() {
+    let _building = common::building();
+    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
+        common::skip("jvm", "no JDK found");
+        return;
+    };
+    let root = temporary("many-tests");
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime/jvm/com/supercorp/supercov/Supercov.java");
+    write(
+        &root,
+        "com/supercorp/supercov/Supercov.java",
+        &std::fs::read_to_string(runtime)
+            .expect("runtime")
+            .replace("PROBE_COUNT = 0;", "PROBE_COUNT = 30000;"),
+    );
+    // Each test reaches 1,000 probes; the last 5,000 tests reach the same.
+    // A class's own work is swept once around each of its tests.
+    write(
+        &root,
+        "Driver.java",
+        r#"import com.supercorp.supercov.Supercov;
+
+public class Driver {
+    public static void main(String[] args) throws Exception {
+        Supercov.arm(new int[] {2, 2});
+        Supercov.enterSetup("Suite", "junit-platform");
+        for (int test = 0; test < 10000; test++) {
+            Supercov.HITS[29000 + test % 3] = test % 2 == 0 ? 2 : 4;
+            Supercov.bd(1, 2, 0, Supercov.c(0, 0, test % 2 == 0) && Supercov.c(0, 1, true));
+            Supercov.enterTest("test " + test);
+            int from = Math.min(test, 5000);
+            for (int probe = 0; probe < 1000; probe++) {
+                Supercov.HITS[3 + from + probe * 20] = 2;
+            }
+            Supercov.exitTest();
+        }
+        Supercov.exitSetup("passed");
+        Supercov.write(args[0]);
+    }
+}
+"#,
+    );
+    let compile = Command::new(&javac)
+        .args([
+            "-d",
+            ".",
+            "com/supercorp/supercov/Supercov.java",
+            "Driver.java",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("javac");
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let evidence_path = root.join("evidence.bin");
+    let run = Command::new(&java)
+        .args([
+            "-Xmx64m",
+            "-cp",
+            ".",
+            "Driver",
+            evidence_path.to_str().unwrap(),
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("java");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let evidence = read_evidence(&std::fs::read(&evidence_path).expect("evidence"))
+        .expect("the runtime's own transport");
+    let test = |name: &str| {
+        evidence
+            .tests
+            .iter()
+            .find(|test| test.name == name)
+            .unwrap_or_else(|| panic!("{name} is missing"))
+    };
+    assert_eq!(evidence.tests.len(), 10_001);
+    for (name, from) in [("test 0", 0), ("test 4321", 4321), ("test 9999", 5000)] {
+        let expected = (0..1000)
+            .map(|probe| (3 + from + probe * 20, 2))
+            .collect::<std::collections::BTreeMap<u32, u32>>();
+        assert_eq!(test(name).probes, expected, "{name}");
+    }
+    let setup = test("Suite#<class setup>");
+    for probe in 29_000..29_003 {
+        assert_eq!(setup.probes[&probe], 6, "{:?}", setup.probes);
+    }
+    assert_eq!(setup.vectors.len(), 2, "{:?}", setup.vectors);
     std::fs::remove_dir_all(root).ok();
 }
 
@@ -1477,6 +1613,170 @@ fn a_record_pattern_is_a_binding_too() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// Every mutant of conditions that bind a name, in one file behind its
+/// switches: the file compiles, answers as the source does with none on, and
+/// with an `instanceof`'s own mutant on turns the match round. An instance is
+/// not matched, any other value fails the cast that binds the name, and null,
+/// which no pattern can bind, stays unmatched. Record patterns are Java 21, so
+/// an older compiler does the rest.
+#[test]
+fn a_mutant_of_a_java_pattern_compiles_and_turns_the_match_round() {
+    use supercov_engine::{jvm_mutants, jvm_schemata};
+    let _building = common::building();
+    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
+        common::skip("jvm", "no JDK found");
+        return;
+    };
+    let release = common::java_release(&javac).unwrap_or(0);
+    if release < 16 {
+        eprintln!("[jvm] skipped: patterns need Java 16, this compiler is {release}");
+        return;
+    }
+    let mut source = String::from(
+        r#"import java.util.Map;
+
+public class Patterns {
+    static Object conditional(Object o) {
+        return o instanceof Class<?> c ? c.getName() : "none";
+    }
+
+    static Object both(Object o) {
+        if (o instanceof String s && s.length() > 1) {
+            return s;
+        }
+        return "none";
+    }
+
+    static Object after(Object o) {
+        if (!(o instanceof final Map.Entry<?, ?> e)) {
+            return "none";
+        }
+        return e.getKey();
+    }
+
+    static Object loop(Object o) {
+        while (!(o instanceof int[] all)) {
+            return "none";
+        }
+        return all.length;
+    }
+"#,
+    );
+    // A call of each, by what it is given: an instance, another value, null.
+    let mut calls = vec![
+        ("conditional", "String.class", "java.lang.String"),
+        ("both", "\"ab\"", "ab"),
+        ("after", "Map.entry(1, 2)", "1"),
+        ("loop", "new int[4]", "4"),
+    ];
+    if release >= 21 {
+        source.push_str(
+            r#"
+    record Pair(Object a, Object b) {}
+
+    static Object record(Object o) {
+        return o instanceof Pair(Integer a, var b) ? a + "," + b : "none";
+    }
+"#,
+        );
+        calls.push(("record", "new Patterns.Pair(1, 2)", "1,2"));
+    }
+    source.push_str("}\n");
+    let tree = supercov_engine::jvm_instrumenter::parse(&source, JvmLanguage::Java).expect("java");
+    let index = jvm_mutants::ProjectIndex::of([("Patterns.java", source.as_str())]);
+    let mutants = jvm_mutants::enumerate(&source, &tree, JvmLanguage::Java, &index);
+    let placed = (0..mutants.len()).collect::<Vec<_>>();
+    let switched =
+        jvm_schemata::switch_source(&source, JvmLanguage::Java, 0, &mutants, &placed).source;
+
+    let mut lines = String::new();
+    let mut expected = String::new();
+    for (method, instance, answer) in &calls {
+        let bound = mutants
+            .iter()
+            .position(|mutant| {
+                mutant.method == *method
+                    && mutant.mutator == jvm_mutants::Mutator::NegateConditionals
+                    && mutant.original.contains("instanceof ")
+            })
+            .expect("its `instanceof` has a mutant");
+        for (mutant, outcomes) in [
+            (-1, [*answer, "none", "none"]),
+            (bound as i32, ["none", "ClassCastException", "none"]),
+        ] {
+            for (given, outcome) in [*instance, "'x'", "null"].iter().zip(outcomes) {
+                lines.push_str(&format!(
+                    "        say({mutant}, () -> Patterns.{method}({given}));\n"
+                ));
+                expected.push_str(&format!("{outcome}\n"));
+            }
+        }
+    }
+    let root = temporary("pattern-mutants");
+    write(&root, "Patterns.java", &switched);
+    write(
+        &root,
+        "com/supercorp/supercov/Supercov.java",
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("runtime-assets/jvm/com/supercorp/supercov/Supercov.java"),
+        )
+        .expect("runtime"),
+    );
+    write(
+        &root,
+        "Main.java",
+        &format!(
+            r#"import com.supercorp.supercov.Supercov;
+import java.util.Map;
+import java.util.function.Supplier;
+
+public class Main {{
+    static void say(int mutant, Supplier<Object> call) {{
+        Supercov.setActiveMutant(mutant < 0 ? -1 : 0, mutant);
+        try {{
+            System.out.println(call.get());
+        }} catch (RuntimeException failed) {{
+            System.out.println(failed.getClass().getSimpleName());
+        }}
+    }}
+
+    public static void main(String[] args) {{
+{lines}    }}
+}}
+"#
+        ),
+    );
+    let compile = Command::new(&javac)
+        .args([
+            "-d",
+            ".",
+            "com/supercorp/supercov/Supercov.java",
+            "Patterns.java",
+            "Main.java",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("javac");
+    assert!(
+        compile.status.success(),
+        "{}\n{switched}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(&java)
+        .args(["-cp", ".", "Main"])
+        .current_dir(&root)
+        .output()
+        .expect("java");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+        expected,
+        "{lines}{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// An unbraced `if` with no `else`, whose condition narrows a type, wants two
 /// edits at exactly the same offset: the brace that closes the arm Supercov
 /// braced, and the `else` Supercov synthesised to catch the other outcome. An
@@ -1598,16 +1898,29 @@ object Terse {
 /// Compile a Kotlin file that has already been instrumented, and say what the
 /// compiler said when it refuses.
 fn kotlin_still_compiles(name: &str, source: &str, obligations: &JvmFileObligations) -> bool {
+    kotlin_prints(name, source, obligations, &[&[]]).is_some()
+}
+
+/// What the instrumented Kotlin file's `main` prints, where it has one,
+/// compiled with each of `options`; nothing without a Kotlin compiler. An
+/// option the compiler at hand no longer takes is passed over.
+fn kotlin_prints(
+    name: &str,
+    source: &str,
+    obligations: &JvmFileObligations,
+    options: &[&[&str]],
+) -> Option<Vec<String>> {
     let Some(kotlinc) = kotlinc() else {
         common::skip("jvm", "no Kotlin toolchain found");
-        return false;
+        return None;
     };
-    let Some(javac) = common::tool("javac") else {
+    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
         common::skip("jvm", "no JDK found");
-        return false;
+        return None;
     };
     let root = temporary(name);
     write(&root, &format!("{name}.kt"), source);
+    write(&root, "SupercovConditions.kt", KOTLIN_CONDITIONS);
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("runtime-assets/jvm/com/supercorp/supercov/Supercov.java");
     let probes = obligations.probes.len() + 1;
@@ -1629,18 +1942,132 @@ fn kotlin_still_compiles(name: &str, source: &str, obligations: &JvmFileObligati
         "{}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let compile = Command::new(&kotlinc)
-        .args(["-cp", ".", &format!("{name}.kt"), "-d", "."])
-        .current_dir(&root)
-        .output()
-        .expect("kotlinc");
-    assert!(
-        compile.status.success(),
-        "instrumented Kotlin must still compile:\n{}\n--- source ---\n{source}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
+    let mut printed = Vec::new();
+    for options in options {
+        // With Kotlin's library in it, so that Java alone runs it.
+        let jar = format!("{name}.jar");
+        let compile = Command::new(&kotlinc)
+            .args(["-cp", ".", "-include-runtime", "-d", &jar])
+            .args(["SupercovConditions.kt", &format!("{name}.kt")])
+            .args(*options)
+            .current_dir(&root)
+            .output()
+            .expect("kotlinc");
+        let said = String::from_utf8_lossy(&compile.stderr);
+        if said.contains("is no longer supported") {
+            continue;
+        }
+        assert!(
+            compile.status.success(),
+            "instrumented Kotlin must still compile {options:?}:\n{said}\n--- source ---\n{source}",
+        );
+        if source.contains("fun main(") {
+            let run = Command::new(&java)
+                .arg("-cp")
+                .arg(std::env::join_paths([".", &jar]).unwrap())
+                .arg(format!("app.{name}Kt"))
+                .current_dir(&root)
+                .output()
+                .expect("java");
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            printed.push(String::from_utf8_lossy(&run.stdout).trim().to_owned());
+        }
+    }
     std::fs::remove_dir_all(root).ok();
-    true
+    Some(printed)
+}
+
+/// Kotlin's compiler reads a condition to narrow types in the code after it:
+/// an equality with a constant, a safe call's, a function's with a contract.
+/// Each of these is measured, and the code after it compiles and answers as
+/// before, with this compiler's own rules and with those of Kotlin 1.9, which
+/// takes less from a helper's contract.
+#[test]
+fn what_a_measured_condition_narrows_stays_narrowed() {
+    let _building = common::building();
+    const NARROWED: &str = r#"package app
+
+import kotlin.contracts.ExperimentalContracts
+import kotlin.contracts.contract
+
+enum class Kind { SHORT, LONG; fun size() = name.length }
+
+@OptIn(ExperimentalContracts::class)
+fun text(x: Any?): Boolean { contract { returns(true) implies (x is String) }; return x is String }
+
+class Held(val kind: String?) {
+    fun stored(): Int { if (this.kind == "ab") return this.kind.length; return 0 }
+    fun after(): Int { if (kind != "ab") return 0; return kind.length }
+}
+
+fun constant(x: String?): Int = if (x == "ab") x.length else 0
+fun empty(x: String?): Int = if (x?.isEmpty() == false) x.length else 0
+fun safe(x: String?): Int = if (x?.length == 2 && x[0] == 'a') x.length else 0
+fun negated(x: String?): Int = if (!(x != "ab")) x.length else 0
+fun turned(x: Kind?): Int { if (Kind.LONG == x) return x.size(); return 0 }
+fun either(x: Kind?): Int { if (x == Kind.LONG || x == Kind.SHORT) return x.size(); return 0 }
+fun contracted(x: Any?): Int = if (text(x)) x.length else 0
+fun named(x: String?): Int { val n = x?.length; if (n == 2) return x.length; return 0 }
+fun looped(x: String?): Int { while (x == "ab") { return x.length }; return 0 }
+fun cast(x: Any?): Int = if ((x as? String)?.length == 2) x.length else 0
+fun picked(x: String?): Int = when { x == "ab" -> x.length; else -> 0 }
+fun both(x: String?, y: String?): Int { if (x == "ab" && y == "abc") return x.length + y.length; return 0 }
+fun never(why: String): Nothing = throw IllegalStateException(why)
+fun assigned(x: Int): Int { val y: Int; if (x > 1) y = 1 else never("small"); return y }
+
+fun main() {
+    val texts = listOf<(String?) -> Int>(
+        ::constant, ::empty, ::safe, ::negated, ::contracted, ::named, ::looped, ::cast, ::picked,
+        { both(it, "abc") }, { Held(it).stored() }, { Held(it).after() },
+    )
+    println(texts.map { it("ab") } + texts.map { it("xyz") } + texts.map { it(null) })
+    println(listOf(turned(Kind.LONG), turned(null), either(Kind.SHORT), either(null), assigned(2)))
+}
+"#;
+    let mut next = 0;
+    let mut decisions = 0;
+    let obligations = build_jvm_obligations(
+        "Narrowed.kt",
+        NARROWED,
+        JvmLanguage::Kotlin,
+        &mut next,
+        &mut decisions,
+    )
+    .expect("obligations");
+    // The cast alone stays as written.
+    let left = obligations
+        .manifest
+        .limitations
+        .iter()
+        .map(|limitation| limitation["source"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        left,
+        ["if ((x as? String)?.length == 2) x.length else 0"],
+        "{left:?}"
+    );
+    let instrumented = rewrite(NARROWED, &obligations.edits);
+    let Some(printed) = kotlin_prints(
+        "Narrowed",
+        &instrumented,
+        &obligations,
+        &[&[], &["-language-version", "1.9"]],
+    ) else {
+        return;
+    };
+    let zeros = |count: usize| ", 0".repeat(count);
+    let expected = format!(
+        "[2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 2, 2, 0, 3, 0, 0, 3{}]\n[4, 0, 5, 0, 1]",
+        zeros(7 + 12)
+    );
+    assert!(!printed.is_empty());
+    for printed in printed {
+        assert_eq!(printed.replace("\r\n", "\n"), expected);
+    }
 }
 
 /// `while (node != null)` narrows `node` for the whole loop body, exactly as an

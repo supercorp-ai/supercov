@@ -14,6 +14,7 @@ use std::path::Path;
 use crate::coverage_analysis::PointKind;
 use crate::jvm_instrumenter::JvmLanguage;
 use crate::jvm_mutants::{JvmMutant, ProjectIndex, Range};
+use crate::kotlin_conditions::REACHED;
 use crate::mutant_list::{CandidateMutant, MutantOperator};
 
 /// Whether a run's file is Java or Kotlin, by its name.
@@ -198,13 +199,13 @@ impl ReachSpans {
     }
 }
 
-/// A Kotlin expression body's reach probe, `= kotlin.run { …reach(slot);
-/// e }`, where a mutant in the body has no point and no value probe to
-/// say which tests ran it: each such mutant takes the body's probe. Not a
-/// mutant deferred in a lambda of the body, which a test may run though it
-/// never evaluated the body (the lambda made in another test). `run` is
-/// inline: the body's type is `e`'s, a `return` in it still returns from
-/// the function, and a suspending call still suspends. The probe opens
+/// A Kotlin expression body's reach probe, `= supercovReached(slot) { e }`,
+/// where a mutant in the body has no point and no value probe to say which
+/// tests ran it: each such mutant takes the body's probe. Not a mutant
+/// deferred in a lambda of the body, which a test may run though it never
+/// evaluated the body (the lambda made in another test). The helper is
+/// inline: the body's type is `e`'s, a `return` in it still returns from the
+/// function, and a suspending call still suspends. The probe opens
 /// outside every wrapper at the body's start and closes outside every one
 /// at its end (a braced `if` branch included).
 ///
@@ -250,14 +251,13 @@ fn reach_probe(
     }
     *next_probe += 1;
     let slot = *next_probe;
-    let mark = format!("{PROBES}.wreach({slot}); ");
     edits.push(crate::go_instrumenter::GoEdit {
         at: body.0,
         rank: -1_000,
         text: if statement {
-            mark
+            format!("{PROBES}.wreach({slot}); ")
         } else {
-            format!("kotlin.run {{ {mark}")
+            format!("{REACHED}({slot}) {{ ")
         },
     });
     if !statement {
@@ -1825,7 +1825,7 @@ mod tests {
         }
         assert_eq!(
             crate::jvm_instrumenter::rewrite_plain(source, &edits),
-            "fun f(x: Int) = kotlin.run { com.supercorp.supercov.Supercov.wreach(1); g(x) }\n"
+            "fun f(x: Int) = com.supercorp.supercov.supercovReached(1) { g(x) }\n"
         );
         // Each mutant is placed already: no probe for the body.
         let (edits, sites) = probe_edits(

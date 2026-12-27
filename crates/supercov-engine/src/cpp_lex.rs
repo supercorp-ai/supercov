@@ -108,7 +108,7 @@ fn comment_end(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 fn directive_end(bytes: &[u8], start: usize) -> usize {
-    let mut at = start;
+    let mut at = start + 1;
     while let Some(byte) = bytes.get(at) {
         at = match byte {
             b'\n' => return at,
@@ -385,6 +385,7 @@ mod tests {
                 vec![(Text, "\"a\\\nb\""), (Character, "'c")],
             ),
             ("'a\nb", vec![(Character, "'a"), (Word, "b")]),
+            ("abc'x'", vec![(Word, "abc"), (Character, "'x'")]),
             ("R\"x(y", vec![(Text, "R\"x(y")]),
             ("R\"x", vec![(Text, "R\"x")]),
             ("\"a\\", vec![(Text, "\"a\\")]),
@@ -410,6 +411,17 @@ mod tests {
                 vec![(Directive, "#error don't"), (Word, "a")],
             ),
             ("#if a", vec![(Directive, "#if a")]),
+            ("#", vec![(Directive, "#")]),
+            (
+                "L'c'0X1e+1",
+                vec![
+                    (Character, "L'c'"),
+                    (Number, "0X1e"),
+                    (Mark, "+"),
+                    (Number, "1"),
+                ],
+            ),
+            ("é$", vec![(Word, "é$")]),
             ("// a \\\n b\nc /* d", vec![(Word, "c")]),
             ("// a \\\r\n b", vec![]),
             ("a / b\\", vec![(Word, "a"), (Mark, "/"), (Word, "b")]),

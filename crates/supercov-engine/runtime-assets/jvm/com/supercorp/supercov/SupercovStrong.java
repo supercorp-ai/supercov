@@ -9,7 +9,6 @@ import org.junit.platform.engine.FilterResult;
 import org.junit.platform.engine.TestDescriptor;
 import org.junit.platform.engine.TestExecutionResult;
 import org.junit.platform.engine.discovery.DiscoverySelectors;
-import org.junit.platform.engine.support.descriptor.ClassSource;
 import org.junit.platform.launcher.Launcher;
 import org.junit.platform.launcher.LauncherDiscoveryRequest;
 import org.junit.platform.launcher.PostDiscoveryFilter;
@@ -453,58 +452,26 @@ public final class SupercovStrong implements PostDiscoveryFilter, TestExecutionL
     }
   }
 
-  // --- Names, exactly as SupercovListener writes them --------------------------
+  // --- Names, as SupercovListener writes them --------------------------------
 
-  static String name(TestPlan plan, TestIdentifier identifier) {
-    StringBuilder qualified = new StringBuilder(invocation(identifier));
-    TestIdentifier current = identifier;
-    while (plan != null) {
-      TestIdentifier parent = plan.getParent(current).orElse(null);
-      if (parent == null || !plan.getParent(parent).isPresent()) {
-        break;
-      }
-      qualified.insert(0, containerName(parent) + "#");
-      current = parent;
-    }
-    return Supercov.printable(qualified.toString());
+  private static String name(TestPlan plan, TestIdentifier identifier) {
+    return SupercovNames.name(plan, identifier);
   }
 
   /** A discovered descriptor's name, as `name` gives its identifier's. */
   static String name(TestDescriptor descriptor) {
-    StringBuilder qualified = new StringBuilder(invocation(TestIdentifier.from(descriptor)));
+    StringBuilder qualified =
+        new StringBuilder(SupercovNames.invocation(null, TestIdentifier.from(descriptor)));
     TestDescriptor current = descriptor;
     while (true) {
       TestDescriptor parent = current.getParent().orElse(null);
       if (parent == null || !parent.getParent().isPresent()) {
         break;
       }
-      qualified.insert(0, containerName(TestIdentifier.from(parent)) + "#");
+      qualified.insert(
+          0, SupercovNames.containerName(null, TestIdentifier.from(parent)) + "#");
       current = parent;
     }
     return Supercov.printable(qualified.toString());
-  }
-
-  private static String invocation(TestIdentifier identifier) {
-    String display = identifier.getDisplayName();
-    String id = identifier.getUniqueId();
-    int segment = id.lastIndexOf("/[");
-    if (segment < 0) {
-      return display;
-    }
-    String last = id.substring(segment + 2, id.length() - (id.endsWith("]") ? 1 : 0));
-    int colon = last.indexOf(":#");
-    if (colon < 0) {
-      return display;
-    }
-    String index = "[" + last.substring(colon + 2) + "]";
-    return display.startsWith(index) ? display : index + " " + display;
-  }
-
-  private static String containerName(TestIdentifier identifier) {
-    return identifier
-        .getSource()
-        .filter(source -> source instanceof ClassSource)
-        .map(source -> ((ClassSource) source).getClassName())
-        .orElseGet(identifier::getDisplayName);
   }
 }

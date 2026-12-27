@@ -496,23 +496,28 @@ jobs:
   cpp:
     needs: plan
     if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',cpp,')) && fromJSON(needs.plan.outputs.jobs)['cpp'].run }}
-    name: C and C++, ${{ matrix.compiler }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Ubuntu 26.04, which ubuntu-latest is since December 2026, has no GCC 9.
+    name: C and C++, ${{ matrix.compiler }} (${{ matrix.compiler == 'gcc-9' && 'ubuntu-24.04' || matrix.os }})
+    runs-on: ${{ matrix.compiler == 'gcc-9' && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).cpp.os }}
         # What each system comes with, and the oldest GCC measured. On Windows
-        # `clang` is clang-cl, `gcc` is MinGW's, and `cl` is Visual Studio's.
-        compiler: [clang, gcc, gcc-9, cl]
+        # `clang` is clang-cl, `gcc` is MinGW's, `cl` is Visual Studio's, and
+        # `cl-14.29` that of Visual Studio 2019.
+        compiler: [clang, gcc, gcc-9, cl, cl-14.29]
         exclude:
           - { os: macos-latest, compiler: gcc }
           - { os: macos-latest, compiler: gcc-9 }
           - { os: macos-latest, compiler: cl }
+          - { os: macos-latest, compiler: cl-14.29 }
           - { os: ubuntu-latest, compiler: cl }
+          - { os: ubuntu-latest, compiler: cl-14.29 }
           - { os: ubuntu-24.04-arm, compiler: gcc-9 }
           - { os: ubuntu-24.04-arm, compiler: cl }
+          - { os: ubuntu-24.04-arm, compiler: cl-14.29 }
           - { os: windows-latest, compiler: gcc-9 }
     steps:
       - uses: actions/checkout@v6
@@ -537,17 +542,18 @@ jobs:
             Linux) sudo apt-get update -q && sudo apt-get install -yq libboost-test-dev meson ninja-build ;;
             macOS) brew install -q boost meson ninja ;;
             Windows)
-              curl -fsSL --retry 5 --retry-all-errors https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz | tar xz -C "$RUNNER_TEMP" boost_1_86_0/boost
+              curl -fsSL --retry 5 --retry-all-errors https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz | (cd "$RUNNER_TEMP" && tar xz boost_1_86_0/boost)
               echo "BOOST_ROOT=$RUNNER_TEMP/boost_1_86_0" >> "$GITHUB_ENV" ;;
           esac
       # Windows has one more settings script to run before `cl`.
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $of = @{ clang = 'clang-cl', 'clang-cl'; gcc = 'gcc', 'g++'; cl = 'cl', 'cl' }['${{ matrix.compiler }}']
+          $of = @{ clang = 'clang-cl', 'clang-cl'; gcc = 'gcc', 'g++'; cl = 'cl', 'cl' }['${{ matrix.compiler }}'.Split('-')[0]]
+          $older = if ('${{ matrix.compiler }}' -match '-(.*)') { "-vcvars_ver=$($Matches[1])" }
           if ('${{ matrix.compiler }}' -ne 'gcc') {
             $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-            cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|VSCMD_[^=]*)=' } >> $env:GITHUB_ENV
+            cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" $older >nul && set" | Where-Object { $_ -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|VSCMD_[^=]*)=' } >> $env:GITHUB_ENV
           }
           "CC=$($of[0])", "CXX=$($of[1])", 'CMAKE_GENERATOR=Ninja', 'CMAKE_BUILD_TYPE=Release' >> $env:GITHUB_ENV
           # The runner's clang-cl is older than its standard library asks for.
@@ -829,7 +835,7 @@ jobs:
     # The Mac that has the newest Xcode is one of its own, and swift.org has
     # the older two for no Ubuntu after 24.04.
     runs-on: ${{ (matrix.os == 'macos-latest' && matrix.swift == '6.4.4') && 'xcode-27' || (matrix.os == 'ubuntu-latest' && matrix.swift != '6.4.4') && 'ubuntu-24.04' || matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -862,9 +868,10 @@ jobs:
       - uses: ./.github/actions/swift-toolchain
         with:
           version: ${{ matrix.swift }}
-      # A Mac here has three slow processors, and builds Xcode projects too.
+      # A Mac here has three slow processors, and builds Xcode projects too, one
+      # after the other: three at once and a simulator can bring it to a halt.
       - run: npm run test:swift
-        timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 18 }}
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 18 }}
         env:
           SUPERCOV_REQUIRE_SWIFT: "1"
       # A failure here ends this commit's other runs too: no waiting on them.

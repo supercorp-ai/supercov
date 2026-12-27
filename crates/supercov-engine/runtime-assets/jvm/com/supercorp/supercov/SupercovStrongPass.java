@@ -10,6 +10,7 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -608,10 +609,9 @@ public final class SupercovStrongPass {
     List<String> command = new ArrayList<>();
     command.add(new File(new File(System.getProperty("java.home"), "bin"), "java").getPath());
     try {
-      for (String argument :
-          java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {
-        if (inherited(argument)) {
-          command.add(argument);
+      for (Object argument : (List<?>) management("RuntimeMXBean", "getInputArguments")) {
+        if (inherited((String) argument)) {
+          command.add((String) argument);
         }
       }
     } catch (Throwable e) {
@@ -1453,21 +1453,16 @@ public final class SupercovStrongPass {
     void begin() {
       began = System.nanoTime();
       try {
-        uptimeAtBegin = java.lang.management.ManagementFactory.getRuntimeMXBean().getUptime();
-        classesAtBegin =
-            java.lang.management.ManagementFactory.getClassLoadingMXBean().getTotalLoadedClassCount();
+        uptimeAtBegin = (Long) management("RuntimeMXBean", "getUptime");
+        classesAtBegin = (Long) management("ClassLoadingMXBean", "getTotalLoadedClassCount");
         compileAtBegin = compileMillis();
       } catch (Throwable e) {
         // No management API: those fields stay 0.
       }
     }
 
-    private static long compileMillis() {
-      java.lang.management.CompilationMXBean compiler =
-          java.lang.management.ManagementFactory.getCompilationMXBean();
-      return compiler != null && compiler.isCompilationTimeMonitoringSupported()
-          ? compiler.getTotalCompilationTime()
-          : 0;
+    private static long compileMillis() throws Exception {
+      return (Long) management("CompilationMXBean", "getTotalCompilationTime");
     }
 
     void write(String results, String module) {
@@ -1478,8 +1473,7 @@ public final class SupercovStrongPass {
       long compile = 0;
       try {
         classes =
-            java.lang.management.ManagementFactory.getClassLoadingMXBean().getTotalLoadedClassCount()
-                - classesAtBegin;
+            (Long) management("ClassLoadingMXBean", "getTotalLoadedClassCount") - classesAtBegin;
         compile = compileMillis() - compileAtBegin;
       } catch (Throwable e) {
         // No management API.
@@ -1685,12 +1679,23 @@ public final class SupercovStrongPass {
     return ended;
   }
 
+  /**
+   * What the JVM's management API says. Asked for by name: tests that are part of a Java module
+   * compile this with them, and few modules read {@code java.management}.
+   */
+  private static Object management(String bean, String method, Object... arguments)
+      throws Exception {
+    String api = "java.lang.management.";
+    Object found = Class.forName(api + "ManagementFactory").getMethod("get" + bean).invoke(null);
+    Class<?>[] types = new Class<?>[arguments.length];
+    Arrays.fill(types, long.class);
+    return Class.forName(api + bean).getMethod(method, types).invoke(found, arguments);
+  }
+
   /** How long the thread has had a processor; no limit where nothing says. */
   private static long processorMillis(Thread worker) {
     try {
-      long nanos =
-          java.lang.management.ManagementFactory.getThreadMXBean()
-              .getThreadCpuTime(worker.getId());
+      long nanos = (Long) management("ThreadMXBean", "getThreadCpuTime", worker.getId());
       return nanos < 0 ? Long.MAX_VALUE : nanos / 1_000_000L;
     } catch (Throwable e) {
       return Long.MAX_VALUE;

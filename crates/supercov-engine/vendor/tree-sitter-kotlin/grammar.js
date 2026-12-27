@@ -14,8 +14,10 @@ const PREC = {
   ADD: 10,
   MULTIPLY: 11,
   AS: 12,
-  CALL: 13,
-  UNARY: 14,
+  // `!a.b()` is `!(a.b())`, and `-a!!.b` is `-((a!!).b)`.
+  PREFIX: 13,
+  CALL: 14,
+  POSTFIX: 15,
 };
 
 module.exports = grammar({
@@ -27,7 +29,10 @@ module.exports = grammar({
     // `when`-entry guards: `if (guard)` is locally ambiguous with if_expression
     [$.if_expression, $.parenthesized_expression],
 
+    [$.primary_expression, $.call_expression],
+    [$._simple_user_type, $.primary_expression, $.call_expression],
     [$.binary_expression, $.call_expression],
+    [$.unary_expression, $.binary_expression, $.call_expression],
     [$.binary_expression, $.in_expression, $.call_expression],
     [$.binary_expression, $.infix_expression, $.call_expression],
     [$.binary_expression, $.range_expression, $.call_expression],
@@ -64,7 +69,10 @@ module.exports = grammar({
     [$.type, $._receiver_type, $._reserved_identifier],
     [$.type, $._reserved_identifier],
     [$._receiver_type, $._reserved_identifier],
-    [$.inheritance_modifier, $._reserved_identifier],
+    [$.function_modifier, $._modifier_identifier],
+    [$.inheritance_modifier, $._modifier_identifier],
+    [$.member_modifier, $._modifier_identifier],
+    [$.visibility_modifier, $._modifier_identifier],
     [$.modifiers, $.function_type],
     [$.type_modifiers, $._reserved_identifier],
     [$.function_modifier, $.type_modifiers, $._reserved_identifier],
@@ -100,6 +108,7 @@ module.exports = grammar({
     '$',
     // between a property's accessors when an annotation starts the second
     $._accessor_semi,
+    $._not_in,
   ],
 
   inline: $ => [
@@ -238,7 +247,7 @@ module.exports = grammar({
 
     constructor_delegation_call: $ => seq(choice('this', 'super'), $.value_arguments),
 
-    type_parameters: $ => seq('<', commaSep1($.type_parameter), '>'),
+    type_parameters: $ => seq('<', commaSep1($.type_parameter), optional(','), '>'),
 
     type_parameter: $ => seq(
       optional($.type_parameter_modifiers),
@@ -333,11 +342,13 @@ module.exports = grammar({
       $.expression,
     ),
 
-    explicit_delegation: $ => seq(
+    // A `{` after what a class delegates to opens the class's body, never a
+    // lambda passed to it: `class A(b: B) : B by b {`.
+    explicit_delegation: $ => prec(1, seq(
       $.type,
       'by',
       $.primary_expression,
-    ),
+    )),
 
     getter: $ => prec.right(seq(
       optional($.modifiers),
@@ -385,7 +396,9 @@ module.exports = grammar({
       'in',
       $.expression,
       ')',
-      optional(choice($.block, $.statement)),
+      // Never absent: a body on the next line is the loop's, not a statement
+      // after it.
+      choice($.block, $.statement, ';'),
     )),
 
     while_statement: $ => prec.right(seq(
@@ -394,7 +407,7 @@ module.exports = grammar({
       '(',
       field('condition', $.expression),
       ')',
-      optional(choice($.block, $.statement, ';')),
+      choice($.block, $.statement, ';'),
     )),
 
     do_while_statement: $ => prec.right(seq(
@@ -613,7 +626,7 @@ module.exports = grammar({
       ),
     ),
 
-    type_arguments: $ => seq('<', commaSep1($.type_projection), '>'),
+    type_arguments: $ => seq('<', commaSep1($.type_projection), optional(','), '>'),
 
     type_projection: $ => choice(
       seq(repeat($.variance_modifier), $.type),
@@ -692,16 +705,16 @@ module.exports = grammar({
       $.anonymous_function,
     ),
 
-    unary_expression: $ => prec.left(PREC.UNARY, choice(
-      seq(
+    unary_expression: $ => choice(
+      prec.left(PREC.PREFIX, seq(
         field('operator', choice('++', '--', '+', '-', '!')),
         field('argument', $.expression),
-      ),
-      seq(
+      )),
+      prec.left(PREC.POSTFIX, seq(
         field('argument', $.expression),
         field('operator', choice('++', '--', '!!')),
-      ),
-    )),
+      )),
+    ),
 
     // A declaration under annotations and an annotated expression are both valid readings of
     // `@A @B class X { ... }` and `@A annotation class X`; without a preference the parser picked
@@ -752,7 +765,7 @@ module.exports = grammar({
 
     in_expression: $ => prec.left(PREC.IN, seq(
       field('left', $.expression),
-      choice('in', '!in'),
+      choice('in', alias($._not_in, '!in')),
       field('right', $.expression),
     )),
 
@@ -783,14 +796,23 @@ module.exports = grammar({
       $.expression,
     )),
 
-    call_expression: $ => prec.left(PREC.CALL, seq(
-      $.expression,
-      optional($.type_arguments),
-      choice(
+    call_expression: $ => {
+      const passed = choice(
         $.value_arguments,
         seq(optional($.value_arguments), $.annotated_lambda),
-      ),
-    )),
+      );
+      return choice(
+        prec.left(PREC.CALL, seq($.expression, passed)),
+        // `listOf<A>(b)` reads as two comparisons as well, which no Kotlin
+        // compiler takes it for. Only a name takes type arguments: `!a.b<C>()`
+        // is no call of `!a.b`. The name has no precedence, so that `a < b`
+        // stays open until what follows decides it.
+        prec.dynamic(3, seq(
+          choice($._identifier, $.navigation_expression),
+          prec.left(PREC.CALL, seq($.type_arguments, passed)),
+        )),
+      );
+    },
 
     annotated_lambda: $ => seq(
       repeat($.annotation),
@@ -872,7 +894,7 @@ module.exports = grammar({
 
     parenthesized_expression: $ => seq('(', $.expression, ')'),
 
-    collection_literal: $ => seq('[', commaSep1($.expression), optional(','), ']'),
+    collection_literal: $ => seq('[', optional(seq(commaSep1($.expression), optional(','))), ']'),
 
     when_expression: $ => seq(
       'when',
@@ -902,7 +924,8 @@ module.exports = grammar({
           // Kotlin 2.1+ guard: `is Type if condition ->`
           optional(seq('if', field('guard', $.expression))),
         ),
-        'else',
+        // `else if condition ->`
+        seq('else', optional(seq('if', field('guard', $.expression)))),
       ),
       '->',
       choice($.block, $.statement),
@@ -916,7 +939,7 @@ module.exports = grammar({
     ),
 
     range_test: $ => seq(
-      choice(alias($._in, 'in'), '!in'),
+      choice(alias($._in, 'in'), alias($._not_in, '!in')),
       $.expression,
     ),
 
@@ -941,6 +964,7 @@ module.exports = grammar({
       $.identifier,
       ':',
       $.type,
+      optional(','),
       ')',
       $.block,
     ),
@@ -982,7 +1006,8 @@ module.exports = grammar({
     navigation_expression: $ => prec(PREC.CALL, seq(
       $.expression,
       choice('.', alias($._q_dot, '?.'), '::'),
-      $.identifier,
+      // `a.(b)()` calls the function `b` holds.
+      choice($.identifier, $.parenthesized_expression),
     )),
 
     object_literal: $ => seq(
@@ -1090,7 +1115,7 @@ module.exports = grammar({
 
     label: _ => token(/[a-zA-Z_][a-zA-Z_0-9]*@/),
 
-    _identifier: $ => choice($.identifier, $._reserved_identifier),
+    _identifier: $ => choice($.identifier, $._reserved_identifier, $._modifier_identifier),
 
     identifier: _ => token(choice(
       /[\p{L}_][\p{L}_\p{Nd}]*/u,
@@ -1109,12 +1134,29 @@ module.exports = grammar({
         'enum',
         'expect',
         'inner',
-        'open',
         'get',
         'set',
         'operator',
         'suspend',
         'value',
+      ),
+      $.identifier,
+    )),
+
+    // Modifiers that name parameters, properties and enum entries too. Their
+    // reading as a modifier goes first: of many readings at once the parser
+    // keeps the few that rank highest (`@JvmName("get") public fun T.f()`).
+    _modifier_identifier: $ => prec.dynamic(-1, alias(
+      choice(
+        'external',
+        'final',
+        'inline',
+        'internal',
+        'open',
+        'override',
+        'private',
+        'protected',
+        'public',
       ),
       $.identifier,
     )),

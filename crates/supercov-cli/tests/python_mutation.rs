@@ -255,3 +255,118 @@ fn a_python_test_that_hangs_with_a_mutant_runs_after_the_others() {
     let waits = std::fs::read_to_string(&notes).unwrap().len();
     assert!(waits <= 3, "{waits} waits\n{}", ran.stderr());
 }
+
+/// A project whose one test makes, reads and removes a directory of a fixed
+/// name in the project, and calls `scale`, which nothing looks at: every
+/// mutant of `scale` lives, and one that breaks `save` leaves the directory
+/// behind for the next. `first` are more lines of the test's.
+fn sharing(label: &str, first: &str) -> Project {
+    let project = Project::empty(label);
+    project.write(".gitignore", ".supercov\n__pycache__\n");
+    project.write("shop/__init__.py", "");
+    project.write(
+        "shop/store.py",
+        "def save(path, text):\n    with open(path, 'w') as stream:\n        stream.write(text)\n    return path\n\n\ndef scale(value):\n    if value > 100:\n        return value * 2\n    return value - 3\n",
+    );
+    project.write("tests/__init__.py", "");
+    project.write("notes.txt", "kept");
+    project.write("run.log", "one\n");
+    project.write(
+        "tests/test_store.py",
+        &format!(
+            "import os\nimport tempfile\nimport time\nimport unittest\nfrom shop.store import save, scale\n\n\nclass Store(unittest.TestCase):\n    def test_saves(self):\n{first}        with open('run.log', 'a') as log:\n            log.write('two\\n')\n        with open('notes.txt') as notes:\n            self.assertEqual(notes.read(), 'kept')\n        self.assertTrue(os.path.islink('notes.lnk'))\n        os.mkdir('out')\n        os.rename('notes.txt', 'out/notes.txt')\n        os.unlink('notes.lnk')\n        scale(120), scale(10)\n        time.sleep(0.02)\n        self.assertEqual(save('out/a.txt', 'hello'), 'out/a.txt')\n        with open('out/a.txt') as stream:\n            self.assertEqual(stream.read(), 'hello')\n        os.unlink('out/a.txt')\n        os.rename('out/notes.txt', 'notes.txt')\n        os.symlink('notes.txt', 'notes.lnk')\n        os.rmdir('out')\n"
+        ),
+    );
+    std::os::unix::fs::symlink("notes.txt", project.root.join("notes.lnk")).unwrap();
+    project.git(&["init", "-q"]);
+    project.commit("store");
+    project
+}
+
+/// Runs the project's mutants, four at a time, and holds each to what the
+/// test alone says of it; returns what the pass said.
+fn judged_right(project: &Project) -> String {
+    let ran = project.supercov_with(
+        &[
+            "mutants", "--json", "--", "python3", "-m", "unittest", "discover", "-s", "tests",
+            "-t", ".",
+        ],
+        &[("SUPERCOV_STRONG_WORKERS", "4")],
+    );
+    let said = ran.stderr();
+    let statuses = verdicts(project, ran.json()["run"].as_str().unwrap());
+    let of = |function: std::ops::Range<usize>| {
+        let mut said = statuses
+            .iter()
+            .filter(|(id, _)| {
+                let line = id.split(':').nth(1).unwrap().parse::<usize>().unwrap();
+                function.contains(&line)
+            })
+            .map(|(_, status)| status.as_str())
+            .collect::<Vec<_>>();
+        said.dedup();
+        said
+    };
+    assert_eq!(of(7..12), ["survived"], "{statuses:?}\n{said}");
+    assert!(of(1..5).contains(&"killed"), "{statuses:?}\n{said}");
+    said
+}
+
+/// Tests that write files of the project run in a copy of it for each
+/// worker, whose files are put back after every mutant: beside each other,
+/// or after a test that failed and left its files, each found another's and
+/// failed, and mutants no test caught were `killed`.
+#[test]
+fn python_mutants_whose_tests_share_a_file_are_judged_apart() {
+    let project = sharing("strong-python-shared", "");
+    let said = judged_right(&project);
+    assert!(said.contains("mutants run in copies of it"), "{said}");
+    assert!(!said.contains("not run the mutants"), "{said}");
+    assert!(!project.root.join("out").exists());
+    assert_eq!(project.read("notes.txt"), "kept");
+}
+
+/// Tests that also share what is no file of the project cannot run at once
+/// in copies either, and say so before a mutant is judged: one copy runs the
+/// mutants. The test here fails where another of its kind is under way.
+#[test]
+fn python_mutants_whose_tests_share_more_than_files_run_one_at_a_time() {
+    let lock = "        there = os.path.join(tempfile.gettempdir(), 'supercov-shared-NAME')\n        os.mkdir(there)\n        time.sleep(0.5)\n        os.rmdir(there)\n";
+    let name = format!("{}", std::process::id());
+    let project = sharing("strong-python-beside", &lock.replace("NAME", &name));
+    let said = judged_right(&project);
+    assert!(said.contains("4 copies at once could not run"), "{said}");
+    assert!(!said.contains("1 copy could not run"), "{said}");
+}
+
+/// Tests that need what a copy leaves out run in the project, one mutant at
+/// a time.
+#[test]
+fn python_mutants_whose_tests_fail_in_a_copy_run_in_the_project() {
+    let project = Project::empty("strong-python-in-place");
+    project.write(".gitignore", ".supercov\n__pycache__\n");
+    project.write("calc/__init__.py", "");
+    project.write("calc/twice.py", "def twice(x):\n    return x * 2\n");
+    project.write("tests/__init__.py", "");
+    project.write(
+        "tests/test_twice.py",
+        "import os\nimport unittest\nfrom calc.twice import twice\n\n\nclass Twice(unittest.TestCase):\n    def test_twice(self):\n        self.assertTrue(os.path.isdir('.git'))\n        with open('out.txt', 'w') as stream:\n            stream.write('x')\n        os.unlink('out.txt')\n        self.assertEqual(twice(3), 6)\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("twice");
+    let ran = project.supercov(&[
+        "mutants", "--json", "--", "python3", "-m", "unittest", "discover", "-s", "tests", "-t",
+        ".",
+    ]);
+    let said = ran.stderr();
+    let statuses = verdicts(&project, ran.json()["run"].as_str().unwrap());
+    assert!(
+        statuses.values().all(|status| status == "killed"),
+        "{statuses:?}\n{said}"
+    );
+    assert!(
+        said.contains("tests.test_twice.Twice.test_twice fails there"),
+        "{said}"
+    );
+    assert!(said.contains("run one at a time in the project"), "{said}");
+}

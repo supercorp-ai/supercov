@@ -18,6 +18,7 @@ use crate::coverage_analysis::{
     McdcVector, PointCoverage, PointKind, analyze_core, find_witnesses_for_conditions,
 };
 use crate::evidence_archive::EvidenceArchiveEntry;
+use crate::hits::Hits;
 use crate::interned::{FastMap, Id, IdList, Interner};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -226,7 +227,7 @@ pub struct RuntimeSnapshot {
     #[serde(default)]
     pub decisions: Vec<DecisionSnapshot>,
     #[serde(default)]
-    pub hits: Vec<String>,
+    pub hits: Hits,
     #[serde(default)]
     pub events: Vec<RuntimeEvent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -566,7 +567,7 @@ impl TryFrom<RuntimeSnapshotWire> for RuntimeSnapshot {
         wire.each_packed_event(|event| events.push(event.into()))?;
         Ok(RuntimeSnapshot {
             decisions: wire.decisions,
-            hits: wire.hits,
+            hits: wire.hits.into(),
             events,
             logicals: wire.logicals,
             comparisons: wire.comparisons,
@@ -1268,7 +1269,7 @@ struct ServerBlock {
 /// - 3: one of the log's own `probes`, `4 * index + 3`
 #[derive(Default, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "WrittenLog")]
 struct ProbeLog {
     modules: Vec<LogModule>,
     /// What no module numbers.
@@ -1284,6 +1285,149 @@ struct ProbeLog {
 /// A module a log's ids name: its key, its first point and how many it has,
 /// its first decision and how many it has.
 type LogModule = (String, usize, usize, usize, usize);
+
+/// A log as it is written: its modules and its ids are text, and lists of them
+/// in what 5.2.14 wrote. A mark's position in a text is of the byte its first
+/// number starts at.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct WrittenLog {
+    modules: TextOrList<LogModule>,
+    probes: Vec<ServerProbe>,
+    contexts: Vec<LogContext>,
+    marks: Vec<(usize, usize, i64)>,
+    ids: TextOrList<usize>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(untagged)]
+enum TextOrList<T> {
+    Text(String),
+    List(Vec<T>),
+}
+
+impl TryFrom<WrittenLog> for ProbeLog {
+    type Error = &'static str;
+
+    fn try_from(written: WrittenLog) -> Result<Self, Self::Error> {
+        let mut marks = written.marks;
+        let modules = match written.modules {
+            TextOrList::Text(text) => {
+                let rows = text.split(',').filter(|row| !row.is_empty());
+                let modules = rows.map(log_module).collect::<Option<_>>();
+                modules.ok_or("a log's modules out of form")?
+            }
+            TextOrList::List(modules) => modules,
+        };
+        let ids = match written.ids {
+            TextOrList::Text(text) => {
+                let text = LogText {
+                    text: text.as_bytes(),
+                    at: 0,
+                };
+                text.ids(&mut marks)?
+            }
+            TextOrList::List(ids) => ids,
+        };
+        Ok(Self {
+            modules,
+            probes: written.probes,
+            contexts: written.contexts,
+            marks,
+            ids,
+        })
+    }
+}
+
+/// A module from its text, `key point points decision decisions`.
+fn log_module(text: &str) -> Option<LogModule> {
+    let fields = text.rsplitn(5, ' ').collect::<Vec<_>>();
+    let [decisions, decision, points, point, key] = fields[..] else {
+        return None;
+    };
+    let numbers = [point, points, decision, decisions].map(str::parse);
+    let [Ok(point), Ok(points), Ok(decision), Ok(decisions)] = numbers else {
+        return None;
+    };
+    Some((key.to_owned(), point, points, decision, decisions))
+}
+
+/// The numbers of a log as text ("The log" in the runtime). A point is written
+/// as how far it is from the last one, and a decision from the last decision.
+struct LogText<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl LogText<'_> {
+    /// The ids, with each of `marks` at one of them.
+    fn ids(mut self, marks: &mut [(usize, usize, i64)]) -> Result<Vec<usize>, &'static str> {
+        let mut marks = marks.iter_mut().peekable();
+        let mut ids = Vec::with_capacity(self.text.len());
+        let (mut point, mut decision) = (0, 0);
+        while self.at < self.text.len() {
+            if let Some(mark) = marks.next_if(|mark| mark.0 == self.at) {
+                mark.0 = ids.len();
+            }
+            let id = self.id(&mut point, &mut decision);
+            ids.push(id.ok_or("a log's ids out of form")?);
+        }
+        match marks.next() {
+            Some(_) => Err("a log mark out of place"),
+            None => Ok(ids),
+        }
+    }
+
+    fn id(&mut self, point: &mut usize, decision: &mut usize) -> Option<usize> {
+        let number = self.number()?;
+        let rest = number / 4;
+        Some(match number % 4 {
+            0 => {
+                *point = moved(*point, rest)?;
+                4 * *point
+            }
+            1 => {
+                *point = moved(*point, rest / 4)?;
+                4 * (4 * *point + rest % 4) + 1
+            }
+            2 => {
+                *decision = moved(*decision, rest)?;
+                let key = self.number().filter(|key| *key < DECISION_KEYS)?;
+                4 * (DECISION_KEYS * *decision + key) + 2
+            }
+            _ => number,
+        })
+    }
+
+    /// The next number, in base 32, its lowest digit first. No process has one
+    /// of more than ten digits.
+    fn number(&mut self) -> Option<usize> {
+        let mut number = 0;
+        for shift in (0..50).step_by(5) {
+            let byte = *self.text.get(self.at)?;
+            self.at += 1;
+            match byte {
+                b']'..=b'|' => number |= usize::from(byte - b']') << shift,
+                b'#'..=b'B' => return Some(number | usize::from(byte - b'#') << shift),
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+/// Where `distance` leads from `place`: 0, 1, 2 and 3 are 0, -1, 1 and -2.
+fn moved(place: usize, distance: usize) -> Option<usize> {
+    let half = distance / 2;
+    let moved = match distance % 2 {
+        0 => place + half,
+        _ => place.checked_sub(half + 1)?,
+    };
+    // What is made of it stays in 64 bits.
+    (moved < 1 << 48).then_some(moved)
+}
 
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -1476,7 +1620,7 @@ impl ProbeLog {
             let vector = match kept {
                 Kept::Hit => {
                     if first {
-                        snapshot.hits.push(id.to_owned());
+                        snapshot.hits.edit(|names| names.push(id.to_owned()));
                     }
                     None
                 }
@@ -3559,15 +3703,18 @@ fn ascending(values: &mut Vec<u32>, bound: usize) {
         return;
     }
     let mut marked = vec![0_u64; bound.div_ceil(64)];
-    for value in values.drain(..) {
-        marked[value as usize / 64] |= 1 << (value % 64);
-    }
-    for (index, mut word) in marked.into_iter().enumerate() {
-        while word != 0 {
-            values.push(index as u32 * 64 + word.trailing_zeros());
-            word &= word - 1;
-        }
-    }
+    values
+        .drain(..)
+        .for_each(|value| marked[value as usize / 64] |= 1 << (value % 64));
+    marked
+        .into_iter()
+        .enumerate()
+        .for_each(|(index, mut word)| {
+            while word != 0 {
+                values.push(index as u32 * 64 + word.trailing_zeros());
+                word &= word - 1;
+            }
+        });
 }
 
 impl HitIds {
@@ -4116,7 +4263,7 @@ fn build_view<'r>(
                 }
             }
             let test_hits = &mut test.hits;
-            for hit in &snapshot.hits {
+            for hit in snapshot.hits.iter() {
                 let hit = hit_ids.number(hit, ids);
                 tests_by_hit.add_number(hit, test_number);
                 test_hits.push(hit);
@@ -4219,7 +4366,7 @@ fn build_view<'r>(
                 }
                 phase.explicit_events += observed;
                 let number = phases_by_hit.number(phase_id, ids);
-                for hit in &snapshot.hits {
+                for hit in snapshot.hits.iter() {
                     let hit = hit_ids.number(hit, ids);
                     phase.hits.push(hit);
                     phases_by_hit.add_number(hit, number);
@@ -6588,15 +6735,15 @@ impl<'a> ProbePlaces<'a> {
         for snapshot in raw.runtime.iter_mut().chain(raw.browser.iter_mut()) {
             // A dropped probe's hit comes right after its leader's, where
             // the probe ran.
-            let hits = std::mem::take(&mut snapshot.hits);
-            snapshot.hits.reserve(hits.len());
-            for mut id in hits {
-                let followers = places.resolve_point(&mut id);
-                snapshot.hits.push(id);
-                snapshot
-                    .hits
-                    .extend(followers.iter().map(|follower| (*follower).to_owned()));
-            }
+            snapshot.hits.edit(|kept| {
+                let hits = std::mem::take(kept);
+                kept.reserve(hits.len());
+                for mut id in hits {
+                    let followers = places.resolve_point(&mut id);
+                    kept.push(id);
+                    kept.extend(followers.iter().map(|follower| (*follower).to_owned()));
+                }
+            });
             for decision in &mut snapshot.decisions {
                 places.decision(&mut decision.id);
             }
@@ -7252,6 +7399,9 @@ mod tests {
         }]);
         let read = read_result(&record).unwrap();
         assert_eq!(read, read_result(&written_out).unwrap());
+        let mut as_written = record.clone();
+        as_written["runtime"][0]["log"] = as_text(&record["runtime"][0]["log"]);
+        assert_eq!(read, read_result(&as_written).unwrap());
         // Whether a test observed anything: `read_result` compares the two
         // readers' answers. Which way a selection went is no observation.
         for (ids, events) in [
@@ -7753,7 +7903,7 @@ mod tests {
             phases: vec![],
             runtime: vec![RuntimeSnapshot {
                 decisions: vec![],
-                hits: hits.iter().map(|hit| (*hit).into()).collect(),
+                hits: hits.iter().map(|hit| String::from(*hit)).collect(),
                 events: vec![],
                 logicals: vec![],
                 ..Default::default()
@@ -9037,7 +9187,7 @@ mod tests {
                 id: decision.id.clone(),
                 vectors: vec![both.clone()],
             }],
-            hits: vec!["hit".into()],
+            hits: vec!["hit".into()].into(),
             events: vec![],
             logicals: vec![],
             comparisons: Vec::new(),
@@ -9045,7 +9195,7 @@ mod tests {
         });
         attempt.runtime.push(RuntimeSnapshot {
             decisions: vec![],
-            hits: vec!["hit".into()],
+            hits: vec!["hit".into()].into(),
             events: vec![],
             logicals: vec![],
             comparisons: Vec::new(),
@@ -10761,6 +10911,124 @@ mod tests {
         4 * index + 3
     }
 
+    /// `log` as it is written, from the lists 5.2.14 wrote.
+    fn as_text(log: &serde_json::Value) -> serde_json::Value {
+        fn write(text: &mut String, mut number: i64) {
+            while number > 31 {
+                text.push(char::from(b']' + (number % 32) as u8));
+                number /= 32;
+            }
+            text.push(char::from(b'#' + number as u8));
+        }
+        let apart = |distance: i64| match distance {
+            ..0 => -2 * distance - 1,
+            _ => 2 * distance,
+        };
+        let (mut text, mut starts) = (String::new(), Vec::new());
+        let (mut point, mut decision) = (0, 0);
+        for id in log["ids"].as_array().unwrap() {
+            starts.push(text.len());
+            let id = id.as_i64().unwrap();
+            let rest = id / 4;
+            match id % 4 {
+                0 => {
+                    write(&mut text, 4 * apart(rest - point));
+                    point = rest;
+                }
+                1 => {
+                    write(&mut text, 4 * (4 * apart(rest / 4 - point) + rest % 4) + 1);
+                    point = rest / 4;
+                }
+                2 => {
+                    let keys = DECISION_KEYS as i64;
+                    write(&mut text, 4 * apart(rest / keys - decision) + 2);
+                    write(&mut text, rest % keys);
+                    decision = rest / keys;
+                }
+                _ => write(&mut text, id),
+            }
+        }
+        let rows = log["modules"].as_array().unwrap().iter().map(|row| {
+            let fields = row.as_array().unwrap().iter();
+            let fields = fields.map(|field| field.to_string().replace('"', ""));
+            fields.collect::<Vec<_>>().join(" ")
+        });
+        let mut written = log.clone();
+        written["modules"] = rows.collect::<Vec<_>>().join(",").into();
+        written["ids"] = text.into();
+        for mark in written["marks"].as_array_mut().unwrap() {
+            let at = mark[0].as_u64().unwrap() as usize;
+            mark[0] = starts[at].into();
+        }
+        written
+    }
+
+    #[test]
+    fn a_log_as_text_is_the_list_5_2_14_wrote_or_refused() {
+        use serde_json::json;
+        // What the runtime's own test has it write (server-attempt-records).
+        let log = json!({
+            "modules": [["00000000000000aa", 0, 8, 0, 1]], "probes": [], "contexts": [{}],
+            "marks": [[0, 0, 1], [1, 0, 1], [2, 0, 1]],
+            "ids": [numbered_hit(0), numbered_hit(1), numbered_vector(0, 14, 1)]
+        });
+        let written = as_text(&log);
+        assert_eq!(written["ids"], "#+%@");
+        assert_eq!(written["modules"], "00000000000000aa 0 8 0 1");
+        // Numbers of every length and both directions, the most a process has.
+        let most = (1 << 45) - 1;
+        let far = json!({
+            "modules": [["a key, of old", 0, most + 1, 0, most + 1], ["", 5, 6, 7, 8]], "probes": [], "contexts": [],
+            "marks": [[0, 0, 5], [3, 0, 0], [4, 0, -5], [8, 0, 1]],
+            "ids": [
+                numbered_hit(most), numbered_hit(0), numbered_selection(most, 3), numbered_selection(0, 2),
+                numbered_vector(most, 3usize.pow(6) + 1, 0), numbered_vector(0, 1, 0), described_probe(most),
+                numbered_hit(33), numbered_hit(1000), numbered_hit(999), numbered_vector(1, 728, 1),
+            ]
+        });
+        let mut keyed = far.clone();
+        keyed["modules"][0][0] = "a key of old".into();
+        for log in [&log, &keyed] {
+            let [text, list] = [&as_text(log), log]
+                .map(|log| serde_json::from_value::<ProbeLog>(log.clone()).unwrap());
+            assert_eq!(text.modules, list.modules);
+            assert_eq!(text.marks, list.marks);
+            assert_eq!(text.ids, list.ids);
+        }
+        let ids = "a log's ids out of form";
+        let modules = "a log's modules out of form";
+        let place = "a log mark out of place";
+        for (field, value, message) in [
+            // No digit, none after one that says so, and too many.
+            ("ids", json!("#+ %@"), ids),
+            ("ids", json!("#+\\"), ids),
+            ("ids", json!("]"), ids),
+            ("ids", json!("]]]]]]]]]]#"), ids),
+            // Before the first point, and further than any goes.
+            ("ids", json!("'"), ids),
+            ("ids", json!("y||||||||B"), ids),
+            ("ids", json!("u||||||||Bu||||||||Bu||||||||B"), ids),
+            ("ids", json!("%"), ids),
+            ("ids", json!(")@"), ids),
+            // Decisions have fewer keys.
+            ("ids", json!("%ax%"), ids),
+            ("ids", json!([1.5]), "did not match any variant"),
+            ("ids", json!("#+"), place),
+            ("marks", json!([[0, 0, 1], [3, 0, 1]]), place),
+            ("marks", json!([[0, 0, 1], [0, 0, 1]]), place),
+            ("modules", json!("m 1 2 3"), modules),
+            ("modules", json!("m 1 2 3 4,m x 2 3 4"), modules),
+            ("modules", json!("m 1 x 3 4"), modules),
+            ("modules", json!("m 1 2 -3 4"), modules),
+            ("modules", json!("m 1 2 3 "), modules),
+        ] {
+            let mut changed = written.clone();
+            changed[field] = value.clone();
+            let refused = serde_json::from_value::<ProbeLog>(changed).err().unwrap();
+            assert!(refused.to_string().contains(message), "{value}: {refused}");
+        }
+    }
+
     #[test]
     fn a_server_log_names_what_its_numbers_are_and_when_and_where_each_was_seen() {
         let mut result = serde_json::to_value(raw("t", 0, "passed", &[])).unwrap();
@@ -10791,6 +11059,9 @@ mod tests {
         });
         result["server"] = serde_json::json!({"scope":scope, "log":log});
         let read = read_result(&result).unwrap();
+        let mut written = result.clone();
+        written["server"]["log"] = as_text(&log);
+        assert_eq!(read, read_result(&written).unwrap());
         let events = [
             serde_json::json!({"type":"inline-values"}),
             serde_json::json!({"type":"hit","id":"~pm.0","timestampMs":1000}),

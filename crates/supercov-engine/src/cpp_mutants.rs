@@ -218,12 +218,11 @@ impl Shape {
             ],
             Self::Comparison(_, others) => {
                 let mut pieces = vec![text("(__SCV_M("), number(0), text(")?")];
-                for (offset, other) in (0..).zip(others) {
-                    if offset > 0 {
-                        pieces.extend([text("__SCV_K("), number(offset), text(")?")]);
-                    }
-                    pieces.extend([one(0), text(other), one(1), text(":")]);
-                }
+                pieces.extend((0..).zip(others).flat_map(|(offset, other)| {
+                    let next = [text("__SCV_K("), number(offset), text(")?")];
+                    let next = next.into_iter().filter(move |_| offset > 0);
+                    next.chain([one(0), text(other), one(1), text(":")])
+                }));
                 pieces.push(text("("));
                 pieces
             }
@@ -380,18 +379,18 @@ pub(crate) fn of_the_build(
         Ok::<_, String>((path.clone(), built.collect::<Vec<_>>()))
     };
     let mut built = BuiltMutants::default();
-    for file in crate::threads::parallel_map(&project.planned, of_a_file) {
-        let (path, mutants) = file?;
-        if mutants.is_empty() {
-            continue;
-        }
+    let files = crate::threads::parallel_map(&project.planned, of_a_file);
+    let files = files.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let files = files.into_iter();
+    let files = files.filter(|(_, mutants)| !mutants.is_empty());
+    files.for_each(|(path, mutants)| {
         let numbers = mutants
             .iter()
             .map(|(mutant, number)| (name(mutant), *number));
         built.numbers.insert(path.clone(), numbers.collect());
         let mutants = mutants.into_iter().map(|(mutant, _)| mutant);
         built.mutants.insert(path, mutants.collect());
-    }
+    });
     Ok(built)
 }
 
@@ -433,5 +432,225 @@ pub(crate) fn list_mutants(
     ListedMutants {
         mutants: MutantsFile::listed(CPP, MUTANT_SET, mutants),
         changed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_macro_is_known_by_its_name() {
+        for name in ["assert", "va_end", "__builtin_trap", "CHECK_2"] {
+            assert!(is_a_macro(name.as_bytes()), "{name}");
+        }
+        assert!(!is_a_macro(b"asserts"));
+    }
+
+    /// Every way an expression is written with its other operators.
+    #[test]
+    fn every_operator_has_its_switch() {
+        let number = |number: u32| Piece::Text(format!("#{number}").into());
+        let said = |pieces: Vec<Piece>| {
+            let words = pieces.into_iter().map(|piece| match piece {
+                Piece::Text(text) => text.into_owned(),
+                other => format!("{other:?}"),
+            });
+            words.collect::<String>()
+        };
+        let plain = ["a".to_owned(), "b".to_owned()];
+        for (kind, operator, first, cpp, c) in [
+            (
+                "binary_expression",
+                "+",
+                false,
+                "::__scv::add<#0>(",
+                "(__SCV_MB(#0,(a),(b))?__SCV_O(+,-,(a),(b)):(",
+            ),
+            (
+                "binary_expression",
+                "-",
+                false,
+                "::__scv::sub<#0>(",
+                "(__SCV_MB(#0,(a),(b))?__SCV_O(-,+,(a),(b)):(",
+            ),
+            (
+                "binary_expression",
+                "*",
+                false,
+                "::__scv::mul<#0>(",
+                "(__SCV_MB(#0,(a),(b))?__SCV_O(*,/,(a),(b)):(",
+            ),
+            (
+                "binary_expression",
+                "/",
+                false,
+                "::__scv::div<#0>(",
+                "(__SCV_MB(#0,(a),(b))?__SCV_O(/,*,(a),(b)):(",
+            ),
+            (
+                "binary_expression",
+                "%",
+                false,
+                "::__scv::rem<#0>(",
+                "(__SCV_MB(#0,(a),(b))?__SCV_O(%,/,(a),(b)):(",
+            ),
+            (
+                "binary_expression",
+                "==",
+                false,
+                "::__scv::eq<#0>(",
+                "(__SCV_M(#0)?(a)!=(b):(",
+            ),
+            (
+                "binary_expression",
+                "<",
+                false,
+                "::__scv::lt<#0>(",
+                "(__SCV_M(#0)?(a)<=(b):__SCV_K(#1)?(a)>=(b):(",
+            ),
+            (
+                "assignment_expression",
+                "+=",
+                false,
+                "::__scv::added<#0>(",
+                "(__SCV_MB(#0,(a),(b))?(a)-=(b):(",
+            ),
+            (
+                "assignment_expression",
+                "-=",
+                false,
+                "::__scv::subbed<#0>(",
+                "(__SCV_MB(#0,(a),(b))?(a)+=(b):(",
+            ),
+            (
+                "assignment_expression",
+                "*=",
+                false,
+                "::__scv::mulled<#0>(",
+                "(__SCV_MB(#0,(a),(b))?(a)/=(b):(",
+            ),
+            (
+                "assignment_expression",
+                "/=",
+                false,
+                "::__scv::dived<#0>(",
+                "(__SCV_MB(#0,(a),(b))?(a)*=(b):(",
+            ),
+            (
+                "unary_expression",
+                "-",
+                false,
+                "::__scv::neg<#0>(",
+                "(__SCV_M(#0)?+(a):(",
+            ),
+            (
+                "unary_expression",
+                "!",
+                false,
+                "::__scv::flip<#0>(",
+                "(__SCV_M(#0)!=(",
+            ),
+            (
+                "update_expression",
+                "++",
+                true,
+                "::__scv::up<#0>(",
+                "(__SCV_MA(#0,(a))?--(a):(",
+            ),
+            (
+                "update_expression",
+                "++",
+                false,
+                "::__scv::upped<#0>(",
+                "(__SCV_MA(#0,(a))?(a)--:(",
+            ),
+            (
+                "update_expression",
+                "--",
+                true,
+                "::__scv::down<#0>(",
+                "(__SCV_MA(#0,(a))?++(a):(",
+            ),
+            (
+                "update_expression",
+                "--",
+                false,
+                "::__scv::downed<#0>(",
+                "(__SCV_MA(#0,(a))?(a)++:(",
+            ),
+        ] {
+            let shape = Mutable::of(kind, operator, first).unwrap().shape;
+            let (in_cpp, in_c) = (shape.in_cpp(&number), shape.in_c(&number, &plain));
+            let written = (said(in_cpp.before), said(in_c.before));
+            assert_eq!(written, (cpp.to_owned(), c.to_owned()));
+        }
+        assert_eq!(Mutable::of("binary_expression", "<<", false), None);
+    }
+
+    /// A file that cannot be read any more, or is not what the run measured,
+    /// has no mutants to list.
+    #[test]
+    fn mutants_are_of_the_files_a_run_measured() {
+        let name = format!("supercov-cpp-listed-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.c"), "int a(int b) { return b + 1; }\n").unwrap();
+        std::fs::write(root.join("b.c"), "int b(void);\n").unwrap();
+        let recorded = |file: &str, point: Option<&str>| {
+            let points = point.map(str::to_owned).into_iter().collect();
+            list_mutants(&root, &BTreeMap::from([(file.to_owned(), points)]))
+        };
+        assert_eq!(recorded("a.c", None).mutants.files.len(), 1);
+        assert!(recorded("b.c", None).mutants.files.is_empty());
+        assert_eq!(recorded("a.c", Some("other")).changed, ["a.c"]);
+        assert_eq!(recorded("c.c", None).changed, ["c.c"]);
+        assert!(list_mutants(&root, &BTreeMap::new()).changed.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A mutant is one where its place was compiled and not refused, whether
+    /// the object says so by the mutant or by the part of the file.
+    #[test]
+    fn a_build_has_the_mutants_it_compiled() {
+        let root = std::env::temp_dir().join(format!("supercov-cpp-built-{}", std::process::id()));
+        let state = State(root.clone());
+        let source = "int a(int b) {\n#ifdef X\n    b = b - 1;\n#endif\n    return b + 2;\n}\n";
+        std::fs::create_dir_all(root.join("original")).unwrap();
+        std::fs::write(state.original("a.c"), source).unwrap();
+        let built = |marks: &[u32], by_region: bool, refused: &[u32]| {
+            let macros = crate::cpp_macros::Macros::default();
+            let source = source.as_bytes();
+            let file = crate::cpp_instrumenter::instrument("a.c", source, false, &macros, true);
+            let project = PreparedCppProject {
+                files: crate::cpp_project::CppFiles::default(),
+                planned: vec![("a.c".into(), 10, file)],
+                digests: [("a.c".into(), "now".into())].into(),
+                rewritten: Vec::new(),
+            };
+            let compiled = Compiled {
+                files: [("a.c".into(), ("now".into(), marks.to_vec()))].into(),
+                by_region,
+                ..Compiled::default()
+            };
+            let refused = ("now".to_owned(), refused.iter().copied().collect());
+            let dropped = Dropped::from([("a.c".to_owned(), refused)]);
+            let built = of_the_build(&state, &project, &[compiled], &dropped).unwrap();
+            let mutants = built.mutants.values().flatten();
+            mutants.map(|mutant| mutant.start.0).collect::<Vec<_>>()
+        };
+        let macros = crate::cpp_macros::Macros::default();
+        let file =
+            crate::cpp_instrumenter::instrument("a.c", source.as_bytes(), false, &macros, true);
+        let regions = file.regions.iter().map(|region| region.number);
+        let regions = regions.collect::<Vec<_>>();
+        let sites = file.mutants.iter().map(|mutant| mutant.site);
+        let sites = sites.collect::<Vec<_>>();
+        assert_eq!(built(&regions, true, &[]), [3, 5]);
+        assert_eq!(built(&regions[..1], true, &[]), [5]);
+        assert_eq!(built(&sites, false, &[]), [3, 5]);
+        assert_eq!(built(&sites, false, &sites[..1]), [5]);
+        assert_eq!(built(&[], false, &[]), [0; 0]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
