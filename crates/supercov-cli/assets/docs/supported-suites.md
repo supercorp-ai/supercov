@@ -1138,6 +1138,22 @@ whose operands are no `bool`, and one of `dynamic`.
 A library built for several frameworks is compiled for each, and its code is
 counted once: covered where a test of any of them reached it.
 
+How many times as long as the plain `dotnet test` each takes (4 CPUs, .NET 9
+and 10, medians of three, 2026-12-27), run again as it is, and after an edit of
+one source file:
+
+| Project | coverlet, again | Supercov, again | coverlet, after an edit | Supercov, after an edit |
+| --- | ---: | ---: | ---: | ---: |
+| GuardClauses | 1.14x | 1.04x | 1.10x | 1.30x |
+| FluentValidation | 1.30x | 1.04x | 1.29x | 1.23x |
+| MediatR | 1.04x | 1.09x | 1.07x | 1.19x |
+| MoreLINQ | 2.39x | 1.14x | 1.97x | 1.37x |
+
+What an edit costs more is the start of Supercov's part, about a second: it
+ends with each run, where the SDK's own compiler stays for the next build.
+MediatR is compiled each time, edited or not. coverlet and Supercov say the
+same of every line that both measure in these four.
+
 A few things to know:
 
 - F#, Visual Basic, Razor views and components, and .NET Framework's own

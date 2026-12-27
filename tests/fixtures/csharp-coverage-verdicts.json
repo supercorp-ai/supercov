@@ -112,6 +112,10 @@
     "src/Lib/Basics.cs:184:13-184:26:CallExpression:empty",
     "src/Lib/Modern.cs:60:32-60:35:UpdateOperator:--",
     "src/Lib/Modern.cs:80:47-80:50:UpdateOperator:--",
+    "src/Lib/Modern.cs:167:29-167:51:LogicalOperator:&&",
+    "src/Lib/Modern.cs:167:29-167:85:ConditionalExpression:false",
+    "src/Lib/Modern.cs:167:64-167:69:ArithmeticOperator:+",
+    "src/Lib/Modern.cs:167:79-167:84:ArithmeticOperator:+",
     "src/Lib/Modern.cs:176:9-176:16:UpdateOperator:--",
     "src/Lib/Modern.cs:176:9-176:17:CallExpression:empty"
   ],
