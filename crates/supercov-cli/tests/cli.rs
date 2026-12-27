@@ -2258,14 +2258,6 @@ fn a_test_command_whose_separator_was_lost_is_measured() {
 /// a directory (`path/`).
 #[test]
 fn supercov_test_reads_the_test_command_from_the_projects_files() {
-    let maven = if cfg!(windows) { "mvnw.cmd" } else { "./mvnw" };
-    let gradle = if cfg!(windows) {
-        "gradlew.bat"
-    } else {
-        "./gradlew"
-    };
-    let maven_test = format!("{maven} test");
-    let gradle_test = format!("{gradle} test");
     // A case: what it is, its files, and the command and reason chosen, or
     // the refusal.
     type Case<'a> = (&'a str, Vec<&'a str>, Result<(&'a str, &'a str), &'a str>);
@@ -2391,7 +2383,7 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
         (
             "Maven's wrapper",
             vec!["pom.xml", "mvnw", "mvnw.cmd"],
-            Ok((maven_test.as_str(), "the Maven wrapper")),
+            Ok(("./mvnw test", "the Maven wrapper")),
         ),
         (
             "Gradle",
@@ -2401,10 +2393,7 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
         (
             "Gradle's wrapper, settings alone",
             vec!["settings.gradle", "gradlew", "gradlew.bat"],
-            Ok((
-                gradle_test.as_str(),
-                "settings.gradle and the Gradle wrapper",
-            )),
+            Ok(("./gradlew test", "settings.gradle and the Gradle wrapper")),
         ),
         (
             "Maven and Gradle",
@@ -2775,6 +2764,53 @@ fn supercov_test_measures_the_command_it_found() {
             .succeeds()
             .contains("npx supercov test")
     );
+}
+
+/// Where a Gradle or Maven project keeps its wrapper, `supercov test` starts
+/// it: the shell script, or on Windows the batch file beside it. The wrapper
+/// here says what it was given and stops, as a build that fails early does.
+#[test]
+fn supercov_test_starts_the_projects_wrapper() {
+    for (build, script, batch) in [
+        ("settings.gradle", "gradlew", "gradlew.bat"),
+        ("pom.xml", "mvnw", "mvnw.cmd"),
+    ] {
+        let project = Project::empty("supercov-test-wrapper");
+        project.write(
+            build,
+            if build == "pom.xml" {
+                "<project></project>\n"
+            } else {
+                ""
+            },
+        );
+        project.write(
+            "src/main/java/w/W.java",
+            "package w;\n\npublic class W {\n    public static int twice(int n) {\n        return n * 2;\n    }\n}\n",
+        );
+        project.write(
+            "src/test/java/w/WTest.java",
+            "package w;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass WTest {\n    @Test\n    void doubles() {\n        assertEquals(4, W.twice(2));\n    }\n}\n",
+        );
+        let shell = "#!/bin/sh\necho \"wrapper given: $*\"\nexit 3\n";
+        #[cfg(unix)]
+        project.write_script(script, shell);
+        #[cfg(not(unix))]
+        project.write(script, shell);
+        project.write(
+            batch,
+            "@echo off\r\necho wrapper given: %*\r\nexit /b 3\r\n",
+        );
+        project.git(&["init", "-q"]);
+
+        let ran = project.supercov(&["test", "--", "--offline"]);
+        let output = format!("{}{}", ran.stdout(), ran.stderr());
+        contains_all(
+            &output,
+            &["wrapper given: test --offline", "the command exited 3"],
+        );
+        assert_ne!(ran.code(), 0, "{output}");
+    }
 }
 
 /// With no run and no command given, `supercov mutants` measures what
@@ -5472,6 +5508,22 @@ fn the_harness_commands_refuse_input_they_cannot_read() {
             "{request}"
         );
     }
+    // Minimizing reads the run's evidence itself.
+    std::fs::write(&input, query(&run, "minimize", None)).unwrap();
+    let unread = project.supercov_with(
+        &["__query-stored-run"],
+        &[
+            ("SUPERCOV_INTERNAL_INPUT_FILE", input_path),
+            (
+                "SUPERCOV_TEST_FAULT",
+                "fs.read_from#evidence-archive.read.read-from",
+            ),
+        ],
+    );
+    assert!(
+        unread.exits(2).contains("invalid coverage archive"),
+        "a run's evidence that cannot be read"
+    );
     // Each of the two indexes a stored diff opens, refused: the older run's,
     // then the newer's. Before each, the inventory opens one and reads past
     // it, so they are the second and fourth opens.
@@ -6420,8 +6472,8 @@ fn printed_commands_name_the_way_supercov_was_started() {
     let run = project.measure(&[]);
     let root = project.root.to_string_lossy().into_owned();
     // The PyPI, Ruby and Rust packages run the binary itself; npm sets the
-    // package root; the Go and Composer launchers say so, and the Gradle and Maven plugins
-    // give the command.
+    // package root; the Go, Composer, NuGet and pub.dev launchers say so, and the Gradle and
+    // Maven plugins give the command.
     for (env, command) in [
         (vec![], "supercov"),
         (vec![("SUPERCOV_LAUNCHER", "")], "supercov"),
@@ -6441,6 +6493,8 @@ fn printed_commands_name_the_way_supercov_was_started() {
             vec![("SUPERCOV_LAUNCHER", "composer")],
             "vendor/bin/supercov",
         ),
+        (vec![("SUPERCOV_LAUNCHER", "dotnet")], "dotnet supercov"),
+        (vec![("SUPERCOV_LAUNCHER", "dart")], "dart run supercov"),
     ] {
         let summary = project.supercov_with(&["runs", "latest"], &env).succeeds();
         assert!(
@@ -9604,15 +9658,32 @@ fn server_logs(project: &Project, run: &str) -> Vec<(String, serde_json::Value)>
         .collect()
 }
 
-/// How many times each type of probe is in a log's numbers.
+/// The numbers of a log's text, in base 32: a digit up to `B` is a number's
+/// last.
+fn logged_numbers(log: &serde_json::Value) -> Vec<usize> {
+    let text = log["ids"].as_str().unwrap().as_bytes();
+    let numbers = text.split_inclusive(|byte| *byte <= b'B').map(|digits| {
+        digits.iter().rev().fold(0, |number, byte| {
+            let first = if *byte <= b'B' { b'#' } else { b']' };
+            32 * number + usize::from(byte - first)
+        })
+    });
+    numbers.collect()
+}
+
+/// How many times each type of probe is in a log.
 fn logged_types(log: &serde_json::Value) -> std::collections::BTreeMap<String, usize> {
     let mut types = std::collections::BTreeMap::new();
-    for id in log["ids"].as_array().unwrap() {
-        let id = id.as_u64().unwrap() as usize;
-        let own = &log["probes"][id / 4]["type"];
-        let named = ["hit", "logical", "decision"].get(id % 4).copied();
+    let mut numbers = logged_numbers(log).into_iter();
+    while let Some(number) = numbers.next() {
+        let own = &log["probes"][number / 4]["type"];
+        let named = ["hit", "logical", "decision"].get(number % 4).copied();
         let kind = named.unwrap_or_else(|| own.as_str().unwrap());
         *types.entry(kind.to_owned()).or_default() += 1;
+        // Which vector of the decision it is.
+        if kind == "decision" && number % 4 == 2 {
+            numbers.next();
+        }
     }
     types
 }
@@ -9749,7 +9820,7 @@ test('adds', () => {
     let [(_, log)] = &logs[..] else {
         panic!("one test's log, not {}", logs.len());
     };
-    let events = log["ids"].as_array().unwrap().len();
+    let events = logged_types(log).values().sum::<usize>();
     assert!(events > 262_144, "{events}");
     // Publication uses the already parsed records. Make the CLI read the
     // archive itself, including both repeated probes and the single final
@@ -24015,8 +24086,10 @@ fn a_ruby_run_whose_own_step_fails_says_so() {
             "fs.file_type@1",
             "fs.read@4",
             "fs.read_dir@5",
-            "fs.symlink_metadata@11",
-            "fs.open@3",
+            // What was read while the suite ran is read again where that
+            // fails: only the second failure is the run's.
+            "fs.symlink_metadata#ruby-evidence.read-evidence-directory.metadata=2",
+            "fs.open#ruby-evidence.read-evidence-directory.open=2",
             // The lock and recovery, the inputs digested and captured, the
             // archive's directory, the trash.
             "fs.create_dir_all@1",
@@ -28412,6 +28485,10 @@ fn a_title_that_is_no_whole_text_loses_no_run() {
             .supercov(&["runs", "latest", "test", title])
             .succeeds();
         contains_all(&ran, &[title, "outcome passed", "/fee."]);
+        // unittest's mutants need `fork`, which Windows has not.
+        if cfg!(windows) && command[0] == "python3" {
+            continue;
+        }
         let judged = project
             .supercov(&[&["mutants", "--"], command].concat())
             .succeeds();
@@ -29653,7 +29730,7 @@ import path from "node:path";
 test("writes a worker record", () => {
   const directory = path.join(process.env.SUPERCOV_SERVER_EVIDENCE_ROOT, process.env.SUPERCOV_RUN_ID);
   fs.mkdirSync(directory, { recursive: true });
-  const log = { modules: [], probes: [], contexts: [], marks: [], ids: [] };
+  const log = { modules: "", probes: [], contexts: [], marks: [], ids: "" };
   const record = { test: "empty worker", testId: "vitest:empty", status: "passed", runtime: [{ log }] };
   fs.writeFileSync(path.join(directory, "empty.mcdc.jsonl"), JSON.stringify(record) + "\n");
 });
@@ -41061,6 +41138,90 @@ fn a_ruby_mutant_a_test_calls_millions_of_times_is_judged_not_timed_out() {
     assert_eq!(judged["strong"]["status"], "killed", "{judged}\n{said}");
 }
 
+/// Ruby tests that write files of the project run in a copy of it for each
+/// worker, whose files are put back after every mutant (Python's are in
+/// `python_mutation.rs`): beside each other, or after a test that failed and
+/// left its files, each found another's and failed. Mutants no test caught
+/// were `killed`, and those one caught `survived`, their tests failing
+/// without them too. Tests that share more than files run one at a time in
+/// one copy, and those that fail in a copy in the project.
+#[cfg(unix)]
+#[test]
+fn ruby_mutants_whose_tests_share_a_file_are_judged_apart() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let shared = std::env::temp_dir().join(format!("supercov-shared-ruby-{}", std::process::id()));
+    let beside = format!(
+        "    Dir.mkdir('{0}')\n    sleep 0.5\n    Dir.rmdir('{0}')\n",
+        shared.display()
+    );
+    for (label, first, expected) in [
+        ("apart", "", "mutants run in copies of it"),
+        ("beside", beside.as_str(), "4 copies at once could not run"),
+        (
+            "in-place",
+            "    assert File.directory?('.git')\n",
+            "run one at a time in the project",
+        ),
+    ] {
+        let project = Project::empty(&format!("ruby-strong-shared-{label}"));
+        project.write(
+            "lib/store.rb",
+            "class Store\n  def name\n    1\n  end\n\n  def scale(value)\n    return value * 2 if value > 100\n\n    value - 3\n  end\nend\n",
+        );
+        project.write("notes.txt", "kept");
+        project.write("run.log", "one\n");
+        // In the project itself a failed test's files stay: it leaves none.
+        let body = if label == "in-place" {
+            "    File.write('out.txt', '')\n    File.unlink('out.txt')\n    assert_equal 1, Store.new.name\n"
+        } else {
+            "    assert_equal 'kept', File.read('notes.txt')\n    Dir.mkdir('out')\n    File.rename('notes.txt', 'out/notes.txt')\n    File.unlink('notes.lnk')\n    File.write('out/a.txt', 'hello')\n    [120, 10].each { |value| Store.new.scale(value) }\n    sleep 0.02\n    assert_equal 'hello', File.read('out/a.txt')\n    assert_equal 1, Store.new.name\n    File.unlink('out/a.txt')\n    File.rename('out/notes.txt', 'notes.txt')\n    File.symlink('notes.txt', 'notes.lnk')\n    Dir.rmdir('out')\n"
+        };
+        project.write(
+            "test/store_test.rb",
+            &format!(
+                "require 'minitest/autorun'\nrequire 'store'\n\nclass StoreTest < Minitest::Test\n  def test_saves\n{first}    File.write('run.log', \"two\\n\", mode: 'a')\n{body}  end\nend\n"
+            ),
+        );
+        std::os::unix::fs::symlink("notes.txt", project.root.join("notes.lnk")).unwrap();
+        project.git(&["init", "-q"]);
+        project.commit("fixture");
+        project
+            .supercov(&["--", ruby.as_str(), "-Ilib", "test/store_test.rb"])
+            .succeeds();
+        let ran = project
+            .supercov_command(&["runs", "latest", "mutants", "test", "--json"])
+            .env("SUPERCOV_STRONG_JOBS", "4")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stderr);
+        let strong = project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "500"])
+            .json();
+        let mutants = strong["data"]["mutants"].as_array().unwrap();
+        let mut killed = 0;
+        for mutant in mutants {
+            let line = mutant["id"].as_str().unwrap().split(':').nth(1).unwrap();
+            let status = mutant["strong"]["status"].as_str();
+            if line.parse::<usize>().unwrap() < 5 {
+                killed += usize::from(status == Some("killed"));
+                assert_ne!(status, Some("survived"), "{label}: {mutant}\n{said}");
+            } else if status == Some("killed") {
+                // What raises fails the test that calls it.
+                let raises = ["raise", "nil", "self", "super"]
+                    .iter()
+                    .any(|word| mutant["id"].as_str().unwrap().contains(word));
+                assert!(raises, "{label}: {mutant}\n{said}");
+            }
+        }
+        assert!(killed > 0, "{label}: {strong}\n{said}");
+        assert!(said.contains(expected), "{label}: {said}");
+        assert_eq!(project.read("notes.txt"), "kept");
+        assert!(!project.root.join("out").exists(), "{label}");
+    }
+}
+
 /// A Ruby mutant whose tests ran past their time only because other
 /// mutants' tests ran beside them is run again alone before it is a
 /// timeout. Here each mutant's test waits on a lock the others hold for
@@ -41377,7 +41538,7 @@ fn a_ruby_rerun_without_the_mutant_is_held_to_its_limit() {
     // measured before it does not.
     project.write(
         "test/slow_test.rb",
-        "require 'minitest/autorun'\nrequire 'slow'\n\nclass SlowTest < Minitest::Test\n  def test_ready\n    if ENV['SUPERCOV_STRONG_SWITCHES_ONLY']\n      marker = File.expand_path('../seen', __dir__)\n      sleep if File.exist?(marker)\n      File.write(marker, '')\n    end\n    assert Slow.new.ready?\n  end\nend\n",
+        "require 'minitest/autorun'\nrequire 'slow'\n\nclass SlowTest < Minitest::Test\n  def test_ready\n    if ENV['SUPERCOV_STRONG_SWITCHES_ONLY']\n      marker = File.expand_path('../.supercov/seen', __dir__)\n      sleep if File.exist?(marker)\n      File.write(marker, '')\n    end\n    assert Slow.new.ready?\n  end\nend\n",
     );
     project.git(&["init", "-q"]);
     project.commit("fixture");
@@ -41413,6 +41574,42 @@ fn a_ruby_rerun_without_the_mutant_is_held_to_its_limit() {
         "{took:?} for {} mutant(s)",
         mutants.len()
     );
+}
+
+/// Tests that wait for ever once they have run, for what they left in the
+/// project, hold neither the copies nor the project after them: no mutant is
+/// judged.
+#[cfg(unix)]
+#[test]
+fn ruby_tests_that_hang_on_what_they_left_do_not_hold_the_pass() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-strong-left-marker");
+    project.write(
+        "lib/slow.rb",
+        "class Slow\n  def ready?\n    true\n  end\nend\n",
+    );
+    project.write(
+        "test/slow_test.rb",
+        "require 'minitest/autorun'\nrequire 'slow'\n\nclass SlowTest < Minitest::Test\n  def test_ready\n    if ENV['SUPERCOV_STRONG_SWITCHES_ONLY']\n      sleep if File.exist?('seen')\n      File.write('seen', '')\n    end\n    assert Slow.new.ready?\n  end\nend\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov(&[
+        "mutants",
+        "--json",
+        "--",
+        &ruby,
+        "-Ilib",
+        "test/slow_test.rb",
+    ]);
+    let said = ran.stderr();
+    assert!(said.contains("in the project (seen)"), "{said}");
+    assert!(said.contains("one at a time in the project"), "{said}");
+    let summary = ran.json()["summary"].clone();
+    assert_eq!(summary["killed"], 0, "{summary}\n{said}");
+    assert_ne!(summary["error"], 0, "{summary}\n{said}");
 }
 
 /// test-unit, the runner bundled with Ruby, runs a strong pass as Minitest

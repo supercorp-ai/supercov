@@ -26,6 +26,8 @@ use crate::coverage_report::{
     DecisionSnapshot, ExecutionScope, ExitCodeInput, PersistedCoverageModel, RawTestResult,
     RuntimeSnapshot, TestProvenance,
 };
+use crate::hits::{Hits, Marks};
+use std::sync::Arc;
 
 /// The one phase an owned frontend can speak for is the test body itself, but
 /// a phase identifies itself across the whole run: two tests naming their
@@ -35,7 +37,7 @@ fn test_phase(test_id: &str) -> String {
 }
 use crate::evidence_archive::EvidenceArchiveEntry;
 use crate::go_instrumenter::{GoProbe, GoProbeTarget};
-use crate::interned::FastSet;
+use crate::interned::{FastMap, FastSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnedEvidenceError {
@@ -174,11 +176,14 @@ pub fn read_evidence(bytes: &[u8]) -> Result<OwnedEvidence, OwnedEvidenceError> 
             }
         }
         let hits = cursor.u64("test probes")? as usize;
-        let mut probes = BTreeMap::new();
-        for _ in 0..hits {
-            let index = cursor.u64("test probes")? as u32;
-            probes.insert(index, cursor.u64("test probes")? as u32);
-        }
+        // The runtime writes them in order: a map made of all at once is
+        // built, not searched for each.
+        let probes = (0..hits)
+            .map(|_| {
+                let index = cursor.u64("test probes")? as u32;
+                Ok((index, cursor.u64("test probes")? as u32))
+            })
+            .collect::<Result<BTreeMap<_, _>, OwnedEvidenceError>>()?;
         let vector_count = cursor.u64("test vectors")? as usize;
         let mut vectors = Vec::with_capacity(cursor.capacity(vector_count));
         for _ in 0..vector_count {
@@ -265,19 +270,24 @@ pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) 
             )),
             _ => None,
         })
-        .collect::<BTreeMap<_, _>>();
-    for test in &mut evidence.tests {
-        let reached = test
-            .probes
-            .keys()
-            .filter_map(|probe| ends.get(probe).map(|end| (*probe, *end)))
-            .collect::<Vec<_>>();
-        for (probe, (vector, alternative)) in reached {
-            test.probes.remove(&probe);
-            test.probes.insert(alternative, ARM_TAKEN);
-            test.vectors.push(vector);
-        }
-    }
+        .collect::<FastMap<_, _>>();
+    evidence.tests.iter_mut().for_each(|test| {
+        let probes = std::mem::take(&mut test.probes);
+        let mut taken = Vec::new();
+        let mut kept = Vec::with_capacity(probes.len());
+        probes
+            .into_iter()
+            .for_each(|(probe, bits)| match ends.get(&probe) {
+                Some((vector, alternative)) => {
+                    taken.push((*alternative, ARM_TAKEN));
+                    test.vectors.push(*vector);
+                }
+                None => kept.push((probe, bits)),
+            });
+        // An arm's own probe, where it was reached too, gives way to `taken`.
+        kept.append(&mut taken);
+        test.probes = kept.into_iter().collect();
+    });
     for probe in 0..evidence.global.len() {
         if evidence.global[probe] != 0
             && let Some((_, alternative)) = ends.get(&(probe as u32))
@@ -605,23 +615,19 @@ fn stable_id(prefix: &str, values: &[&str]) -> String {
 /// The obligation each probe answers for, by id.
 struct Obligations {
     /// Every obligation, sorted.
-    ids: Vec<String>,
+    ids: Arc<[String]>,
     /// Each probe's obligation, by its place among them. A test names what
     /// it reached in order: sorting places is quicker than sorting names.
-    of_probe: BTreeMap<u32, usize>,
+    of_probe: FastMap<u32, u32>,
 }
 
 impl Obligations {
-    fn reached<'p>(&self, probes: impl Iterator<Item = &'p u32>) -> Vec<String> {
-        let mut places = probes
-            .filter_map(|probe| self.of_probe.get(probe).copied())
-            .collect::<Vec<_>>();
-        places.sort_unstable();
-        places.dedup();
-        places
-            .iter()
-            .map(|place| self.ids[*place].clone())
-            .collect()
+    fn reached<'p>(&self, probes: impl Iterator<Item = &'p u32>) -> Hits {
+        let mut reached = Marks::new(self.ids.len());
+        probes
+            .filter_map(|probe| self.of_probe.get(probe))
+            .for_each(|place| reached.mark(*place));
+        Hits::at(&self.ids, reached.ordered())
     }
 }
 
@@ -649,14 +655,17 @@ fn obligations(probes: &BTreeMap<u64, GoProbe>) -> Obligations {
             if ids.last() != Some(obligation) {
                 ids.push(obligation.clone());
             }
-            (probe, ids.len() - 1)
+            (probe, ids.len() as u32 - 1)
         })
         .collect();
-    Obligations { ids, of_probe }
+    Obligations {
+        ids: ids.into(),
+        of_probe,
+    }
 }
 
 /// Each value probe's site, by probe id, and whether it is an operation's.
-fn comparison_sites(probes: &BTreeMap<u64, GoProbe>) -> BTreeMap<u32, (String, bool)> {
+fn comparison_sites(probes: &BTreeMap<u64, GoProbe>) -> FastMap<u32, (String, bool)> {
     probes
         .iter()
         .filter_map(|(id, probe)| match &probe.target {
@@ -699,7 +708,7 @@ fn snapshot(
     evidence: &OwnedTestEvidence,
     manifest: &CoverageManifest,
     obligations: &Obligations,
-    sites: &BTreeMap<u32, (String, bool)>,
+    sites: &FastMap<u32, (String, bool)>,
     phase: &str,
 ) -> RuntimeSnapshot {
     // The whole snapshot is one phase's, so it names the phase instead of
@@ -976,20 +985,21 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
     // claimed test saw them apart left an `eq` no test claimed. Dropping it
     // called btree's `len(n.children) > 0` to `>=` not infected, though
     // `ExampleBTreeG` kills it.
-    let mut claimed = BTreeMap::<u32, u32>::new();
-    for test in evidence.tests.iter().filter(|test| !test.unattributed) {
-        for (probe, bits) in &test.probes {
-            *claimed.entry(*probe).or_default() |= bits;
-        }
-    }
+    let mut claimed = vec![0; evidence.global.len()];
+    let attributed = evidence.tests.iter().filter(|test| !test.unattributed);
+    attributed
+        .flat_map(|test| &test.probes)
+        .for_each(|(probe, bits)| {
+            if let Some(claimed) = claimed.get_mut(*probe as usize) {
+                *claimed |= bits;
+            }
+        });
     let unclaimed = evidence
         .global
         .iter()
+        .zip(claimed)
         .enumerate()
-        .map(|(index, mask)| {
-            let left = mask & !claimed.get(&(index as u32)).copied().unwrap_or(0);
-            (index as u32, left)
-        })
+        .map(|(index, (mask, claimed))| (index as u32, mask & !claimed))
         .filter(|(_, left)| *left != 0)
         .collect::<BTreeMap<_, _>>();
     if !unclaimed.is_empty() {
@@ -1163,7 +1173,7 @@ mod tests {
             &evidence,
             &manifest,
             &obligations(&probes),
-            &BTreeMap::new(),
+            &FastMap::default(),
             "phase",
         );
         assert_eq!(read.hits, ["s.a", "s.b"]);

@@ -370,6 +370,48 @@ jobs:
           MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
 
+  # The .NET tool and the Dart package fetch the archives of their version, so
+  # each is published once the release has them. RELEASING.md says what each
+  # registry needs first; until then the job is skipped.
+  nuget:
+    needs: release
+    if: vars.NUGET_USER != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Require the requested version to be the one this commit carries
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: node -e 'const carried = require("./package.json").version; if (process.env.RELEASE_VERSION !== carried) { console.error(`This commit carries ${carried}, and ${process.env.RELEASE_VERSION} was requested`); process.exit(1); }'
+      - uses: ./.github/actions/dotnet-sdk
+      - run: dotnet pack packaging/nuget -c Release -p:Version="$RELEASE_VERSION" -o nuget-release
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+      - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        id: login
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - run: dotnet nuget push nuget-release/*.nupkg --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+
+  dart:
+    needs: release
+    if: vars.PUBLISH_DART_PACKAGE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - run: gh workflow run publish-dart.yml --repo "$GITHUB_REPOSITORY" --ref "v$RELEASE_VERSION"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+
   # The tap carries a sha256 per platform, so its formula is only correct for
   # one release and has to be rewritten for the next. Left to a human that step
   # is the one that gets forgotten, and a tap that is quietly a release behind

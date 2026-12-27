@@ -22,7 +22,7 @@ counts and verdicts can be compared with that tool's:
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
 | C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity, `ctest` and any test program |
-| Swift | Muter 17, all eight operators | Full, under XCTest and Swift Testing with `swift test`, on Linux and macOS |
+| Swift | Muter 17, all eight operators | Full, under XCTest and Swift Testing with `swift test`, on Linux and macOS, and with `xcodebuild test` |
 
 Each language was validated against its tool on public projects (see
 [Compared with the established tools](#compared-with-the-established-tools)).
@@ -622,7 +622,7 @@ no mutants shows none of this.
 | PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
 | Dart | `dart test`, `flutter test` |
 | C, C++ | GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity, `ctest`, any other test program |
-| Swift | XCTest, Swift Testing; `swift test` |
+| Swift | XCTest, Swift Testing; `swift test`, `xcodebuild test` |
 
 ### JavaScript and TypeScript
 
@@ -763,6 +763,15 @@ from its start. `SUPERCOV_STRONG_WORKERS` sets how many forks run at once.
   run of them without the mutant sets the limit, so a busier machine makes
   no timeout; a loop the mutant makes endless is a `timeout` at once, past
   its hit limit.
+- **Tests that write files of the project**: when the tests' first run,
+  without a mutant, writes anywhere in the project, each worker runs your
+  command in a copy of the project, and the copy's files are put back after
+  every mutant. The pass says so, and takes one more start of your suite and
+  one more run of its tests. Where the tests fail in several copies at once
+  (they also share a port, a database or a file in `/tmp`), one copy runs the
+  mutants one at a time; where they fail in a copy alone (they need `.git`,
+  say), the project does. Tests that share only something outside the project
+  still run beside each other: set `SUPERCOV_STRONG_WORKERS=1` for those.
 - **Stopping**: `--budget` and a signal stop the pass at once, its forks
   with it, and nothing a stop cut short is judged.
 - **Skipped tests** (`pytest.mark.skip`, `skipif`, `unittest.skip`) are
@@ -949,7 +958,9 @@ often needs a process of its own, which takes longer.
 The pass runs once the suite has loaded: one fork of the loaded process per
 mutant, its candidate tests in the suite's order, through RSpec's own
 `run_specs`, Minitest's run, test-unit's mediator and Cucumber's filters, so
-suite hooks run with the mutant on.
+suite hooks run with the mutant on. `SUPERCOV_STRONG_JOBS` sets how many run
+at once. Tests that write files of the project run in a copy for each worker,
+as [Python's](#python) do.
 
 Limits: the test-unit and Cucumber drivers have run under test-unit 3.7 and
 Cucumber 12 only. A method holding syntax the port does not convert yet (a
@@ -1074,12 +1085,20 @@ its index of the project cannot show to compile. Supercov needs no index: it
 builds every mutant, and what the compiler refuses is `unviable`, with what it
 said.
 
-`SUPERCOV_STRONG_WORKERS` sets how many mutants run at once. The default is half
-the processors, since most test processes keep more than one busy.
+An app, and all that runs in a simulator, takes a second and more to start. So
+for an Xcode project one start goes through many mutants: Supercov opens your
+app with the test bundle in it, and switches from one mutant to the next while
+it runs. A mutant is killed there when its tests fail with it, pass without it,
+and one of them fails with it again by itself. Any other answer could come from
+something an earlier mutant left behind, so that mutant is tried again in a
+start of its own. Code that a UI test reaches is judged by your whole command.
+
+`SUPERCOV_STRONG_WORKERS` sets how many mutants run at once; an app that is
+started for its tests takes them one by one. The default is half the processors,
+since most test processes keep more than one busy.
 
 Limits:
 
-- An Xcode project's run lists no mutants yet, and `supercov mutants` says so.
 - The first value of a stored property, a default argument, an enum's raw value
   and code at a file's top level have no mutants: no choice can be made there
   while the program runs.

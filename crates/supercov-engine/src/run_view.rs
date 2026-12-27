@@ -1092,7 +1092,7 @@ mod tests {
             phases: Vec::new(),
             runtime: vec![RuntimeSnapshot {
                 decisions: Vec::new(),
-                hits: vec!["f".into(), "ran".into(), "then".into()],
+                hits: vec!["f".into(), "ran".into(), "then".into()].into(),
                 events: Vec::new(),
                 logicals: Vec::new(),
                 ..Default::default()

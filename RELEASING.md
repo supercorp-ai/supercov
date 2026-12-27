@@ -109,3 +109,32 @@ fragment in `changelog.d/added`.
 
 `node scripts/publish-jvm-plugins.mjs maven --dry-run` (and `gradle`) makes and
 signs the same files and uploads nothing.
+
+## The .NET tool and the Dart package
+
+`packaging/nuget` and `packaging/pub` are small launchers: each fetches the
+archive of its own version from the GitHub release, so publishing takes them
+after the release is made. Neither needs a secret. Both jobs are skipped until
+their registry is set up:
+
+**NuGet.** Sign in at <https://www.nuget.org> and add a trusted publishing
+policy: repository owner `supercorp-ai`, repository `supercov`, workflow
+`publish.yml`, no environment. Then tell the job whose policy it is:
+
+```sh
+gh variable set NUGET_USER --repo supercorp-ai/supercov --body <your NuGet user name>
+```
+
+**pub.dev.** The first version is published by hand, from the tag of a release:
+
+```sh
+cd packaging/pub && dart pub publish
+```
+
+Then, on the package's Admin page, turn on publishing from GitHub Actions:
+repository `supercorp-ai/supercov`, tag pattern `v{{version}}`, and
+`workflow_dispatch` events (not `push`). Then:
+
+```sh
+gh variable set PUBLISH_DART_PACKAGE --repo supercorp-ai/supercov --body true
+```

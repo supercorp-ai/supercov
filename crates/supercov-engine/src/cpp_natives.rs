@@ -46,6 +46,29 @@ fn named(node: Option<Node>) -> Vec<Node> {
     children.collect()
 }
 
+/// What a variable is declared with, from the outside to its name.
+const DECLARATORS: &[&str] = &[
+    "identifier",
+    "field_identifier",
+    "pointer_declarator",
+    "array_declarator",
+    "init_declarator",
+    "reference_declarator",
+    "parenthesized_declarator",
+];
+
+/// A declarator and those in it, each in the one before.
+fn parts_of(declarator: Node<'_>) -> Vec<Node<'_>> {
+    fn inner<'t>(declarator: &Node<'t>) -> Option<Node<'t>> {
+        let inner = declarator.child_by_field_name("declarator");
+        inner.or_else(|| {
+            let mut children = named(Some(*declarator)).into_iter();
+            children.find(|child| child.kind() != "type_qualifier")
+        })
+    }
+    std::iter::successors(Some(declarator), inner).collect()
+}
+
 /// The part of a node that the grammar calls `name`.
 fn part<'t>(node: Option<Node<'t>>, name: &str) -> Option<Node<'t>> {
     node.and_then(|node| node.child_by_field_name(name))
@@ -99,43 +122,33 @@ impl<'s> Natives<'s> {
         natives
     }
 
-    fn declare(&mut self, mut declarator: Node, number: bool, source: &'s [u8]) {
-        let mut depth = 0;
-        let native = loop {
-            let inner = declarator.child_by_field_name("declarator");
-            let inner = inner.or_else(|| {
-                let mut children = named(Some(declarator)).into_iter();
-                children.find(|child| child.kind() != "type_qualifier")
-            });
-            match declarator.kind() {
-                "identifier" | "field_identifier" => {
-                    break match (number, depth) {
-                        (true, 0) => Some(Native::Number),
-                        (true, 1) => Some(Native::Numbers),
-                        (false, 0) => None,
-                        _ => Some(Native::Pointer),
-                    };
-                }
-                "pointer_declarator" | "array_declarator" => depth += 1,
-                "init_declarator" | "reference_declarator" | "parenthesized_declarator" => {}
-                // Functions, and what a structure is taken apart into.
-                _ => {
-                    let mut left = children(declarator);
-                    while let Some(node) = left.pop() {
-                        if node.kind() == "identifier" {
-                            self.0.insert(source_of(node, source), None);
-                        }
-                        left.extend(children(node));
-                    }
-                    return;
-                }
-            }
-            let Some(inner) = inner else {
-                return;
-            };
-            declarator = inner;
+    /// Takes every name in a node for one of something else.
+    fn hide(&mut self, node: Node, source: &'s [u8]) {
+        if node.kind() == "identifier" {
+            self.0.insert(source_of(node, source), None);
+        }
+        let inner = children(node).into_iter();
+        inner.for_each(|inner| self.hide(inner, source));
+    }
+
+    fn declare(&mut self, declarator: Node, number: bool, source: &'s [u8]) {
+        let parts = parts_of(declarator);
+        // Functions, and what a structure is taken apart into.
+        if let Some(other) = parts
+            .iter()
+            .find(|part| !DECLARATORS.contains(&part.kind()))
+        {
+            return self.hide(*other, source);
+        }
+        let deeper =
+            |part: &&Node| matches!(part.kind(), "pointer_declarator" | "array_declarator");
+        let native = match (number, parts.iter().filter(deeper).count()) {
+            (true, 0) => Some(Native::Number),
+            (true, 1) => Some(Native::Numbers),
+            (false, 0) => None,
+            _ => Some(Native::Pointer),
         };
-        let name = source_of(declarator, source);
+        let name = parts.last().map_or("", |name| source_of(*name, source));
         let known = self.0.entry(name).or_insert(native);
         if *known != native {
             *known = None;
@@ -244,23 +257,23 @@ impl<'s> Natives<'s> {
 
     /// Whether a declaration makes only such, of nothing else.
     pub(crate) fn declares(&self, node: Node, source: &[u8]) -> bool {
+        let number = part(Some(node), "type").is_some_and(|of| is_a_number(of, source));
+        let is_native = |declarator: Node| {
+            let parts = parts_of(declarator);
+            let has = |kind: &str| parts.iter().any(|part| part.kind() == kind);
+            // Each of an array of a class is made by its constructor.
+            let made = !number && has("array_declarator") && !has("pointer_declarator");
+            let name = parts.last().map_or("", |name| source_of(*name, source));
+            let known = self.0.get(name).is_some_and(Option::is_some);
+            let value = declarator.child_by_field_name("value");
+            known
+                && !made
+                && !has("reference_declarator")
+                && value.is_none_or(|value| self.read(value, source).is_some())
+        };
         let mut cursor = node.walk();
-        node.kind() == "declaration"
-            && node
-                .children_by_field_name("declarator", &mut cursor)
-                .all(|declarator| {
-                    let value = declarator.child_by_field_name("value");
-                    let mut name = declarator;
-                    while let Some(inner) = name.child_by_field_name("declarator") {
-                        name = inner;
-                    }
-                    if name.kind() == "reference_declarator" {
-                        return false;
-                    }
-                    let known = self.0.get(source_of(name, source));
-                    known.is_some_and(Option::is_some)
-                        && value.is_none_or(|value| self.read(value, source).is_some())
-                })
+        let mut declarators = node.children_by_field_name("declarator", &mut cursor);
+        node.kind() == "declaration" && declarators.all(is_native)
     }
 }
 
@@ -288,6 +301,11 @@ mod tests {
             yes; q = (const T *)&q;
             yes; w = std::size_t(1) + std::ptrdiff_t(1) + std::byte(1);
             yes; i = text[1, 2];
+            yes; i = i /* one */ + (/* two */ 2) + (p == 0) + (0 < p);
+            yes; r = (int *)(int **)&r;
+            yes; int row[2], *rows[2], (*of)[2];
+            yes; const T *these[2], (*those)[2];
+            no; T made_too[2];
             no; w = std::other_t(1);
             no; w = my::int_t(1);
             no; w = std::string(1);
@@ -342,7 +360,7 @@ mod tests {
             let native = natives.read(node, bytes).is_some() || natives.declares(node, bytes);
             assert_eq!(native, expected, "{}", source_of(node, bytes));
         }
-        assert_eq!(asked, 44);
+        assert_eq!(asked, 49);
         let nothing = tree.root_node().descendant_for_byte_range(0, 1).unwrap();
         assert!(Natives::of(nothing, bytes).0.is_empty());
     }

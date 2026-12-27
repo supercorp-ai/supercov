@@ -154,12 +154,6 @@ impl FromIterator<Id> for IdList {
     }
 }
 
-impl From<Vec<Id>> for IdList {
-    fn from(ids: Vec<Id>) -> Self {
-        Self(ids.into())
-    }
-}
-
 impl<'l> IntoIterator for &'l IdList {
     type Item = &'l Id;
     type IntoIter = std::slice::Iter<'l, Id>;

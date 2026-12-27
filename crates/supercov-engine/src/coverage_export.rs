@@ -999,6 +999,7 @@ mod tests {
         assert_eq!(columns_of("lib/a.rb"), Columns::BytesFromZero);
         assert_eq!(columns_of("src/lib.rs"), Columns::BytesFromZero);
         assert_eq!(columns_of("calc.go"), Columns::BytesFromOne);
+        assert_eq!(columns_of("src/calc.cpp"), Columns::BytesFromOne);
         assert_eq!(columns_of("src/Calc.php"), Columns::BytesFromOne);
         assert_eq!(columns_of("lib/calc.dart"), Columns::BytesFromOne);
         assert_eq!(columns_of("src/main/java/A.java"), Columns::BytesFromOne);

@@ -428,8 +428,12 @@ impl Judge<'_> {
                 if set.any(|(name, value)| name == TUNABLES && value == Some(FILLS.as_ref())) {
                     command.env_remove(TUNABLES);
                 }
-                limits.processor *= times;
                 limits.wall *= times;
+                // What has no mutant does not loop, however busy it is.
+                limits.processor = match on {
+                    Some(_) => limits.processor * times,
+                    None => limits.wall,
+                };
             }
             if runnable.command && runnable.spent.get().is_none() {
                 // What a script takes that nobody timed.
@@ -697,7 +701,7 @@ pub(crate) fn judge(
     programs: &[Program],
     work: &[Work],
     results: &Results,
-) -> Result<usize, String> {
+) -> usize {
     // When a program that was not seen itself ran is not known.
     let seen = programs.iter().map(|program| program.began);
     let first = seen.filter(|began| *began > 0).min();
@@ -771,12 +775,14 @@ pub(crate) fn judge(
         // fault-site: cpp-judge.yards
         let _ = fs::remove_dir_all(&yards);
     }
-    Ok(judge.runs.into_inner())
+    judge.runs.into_inner()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::strong_driver::STOPPED_AT;
 
     fn program(framework: usize, arguments: &[&str], cases: &[(&str, u64)]) -> Program {
         let cases = cases.iter().map(|(name, microseconds)| Case {
@@ -929,12 +935,25 @@ mod tests {
     /// framework's tests are said to be in, and says what was recorded.
     #[cfg(unix)]
     fn judged(name: &str, programs: &[(&str, &[&str])], stopped: bool) -> Vec<String> {
+        judged_with(name, programs, (1, 1), stopped)
+    }
+
+    /// The same with programs that took so many milliseconds and have so many
+    /// tests, one of which reached the mutant. `@` in a script is the
+    /// directory of the results.
+    #[cfg(unix)]
+    fn judged_with(
+        name: &str,
+        programs: &[(&str, &[&str])],
+        (milliseconds, tests): (u64, usize),
+        stopped: bool,
+    ) -> Vec<String> {
         let root = std::env::temp_dir();
         let root = root.join(format!("supercov-cpp-judge-{name}-{}", std::process::id()));
         std::fs::create_dir_all(root.join("a/b/c/w")).unwrap();
         let results = root.join("results.jsonl");
         if stopped {
-            std::fs::write(root.join(crate::strong_driver::STOPPED_AT), "").unwrap();
+            std::fs::write(root.join(STOPPED_AT), "").unwrap();
         }
         let pass = StrongPass {
             root: root.clone(),
@@ -952,14 +971,22 @@ mod tests {
         let programs = programs
             .iter()
             .enumerate()
-            .map(|(at, (script, environment))| Program {
+            .map(|(at, (script, environment))| {
+                (
+                    at,
+                    script.replace('@', &root.to_string_lossy()),
+                    environment,
+                )
+            })
+            .map(|(at, script, environment)| Program {
+                milliseconds,
                 directory: root.join("a/b/c/w"),
                 began: u64::try_from(began.as_nanos()).unwrap(),
                 environment: environment.iter().map(|word| (*word).to_owned()).collect(),
                 ..program(
                     GOOGLETEST,
-                    &["sh", "-c", script, "sh"],
-                    &[(&at.to_string(), 1)],
+                    &["sh", "-c", &script, "sh"],
+                    &[(at.to_string().as_str(), 1), ("other", 1)][..tests],
                 )
             });
         let mut programs = programs.collect::<Vec<_>>();
@@ -991,8 +1018,7 @@ mod tests {
             &programs,
             &work.collect::<Vec<_>>(),
             &to,
-        )
-        .unwrap();
+        );
         let said = std::fs::read_to_string(&results).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         let mut said = said
@@ -1047,9 +1073,75 @@ mod tests {
             judged("stopped", &[(began, &[])], true),
             Vec::<String>::new()
         );
+        // One that took longer has time enough the first time.
+        assert_eq!(
+            judged_with("longer", &[(&timed_out, &[])], (30, 1), false)[0],
+            "a.c:0 timeout "
+        );
         assert_eq!(
             judged("nothing", &[], false),
             ["a.c:0 error nothing says how its tests are run"]
         );
+    }
+
+    /// `$n` is the times it was started.
+    #[cfg(unix)]
+    const COUNTS: &str = "echo >> @/n; n=$(($(wc -l < @/n))); ";
+
+    /// What fails, takes long or leaves tests out without a mutant too says
+    /// nothing of one, unless another way or more time shows it.
+    #[cfg(unix)]
+    #[test]
+    fn a_mutant_is_judged_by_what_its_tests_do_without_it() {
+        let began = r"printf '\001\000\000\000\000a\n0\000' > $SUPERCOV_CPP_TEST; ";
+        let cases = [
+            // It waits longer than a run may the first time.
+            (
+                "waits",
+                format!("{began} sleep 2.2"),
+                &["a.c:0 survived "][..],
+            ),
+            (
+                "leaves-out",
+                "[ -z \"$SUPERCOV_CPP_MUTANT\" ]".into(),
+                &["a.c:0 killed "],
+            ),
+            ("leaves-out-both", "exit 0".into(), &["a.c:0 survived "]),
+            // The first two starts are of the way that shares the least.
+            (
+                "another-way",
+                format!("{began}{COUNTS} [ $n -gt 2 ]"),
+                &["a.c:0 survived "],
+            ),
+            // A stop in its first run, and in the longest it is given.
+            (
+                "stops-at-first",
+                format!("{COUNTS} [ $n -lt 1 ] || : > @/{STOPPED_AT}; while :; do :; done"),
+                &[],
+            ),
+            (
+                "stops-at-last",
+                format!(
+                    "{COUNTS} [ $n -lt 4 ] || {{ : > @/{STOPPED_AT}; exit 3; }}; while :; do :; done"
+                ),
+                &[],
+            ),
+            (
+                "stops-and-passes",
+                format!("{began} : > @/{STOPPED_AT}"),
+                &[],
+            ),
+        ];
+        crate::threads::parallel_map_up_to(&cases, cases.len(), |(name, script, said)| {
+            // Those that leave a test out are run with all of them then.
+            let tests = if name.starts_with("leaves") { 2 } else { 1 };
+            // One that took long is not run for longer before it is known to
+            // take that long without the mutant.
+            let took = if *name == "waits" { 25 } else { 1 };
+            let mut all = judged_with(name, &[(script, &[])], (took, tests), false);
+            // The other mutant is judged beside it.
+            all.retain(|line| line.starts_with("a.c:0"));
+            assert_eq!(all, *said, "{name}");
+        });
     }
 }

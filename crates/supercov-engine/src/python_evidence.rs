@@ -16,6 +16,8 @@
 //! frontend protocol; the runtime never computes a verdict.
 
 use crate::fault_fs as fs;
+use crate::hits::{Hits, Marks};
+use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -639,7 +641,7 @@ struct SlotLayout {
     #[serde(default)]
     implied: Vec<(usize, Vec<usize>)>,
     #[serde(skip)]
-    implied_by: std::collections::HashMap<usize, Vec<usize>>,
+    implied_by: crate::interned::FastMap<usize, Vec<usize>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -773,8 +775,8 @@ impl SlotLayout {
             .collect()
     }
 
-    /// A slot's bytes as the records a harvest would have written from them.
-    fn records(&self, name: &str, contents: &[u8]) -> Result<Vec<Record>, PythonEvidenceError> {
+    /// A slot's bytes as the record a harvest would have written from them.
+    fn records(&self, name: &str, contents: &[u8]) -> Result<Option<Record>, PythonEvidenceError> {
         let invalid = |reason: &str| PythonEvidenceError::InvalidTransport {
             file: name.into(),
             reason: reason.into(),
@@ -785,7 +787,7 @@ impl SlotLayout {
         // Its process closed it after a final harvest: whatever a thread wrote
         // after that belongs to no test.
         if tag.iter().all(|byte| *byte == 0) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         if tag != self.tag().as_slice() {
             return Err(invalid("slot was written for another layout"));
@@ -808,11 +810,11 @@ impl SlotLayout {
                 }
                 _ => Err(invalid("slot byte is neither 0 nor 1")),
             })?;
-        Ok(slot_records(context, decoded))
+        Ok(slot_record(context, decoded))
     }
 
-    /// A harvest's runs as the records a slot holding those bytes reads as.
-    fn runs(&self, context: u64, runs: &[usize]) -> Result<Vec<Record>, &'static str> {
+    /// A harvest's runs as the record a slot holding those bytes reads as.
+    fn runs(&self, context: u64, runs: &[usize]) -> Result<Option<Record>, &'static str> {
         if !runs.len().is_multiple_of(2) {
             return Err("slot runs must pair a first byte with a length");
         }
@@ -826,7 +828,7 @@ impl SlotLayout {
             (start..end).for_each(|index| self.decode(index, &mut decoded));
             Ok::<(), &'static str>(())
         })?;
-        Ok(slot_records(context, decoded))
+        Ok(slot_record(context, decoded))
     }
 
     /// What one set byte stands for, with what the layout says it implies.
@@ -839,14 +841,11 @@ impl SlotLayout {
 }
 
 /// What a slot's set bytes stand for as a record, where any was set.
-fn slot_records(context: u64, positions: Vec<u32>) -> Vec<Record> {
-    if positions.is_empty() {
-        return Vec::new();
-    }
-    vec![Record::SlotHits {
+fn slot_record(context: u64, positions: Vec<u32>) -> Option<Record> {
+    (!positions.is_empty()).then_some(Record::SlotHits {
         ctx: context,
         positions,
-    }]
+    })
 }
 
 fn transport_u32(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -882,6 +881,66 @@ fn align_transport(value: usize) -> Option<usize> {
 struct ParsedTransport {
     pid: u64,
     records: Vec<(usize, Record)>,
+}
+
+/// A frame's number, checksum and payload.
+type Frame<'a> = (usize, u32, &'a [u8]);
+
+/// The transport's whole frames, and what is wrong with the one after them.
+fn transport_frames(contents: &[u8]) -> (Vec<Frame<'_>>, Result<(), &'static str>) {
+    let mut frames = Vec::new();
+    let mut cursor = TRANSPORT_HEADER_SIZE;
+    let ended = loop {
+        match transport_frame(contents, cursor, frames.len() + 1) {
+            Ok(Some((frame, next))) => {
+                frames.push(frame);
+                cursor = next;
+            }
+            Ok(None) => break Ok(()),
+            Err(reason) => break Err(reason),
+        }
+    };
+    (frames, ended)
+}
+
+/// The frame at `cursor`, and where the next one begins; none where no frame was committed there.
+fn transport_frame(
+    contents: &[u8],
+    cursor: usize,
+    number: usize,
+) -> Result<Option<(Frame<'_>, usize)>, &'static str> {
+    // Payload bytes can exist after a killed writer, but an absent commit
+    // byte makes that frame and every later zeroed frame inert.
+    if cursor + TRANSPORT_RECORD_HEADER_SIZE > contents.len() || contents[cursor] == 0 {
+        return Ok(None);
+    }
+    if contents[cursor] != 1
+        || contents[cursor + 1..cursor + 4] != [0, 0, 0]
+        || contents[cursor + 12..cursor + 16] != [0, 0, 0, 0]
+    {
+        return Err("commit marker or reserved bytes are invalid");
+    }
+    let length = checked_u32(contents, cursor + 4) as usize;
+    if length == 0 || length > TRANSPORT_MAX_RECORD_SIZE {
+        return Err("payload length is outside the transport bound");
+    }
+    let payload_start = cursor + TRANSPORT_RECORD_HEADER_SIZE;
+    let payload_end = payload_start
+        .checked_add(length)
+        .filter(|end| *end <= contents.len())
+        .ok_or("payload extends past the mapped file")?;
+    let next_cursor = align_transport(payload_end)
+        .filter(|end| *end <= contents.len())
+        .ok_or("aligned frame extends past the mapped file")?;
+    if contents[payload_end..next_cursor]
+        .iter()
+        .any(|byte| *byte != 0)
+    {
+        return Err("frame padding is not zero");
+    }
+    let checksum = checked_u32(contents, cursor + 8);
+    let payload = &contents[payload_start..payload_end];
+    Ok(Some(((number, checksum, payload), next_cursor)))
 }
 
 fn parse_transport(
@@ -920,70 +979,39 @@ fn parse_transport(
     if transport_pid == 0 {
         return Err(invalid_transport("process id is missing"));
     }
-    let mut records = Vec::new();
-    let mut cursor = TRANSPORT_HEADER_SIZE;
-    let mut record_index = 0;
-    while cursor + TRANSPORT_RECORD_HEADER_SIZE <= contents.len() {
-        let commit = contents[cursor];
-        if commit == 0 {
-            // Payload bytes can exist after a killed writer, but an absent
-            // commit byte makes that frame and every later zeroed frame inert.
-            break;
-        }
-        record_index += 1;
-        let line_number = record_index;
-        let invalid = |reason: &str| PythonEvidenceError::InvalidRecord {
-            file: name.into(),
-            line: line_number,
-            reason: reason.into(),
-        };
-        if commit != 1
-            || contents[cursor + 1..cursor + 4] != [0, 0, 0]
-            || contents[cursor + 12..cursor + 16] != [0, 0, 0, 0]
-        {
-            return Err(invalid("commit marker or reserved bytes are invalid"));
-        }
-        let length = checked_u32(contents, cursor + 4) as usize;
-        if length == 0 || length > TRANSPORT_MAX_RECORD_SIZE {
-            return Err(invalid("payload length is outside the transport bound"));
-        }
-        let payload_start = cursor + TRANSPORT_RECORD_HEADER_SIZE;
-        let payload_end = payload_start
-            .checked_add(length)
-            .filter(|end| *end <= contents.len())
-            .ok_or_else(|| invalid("payload extends past the mapped file"))?;
-        let next_cursor = align_transport(payload_end)
-            .filter(|end| *end <= contents.len())
-            .ok_or_else(|| invalid("aligned frame extends past the mapped file"))?;
-        if contents[payload_end..next_cursor]
-            .iter()
-            .any(|byte| *byte != 0)
-        {
-            return Err(invalid("frame padding is not zero"));
-        }
-        let payload = &contents[payload_start..payload_end];
-        let expected_checksum = checked_u32(contents, cursor + 8);
-        if crc32fast::hash(payload) != expected_checksum {
+    let invalid_record = |line: usize, reason: &str| PythonEvidenceError::InvalidRecord {
+        file: name.into(),
+        line,
+        reason: reason.into(),
+    };
+    // Each frame is read on its own, side by side: a suite in one process
+    // leaves tens of thousands. An error is that of the first frame with one.
+    let (frames, ended) = transport_frames(contents);
+    let read = |(line, checksum, payload): &Frame<'_>| {
+        let invalid = |reason: &str| invalid_record(*line, reason);
+        if crc32fast::hash(payload) != *checksum {
             return Err(invalid("payload checksum does not match"));
         }
-        let record: Record = crate::recorded_json::from_slice(payload).map_err(|error| {
-            PythonEvidenceError::InvalidRecord {
-                file: name.into(),
-                line: line_number,
-                reason: error.to_string(),
-            }
+        let record = crate::recorded_json::from_slice(payload)
+            .map_err(|error| invalid(&error.to_string()))?;
+        let Record::Runs { ctx, r } = record else {
+            return Ok(Some(record));
+        };
+        layout
+            .ok_or("slot runs arrived without the run's slot layout")
+            .and_then(|layout| layout.runs(ctx, &r))
+            .map_err(invalid)
+    };
+    let mut records = Vec::with_capacity(frames.len());
+    let mut record_index = frames.len();
+    frames
+        .iter()
+        .zip(crate::threads::parallel_map(&frames, read))
+        .try_for_each(|((line, ..), record)| {
+            records.extend(record?.map(|record| (*line, record)));
+            Ok::<_, PythonEvidenceError>(())
         })?;
-        if let Record::Runs { ctx, r } = record {
-            let layout =
-                layout.ok_or_else(|| invalid("slot runs arrived without the run's slot layout"))?;
-            for record in layout.runs(ctx, &r).map_err(invalid)? {
-                records.push((line_number, record));
-            }
-        } else {
-            records.push((line_number, record));
-        }
-        cursor = next_cursor;
-    }
+    ended.map_err(|reason| invalid_record(record_index + 1, reason))?;
     // What the process's slots still held when it ended: after every record
     // of its transport, as the harvest it never reached would have been.
     for (slot, slot_contents) in slots {
@@ -991,7 +1019,7 @@ fn parse_transport(
             file: slot.clone(),
             reason: "a slot was left without the run's slot layout".into(),
         })?;
-        for record in layout.records(slot, slot_contents)? {
+        if let Some(record) = layout.records(slot, slot_contents)? {
             record_index += 1;
             records.push((record_index, record));
         }
@@ -1476,7 +1504,7 @@ impl<'a> ManifestIndex<'a> {
 /// thousand over and over.
 struct SlotIds<'a> {
     /// Every id a byte names, in order.
-    ids: Vec<&'a str>,
+    ids: Arc<[String]>,
     /// Whether the manifest has each of `ids`.
     known: Vec<bool>,
     /// The obligation of each position before the regions, in `ids`.
@@ -1488,6 +1516,8 @@ struct SlotDecisionIds<'a> {
     /// The region's first position after the header.
     start: usize,
     decision: &'a SlotDecision,
+    /// Where the decision's id comes among the decisions' ids.
+    order: usize,
     outcome_true: u32,
     outcome_false: u32,
     /// Each logical operator's `evaluated` and `short_circuit`.
@@ -1520,6 +1550,11 @@ impl<'a> SlotIds<'a> {
             .enumerate()
             .map(|(rank, id)| (*id, rank as u32))
             .collect::<crate::interned::FastMap<_, _>>();
+        let mut decision_ids = decisions
+            .iter()
+            .map(|decision| decision.id.as_str())
+            .collect::<Vec<_>>();
+        decision_ids.sort_unstable();
         Self {
             known: ids.iter().map(|id| known(id)).collect(),
             obligations: obligations.iter().map(|id| ranks[id.as_str()]).collect(),
@@ -1528,6 +1563,7 @@ impl<'a> SlotIds<'a> {
                 .map(|decision| SlotDecisionIds {
                     start: decision.start - header,
                     decision,
+                    order: decision_ids.partition_point(|id| *id < decision.id.as_str()),
                     outcome_true: ranks[decision.outcome_true.as_str()],
                     outcome_false: ranks[decision.outcome_false.as_str()],
                     logical: decision
@@ -1542,19 +1578,23 @@ impl<'a> SlotIds<'a> {
                         .collect(),
                 })
                 .collect(),
-            ids,
+            ids: ids.into_iter().map(str::to_owned).collect(),
         }
     }
 
-    /// The ids `positions` name or imply, in order, and the decision vectors
-    /// among them.
+    /// The ids `positions` name or imply, and the decision vectors among
+    /// them, each once and in order.
     fn read(&self, positions: &[u32]) -> (Vec<u32>, Vec<ObservedVector<'a>>) {
-        let mut hits = Vec::with_capacity(positions.len());
+        let mut reached = Marks::new(positions.iter().max().map_or(0, |last| last + 1) as usize);
+        positions
+            .iter()
+            .for_each(|position| reached.mark(*position));
+        let mut hits = Marks::new(self.ids.len());
         let mut vectors = Vec::new();
-        for position in positions {
-            let position = *position as usize;
+        for position in reached.ordered() {
+            let position = position as usize;
             if let Some(rank) = self.obligations.get(position) {
-                hits.push(*rank);
+                hits.mark(*rank);
                 continue;
             }
             let ids =
@@ -1562,26 +1602,28 @@ impl<'a> SlotIds<'a> {
             let (values, outcome) = ids.decision.vector(position - ids.start);
             // What the runtime's harvest adds for a vector: the outcome hit,
             // and each logical operator's alternative the vector decided.
-            hits.push(if outcome {
+            hits.mark(if outcome {
                 ids.outcome_true
             } else {
                 ids.outcome_false
             });
             let evaluated = |leaves: &[usize]| leaves.iter().any(|leaf| values[*leaf].is_some());
-            hits.extend(ids.decision.logical.iter().zip(&ids.logical).filter_map(
-                |(logical, (right, short))| {
-                    if evaluated(&logical.operand_leaves) {
-                        Some(*right)
-                    } else {
-                        evaluated(&logical.previous_leaves).then_some(*short)
-                    }
-                },
-            ));
-            vectors.push((ids.decision.id.as_str(), values, outcome));
+            let logical = ids.decision.logical.iter().zip(&ids.logical);
+            logical.for_each(|(logical, (right, short))| {
+                if evaluated(&logical.operand_leaves) {
+                    hits.mark(*right);
+                } else if evaluated(&logical.previous_leaves) {
+                    hits.mark(*short);
+                }
+            });
+            vectors.push((ids.order, values, outcome, ids.decision));
         }
-        hits.sort_unstable();
-        hits.dedup();
-        (hits, vectors)
+        vectors.sort_unstable_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)));
+        let vectors = vectors
+            .into_iter()
+            .map(|(_, values, outcome, decision)| (decision.id.as_str(), values, outcome))
+            .collect();
+        (hits.ordered(), vectors)
     }
 }
 
@@ -1594,10 +1636,7 @@ fn snapshot(
     slots: &SlotIds<'_>,
     phase: &str,
 ) -> Result<RuntimeSnapshot, PythonEvidenceError> {
-    let mut positions = observations.slot_hits.clone();
-    positions.sort_unstable();
-    positions.dedup();
-    let (ranks, mut vectors) = slots.read(&positions);
+    let (ranks, mut vectors) = slots.read(&observations.slot_hits);
     // Refused at the first id the manifest does not know: the phase's
     // reported hits first, then its slots'.
     let unknown = observations
@@ -1609,52 +1648,63 @@ fn snapshot(
             ranks
                 .iter()
                 .filter(|rank| !slots.known[**rank as usize])
-                .map(|rank| slots.ids[*rank as usize]),
+                .map(|rank| slots.ids[*rank as usize].as_str()),
         )
         .next();
     if let Some(id) = unknown {
         return Err(PythonEvidenceError::UnknownObligation(id.to_owned()));
     }
-    // In order already, with the few reported hits after them: sorting
+    // In order already. A few phases report hits of their own beside: sorting
     // finds the runs and merges them.
-    let mut hits = ranks
-        .iter()
-        .map(|rank| slots.ids[*rank as usize])
-        .chain(observations.hits.iter().map(String::as_str))
-        .collect::<Vec<_>>();
-    if !observations.hits.is_empty() {
+    let hits = if observations.hits.is_empty() {
+        Hits::at(&slots.ids, ranks)
+    } else {
+        let mut hits = ranks
+            .iter()
+            .map(|rank| slots.ids[*rank as usize].as_str())
+            .chain(observations.hits.iter().map(String::as_str))
+            .collect::<Vec<_>>();
         hits.sort_unstable();
         hits.dedup();
+        hits.into_iter().map(str::to_owned).collect()
+    };
+    if !observations.vectors.is_empty() {
+        vectors.extend(observations.vectors.iter().flat_map(|(id, observed)| {
+            observed
+                .iter()
+                .map(|(values, outcome)| (id.as_str(), values.clone(), *outcome))
+        }));
+        vectors.sort_unstable();
+        vectors.dedup();
     }
-    let hits = hits.into_iter().map(str::to_owned).collect::<Vec<_>>();
-    vectors.extend(observations.vectors.iter().flat_map(|(id, observed)| {
-        observed
-            .iter()
-            .map(|(values, outcome)| (id.as_str(), values.clone(), *outcome))
-    }));
-    vectors.sort_unstable();
-    vectors.dedup();
-    let mut decisions = Vec::<DecisionSnapshot>::new();
-    for (id, values, outcome) in vectors {
-        let Some(meta) = index.decisions.get(id) else {
-            return Err(PythonEvidenceError::UnknownObligation(id.to_owned()));
-        };
-        if values.len() != meta.conditions.len() {
-            return Err(PythonEvidenceError::InvalidVector {
-                id: id.to_owned(),
-                expected: meta.conditions.len(),
-                actual: values.len(),
+    let decisions = vectors
+        .chunk_by_mut(|(id, ..), (next, ..)| id == next)
+        .map(|vectors| {
+            let id = vectors[0].0;
+            let Some(meta) = index.decisions.get(id) else {
+                return Err(PythonEvidenceError::UnknownObligation(id.to_owned()));
+            };
+            let expected = meta.conditions.len();
+            if let Some((_, values, _)) = vectors
+                .iter()
+                .find(|(_, values, _)| values.len() != expected)
+            {
+                return Err(PythonEvidenceError::InvalidVector {
+                    id: id.to_owned(),
+                    expected,
+                    actual: values.len(),
+                });
+            }
+            let vectors = vectors.iter_mut().map(|(_, values, outcome)| McdcVector {
+                values: std::mem::take(values),
+                outcome: *outcome,
             });
-        }
-        let vector = McdcVector { values, outcome };
-        match decisions.last_mut() {
-            Some(last) if last.id == id => last.vectors.push(vector),
-            _ => decisions.push(DecisionSnapshot {
-                id: meta.id.clone(),
-                vectors: vec![vector],
-            }),
-        }
-    }
+            Ok(DecisionSnapshot {
+                id: id.to_owned(),
+                vectors: vectors.collect(),
+            })
+        })
+        .collect::<Result<_, _>>()?;
     // One snapshot per phase: everything in it is that phase's, which the
     // snapshot says once rather than with an event per hit and vector.
     Ok(RuntimeSnapshot {
@@ -2325,7 +2375,7 @@ fn build_from_evidence(
         raw_results
             .iter()
             .flat_map(|raw| raw.runtime.iter())
-            .flat_map(|snapshot| snapshot.hits.iter().map(String::as_str))
+            .flat_map(|snapshot| snapshot.hits.iter())
             .collect::<crate::interned::FastSet<&str>>()
     });
     for limitation in limitations.values() {
@@ -2762,7 +2812,7 @@ pub(crate) mod tests {
         let layout = SlotLayout::read(&path).unwrap();
         let mut slot = vec![0u8; 36];
         assert!(
-            layout.records("s", &slot).unwrap().is_empty(),
+            layout.records("s", &slot).unwrap().is_none(),
             "a closed slot"
         );
         slot[8..16].copy_from_slice(&layout.tag());
@@ -3845,7 +3895,7 @@ pub(crate) mod tests {
                 .runtime
                 .iter()
                 .filter(|snapshot| snapshot.phase_id.as_deref() == Some(phase))
-                .flat_map(|snapshot| snapshot.hits.iter().cloned())
+                .flat_map(|snapshot| snapshot.hits.iter().map(str::to_owned))
                 .collect()
         };
 

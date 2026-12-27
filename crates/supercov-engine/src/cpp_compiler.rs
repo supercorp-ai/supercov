@@ -804,16 +804,14 @@ impl Compile {
             let read = std::iter::once(&*source).chain(cpp_msvc::included(&told));
             return read.filter_map(local).collect();
         }
-        let mut arguments = Vec::new();
-        let mut given = self.plain_arguments().into_iter();
-        while let Some(argument) = given.next() {
+        let mut arguments = self.plain_arguments();
+        let mut names_a_file = false;
+        arguments.retain(|argument| {
             let text = argument.to_string_lossy();
-            if WITH_A_FILE.iter().any(|option| *option == text) {
-                given.next();
-            } else if !ALONE.iter().any(|option| *option == text) {
-                arguments.push(argument);
-            }
-        }
+            let is_a_file = std::mem::take(&mut names_a_file);
+            names_a_file = !is_a_file && WITH_A_FILE.iter().any(|option| *option == text);
+            !is_a_file && !names_a_file && !ALONE.iter().any(|option| *option == text)
+        });
         arguments.push("-MM".into());
         let mut command = self.command(arguments.into_iter());
         let rule = command.stdout(Stdio::piped()).launch_output();
@@ -960,21 +958,18 @@ impl Compile {
         dropped: &Dropped,
         files: &mut BTreeMap<String, Option<Known>>,
     ) -> BTreeMap<String, BTreeSet<u32>> {
-        let mut found = BTreeMap::new();
         let names = evaluated(text);
         if names.is_empty() {
-            return found;
+            return BTreeMap::new();
         }
-        for file in self.files_of_the_plain() {
+        let found = self.files_of_the_plain().into_iter().map(|file| {
             let known = files
                 .entry(file.clone())
                 .or_insert_with(|| Known::read(&self.state, &file, dropped));
             let sites = known.as_ref().map(|known| known.of(&names));
-            if let Some(sites) = sites.filter(|sites| !sites.is_empty()) {
-                found.insert(file, sites);
-            }
-        }
-        found
+            (file, sites.unwrap_or_default())
+        });
+        found.filter(|(_, sites)| !sites.is_empty()).collect()
     }
 
     /// What the errors in `text` point at, by file.
@@ -1236,10 +1231,10 @@ impl Known {
 fn put_in_place(path: &Path, text: &[u8]) -> Result<(), String> {
     let before = fs::metadata(path).and_then(|metadata| metadata.modified());
     replace(path, text)?;
-    if let Ok(before) = before {
+    let _ = before.and_then(|before| {
         let options = std::fs::OpenOptions::new().write(true).to_owned();
-        let _ = fs::open_with(&options, path).and_then(|file| file.set_modified(before));
-    }
+        fs::open_with(&options, path).and_then(|file| file.set_modified(before))
+    });
     Ok(())
 }
 
@@ -1587,6 +1582,8 @@ mod tests {
         assert_eq!(absolute(Path::new("/")).parent(), None);
         let above = absolute(Path::new("a/.."));
         assert_eq!(above.join("a"), absolute(Path::new("a")));
+        let above = absolute(Path::new("src/.."));
+        assert_eq!(above.join("a"), absolute(Path::new("a")));
     }
 
     #[test]
@@ -1748,6 +1745,23 @@ mod stand_ins {
         }
     }
 
+    /// Of a function, what is in it and not taken out yet.
+    #[test]
+    fn a_function_s_probes_are_those_still_in_it() {
+        let yard = Yard::new("function", "exit 0");
+        let of = |name: &str, dropped: &BTreeSet<u32>| {
+            let dropped = Dropped::from([("a.cc".to_owned(), (String::new(), dropped.clone()))]);
+            let known = Known::read(&yard.state, "a.cc", &dropped).unwrap();
+            let functions = known.plan.functions.iter();
+            let names = functions.filter(|((_, function), ..)| function == name);
+            known.of(&names.map(|(name, ..)| name.clone()).collect())
+        };
+        let none = BTreeSet::new();
+        let (of_f, of_g) = (of("f", &none), of("g", &none));
+        assert!(!of_g.is_empty() && of_f.is_disjoint(&of_g));
+        assert_eq!(of("g", &of_g), none);
+    }
+
     /// What says nothing of a place leaves the author's own to be compiled.
     #[test]
     fn what_points_at_no_probe_is_compiled_as_it_was_written() {
@@ -1756,7 +1770,12 @@ mod stand_ins {
                       $R/ws/a.cc:1:1: note: in instantiation requested here\n\
                       $R/ws/a.cc:1:1:   required from here\n$R/ws/a.cc:1:1: a required from b\n\
                       $R/ws/b.cc:1:1: fatal error: a\n$R/ws/b.cc:1:1: note: a\n";
-        for (name, errors, said) in [("places", errors, "x:1: error: a"), ("silent", "", "first")] {
+        let first = "x:1: error: a";
+        for (name, errors, said) in [
+            ("places", errors, first),
+            ("planless", errors, first),
+            ("silent", "", "first"),
+        ] {
             let body = format!(
                 "case \"$*\" in\n--version) echo clang; exit ;;\n*-MM*) echo \"a.o: $R/a.cc\"; exit ;;\nesac\n\
                  [ -z \"$probed\" ] && exit\n[ $n = 1 ] && echo first >&2\n\
@@ -1764,7 +1783,12 @@ mod stand_ins {
             );
             let yard = Yard::new(name, &body);
             // Nothing is known of what is in it.
-            std::fs::remove_file(yard.state.original("b.cc")).unwrap();
+            let known = if name == "planless" {
+                yard.root.join("state/plan/b.cc.json")
+            } else {
+                yard.state.original("b.cc")
+            };
+            std::fs::remove_file(known).unwrap();
             assert_eq!(yard.runs(), 0, "{name}");
             assert_eq!(yard.dropped(), 0, "{name}");
             assert_eq!(yard.plain(), ["a.cc"], "{name}");

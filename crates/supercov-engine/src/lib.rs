@@ -91,6 +91,7 @@ pub mod go_run;
 pub mod go_strong;
 pub mod go_test_harness;
 pub mod go_tools;
+pub mod hits;
 pub mod indexed_query;
 pub mod integrity;
 pub mod interned;
@@ -202,6 +203,7 @@ mod stable_ids;
 #[cfg(test)]
 mod store_shapes;
 pub mod strong_anchors;
+mod strong_copies;
 pub mod strong_driver;
 mod strong_order;
 pub mod strong_plan;
@@ -233,6 +235,8 @@ pub mod workspace;
 mod xcode_build;
 #[cfg(target_os = "macos")]
 mod xcode_command;
+#[cfg(target_os = "macos")]
+mod xcode_judge;
 #[cfg(target_os = "macos")]
 mod xcode_plan;
 #[cfg(target_os = "macos")]

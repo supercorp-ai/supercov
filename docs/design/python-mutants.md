@@ -229,6 +229,38 @@ stays Supercov's alone.
    of their own, and exits 130. A fork the stop ended was judged `killed`
    before ("the test process ended before its tests did").
 
+**Tests that write files of the project.** Forks of one process share its
+directory. Tests that write, read and delete a file of one name fail for each
+other's work: of 18 mutants of a small project whose only test does, 8 are
+killed one at a time, and 12 to 14 were with eight workers. What a mutant's
+failed test leaves behind is no better: where the test first makes sure that
+its file is not there, 16 were killed even one at a time. So
+(`strong_copies.rs`, for Python and Ruby):
+
+- After the baseline the driver walks the project once, for anything changed
+  since the baseline began: `ctime`, so a file made and deleted again shows in
+  its directory. Caches, `.git` and virtual environments are left out. If
+  nothing changed, the pass goes on as above.
+- Otherwise the command starts again in a copy of the project per worker, all
+  at once, with the paths in its arguments, environment and `sys.path` moved
+  there. Each runs the baseline beside the others, and none judges a mutant
+  until all agree that what passed in the project passes there. Each then runs
+  one job at a time, taking mutants from the plan by making a file with the
+  mutant's number, which only one of them can.
+- After every job the copy is compared with how it was when the suite had
+  loaded, and what differs is put back from a copy no test runs in. A `.log`
+  file that grew is cut to its length instead.
+- A job that has to run with nothing beside it takes a lock the others share.
+- If the copies disagree, one copy alone is tried, and then the project with
+  one worker. Nothing is put back in the project: those files are the user's.
+- Each of those baselines may take three times what the first command did, and
+  ten seconds: what a test left behind can make the next run of it wait for
+  ever.
+
+Writes outside the project are not seen. No `TEST_TOKEN` is set: the variables
+suites read for this (`TEST_ENV_NUMBER`, `PYTEST_XDIST_WORKER`) name databases
+that may not exist.
+
 `SUPERCOV_STRONG_WORKERS` sets how many forks run at once (one per CPU). A
 test the measured run skipped or failed runs too: the baseline says whether
 it passes, and a mutant can turn a skip into a failure (a subtest skipped

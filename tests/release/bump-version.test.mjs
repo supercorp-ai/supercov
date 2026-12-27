@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   replaceCargoLock,
   replaceCargoToml,
+  replaceDartPackage,
   replacePackageJson,
   replacePom,
 } from "../../scripts/bump-version.mjs";
@@ -94,4 +95,16 @@ test("the Maven plugin's POM moves its own version and no plugin's of the same n
   const { text, count } = replacePom(pom, "3.7.0", "3.7.1");
   assert.equal(count, 1);
   assert.equal(text, pom.replace("<version>3.7.0", "<version>3.7.1"));
+});
+
+test("the pub.dev package says the version in one line of each file", () => {
+  const pubspec = 'name: supercov\nversion: "2.0.0"\nenvironment:\n  sdk: "2.0.0"\n';
+  assert.deepEqual(replaceDartPackage(pubspec, "2.0.0", "2.0.1"), {
+    text: pubspec.replace('version: "2.0.0"', 'version: "2.0.1"'),
+    count: 1,
+  });
+  assert.deepEqual(replaceDartPackage('/// The release.\nconst version = "2.0.0";\n', "2.0.0", "2.0.1"), {
+    text: '/// The release.\nconst version = "2.0.1";\n',
+    count: 1,
+  });
 });

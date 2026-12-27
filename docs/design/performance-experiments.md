@@ -73,6 +73,7 @@ Where the time goes:
 | After that: the runtime's functions on one object made without a prototype, and the globals its files read handed to them once | commander on `node --test` −55, −15 and +14 ms, commander on Jest −87 ms, Express −12 ms | Kept |
 | After that: Mocha's records written as `node:test`'s are, a setup named only where it ran something, and an event of a request told directly where its context is running already | Express −63, −58 and −73 ms on three machines of 3.08, 2.97 and 2.55 s (plain 2.67, 2.58 and 2.22, nyc 3.35, 3.24 and 2.79) | Kept |
 | After that: the evidence journal kept open between tests, once more | Express 0, −21 and −2 ms, commander +15 and +14 ms | Dropped: and a program that closes a descriptor twice would have the next test's record written into a file of its own |
+| After that: what a test reached written as short text while it runs, a few bytes a probe, not as a list of numbers made into JSON when it ends | 15 paired rounds on Linux after an edit: Express 2.59 → 2.55 s (plain 2.19, nyc 2.89), markdown-it 0.661 → 0.641 s (plain 0.44, c8 0.61), commander level on `node --test` and on Jest; decoded records the same | Kept |
 | Tried beside them: a test's id hashed in WebAssembly; all of a measured file's functions compiled in Node's cache, not those that ran; Supercov's own code minified, or kept without V8's marks of what was hot; a probe's store followed at each probe; probes called without the proxy that keeps them out of the project's functions | commander on `node --test` 0.79 to 1.19 s slower with WebAssembly, no gain that shows with the others | Dropped |
 | A file ts-node compiles is checked as its author wrote it and printed as the copy has it, both from one program, and what a `package.json` says is read once for all of a process's programs. From TypeScript 5.6 on, every file of a package asks for it, and ts-node makes a new program for each test file: NestJS's suite, plain, spends 23 of its 52 s of processor time parsing the same `package.json` files | NestJS with TypeScript 5.7.2 29.2 → 15.5 s (plain 25.9, nyc 26.7); with 5.9.3, which parses them faster, 16.8 → 14.7 s | Kept |
 | ts-jest the same way, where each file was compiled a second time to report its type errors | `jest --no-cache`: class-validator 9.78 → 8.12 s (plain 5.74, `--coverage` 9.29); @nestjs/swagger 23.5 → 19.4 s (17.9, 18.9) | Kept |
@@ -140,6 +141,7 @@ Where the time goes:
 | Go's compiler told to grow its heap to 256 or 512 MB before collecting (`-d=gcstart`) | whole runs after an edit, two machines each: cobra 0.4-1.6% and 2.3% faster, gin 1.3% and 0.3-1.4%; up to 512 MB for each package compiling at once, and Go 1.23 has no such setting | Dropped |
 | `go vet` on the instrumented copy | off, it saves cobra 63 ms, and `go test -cover` 46: most of it is not Supercov's | Measured |
 | The same work: `go test -coverpkg=./...` | cobra after an edit, four machines, default `-coverprofile`, `-coverpkg=./...`, Supercov: 1.40, 1.51, 1.55 s; 1.56, 1.69, 1.72; 1.10, 1.20, 1.20; 1.38, 1.50, 1.50 | Measured |
+| The compile of a package with its tests started beside the one without, which Go does one after the other; other tools passed on by a two-line shell script | Prototype on 4 cores, an edit in the middle of the imports: urfave/cli −97 ms, cobra +42, zap +123, testify level: both compiles want every core. The script itself costs 5–18 ms a run | Dropped |
 
 **Left:** on cobra, what Go's default leaves out. Its `doc` tests run code of the main package; `-coverprofile` compiles that package plain for them (145 ms) and does not record those lines. Supercov records them, so it compiles it measured (191 ms), and Go builds nothing of the main test binary until that is done. Beside that, about 0.1 s per run of Supercov's own work.
 
@@ -155,6 +157,8 @@ Where the time goes:
 | The same through a method (projects that start a Ractor), finding the block and the slot of a number there | csv 0.83 → 0.93 s: test-unit loads power_assert, which redefines `>>`, `&` and `[]`, so each of the four operators cost a call | One Hash read instead: 10% fewer instructions than before |
 | A file's numbers start at a multiple of 16,384, by its length in steps of 1 KB | One edit had moved the numbers of every file after it, so 44 of i18n's 46 kept files were compiled again | Kept |
 | The recorder itself loaded as Ruby compiled it | 2.5 ms of a process | Not done |
+| What the suite records read and understood while it runs, on a thread of its own, whichever of the command's processes runs the tests | i18n's step after the tests 47 → 31 ms on a Mac; together with the hits below, 941 → 911 ms for the whole run on Linux, faster in 14 of 15 paired rounds; answers identical | Kept |
+| A phase named once, by what was observed of it; the manifest indexed only for a run with a limitation; ids' digits written without the formatter | The same step 31 → 27 ms | Kept |
 
 ### Python
 
@@ -184,6 +188,11 @@ On small suites (jinja, cobra, rack) this fixed cost is what keeps Go, Python an
 | Merge reads shard archives in parallel, once each (#358) | 16-shard merge 7.8 → 5.2 s | Kept |
 | Build the merged run's index during the merge | −6 s, but peak memory 8.3 → 11.5 GB | Dropped |
 | Decision slots by position instead of id strings | Excalidraw index build −4%; evidence step jinja 2.06–2.11 → 1.97–1.99 s, rack 0.72 → 0.70 s, cobra unchanged; answers identical (jinja within its own run-to-run noise) | Kept |
+| A run's hits kept as places in one shared list until they are written, not as a copy of each id | i18n: Supercov's own instructions −15%, peak memory 166 → 122 MB, the step after the tests 52 → 47 ms; urfave/cli −7 ms, cobra and semver level; answers identical. An id that holds a quote or a backslash is still written by name: its place would put it into the evidence unescaped | Kept |
+| Go, Python, Ruby, Java, Rust: ask git when a run starts, take its answer as the tests start | cobra after an edit: setup 17 → 4 ms (macOS); the git state recorded is the same | Kept |
+| A test's hits and decisions written straight into a sized buffer, not value by value through the JSON writer | i18n 2,085 → 1,743 million instructions, jinja 6,880 → 6,319; the same bytes | Kept |
+| Python: a transport's records checked and parsed side by side; ids marked in a bitmap, not sorted | jinja's evidence step 98 → 74 ms (macOS; on Linux the whole run 2,484 → 2,440 ms, faster in 15 of 15); all 14 views and the evidence equal | Kept |
+| Go and the languages on its evidence format: a test's probes made into a map at once, claimed probes counted in an array | cobra's evidence step 13.5 → 9 ms (macOS) | Kept |
 | Unfiltered diff through a reader of its own that also skips decisions' vectors and tests | diff 10.0 → 0.32 s | Dropped: a second set of readers to keep exact and covered; the shared readers give 2.1 s |
 | Merged run's index built after the archive is written, entries dropped as parsed | merge + first query 35.8 → 25.6 s, peak 8.2 → 11.0 GB | Dropped: memory |
 | Merge writes its parts side by side on threads | part of the 7.8 → 5.2 s | Dropped: a part that cannot be kept must fail the merge, and test faults are per thread; parts are written one after another |

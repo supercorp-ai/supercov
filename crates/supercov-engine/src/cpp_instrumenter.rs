@@ -986,7 +986,7 @@ impl<'s> Collector<'s> {
     /// Whether braces around a statement change nothing of what it does: a
     /// declaration's names would end with them.
     fn can_be_enclosed(&self, node: Node) -> bool {
-        let whole = match node.kind() {
+        match node.kind() {
             // `LOCK_GUARD(m);` may declare something.
             "expression_statement" => {
                 let first = node.named_child(0);
@@ -996,8 +996,7 @@ impl<'s> Collector<'s> {
                     .is_some_and(|name| !self.macros.is_a_macro(self.source_of(name)))
             }
             kind => kind.ends_with("_statement") || kind == "for_range_loop",
-        };
-        whole && self.stands_alone(node)
+        }
     }
 
     /// Whether a node is a statement in the file as well as to the parser,
@@ -1010,8 +1009,7 @@ impl<'s> Collector<'s> {
         let follows = before.is_none_or(|before| {
             let word = self.lexed.text(first - 1);
             matches!(word, b")" | b";" | b"{" | b"}" | b":")
-                || before.kind == TokenKind::Directive
-                || before.kind == TokenKind::Word && !matches!(word, b"return" | b"case" | b"goto")
+                || matches!(before.kind, TokenKind::Directive | TokenKind::Word)
         });
         let tokens = &self.lexed.tokens[first..self.token_at(end)];
         let begins = tokens.first().map(|token| token.start);
@@ -1275,7 +1273,7 @@ impl<'s> Collector<'s> {
         let kind = node.kind();
         // `A_MACRO(x)` without a semicolon reads as a type.
         let a_type = kind.ends_with("_specifier") && kind != "macro_type_specifier";
-        if DECLARED.contains(&kind) || a_type || kind.starts_with("preproc") {
+        if DECLARED.contains(&kind) || a_type {
             return true;
         }
         if kind == "expression_statement" {
@@ -1337,36 +1335,10 @@ impl<'s> Collector<'s> {
             return !holds(node, &calls, &[])
                 && !within(&self.calling, node.start_byte(), node.end_byte());
         }
-        let natives = self.natives.as_ref();
-        if natives.is_some_and(|natives| {
-            natives.read(node, self.source).is_some() || natives.declares(node, self.source)
-        }) {
-            return true;
-        }
         // Any operator may be a function, and any class has constructors.
-        let native = node.child_by_field_name("type");
-        let native =
-            native.is_some_and(|of| matches!(of.kind(), "primitive_type" | "sized_type_specifier"));
-        let plain = |declarator: Node| {
-            let value = declarator.child_by_field_name("value");
-            value.is_none_or(|value| {
-                matches!(
-                    value.kind(),
-                    "number_literal"
-                        | "char_literal"
-                        | "true"
-                        | "false"
-                        | "null"
-                        | "string_literal"
-                )
-            }) && !holds(declarator, &["argument_list", "initializer_list"], &[])
-        };
-        let mut cursor = node.walk();
-        node.kind() == "declaration"
-            && native
-            && node
-                .children_by_field_name("declarator", &mut cursor)
-                .all(plain)
+        self.natives.as_ref().is_some_and(|natives| {
+            natives.read(node, self.source).is_some() || natives.declares(node, self.source)
+        })
     }
 
     /// Plans the statements of a block, which control reached if one of
@@ -1537,7 +1509,7 @@ impl<'s> Collector<'s> {
         };
         if node.kind() == "compound_statement" {
             let mut numbers = reached;
-            if numbers.is_empty() || !first.is_empty() {
+            if numbers.is_empty() {
                 let number = self.numbers(start, 1);
                 let pieces = first.into_iter().chain(self.hit(number)).collect();
                 self.insert(start + 1, Rank::Between, number, pieces);
@@ -1553,10 +1525,7 @@ impl<'s> Collector<'s> {
         if node.kind() == "case_statement" {
             return (self.case_alone(node), Vec::new());
         }
-        if (numbers.is_empty() || labeled || !first.is_empty())
-            && node.kind() != "declaration"
-            && self.stands_alone(node)
-        {
+        if (numbers.is_empty() || labeled) && self.stands_alone(node) {
             numbers = self.enclose(node, first);
         }
         if self.runs_nothing(node) {
@@ -1608,17 +1577,14 @@ impl<'s> Collector<'s> {
                     });
                 End::Unknown
             }
-            "labeled_statement" | "attributed_statement" => {
+            "labeled_statement" => {
                 let inner = statements(node);
                 let colon = child_of_kind(node, ":");
-                let Some(colon) = colon else {
-                    let inner = inner.iter().rev().take(1).copied().collect::<Vec<_>>();
-                    return self.block(&inner, reached, node);
-                };
+                let colon = colon.map_or(at.1, |colon| colon.end_byte());
                 let number = self.numbers(at.0, 1);
                 let hit = self.hit(number).to_vec();
-                self.insert(colon.end_byte(), Rank::Between, number, hit);
-                let after = |inner: &&Node| inner.start_byte() >= colon.end_byte();
+                self.insert(colon, Rank::Between, number, hit);
+                let after = |inner: &&Node| inner.start_byte() >= colon;
                 let inner = inner.iter().filter(after).copied().collect::<Vec<_>>();
                 self.block(&inner, vec![number], node)
             }
@@ -1650,7 +1616,7 @@ impl<'s> Collector<'s> {
                     self.expressions(node);
                 }
                 self.guarded = outer;
-                if JUMPS.contains(&kind) || is_a_throw(node) {
+                if JUMPS.contains(&kind) {
                     End::Never
                 } else if self.goes_through(node) {
                     End::Through
@@ -1691,13 +1657,11 @@ impl<'s> Collector<'s> {
         // `if` runs.
         let sure = alternative.is_none_or(|clause| self.together(at.0, clause.start_byte()));
         let alternative = alternative.map(|clause| statements(clause).pop().unwrap_or(clause));
-        let word = |child: Node, words| self.reads(child, words);
         let mut heads = children(node).into_iter().take(3);
-        let consteval = heads.clone().any(|child| word(child, &["consteval"]));
-        let constexpr = heads.any(|child| word(child, &["constexpr"]));
+        let constexpr = heads.any(|child| self.reads(child, &["constexpr"]));
         let expression = clause.and_then(|clause| self.condition_of(clause));
         let constant = expression.is_some_and(|expression| self.is_constant(expression));
-        if consteval || constant {
+        if constant {
             self.limitation(
                 at,
                 "constant-condition",
@@ -1791,7 +1755,7 @@ impl<'s> Collector<'s> {
             clause
         };
         let value = unparenthesized(value);
-        if value.kind().ends_with("declaration") || value.kind().ends_with("declarator") {
+        if value.kind().ends_with("declaration") {
             self.expressions(value);
             return None;
         }
@@ -1961,17 +1925,12 @@ impl<'s> Collector<'s> {
             arms: Vec::new(),
             default: false,
         });
-        let block = body.kind() == "compound_statement";
-        if block {
-            let inside = statements(body);
-            let now = Now {
-                numbers: Vec::new(),
-                dead: true,
-            };
-            self.sequence(&inside, now, body.start_byte() + 1, body);
-        } else {
-            self.nested(body, Vec::new(), Vec::new());
-        }
+        let inside = statements(body);
+        let now = Now {
+            numbers: Vec::new(),
+            dead: true,
+        };
+        self.sequence(&inside, now, body.start_byte() + 1, body);
         let switch = self.switches.pop().expect("pushed above");
         if let Some(outer) = self.switches.last_mut() {
             outer.inside.push(at);
@@ -1986,7 +1945,7 @@ impl<'s> Collector<'s> {
             (hidden || self.macros.has_a_case(name)) && !switch.inside.iter().any(within)
         });
         let guarded = switch.arms.iter().any(|arm| arm.2 == UNOBSERVED);
-        if !block || unread || guarded || !self.together(at.0, body.start_byte()) {
+        if unread || guarded || !self.together(at.0, body.start_byte()) {
             self.limitation(
                 at,
                 "switch-not-observed",
@@ -2135,7 +2094,13 @@ impl<'s> Collector<'s> {
             part.then_some(from)
         });
         let from = before.last().flatten();
-        from.filter(|from| self.together(*from, case))
+        // All of a branch without braces would be the jump in front of it.
+        let begins = |from: &usize| {
+            let before = self.token_at(*from) - 1;
+            matches!(self.lexed.text(before), b";" | b"{" | b"}" | b":")
+                || self.lexed.tokens[before].kind == TokenKind::Directive
+        };
+        from.filter(|from| self.together(*from, case) && begins(from))
             .unwrap_or(case)
     }
 
@@ -2251,13 +2216,14 @@ impl<'s> Collector<'s> {
         let inside = self.inside(&conditions);
         let texts = conditions.iter().map(|node| self.source_of(*node));
         let copies = flow.copies();
-        let mut copied = 0;
-        let mut can = ways.len() <= MOST_WRITTEN;
-        for ((text, copies), edits) in texts.zip(&copies).zip(&inside) {
-            // What is put in is written again too.
-            copied += (copies - 1) * (text.len() + 40 * edits.len());
-            can &= *copies == 1 || flat(text).is_some();
-        }
+        let texts = texts.zip(&copies).zip(&inside);
+        // What is put in is written again too.
+        let copied = texts
+            .clone()
+            .map(|((text, copies), edits)| (copies - 1) * (text.len() + 40 * edits.len()));
+        let copied = copied.sum::<usize>();
+        let mut each = texts.map(|((text, copies), _)| *copies == 1 || flat(text).is_some());
+        let can = ways.len() <= MOST_WRITTEN && each.all(|can| can);
         self.edits.push(Edit::Decision(Decision {
             start: place.0,
             end: place.1,
@@ -2849,12 +2815,6 @@ fn after(end: End, reached: Vec<u32>) -> Now {
         End::Never => (Vec::new(), true),
     };
     Now { numbers, dead }
-}
-
-fn is_a_throw(node: Node) -> bool {
-    let thrown = node.named_child(0);
-    node.kind() == "expression_statement"
-        && thrown.is_some_and(|thrown| thrown.kind() == "throw_expression")
 }
 
 /// Whether a `#pragma` is about the statement behind it.
