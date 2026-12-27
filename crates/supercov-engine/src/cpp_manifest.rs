@@ -207,10 +207,9 @@ impl Builder<'_> {
         }
         for mut branch in file.branches {
             let mut alternatives = Vec::new();
-            for (alternative, arm) in branch.meta.alternatives.drain(..).zip(branch.arms) {
-                if fates[arm.region] == Fate::LeftOut {
-                    continue;
-                }
+            let arms = branch.meta.alternatives.drain(..).zip(branch.arms);
+            let arms = arms.filter(|(_, arm)| fates[arm.region] != Fate::LeftOut);
+            arms.for_each(|(alternative, arm)| {
                 let numbers = kept(&arm.numbers);
                 if fates[arm.region] != Fate::Compiled || self.unsaid(&numbers) {
                     self.out.manifest.unmeasured.push(alternative.id.clone());
@@ -221,7 +220,7 @@ impl Builder<'_> {
                 };
                 self.probe(target, &numbers);
                 alternatives.push(alternative);
-            }
+            });
             if !alternatives.is_empty() {
                 branch.meta.alternatives = alternatives;
                 self.out.manifest.branches.push(branch.meta);
@@ -321,7 +320,8 @@ pub(crate) fn measure(
     let none = BTreeSet::new();
     let mut read = Vec::new();
     let mut unread = Vec::new();
-    for (path, first, file) in std::mem::take(&mut project.planned) {
+    let planned = std::mem::take(&mut project.planned).into_iter();
+    planned.for_each(|(path, first, file)| {
         let numbers = marks.get(path.as_str()).unwrap_or(&none);
         let refused = dropped.get(&path);
         let refused = refused.filter(|(digest, _)| project.digests.get(&path) == Some(digest));
@@ -343,12 +343,12 @@ pub(crate) fn measure(
             // A file of declarations leaves no mark.
             let empty = file.points.is_empty();
             unread.push((path, if empty { EMPTY } else { UNREAD }));
-            continue;
+            return;
         }
         builder.first = first;
         builder.file(file, &fates, &refused);
         read.push(path);
-    }
+    });
     let mut out = builder.out;
     out.files = read.len();
     let scope = match roots {

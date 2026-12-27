@@ -146,6 +146,33 @@ impl schemars::JsonSchema for Hits {
     }
 }
 
+/// Places in a list, each once and in order: a test names many, next to each
+/// other, so marking them costs less than sorting them.
+pub(crate) struct Marks(Vec<u64>);
+
+impl Marks {
+    /// None of `length` places.
+    pub(crate) fn new(length: usize) -> Self {
+        Self(vec![0; length.div_ceil(64)])
+    }
+
+    pub(crate) fn mark(&mut self, place: u32) {
+        self.0[place as usize / 64] |= 1 << (place % 64);
+    }
+
+    pub(crate) fn ordered(self) -> Vec<u32> {
+        let marked = self.0.iter().map(|marks| marks.count_ones() as usize);
+        let mut places = Vec::with_capacity(marked.sum());
+        (0_u32..).zip(self.0).for_each(|(word, mut marks)| {
+            while marks != 0 {
+                places.push(word * 64 + marks.trailing_zeros());
+                marks &= marks - 1;
+            }
+        });
+        places
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

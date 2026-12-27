@@ -143,16 +143,19 @@ pub fn workspace_modules(root: &Path) -> BTreeSet<String> {
     modules
 }
 
-fn walk(root: &Path, directory: &Path, files: &mut GoFiles) -> Result<(), String> {
-    let members = workspace_modules(root);
+fn walk(
+    root: &Path,
+    directory: &Path,
+    members: &BTreeSet<String>,
+    files: &mut GoFiles,
+) -> Result<(), String> {
     // fault-site: go-project.walk
     let entries = crate::fault_fs::read_dir(directory)
         .map_err(|error| format!("could not read {}: {error}", directory.display()))?;
-    let mut sorted = entries
+    let entries = entries
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("could not read {}: {error}", directory.display()))?;
-    sorted.sort_by_key(std::fs::DirEntry::path);
-    for entry in sorted {
+    for entry in entries {
         let path = entry.path();
         let relative = path
             .strip_prefix(root)
@@ -191,7 +194,7 @@ fn walk(root: &Path, directory: &Path, files: &mut GoFiles) -> Result<(), String
                 files.excluded.push((relative, "a module of its own"));
                 continue;
             }
-            walk(root, &path, files)?;
+            walk(root, &path, members, files)?;
             continue;
         }
         if !file_type.is_file() {
@@ -478,7 +481,7 @@ fn example_program(file: &str) -> bool {
 
 pub fn discover_go_files(root: &Path) -> Result<GoFiles, String> {
     let mut files = GoFiles::default();
-    walk(root, root, &mut files)?;
+    walk(root, root, &workspace_modules(root), &mut files)?;
     files.sources.sort();
     files.tests.sort();
     files.dependency_files.sort();

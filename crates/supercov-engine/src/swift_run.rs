@@ -137,6 +137,7 @@ pub(crate) fn copied(
         if let (Some(before), Some(replaced)) = (before, left.first()) {
             // One that cannot be kept is built again.
             let _ = fs::create_dir_all(root.join(KEPT));
+            // fault-site: swift-run.kept
             if fs::rename(replaced, kept(&before)).is_ok() {
                 left.clear();
             }
@@ -329,7 +330,7 @@ pub fn run_direct_swift(
         let archive_path = work_directory.join("evidence.raw.gz");
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
         let mut entries = published.archive_entries();
-        entries.push(crate::swift_mutants::listed(&packages, &measured)?);
+        entries.push(crate::swift_mutants::listed(&packages, &measured));
         let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
         let metadata = RunMetadata {
             id: request.run_id.clone(),

@@ -404,13 +404,16 @@ fn supercov_test_finds_the_tests_of_a_build() {
     is("make check");
     project.write("CMakeLists.txt", "project(w C)\n");
     is("make check");
+    project.edit("Makefile", "\ncheck:", "\nrest:");
+    assert!(!plan().contains("make"), "{}", plan());
     project.write("CMakeLists.txt", "project(w C)\nenable_testing()\n");
     is("ctest --test-dir build");
+    project.write("CMakeCache.txt", "");
+    is("ctest --test-dir .");
+    std::fs::remove_file(project.root.join("CMakeCache.txt")).unwrap();
+    project.edit("CMakeLists.txt", "enable_testing()", "include(CTest)");
     project.write("out/debug/CMakeCache.txt", "");
     is("ctest --test-dir out/debug");
-    project.write("CMakeCache.txt", "");
-    is("ctest --test-dir");
-    std::fs::remove_file(project.root.join("CMakeCache.txt")).unwrap();
     project.write("out/release/CMakeCache.txt", "");
     is("out/debug, out/release");
     project.write("build/CMakeCache.txt", "");
@@ -540,6 +543,7 @@ fn a_cpp_run_whose_own_step_fails_says_so() {
     }
     let command = ["--", "make", "test"];
     for fault in [
+        "fs.canonicalize#main.cpp-program",
         "fs.canonicalize#cpp-run.canonicalize",
         "fs.create_dir_all#lifecycle.recover-abandoned-runs",
         "fs.read_dir#cpp-project.walk.read-dir",
