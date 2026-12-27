@@ -67,7 +67,7 @@ which takes the original's place on disk while its mutant runs: who may call a
 method, a parameter's default, what is assigned to, and code that a
 function can have only once (a `static` declaration, a named function).
 
-A test turns on the switch of each of the fixture's 1,819 mutants, and of 254
+A test turns on the switch of each of the fixture's 1,819 mutants, and of 257
 more in `switches`, a file of the places that no switch may take. It compares
 the tree that is left with the tree of the mutant's own text, and the copy with
 nothing on with the source. PHP has to take each such copy too, or every

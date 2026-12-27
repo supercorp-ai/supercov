@@ -271,9 +271,8 @@ impl Classes {
                 if lost.is_empty() || std::mem::replace(&mut searched, true) {
                     return classes;
                 }
-                for file in elsewhere(root, files, &lost) {
-                    named.extend(classes.add(file));
-                }
+                let found = elsewhere(root, files, &lost).into_iter();
+                named.extend(found.flat_map(|file| classes.add(file)));
                 continue;
             };
             let key = name.to_ascii_lowercase();

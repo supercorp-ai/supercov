@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::classes::Classes;
-use super::schemata::FileMutants;
+use super::schemata::{FileMutants, on_one_line};
 use super::*;
 
 /// The PHP files under `directory`, as paths from `root`, sorted.
@@ -268,6 +268,32 @@ fn what_a_function_is_called_and_gives_back_counts() {
     };
     assert_eq!((hook("int", "get"), hook("string", "get")), (0, 1));
     assert_eq!((hook("", "get"), hook("int", "set")), (1, 1));
+}
+
+/// However a file ends its lines, a switch holds none.
+#[test]
+fn a_mutant_goes_on_one_line() {
+    let line =
+        |code: &str| on_one_line(code.as_bytes()).map(|line| String::from_utf8(line).unwrap());
+    for end in ["\n", "\r", "\r\n"] {
+        let written = line(&format!("f({end}'a{end}b', $c // d{end})")).unwrap();
+        assert!(!written.contains(['\n', '\r']), "{written}");
+        assert!(!written.contains("//"), "{written}");
+    }
+    assert_eq!(line("__LINE__"), None);
+}
+
+/// A class above that nobody has could forbid a method to be less visible.
+#[test]
+fn a_method_below_an_unknown_class_stays_as_visible() {
+    let below = |above: &str| {
+        made(&format!(
+            "<?php class A {above} {{ public function b() {{}} }}"
+        ))
+    };
+    assert_eq!(below("extends B"), [""; 0]);
+    let protected = "PublicVisibility <?php class A  { protected function b() {} }";
+    assert_eq!(below(""), [protected]);
 }
 
 /// Two mutants with one name at one place are told apart by a number, and a
@@ -653,7 +679,7 @@ fn a_switch_does_what_its_mutant_would() {
     std::fs::write(written.path().join("long.php"), long(400)).unwrap();
     for (root, expected) in [
         (root.as_path(), (1819, 108)),
-        (switches.as_path(), (254, 28)),
+        (switches.as_path(), (257, 29)),
         (written.path(), (402, 401)),
     ] {
         let files = php_files(root, root);

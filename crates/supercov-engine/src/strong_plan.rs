@@ -2392,6 +2392,7 @@ mod tests {
                 skipped("u", "unittest"),
                 skipped("h", "phpunit"),
                 skipped("g", "go-test"),
+                skipped("r", "rspec"),
                 skipped("v", "vitest"),
                 failed,
                 flaky,
@@ -2410,6 +2411,7 @@ mod tests {
                 ("u", true),
                 ("h", true),
                 ("g", true),
+                ("r", true),
                 ("v", false),
                 ("f", false),
                 ("k", false)

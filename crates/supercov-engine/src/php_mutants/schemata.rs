@@ -576,7 +576,7 @@ fn kept<'f>(fixed: &'f [Fixed], within: (usize, usize), edit: &Edit) -> Vec<Piec
 }
 
 /// Code written on one line, if it can be.
-fn on_one_line(code: &[u8]) -> Option<Text> {
+pub(super) fn on_one_line(code: &[u8]) -> Option<Text> {
     let settings = LexerSettings {
         enable_short_tags: false,
     };

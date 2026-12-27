@@ -88,6 +88,7 @@ function late()
         yield 1;
     }
     send(yield 1);
+    $given = (yield) . 'a';
     throw new \Exception('a' . 'b');
 }
 

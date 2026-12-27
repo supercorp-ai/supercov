@@ -97,9 +97,9 @@ impl Stage {
         process: impl Fn(usize, Process) + Sync,
     ) -> (String, Vec<Value>) {
         let (ran, said) = std::thread::scope(|scope| {
-            for number in 0..workers {
-                let process = &process;
-                scope.spawn(move || {
+            let process = &process;
+            let stand_in = |number: usize| {
+                crate::threads::spawn_scoped(scope, move || {
                     let copy = self.work.join(format!("copy-{number}/project"));
                     let driver = wait_for(&copy.join("driver"));
                     process(
@@ -110,8 +110,10 @@ impl Stage {
                         },
                     );
                     std::fs::write(copy.join("ended"), "").unwrap();
-                });
-            }
+                })
+            };
+            // Each is joined when it is dropped, so all are kept until the end.
+            let _running = (0..workers).map(stand_in).collect::<Vec<_>>();
             self.run(workers)
         });
         assert_eq!(ran, Ok(0));
@@ -453,6 +455,35 @@ fn what_a_pass_does_not_know_it_does_not_say() {
         });
         assert_eq!(verdicts(&stopped, &results), [""; 0]);
     }
+}
+
+/// A mutant whose place has other code by now is not tested as another.
+#[test]
+fn a_file_that_changed_since_the_run_has_no_verdicts() {
+    let stage = stage(&["one"], &[&[0]]);
+    std::fs::write(
+        stage.pass.root.join("src/a.php"),
+        format!("{SOURCE}\n// b\n"),
+    )
+    .unwrap();
+    let (_, results) = stage.with(1, |_, process| process.has(&["one"]).does_the_rest(None));
+    assert_eq!(
+        verdicts(&stage, &results),
+        ["survived"],
+        "it is where it was"
+    );
+    let stage = self::stage(&["one"], &[&[0]]);
+    std::fs::write(
+        stage.pass.root.join("src/a.php"),
+        format!("<?php\n\n{SOURCE}"),
+    )
+    .unwrap();
+    assert_eq!(stage.run(1).0, Ok(0));
+    let results = std::fs::read_to_string(stage.work.join("results.jsonl")).unwrap();
+    assert!(
+        results.contains("the file changed since the run"),
+        "{results}"
+    );
 }
 
 /// What a plan needs before any test runs.

@@ -381,9 +381,7 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
     /// A public method made protected, or a protected one private, where PHP
     /// takes that: not if a class or an interface above says more.
     pub(super) fn method(&mut self, method: &'ast Method<'arena>) {
-        let Some(class) = self.classes.last() else {
-            return;
-        };
+        let class = self.classes.last().expect("a method is in its class");
         let written = |wanted: fn(&Modifier) -> bool| {
             method.modifiers.iter().find(|modifier| wanted(modifier))
         };
