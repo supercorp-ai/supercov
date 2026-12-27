@@ -1,0 +1,1 @@
+- Supercov's own time in a run is shorter: git is asked while the project is prepared rather than waited for, what each test reached is written in one pass, and Python's records are read on every core. Jinja's time after its tests falls by a quarter.
