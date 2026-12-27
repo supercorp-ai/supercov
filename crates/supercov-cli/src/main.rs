@@ -895,31 +895,12 @@ fn published(run_directory: &Path) {
 /// without the likely cause, and said to be.
 fn explain_failed_command(
     root: &Path,
-    run_id: &str,
-    exit_code: i32,
-    unrun_build: &[String],
+    result: &supercov_engine::javascript_run::DirectJavascriptRunResult,
     command: &[String],
 ) {
-    let tests = discover_runs(root)
-        .ok()
-        .and_then(|inventory| {
-            let run = select_run(&inventory, Some(run_id)).ok()?;
-            let container = open_or_rebuild_query_index(run).ok()?;
-            let index = CoverageIndex::new(&container).ok()?;
-            index
-                .test_summaries(supercov_engine::coverage_index::CoverageViewId::All)
-                .ok()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|test| test.role == "test")
-        .collect::<Vec<_>>();
-    let recorded = !tests.is_empty();
-    let failed = tests
-        .into_iter()
-        .filter(|test| matches!(test.outcome.as_str(), "failed" | "timedOut"))
-        .map(|test| test.name)
-        .collect::<Vec<_>>();
+    let (exit_code, unrun_build) = (result.exit_code, &result.unrun_build);
+    let recorded = result.failed_tests.is_some();
+    let failed = result.failed_tests.as_deref().unwrap_or_default();
     if !failed.is_empty() {
         let shown = failed
             .iter()
@@ -2957,13 +2938,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
         Ok(result) => {
             published(&result.run_directory);
             if result.exit_code != 0 {
-                explain_failed_command(
-                    &root,
-                    &result.run_id,
-                    result.exit_code,
-                    &result.unrun_build,
-                    &command_words,
-                );
+                explain_failed_command(&root, &result, &command_words);
             }
             // A server's run directory is named by its run id.
             for (language, server) in &result.server_runs {
