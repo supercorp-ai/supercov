@@ -122,6 +122,15 @@ impl<'s> Natives<'s> {
         natives
     }
 
+    /// Takes every name in a node for one of something else.
+    fn hide(&mut self, node: Node, source: &'s [u8]) {
+        if node.kind() == "identifier" {
+            self.0.insert(source_of(node, source), None);
+        }
+        let inner = children(node).into_iter();
+        inner.for_each(|inner| self.hide(inner, source));
+    }
+
     fn declare(&mut self, declarator: Node, number: bool, source: &'s [u8]) {
         let parts = parts_of(declarator);
         // Functions, and what a structure is taken apart into.
@@ -129,14 +138,7 @@ impl<'s> Natives<'s> {
             .iter()
             .find(|part| !DECLARATORS.contains(&part.kind()))
         {
-            let mut left = vec![*other];
-            while let Some(node) = left.pop() {
-                if node.kind() == "identifier" {
-                    self.0.insert(source_of(node, source), None);
-                }
-                left.extend(children(node));
-            }
-            return;
+            return self.hide(*other, source);
         }
         let deeper =
             |part: &&Node| matches!(part.kind(), "pointer_declarator" | "array_declarator");

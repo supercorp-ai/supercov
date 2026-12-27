@@ -579,7 +579,7 @@ int denied(int total)
 
 int all(int second)
 {
-    int total = single(second) + short_name::inner(second) + always(2) + chosen() + both_kept(second);
+    int total = single(second) + short_name::inner(second) + always(2) + always(0) + chosen() + both_kept(second);
     total += named(second) + bare(second) + braced(second).first + falls(second) + falls(2 * second);
     total += loops(second) + tries(second) + Holder(0) + peek(Holder(0)) + (int)Holder(0).as<long>();
     try { Holder made(second); total += made; } catch (int) { total += 100; } // second

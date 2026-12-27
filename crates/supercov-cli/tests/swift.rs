@@ -165,7 +165,8 @@ fn a_swift_program_that_fails_proves_nothing() {
     }
     let project = project("swift-fails", &[]);
     project.edit("Sources/checks/main.swift", "== 4", "== 5");
-    project.supercov(&CHECKS).exits(1);
+    let said = project.supercov(&CHECKS).exits(1);
+    assert!(!said.contains("no run was published"), "{said}");
     contains_all(
         &summary(&project),
         &["status: wrapped command exited 1 — coverage below is diagnostic and cannot gate"],

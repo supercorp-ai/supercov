@@ -11,7 +11,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    integrity::{ExplicitIntegrityInputs, FrontendIntegrityInputs, create_explicit_run_integrity},
+    integrity::{
+        ExplicitIntegrityInputs, FrontendIntegrityInputs, GitBeside, create_explicit_run_integrity,
+        explicit_run_integrity,
+    },
     lifecycle::{
         ProjectLock, finalize_published_run, recover_abandoned_runs, remove_stored_tree_deferred,
     },
@@ -349,6 +352,7 @@ fn run_direct_rust_timed(
         ..request.clone()
     };
     let initialization_ms = elapsed_ms(initialization_started);
+    let git = GitBeside::of(&root);
     let result = (|| {
         let recovered_runs = recover_abandoned_runs(&root, &request.started_at)
             .map_err(|error| error.to_string())?;
@@ -389,7 +393,7 @@ fn run_direct_rust_timed(
         );
         let source_inputs =
             crate::source_capture::capture(&root, "rust", integrity_inputs.assertion_paths())?;
-        let integrity = create_explicit_run_integrity(
+        let mut integrity = explicit_run_integrity(
             &root,
             &integrity_inputs,
             &FrontendIntegrityInputs::embedded_rust(),
@@ -603,6 +607,7 @@ fn run_direct_rust_timed(
                 .join(&request.run_id)
                 .join("wrangler"),
         )?;
+        integrity.git = git.said();
         let before = crate::workspace::workspace_output_baseline(&workspace)
             .map_err(|error| error.to_string())?;
         let mut events = crate::coverage_report::AttemptEvents::default();
