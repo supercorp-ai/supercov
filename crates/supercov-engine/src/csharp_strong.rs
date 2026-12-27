@@ -1056,6 +1056,10 @@ impl Queue {
         // Neighbours are not tried at once: what finds the one is tried
         // first for the other.
         numbers.sort_by_key(|number| (*number as u32).wrapping_mul(2_654_435_761));
+        let is_reached = |number: &usize| projects.iter().any(|it| !it.choices[*number].is_none());
+        let evaluated = numbers.iter().copied().filter(is_reached);
+        let evaluated = evaluated.map(|number| &*pass.plan.mutants[number - 1].file);
+        let evaluated = evaluated.collect::<HashSet<_>>();
         for number in numbers {
             let mutant = &pass.plan.mutants[number - 1];
             let of = projects.iter().enumerate();
@@ -1070,7 +1074,7 @@ impl Queue {
                 });
                 continue;
             }
-            let judged = unreached(pass, number, switched, projects, lost);
+            let judged = unreached(pass, number, switched, projects, lost, &evaluated);
             pass.record(mutant, &judged);
         }
         queue
@@ -1199,6 +1203,7 @@ fn unreached(
     switched: &Switched,
     projects: &[Project],
     lost: &[(String, String)],
+    evaluated: &HashSet<&str>,
 ) -> Verdict {
     if !switched.placed.contains(&number) {
         if let Some(why) = switched.refused.get(&number) {
@@ -1220,6 +1225,12 @@ fn unreached(
     let of = |package: &str| projects.iter().find(|it| it.tests.assembly == package);
     let proves = |(package, name): &(&str, &str)| of(package).is_some_and(|it| it.proves(name));
     if tests.is_empty() || tests.iter().any(proves) {
+        // The run saw all of a file run and this pass none of it: it ran in
+        // a program of its own.
+        if !evaluated.contains(&*mutant.file) {
+            let why = "no test evaluates anything in its file here: mutants are not tried in a program that tests start";
+            return verdict("error", why.to_owned());
+        }
         // Its code is in a line that they run, and is not evaluated there.
         return verdict("survived", "no test evaluates it".to_owned());
     }

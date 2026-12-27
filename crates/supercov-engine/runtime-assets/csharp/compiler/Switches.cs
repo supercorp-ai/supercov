@@ -166,6 +166,7 @@ sealed class Switches : Renderer
             case VariableDeclaratorSyntax { Initializer: null, Parent.Parent: LocalDeclarationStatementSyntax l } v when !l.UsingKeyword.IsKind(SyntaxKind.UsingKeyword):
                 return Model.GetDeclaredSymbol(v) is ILocalSymbol { Type.IsRefLikeType: false, IsRef: false } ? Lead(v) + Strip(v, Plain(v)) + " = default" + Trail(v) : null;
             case EqualsValueClauseSyntax e: return StaticValue(e);
+            case InvocationExpressionSyntax i: return Captured(i);
         }
         return null;
     }
