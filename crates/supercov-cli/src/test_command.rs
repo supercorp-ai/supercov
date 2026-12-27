@@ -34,6 +34,7 @@ Measures the project's test command, read from the files in this directory:
                                vendor/bin/pest, phpunit, simple-phpunit,
                                behat, codecept run, kahlan or phpspec run
   phpunit.xml without one      phpunit
+  a .NET solution or project   dotnet test
   pubspec.yaml with test/      flutter test, or dart test for a package that
                                does not depend on flutter (fvm flutter test
                                with .fvmrc)
@@ -114,7 +115,7 @@ pub(crate) fn test_command(arguments: Vec<String>, options: RunOptions) -> ExitC
 pub(crate) fn not_chosen(not_found: &NotFound, instead: &str) -> String {
     if not_found.commands.is_empty() && not_found.doubts.is_empty() {
         return format!(
-            "[supercov] No test command found here: no package.json test script, Cargo.toml, go.mod, pom.xml, Gradle build, pytest settings, Python test files, Ruby spec/ or test/, PHP test script or runner, or pubspec.yaml with test/.\nGive it: {instead}\n"
+            "[supercov] No test command found here: no package.json test script, Cargo.toml, go.mod, pom.xml, Gradle build, pytest settings, Python test files, Ruby spec/ or test/, PHP test script or runner, .NET solution or project, or pubspec.yaml with test/.\nGive it: {instead}\n"
         );
     }
     let commands = not_found

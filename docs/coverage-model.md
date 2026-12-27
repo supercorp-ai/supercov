@@ -65,7 +65,7 @@ other language Supercov measures.
 A decision is not only the condition of an `if` or a loop. `&&` and `||` used
 as a value are decisions too:
 
-- In Java, Kotlin, Dart, Go and Rust every operand is a boolean, so `ok = a && b`
+- In Java, Kotlin, C#, Dart, Go and Rust every operand is a boolean, so `ok = a && b`
   is a decision over `a` and `b`. In PHP the two give a boolean whatever their
   operands are, so it is one there too.
 - In JavaScript, TypeScript, Python and Ruby, `&&` and `||` (`and`/`or`)
@@ -230,7 +230,9 @@ what the build compiled, so a bench or an example `cargo test` does not build
 is listed as not compiled. A Maven or Gradle project is measured by its source
 sets: `src/main` is source, `src/test` is tests. In a PHP project the source
 is what `phpunit.xml` includes as source, or else what `composer.json`
-autoloads. In a Dart or Flutter project
+autoloads. In a C# project it is what the test command's build compiles, in
+every project that has no tests of its own; samples, benchmarks and code a tool
+wrote are left out. In a Dart or Flutter project
 it is the `lib`, `bin` and `web` of each package, generated files left out.
 
 Inside the roots, tests, fixtures, tool scripts and configuration files are

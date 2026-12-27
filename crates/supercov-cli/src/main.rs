@@ -300,6 +300,11 @@ fn main() -> ExitCode {
     // The CLI's own fault sites, named before any fault is read.
     supercov_engine::fault::name_sites(include!(concat!(env!("OUT_DIR"), "/fault_sites.rs")));
     let os_arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    // The C# compiler as a measured build starts it: a project's own
+    // arguments are the compiler's, and say nothing to Supercov.
+    if std::env::var_os(supercov_engine::csharp_tools::PROJECT_VARIABLE).is_some() {
+        return process_exit_code(supercov_engine::csharp_tools::compile(&os_arguments));
+    }
     // nextest's target runner for the owned frontend: test arguments pass
     // through untouched, so dispatch before anything reads them as UTF-8.
     if os_arguments.first().is_some_and(|argument| {
@@ -316,6 +321,11 @@ fn main() -> ExitCode {
     // the test's arguments pass through untouched.
     if let Some(command) = os_arguments.first().and_then(|argument| argument.to_str()) {
         let rest = || os_arguments.iter().skip(1).cloned().collect::<Vec<_>>();
+        // What a measured .NET build waits for before it needs Supercov's
+        // library.
+        if command == supercov_engine::csharp_tools::LIBRARY_COMMAND {
+            return process_exit_code(supercov_engine::csharp_tools::library());
+        }
         // Go's linker and vet, as `go test` starts them under a measured run.
         if command == supercov_engine::go_tools::TOOL_COMMAND {
             return ExitCode::from(supercov_engine::go_tools::run_tool(&rest()).clamp(0, 255) as u8);
@@ -2594,7 +2604,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
             ecosystem.language, ecosystem.evidence, ecosystem.language
         );
         eprintln!(
-            "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, and Dart test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
+            "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, and Dart test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
             ecosystem.language
         );
         return ExitCode::from(2);
@@ -2607,7 +2617,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                     ecosystem.language, ecosystem.evidence, ecosystem.language
                 );
                 eprintln!(
-                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, and Dart test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
+                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, and Dart test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
                     ecosystem.language
                 );
             }
@@ -2616,7 +2626,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                     "[supercov] Supercov could not recognize this project's language or test framework: no supported test files or manifests were found, and the command does not launch a runner Supercov knows."
                 );
                 eprintln!(
-                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, and Dart test runs. Alternatively, Supercov may simply not support your test suite yet — if so, please open an issue or PR: https://github.com/supercorp-ai/supercov"
+                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, and Dart test runs. Alternatively, Supercov may simply not support your test suite yet — if so, please open an issue or PR: https://github.com/supercorp-ai/supercov"
                 );
             }
         }
@@ -2760,6 +2770,46 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                     "[supercov] JVM coverage: {} test(s) across {} source file(s) in {} module(s)",
                     result.tests, result.source_files, result.modules
                 );
+                print_run_timings(&result.metadata, command_ms());
+                process_exit_code(result.exit_code)
+            }
+            Err(error) => {
+                eprintln!("[supercov] {error}");
+                could_not_measure(&error)
+            }
+        };
+    }
+    if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::CSharp] {
+        let program = match std::env::current_exe() {
+            Ok(program) => program,
+            Err(error) => {
+                let error = format!("could not find Supercov's own program: {error}");
+                eprintln!("[supercov] {error}");
+                return could_not_measure(&error);
+            }
+        };
+        let request = supercov_engine::csharp_run::DirectCSharpRunRequest {
+            root: root.clone(),
+            command,
+            run_id,
+            started_at,
+            program,
+        };
+        let mut diagnostics = supercov_engine::fault::diagnostics();
+        let result = supercov_engine::csharp_run::run_direct_csharp(&request, &mut diagnostics);
+        finish_trash_sweep(&root);
+        return match result {
+            Ok(result) => {
+                published(&result.run_directory);
+                eprintln!(
+                    "[supercov] C# coverage: {} test(s) across {} source file(s)",
+                    result.tests, result.source_files
+                );
+                if result.tests == 0 {
+                    eprintln!(
+                        "[supercov] no test could be told apart, so what the command reached counts for the run as a whole; Supercov is told of each test by xUnit, NUnit and MSTest"
+                    );
+                }
                 print_run_timings(&result.metadata, command_ms());
                 process_exit_code(result.exit_code)
             }
@@ -3091,6 +3141,7 @@ enum Frontend {
     Python,
     Go,
     Jvm,
+    CSharp,
     Php,
     Dart,
     JavaScript,
@@ -3113,6 +3164,7 @@ fn frontend_of(instrumenter_version: &str) -> Frontend {
         ("supercov-go-", Frontend::Go),
         ("supercov-jvm-", Frontend::Jvm),
         ("supercov-php-", Frontend::Php),
+        ("supercov-csharp-", Frontend::CSharp),
         ("supercov-dart-", Frontend::Dart),
     ] {
         if instrumenter_version.starts_with(prefix) {
@@ -3184,6 +3236,9 @@ fn current_integrity_for_run(
         Frontend::Go => supercov_engine::go_run::current_go_integrity(root, command, roots).ok(),
         Frontend::Jvm => supercov_engine::jvm_run::current_jvm_integrity(root, command, roots).ok(),
         Frontend::Php => supercov_engine::php_run::current_php_integrity(root, command, roots).ok(),
+        Frontend::CSharp => {
+            supercov_engine::csharp_run::current_csharp_integrity(root, command, roots).ok()
+        }
         Frontend::Dart => {
             supercov_engine::dart_run::current_dart_integrity(root, command, roots).ok()
         }
@@ -4087,7 +4142,7 @@ fn has_mutants(output: &PublicQueryOutput) -> bool {
         return false;
     };
     let scope = summary.source_scope.as_ref();
-    scope.is_none_or(|scope| scope.language != "php")
+    scope.is_none_or(|scope| !matches!(scope.language.as_str(), "csharp" | "php"))
 }
 
 /// Whether `mutants --stryker` found a mutant this run says no test infects
@@ -4681,6 +4736,7 @@ mod tests {
             ("supercov-go-go-owned-v1", Frontend::Go),
             ("supercov-jvm-jvm-owned-v1", Frontend::Jvm),
             ("supercov-php-php-owned-v1", Frontend::Php),
+            ("supercov-csharp-csharp-owned-v1", Frontend::CSharp),
             ("supercov-dart-dart-owned-v1", Frontend::Dart),
             ("javascript-v1", Frontend::JavaScript),
         ] {

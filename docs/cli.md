@@ -164,7 +164,7 @@ suite and any build it runs do less work. The probes that stay record exactly
 as in a run of every kind: each test reaches the same lines, statements and
 functions.
 
-Python, Ruby, Go, Java, Kotlin, PHP, Dart and Rust do the same: a run that leaves branches
+Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart and Rust do the same: a run that leaves branches
 out probes no decision, condition, short-circuit, loop, `try`, `match`, `case`,
 `switch` or `?` outcome, and records only statements and functions. Ruby keeps
 the probe of a decision or loop whose outcome is what proves a modifier
@@ -201,6 +201,7 @@ directory and says which it chose and why:
 | ... with `test/` | `bin/rails test`, or `bundle exec rake test` |
 | A `test` script in `composer.json` | `composer test` |
 | ... without one | `php artisan test` in a Laravel application, else the PHPUnit, Pest or other runner `composer.json` requires, from `vendor/bin` |
+| A `.sln`, `.slnx` or project of .NET's | `dotnet test`, with the solution's name where projects lie beside it |
 | A `test` script of Melos's, in `melos.yaml` or `pubspec.yaml` | `melos run test` |
 | `pubspec.yaml` with `test/` | `flutter test` for a package that depends on Flutter, `dart test` for any other; through `fvm` where the project names its Flutter with FVM |
 

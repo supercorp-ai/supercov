@@ -1,0 +1,55 @@
+<Project>
+  <!--
+    Every project of a build imports this file after Microsoft's own targets, as Supercov names it in the environment
+    (CustomAfterMicrosoftCommonTargets). Supercov then compiles the C# projects of its copy in the compiler's place. Any other
+    project is left as it is, and so are the projects' own files.
+  -->
+  <Import Project="$(SUPERCOV_CSHARP_AFTER)" Condition="'$(SUPERCOV_CSHARP_AFTER)' != ''" />
+
+  <PropertyGroup Condition="'$(MSBuildProjectExtension)' == '.csproj' and $(MSBuildProjectFullPath.StartsWith($(SUPERCOV_CSHARP_COPY), StringComparison.OrdinalIgnoreCase))">
+    <!-- WPF compiles a project a first time under another name, only to read types from it. -->
+    <_Supercov Condition="!$(MSBuildProjectName.EndsWith('_wpftmp'))">true</_Supercov>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(_Supercov)' == 'true'">
+    <Reference Include="Supercov.Runtime" HintPath="$(MSBuildThisFileDirectory)Supercov.Runtime.dll" Private="true" />
+  </ItemGroup>
+
+  <!-- On a project's first run the library is still being built as the project's own build starts. -->
+  <Target Name="_SupercovLibrary" BeforeTargets="ResolveAssemblyReferences" Condition="'$(_Supercov)' == 'true' and !Exists('$(MSBuildThisFileDirectory)Supercov.Runtime.dll')">
+    <Exec Command="&quot;$(SUPERCOV_CSHARP_CLIENT)&quot; __csharp-library" EnvironmentVariables="SUPERCOV_CSHARP_ROSLYN=$([MSBuild]::Escape($(RoslynTargetsPath)))" />
+  </Target>
+
+  <Target Name="_SupercovBeforeCompile" BeforeTargets="CoreCompile" Condition="'$(_Supercov)' == 'true'">
+    <PropertyGroup>
+      <_SupercovMap>$([MSBuild]::NormalizePath($(MSBuildProjectDirectory), $(IntermediateOutputPath), 'supercov.json'))</_SupercovMap>
+      <_SupercovTests>false</_SupercovTests>
+      <_SupercovTests Condition="'$(IsTestProject)' == 'true' or '$(IsTestingPlatformApplication)' == 'true'">true</_SupercovTests>
+      <_SupercovToolPath>$(CscToolPath)</_SupercovToolPath>
+      <_SupercovToolExe>$(CscToolExe)</_SupercovToolExe>
+      <_SupercovEnvironment>$(CscEnvironment)</_SupercovEnvironment>
+      <_SupercovUtf8Output>$(Utf8Output)</_SupercovUtf8Output>
+      <CscToolPath>$([System.IO.Path]::GetDirectoryName($(SUPERCOV_CSHARP_CLIENT)))</CscToolPath>
+      <CscToolExe>$([System.IO.Path]::GetFileName($(SUPERCOV_CSHARP_CLIENT)))</CscToolExe>
+      <Utf8Output>true</Utf8Output>
+      <CscEnvironment>$(CscEnvironment);SUPERCOV_CSHARP_PROJECT=$([MSBuild]::Escape($(MSBuildProjectFullPath)));SUPERCOV_CSHARP_FRAMEWORK=$(TargetFramework);SUPERCOV_CSHARP_TESTS=$(_SupercovTests);SUPERCOV_CSHARP_MAP=$([MSBuild]::Escape($(_SupercovMap)));SUPERCOV_CSHARP_ROSLYN=$([MSBuild]::Escape($(RoslynTargetsPath)))</CscEnvironment>
+    </PropertyGroup>
+    <ItemGroup>
+      <!-- Another version of Supercov compiles everything again. -->
+      <CustomAdditionalCompileInputs Include="$(SUPERCOV_CSHARP_COPY).supercov/csharp/stamp" />
+      <CustomAdditionalCompileOutputs Include="$(_SupercovMap)" />
+      <FileWrites Include="$(_SupercovMap);$(_SupercovMap).numbers" />
+    </ItemGroup>
+  </Target>
+
+  <!-- Also where the project was up to date: its probes are what they were when it was compiled. -->
+  <Target Name="_SupercovAfterCompile" AfterTargets="CoreCompile" Condition="'$(_SupercovMap)' != ''">
+    <PropertyGroup>
+      <CscToolPath>$(_SupercovToolPath)</CscToolPath>
+      <CscToolExe>$(_SupercovToolExe)</CscToolExe>
+      <CscEnvironment>$(_SupercovEnvironment)</CscEnvironment>
+      <Utf8Output>$(_SupercovUtf8Output)</Utf8Output>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(SUPERCOV_CSHARP_RUN)/projects/$(MSBuildProjectName).$([MSBuild]::StableStringHash($(_SupercovMap)))" Lines="$(_SupercovMap)" Overwrite="true" />
+  </Target>
+</Project>
