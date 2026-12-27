@@ -323,6 +323,25 @@ pub(crate) fn field<'t>(node: Node<'t>, name: &str) -> Option<Node<'t>> {
     node.child_by_field_name(name)
 }
 
+/// A part the grammar never leaves out.
+pub(crate) fn part_of<'t>(node: Node<'t>, name: &str) -> Node<'t> {
+    field(node, name).expect("the grammar asks for it")
+}
+
+/// A node and all it is made of, except what `enter` turns down with all that
+/// is in it.
+pub(crate) fn within<'t>(
+    node: Node<'t>,
+    enter: impl Fn(&Node<'t>) -> bool,
+) -> impl Iterator<Item = Node<'t>> {
+    let mut nodes = vec![node];
+    std::iter::from_fn(move || {
+        let node = nodes.pop()?;
+        nodes.extend(children(node).into_iter().filter(&enter));
+        Some(node)
+    })
+}
+
 /// What a class, or anything else with members, is called.
 pub(crate) fn name_of_class(class: Node) -> Option<Node> {
     let name = field(class, "name")?;
@@ -434,14 +453,7 @@ fn is_constant(value: Node) -> bool {
         | "symbol_literal"
         | "const_object_expression" => true,
         "string_literal" => {
-            let mut nodes = vec![value];
-            while let Some(node) = nodes.pop() {
-                if node.kind() == "template_substitution" {
-                    return false;
-                }
-                nodes.extend(children(node));
-            }
-            true
+            !within(value, |_| true).any(|node| node.kind() == "template_substitution")
         }
         "list_literal" | "set_or_map_literal" | "record_literal" | "static_member_shorthand" => {
             child(value, "const").is_some()
@@ -513,7 +525,7 @@ fn evaluated(place: usize, value: bool) -> u64 {
 /// and a true `b`, and its value does not say which.
 fn find_ways(conditions: &mut [Condition]) {
     conditions[0].ways.push(0);
-    for place in 0..conditions.len() {
+    (0..conditions.len()).for_each(|place| {
         for (side, value) in [true, false].into_iter().enumerate() {
             if let Next::Condition(next) = conditions[place].next[side] {
                 let through = conditions[place].ways.iter();
@@ -523,7 +535,7 @@ fn find_ways(conditions: &mut [Condition]) {
                 conditions[next].ways.extend(through);
             }
         }
-    }
+    });
 }
 
 /// Whether the cases of a `switch` can leave some value without one, however
@@ -829,20 +841,20 @@ impl<'s, 't> Collector<'s, 't> {
 
     /// Notes the names of a function's parameters, or a pattern's variables.
     fn declare(&mut self, declaration: Node<'t>) {
-        let mut nodes = vec![declaration];
-        while let Some(node) = nodes.pop() {
-            if matches!(
+        let declared = within(declaration, |_| true).filter(|node| {
+            matches!(
                 node.kind(),
                 "formal_parameter"
                     | "field_formal_parameter"
                     | "super_formal_parameter"
                     | "variable_pattern"
-            ) {
-                let name = field(node, "name").or_else(|| child(node, "identifier"));
-                self.locals.extend(name.map(|name| self.written(name)));
-            }
-            nodes.extend(children(node));
-        }
+            )
+        });
+        let names = declared.filter_map(|node| {
+            let name = field(node, "name").or_else(|| child(node, "identifier"));
+            name.map(|name| &self.source[name.byte_range()])
+        });
+        self.locals.extend(names);
     }
 
     /// Notes the names of the patterns that are a node's own parts, and the
@@ -871,7 +883,7 @@ impl<'s, 't> Collector<'s, 't> {
         let end = unparenthesized(expression);
         let mut at = end;
         while at.kind() == "member_expression" {
-            at = unparenthesized(field(at, "object")?);
+            at = unparenthesized(part_of(at, "object"));
         }
         let name = self.written(field(end, "property").unwrap_or(end));
         let known = match at.kind() {
@@ -902,11 +914,7 @@ impl<'s, 't> Collector<'s, 't> {
         for node in children(root) {
             match node.kind() {
                 "function_declaration" | "getter_declaration" | "setter_declaration" => {
-                    if let (Some(signature), Some(body)) =
-                        (field(node, "signature"), field(node, "body"))
-                    {
-                        self.named_function(signature, body);
-                    }
+                    self.named_function(part_of(node, "signature"), part_of(node, "body"));
                 }
                 "top_level_variable_declaration" => {
                     let constant =
@@ -944,9 +952,7 @@ impl<'s, 't> Collector<'s, 't> {
             });
         let mixin = class.kind() == "class_declaration" && child(class, "mixin").is_some();
         for member in members {
-            if let Some(method) = child(member, "method_declaration") {
-                self.method(method, constant_header);
-            } else if let Some(declaration) = child(member, "declaration") {
+            if let Some(declaration) = child(member, "declaration") {
                 if let Some(signature) = child(declaration, "constant_constructor_signature") {
                     self.constant_constructor(declaration, signature);
                 } else if let Some(signature) = child(declaration, "constructor_signature")
@@ -965,15 +971,15 @@ impl<'s, 't> Collector<'s, 't> {
                         self.variables(declaration);
                     }
                 }
+            } else {
+                let method = child(member, "method_declaration").expect("a member is one of two");
+                self.method(method, constant_header);
             }
         }
     }
 
     fn method(&mut self, method: Node<'t>, constant_header: bool) {
-        let (Some(signature), Some(body)) = (field(method, "signature"), field(method, "body"))
-        else {
-            return;
-        };
+        let (signature, body) = (part_of(method, "signature"), part_of(method, "body"));
         let inner = child(signature, "primary_constructor_body_signature");
         if inner.is_some() && constant_header {
             return;
@@ -990,24 +996,24 @@ impl<'s, 't> Collector<'s, 't> {
     /// A constructor that can make an object before the program runs holds no
     /// call. Most hold nothing to observe either.
     fn constant_constructor(&mut self, declaration: Node<'t>, signature: Node<'t>) {
-        let mut nodes = children(declaration);
-        while let Some(node) = nodes.pop() {
-            match node.kind() {
+        let mut parts = within(declaration, |node| {
+            !matches!(node.kind(), "assertion" | "constant_constructor_signature")
+        });
+        let branches = parts.any(|node| {
+            matches!(
+                node.kind(),
                 "conditional_expression"
-                | "logical_and_expression"
-                | "logical_or_expression"
-                | "if_null_expression"
-                    if self.branches_measured =>
-                {
-                    return self.limitation(
-                        (signature.start_byte(), declaration.end_byte()),
-                        "const-constructor",
-                        "a const constructor can hold no call, so which way its conditions went is not observed",
-                    );
-                }
-                "assertion" | "constant_constructor_signature" => {}
-                _ => nodes.extend(children(node)),
-            }
+                    | "logical_and_expression"
+                    | "logical_or_expression"
+                    | "if_null_expression"
+            )
+        });
+        if branches && self.branches_measured {
+            self.limitation(
+                (signature.start_byte(), declaration.end_byte()),
+                "const-constructor",
+                "a const constructor can hold no call, so which way its conditions went is not observed",
+            );
         }
     }
 
@@ -1057,29 +1063,28 @@ impl<'s, 't> Collector<'s, 't> {
     }
 
     fn initializers(&mut self, initializers: Node<'t>) {
-        for entry in children(initializers) {
-            for part in children(entry) {
-                match part.kind() {
-                    "field_initializer" => {
-                        let Some(value) = field(part, "value") else {
-                            continue;
-                        };
-                        if !is_constant(value) {
-                            let number = self.number();
-                            self.point(range(entry), PointKind::Statement, None, number);
-                            self.value_alone(value, Some(number));
-                        }
-                    }
-                    "assertion" => self.assertion(part),
-                    "arguments" => {
-                        for argument in children(part) {
-                            self.value_alone(argument_value(argument), None);
-                        }
-                    }
-                    _ => {}
+        let entries = children(initializers).into_iter();
+        let parts = entries.flat_map(|entry| {
+            let parts = children(entry).into_iter();
+            parts.map(move |part| (entry, part))
+        });
+        parts.for_each(|(entry, part)| match part.kind() {
+            "field_initializer" => {
+                let value = part_of(part, "value");
+                if !is_constant(value) {
+                    let number = self.number();
+                    self.point(range(entry), PointKind::Statement, None, number);
+                    self.value_alone(value, Some(number));
                 }
             }
-        }
+            "assertion" => self.assertion(part),
+            "arguments" => {
+                for argument in children(part) {
+                    self.value_alone(argument_value(argument), None);
+                }
+            }
+            _ => {}
+        });
     }
 
     /// The variables of a library or a class. What each starts with is worked
@@ -1122,20 +1127,20 @@ impl<'s, 't> Collector<'s, 't> {
     /// What a function is called where it is declared.
     fn name_of(&self, signature: Node<'t>) -> Option<String> {
         let signature = match signature.kind() {
-            "method_signature" => *children(signature).first()?,
+            "method_signature" => children(signature)[0],
             _ => signature,
         };
         if signature.kind() == "operator_signature" {
-            let operator = child(signature, "operator")?;
-            let end = field(signature, "parameters")?.start_byte();
+            let operator = child(signature, "operator").expect("an operator says so");
+            let end = part_of(signature, "parameters").start_byte();
             return Some(self.source[operator.start_byte()..end].trim().to_owned());
         }
         let mut cursor = signature.walk();
         let names = signature
             .children_by_field_name("name", &mut cursor)
             .collect::<Vec<_>>();
-        let (first, last) = (names.first()?, names.last()?);
-        Some(self.source[first.start_byte()..last.end_byte()].to_owned())
+        let start = names.first()?.start_byte();
+        Some(self.source[start..names[names.len() - 1].end_byte()].to_owned())
     }
 
     fn function(
@@ -1249,18 +1254,12 @@ impl<'s, 't> Collector<'s, 't> {
             }
             "labeled_statement" => {
                 // A `break` to the label leads past it too.
-                if let Some(inner) = children(statement).last() {
-                    self.statement(*inner, around, None);
-                }
+                let parts = children(statement);
+                self.statement(parts[parts.len() - 1], around, None);
             }
             "local_function_declaration" => {
-                let parts = children(statement);
-                let part = |kind| parts.iter().find(|part| part.kind() == kind).copied();
-                if let (Some(signature), Some(body)) =
-                    (part("function_signature"), part("function_body"))
-                {
-                    self.named_function(signature, body);
-                }
+                let part = |kind| child(statement, kind).expect("a function has both");
+                self.named_function(part("function_signature"), part("function_body"));
             }
             "local_variable_declaration" => {
                 let constant = children(statement)
@@ -1287,9 +1286,7 @@ impl<'s, 't> Collector<'s, 't> {
             "switch_statement" => self.switch(statement),
             "try_statement" => self.attempt(statement),
             "assert_statement" => {
-                for assertion in children(statement) {
-                    self.assertion(assertion);
-                }
+                self.assertion(children(statement)[0]);
             }
             _ => self.values(children(statement)),
         }
@@ -1541,23 +1538,21 @@ impl<'s, 't> Collector<'s, 't> {
             .children(&mut cursor)
             .skip_while(|part| part.kind() != "block")
             .skip(1);
-        for part in after_body {
-            match part.kind() {
-                "finally_clause" => finally = child(part, "block"),
-                "block" => clauses.push(Clause {
-                    head: head.take().expect("a clause begins before its block"),
-                    block: part,
-                    names: names.take(),
-                }),
-                kind => {
-                    if kind == "catch_clause" {
-                        names = Some(part);
-                        catches_all |= head.is_none();
-                    }
-                    head.get_or_insert(part.start_byte());
+        after_body.for_each(|part| match part.kind() {
+            "finally_clause" => finally = child(part, "block"),
+            "block" => clauses.push(Clause {
+                head: head.take().expect("a clause begins before its block"),
+                block: part,
+                names: names.take(),
+            }),
+            kind => {
+                if kind == "catch_clause" {
+                    names = Some(part);
+                    catches_all |= head.is_none();
                 }
+                head.get_or_insert(part.start_byte());
             }
-        }
+        });
         let measured = self.measures() && !clauses.is_empty();
         let caught = measured.then(|| self.hold());
         let body = field(node, "body").expect("a `try` has a body");
@@ -1697,53 +1692,58 @@ impl<'s, 't> Collector<'s, 't> {
         let conditions = &shape.conditions;
         let several = conditions.iter().any(Condition::has_several_ways);
         let held = several.then(|| self.hold());
-        for (place, condition) in conditions.iter().enumerate() {
-            let at = range(condition.node);
-            let checks = [true, false].map(|value| {
-                let side = usize::from(!value);
-                let outcome = match condition.next[side] {
-                    Next::Outcome(outcome) => outcome,
-                    Next::Condition(next) => {
-                        return condition.leads_to(&conditions[next], side, held?);
-                    }
-                };
-                let arm = usize::from(!outcome);
-                let known = known[arm].filter(|_| told[arm]);
-                let first = known.unwrap_or(self.taken + 1);
-                for (number, way) in (first..).zip(&condition.ways) {
-                    if known.is_none() {
-                        self.number();
-                    }
-                    let target = GoProbeTarget::End {
-                        decision,
-                        vector: way | evaluated(place, value) | u64::from(outcome) << OUTCOME_SHIFT,
-                        alternative: arms[arm] as u32,
+        conditions
+            .iter()
+            .enumerate()
+            .for_each(|(place, condition)| {
+                let at = range(condition.node);
+                let checks = [true, false].map(|value| {
+                    let side = usize::from(!value);
+                    let outcome = match condition.next[side] {
+                        Next::Outcome(outcome) => outcome,
+                        Next::Condition(next) => {
+                            return condition.leads_to(&conditions[next], side, held?);
+                        }
                     };
-                    self.proves(number, target, at.0);
-                }
-                if known.is_some() {
-                    return None;
-                }
-                let Some(held) = held.filter(|_| condition.has_several_ways()) else {
-                    return Some(vec![Piece::Check(first)]);
-                };
-                let mut pieces = vec![
-                    text("_$s.w("),
-                    Piece::Number(first),
-                    text("+"),
-                    Piece::Held(held),
-                ];
-                if matches!(self.slot, Slot::Library) {
-                    // An expression that evaluates itself shares it, and is to
-                    // leave a number of this end's.
-                    let ways = condition.ways.len();
-                    pieces.push(Piece::Text(format!("%{ways}").into()));
-                }
-                pieces.push(text(")"));
-                Some(pieces)
+                    let arm = usize::from(!outcome);
+                    let known = known[arm].filter(|_| told[arm]);
+                    let first = known.unwrap_or(self.taken + 1);
+                    (first..).zip(&condition.ways).for_each(|(number, way)| {
+                        if known.is_none() {
+                            self.number();
+                        }
+                        let target = GoProbeTarget::End {
+                            decision,
+                            vector: way
+                                | evaluated(place, value)
+                                | u64::from(outcome) << OUTCOME_SHIFT,
+                            alternative: arms[arm] as u32,
+                        };
+                        self.proves(number, target, at.0);
+                    });
+                    if known.is_some() {
+                        return None;
+                    }
+                    let Some(held) = held.filter(|_| condition.has_several_ways()) else {
+                        return Some(vec![Piece::Check(first)]);
+                    };
+                    let mut pieces = vec![
+                        text("_$s.w("),
+                        Piece::Number(first),
+                        text("+"),
+                        Piece::Held(held),
+                    ];
+                    if matches!(self.slot, Slot::Library) {
+                        // An expression that evaluates itself shares it, and is to
+                        // leave a number of this end's.
+                        let ways = condition.ways.len();
+                        pieces.push(Piece::Text(format!("%{ways}").into()));
+                    }
+                    pieces.push(text(")"));
+                    Some(pieces)
+                });
+                self.observe(at, checks);
             });
-            self.observe(at, checks);
-        }
         nodes
     }
 
@@ -1842,10 +1842,8 @@ impl<'s, 't> Collector<'s, 't> {
                 if child(node, "const").is_some() => {}
             "static_member_shorthand" if child(node, "const").is_some() => {}
             "function_expression" => {
-                if let Some(body) = field(node, "body") {
-                    let parameters = field(node, "parameters");
-                    self.function(range(node), None, parameters, body);
-                }
+                let parameters = field(node, "parameters");
+                self.function(range(node), None, parameters, part_of(node, "body"));
             }
             "pattern_assignment" | "pattern_variable_declaration" => {
                 tasks.extend(children(node).last());
@@ -1991,7 +1989,8 @@ impl<'s, 't> Collector<'s, 't> {
     /// And what is left of `??` asks for a type of what is right of it.
     fn keeps_type(&self, expression: Node) -> bool {
         let mut at = expression;
-        while let Some(outer) = at.parent() {
+        loop {
+            let outer = at.parent().expect("a value is part of something");
             match outer.kind() {
                 "if_null_expression" if children(outer)[0] != at => return true,
                 "await_expression"
@@ -2031,7 +2030,6 @@ impl<'s, 't> Collector<'s, 't> {
             }
             at = outer;
         }
-        false
     }
 
     /// Whether an expression is a variable or a parameter of a function, which
@@ -2270,7 +2268,7 @@ impl<'s, 't> Collector<'s, 't> {
             looks = Some(name.to_owned());
         }
         let several = (questions.len() > 1).then(|| self.holder());
-        for (place, question) in questions.iter().enumerate() {
+        questions.iter().enumerate().for_each(|(place, question)| {
             let (null, value) = (self.number(), self.number());
             if let Some(name) = &looks {
                 let before = vec![
@@ -2313,7 +2311,7 @@ impl<'s, 't> Collector<'s, 't> {
                     outcome("value", "not null", value),
                 ],
             );
-        }
+        });
     }
 }
 
@@ -2735,6 +2733,10 @@ mod tests {
                 "abstract class A { b(); int get c; } abstract interface class D { e() => 1; }",
                 "abstract class A { b(); int get c; } abstract interface class D { e() => (<1?>?(1):S.n); }",
             ),
+            (
+                "extension on A { b(); } f() native 'g'; class C { d() native; }",
+                "extension on A { b(); } f() native 'g'; class C { d() native; }",
+            ),
         ]);
     }
 
@@ -2750,6 +2752,10 @@ mod tests {
             (
                 "class A { A(this.b) { c(); } A.d() : e = 1 { } A.f(g) : h = g ?? 1 { i(); } }",
                 "class A { A(this.b) { <1>c(); } A.d() : e = 1 {<2> } A.f(g) : h = (<3?>?(S.l(g,4) ?? (<5?>?(1):S.n)):S.n) { <6>i(); } }",
+            ),
+            (
+                "class A { A() : super(); } mixin class B { B() : c = 1; }",
+                "class A { A() : super(){<1>} } mixin class B { B() : c = 1{<2>} }",
             ),
             (
                 "class A { A.b() : this(); A.c() : this(1, d: f() ? 1 : 2); A.e() : this.g(h); }",
@@ -3676,6 +3682,8 @@ class A {
   set j(k) { }
   factory A.of() => A(2);
 }
+@a // why
+final l = g();
 ";
         let points = read(source).manifest.points.into_iter().map(|it| {
             let label = it.label.as_deref().unwrap_or("-");
@@ -3701,6 +3709,7 @@ class A {
                 "Function 14:3 j `set j(k) { }`",
                 "Function 15:3 A.of `factory A.of() => A(2);`",
                 "Statement 15:21 - `A(2)`",
+                "Statement 18:1 - `final l = g()`",
             ]
         );
     }
