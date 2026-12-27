@@ -1140,6 +1140,17 @@ pub(crate) fn watched(
     let pipe = std::io::pipe();
     let pipe = pipe.and_then(|(read, write)| write.try_clone().map(|other| (read, write, other)));
     process_group(command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: it only sets a limit of the new process.
+        unsafe {
+            command.pre_exec(|| {
+                crate::child_signal_guard::leave_no_core();
+                Ok(())
+            });
+        }
+    }
     let started = Instant::now();
     let launched = pipe.and_then(|(read, write, other)| {
         command.stdin(Stdio::null()).stdout(write).stderr(other);
@@ -1341,6 +1352,12 @@ mod tests {
         let most = u64::MAX;
         let passed = "echo; echo 'Executed 2 tests, with 0 failures'";
         assert_eq!(sh(passed, 9, most, true), (Ended::Passed, 2));
+        // A crash is over at once, whatever would keep what it leaves.
+        #[cfg(target_os = "linux")]
+        {
+            let limited = "grep -Eq 'core file size +1 +1 ' /proc/self/limits";
+            assert_eq!(sh(limited, 9, most, true).0, Ended::Passed);
+        }
         // What closed its output has not ended.
         let quiet = "exec >&- 2>&-; sleep 0.1";
         assert_eq!(sh(quiet, 9, most, true), (Ended::Passed, 0));
