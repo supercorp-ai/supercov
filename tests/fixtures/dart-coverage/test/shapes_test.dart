@@ -14,7 +14,8 @@ void main() {
   });
 
   test('sizes', () {
-    expect(Shapes.size(0), 'empty');
+    // Half of a character, as a test of text may say when it fails.
+    expect(Shapes.size(0), 'empty', reason: '\ud83d');
     expect(Shapes.size(9), 'large');
   });
 

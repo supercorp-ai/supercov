@@ -34,7 +34,7 @@ npx supercov -- swift test
 | PHP | Available | `npx supercov -- vendor/bin/phpunit` | Infection 0.35.16's mutants |
 | C# | Available | `npx supercov -- dotnet test` | Not yet |
 | Dart and Flutter | Available | `npx supercov -- flutter test` | The mutants of `package:mutant` 0.1.0's rules |
-| C and C++ | Available | `npx supercov -- ctest --test-dir build` | Not yet |
+| C and C++ | Available | `npx supercov -- ctest --test-dir build` | Mull 0.40.0's mutants and more |
 | Swift | Available | `npx supercov -- swift test` | Muter 17's mutants |
 | Zig | Coming soon | — | — |
 
@@ -46,8 +46,9 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
 that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go, Ruby,
+PHP, Dart, C and C++ are fully supported (the strong pass of Python, Ruby, C and
+C++ on Linux and macOS), each validated against its tool on public projects. The
 PHP, Dart and Swift are fully supported (Python's and Ruby's strong pass on Linux and
-macOS), each validated against its tool on public projects. The
 Mutation testing column of
 each runner table below says whether that runner's tests run against mutants.
 A runner without a strong driver still gets the mutants list and the weak
@@ -1209,6 +1210,28 @@ others are named in the run as measurement limits: a `const` constructor that
 branches, and a decision of more than 24 conditions, which keeps its outcome
 and has no MC/DC.
 
+What it costs, in seconds, beside the same command alone and with Dart's own
+`--coverage`: each project on one GitHub `ubuntu-latest` runner, everything
+compiled once before, 2026-12-26:
+
+| Project | Alone | Supercov | `--coverage` |
+| --- | ---: | ---: | ---: |
+| bloc | 4.6 | 4.7 | 4.9 |
+| shelf | 2.1 | 2.3 | 3.1 |
+| riverpod | 12.1 | 14.7 | 17.4 |
+| petitparser | 9.9 | 11.2 | 16.4 |
+| yaml | 4.9 | 7.1 | 5.7 |
+| markdown | 4.4 | 5.9 | 5.7 |
+| flutter_bloc | 7.2 | 7.8 | 10.7 |
+| fl_chart | 22.7 | 24.2 | 42.0 |
+| go_router | 31.5 | 33.4 | 42.1 |
+
+Of 23 projects timed this way, yaml and markdown are the two where
+`--coverage` is quicker: they spend their time in tight loops of small
+statements. Of the 16,092 lines both count in flutter_riverpod, flutter-quill
+and flame, 37 differ, where a call was skipped or a closure was made and never
+called.
+
 A few things to know:
 
 - Run `dart pub get` or `flutter pub get` once before you measure. Without it
@@ -1316,12 +1339,12 @@ and include the exact command and runner output when opening an issue.
 
 | Tests | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14 or Apple Clang 16, or newer | Not yet |
-| Catch2 2 and 3 | Exact per test case; its sections count together | — | Not yet |
-| doctest 2.4 or newer | Exact per test case; its subcases count together | — | Not yet |
-| Unity | Exact per test | — | Not yet |
-| Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Not yet |
-| Any other program your command runs | Exact per program | — | Not yet |
+| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14 or Apple Clang 16, or newer | Yes |
+| Catch2 2 and 3 | Exact per test case; its sections count together | — | Yes |
+| doctest 2.4 or newer | Exact per test case; its subcases count together | — | Yes |
+| Unity | Exact per test | — | Yes |
+| Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Yes |
+| Any other program your command runs | Exact per program | — | Yes |
 
 Linux and macOS. Windows is not supported yet.
 
@@ -1365,3 +1388,6 @@ A few places allow no probe, and the run names each:
 Not measured yet: C++20 modules, builds that call a compiler by its full path
 from a hand-written makefile, and builds by Bazel, Meson or MSBuild. A test
 that compares the text of your source files sees the probes.
+
+`supercov mutants -- ctest --test-dir build` runs Mull's mutants, and a few
+more, in the programs that run built. See [Mutation testing](mutation.md#c-and-c).

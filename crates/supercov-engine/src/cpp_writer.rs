@@ -132,6 +132,9 @@ pub(crate) struct Insertion {
     pub(crate) rank: Rank,
     /// What it is known by when a compiler refuses it.
     pub(crate) site: u32,
+    /// How much of the source it stands for.
+    #[serde(default)]
+    pub(crate) over: usize,
     pub(crate) pieces: Vec<Piece>,
 }
 
@@ -177,6 +180,9 @@ impl Edit {
 
     fn order(&self) -> (usize, u8, Rank) {
         match self {
+            // What is around an operand that ends where its operator begins is
+            // before what stands for the operator.
+            Self::Insertion(insertion) if insertion.over > 0 => (insertion.at, 2, insertion.rank),
             Self::Insertion(insertion) => (insertion.at, 0, insertion.rank),
             // What opens where a decision starts is around it.
             Self::Decision(decision) => (decision.start, 1, Rank::Between),
@@ -271,7 +277,10 @@ impl Writer<'_> {
         let mut at = start;
         for edit in edits {
             let (from, to, site) = match edit {
-                Edit::Insertion(insertion) => (insertion.at, insertion.at, insertion.site),
+                Edit::Insertion(insertion) => {
+                    let end = insertion.at + insertion.over;
+                    (insertion.at, end, insertion.site)
+                }
                 Edit::Decision(decision) => (decision.start, decision.end, decision.number),
             };
             if self.dropped.contains(&site) {
@@ -530,6 +539,7 @@ mod tests {
             at,
             rank,
             site: 9,
+            over: 0,
             pieces: vec![Piece::Text(text.into())],
         })
     }
@@ -591,6 +601,7 @@ mod tests {
             rank: Rank::Between,
             site: 0,
             pieces,
+            over: 0,
         })];
         assert_eq!(written("ab", edits), "a<1033ab");
     }
