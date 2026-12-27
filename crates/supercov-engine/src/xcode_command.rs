@@ -230,7 +230,16 @@ pub(crate) fn runs_tests(words: &[String]) -> bool {
     words.any(|word| ["build-for-testing", "test", RUN].contains(&word.as_str()))
 }
 
-pub(crate) fn names_in(directory: &Path) -> Vec<String> {
+/// Whether an Xcode project is in `directory`.
+pub(crate) fn is_here(directory: &Path) -> bool {
+    let ends = [".xcodeproj", ".xcworkspace"];
+    let names = names_in(directory);
+    names
+        .iter()
+        .any(|name| ends.iter().any(|end| name.ends_with(end)))
+}
+
+fn names_in(directory: &Path) -> Vec<String> {
     let entries = fs::read_dir(directory).into_iter().flatten().flatten();
     let names = entries.map(|entry| entry.file_name().into_string());
     names.filter_map(Result::ok).collect()

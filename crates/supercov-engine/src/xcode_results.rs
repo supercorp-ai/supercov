@@ -4,24 +4,64 @@
 //! only who started it, which is Xcode, and what Xcode was told is in there.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::swift_build::Target;
+use crate::fault_fs as fs;
+use crate::swift_build::{Package, Target};
+use crate::swift_evidence::{Recorded, SWIFT_TESTING};
 
 /// A test of Swift Testing, as Xcode has it.
 #[derive(Debug, PartialEq)]
-pub(crate) struct Ended {
+struct Ended {
     /// `Module.Suite/test()`.
-    pub(crate) name: String,
-    pub(crate) status: &'static str,
-    pub(crate) milliseconds: u64,
-    pub(crate) tags: Vec<String>,
+    name: String,
+    status: &'static str,
+    milliseconds: u64,
+    tags: Vec<String>,
+}
+
+/// Notes how the tests of `package` ended, by the files in `told`, each with the
+/// path of a result bundle in it.
+pub(crate) fn add(
+    recorded: &mut Recorded,
+    package: &Package,
+    told: &[PathBuf],
+) -> Result<(), String> {
+    for path in told {
+        // Where Xcode wrote none, no test ended.
+        let bundle = fs::read(path).unwrap_or_default();
+        let bundle = PathBuf::from(&*String::from_utf8_lossy(&bundle));
+        if !bundle.exists() {
+            continue;
+        }
+        let environment = crate::swift_tools::environment_of(std::env::vars_os());
+        for ended in read(&environment, &bundle, &package.targets)? {
+            let test = recorded.test(&ended.name, SWIFT_TESTING);
+            test.status = ended.status;
+            test.tags = ended.tags;
+            *test.milliseconds.get_or_insert_default() += ended.milliseconds;
+        }
+    }
+    if !package.is_project {
+        return Ok(());
+    }
+    for test in recorded.tests.values_mut() {
+        // No two files of a module have the same name.
+        let of = package.targets.iter();
+        let of = of.filter(|target| target.module == test.package);
+        let mut files = of.flat_map(|target| &target.sources);
+        if let (None, Some((name, _))) = (&test.file, &test.place) {
+            let is_it = |file: &&String| file.rsplit('/').next() == Some(name);
+            test.file = files.find(is_it).cloned();
+        }
+    }
+    Ok(())
 }
 
 /// Reads the result bundle at `path`, of tests that `targets` have.
-pub(crate) fn read(
+fn read(
     environment: &[(OsString, OsString)],
     path: &Path,
     targets: &[Target],

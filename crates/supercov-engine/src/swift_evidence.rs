@@ -98,12 +98,12 @@ fn legible(text: &str) -> String {
 /// What the run has to say of a test, or of what ran outside all of them.
 #[derive(Debug, Default)]
 pub(crate) struct Record {
-    package: String,
+    pub(crate) package: String,
     class: String,
     method: String,
-    file: Option<String>,
+    pub(crate) file: Option<String>,
     pub(crate) runner: &'static str,
-    tags: Vec<String>,
+    pub(crate) tags: Vec<String>,
     pub(crate) status: &'static str,
     pub(crate) milliseconds: Option<u64>,
     /// The probes of the whole run that it reached.
@@ -121,7 +121,7 @@ pub(crate) struct Recorded {
 
 impl Recorded {
     /// A test, by the name `swift test --filter` knows it by.
-    fn test(&mut self, name: &str, runner: &'static str) -> &mut Record {
+    pub(crate) fn test(&mut self, name: &str, runner: &'static str) -> &mut Record {
         let name = legible(name);
         self.tests.entry(name).or_insert_with_key(|name| {
             // `Module.test()`, or with the types it is in before it.
@@ -356,34 +356,8 @@ pub(crate) fn read_swift_evidence(
                 }
             }
         }
-        for path in ending("results") {
-            // Where Xcode wrote none, no test ended.
-            let bundle = fs::read(&path).unwrap_or_default();
-            let bundle = PathBuf::from(&*String::from_utf8_lossy(&bundle));
-            if !bundle.exists() {
-                continue;
-            }
-            let environment = crate::swift_tools::environment_of(std::env::vars_os());
-            let ended = crate::xcode_results::read(&environment, &bundle, &package.targets)?;
-            for ended in ended {
-                let test = recorded.test(&ended.name, SWIFT_TESTING);
-                test.status = ended.status;
-                test.tags = ended.tags;
-                *test.milliseconds.get_or_insert_default() += ended.milliseconds;
-            }
-        }
-        for test in recorded.tests.values_mut().filter(|_| package.is_project) {
-            // No two files of a module have the same name.
-            let of = package
-                .targets
-                .iter()
-                .filter(|it| it.module == test.package);
-            let mut files = of.flat_map(|target| &target.sources);
-            if let (None, Some((name, _))) = (&test.file, &test.place) {
-                let is_it = |file: &&String| file.rsplit('/').next() == Some(name);
-                test.file = files.find(is_it).cloned();
-            }
-        }
+        #[cfg(target_os = "macos")]
+        crate::xcode_results::add(&mut recorded, package, &ending("results"))?;
         for path in ending("events").iter().chain(&ending("elsewhere")) {
             let mut bytes = fs::read(path).unwrap_or_default();
             if path.extension() == Some("elsewhere".as_ref()) {

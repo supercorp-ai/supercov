@@ -136,8 +136,11 @@ pub fn discover_swift_files(root: &Path) -> Result<SwiftFiles, String> {
 /// Whether a Swift package or an Xcode project is here, for a command that does not say what it
 /// runs.
 pub(crate) fn is_here(root: &Path) -> bool {
-    let is_it = |name: &String| name.ends_with(".xcodeproj") || name.ends_with(".xcworkspace");
-    root.join(MANIFEST).is_file() || crate::xcode_command::names_in(root).iter().any(is_it)
+    #[cfg(target_os = "macos")]
+    if crate::xcode_command::is_here(root) {
+        return true;
+    }
+    root.join(MANIFEST).is_file()
 }
 
 /// Integrity inputs: sources and tests are hashed separately, dependency and

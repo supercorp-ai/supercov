@@ -122,9 +122,15 @@ fn supported_by_command(
         ));
     }
 
-    if has_sequence(command_tokens, &["swift", "test"])
-        || crate::xcode_command::runs_tests(command_tokens)
-    {
+    #[cfg(target_os = "macos")]
+    if crate::xcode_command::runs_tests(command_tokens) {
+        launched.push((
+            FrontendLanguage::Swift,
+            "the expanded test command launches Xcode's test pipeline",
+        ));
+    }
+
+    if has_sequence(command_tokens, &["swift", "test"]) {
         launched.push((
             FrontendLanguage::Swift,
             "the expanded test command launches Swift's test pipeline",

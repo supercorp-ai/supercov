@@ -201,9 +201,13 @@ pub mod test_loads;
 pub mod threads;
 mod typescript_imports;
 pub mod workspace;
+#[cfg(target_os = "macos")]
 mod xcode_build;
+#[cfg(target_os = "macos")]
 mod xcode_command;
+#[cfg(target_os = "macos")]
 mod xcode_plan;
+#[cfg(target_os = "macos")]
 mod xcode_results;
 
 pub use supercov_contracts::CONTRACT_VERSION;

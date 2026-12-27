@@ -8,13 +8,18 @@
 //! Another, which only bundles of tests link, says which test is running.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::csharp_tools::{failed, short};
 use crate::fault_fs as fs;
-use crate::swift_build::{Build, Target, digest, files_below, telling, write};
+use crate::swift_build::{
+    Build, Package, Readied, Run, Target, digest, evidence_in, files_below, packages_of, place_of,
+    telling, write,
+};
+use crate::swift_command::Launch;
 use crate::swift_tools::{Toolchain, text_of, version};
 use crate::xcode_command::Xcode;
 use crate::xcode_plan::Compiled;
@@ -109,7 +114,7 @@ pub(crate) fn settings(place: &Path) -> Vec<String> {
     // write what its tests reached.
     let entitled = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>com.apple.security.temporary-exception.files.absolute-path.read-write</key><array><string>{}/</string></array></dict></plist>",
-        crate::swift_build::evidence_in(place).display()
+        evidence_in(place).display()
     );
     let place = place.join("library").display().to_string();
     let platform = format!("\"{place}/$(PLATFORM_NAME)$(EFFECTIVE_PLATFORM_NAME)\"");
@@ -136,32 +141,20 @@ impl Build<'_> {
         seen.update(format!("{:?}{:?}", project.options, project.settings));
         seen.update(format!("{}", project.tests()));
         seen.update(settings(&self.place).join(" "));
-        let mut around = Sha256::new();
-        let output = Some(self.copy.join(&self.package.output));
-        let output = output.filter(|_| !self.package.output.is_empty());
         files_below(self.copy, &mut |file| {
-            if output
-                .as_ref()
-                .is_some_and(|output| file.starts_with(output))
-            {
+            if self.is_output(file) {
                 return;
             }
             let name = file.as_os_str().as_encoded_bytes();
-            let local = file.strip_prefix(self.copy).unwrap_or(file).to_str();
-            if !local.is_some_and(|path| self.package.written.contains_key(path)) {
-                around.update(name);
-                if let Ok(about) = fs::metadata(file) {
-                    around.update(format!("{} {:?}", about.len(), about.modified().ok()));
-                }
-            }
             seen.update(name);
-            let says = |end: &&str| name.ends_with(end.as_bytes());
-            if CONFIGURATION.iter().any(|end| says(&end)) {
+            if CONFIGURATION
+                .iter()
+                .any(|end| name.ends_with(end.as_bytes()))
+            {
                 seen.update(fs::read(file).unwrap_or_default());
             }
         });
         let seen = short(seen);
-        self.package.around = short(around);
         if seen == self.package.described {
             return Ok(());
         }
@@ -265,8 +258,33 @@ impl Build<'_> {
         found
     }
 
+    /// Whether the build wrote it.
+    fn is_output(&self, file: &Path) -> bool {
+        let output = self.package.output.as_str();
+        !output.is_empty() && file.starts_with(self.copy.join(output))
+    }
+
+    /// All that is there beside the sources that were rewritten, by when it was
+    /// written: a build is of that too.
+    fn around(&self) -> String {
+        let mut around = Sha256::new();
+        files_below(self.copy, &mut |file| {
+            let local = file.strip_prefix(self.copy).unwrap_or(file).to_str();
+            let is_ours = local.is_some_and(|path| self.package.written.contains_key(path));
+            if is_ours || self.is_output(file) {
+                return;
+            }
+            around.update(file.as_os_str().as_encoded_bytes());
+            if let Ok(about) = fs::metadata(file) {
+                around.update(format!("{} {:?}", about.len(), about.modified().ok()));
+            }
+        });
+        short(around)
+    }
+
     /// The libraries, one for each platform that something is built for.
     pub(crate) fn furnish_project(&mut self) -> Result<(), String> {
+        self.package.around = self.around();
         let (settings, hits) = self.numbers_and_folder();
         let place = self.place.join("library");
         for (path, text) in [
@@ -316,6 +334,69 @@ impl Build<'_> {
         let words = ["--sdk", name, "--show-sdk-path"];
         let said = self.toolchain.run("xcrun", &words, None)?;
         Ok(String::from_utf8_lossy(&said.stdout).trim().to_owned())
+    }
+}
+
+impl Run<'_> {
+    /// Builds the Xcode project that `arguments` are about, with probes in it,
+    /// and has them run what was built.
+    pub(crate) fn ready_project(&self, arguments: &mut Vec<OsString>) -> Readied {
+        let Some(project) = Xcode::read(&crate::swift_build::words_of(arguments)) else {
+            return Ok(None);
+        };
+        // One that only runs tests may name what was built, and no project.
+        let last = || {
+            let mut packages = packages_of(self.copy).into_iter();
+            let is_it =
+                |place: &Path, package: &Package| package.is_project && evidence_in(place).is_dir();
+            Some(packages.find(|(place, package)| is_it(place, package))?.0)
+        };
+        let file = project.file_in(self.from);
+        let file = file.filter(|file| file.starts_with(self.copy));
+        let of = |file: &PathBuf| {
+            Some(place_of(
+                self.copy,
+                file.strip_prefix(self.copy).ok()?.to_str()?,
+            ))
+        };
+        let place = match file.as_ref().and_then(of) {
+            None if project.builds() => return Ok(None),
+            Some(place) => place,
+            None => match last() {
+                Some(place) => place,
+                None => return Ok(None),
+            },
+        };
+        let launch = Launch {
+            tests: project.runs_tests(),
+            project: Some(project.clone()),
+            ..Launch::default()
+        };
+        let derived = derived(&project, self.copy, self.from, &place);
+        let built = if let Some(file) = file.filter(|_| project.builds()) {
+            let directory = file.parent().unwrap_or(&file).to_owned();
+            match self.build(launch, place.clone(), directory, derived.clone())? {
+                Ok((_, built)) => Some(Ok(built)),
+                Err(said) => return Ok(Some(Err(said))),
+            }
+        } else if evidence_in(&place).is_dir() {
+            None
+        } else {
+            return Ok(None);
+        };
+        let ours = |end: &str| evidence_in(&place).join(format!("{}.{end}", std::process::id()));
+        let results = match &project.results {
+            Some(own) => self.from.join(own),
+            None => ours("xcresult"),
+        };
+        if project.runs_tests() {
+            write(&ours("results"), results.display().to_string().as_bytes())?;
+        }
+        let settings = settings(&place);
+        let (derived, results) = (derived.display().to_string(), results.display().to_string());
+        let words = project.itself(built.is_some(), &derived, &results, &settings);
+        *arguments = words.into_iter().map(OsString::from).collect();
+        Ok(built)
     }
 }
 

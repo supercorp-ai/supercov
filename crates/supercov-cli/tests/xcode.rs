@@ -1,0 +1,224 @@
+//! An `xcodebuild` command's run, from the command line. The project is an app
+//! kept in the Mac's sandbox, with tests of both libraries that run in it.
+#![cfg(target_os = "macos")]
+mod common;
+
+use common::{Project, contains_all};
+
+/// Whether Xcode is here, and not only the command line tools: as for Swift
+/// itself, `SUPERCOV_REQUIRE_SWIFT` says that it is to be.
+fn xcode_is_here() -> bool {
+    let asked = std::process::Command::new("xcodebuild")
+        .arg("-version")
+        .output();
+    let is_here = asked.is_ok_and(|asked| asked.status.success());
+    assert!(
+        is_here || std::env::var_os("SUPERCOV_REQUIRE_SWIFT").is_none(),
+        "SUPERCOV_REQUIRE_SWIFT is set, but `xcodebuild -version` does not work here"
+    );
+    is_here
+}
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/fixtures/xcode-app"
+);
+
+/// The app, committed.
+fn app(label: &str) -> Project {
+    let project = Project::empty(label);
+    let copied = std::process::Command::new("cp")
+        .args(["-R", &format!("{FIXTURE}/."), "."])
+        .current_dir(&project.root)
+        .status();
+    assert!(copied.unwrap().success());
+    project.write(".gitignore", ".supercov/\nout/\n");
+    project.git(&["init", "-q"]);
+    project.commit("app");
+    project
+}
+
+const MAC: &str = "platform=macOS";
+
+fn tested<'a>(destination: &'a str, more: &[&'a str]) -> Vec<&'a str> {
+    let command = [
+        "--",
+        "xcodebuild",
+        "test",
+        "-scheme",
+        "Shop",
+        "-destination",
+    ];
+    [&command[..], &[destination], more].concat()
+}
+
+fn summary(project: &Project) -> String {
+    project.supercov(&["runs", "latest"]).succeeds()
+}
+
+fn all(ran: &common::Ran) -> String {
+    format!("{}{}", ran.stdout(), ran.stderr())
+}
+
+/// Both test libraries, each test with its own coverage; what the second run
+/// builds; and that a change of anything is built.
+#[test]
+fn an_xcode_app_is_measured_by_its_own_command() {
+    if !xcode_is_here() {
+        return;
+    }
+    let project = app("xcode-app");
+    let ran = project.supercov(&tested(MAC, &[]));
+    ran.succeeds();
+    contains_all(
+        &all(&ran),
+        &[
+            "building the copy with probes",
+            "5 test(s) across 2 source file(s)",
+        ],
+    );
+    contains_all(&summary(&project), &["Passed      4", "Skipped     1"]);
+    let gaps = project
+        .supercov(&["runs", "latest", "file", "Shop/Price.swift"])
+        .succeeds();
+    contains_all(&gaps, &["neverCalled"]);
+    let of = |line: &str| {
+        let place = format!("Shop/Price.swift:{line}");
+        project
+            .supercov(&["runs", "latest", "line", &place])
+            .succeeds()
+    };
+    // The one that is true of both conditions, and the ones that are not.
+    let member = of("11");
+    assert!(member.contains("LabelTests/testMembersPayLess"), "{member}");
+    assert!(!member.contains("Labels/"), "{member}");
+    contains_all(&of("13"), &["Labels/few()", "Labels/guests(_:)"]);
+    // The compiler left the other platform's out.
+    assert!(!of("6").contains("Labels/few()"));
+    let slow = project
+        .supercov(&["runs", "latest", "--tag", "slow"])
+        .succeeds();
+    contains_all(&slow, &["1"]);
+
+    let again = project.supercov(&tested(MAC, &[]));
+    again.succeeds();
+    assert!(
+        !all(&again).contains("building the copy"),
+        "{}",
+        all(&again)
+    );
+    contains_all(&summary(&project), &["Passed      4", "Skipped     1"]);
+
+    // No source of Swift's, and the app is another all the same.
+    project.write("Shop/motto.txt", "Buy three\n");
+    let failed = project.supercov(&tested(MAC, &[]));
+    failed.exits(65);
+    contains_all(
+        &all(&failed),
+        &["building the copy", "** TEST EXECUTE FAILED **"],
+    );
+    contains_all(&summary(&project), &["Passed      3", "Failed      1"]);
+}
+
+/// Built by one command and tested by another, in places of the user's own.
+#[test]
+fn an_xcode_build_and_its_tests_may_be_two_commands() {
+    if !xcode_is_here() {
+        return;
+    }
+    let project = app("xcode-two");
+    let script = "set -e
+        xcrun xcodebuild clean build-for-testing -quiet -project Shop.xcodeproj -scheme Shop -destination platform=macOS -derivedDataPath out/derived SWIFT_ACTIVE_COMPILATION_CONDITIONS='DEBUG EXTRA'
+        xcodebuild test-without-building -project Shop.xcodeproj -scheme Shop -destination platform=macOS -derivedDataPath out/derived -resultBundlePath out/tests.xcresult -only-testing:ShopTests/Labels
+        xcodebuild test-without-building -xctestrun out/derived/Build/Products/*.xctestrun -destination platform=macOS -only-testing:ShopTests/LabelTests/testMotto
+        xcodebuild -version";
+    let ran = project.supercov(&["--", "sh", "-c", script]);
+    ran.succeeds();
+    contains_all(&summary(&project), &["Total       3", "Passed      3"]);
+    // Asked for by the command, and so the project's.
+    assert!(project.root.join("out/tests.xcresult").is_dir());
+    assert!(!project.root.join("out/derived").exists());
+}
+
+/// What cannot be measured is built and tested as it is, and what does not
+/// compile fails as it does.
+#[test]
+fn an_xcode_command_that_cannot_be_measured_ends_as_it_does() {
+    if !xcode_is_here() {
+        return;
+    }
+    let project = app("xcode-refused");
+    let unknown = project.supercov(&["--", "xcodebuild", "test", "-scheme", "Other"]);
+    unknown.exits(65);
+    contains_all(
+        &all(&unknown),
+        &[
+            "is built as it is, and not measured",
+            "no run was published",
+        ],
+    );
+    let device = "generic/platform=iOS";
+    let script = format!(
+        "xcodebuild build-for-testing -quiet -scheme Shop -destination '{device}' CODE_SIGNING_ALLOWED=NO"
+    );
+    let ran = project.supercov(&["--", "sh", "-c", &script]);
+    contains_all(
+        &all(&ran),
+        &["it is built for a device (arm64-apple-ios17.0)"],
+    );
+
+    project.edit("Shop/Price.swift", "        1\n", "        \"1\"\n");
+    let broken = project.supercov(&tested(MAC, &[]));
+    broken.exits(65);
+    contains_all(
+        &all(&broken),
+        &[
+            "cannot convert return expression",
+            "** TEST BUILD FAILED **",
+        ],
+    );
+}
+
+/// A simulator that this Mac has.
+fn simulator() -> Option<String> {
+    let words = ["simctl", "list", "devices", "available", "-j"];
+    let asked = std::process::Command::new("xcrun").args(words).output();
+    let told = serde_json::from_slice::<serde_json::Value>(&asked.ok()?.stdout).ok()?;
+    let mut systems = told["devices"].as_object()?.iter();
+    let phones = systems.find_map(|(system, devices)| {
+        let mut devices = devices
+            .as_array()
+            .filter(|_| system.contains("iOS"))?
+            .iter();
+        devices.find(|device| {
+            device["name"]
+                .as_str()
+                .is_some_and(|it| it.contains("iPhone"))
+        })
+    });
+    Some(phones?["udid"].as_str()?.to_owned())
+}
+
+/// For an iPhone what `#if` leaves in is other code. The project says of
+/// itself what it is, where the command does not say.
+#[test]
+fn an_xcode_app_is_measured_in_a_simulator() {
+    if !xcode_is_here() {
+        return;
+    }
+    let Some(phone) = simulator() else {
+        eprintln!("no iPhone simulator is here");
+        return;
+    };
+    let project = app("xcode-phone");
+    project.write(
+        "check.sh",
+        &format!("xcodebuild test -scheme Shop -destination 'platform=iOS Simulator,id={phone}'\n"),
+    );
+    project.supercov(&["--", "sh", "check.sh"]).succeeds();
+    contains_all(&summary(&project), &["Passed      4", "Skipped     1"]);
+    let mark = project
+        .supercov(&["runs", "latest", "line", "Shop/Price.swift:6"])
+        .succeeds();
+    contains_all(&mark, &["Labels/few()"]);
+}
