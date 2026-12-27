@@ -25,7 +25,7 @@ namespace System
     public struct Char { }
     public struct Double { }
     public struct Int32 { public static bool TryParse(string text, out int number) { number = 0; return false; } }
-    public struct Int64 { }
+    public struct Int64 { public const long MaxValue = 9223372036854775807; }
     public struct IntPtr { }
     public struct UIntPtr { }
     public struct UInt32 { }
@@ -38,6 +38,7 @@ namespace System
     public abstract class Delegate { }
     public abstract class MulticastDelegate : Delegate { }
     public delegate void Action<in T>(T value);
+    public delegate void Action<in A, in B, in C, in D, in E>(A a, B b, C c, D d, E e);
     public class EventArgs { }
     public delegate void EventHandler(object sender, EventArgs args);
     public abstract class Attribute { }
@@ -50,7 +51,7 @@ namespace System
         public bool Inherited { get { return false; } set { } }
     }
     public enum AttributeTargets { All = 32767 }
-    public class Exception { public virtual string Message { get { return null; } } }
+    public class Exception { public Exception() { } public Exception(string message) { } public virtual string Message { get { return null; } } }
     public class SystemException : Exception { }
     public interface IDisposable { void Dispose(); }
     public class WeakReference { public WeakReference(object target, bool evenOnceFinalized) { } public virtual object Target { get { return null; } set { } } }
@@ -85,6 +86,7 @@ namespace System.Collections.Generic
         public int Count { get { return 0; } }
         public T this[int index] { get { return default(T); } }
         public void Add(T item) { }
+        public T[] ToArray() { return null; }
     }
 }
 
@@ -147,12 +149,12 @@ namespace System.Reflection
 
 namespace System.Runtime.CompilerServices
 {
-    public enum MethodImplOptions { AggressiveInlining = 256 }
+    public enum MethodImplOptions { NoInlining = 8, AggressiveInlining = 256 }
     public sealed class MethodImplAttribute : Attribute { public MethodImplAttribute(MethodImplOptions options) { } }
     public sealed class ExtensionAttribute : Attribute { }
     public class CompilationRelaxationsAttribute : Attribute { public CompilationRelaxationsAttribute(int relaxations) { } }
     public sealed class RuntimeCompatibilityAttribute : Attribute { public bool WrapNonExceptionThrows { get { return false; } set { } } }
-    public static class RuntimeHelpers { public static void InitializeArray(Array array, RuntimeFieldHandle field) { } }
+    public static class RuntimeHelpers { public static void InitializeArray(Array array, RuntimeFieldHandle field) { } public static void EnsureSufficientExecutionStack() { } }
     public sealed class ConditionalWeakTable<TKey, TValue> where TKey : class where TValue : class
     {
         public delegate TValue CreateValueCallback(TKey key);
