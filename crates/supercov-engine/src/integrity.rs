@@ -1705,6 +1705,11 @@ mod tests {
             walked_configuration_files(&root.join("notes.txt")),
             Err(IntegrityError::UnsafeFile(_))
         ));
+        // So does the digest of a file that is not there any more.
+        assert!(matches!(
+            digest_paths(&root, [root.join("absent.txt")], false),
+            Err(IntegrityError::Io { .. })
+        ));
         assert!(matches!(
             walked_configuration_files(&root.join("notes.txt/below")),
             Err(IntegrityError::Io { .. })

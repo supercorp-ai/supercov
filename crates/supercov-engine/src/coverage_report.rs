@@ -1404,16 +1404,16 @@ impl LogText<'_> {
     /// The next number, in base 32, its lowest digit first. No process has one
     /// of more than ten digits.
     fn number(&mut self) -> Option<usize> {
-        let (mut number, mut shift) = (0, 0);
-        while shift < 50 {
-            let byte = *self.text.get(self.at)?;
-            self.at += 1;
+        let mut number = 0;
+        for (place, byte) in self.text[self.at..].iter().take(10).enumerate() {
             match byte {
-                b']'..=b'|' => number |= usize::from(byte - b']') << shift,
-                b'#'..=b'B' => return Some(number | usize::from(byte - b'#') << shift),
+                b']'..=b'|' => number |= usize::from(byte - b']') << (5 * place),
+                b'#'..=b'B' => {
+                    self.at += place + 1;
+                    return Some(number | usize::from(byte - b'#') << (5 * place));
+                }
                 _ => return None,
             }
-            shift += 5;
         }
         None
     }

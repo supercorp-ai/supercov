@@ -1678,7 +1678,7 @@ fn snapshot(
         vectors.dedup();
     }
     let decisions = vectors
-        .chunk_by_mut(|(id, ..), (next, ..)| id.as_ptr() == next.as_ptr() || id == next)
+        .chunk_by_mut(|(id, ..), (next, ..)| id == next)
         .map(|vectors| {
             let id = vectors[0].0;
             let Some(meta) = index.decisions.get(id) else {
