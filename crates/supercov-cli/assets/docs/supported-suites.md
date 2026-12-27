@@ -1,6 +1,6 @@
 # Supported languages and test suites
 
-Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, and C++ today. Start with
+Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, C++, and Swift today. Start with
 the same test command the repository already uses; Supercov detects supported
 runners inside that command.
 
@@ -16,6 +16,7 @@ npx supercov -- vendor/bin/phpunit
 npx supercov -- dotnet test
 npx supercov -- flutter test
 npx supercov -- ctest --test-dir build
+npx supercov -- swift test
 ```
 
 ## Language support
@@ -34,6 +35,7 @@ npx supercov -- ctest --test-dir build
 | C# | Available | `npx supercov -- dotnet test` | Stryker.NET 5.2.0's mutants |
 | Dart and Flutter | Available | `npx supercov -- flutter test` | The mutants of `package:mutant` 0.1.0's rules |
 | C and C++ | Available | `npx supercov -- ctest --test-dir build` | Mull 0.40.0's mutants and more |
+| Swift | Available | `npx supercov -- swift test` | Not yet |
 | Zig | Coming soon | — | — |
 
 The npm-distributed CLI requires Node.js 22 or newer for every language.
@@ -1243,6 +1245,68 @@ A few things to know:
 ```sh
 npx supercov -- dart test
 npx supercov -- flutter test
+```
+
+## Swift
+
+| Runner | Attribution | Current requirement | Mutation testing |
+| --- | --- | --- | --- |
+| Swift Testing, with `swift test` | Exact per test, tests that run at the same time included | Swift 6.2 or newer | Not yet |
+| XCTest, with `swift test` | Exact per test, `--parallel` included | Swift 6.2 or newer | Not yet |
+| A program of a package, with `swift run` | Aggregate: its coverage counts run-wide | Swift 6.2 or newer | Not yet |
+| `xcodebuild test`, simulators and devices | Not measured yet | — | Not yet |
+
+Swift is measured on Linux and macOS, and not on Windows yet.
+
+Supercov writes its probes into an isolated copy of the package and runs your
+own command there. Your `Package.swift` stays as it is, nothing has to be
+installed, and no line moves: a failure and a crash name the lines you wrote.
+The copy keeps what it built, so the next run compiles only what you changed.
+The first run also builds the tool that writes the probes, once for each Swift
+you use.
+
+A test is credited with what it ran and what the tasks it started ran, its
+`setUp`, `init` and `tearDown` included. Each argument of a parameterized test
+counts for that test. What code hands to another thread or to a dispatch queue
+counts for the run and for no test. So does a program that a test starts on
+macOS, and a Swift Testing exit test there; on Linux both are credited to the
+test. A tag of Swift Testing stays a tag, so `--tag slow` picks the tests with
+`.tags(.slow)`, from Swift 6.3 on: 6.2 tells nobody of a test's tags.
+
+What counts as source is the Swift of the targets the package describes, tests
+excluded. The C, C++ and Objective-C in a package is not measured, nor are
+packages it depends on, those beside it on disk included. What `#if` leaves out
+on the system you run on is not there to measure.
+
+Every statement, function, branch and decision is measured: `if`, `guard`,
+`while` and `repeat` with each of their conditions, optional bindings among
+them, `where`, `?:`, `??`, the cases of a `switch`, whether a `for` had anything
+to go through, and `&&` and `||` wherever they stand. `?.` is not a branch, and
+a pattern (`if case`) or `#available` has a branch and no condition for MC/DC.
+
+A decision of more than 24 conditions keeps its outcome and has no MC/DC.
+
+Where the compiler refuses a probe, Supercov takes that probe out, builds again,
+and names the place in the run as a measurement limit. Two more places are
+limits: a `?:`, `??`, `&&` or `||` in the first value of a property or in a
+default argument, where no probe can stand, and code given to a macro. In a
+result builder, a SwiftUI `body` for example, a `for` has no branch for having
+nothing to go through.
+
+A few things to know:
+
+- `swift test` in a script, a Makefile or `sh -c` is measured too. For a package
+  in a directory below the one you run Supercov in, the command has to say
+  `swift test` itself.
+- A condition given to a function as an `@autoclosure` that never looks at it
+  still counts as run.
+- When a test crashes the process, what it ran until then is kept, and the
+  tests after it do not run, as without Supercov.
+
+```sh
+npx supercov -- swift test
+npx supercov -- swift test --parallel
+npx supercov -- swift test --filter ParserTests
 ```
 
 ## Containers, VMs, and remote execution
