@@ -1757,7 +1757,8 @@ fn build_from_evidence(
     };
     let mut manifest = manifest.clone();
     known(&manifest, &names)?;
-    let index = ManifestIndex::new(&manifest);
+    // Only a limitation is looked up in it, which most runs have none of.
+    let index = std::cell::LazyCell::new(|| ManifestIndex::new(&manifest));
     let names = OrderedNames::new(&names);
     let vectors = Ordered::new(&vectors);
 
@@ -1823,9 +1824,17 @@ fn build_from_evidence(
                         retry,
                         phase: phase_name.clone(),
                     };
-                    let id = phase_id(run_id, &identity);
+                    let observed = attempt_identities
+                        .iter()
+                        .find(|(candidate, _)| candidate.phase == phase_name.as_str())
+                        .map(|(observed, _)| take(observed));
+                    // What was observed of the phase names it.
+                    let id = observed
+                        .as_ref()
+                        .and_then(|seen: &RuntimeSnapshot| seen.phase_id.clone())
+                        .unwrap_or_else(|| phase_id(run_id, &identity));
                     phases.push(CoveragePhase {
-                        id: id.clone(),
+                        id,
                         kind: match phase_name.as_str() {
                             "call" => "test",
                             value => value,
@@ -1842,12 +1851,7 @@ fn build_from_evidence(
                         }),
                         error: None,
                     });
-                    if let Some((observed, _)) = attempt_identities
-                        .iter()
-                        .find(|(candidate, _)| candidate.phase == phase_name.as_str())
-                    {
-                        runtime.push(take(observed));
-                    }
+                    runtime.extend(observed);
                     if phase_name != "call" {
                         return;
                     }

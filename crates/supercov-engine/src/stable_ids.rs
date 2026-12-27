@@ -10,9 +10,10 @@ pub(crate) fn digest(parts: &[&str]) -> String {
         hash.update(part.as_bytes());
         hash.update([0]);
     });
+    let digit = |value: u8| char::from(b"0123456789abcdef"[usize::from(value)]);
     hash.finalize()[..12]
         .iter()
-        .map(|byte| format!("{byte:02x}"))
+        .flat_map(|byte| [digit(byte >> 4), digit(byte & 15)])
         .collect()
 }
 
