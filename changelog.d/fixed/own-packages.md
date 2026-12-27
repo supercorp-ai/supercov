@@ -5,3 +5,5 @@
 - Vitest: a test environment of your own that has no `self` no longer stops every test with `self is not defined`.
 - Mocha: the frames of a failure in an ES module name your file, not the copy's.
 - A command whose `pretest` script builds the project is no longer told that it does not run the build.
+- Vitest: a module that is a file's text (`./page.js?raw`) has what you wrote, not the measured code.
+- SvelteKit 3: the `$types` it generates in `node_modules/$app` are found when the tests check types.

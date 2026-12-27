@@ -2037,7 +2037,8 @@ mod tests {
         symlink("src", fixture.copy("near")).unwrap();
         let whole = "node_modules/whole";
         write(&fixture.copy(&format!("{whole}/index.d.ts")), "whole");
-        symlink("lib", fixture.copy(&format!("{whole}/link"))).unwrap();
+        write(&fixture.copy(&format!("{whole}/lib/a.d.ts")), "whole");
+        symlink("a.d.ts", fixture.copy(&format!("{whole}/lib/link"))).unwrap();
         found(&fixture, &[whole]);
         for step in [
             "fs.file_type#native-typescript.layout.file-type",

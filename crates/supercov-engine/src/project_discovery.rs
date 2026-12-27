@@ -1358,6 +1358,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_build_script_that_is_empty_is_run_by_no_command() {
+        for (script, builds_it) in [("", false), ("node build.js", true)] {
+            let manifest = serde_json::json!({ "scripts": { "build": script } });
+            let tokens = command(&["node", "build.js", "&&", "node", "--test"]);
+            assert_eq!(builds(&manifest, &tokens), builds_it, "{script}");
+        }
+    }
+
     /// A command that builds by another name -- a CI variant of the build,
     /// a task runner's -- is not told to build: its build is there to look
     /// at when it fails.
