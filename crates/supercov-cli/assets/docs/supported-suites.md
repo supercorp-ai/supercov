@@ -1300,9 +1300,9 @@ A few places allow no probe, and the run names each:
   What ran in it is not observed, and the run says so.
 
 Not measured yet: C++20 modules, builds that call a compiler by its full path
-from a hand-written makefile, and builds by Bazel or a Visual Studio
-project that CMake did not make. A test
-that compares the text of your source files sees the probes.
+from a hand-written makefile, and builds by Bazel or a Visual Studio project
+that CMake did not make. A test that compares the text of your source files
+sees the probes.
 
 `supercov mutants -- ctest --test-dir build` runs Mull's mutants, and a few
 more, in the programs that run built. See [Mutation testing](mutation.md#c-and-c).
