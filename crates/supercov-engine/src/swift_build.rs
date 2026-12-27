@@ -1240,7 +1240,16 @@ fn error_in(line: &str) -> Option<(&str, usize, usize, &str)> {
     let (place, column) = place.rsplit_once(':')?;
     let (path, line) = place.rsplit_once(':')?;
     let (line, column) = (line.parse().ok()?, column.parse().ok()?);
-    Some((path.trim_start(), line, column, message))
+    // Now and then Swift 6.4 does not end the line that says how far it is:
+    // `[7 / 11] Shop/a.swift:3:14: error: …`, where the path is `/a.swift`.
+    let path = path.trim_start();
+    let far = path
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("] "));
+    let path = far.map_or(path, |(_, rest)| {
+        rest.find('/').map_or(rest, |at| &rest[at..])
+    });
+    Some((path, line, column, message))
 }
 
 /// The byte at a line and a column, both from 1.
@@ -1568,6 +1577,10 @@ mod tests {
         assert_eq!(
             error_in("  /a b/c:d.swift:3:14: error: no such 'x': error: y"),
             Some(("/a b/c:d.swift", 3, 14, "no such 'x': error: y"))
+        );
+        assert_eq!(
+            error_in("[7\u{2009}/\u{2009}11] Shop/a b/[c] d.swift:3:14: error: y"),
+            Some(("/a b/[c] d.swift", 3, 14, "y"))
         );
         assert_eq!(
             error_in("/a.swift:1:2: fatal error: module"),
