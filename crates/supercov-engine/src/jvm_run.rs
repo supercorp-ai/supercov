@@ -1437,7 +1437,7 @@ fn catalog_versions(catalog: &str) -> String {
             .or_else(|| quoted("version="))
             // `"org.junit:junit-bom:5.13.4"`
             .or_else(|| {
-                let coordinate = line.split('"').nth(1)?;
+                let coordinate = line.split('"').nth(1).unwrap_or_default();
                 coordinate.splitn(3, ':').nth(2).map(str::to_owned)
             });
         if line.contains("junit-bom") {
@@ -4450,6 +4450,16 @@ mod tests {
             for file in named {
                 write(&root.join(file), "module app {}\n").unwrap();
             }
+            // A second named module is said once with the first.
+            write(&root.join("more/pom.xml"), pom).unwrap();
+            for file in named {
+                write(&root.join("more").join(file), "module more {}\n").unwrap();
+            }
+            write(
+                &root.join("more/src/test/java/more/MoreTest.java"),
+                "package more;\n\nclass MoreTest {}\n",
+            )
+            .unwrap();
             write(
                 &root.join("src/main/java/app/Api.java"),
                 "package app;\n\nclass Api { int size() { return 1; } }\n",
@@ -4466,7 +4476,7 @@ mod tests {
                     .expect("instrument");
             let text = fs::read_to_string(root.join("pom.xml")).unwrap();
             fs::remove_dir_all(&root).ok();
-            (text, instrumented.relaxed.contains(&ON_THE_CLASS_PATH))
+            (text, instrumented.relaxed == [ON_THE_CLASS_PATH])
         };
         let info = ["src/main/java/module-info.java"];
         for framework in ["junit-jupiter", "testng"] {
@@ -5014,6 +5024,18 @@ mod tests {
         assert!(
             bom.contains("'org.junit.platform:junit-platform-launcher:1.11.3'"),
             "{bom}"
+        );
+        // A version the script computes is the BOM's to give.
+        let computed = gradle_with_launcher(
+            "dependencies { testImplementation(platform(\"org.junit:junit-bom:$junit\")) }\n",
+            false,
+            "# org.junit is named by the script\n",
+            &[],
+        )
+        .unwrap();
+        assert!(
+            computed.contains("'org.junit.platform:junit-platform-launcher'"),
+            "{computed}"
         );
 
         // A parent on disk that imports the BOM, and one that sets a property.

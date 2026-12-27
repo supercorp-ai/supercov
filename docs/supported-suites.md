@@ -1,6 +1,6 @@
 # Supported languages and test suites
 
-Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, and C# today. Start with
+Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, and Dart today. Start with
 the same test command the repository already uses; Supercov detects supported
 runners inside that command.
 
@@ -14,6 +14,7 @@ npx supercov -- go test ./...
 npx supercov -- mvn test
 npx supercov -- vendor/bin/phpunit
 npx supercov -- dotnet test
+npx supercov -- flutter test
 ```
 
 ## Language support
@@ -30,6 +31,7 @@ npx supercov -- dotnet test
 | Kotlin | Available | `npx supercov -- ./gradlew test` | PIT 1.17.1's mutants |
 | PHP | Available | `npx supercov -- vendor/bin/phpunit` | Not yet |
 | C# | Available | `npx supercov -- dotnet test` | Not yet |
+| Dart and Flutter | Available | `npx supercov -- flutter test` | The mutants of `package:mutant` 0.1.0's rules |
 | Zig | Coming soon | — | — |
 | C | Coming soon | — | — |
 
@@ -40,8 +42,8 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 `npx supercov mutants -- <test command>` lists the mutants the language's
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
-that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go and
-Ruby are fully supported (Python's and Ruby's strong pass on Linux and
+that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go, Ruby
+and Dart are fully supported (Python's and Ruby's strong pass on Linux and
 macOS), each validated against its tool on public projects. The
 Mutation testing column of
 each runner table below says whether that runner's tests run against mutants.
@@ -1174,6 +1176,65 @@ A few things to know:
 npx supercov -- dotnet test
 npx supercov -- dotnet test tests/Shop.Tests -c Release --filter Category=unit
 npx supercov -- dotnet vstest tests/Shop.Tests/bin/Release/net8.0/Shop.Tests.dll
+```
+
+## Dart and Flutter
+
+| Runner | Attribution | Current requirement | Mutation testing |
+| --- | --- | --- | --- |
+| `dart test` | Exact per test | Dart 3.0 or newer | Yes |
+| `flutter test`, widget tests included | Exact per test | Flutter 3.10 or newer | Yes |
+| `melos run test`, `very_good test`, `build_runner test` | Exact per test, in the tests they start | — | Yes |
+| A Dart program of your own | Aggregate: its coverage counts run-wide | — | No: it has no tests to run |
+| Tests in a browser or on a device | Not measured yet | — | Not yet |
+
+Supercov writes its probes into an isolated copy of the project and runs your
+own command there. Your `pubspec.yaml` stays as it is, no package is added,
+and no line moves: a stack trace names the lines you wrote, though the column
+on a line can differ.
+
+A test is credited with what it ran, its `setUp` and `tearDown` and the code
+after each `await` included, and with what the isolates and the Dart programs
+it started ran. `setUpAll` and `tearDownAll` are set-ups of their own. What
+runs outside every test counts for the run and for no test. A tag stays a tag,
+so `--tag slow` picks the tests with `tags: 'slow'`. A test that is tried again
+(`retry:`) is its last attempt: what a failed one ran proves nothing.
+
+What counts as source is the Dart in the `lib`, `bin` and `web` of each
+package. Generated files are left out: those named as generators name them
+(`.g.dart`, `.freezed.dart` and others), those that say so at their top, and
+what `flutter gen-l10n` writes.
+A package inside yours counts too when it has tests, when another package
+depends on it by its path, or when yours is a workspace; to measure less, name
+what you want in `SUPERCOV_SOURCE_ROOTS`.
+
+Every statement, function, branch and decision is measured: `if` and loops,
+also in a list, `?:`, `??`, `??=` and `?.`, each `case` and its `when`, each
+`catch`, and `&&` and `||` wherever they stand. Constants are not, as they are
+worked out before the program runs.
+
+A few places are not counted, because a probe there would keep the code from
+compiling or change what it does: a `??` or `?.` on something other than a
+local variable where Dart learns from it that the value is not null, `..a ??= b`
+in a cascade, `?x` in a list, and an `if (x case …)` without `else` in one. Two
+others are named in the run as measurement limits: a `const` constructor that
+branches, and a decision of more than 24 conditions, which keeps its outcome
+and has no MC/DC.
+
+A few things to know:
+
+- Run `dart pub get` or `flutter pub get` once before you measure. Without it
+  the copy resolves the packages itself, in every run.
+- `// coverage:ignore-line` and its siblings are not read: the lines they stand
+  at are reported like any other.
+- A file for a Dart older than 2.12, before null safety, is not measured, and
+  the run names it.
+- A test that ends its process (`exit()`) keeps the ones after it from running.
+  The run says that it is not complete.
+
+```sh
+npx supercov -- dart test
+npx supercov -- flutter test
 ```
 
 ## Containers, VMs, and remote execution
