@@ -639,9 +639,13 @@ impl Compile {
     /// headers and the list of what is left out, so there is one at a time.
     fn repair(&self, first: &Output) -> Result<i32, String> {
         let said = |error: std::io::Error| error.to_string();
+        // Windows locks no file that is only appended to.
         // fault-site: cpp-compiler.repair.lock
         let lock = fs::open_with(
-            std::fs::OpenOptions::new().create(true).append(true),
+            std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true),
             self.state.0.join("lock"),
         )
         .map_err(said)?;
