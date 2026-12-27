@@ -74,7 +74,7 @@ fn a_program_s_run_counts_as_a_whole() {
         &framework,
         &[(
             "tests/Checks/Program.cs",
-            "System.IO.File.WriteAllText(\"report.txt\", $\"{Shop.Price.Double(4)}\");\n",
+            "var kept = System.Environment.GetEnvironmentVariable(\"MSBUILDDISABLENODEREUSE\");\nSystem.IO.File.WriteAllText(\"report.txt\", $\"{Shop.Price.Double(4)} {kept}\");\n",
         )],
     );
     let tests = "<IsTestProject>true</IsTestProject></PropertyGroup>";
@@ -91,7 +91,8 @@ fn a_program_s_run_counts_as_a_whole() {
         ],
     );
     ran.succeeds();
-    assert_eq!(project.read("report.txt"), "8");
+    // The build's processes are this run's own: they end with it.
+    assert_eq!(project.read("report.txt"), "8 1");
     let summary = project.supercov(&["runs", "latest"]).succeeds();
     contains_all(
         &summary,
@@ -322,6 +323,20 @@ fn a_csharp_run_refuses_what_it_cannot_use() {
     }
     let runs = project.supercov(&["runs", "--json"]).json();
     assert_eq!(runs["data"]["runs"].as_array().map(Vec::len), Some(0));
+}
+
+/// Builds start Supercov's own program in the compiler's place. A run that
+/// cannot find it says so before it starts anything of .NET's.
+#[test]
+fn a_csharp_run_that_cannot_find_its_own_program_says_so() {
+    let project = Project::empty("csharp-own-program");
+    let ran = project.supercov_with(
+        &["--", "dotnet", "test"],
+        &[("SUPERCOV_TEST_FAULT", "current-exe")],
+    );
+    assert_eq!(ran.code(), 1, "{}", ran.stderr());
+    assert!(fired_at(&ran.stderr(), "current-exe"), "{}", ran.stderr());
+    contains_all(&ran.stderr(), &["could not find Supercov's own program"]);
 }
 
 /// What is not measured is said before anything runs: F# and Visual Basic,

@@ -1,0 +1,8 @@
+{
+    "name": "supercov/php-mutants-fixture",
+    "description": "Every construct Supercov's list of PHP mutants has a rule for",
+    "autoload": {
+        "psr-4": { "Fixture\\": "src/" },
+        "files": ["lazy/load.php"]
+    }
+}

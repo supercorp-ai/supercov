@@ -1,0 +1,12 @@
+#!/usr/bin/env php
+<?php
+
+// Composer puts this at `vendor/bin/supercov`. It runs the Supercov of the
+// version that is installed.
+
+require __DIR__ . '/Launcher.php';
+
+$autoload = $GLOBALS['_composer_autoload_path'] ?? __DIR__ . '/../../../../autoload.php';
+$launcher = new Supercov\Launcher(dirname($autoload));
+
+exit($launcher->run(array_slice($_SERVER['argv'], 1)));
