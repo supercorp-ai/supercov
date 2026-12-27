@@ -54,15 +54,17 @@ module Supercov
     @ran = false
 
     class << self
-      attr_reader :plan
+      attr_reader :plan, :root
       attr_accessor :ran
 
       def load_plan(path)
         @plan = Marshal.load(File.binread(path)) # rubocop:disable Security/MarshalLoad
-        @root = File.realpath(@plan["root"])
+        project = File.realpath(@plan["root"])
+        @root = File.realpath(ENV[Copies::ROOT_ENV] || project)
         @files = {}
         @plan["files"].each do |relative, switched|
-          @files[File.join(@root, relative)] = switched
+          # A gem of the project's own can be loaded from the project itself.
+          [@root, project].uniq.each { |root| @files[File.join(root, relative)] = [relative, switched] }
         end
         # No limit unless one is asked for: a hot method a test calls a
         # million times is no endless loop, and a fork's time limit ends one.
@@ -139,7 +141,7 @@ module Supercov
       # Whether a switched file was compiled with its switches: one loaded
       # before this runtime (by a gemspec Bundler evaluates, say) was not.
       def compiled?(relative)
-        (@compiled || {}).key?(File.join(@root, relative))
+        (@compiled || {}).key?(relative)
       end
 
       # Whether a file the pass switches was required at all, switched or
@@ -177,12 +179,245 @@ module Supercov
         rescue StandardError
           return nil
         end
-        switched = @files[absolute]
+        relative, switched = @files[absolute]
         return nil unless switched
 
         iseq = RubyVM::InstructionSequence.compile(File.binread(switched), path, path, 1)
-        (@compiled ||= {})[absolute] = true
+        (@compiled ||= {})[relative] = true
         iseq
+      end
+    end
+
+    # This command's part where tests write files of the project
+    # (strong_copies.rs, and `_Copies` in Python's driver).
+    #
+    # The first command runs in the project itself. Where its baseline wrote
+    # there, it says so (`wrote`) and judges nothing, and the command runs
+    # again in several copies at once. Each first runs the baseline, beside
+    # the others': tests that passed before and fail there (`refused`) end
+    # them all. Then each takes a mutant nobody has (`claims`) until none is
+    # left, and puts its copy's files back after every one.
+    class Copies
+      # The directory the pass's commands share, this one's number among them
+      # (`2/8`), its copy, and a copy no test runs in.
+      SHARED_ENV = "SUPERCOV_STRONG_SHARED"
+      COPY_ENV = "SUPERCOV_STRONG_COPY"
+      ROOT_ENV = "SUPERCOV_STRONG_ROOT"
+      CLEAN_ENV = "SUPERCOV_STRONG_CLEAN"
+      # How many seconds the baseline may take once the command ran before.
+      BASELINE_ENV = "SUPERCOV_STRONG_BASELINE_LIMIT"
+      # Directories whose files no test is judged by: caches, and what is
+      # Supercov's or a package manager's.
+      UNWATCHED = %w[.git .hg .supercov __pycache__ node_modules .bundle].freeze
+      # Where Bundler keeps a project's gems.
+      GEMS = "vendor/bundle"
+
+      def initialize(root)
+        @root = root
+        @shared = ENV[SHARED_ENV]
+        number, count = ENV[COPY_ENV].to_s.split("/")
+        @number = number
+        @count = Integer(count || 0)
+        @clean = ENV[CLEAN_ENV]
+        return unless in_copy?
+
+        @before = signs
+        @lock = File.open(File.join(@shared, "running"), File::RDWR | File::CREAT, 0o600)
+      end
+
+      def in_copy? = !@shared.nil? && @count.positive?
+
+      def watches? = !@shared.nil? && !in_copy?
+
+      # From now on what is written in the project is the tests'.
+      def watch
+        File.binwrite(at("began"), "")
+        @began = File.stat(at("began")).mtime
+      end
+
+      # Whether the baseline, whose passing tests are `passed`, wrote in the
+      # project: then the command runs again in copies.
+      def wrote?(passed)
+        directory = File.stat(@root).ctime >= @began ? "its root directory" : nil
+        written = nil
+        entries do |path, status|
+          next if status.ctime < @began
+
+          if status.directory?
+            directory ||= "#{path}/"
+          else
+            written ||= path
+          end
+        end
+        written ||= directory
+        return false if written.nil?
+
+        say("wrote", [written, *passed].map(&:b).join("\0"))
+        true
+      end
+
+      # Whether the tests that passed in the project passed in every copy,
+      # all at once.
+      def agree?(passed)
+        _, *before = File.binread(File.join(File.dirname(@shared), "wrote")).split("\0")
+        now = passed.to_h { |test| [test.b, true] }
+        failed = before.find { |test| !now.key?(test) }
+        unless failed.nil?
+          say("refused", "#{failed} fails there".b)
+          return false
+        end
+        say("ready-#{@number}", "")
+        until (0...@count).all? { |number| File.exist?(at("ready-#{number}")) }
+          return false if File.exist?(at("refused")) || yield
+
+          sleep 0.005
+        end
+        true
+      end
+
+      # Whether the mutant is this command's to judge: nobody took it.
+      def takes?(mutant)
+        return true unless in_copy?
+
+        File.open(at("claims/#{mutant}"), File::WRONLY | File::CREAT | File::EXCL, &:itself)
+        true
+      rescue Errno::EEXIST
+        false
+      end
+
+      # Waits until a job may run: beside the other commands', or with none
+      # of theirs running (`alone`). False where the pass stops meanwhile.
+      def enter(alone)
+        return true unless in_copy?
+
+        until @lock.flock((alone ? File::LOCK_EX : File::LOCK_SH) | File::LOCK_NB)
+          return false if yield
+
+          sleep 0.005
+        end
+        true
+      end
+
+      # A job ended, and the copy is as it was before it (`restore`).
+      def leave
+        return unless in_copy?
+
+        @lock.flock(File::LOCK_UN)
+      end
+
+      # The copy is as it was before the tests that just ran.
+      def restore
+        return unless in_copy?
+
+        now = signs
+        return if now == @before
+
+        # What is in a directory goes before it, and comes back after it.
+        now.keys.sort.reverse_each do |path|
+          was = @before[path]
+          next if was && was[0] == now[path][0] && (was[0] != "link" || was == now[path])
+
+          remove(File.join(@root, path))
+          now.delete(path)
+        end
+        @before.keys.sort.each do |path|
+          next if now[path] == @before[path]
+
+          begin
+            put_back(path, @before[path], now[path])
+          rescue SystemCallError
+            # Not in the clean copy: the suite made it as it loaded.
+            @before.delete(path)
+          end
+        end
+      end
+
+      private
+
+      def at(name) = File.join(@shared, name)
+
+      def say(name, text)
+        File.binwrite(at("#{name}.#{Process.pid}"), text)
+        File.rename(at("#{name}.#{Process.pid}"), at(name))
+      end
+
+      # Everything in the project but what is unwatched, by its path there.
+      def entries
+        pending = [""]
+        while (directory = pending.pop)
+          names = begin
+            Dir.children(File.join(@root, directory))
+          rescue SystemCallError
+            next
+          end
+          next if names.include?("pyvenv.cfg")
+
+          names.each do |name|
+            path = directory + name
+            status = begin
+              File.lstat(File.join(@root, path))
+            rescue SystemCallError
+              next
+            end
+            if status.directory?
+              next if UNWATCHED.include?(name) || path == GEMS
+
+              pending << "#{path}/"
+            end
+            yield path, status
+          end
+        end
+      end
+
+      # What says that each entry is as it was.
+      def signs
+        signs = {}
+        entries do |path, status|
+          signs[path] =
+            if status.directory? then ["directory", status.mode]
+            elsif status.symlink? then ["link", link(path)]
+            else [status.ftype, status.mode, status.size, status.mtime]
+            end
+        end
+        signs
+      end
+
+      def link(path)
+        File.readlink(File.join(@root, path))
+      rescue SystemCallError
+        nil
+      end
+
+      def remove(path)
+        # A directory can hold what is not watched.
+        Dir.children(path).each { |name| remove(File.join(path, name)) } if File.directory?(path) && !File.symlink?(path)
+        File.symlink?(path) || !File.directory?(path) ? File.unlink(path) : Dir.rmdir(path)
+      rescue SystemCallError
+        nil
+      end
+
+      def put_back(path, was, now)
+        there = File.join(@root, path)
+        case was[0]
+        when "link"
+          File.symlink(was[1], there)
+          return
+        when "directory"
+          Dir.mkdir(there) unless File.directory?(there)
+        when "file"
+          if path.end_with?(".log") && now && now[2] > was[2]
+            # Written to its end, and it can be long.
+            File.truncate(there, was[2])
+            File.utime(was[3], was[3], there)
+            return
+          end
+          contents = File.binread(File.join(@clean, path))
+          File.chmod(0o600, there) if File.exist?(there)
+          # In place: a process of the suite's can have it open.
+          File.binwrite(there, contents)
+          File.utime(was[3], was[3], there)
+        end
+        File.chmod(was[1] & 0o7777, there)
       end
     end
 
@@ -343,7 +578,8 @@ module Supercov
       def initialize(runner)
         @runner = runner
         @plan = Strong.plan
-        @jobs = Integer(ENV["SUPERCOV_STRONG_JOBS"] || @plan["jobs"] || 4)
+        @copies = Copies.new(Strong.root)
+        @jobs = @copies.in_copy? ? 1 : Integer(ENV["SUPERCOV_STRONG_JOBS"] || @plan["jobs"] || 4)
         @results = File.open(@plan["results"], "a")
         @results.sync = true
         @confirmed = {}
@@ -375,8 +611,15 @@ module Supercov
         # its examples to stop, and forks made after it ran none.
         STOP_SIGNALS.each { |signal| trap(signal) { @stop ||= signal } }
         tests = @runner.tests
-        baseline = run_isolated(-1, @plan["baseline"].select { |id| tests.key?(id) }, nil, all: true)
+        @copies.watch if @copies.watches?
+        baseline = run_isolated(-1, @plan["baseline"].select { |id| tests.key?(id) }, ENV[Copies::BASELINE_ENV]&.to_f, all: true)
         end_stopped([]) if stopped?
+        passed = baseline ? baseline[:sequence] - baseline[:failed] : []
+        if (@copies.watches? && @copies.wrote?(passed)) || (@copies.in_copy? && !@copies.agree?(passed) { stopped? })
+          end_stopped([]) if stopped?
+          @results.close
+          return
+        end
         unless baseline
           # Without a baseline no verdict means anything: every mutant is an
           # error, and the pass says why.
@@ -393,6 +636,7 @@ module Supercov
         @durations = baseline[:durations]
         queue = @plan["mutants"].select do |mutant|
           next true if Strong.compiled?(mutant["file"])
+          next false unless @copies.takes?(mutant["key"])
 
           reason =
             if Strong.loaded?(mutant["file"])
@@ -419,7 +663,10 @@ module Supercov
           run_queue(workers, idle, busy, tests)
           break if @alone.empty? || stopped?
 
+          break unless @copies.enter(true) { stopped? }
+
           run_alone(@alone.shift)
+          @copies.leave
         end
         end_stopped(workers) if stopped?
         workers.each(&:stop)
@@ -430,7 +677,9 @@ module Supercov
       def run_queue(workers, idle, busy, tests)
         until (@queue.empty? && busy.empty?) || stopped?
           while !stopped? && (worker = idle.first) && (job = @queue.shift)
+            next if job[:kind] == :mutant && !@copies.takes?(job[:mutant]["key"])
             next unless (sent = dispatch(job, tests))
+            next unless @copies.enter(false) { stopped? }
 
             idle.shift
             worker.send_job(sent)
@@ -440,7 +689,10 @@ module Supercov
           (ready || []).each do |reader|
             worker, job = busy.delete(reader)
             idle << worker
-            finish(job, worker.receive)
+            ended = worker.receive
+            @copies.restore
+            finish(job, ended)
+            @copies.leave
           end
         end
       end
@@ -711,6 +963,7 @@ module Supercov
               Process.waitpid(pid)
               output.join
               reader.close
+              @copies.restore
               return nil
             end
             sleep 0.01
@@ -720,6 +973,7 @@ module Supercov
         end
         data = output.value
         reader.close
+        @copies.restore
         @stop ||= "TERM" if Pass.stopped_by?(status)
         data.empty? ? nil : Marshal.load(data) # rubocop:disable Security/MarshalLoad
       end

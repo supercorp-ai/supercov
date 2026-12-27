@@ -410,6 +410,7 @@ int broken( { return 6; }
         assert_eq!(of(&["README.md"]), []);
         // `x-all.h` ends as `all.h` does and is another.
         assert_eq!(of(&["inc/a/x-all.h"]), [("inc/a/x-all.h", vec![])]);
+        assert_eq!(of(&["inc/a/xlimits.h"]), [("inc/a/xlimits.h", vec![])]);
         let nobody = super::includers(directory.path(), [], ["a.h"]);
         assert!(nobody["a.h"].is_empty());
     }

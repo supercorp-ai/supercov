@@ -684,6 +684,23 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn a_command_that_tests_a_build_selects_the_cpp_frontend() {
+        for (command, expected) in [
+            ("ctest", &[FrontendLanguage::Cpp][..]),
+            ("meson test", &[FrontendLanguage::Cpp]),
+            ("cmake --build b --target test", &[FrontendLanguage::Cpp]),
+            ("cmake --build b --target check", &[FrontendLanguage::Cpp]),
+            ("cmake --build b", &[]),
+        ] {
+            let root = fixture("cpp");
+            let words = command.split(' ').map(str::to_owned);
+            let detected = detect_frontends(&root, &words.collect::<Vec<_>>());
+            assert_eq!(detected.frontends, expected, "{command}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     /// A Dart project often has a `package.json` and a `Gemfile` too, for the
     /// tools that check its commits and publish it: an opaque command runs
     /// JavaScript tests only where a script does.

@@ -385,6 +385,7 @@ mod tests {
                 vec![(Text, "\"a\\\nb\""), (Character, "'c")],
             ),
             ("'a\nb", vec![(Character, "'a"), (Word, "b")]),
+            ("abc'x'", vec![(Word, "abc"), (Character, "'x'")]),
             ("R\"x(y", vec![(Text, "R\"x(y")]),
             ("R\"x", vec![(Text, "R\"x")]),
             ("\"a\\", vec![(Text, "\"a\\")]),

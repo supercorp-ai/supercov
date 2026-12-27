@@ -763,6 +763,15 @@ from its start. `SUPERCOV_STRONG_WORKERS` sets how many forks run at once.
   run of them without the mutant sets the limit, so a busier machine makes
   no timeout; a loop the mutant makes endless is a `timeout` at once, past
   its hit limit.
+- **Tests that write files of the project**: when the tests' first run,
+  without a mutant, writes anywhere in the project, each worker runs your
+  command in a copy of the project, and the copy's files are put back after
+  every mutant. The pass says so, and takes one more start of your suite and
+  one more run of its tests. Where the tests fail in several copies at once
+  (they also share a port, a database or a file in `/tmp`), one copy runs the
+  mutants one at a time; where they fail in a copy alone (they need `.git`,
+  say), the project does. Tests that share only something outside the project
+  still run beside each other: set `SUPERCOV_STRONG_WORKERS=1` for those.
 - **Stopping**: `--budget` and a signal stop the pass at once, its forks
   with it, and nothing a stop cut short is judged.
 - **Skipped tests** (`pytest.mark.skip`, `skipif`, `unittest.skip`) are
@@ -949,7 +958,9 @@ often needs a process of its own, which takes longer.
 The pass runs once the suite has loaded: one fork of the loaded process per
 mutant, its candidate tests in the suite's order, through RSpec's own
 `run_specs`, Minitest's run, test-unit's mediator and Cucumber's filters, so
-suite hooks run with the mutant on.
+suite hooks run with the mutant on. `SUPERCOV_STRONG_JOBS` sets how many run
+at once. Tests that write files of the project run in a copy for each worker,
+as [Python's](#python) do.
 
 Limits: the test-unit and Cucumber drivers have run under test-unit 3.7 and
 Cucumber 12 only. A method holding syntax the port does not convert yet (a

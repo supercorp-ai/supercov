@@ -41,6 +41,7 @@ import ast
 import builtins
 import json
 import os
+import stat
 import sys
 import time
 
@@ -69,6 +70,15 @@ TIMEOUT_CODE = "SUPERCOV_MUTANT_TIMEOUT"
 # Beside the results: when the pass began to stop (its budget, a signal),
 # written by Supercov before it signals the command.
 STOPPED_AT = "stopped-at"
+# Where tests write files of the project, each worker runs the command in a
+# copy of it (strong_copies.rs): the directory the pass's commands share, this
+# one's number among them (`2/8`), its copy, and a copy no test runs in.
+SHARED_ENV = "SUPERCOV_STRONG_SHARED"
+COPY_ENV = "SUPERCOV_STRONG_COPY"
+ROOT_ENV = "SUPERCOV_STRONG_ROOT"
+CLEAN_ENV = "SUPERCOV_STRONG_CLEAN"
+# How many seconds the baseline may take once the command ran before.
+BASELINE_ENV = "SUPERCOV_STRONG_BASELINE_LIMIT"
 DEFAULT_LIMIT = 1_000_000
 SCHEMATA_VERSION = 1
 
@@ -502,7 +512,10 @@ class _Schemata:
         self.digest = "%08x" % zlib.crc32(raw)
         if plan.get("version") != SCHEMATA_VERSION:
             raise RuntimeError(f"unsupported Supercov schemata version {plan.get('version')!r}")
-        self.root = os.path.realpath(plan["root"])
+        project = os.path.realpath(plan["root"])
+        self.root = os.path.realpath(os.environ.get(ROOT_ENV) or project)
+        # A package installed in place is loaded from the project itself.
+        self.roots = (self.root,) if self.root == project else (self.root, project)
         self.files = plan["files"]
         # Mutants a file could not switch: reported by the driver as errors.
         self.failed: dict = {}
@@ -517,10 +530,24 @@ class _Schemata:
             real = os.path.realpath(filename)
         except OSError:
             return None
-        if not real.startswith(self.root + os.sep):
-            return None
-        relative = real[len(self.root) + 1 :].replace(os.sep, "/")
-        return relative if relative in self.files else None
+        for root in self.roots:
+            if real.startswith(root + os.sep):
+                relative = real[len(root) + 1 :].replace(os.sep, "/")
+                return relative if relative in self.files else None
+        return None
+
+    def path_in_copy(self, entry):
+        """Where a directory of the project's on the import path is in the
+        copy this command runs in: a package installed in place names the
+        project's. What the copy has as a link is the project's either way."""
+        if not isinstance(entry, str) or self.root == self.roots[-1]:
+            return entry
+        real = os.path.realpath(entry)
+        project = self.roots[-1]
+        if real.startswith(self.root + os.sep) or not (real + os.sep).startswith(project + os.sep):
+            return entry
+        there = self.root + real[len(project) :]
+        return there if os.path.realpath(there) == there and os.path.isdir(there) else entry
 
     def compile(self, source: bytes, filename: str, relative: str):
         cached = self.code.get(relative)
@@ -654,6 +681,7 @@ def install() -> None:
     if active and active != "-" and "#" in active:
         file, _, index = active.rpartition("#")
         _state.active = (file, int(index))
+    sys.path[:] = [_schemata.path_in_copy(entry) for entry in sys.path]
     sys.meta_path.insert(0, _Finder(_schemata))
     if os.environ.get(PLAN_ENV):
         _patch_unittest()
@@ -682,6 +710,228 @@ def _workers() -> int:
 
 class _Stopped(Exception):
     """The pass was told to stop: nothing more is judged."""
+
+
+# Directories whose files no test is judged by: caches, and what is Supercov's
+# or a package manager's.
+UNWATCHED = frozenset(
+    (".git", ".hg", ".supercov", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules")
+)
+
+
+def _entries(root: str):
+    """Everything in `root` but what is unwatched, by its path there, each
+    with its status; a directory before what is in it."""
+    pending = [""]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(os.path.join(root, directory)) as found:
+                listed = list(found)
+        except OSError:
+            continue
+        if any(entry.name == "pyvenv.cfg" for entry in listed):
+            continue
+        for entry in listed:
+            path = directory + entry.name
+            try:
+                status = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(status.st_mode):
+                if entry.name in UNWATCHED:
+                    continue
+                pending.append(path + "/")
+            yield path, status
+
+
+class _Copies:
+    """This command's part where tests write files of the project.
+
+    The first command runs in the project itself. Where its baseline wrote
+    there, it says so (`wrote`) and judges nothing, and the command runs again
+    in several copies at once. Each first runs the baseline, beside the
+    others': tests that passed before and fail there (`refused`) end them all.
+    Then each takes a mutant nobody has (`claims`) until none is left, and
+    puts its copy's files back after every one.
+    """
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self.shared = os.environ.get(SHARED_ENV)
+        number, _, count = os.environ.get(COPY_ENV, "").partition("/")
+        self.number = number
+        self.count = int(count or 0)
+        self.clean = os.environ.get(CLEAN_ENV)
+        self.in_copy = bool(self.shared and self.count)
+        self.watches = bool(self.shared) and not self.in_copy
+        self.before: dict = {}
+        self.lock = None
+        if self.in_copy:
+            self.before = {path: self._sign(path, status) for path, status in _entries(root)}
+            self.lock = os.open(os.path.join(self.shared, "running"), os.O_RDWR | os.O_CREAT, 0o600)
+
+    def _at(self, name: str) -> str:
+        return os.path.join(self.shared, name)
+
+    # -- the first command: whether its tests write in the project
+
+    def watch(self) -> None:
+        """From now on what is written in the project is the tests'."""
+        with open(self._at("began"), "wb"):
+            pass
+        self.began = os.stat(self._at("began")).st_mtime_ns
+
+    def wrote(self, passed) -> bool:
+        """Whether the baseline, whose passing tests are `passed`, wrote in
+        the project: then the command runs again in copies."""
+        directory = None
+        written = None
+        try:
+            if os.stat(self.root).st_ctime_ns >= self.began:
+                directory = "its root directory"
+        except OSError:
+            pass
+        for path, status in _entries(self.root):
+            if status.st_ctime_ns >= self.began:
+                if not stat.S_ISDIR(status.st_mode):
+                    written = path
+                    break
+                directory = directory or path + "/"
+        written = written or directory
+        if written is None:
+            return False
+        self._say("wrote", "\0".join([written, *passed]))
+        return True
+
+    def _say(self, name: str, text: str) -> None:
+        temporary = self._at(f"{name}.{os.getpid()}")
+        with open(temporary, "wb") as stream:
+            stream.write(text.encode("utf-8", "surrogatepass"))
+        os.replace(temporary, self._at(name))
+
+    # -- a command in a copy
+
+    def agree(self, passed, stopping) -> bool:
+        """Whether the tests that passed in the project passed in every copy,
+        all at once."""
+        with open(os.path.join(os.path.dirname(self.shared), "wrote"), "rb") as stream:
+            _, *before = stream.read().decode("utf-8", "surrogatepass").split("\0")
+        failed = next((test for test in before if test not in passed), None)
+        if failed is not None:
+            self._say("refused", f"{failed} fails there")
+            return False
+        self._say(f"ready-{self.number}", "")
+        while not all(os.path.exists(self._at(f"ready-{at}")) for at in range(self.count)):
+            if os.path.exists(self._at("refused")):
+                return False
+            if stopping():
+                raise _Stopped()
+            time.sleep(0.005)
+        return True
+
+    def takes(self, mutant: int) -> bool:
+        """Whether the mutant is this command's to judge: nobody took it."""
+        if not self.in_copy:
+            return True
+        try:
+            os.close(os.open(self._at(f"claims/{mutant}"), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            return False
+        return True
+
+    def enter(self, alone: bool, stopping) -> None:
+        """Waits until a job may run: beside the other commands', or with
+        none of theirs running (`alone`)."""
+        if self.lock is None:
+            return
+        import fcntl
+
+        while True:
+            try:
+                fcntl.flock(self.lock, (fcntl.LOCK_EX if alone else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if stopping():
+                    raise _Stopped() from None
+                time.sleep(0.005)
+
+    def leave(self) -> None:
+        """A job ended: the copy is as it was before it."""
+        if self.lock is None:
+            return
+        import fcntl
+
+        self._restore()
+        fcntl.flock(self.lock, fcntl.LOCK_UN)
+
+    def _sign(self, path: str, status):
+        """What says that an entry is as it was."""
+        if stat.S_ISDIR(status.st_mode):
+            return (status.st_mode,)
+        if stat.S_ISLNK(status.st_mode):
+            try:
+                return (status.st_mode, os.readlink(os.path.join(self.root, path)))
+            except OSError:
+                return (status.st_mode, None)
+        return (status.st_mode, status.st_size, status.st_mtime_ns)
+
+    def _restore(self) -> None:
+        now = {path: self._sign(path, status) for path, status in _entries(self.root)}
+        if now == self.before:
+            return
+        # What is in a directory goes before it, and comes back after it.
+        for path in sorted(now, reverse=True):
+            was = self.before.get(path)
+            if was is None or stat.S_IFMT(was[0]) != stat.S_IFMT(now[path][0]) or (
+                stat.S_ISLNK(was[0]) and was != now[path]
+            ):
+                self._remove(path)
+                del now[path]
+        for path in sorted(self.before):
+            if now.get(path) != self.before[path]:
+                try:
+                    self._put_back(path, self.before[path], now.get(path))
+                except OSError:
+                    # Not in the clean copy: the suite made it as it loaded.
+                    self.before.pop(path)
+
+    def _remove(self, path: str) -> None:
+        import shutil
+
+        there = os.path.join(self.root, path)
+        try:
+            if os.path.isdir(there) and not os.path.islink(there):
+                # It can hold what is not watched.
+                shutil.rmtree(there, ignore_errors=True)
+            else:
+                os.unlink(there)
+        except OSError:
+            pass
+
+    def _put_back(self, path: str, was, now) -> None:
+        source = os.path.join(self.clean, path)
+        there = os.path.join(self.root, path)
+        if stat.S_ISLNK(was[0]):
+            os.symlink(was[1], there)
+            return
+        if stat.S_ISDIR(was[0]):
+            os.makedirs(there, exist_ok=True)
+        elif path.endswith(".log") and now is not None and now[1] > was[1]:
+            # Written to its end, and it can be long.
+            os.truncate(there, was[1])
+            os.utime(there, ns=(was[2], was[2]))
+            return
+        else:
+            with open(source, "rb") as stream:
+                contents = stream.read()
+            if os.path.exists(there):
+                os.chmod(there, 0o600)
+            # In place: a process of the suite's can have it open.
+            with open(there, "wb") as stream:
+                stream.write(contents)
+            os.utime(there, ns=(was[2], was[2]))
+        os.chmod(there, stat.S_IMODE(was[0]))
 
 
 class _Child:
@@ -731,6 +981,7 @@ class Driver:
         self.results = results
         self.timeouts = results + ".timeouts.jsonl"
         self.stopped_at = os.path.join(os.path.dirname(results), STOPPED_AT)
+        self.copies = _Copies(_schemata.root if _schemata is not None else os.getcwd())
         self.position = {runner.test_id(item): at for at, item in enumerate(runner.items)}
         # Whether a test fails without a mutant after given tests, by the
         # tests before it and it: what a confirmation found.
@@ -929,7 +1180,7 @@ class Driver:
     def _run_jobs(self, jobs, on_done) -> None:
         """Runs jobs, `workers` at a time, each in a fork (or a fresh
         interpreter), calling `on_done(job, child, timed_out)` as each ends."""
-        workers = _workers()
+        workers = 1 if self.copies.in_copy else _workers()
         pending = list(jobs)
         running: list = []
         try:
@@ -982,8 +1233,13 @@ class Driver:
             if self._stopping():
                 raise _Stopped()
             while pending and len(running) < workers:
-                running.append(self._start(pending.pop(0)))
+                job = pending.pop(0)
+                if "number" in job and "began" not in job and not self.copies.takes(job["number"]):
+                    continue
+                self.copies.enter(False, self._stopping)
+                running.append(self._start(job))
             if not pending and not running and alone:
+                self.copies.enter(True, self._stopping)
                 running.append(self._start(alone.pop(0)))
             time.sleep(0.002)
             still = []
@@ -1001,6 +1257,7 @@ class Driver:
                 if child.stopped or self._stopping():
                     running[:] = still + running[at + 1 :]
                     raise _Stopped()
+                self.copies.leave()
                 queue(on_done(child.job, child, not ended))
             running[:] = still
 
@@ -1026,24 +1283,36 @@ class Driver:
         union = sorted({place for places in candidates.values() for place in places})
         baseline: dict = {}
         if union:
-            limit = 600.0
+            limit = float(os.environ.get(BASELINE_ENV) or 600)
             done = {}
 
             def on_baseline(job, child, timed_out):
                 done["child"] = child
                 done["timed_out"] = timed_out
 
+            if self.copies.watches:
+                self.copies.watch()
             self._run_jobs([{"mutant": None, "places": union, "stop": False, "limit": limit}], on_baseline)
             for place, outcome, ms in done["child"].events:
                 baseline[place] = (outcome, ms)
                 self.usual[place] = ms
         self.summary["baselineMs"] = int((time.monotonic() - started) * 1000)
         failing = {place for place, (outcome, _) in baseline.items() if outcome == "failed"}
+        passed = {self.runner.test_id(self.runner.items[place]) for place in baseline.keys() - failing}
+        if union and self.copies.watches and self.copies.wrote(sorted(passed)):
+            return
+        if self.copies.in_copy and not self.copies.agree(passed, self._stopping):
+            return
         jobs = []
-        for mutant in plan.mutants:
+
+        def without_a_run(number, mutant, status, reason):
+            if self.copies.takes(number):
+                self._verdict(mutant, status, reason=reason)
+
+        for number, mutant in enumerate(plan.mutants):
             switched = failed_switches.get(mutant["file"])
             if switched == "changed" or (isinstance(switched, list) and mutant["index"] in switched):
-                self._verdict(mutant, "error", reason="its switch could not be placed: the file changed since the run, or its edit does not parse")
+                without_a_run(number, mutant, "error", "its switch could not be placed: the file changed since the run, or its edit does not parse")
                 continue
             places = candidates[mutant["id"]]
             if not places:
@@ -1051,12 +1320,12 @@ class Driver:
                     self._place(candidate["test"]) is None for candidate in mutant["candidates"]
                 )
                 if ran_elsewhere:
-                    self._verdict(mutant, "error", reason=f"its tests are not ones this {self.runner.name} run collected")
+                    without_a_run(number, mutant, "error", f"its tests are not ones this {self.runner.name} run collected")
                 else:
-                    self._verdict(mutant, "survived", reason="no-passing-candidate")
+                    without_a_run(number, mutant, "survived", "no-passing-candidate")
                 continue
             if baseline and all(place in failing for place in places):
-                self._verdict(mutant, "survived", reason="every test that reaches it fails without it too")
+                without_a_run(number, mutant, "survived", "every test that reaches it fails without it too")
                 continue
             places = [place for place in places if place not in failing and (not baseline or place in baseline)]
             # Cheapest first, as the baseline timed them, and in collection
@@ -1066,13 +1335,14 @@ class Driver:
             # before it is confirmed (below).
             places.sort(key=lambda place: (baseline.get(place, ("passed", 0))[1], place))
             if baseline and not places:
-                self._verdict(mutant, "error", reason="its tests did not finish without the mutant")
+                without_a_run(number, mutant, "error", "its tests did not finish without the mutant")
                 continue
             budget = sum(baseline.get(place, ("passed", 1000))[1] for place in places)
             fresh = any(candidate["reason"] in ("module-load", "unattributed") for candidate in mutant["candidates"])
             jobs.append(
                 {
                     "mutant": mutant,
+                    "number": number,
                     "places": places,
                     "stop": True,
                     "limit": 3 * budget / 1000 + 10 + (5 if fresh else 0),

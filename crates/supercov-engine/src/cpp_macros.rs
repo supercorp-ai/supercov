@@ -1861,6 +1861,7 @@ mod tests {
              #define SIZED(x) static const char failed[(x) ? 1 : -1]\n\
              #define TAKEN(x) y = a[x]\n#define RETURNED(x) return a[x]\n\
              #define CALLED(x) a b()[x]\n#define FIXED(x) char a[1]\n#define CUT(x) char a[x\n\
+             #define ONLY(x) static_assert(x, a)\n\
              #define IS_CONST constexpr inline\n#define VALUE constexpr int a = 1;\n",
         );
         for (name, keeps) in [
@@ -1879,6 +1880,8 @@ mod tests {
             (b"assert", true),
             (b"static_assert", true),
             (b"MY_CHECK", true),
+            (b"MY_CHECK_2", true),
+            (b"ONLY", true),
             (b"check", false),
         ] {
             assert_eq!(macros.keeps_text(name), keeps);
@@ -1897,12 +1900,13 @@ mod tests {
     fn a_macro_may_leave_out_what_it_is_given() {
         let macros = macros(
             "#define DEBUG_ONLY(x)\n#define DEBUG_ONLY(x) x\n#define KEEP(x) x\n#define KEEP x\n\
-             #define NONE(x)\n#define CODE(x) (x)\n",
+             #define NONE(x)\n#define CODE(x) (x)\n#define BARE\n#define BARE(x) x\n",
         );
         for (text, left) in [
             ("DEBUG_ONLY(a = 1;)", vec![(11, 17)]),
             ("DEBUG_ONLY", vec![]),
             ("KEEP(a)", vec![]),
+            ("BARE(a)", vec![]),
             ("NONE(a) CODE(a) other(a)", vec![]),
         ] {
             assert_eq!(macros.left_out(&Lexed::of(text.as_bytes())), left, "{text}");

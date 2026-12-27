@@ -61,6 +61,12 @@ impl StrongRun {
     /// switches. `None` when the plan cannot be read, which switches every
     /// file.
     pub fn switched_files(&self) -> Option<std::collections::HashSet<String>> {
+        Some(self.mutated_files()?.into_iter().collect())
+    }
+
+    /// The file of each mutant the plan runs. `None` when the plan cannot be
+    /// read.
+    pub(crate) fn mutated_files(&self) -> Option<Vec<String>> {
         let plan =
             serde_json::from_slice::<serde_json::Value>(&std::fs::read(&self.plan).ok()?).ok()?;
         Some(
@@ -770,6 +776,9 @@ mod tests {
         assert!(drives("go", "go-test") && !drives("javascript", "go-test"));
         assert!(drives("dart", "flutter-test") && !drives("javascript", "dart-test"));
         assert!(!drives("dart", "go-test"));
+        assert!(drives("cpp", "googletest") && !drives("cpp", "jest"));
+        assert!(drives("csharp", "xunit") && !drives("csharp", "jest"));
+        assert!(!drives("swift", "jest"));
         assert_eq!(drives("swift", "xctest"), cfg!(unix));
         assert_eq!(drives("swift", "swift-testing"), cfg!(unix));
         assert!(!drives("javascript", "xctest"));
