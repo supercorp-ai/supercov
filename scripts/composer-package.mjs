@@ -80,7 +80,7 @@ let caches = 0;
 const cacheOf = (cache = `cache-${(caches += 1)}`) => {
   const home = resolve(temporary, cache);
   mkdirSync(home, { recursive: true });
-  return { HOME: home, XDG_CACHE_HOME: '', LocalAppData: home, https_proxy: '', HTTPS_PROXY: '' };
+  return { HOME: home, XDG_CACHE_HOME: '', LOCALAPPDATA: home, https_proxy: '', HTTPS_PROXY: '' };
 };
 const programs = (home) => readdirSync(home, { recursive: true }).map(String).filter((file) => basename(file).includes('supercov') && statSync(resolve(home, file)).isFile());
 
@@ -115,7 +115,7 @@ try {
   assert.match(asked.at(-2), /^\/downloads\/v9\.9\.9\/supercov-cli-\S+-9\.9\.9\.tgz$/u);
   assert.equal(programs(environment.HOME).length, 1, String(programs(environment.HOME)));
   const vendored = (args) => run(php, ['vendor/bin/supercov', ...args], project, environment);
-  const guide = await vendored(['docs']);
+  const guide = await vendored(['docs', 'getting-started']);
   assert.equal(guide.status, 0, guide.stderr);
   assert.equal(guide.stderr, '');
   assert.match(guide.stdout, /vendor\/bin\/supercov /u);
