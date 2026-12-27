@@ -10,20 +10,19 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::cpp_build::environment;
 use crate::cpp_evidence::{Case, Program};
+use crate::cpp_limits::{Ended, Limits, Watch};
 use crate::cpp_project::State;
 use crate::cpp_strong::{Results, Work, verdict};
 use crate::cpp_yard::Yard;
 use crate::fault_fs as fs;
-use crate::fault_process::Launch;
 use crate::strong_driver::StrongPass;
 use crate::strong_plan::Verdict;
 
@@ -32,12 +31,14 @@ const GOOGLETEST: usize = 1;
 const CATCH2: usize = 2;
 const DOCTEST: usize = 3;
 const UNITY: usize = 4;
+const BOOST: usize = 5;
+const CPPUTEST: usize = 6;
 
 /// What the names of Supercov's own settings for a program begin with.
 const OWN: &str = "SUPERCOV_CPP_";
 
 /// More names than this are not given to a process.
-const LONGEST: usize = 100_000;
+const LONGEST: usize = if cfg!(windows) { 20_000 } else { 100_000 };
 
 /// What starting a process costs besides the program, in microseconds.
 const SPAWN: u64 = 3_000;
@@ -51,15 +52,14 @@ fn limit(took: Duration, way: usize) -> Duration {
     (took * if way == PRIVATE { 10 } else { 40 }).max(LEAST)
 }
 
+/// The same for a command that nobody timed.
+const UNKNOWN: Duration = Duration::from_secs(60);
+
 /// What the C library of Linux reads its settings from.
 const TUNABLES: &str = "GLIBC_TUNABLES";
 
 /// The one that fills what memory a program is given.
 const FILLS: &str = "glibc.malloc.perturb=85";
-
-/// The memory a program may have at first.
-#[cfg(target_os = "linux")]
-const MEMORY: u64 = 4 << 30;
 
 /// How a program runs, from the fastest to the one that disturbs it least.
 const PRIVATE: usize = 0;
@@ -80,6 +80,8 @@ struct Runnable {
     command: bool,
     /// Microseconds before its first test and after its last.
     start: u64,
+    /// How long that other program takes, once it ran without a mutant.
+    spent: OnceLock<Duration>,
     way: AtomicUsize,
     lock: RwLock<()>,
 }
@@ -96,25 +98,41 @@ fn escaped(name: &str) -> String {
     out
 }
 
-/// Which of a program's arguments says what tests it runs.
-fn selection(program: &Program) -> Option<usize> {
+/// Which of a program's arguments say what tests it runs.
+fn selection(program: &Program) -> Vec<usize> {
     let arguments = &program.arguments;
     let starts = |names: &[&str]| {
         let named = |argument: &String| names.iter().any(|name| argument.starts_with(name));
-        arguments.iter().skip(1).position(named).map(|at| at + 1)
+        let first = arguments.iter().skip(1).position(named);
+        first.map(|at| at + 1).into_iter().collect()
+    };
+    // An option and what it takes may be one word or two.
+    let all = |names: &[&str]| {
+        let mut found = Vec::new();
+        let mut at = 1;
+        while at < arguments.len() && arguments[at] != "--" {
+            let named = names.iter().find(|name| arguments[at].starts_with(**name));
+            let words = named.map_or(0, |name| 1 + usize::from(arguments[at] == **name));
+            found.extend((at..at + words).filter(|at| *at < arguments.len()));
+            at += words.max(1);
+        }
+        found
     };
     match program.framework {
+        BOOST => all(&["--run_test", "-t"]),
+        CPPUTEST => all(&["-sg", "-g", "-sn", "-n", "-st", "-t"]),
         GOOGLETEST => starts(&["--gtest_filter="]),
         DOCTEST => starts(&["--test-case=", "-tc=", "--dt-test-case=", "-dt-tc="]),
         CATCH2 => {
             let [case] = &program.cases[..] else {
-                return None;
+                return Vec::new();
             };
             let plain = |text: &str| text.replace('\\', "");
             let same = |argument: &String| plain(argument) == plain(&case.name);
-            arguments.iter().skip(1).position(same).map(|at| at + 1)
+            let named = arguments.iter().skip(1).position(same);
+            named.map(|at| at + 1).into_iter().collect()
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -122,7 +140,7 @@ fn selection(program: &Program) -> Option<usize> {
 /// those it is given besides.
 fn takes_names(framework: usize, arguments: &[String]) -> bool {
     match framework {
-        GOOGLETEST | DOCTEST | UNITY => true,
+        GOOGLETEST | DOCTEST | UNITY | BOOST | CPPUTEST => true,
         // A word may be what an option before it takes, or tests to run.
         CATCH2 => {
             let words = arguments.windows(2);
@@ -132,6 +150,9 @@ fn takes_names(framework: usize, arguments: &[String]) -> bool {
         _ => false,
     }
 }
+
+/// The most letters an argument has around the name of a test.
+const AROUND: usize = 12;
 
 /// What a process is run with again, without what is Supercov's.
 fn own(environment: &[String]) -> Vec<String> {
@@ -145,8 +166,7 @@ fn runnables(programs: &[Program]) -> Vec<Runnable> {
     let mut out = Vec::<Runnable>::new();
     for program in programs.iter().filter(|program| !program.cases.is_empty()) {
         let mut rest = program.arguments.clone();
-        let selected = selection(program);
-        if let Some(at) = selected {
+        for at in selection(program).into_iter().rev() {
             rest.remove(at);
         }
         let environment = own(&program.environment);
@@ -182,6 +202,7 @@ fn runnables(programs: &[Program]) -> Vec<Runnable> {
             script: program.framework == 0 && !crate::cpp_build::is_built(Path::new(binary)),
             command,
             start,
+            spent: OnceLock::new(),
             way: AtomicUsize::new(if command { ALONE } else { PRIVATE }),
             lock: RwLock::new(()),
             program: Program {
@@ -200,6 +221,9 @@ type Chosen = Option<Vec<usize>>;
 impl Runnable {
     /// How long these tests took, and the program around them.
     fn took(&self, chosen: &Chosen) -> Duration {
+        if let Some(spent) = self.spent.get() {
+            return *spent;
+        }
         let time = |case: &Case| case.microseconds;
         let tests = match chosen {
             Some(chosen) => chosen.iter().map(|at| time(&self.program.cases[*at])).sum(),
@@ -235,7 +259,7 @@ impl Runnable {
         runs.push((start + cost, chunk));
         let runs = runs.into_iter().map(|(cost, mut chunk)| {
             chunk.sort_unstable();
-            let length = chunk.iter().map(|at| cases[*at].name.len() + 2);
+            let length = chunk.iter().map(|at| cases[*at].name.len() + AROUND);
             let every = chunk.len() == cases.len() && self.whole.is_some();
             let whole = every || length.sum::<usize>() > LONGEST;
             (cost, (!whole).then_some(chunk))
@@ -258,7 +282,7 @@ impl Runnable {
                 .collect::<Vec<_>>(),
         };
         // Without names it runs every test it has.
-        if names.iter().map(|name| name.len() + 2).sum::<usize>() > LONGEST {
+        if names.iter().map(|name| name.len() + AROUND).sum::<usize>() > LONGEST {
             return (arguments, None);
         }
         match self.program.framework {
@@ -277,16 +301,21 @@ impl Runnable {
                 (arguments, None)
             }
             UNITY => (arguments, Some(("SUPERCOV_CPP_TESTS", names.join("\n")))),
+            // In front: what is after `--` is the tests' own.
+            BOOST => {
+                let names = names.into_iter().map(|name| format!("--run_test={name}"));
+                arguments.splice(1..1, names);
+                (arguments, None)
+            }
+            CPPUTEST => {
+                let names = names.into_iter().filter_map(|name| name.split_once('.'));
+                let names = names.flat_map(|(group, name)| ["-sg", group, "-sn", name]);
+                arguments.splice(1..1, names.map(str::to_owned));
+                (arguments, None)
+            }
             _ => (arguments, None),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ended {
-    Passed,
-    Failed,
-    TimedOut,
 }
 
 /// What a run showed.
@@ -295,6 +324,7 @@ struct Ran {
     /// How many tests a framework began, and the name of the last.
     began: usize,
     last: String,
+    time: Duration,
 }
 
 impl Ran {
@@ -304,29 +334,20 @@ impl Ran {
     }
 }
 
-/// Stops what runs too long. A process that waits takes no CPU time.
-#[derive(Default)]
-struct Watch(Mutex<HashMap<i32, Instant>>);
-
-impl Watch {
-    fn patrol(&self, over: &std::sync::atomic::AtomicBool) {
-        while !over.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(10));
-            let now = Instant::now();
-            let running = self.0.lock().expect("what runs");
-            for (process, _) in running.iter().filter(|(_, limit)| **limit < now) {
-                stop(*process);
-            }
-        }
-    }
+/// What tests do without a mutant.
+#[derive(Clone)]
+struct Control {
+    /// Why they do not pass, or nothing where they do.
+    why: Option<String>,
+    /// Whether they took longer than a mutant is given at first.
+    slow: bool,
+    time: Duration,
 }
 
-/// Ends a process and everything it started.
-fn stop(leader: i32) {
-    // SAFETY: the group is the process's own, made for it when it began, and
-    // the process is not waited for before it is out of the watch.
-    unsafe { libc::kill(-leader, libc::SIGKILL) };
-}
+/// How many times what a run is given at first: a mutant that ran out of it,
+/// and what is known to end, whenever it does.
+const LONGER: u32 = 3;
+const LONGEST_YET: u32 = 15;
 
 /// The mutant of a run: its number, and what it is to a program under test.
 type On<'a> = Option<(u32, &'a str)>;
@@ -345,8 +366,8 @@ struct Judge<'a> {
     environment: Vec<(OsString, OsString)>,
     /// One at a time runs what is not one of the programs.
     commands: Mutex<()>,
-    /// Whether these tests pass without a mutant.
-    controls: Mutex<HashMap<(usize, Chosen, usize), bool>>,
+    /// What these tests do without a mutant.
+    controls: Mutex<HashMap<(usize, Chosen, usize), Control>>,
     results: &'a Results,
     runs: AtomicUsize,
 }
@@ -357,17 +378,24 @@ thread_local! {
 
 impl Judge<'_> {
     /// Runs these tests in this way, the shortest once more if they take too
-    /// long: that may be from filling the memory a mutant asks for.
+    /// long: that may be from filling the memory a mutant asks for, or from a
+    /// machine that is busy with something else.
     fn execute(&self, at: usize, chosen: &Chosen, way: usize, on: On) -> Ran {
-        let took = self.programs[at].took(chosen);
-        let ran = self.once(at, chosen, way, on, false);
+        let runnable = &self.programs[at];
+        if runnable.command {
+            let alone = || self.control(at, &None, ALONE).time;
+            runnable.spent.get_or_init(alone);
+        }
+        let took = runnable.took(chosen);
+        let ran = self.once(at, chosen, way, on, 1);
         if ran.ended == Ended::TimedOut && limit(took, way) == LEAST && !self.results.stopped() {
-            return self.once(at, chosen, way, on, true);
+            return self.once(at, chosen, way, on, LONGER);
         }
         ran
     }
 
-    fn once(&self, at: usize, chosen: &Chosen, way: usize, on: On, patient: bool) -> Ran {
+    /// Runs these tests in this way, with so many times what they may take.
+    fn once(&self, at: usize, chosen: &Chosen, way: usize, on: On, times: u32) -> Ran {
         let runnable = &self.programs[at];
         self.runs.fetch_add(1, Ordering::Relaxed);
         let (_shared, _alone) = if way == ALONE {
@@ -394,15 +422,22 @@ impl Judge<'_> {
                     .env("SUPERCOV_CPP_MUTANT", number.to_string())
                     .env(crate::strong_driver::ACTIVE_MUTANT, name);
             }
-            let mut processor = limit(runnable.took(chosen), way);
-            if patient {
+            let mut limits = Limits::of(limit(runnable.took(chosen), way), way == PRIVATE);
+            if times > 1 {
                 let mut set = command.get_envs();
                 if set.any(|(name, value)| name == TUNABLES && value == Some(FILLS.as_ref())) {
                     command.env_remove(TUNABLES);
                 }
-                processor *= 3;
+                limits.processor *= times;
+                limits.wall *= times;
             }
-            let ended = self.start(command, processor, way);
+            if runnable.command && runnable.spent.get().is_none() {
+                // What a script takes that nobody timed.
+                limits = Limits::of(UNKNOWN, false);
+            }
+            let started = Instant::now();
+            let ended = self.watch.run(command, limits);
+            let time = started.elapsed();
             // fault-site: cpp-judge.page
             let told = fs::read(&page).unwrap_or_default();
             yard.restore();
@@ -414,6 +449,7 @@ impl Judge<'_> {
             let text = String::from_utf8_lossy(text);
             Ran {
                 ended,
+                time,
                 began: began as usize,
                 last: text.split_once('\n').map_or("", |(_, name)| name).into(),
             }
@@ -468,7 +504,9 @@ impl Judge<'_> {
         let mut command = Command::new(binary);
         let given = self.environment.iter();
         let given = given.filter(|(name, _)| !name.to_string_lossy().starts_with(OWN));
-        command.arg0(&arguments[0]).env_clear();
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::arg0(&mut command, &arguments[0]);
+        command.env_clear();
         for (name, value) in given {
             match value.to_str().filter(|_| runnable.script) {
                 Some(value) => command.env(name, placed(value)),
@@ -486,7 +524,7 @@ impl Judge<'_> {
         }
         // What memory a program is given holds, as `FILLED` has it for variables.
         let tunes = |word: &String| word.starts_with(TUNABLES);
-        if !program.environment.iter().any(tunes) {
+        if cfg!(target_os = "linux") && !program.environment.iter().any(tunes) {
             command.env(TUNABLES, FILLS);
         }
         if let Some((name, value)) = setting {
@@ -503,122 +541,71 @@ impl Judge<'_> {
         command
     }
 
-    fn start(&self, mut command: Command, processor: Duration, way: usize) -> Ended {
-        let wall = (processor * 2).max(Duration::from_secs(2));
-        let timer = libc::itimerval {
-            it_interval: libc::timeval {
-                tv_sec: 0,
-                tv_usec: 0,
-            },
-            it_value: libc::timeval {
-                tv_sec: processor.as_secs() as _,
-                tv_usec: processor.subsec_micros() as _,
-            },
-        };
-        let limited = way == PRIVATE;
-        // SAFETY: `setitimer` and `setrlimit` only change the new process,
-        // and allocate nothing.
-        unsafe {
-            command.pre_exec(move || {
-                #[cfg(target_os = "linux")]
-                if limited {
-                    let memory = libc::rlimit {
-                        rlim_cur: MEMORY,
-                        rlim_max: MEMORY,
-                    };
-                    libc::setrlimit(libc::RLIMIT_AS, &memory);
-                }
-                #[cfg(not(target_os = "linux"))]
-                let _ = limited;
-                // Where Linux hands what a crash leaves to a program, only a
-                // limit of one byte keeps it from doing so.
-                let least = cfg!(target_os = "linux").into();
-                let none = libc::rlimit {
-                    rlim_cur: least,
-                    rlim_max: least,
-                };
-                libc::setrlimit(libc::RLIMIT_CORE, &none);
-                libc::setitimer(libc::ITIMER_PROF, &timer, std::ptr::null_mut());
-                Ok(())
-            });
-        }
-        command.process_group(0);
-        // fault-site: cpp-judge.start
-        let Ok(mut child) = command.launch() else {
-            return Ended::Failed;
-        };
-        let leader = child.id().cast_signed();
-        let registered = crate::child_signal_guard::register_group(&child);
-        let running = || self.watch.0.lock().expect("what runs");
-        running().insert(leader, Instant::now() + wall);
-        // SAFETY: waits for this process without reaping it, so that its
-        // number, and its group's, stay its own until what it left is ended.
-        unsafe {
-            let mut about: libc::siginfo_t = std::mem::zeroed();
-            while libc::waitid(
-                libc::P_PID,
-                child.id(),
-                &mut about,
-                libc::WEXITED | libc::WNOWAIT,
-            ) != 0
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
-            }
-        }
-        running().remove(&leader);
-        stop(leader);
-        drop(registered);
-        match child.wait() {
-            Ok(status) if status.success() => Ended::Passed,
-            Ok(status) if matches!(status.signal(), Some(libc::SIGPROF | libc::SIGKILL)) => {
-                Ended::TimedOut
-            }
-            _ => Ended::Failed,
-        }
-    }
-
-    /// Whether these tests pass in this way without a mutant.
-    fn sound(&self, at: usize, chosen: &Chosen, way: usize) -> bool {
+    /// What these tests do in this way without a mutant.
+    fn control(&self, at: usize, chosen: &Chosen, way: usize) -> Control {
         let key = (at, chosen.clone(), way);
-        let known = |controls: &Mutex<HashMap<_, bool>>| {
-            controls.lock().expect("the controls").get(&key).copied()
+        let known = |controls: &Mutex<HashMap<_, _>>| {
+            controls.lock().expect("the controls").get(&key).cloned()
         };
         if let Some(known) = known(&self.controls) {
             return known;
         }
-        let ran = self.execute(at, chosen, way, None);
-        let sound = ran.ended == Ended::Passed && ran.complete(chosen);
+        let mut ran = self.once(at, chosen, way, None, 1);
+        let slow = ran.ended == Ended::TimedOut;
+        if slow && !self.results.stopped() {
+            // Without a mutant it ends, whenever it does.
+            ran = self.once(at, chosen, way, None, LONGEST_YET);
+        }
+        let why = match &ran.ended {
+            Ended::Passed if ran.complete(chosen) => None,
+            Ended::Passed => Some("not all of its tests ran".to_owned()),
+            Ended::Failed(how) => Some(how.clone()),
+            Ended::TimedOut => Some("it took too long".to_owned()),
+        };
+        let time = ran.time;
+        let control = Control { why, slow, time };
         // What a stop ended says nothing of the tests.
         if !self.results.stopped() {
             let mut controls = self.controls.lock().expect("the controls");
-            controls.insert(key, sound);
+            controls.insert(key, control.clone());
         }
-        sound
+        control
     }
 
     /// How these tests end with the mutant, or nothing where they fail
     /// without it as well; and the way that said so.
-    fn run(&self, at: usize, chosen: &Chosen, on: On) -> Option<(Ran, usize)> {
+    fn run(&self, at: usize, chosen: &Chosen, on: On) -> Result<(Ran, usize), String> {
+        let mut why = None;
         let way = self.programs[at].way.load(Ordering::Relaxed);
         let ways = [PRIVATE, ROOMY, ALONE]
             .into_iter()
             .filter(|next| *next >= way);
         let part = chosen.iter().map(|chosen| (Some(chosen.clone()), way));
         for (chosen, way) in part.chain(ways.map(|way| (None, way))) {
-            let ran = self.execute(at, &chosen, way, on);
+            let mut ran = self.execute(at, &chosen, way, on);
             if self.results.stopped() {
-                return None;
+                break;
             }
-            let shown = ran.complete(&chosen) && ran.ended == Ended::Passed
-                || ran.ended != Ended::Passed && self.sound(at, &chosen, way);
+            let shown = if ran.ended == Ended::Passed {
+                ran.complete(&chosen)
+            } else {
+                let control = self.control(at, &chosen, way);
+                // A machine where the tests take this long may have ended
+                // what only was slow.
+                if ran.ended == Ended::TimedOut && control.slow && control.why.is_none() {
+                    ran = self.once(at, &chosen, way, on, LONGEST_YET);
+                }
+                why = control.why;
+                why.is_none() && ran.complete(&chosen)
+            };
             if shown {
                 self.programs[at].way.fetch_max(way, Ordering::Relaxed);
-                return Some((ran, way));
+                return Ok((ran, way));
             }
         }
         // The next mutant need not find out again.
         self.programs[at].way.fetch_max(ALONE, Ordering::Relaxed);
-        None
+        Err(why.unwrap_or_else(|| "not all of its tests ran".into()))
     }
 
     /// A mutant's verdict, and the program and the way that reached it.
@@ -645,9 +632,12 @@ impl Judge<'_> {
         for (_, at, chosen) in runs {
             let program = &self.programs[at].program;
             out.tests += chosen.as_ref().map_or(program.cases.len(), Vec::len) as u64;
-            let Some((ran, way)) = self.run(at, &chosen, on) else {
-                unsound = Some(at);
-                continue;
+            let (ran, way) = match self.run(at, &chosen, on) {
+                Ok(ran) => ran,
+                Err(why) => {
+                    unsound = Some((at, why));
+                    continue;
+                }
             };
             if ran.ended != Ended::Passed {
                 let of_that_name = |case: &&Case| case.name == ran.last;
@@ -662,11 +652,11 @@ impl Judge<'_> {
             }
         }
         if by.is_none()
-            && let Some(at) = unsound
+            && let Some((at, why)) = unsound
         {
             let program = self.programs[at].program.arguments.join(" ");
             out.status = "error".into();
-            out.reason = Some(format!("`{program}` also fails without a mutant"));
+            out.reason = Some(format!("`{program}` also fails without a mutant ({why})"));
         } else if none {
             out.status = "error".into();
             out.reason = Some("nothing says how its tests are run".into());
@@ -807,6 +797,8 @@ mod tests {
             (GOOGLETEST, "--gtest_filter=A.one", "--gtest_filter=A.two"),
             (DOCTEST, "-tc=A.one", "--test-case=A.two"),
             (CATCH2, "A.one", "A.two"),
+            (BOOST, "--run_test=A/one", "-tA/two"),
+            (CPPUTEST, "-sgA", "-nother"),
         ];
         for (framework, one, two) in each {
             let programs = [
@@ -823,6 +815,11 @@ mod tests {
             assert_eq!(all[0].whole, None);
             assert_eq!(all[1].program.arguments, ["t", "--other"]);
         }
+        let boost = ["t", "--run_test", "A", "-l", "all", "--", "-t", "x"];
+        let boost = only(program(BOOST, &boost, &[("A/one", 1)]));
+        assert_eq!(boost.program.arguments, ["t", "-l", "all", "--", "-t", "x"]);
+        let cpputest = program(CPPUTEST, &["t", "-sg", "A", "-v", "-sn"], &[("A.one", 1)]);
+        assert_eq!(only(cpputest).program.arguments, ["t", "-v"]);
         // Of several tests in one process of Catch2, no word is known to be one.
         let several = program(CATCH2, &["t", "a"], &[("a", 1), ("b", 1)]);
         let several = only(several);
@@ -846,6 +843,12 @@ mod tests {
         let (_, setting) = told(UNITY, &names);
         assert_eq!(setting, Some(("SUPERCOV_CPP_TESTS", "a, b[1]\nc".into())));
         assert_eq!(told(0, &names), (vec!["t".to_owned()], None));
+        let names = [("a/one", 1), ("two", 1), ("d", 1)];
+        let boost = ["t", "--run_test=a/one", "--run_test=two"];
+        assert_eq!(told(BOOST, &names).0, boost);
+        let names = [("A.one", 1), ("B.two", 1), ("B.d", 1)];
+        let cpputest = ["t", "-sg", "A", "-sn", "one", "-sg", "B", "-sn", "two"];
+        assert_eq!(told(CPPUTEST, &names).0, cpputest);
         // Too many to name: all of them run.
         let long = "x".repeat(LONGEST);
         let long = only(program(GOOGLETEST, &["t"], &[(&long, 1), ("a", 1)]));
@@ -876,6 +879,7 @@ mod tests {
     #[test]
     fn a_run_that_left_tests_out_shows_nothing_by_passing() {
         let ran = |ended, began| Ran {
+            time: Duration::ZERO,
             ended,
             began,
             last: String::new(),
@@ -883,6 +887,6 @@ mod tests {
         assert!(ran(Ended::Passed, 2).complete(&Some(vec![3, 4])));
         assert!(!ran(Ended::Passed, 1).complete(&Some(vec![3, 4])));
         assert!(ran(Ended::Passed, 0).complete(&None));
-        assert!(ran(Ended::Failed, 1).complete(&Some(vec![3, 4])));
+        assert!(ran(Ended::Failed(String::new()), 1).complete(&Some(vec![3, 4])));
     }
 }

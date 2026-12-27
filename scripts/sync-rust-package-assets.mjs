@@ -115,6 +115,7 @@ const mappings = [
     "vitest.mjs",
     "vitestBrowser.mjs",
     "vitestCache.cjs",
+    "vitestHooks.cjs",
     "vitestReporter.mjs",
     "vitestStrong.mjs",
     "vitestStrongReporter.mjs",

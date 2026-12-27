@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use object::{Object, ObjectSection};
+use object::{Object, ObjectSection, ObjectSymbol};
 use serde::{Deserialize, Serialize};
 
 use crate::cpp_msvc::{self, Cl};
@@ -86,6 +86,9 @@ pub(crate) struct Compiled {
     /// The project's files in it where it only compiled as the author wrote
     /// them.
     pub(crate) plain: Vec<String>,
+    /// Whether only what was compiled of a file says which mutants it has.
+    #[serde(default)]
+    pub(crate) by_region: bool,
 }
 
 /// The name a program was started by.
@@ -367,8 +370,13 @@ impl Asked {
             compiles: true,
             of_cl: None,
         };
-        if cl.is_some() {
-            let of_cl = cpp_msvc::Asked::of(&arguments);
+        if let Some(cl) = cl {
+            let mut of_cl = cpp_msvc::Asked::of(&arguments);
+            if cl == Cl::Clang && of_cl.loses_its_objects(&arguments) {
+                // Where Microsoft's leaves them.
+                arguments.insert(0, "/Fo./".into());
+                of_cl = cpp_msvc::Asked::of(&arguments);
+            }
             asked.sources.clone_from(&of_cl.sources);
             asked.compiles = of_cl.compiles;
             asked.of_cl = Some(of_cl);
@@ -442,11 +450,14 @@ impl Asked {
             let objects = sources.map(|source| of_cl.object(&source.to_string_lossy()));
             return objects.map(|object| absolute(&object)).collect();
         }
-        if let Some(output) = &self.output {
+        if self.objects
+            && let Some(output) = &self.output
+        {
             return vec![absolute(output)];
         }
         if !self.objects {
-            return vec![absolute(Path::new("a.out"))];
+            let program = self.output.as_deref().map(Path::to_owned);
+            return vec![absolute(&program_of(program, cfg!(windows)))];
         }
         let objects = self.sources.iter().map(|index| {
             let source = Path::new(&self.arguments[*index]);
@@ -454,6 +465,17 @@ impl Asked {
             absolute(Path::new(name.file_name().unwrap_or_default()))
         });
         objects.collect()
+    }
+}
+
+/// The program a compiler writes that was told this name for it, or none.
+fn program_of(name: Option<PathBuf>, on_windows: bool) -> PathBuf {
+    match name {
+        // MinGW's gives it an ending if it has none.
+        Some(name) if on_windows && name.extension().is_none() => name.with_extension("exe"),
+        Some(name) => name,
+        None if on_windows => PathBuf::from("a.exe"),
+        None => PathBuf::from("a.out"),
     }
 }
 
@@ -529,6 +551,7 @@ impl Compile {
             .env(COMPILING, "1")
             // Where Visual Studio wants errors said, past what is read here.
             .env_remove("VS_UNICODE_OUTPUT")
+            .env_remove("SARIF_OUTPUT_PIPE")
             .stderr(Stdio::piped())
             .stdout(match self.cl {
                 // Microsoft's compiler writes its errors there.
@@ -562,7 +585,9 @@ impl Compile {
         };
         let filled = self.place.mutates && self.major().is_some_and(|major| major >= 12);
         let filled = filled.then_some(&FILLED);
-        let guarded = self.place.mutates && !self.asked.arguments.iter().any(is_bare);
+        // MinGW's older ones ask for another library then.
+        let guarded = self.place.mutates && !cfg!(windows);
+        let guarded = guarded && !self.asked.arguments.iter().any(is_bare);
         let guarded = guarded.then_some(&GUARDED);
         let more = quiet.iter().chain(filled).chain(guarded).chain(more);
         self.command(kept.chain(more.map(OsString::from)))
@@ -756,8 +781,10 @@ impl Compile {
         const WITH_A_FILE: [&str; 4] = ["-MF", "-MQ", "-MT", "-o"];
         let local = |path: &str| {
             let path = absolute(Path::new(path));
-            let local = path.strip_prefix(&self.place.root).ok()?;
-            Some(local.to_string_lossy().replace('\\', "/"))
+            // The copy is in the project.
+            let local = path.strip_prefix(&self.place.workspace);
+            let local = local.or_else(|_| path.strip_prefix(&self.place.root));
+            Some(local.ok()?.to_string_lossy().replace('\\', "/"))
         };
         if self.cl.is_some() {
             // It writes nothing then but the names of what it reads.
@@ -766,16 +793,9 @@ impl Compile {
             let told = self.command(arguments).launch_output();
             let told = told.map(|output| [output.stdout, output.stderr].concat());
             let told = String::from_utf8_lossy(&told.unwrap_or_default()).into_owned();
-            let source = self.asked.source().to_string_lossy().into_owned();
-            let own = local(&source).or_else(|| {
-                let path = absolute(Path::new(&source));
-                let path = path.strip_prefix(&self.place.workspace).ok()?;
-                Some(path.to_string_lossy().replace('\\', "/"))
-            });
-            return own
-                .into_iter()
-                .chain(cpp_msvc::included(&told).filter_map(local))
-                .collect();
+            let source = self.asked.source().to_string_lossy();
+            let read = std::iter::once(&*source).chain(cpp_msvc::included(&told));
+            return read.filter_map(local).collect();
         }
         let mut arguments = Vec::new();
         let mut given = self.plain_arguments().into_iter();
@@ -895,6 +915,7 @@ impl Compile {
                 object,
                 files: BTreeMap::new(),
                 plain: plain.clone(),
+                by_region: false,
             };
             let marks = marks(&mut bytes, self.cl == Some(Cl::Microsoft));
             if self.cl == Some(Cl::Microsoft) && !marks.is_empty() {
@@ -902,6 +923,10 @@ impl Compile {
                 let _ = fs::write(&compiled.object, &bytes);
             }
             for mark in marks {
+                if mark == cpp_msvc::BY_REGION {
+                    compiled.by_region = true;
+                    continue;
+                }
                 let place = firsts.partition_point(|(first, ..)| *first <= mark);
                 let Some((first, kept, file)) = firsts[..place].last() else {
                     continue;
@@ -1226,6 +1251,14 @@ fn marks(bytes: &mut [u8], among_directives: bool) -> Vec<u32> {
     let Ok(file) = object::File::parse(&*bytes) else {
         return Vec::new();
     };
+    // What an assembler for Windows, or a template, has a name for.
+    let of_windows = matches!(
+        file.format(),
+        object::BinaryFormat::Coff | object::BinaryFormat::Pe
+    );
+    let symbols = file.symbols().filter(|_| of_windows);
+    let named = symbols.filter_map(|symbol| cpp_msvc::site(symbol.name().ok()?.as_bytes()));
+    let named = named.collect::<Vec<_>>();
     if among_directives {
         let directives = file.section_by_name(".drectve");
         let range = directives.and_then(|section| section.file_range());
@@ -1238,6 +1271,7 @@ fn marks(bytes: &mut [u8], among_directives: bool) -> Vec<u32> {
             text[word.clone()].fill(b' ');
         }
         let mut marks = found.into_iter().map(|(mark, _)| mark).collect::<Vec<_>>();
+        marks.extend(named);
         marks.sort_unstable();
         marks.dedup();
         return marks;
@@ -1248,6 +1282,7 @@ fn marks(bytes: &mut [u8], among_directives: bool) -> Vec<u32> {
         .filter_map(|section| section.data().ok())
         .flat_map(|data| data.as_chunks::<4>().0)
         .map(|number| u32::from_le_bytes(*number))
+        .chain(named)
         .collect::<Vec<_>>();
     marks.sort_unstable();
     marks.dedup();
@@ -1272,6 +1307,31 @@ mod tests {
             ("  ", vec![]),
         ] {
             assert_eq!(words(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_program_and_its_objects_are_where_the_compiler_leaves_them() {
+        let program = |name: Option<&str>, on_windows| {
+            let program = program_of(name.map(PathBuf::from), on_windows);
+            program.to_string_lossy().into_owned()
+        };
+        assert_eq!(program(Some("t"), true), "t.exe");
+        assert_eq!(program(Some("t.bin"), true), "t.bin");
+        assert_eq!(program(Some("t"), false), "t");
+        assert_eq!(program(None, true), "a.exe");
+        assert_eq!(program(None, false), "a.out");
+        for (words, kept) in [
+            (&["a.c", "/Fe:t.exe"][..], true),
+            (&["/c", "a.c"], false),
+            (&["a.c", "/Foout/"], false),
+            // One would take the other's place.
+            (&["x/a.c", "y/a.c"], false),
+        ] {
+            let given = words.iter().map(OsString::from).collect::<Vec<_>>();
+            let first = |cl| Asked::of(&given, Some(cl)).arguments[0].clone();
+            assert_eq!(first(Cl::Clang) == "/Fo./", kept, "{words:?}");
+            assert_eq!(first(Cl::Microsoft), words[0]);
         }
     }
 
@@ -1333,7 +1393,16 @@ mod tests {
             assert_eq!(asked.sources.len(), sources, "{words:?}");
             let names = asked.outputs().into_iter();
             let names = names.map(|path| path.file_name().unwrap().to_owned());
-            assert_eq!(names.collect::<Vec<_>>(), outputs, "{words:?}");
+            let outputs = outputs.into_iter().map(|name| match name {
+                "a" => program_of(Some(name.into()), cfg!(windows)),
+                "a.out" => program_of(None, cfg!(windows)),
+                name => name.into(),
+            });
+            assert_eq!(
+                names.collect::<Vec<_>>(),
+                outputs.collect::<Vec<_>>(),
+                "{words:?}"
+            );
         }
         let place = Place {
             workspace: std::env::current_dir().unwrap(),
