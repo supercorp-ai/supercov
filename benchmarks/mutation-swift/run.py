@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""One package of the Swift benchmark: Swift's usual tools and Supercov, one machine, in turns.
+
+usage: run.py <package> <out> [coverage] [mutants]
+
+`coverage` times `swift test` as it is, with the compiler's own coverage and
+under Supercov, each from nothing, again, and after an edit, and compares the
+lines that llvm-cov and Supercov report.
+
+`mutants` times Muter and Supercov on the same files, each from nothing, joins
+their mutants by place and operator, and writes every one they disagree on into
+the package by hand to see what `swift test` says of it.
+
+Needs SUPERCOV_BIN and MUTER, and Swift, git and Python. ROUNDS is how often
+each is timed (default 3), WORK where the packages go.
+"""
+import collections, json, os, re, shutil, signal, statistics, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+NAME, OUT, LEGS = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3:] or ["coverage", "mutants"]
+SPEC = json.load(open(os.path.join(HERE, "projects.json")))[NAME]
+WORK = os.path.abspath(os.environ.get("WORK", "work"))
+SRC = os.path.join(WORK, NAME)
+ROUNDS = int(os.environ.get("ROUNDS", "3"))
+TESTS = SPEC.get("tests", [])
+SUPERCOV = os.environ["SUPERCOV_BIN"]
+ROWS = []
+SUMMARY = {"project": NAME, "commit": SPEC["commit"]}
+
+
+def run(label, cmd, cwd=SRC, env=None, timeout=None):
+    """Runs `cmd`, its output in `<label>.log`, and records how long it took."""
+    start = time.monotonic()
+    log = os.path.join(OUT, label + ".log")
+    with open(log, "wb") as out:
+        process = subprocess.Popen(cmd, cwd=cwd, env={**os.environ, **(env or {})}, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            code = "timeout"
+    row = {"label": label, "seconds": round(time.monotonic() - start, 2), "code": code}
+    text = said(label)
+    for key, pattern in (("xctest", r"Executed (\d+) tests?, with"), ("testing", r"Test run with (\d+) tests?")):
+        found = re.findall(pattern, text)
+        if found:
+            row[key] = max(map(int, found))
+    ROWS.append(row)
+    json.dump(ROWS, open(os.path.join(OUT, "rows.json"), "w"), indent=1)
+    print(json.dumps(row), flush=True)
+    if code != 0:
+        print("".join("    " + line + "\n" for line in text.splitlines()[-25:]), flush=True)
+    return code
+
+
+def said(label):
+    return re.sub(r"\x1b\[[0-9;]*m", "", open(os.path.join(OUT, label + ".log"), errors="replace").read())
+
+
+def median(prefix):
+    times = [row["seconds"] for row in ROWS if re.fullmatch(re.escape(prefix) + r"-\d+(-\d+)?", row["label"])]
+    return round(statistics.median(times), 1) if times else None
+
+
+def in_turn(ways, at):
+    return ways[at % len(ways):] + ways[:at % len(ways)]
+
+
+def fresh(way):
+    """Takes away what a way left, so that its next run is from nothing."""
+    for name in {"plain": [".build-plain"], "llvm-cov": [".build-llvm-cov"], "supercov": [".supercov"]}[way]:
+        shutil.rmtree(os.path.join(SRC, name), ignore_errors=True)
+
+
+def edit(text):
+    path = os.path.join(SRC, SPEC["edit"])
+    before = open(path).read().split("\n// benchmark\n")[0]
+    open(path, "w").write(before + (f"\n// benchmark\nfileprivate func __benchmark() -> Int {{ {text} }}\n" if text else ""))
+
+
+def coverage():
+    commands = {
+        "plain": ["swift", "test", "--scratch-path", ".build-plain"],
+        "llvm-cov": ["swift", "test", "--enable-code-coverage", "--scratch-path", ".build-llvm-cov"],
+        "supercov": [SUPERCOV, "--", "swift", "test"],
+    }
+    ways = list(commands)
+    for at in range(ROUNDS):
+        for way in in_turn(ways, at):
+            fresh(way)
+            run(f"{way}-first-{at}", commands[way])
+        for again in range(3):
+            for way in in_turn(ways, at + again):
+                run(f"{way}-again-{at}-{again}", commands[way])
+        if at == 0:
+            compare_lines()
+        edit(at + 1)
+        for way in in_turn(ways, at + 1):
+            run(f"{way}-edit-{at}", commands[way])
+        edit(None)
+    SUMMARY["coverage"] = {step: {way: median(f"{way}-{step}") for way in ways} for step in ("first", "again", "edit")}
+
+
+def compare_lines():
+    """The lines that both report, of one run of each."""
+    scratch = ["--scratch-path", ".build-llvm-cov"]
+    base = os.path.realpath(subprocess.check_output(["swift", "build", "--show-bin-path", *scratch], cwd=SRC).decode().strip())
+    objects = []
+    for name in sorted(os.listdir(base)):
+        path = os.path.join(base, name)
+        if os.path.isfile(path) and not name.endswith((".json", ".o", ".a")):
+            data = open(path, "rb").read()
+            if data[:4] == b"\x7fELF" and b"__llvm_covmap" in data:
+                objects += ["-object", path] if objects else [path]
+    theirs, ours = (os.path.join(OUT, name) for name in ("llvm-cov.lcov", "supercov.lcov"))
+    export = ["llvm-cov", "export", "-format=lcov", *objects, "-instr-profile", os.path.join(base, "codecov/default.profdata"), "-ignore-filename-regex", r"\.build|/Tests/|DerivedSources"]
+    with open(theirs, "wb") as out:
+        subprocess.run(export, cwd=SRC, stdout=out, check=True)
+    subprocess.run([SUPERCOV, "runs", "report", "--format", "lcov", "--output", ours], cwd=SRC, check=True)
+    run("lines", [sys.executable, os.path.join(HERE, "lines.py"), theirs, ours, SRC, os.path.join(OUT, "lines.json")])
+    SUMMARY["lines"] = json.load(open(os.path.join(OUT, "lines.json")))["result"]
+
+
+def files():
+    found = []
+    for place in SPEC["mutate"]:
+        for folder, _, names in os.walk(os.path.join(SRC, place)):
+            found += [os.path.relpath(os.path.join(folder, name), SRC) for name in names if name.endswith(".swift")]
+    return sorted(found)
+
+
+def supercov(at):
+    fresh("supercov")
+    asked = [word for file in files() for word in ("--file", file)]
+    code = run(f"supercov-mutants-{at}", [SUPERCOV, "mutants", *asked, "--", "swift", "test", *TESTS])
+    if code != 0:
+        raise SystemExit("supercov failed")
+    rows = os.path.join(OUT, f"supercov-{at}.jsonl")
+    subprocess.run([SUPERCOV, "runs", "latest", "mutants", "--format", "jsonl", "--output", rows], cwd=SRC, check=True, stdout=subprocess.DEVNULL)
+    found = [json.loads(line) for line in open(rows)]
+    return [row for row in found if row.get("file") in set(files())]
+
+
+def commented(copy, pristine, wanted):
+    """Writes the files with Muter's comments, and returns the lines that were added."""
+    added = {}
+    for name, text in pristine.items():
+        out, added[name] = [], []
+        for number, line in enumerate(text.split("\n"), 1):
+            if number in wanted.get(name, {}):
+                out.append("// muter:disable next-line " + ", ".join(sorted(wanted[name][number])))
+                added[name].append(number)
+            out.append(line)
+        open(os.path.join(copy, name), "w").write("\n".join(out))
+    return added
+
+
+def original(added, line):
+    """A line of the commented file as a line of the package's."""
+    for before, number in enumerate(added):
+        if number + before >= line:
+            return line - before
+    return line - len(added)
+
+
+def enclosing(text, at):
+    """The mutant whose code of Muter's is around a place."""
+    begin = text.rfind("\n", 0, at) + 1
+    own = list(re.finditer(r"__SwiftMutator\.activeMutant == (\d+)", text[begin:(text.find("\n", at) + 1 or len(text) + 1) - 1]))
+    if own:
+        return int(min(own, key=lambda it: abs(it.start() - (at - begin)))[1])
+    for match in reversed(list(re.finditer(r"activeMutant == (\d+)\s*\{", text[:at]))):
+        depth = 1
+        for letter in text[match.end():at]:
+            depth += (letter == "{") - (letter == "}")
+            if depth == 0:
+                break
+        if depth > 0:
+            return int(match[1])
+    return None
+
+
+def prepare(copy, refused):
+    """What a user has to do before Muter runs: turn off, by a comment, each of its mutants that does not compile.
+
+    Supercov's list of what the compiler refused saves rounds here. It is not timed.
+    """
+    # On Linux `muter init` waits without end where it finds an Xcode project.
+    for name in os.listdir(copy):
+        if name.endswith(".xcodeproj") or name == "Xcode":
+            shutil.rmtree(os.path.join(copy, name))
+    run("muter-init", [os.environ["MUTER"], "init"], cwd=copy, timeout=300)
+    conf = os.path.join(copy, "muter.conf.yml")
+    base = open(conf).read()
+    pristine = {name: open(os.path.join(copy, name)).read() for name in files()}
+    wanted = {}
+    for row in refused:
+        wanted.setdefault(row["file"], {}).setdefault(row["span"]["start"][0], set()).add(row["mutator"])
+    others = [os.path.relpath(os.path.join(folder, name), copy) for folder, _, names in os.walk(copy) if "/.build" not in folder for name in names if name.endswith(".swift")]
+    others = ["/" + name for name in others if name not in pristine]
+    left_out, builds = [], False
+    for attempt in range(20):
+        listed = "exclude:\n" + "".join(f"- {json.dumps(name)}\n" for name in others + ["/" + name for name in left_out])
+        added = commented(copy, pristine, wanted)
+        open(conf, "w").write(re.sub(r"exclude:\n(- .*\n)+", lambda _: listed, base))
+        shutil.rmtree(copy + "_mutated", ignore_errors=True)
+        run(f"muter-prepare-{attempt}-plan", [os.environ["MUTER"], "mutate-without-running", "--skip-coverage", "--skip-update-check"], cwd=copy, timeout=1800)
+        mapping = [os.path.join(folder, name) for folder, _, names in os.walk(os.path.dirname(copy)) if "/.build" not in folder for name in names if name == "muter-mappings.json"]
+        if not mapping:
+            break
+        mutants = {one["id"]: (os.path.relpath(one["filePath"], copy + "_mutated"), one["range"]["start"]["line"], one["mutationOperatorId"]) for group in json.load(open(mapping[0]))["mappings"] for one in group["mappings"]}
+        os.remove(mapping[0])
+        label = f"muter-prepare-{attempt}-build"
+        if run(label, ["swift", "build", "--build-tests", "--scratch-path", os.path.join(os.path.dirname(copy), "build")], cwd=copy + "_mutated", timeout=1200) == 0:
+            builds = True
+            break
+        new, elsewhere = 0, set()
+        for file, line, column in {(it[1], int(it[2]), int(it[3])) for it in re.finditer(r"^(/[^\n:]+\.swift):(\d+):(\d+): error: ", said(label), re.M)}:
+            if "_mutated/" not in file:
+                continue
+            text = open(file, errors="replace").read()
+            number = enclosing(text, sum(len(it) + 1 for it in text.split("\n")[:line - 1]) + column)
+            if number not in mutants:
+                elsewhere.add(os.path.relpath(file, copy + "_mutated"))
+                continue
+            name, at, operator = mutants[number]
+            off = wanted.setdefault(name, {}).setdefault(original(added[name], at - 1), set())
+            new += operator not in off
+            off.add(operator)
+        # What Muter's own import breaks is no mutant's fault.
+        more = [name for name in sorted(elsewhere) if name in pristine and name not in left_out]
+        if not new and not more:
+            break
+        left_out += [] if new else more
+    added = commented(copy, pristine, wanted)
+    arguments = "arguments:\n- test\n" + "".join(f"- {word}\n" for word in TESTS)
+    open(conf, "w").write(base.replace("arguments:\n- test\n", arguments) + f"mutationTestWorkers: {max(1, (os.cpu_count() or 2) // 2)}\n")
+    shutil.rmtree(copy + "_mutated", ignore_errors=True)
+    shutil.rmtree(os.path.join(os.path.dirname(copy), "build"), ignore_errors=True)
+    SUMMARY["muter prepared"] = {"builds": builds, "rounds": attempt + 1, "turned off": sum(len(off) for it in wanted.values() for off in it.values()), "files left out": left_out}
+    print(json.dumps(SUMMARY["muter prepared"]), flush=True)
+    return added, [name for name in files() if name not in left_out]
+
+
+def muter(at, ready, chosen):
+    folder = os.path.join(WORK, "muter", str(at))
+    shutil.rmtree(folder, ignore_errors=True)
+    copy = os.path.join(folder, NAME)
+    shutil.copytree(ready, copy, symlinks=True)
+    report = os.path.join(OUT, f"muter-{at}.json")
+    run(f"muter-mutants-{at}", [os.environ["MUTER"], "run", *[word for name in chosen for word in ("--files-to-mutate", name)], "--format", "stryker", "--output", report, "--skip-update-check", "-c", os.path.join(copy, "muter.conf.yml")],
+        cwd=copy, timeout=int(os.environ.get("MUTER_LIMIT", "7200")))
+    shutil.rmtree(folder, ignore_errors=True)
+    return json.load(open(report)) if os.path.exists(report) else None
+
+
+THEIRS = {"Killed": "killed", "Survived": "survived", "Timeout": "killed", "RuntimeError": "killed", "NoCoverage": "survived"}
+OURS = {"killed": "killed", "survived": "survived", "timeout": "killed", "no-coverage": "survived"}
+
+
+def join(report, rows, added):
+    theirs, ours = {}, {}
+    for name, file in report["files"].items():
+        for one in file["mutants"]:
+            if one["status"] != "Ignored":
+                # Muter's range of a ternary begins where the whole expression does.
+                place = one["location"]["end" if one["mutatorName"] == "SwapTernary" else "start"]
+                theirs[(name, original(added.get(name, []), place["line"]), place["column"], one["mutatorName"])] = one["status"]
+    for row in rows:
+        place = row["span"]["end" if row["mutator"] == "SwapTernary" else "start"]
+        ours[(row["file"], *place, row["mutator"])] = row
+    both = sorted(set(theirs) & set(ours))
+    differ, same, unjudged = [], 0, 0
+    for key in both:
+        one, other = THEIRS.get(theirs[key]), OURS.get((ours[key].get("strong") or {}).get("status"))
+        if one is None or other is None:
+            unjudged += 1
+        elif one == other:
+            same += 1
+        else:
+            differ.append({"at": key, "muter": theirs[key], "supercov": ours[key]["strong"]["status"], "row": ours[key]})
+    alone = lambda keys: dict(collections.Counter(key[3] for key in keys))
+    return {"muter": len(theirs), "supercov": len(ours), "joined": len(both), "same": same, "no verdict of one": unjudged,
+            "only muter": alone(set(theirs) - set(ours)), "only supercov": alone(set(ours) - set(theirs))}, differ
+
+
+def by_hand(differ):
+    """What `swift test` says of each with nothing but the mutant in the package."""
+    scratch = ["--scratch-path", ".build-hand"]
+    test = ["swift", "test", *scratch, *TESTS]
+    run("hand-plain", test)
+    limit = max(120.0, 5 * ROWS[-1]["seconds"])
+    for number, one in enumerate(differ):
+        row, path = one.pop("row"), os.path.join(SRC, one["at"][0])
+        source = open(path, "rb").read()
+        starts = [0] + [at + 1 for at, letter in enumerate(source) if letter == 10]
+        begin, end = (starts[line - 1] + column - 1 for line, column in (row["span"]["start"], row["span"]["end"]))
+        one |= {"original": row["original"], "replacement": row["replacement"], "by hand": []}
+        try:
+            open(path, "wb").write(source[:begin] + row["replacement"].encode() + source[end:])
+            if run(f"hand-{number}-build", ["swift", "build", "--build-tests", *scratch]) != 0:
+                one["by hand"].append("does not compile")
+                continue
+            for again in range(3):
+                code = run(f"hand-{number}-test-{again}", test, timeout=limit)
+                one["by hand"].append("survived" if code == 0 else "killed")
+        finally:
+            open(path, "wb").write(source)
+    return differ
+
+
+def mutants():
+    rows = supercov("warm")
+    refused = [row for row in rows if (row.get("strong") or {}).get("status") in ("unviable", "error")]
+    ready = os.path.join(WORK, "muter", "ready", NAME)
+    shutil.rmtree(os.path.dirname(ready), ignore_errors=True)
+    shutil.copytree(SRC, ready, symlinks=True, ignore=lambda _, names: [name for name in names if name.startswith(".build") or name == ".supercov"])
+    added, chosen = prepare(ready, refused)
+    report = None
+    for at in range(ROUNDS):
+        turns = [lambda: muter(at, ready, chosen), lambda: supercov(at)]
+        done = [turn() for turn in (turns if at % 2 == 0 else turns[::-1])]
+        report = report or next((it for it in done if isinstance(it, dict)), None)
+    SUMMARY["mutants seconds"] = {"muter": median("muter-mutants"), "supercov": median("supercov-mutants")}
+    SUMMARY["supercov verdicts"] = dict(collections.Counter((row.get("strong") or {}).get("status") for row in rows))
+    if report:
+        SUMMARY["joined"], differ = join(report, rows, added)
+        print(json.dumps(SUMMARY["joined"]), flush=True)
+        SUMMARY["differ"] = by_hand(differ)
+
+
+os.makedirs(OUT, exist_ok=True)
+os.makedirs(SRC, exist_ok=True)
+for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{SPEC['repo']}.git"], ["fetch", "-q", "--depth", "1", "origin", SPEC["commit"]], ["checkout", "-q", "FETCH_HEAD"]):
+    subprocess.run(["git", *words], cwd=SRC, check=True)
+open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
+try:
+    for leg in LEGS:
+        {"coverage": coverage, "mutants": mutants}[leg]()
+finally:
+    json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
+print(json.dumps(SUMMARY, indent=1))
