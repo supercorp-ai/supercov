@@ -281,6 +281,116 @@ fn a_csharp_run_s_mutants_are_listed_with_it_or_after_it() {
     }
 }
 
+/// A library and its NUnit tests, committed: what a mutant can do to a test,
+/// one method each.
+fn tested(label: &str, framework: &str) -> Project {
+    let project = project(
+        label,
+        framework,
+        &[
+            (
+                "src/Shop/Price.cs",
+                "using System;\nusing System.Threading;\n\nnamespace Shop;\n\npublic static class Price\n{\n    static readonly int Rate = 1 + 1;\n    static int seen = 0;\n\n    public static int Double(int n) => n * Rate;\n    public static int Unnoticed(int n) => n + 5;\n    public static int Sum(int n)\n    {\n        var sum = 0;\n        for (var i = 0; i < n; i++) sum += i;\n        return sum;\n    }\n    public static void Open(ManualResetEventSlim gate)\n    {\n        gate.Set();\n    }\n    public static void Leave(int n)\n    {\n        if (n < 0) Environment.FailFast(\"left\");\n    }\n    public static bool Once() => seen++ == 0;\n    public static string Name(string? name) => name ?? throw new ArgumentException(\"no name\");\n}\n",
+            ),
+            (
+                "tests/Checks/Checks.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>FRAMEWORK</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.12.0\" />\n    <PackageReference Include=\"NUnit\" Version=\"4.3.2\" />\n    <PackageReference Include=\"NUnit3TestAdapter\" Version=\"4.6.0\" />\n    <ProjectReference Include=\"../../src/Shop/Shop.csproj\" />\n  </ItemGroup>\n</Project>\n",
+            ),
+            (
+                "tests/Checks/Program.cs",
+                "using System.Threading;\nusing NUnit.Framework;\nusing Shop;\n\nnamespace Checks;\n\npublic class PriceTests\n{\n    [Test] public void Doubles() => Assert.That(Price.Double(4), Is.EqualTo(8));\n    [TestCase(1)]\n    [TestCase(2)]\n    public void Notices(int n) => Assert.That(Price.Unnoticed(n), Is.GreaterThan(-9));\n    [Test] public void Sums() => Assert.That(Price.Sum(4), Is.EqualTo(6));\n    [Test]\n    public void Opens()\n    {\n        using var gate = new ManualResetEventSlim();\n        Price.Open(gate);\n        gate.Wait();\n    }\n    [Test] public void Leaves() => Price.Leave(1);\n    [Test] public void Once() => Price.Once();\n    [Test] public void Names() => Assert.That(Price.Name(\"a\"), Is.EqualTo(\"a\"));\n}\n",
+            ),
+        ],
+    );
+    let checks = "tests/Checks/Checks.csproj";
+    project.edit(checks, "FRAMEWORK", framework);
+    let shop = "src/Shop/Shop.csproj";
+    let nullable = "<Nullable>enable</Nullable></PropertyGroup>";
+    project.edit(shop, "</PropertyGroup>", nullable);
+    project.commit("tests");
+    project
+}
+
+const TESTS: [&str; 4] = ["--", "dotnet", "test", "tests/Checks"];
+const PASS: [&str; 5] = ["runs", "latest", "mutants", "test", "--all"];
+
+/// Each mutant's verdict in the latest run, without its file, and why.
+fn verdicts(project: &Project) -> BTreeMap<String, (String, String)> {
+    let command = ["runs", "latest", "mutants", "--json", "--limit", "0"];
+    let answer = project.supercov(&command).json();
+    let mutants = answer["data"]["mutants"].as_array().unwrap().iter();
+    let judged = mutants.map(|mutant| {
+        let id = mutant["id"].as_str().unwrap();
+        let text = |name: &str| mutant["strong"][name].as_str().unwrap_or("").to_owned();
+        let id = id.strip_prefix("src/Shop/Price.cs:").unwrap_or(id);
+        (id.to_owned(), (text("status"), text("reason")))
+    });
+    judged.collect()
+}
+
+/// Each mutant is tried against the tests that reach it, all in one build.
+#[test]
+fn a_csharp_run_s_mutants_are_tried() {
+    let Some(framework) = framework() else {
+        return;
+    };
+    let project = tested("csharp-strong", &framework);
+    project.supercov(&TESTS).succeeds();
+    let pass = project.supercov(&PASS);
+    let said = pass.stderr();
+    assert!(said.contains("test(s) run without a mutant in"), "{said}");
+    pass.succeeds();
+    let judged = verdicts(&project);
+    for (id, status, why) in [
+        // A value that is made once, whichever test comes first.
+        ("8:32-8:37:ArithmeticOperator:-", "killed", ""),
+        ("11:40-11:48:ArithmeticOperator:/", "killed", ""),
+        ("12:43-12:48:ArithmeticOperator:-", "survived", ""),
+        (
+            "16:32-16:35:UpdateOperator:--",
+            "timeout",
+            "a loop turned over",
+        ),
+        (
+            "21:9-21:20:CallExpression:empty",
+            "timeout",
+            "Checks.PriceTests.Opens did not end in time",
+        ),
+        (
+            "25:13-25:18:EqualityOperator:>",
+            "killed",
+            "the process of its tests ended: ",
+        ),
+        (
+            "25:13-25:18:ConditionalExpression:negated",
+            "killed",
+            "the process of its tests ended: ",
+        ),
+        ("27:34-27:45:EqualityOperator:!=", "survived", ""),
+        (
+            "28:84-28:93:StringLiteral:empty",
+            "survived",
+            "no test evaluates it",
+        ),
+    ] {
+        let found = judged.get(id);
+        let is_it = |(is, because): &&(String, String)| is == status && because.contains(why);
+        assert!(
+            found.is_some_and(|it| is_it(&it)),
+            "{id}: {found:?} in {judged:#?}"
+        );
+    }
+    // Nothing is built when it is asked for again, and the same comes of it.
+    project.supercov(&PASS).succeeds();
+    let statuses = |judged: &BTreeMap<String, (String, String)>| {
+        let own = judged
+            .iter()
+            .map(|(id, (status, _))| (id.clone(), status.clone()));
+        own.collect::<Vec<_>>()
+    };
+    assert_eq!(statuses(&verdicts(&project)), statuses(&judged));
+}
+
 /// The command's exit code is the run's, and what ran in one that failed is
 /// no evidence that anything works.
 #[test]
