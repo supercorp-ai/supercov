@@ -211,13 +211,15 @@ fn can_be_assigned(expression: &Expression) -> bool {
 }
 
 /// Whether an expression reads a property or calls a method, which can do
-/// more than give a value.
+/// more than give a value. `$a->b(...)`, which calls nothing yet, is a call too
+/// where Infection looks.
 fn can_do_more(expression: &Expression) -> bool {
-    use mago_syntax::ast::Call;
+    use mago_syntax::ast::{Call, PartialApplication};
     matches!(
         expression,
         Expression::Access(Access::Property(_) | Access::NullSafeProperty(_))
             | Expression::Call(Call::Method(_) | Call::NullSafeMethod(_))
+            | Expression::PartialApplication(PartialApplication::Method(_))
     )
 }
 
