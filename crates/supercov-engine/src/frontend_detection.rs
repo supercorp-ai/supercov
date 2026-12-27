@@ -15,6 +15,7 @@ use crate::project_discovery::expanded_command;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FrontendLanguage {
+    CSharp,
     Cpp,
     Go,
     Jvm,
@@ -96,6 +97,20 @@ fn supported_by_command(
         launched.push((
             FrontendLanguage::Go,
             "the expanded test command launches Go's test pipeline",
+        ));
+    }
+
+    let dotnet_tests = command_tokens.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "nunit3-console" | "vstest.console" | "xunit.console"
+        )
+    }) || has_sequence(command_tokens, &["dotnet", "test"])
+        || has_sequence(command_tokens, &["dotnet", "vstest"]);
+    if dotnet_tests {
+        launched.push((
+            FrontendLanguage::CSharp,
+            "the expanded test command launches a .NET test runner",
         ));
     }
 
@@ -201,6 +216,14 @@ fn supported_by_command(
             "the expanded test command launches a JavaScript test/runtime process",
         ));
     }
+    // `dotnet run` runs tests, a build script that does, or the server that
+    // the tests of another language are for.
+    if launched.is_empty() && command_tokens.iter().any(|token| token == "dotnet") {
+        launched.push((
+            FrontendLanguage::CSharp,
+            "the expanded test command launches .NET",
+        ));
+    }
     launched
 }
 
@@ -237,7 +260,13 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
     // which prepared frontend actually ran.
     if selected.is_empty() {
         let php = crate::php_command::has_tests(root);
+        let dotnet = crate::csharp_project::is_here(root);
         let candidates = [
+            (
+                FrontendLanguage::CSharp,
+                dotnet,
+                "a .NET solution or project exists and the test command is opaque",
+            ),
             (
                 FrontendLanguage::Go,
                 regular_file(&root.join("go.mod")),
@@ -285,8 +314,10 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
             ),
             (
                 FrontendLanguage::JavaScript,
-                // A PHP application has one for what it builds its pages with.
-                regular_file(&root.join("package.json")) && (!php || package_runs_tests(root)),
+                // An application of either has one for what it builds its
+                // pages with.
+                regular_file(&root.join("package.json"))
+                    && (!(dotnet || php) || package_runs_tests(root)),
                 "package.json exists and the test command is opaque",
             ),
         ];
@@ -356,7 +387,6 @@ pub fn detect_unsupported_ecosystem(
     let expanded = expanded_command(root, command);
     let command_tokens = tokens(&expanded);
     let by_command: &[(&str, &[&str])] = &[
-        (".NET", &["dotnet"]),
         ("Elixir", &["mix"]),
         ("Swift", &["swift"]),
         ("Dart/Flutter", &["flutter", "dart"]),
@@ -364,11 +394,11 @@ pub fn detect_unsupported_ecosystem(
     let launched = by_command
         .iter()
         .flat_map(|(language, runners)| runners.iter().map(move |runner| (*language, *runner)))
-        // `go test`, `swift test`, `mix test`, `dotnet test`, `gradle
-        // test`: the runner word alone is too common in shell text, so
-        // require the test-launch shape for single-word runners.
+        // `go test`, `swift test`, `mix test`, `gradle test`: the runner
+        // word alone is too common in shell text, so require the
+        // test-launch shape for single-word runners.
         .find(|(_, runner)| {
-            if matches!(*runner, "go" | "swift" | "mix" | "dotnet") {
+            if matches!(*runner, "go" | "swift" | "mix") {
                 has_sequence(&command_tokens, &[runner, "test"])
             } else {
                 command_tokens.iter().any(|token| token == runner)
@@ -684,6 +714,36 @@ mod tests {
         }
     }
 
+    /// A .NET application has a `package.json` for what it builds its pages
+    /// with: it is JavaScript's too where that has tests.
+    #[test]
+    fn a_dotnet_solution_decides_where_the_command_says_nothing() {
+        let root = fixture("dotnet");
+        fs::write(root.join("Shop.sln"), "").unwrap();
+        let command = ["make".to_owned(), "test".to_owned()];
+        for (manifest, languages) in [
+            (None, vec![FrontendLanguage::CSharp]),
+            (Some("no JSON"), vec![FrontendLanguage::CSharp]),
+            (Some("{}"), vec![FrontendLanguage::CSharp]),
+            (
+                Some(r#"{"scripts": {"build": "vite build", "more": 1}}"#),
+                vec![FrontendLanguage::CSharp],
+            ),
+            (
+                Some(r#"{"scripts": {"build": "vite build", "check": "vitest run"}}"#),
+                vec![FrontendLanguage::CSharp, FrontendLanguage::JavaScript],
+            ),
+        ] {
+            if let Some(manifest) = manifest {
+                fs::write(root.join("package.json"), manifest).unwrap();
+            }
+            let detected = detect_frontends(&root, &command);
+            assert_eq!(detected.frontends, languages, "{manifest:?}");
+        }
+        assert!(detect_unsupported_ecosystem(&root, &command).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn an_explicit_unsupported_command_is_authoritative_over_manifests() {
         let root = fixture("swift-with-package-json");
@@ -769,6 +829,13 @@ mod tests {
             ("ruby -Itest a.rb", vec![Ruby]),
             ("ruby -ispec a.rb", vec![Ruby]),
             ("ruby script.rb", vec![]),
+            ("dotnet test Shop.sln", vec![CSharp]),
+            ("dotnet vstest Shop.Tests.dll", vec![CSharp]),
+            ("vstest.console.exe Shop.Tests.dll", vec![CSharp]),
+            ("dotnet run --project tests/Shop.Tests", vec![CSharp]),
+            // The server that another language's tests are for.
+            ("dotnet run & npx playwright test", vec![JavaScript]),
+            ("dotnet test && npx vitest run", vec![CSharp, JavaScript]),
             ("playwright-ct test", vec![JavaScript]),
             ("ts-node a.ts", vec![JavaScript]),
             ("make test", vec![]),
