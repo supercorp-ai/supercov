@@ -535,8 +535,10 @@ mod tests {
                 "tree/.dart_tool",
             ),
         ] {
-            // Another call makes links there.
-            if cfg!(windows) && fault.contains("symlink") {
+            // Another call makes links there, and one that is not removed as a
+            // file is removed as a directory.
+            let of_a_link = fault.contains("symlink") || fault.contains("remove-file");
+            if cfg!(windows) && of_a_link {
                 continue;
             }
             let outer = directory(&[
