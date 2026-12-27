@@ -57,5 +57,6 @@ Supercov's own, each found in the corpus:
 - the body of a loop on the line after it, which read as a statement of its own;
 - `as String?` before a block comment, which took the `?` in;
 - `listOf<String>("a")` as a call, not two comparisons;
+- `!a.b()` as `!(a.b())`, and `!initialized ->` in a `when`, which read as `!in`;
 - `else if condition ->` in a `when`, `a.(b)()`, and a comma after the last type
   argument or parameter.

@@ -16,6 +16,7 @@ enum TokenType {
     SET,
     DOLLAR,
     ACCESSOR_SEMI,
+    NOT_IN,
 };
 
 #define MAX_WORD_SIZE 16
@@ -514,7 +515,7 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
         skip(lexer);
     }
 
-    if (valid_symbols[NOT_IS]) {
+    if (valid_symbols[NOT_IS] || valid_symbols[NOT_IN]) {
         if (lexer->lookahead == '!') {
             advance(lexer);
         continue_not_is_from_semi:
@@ -525,6 +526,13 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
                     lexer->result_symbol = NOT_IS;
                     lexer->mark_end(lexer);
                     return !iswalnum(lexer->lookahead);
+                }
+                // `!initialized` is no `!in`.
+                if (lexer->lookahead == 'n' && valid_symbols[NOT_IN]) {
+                    advance(lexer);
+                    lexer->result_symbol = NOT_IN;
+                    lexer->mark_end(lexer);
+                    return !iswalnum(lexer->lookahead) && lexer->lookahead != '_';
                 }
             }
         }
