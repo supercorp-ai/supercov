@@ -46,6 +46,17 @@ const SPAWN: u64 = 3_000;
 /// little to wait for a loop that does not end.
 const LEAST: Duration = Duration::from_millis(200);
 
+/// How much CPU time tests that took this long may take.
+fn limit(took: Duration, way: usize) -> Duration {
+    (took * if way == PRIVATE { 10 } else { 40 }).max(LEAST)
+}
+
+/// What the C library of Linux reads its settings from.
+const TUNABLES: &str = "GLIBC_TUNABLES";
+
+/// The one that fills what memory a program is given.
+const FILLS: &str = "glibc.malloc.perturb=85";
+
 /// The memory a program may have at first.
 #[cfg(target_os = "linux")]
 const MEMORY: u64 = 4 << 30;
@@ -345,8 +356,18 @@ thread_local! {
 }
 
 impl Judge<'_> {
-    /// Runs these tests in this way.
+    /// Runs these tests in this way, the shortest once more if they take too
+    /// long: that may be from filling the memory a mutant asks for.
     fn execute(&self, at: usize, chosen: &Chosen, way: usize, on: On) -> Ran {
+        let took = self.programs[at].took(chosen);
+        let ran = self.once(at, chosen, way, on, false);
+        if ran.ended == Ended::TimedOut && limit(took, way) == LEAST && !self.results.stopped() {
+            return self.once(at, chosen, way, on, true);
+        }
+        ran
+    }
+
+    fn once(&self, at: usize, chosen: &Chosen, way: usize, on: On, patient: bool) -> Ran {
         let runnable = &self.programs[at];
         self.runs.fetch_add(1, Ordering::Relaxed);
         let (_shared, _alone) = if way == ALONE {
@@ -373,7 +394,15 @@ impl Judge<'_> {
                     .env("SUPERCOV_CPP_MUTANT", number.to_string())
                     .env(crate::strong_driver::ACTIVE_MUTANT, name);
             }
-            let ended = self.start(command, runnable.took(chosen), way);
+            let mut processor = limit(runnable.took(chosen), way);
+            if patient {
+                let mut set = command.get_envs();
+                if set.any(|(name, value)| name == TUNABLES && value == Some(FILLS.as_ref())) {
+                    command.env_remove(TUNABLES);
+                }
+                processor *= 3;
+            }
+            let ended = self.start(command, processor, way);
             // fault-site: cpp-judge.page
             let told = fs::read(&page).unwrap_or_default();
             yard.restore();
@@ -456,9 +485,9 @@ impl Judge<'_> {
             };
         }
         // What memory a program is given holds, as `FILLED` has it for variables.
-        let tunes = |word: &String| word.starts_with("GLIBC_TUNABLES=");
+        let tunes = |word: &String| word.starts_with(TUNABLES);
         if !program.environment.iter().any(tunes) {
-            command.env("GLIBC_TUNABLES", "glibc.malloc.perturb=85");
+            command.env(TUNABLES, FILLS);
         }
         if let Some((name, value)) = setting {
             command.env(name, value);
@@ -474,9 +503,7 @@ impl Judge<'_> {
         command
     }
 
-    fn start(&self, mut command: Command, took: Duration, way: usize) -> Ended {
-        let times = if way == PRIVATE { 10 } else { 40 };
-        let processor = (took * times).max(LEAST);
+    fn start(&self, mut command: Command, processor: Duration, way: usize) -> Ended {
         let wall = (processor * 2).max(Duration::from_secs(2));
         let timer = libc::itimerval {
             it_interval: libc::timeval {
