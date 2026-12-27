@@ -123,25 +123,23 @@ impl Sdk {
         engines.find(|engine| engine.is_dir())
     }
 
-    /// The compiler and the program that runs it.
-    fn compiler(&self, flutter: bool) -> Option<(PathBuf, PathBuf)> {
-        let ours = self.dart.join("bin/snapshots");
-        let engine = self.engine().filter(|_| flutter);
-        let places = engine.into_iter().chain([ours]).collect::<Vec<_>>();
-        let ahead = ("frontend_server_aot.dart.snapshot", "dartaotruntime");
-        [ahead, ("frontend_server.dart.snapshot", "dart")]
-            .into_iter()
-            .flat_map(|(snapshot, program)| {
-                let places = places.iter();
-                places.map(move |place| (self.program(program), place.join(snapshot)))
-            })
-            .find(|(program, snapshot)| program.is_file() && snapshot.is_file())
+    /// The compiler and the program that runs it: the Dart SDK's, also for
+    /// Flutter, whose engines hold others that need not run here.
+    fn compiler(&self) -> Option<(PathBuf, PathBuf)> {
+        let snapshots = self.dart.join("bin/snapshots");
+        [
+            ("frontend_server_aot.dart.snapshot", "dartaotruntime"),
+            ("frontend_server.dart.snapshot", "dart"),
+        ]
+        .into_iter()
+        .map(|(snapshot, program)| (self.program(program), snapshots.join(snapshot)))
+        .find(|(program, snapshot)| program.is_file() && snapshot.is_file())
     }
 
     /// The command that keeps the compiler running, for a program of Flutter's
     /// or of Dart's, that writes what it compiles to `output`.
     fn compile(&self, flutter: bool, packages: &Path, output: &Path) -> Result<Command, String> {
-        let (program, snapshot) = self.compiler(flutter).ok_or_else(|| {
+        let (program, snapshot) = self.compiler().ok_or_else(|| {
             format!(
                 "the Dart SDK at {} has no compiler in it",
                 self.dart.display()
@@ -160,6 +158,9 @@ impl Sdk {
                 "--track-widget-creation"
             }
         });
+        if snapshot.ends_with("frontend_server.dart.snapshot") {
+            command.arg("--disable-dart-dev");
+        }
         command.arg(&snapshot).arg("--sdk-root");
         match (&self.flutter, place) {
             (Some(root), Some(place)) => {
@@ -282,6 +283,8 @@ pub(crate) struct Compiler {
     _registered: crate::child_signal_guard::RegisteredChild,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    /// Where it says what is wrong with itself.
+    log: PathBuf,
     times: usize,
 }
 
@@ -300,14 +303,17 @@ impl Compiler {
         packages: &Path,
         output: &Path,
         directory: &Path,
-        log: std::fs::File,
+        log: PathBuf,
     ) -> Result<Self, String> {
         let mut command = sdk.compile(flutter, packages, output)?;
+        // fault-site: dart-compiler.create-log
+        let said = fs::open_with(std::fs::OpenOptions::new().create(true).append(true), &log)
+            .map_err(|error| format!("{}: {error}", log.display()))?;
         command
             .current_dir(directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(log);
+            .stderr(said);
         // fault-site: dart-compiler.start
         let started = command.launch();
         let mut child = started.map_err(|error| format!("the Dart compiler: {error}"))?;
@@ -316,6 +322,7 @@ impl Compiler {
             input: child.stdin.take().expect("piped"),
             output: BufReader::new(child.stdout.take().expect("piped")),
             child,
+            log,
             times: 0,
         })
     }
@@ -341,7 +348,12 @@ impl Compiler {
     }
 
     fn ask(&mut self, asked: &str) -> Result<Compiled, String> {
-        let ended = || "the Dart compiler ended before it answered".to_owned();
+        let log = &self.log;
+        let ended = || {
+            let said = crate::dart_project::text_of(log);
+            let said = said.lines().take(20).collect::<Vec<_>>().join("\n");
+            format!("the Dart compiler ended before it answered: {said}")
+        };
         let written = self.input.write_all(asked.as_bytes());
         written
             .and_then(|()| self.input.flush())

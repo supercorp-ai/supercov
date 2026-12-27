@@ -651,9 +651,6 @@ impl<'a> Pass<'a> {
         let entry = file_url(&main);
         let log = work.join("compiler.log");
         let output = work.join("output.dill");
-        // fault-site: dart-strong.build.create-log
-        let log = fs::open_with(std::fs::OpenOptions::new().create(true).append(true), &log)
-            .map_err(failed(&log))?;
         let mut compiler =
             Compiler::start(&sdk, flutter, &packages, &output, &self.workspace, log)?;
         let uri = |file: &str| file_url(&self.workspace.join(file));
