@@ -2679,6 +2679,10 @@ fn integration_choice() {
             owners[&workspace.join("src/a.rs")],
             [workspace.join("src/lib.rs")].into_iter().collect()
         );
+        // Without a crate there is no file.
+        let none = BTreeSet::new();
+        let empty = resolve_module_tree(&workspace, &none, &none, |_| None).unwrap();
+        assert!(empty.files.is_empty() && empty.owners.is_empty());
         fs::remove_dir_all(base).unwrap();
     }
 
