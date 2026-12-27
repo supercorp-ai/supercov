@@ -10,12 +10,14 @@
 // runners: processes that a test starts, isolates or forks, tests that fail,
 // are skipped or end their process, a child that is killed, what the command
 // writes, and which tests a change affects. Each runner tests the fixture's
-// mutants too, each of which has one known verdict (VERDICTS below).
+// mutants too, each of which has one known verdict (VERDICTS below),
+// and has each statement its tests ran asked about, by a stand-in for Jev.
 import assert from 'node:assert/strict';
 import { cpSync, globSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { assessWithStandIn } from './assess-with-stand-in.mjs';
 import { composerInstall } from './composer-install.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
@@ -194,9 +196,17 @@ function assertMutants(project, name) {
   assert.equal(killed.length, 45, name);
 }
 
+/** The last run's assertions: each statement is asked about by its test. */
+async function assertAssessed(project, name) {
+  const { status, output } = await assessWithStandIn(binary, project, environment);
+  assert.equal(status, 0, `${name}\n${output}`);
+  assert.match(output, /\b100% asserted \((\d+) of \1 executed statements\)/u, output);
+}
+
 try {
   assert.ok(RUNNERS.some(({ runner }) => !runner), `no PHPUnit for PHP ${version}`);
-  const projects = RUNNERS.map((runner) => {
+  const projects = [];
+  for (const runner of RUNNERS) {
     const project = installed(runner);
     const { command = ['vendor/bin/phpunit'], name } = runner;
     const plain = run(php, command, project);
@@ -207,8 +217,9 @@ try {
     console.log(`[php-coverage] ${name}: each of its 10 tests is told apart, with exact totals`);
     assertMutants(project, name);
     console.log(`[php-coverage] ${name}: each of its 66 mutants has the verdict it should`);
-    return project;
-  });
+    await assertAssessed(project, name);
+    projects.push(project);
+  }
 
   const project = projects[RUNNERS.findLastIndex(({ packages }) => 'phpunit/phpunit' in packages)];
   const phpunit = (suite, ...more) => [php, 'vendor/bin/phpunit', '--testsuite', suite, ...more];

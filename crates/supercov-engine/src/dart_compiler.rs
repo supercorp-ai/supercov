@@ -89,9 +89,9 @@ impl Sdk {
             ["dart", "dart.exe", "dart.bat"].map(|name| directory.join(name))
         });
         for file in found.filter(|file| file.is_file()) {
-            // Homebrew and others put links on the path.
-            // fault-site: dart-compiler.find
-            let Ok(file) = fs::canonicalize(&file) else {
+            // Homebrew and others put links on the path. Dart 3.0 cannot
+            // read a path that starts with Windows's `\\?\`.
+            let Ok(file) = crate::workspace::canonicalize_simplified(&file) else {
                 continue;
             };
             let Some(root) = file.parent().and_then(Path::parent) else {
