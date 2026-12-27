@@ -764,6 +764,7 @@ pub fn code(path: &str, source: &str) -> Option<Code> {
         "kt" | "kts" => kotlin(source),
         "php" => crate::php_outline::outline(source),
         "cs" => Some(crate::csharp_outline::outline(source)),
+        "dart" => crate::dart_outline::outline(source),
         "swift" => Some(crate::swift_outline::outline(source)),
         _ => return None,
     }?;
@@ -2045,6 +2046,7 @@ mod tests {
             ("a.java", "class {"),
             ("a.kt", "fun {"),
             ("a.php", "<?php function {"),
+            ("a.dart", "int f( {"),
         ] {
             let empty = super::code(path, "").unwrap_or_else(|| panic!("{path}"));
             assert!(empty.units.len() <= 1, "{path}: {}", empty.units.len());

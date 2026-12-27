@@ -313,8 +313,9 @@ pub(crate) fn carry(replaced: &Path, copy: &Path) {
     for (place, package) in packages_of(copy) {
         // What the last run recorded is not of the next.
         let _ = fs::remove_dir_all(evidence_in(&place));
+        let is = |file: PathBuf, of: &str| fs::read(file).is_ok_and(|bytes| digest(&bytes) == of);
         let unchanged = package.written.iter().filter(|(path, written)| {
-            fs::read(copy.join(path)).is_ok_and(|bytes| digest(&bytes) == written.from)
+            is(copy.join(path), &written.from) && is(replaced.join(path), &written.to)
         });
         for (path, _) in unchanged {
             let _ = fs::rename(replaced.join(path), copy.join(path));
@@ -366,9 +367,14 @@ impl Build<'_> {
     }
 
     /// Keeps the project's own file of a path that is about to be written to.
-    fn keep(&self, path: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    fn keep(&mut self, path: &str, bytes: &[u8]) -> Result<PathBuf, String> {
         let kept = self.authored(path);
         write(&kept, bytes)?;
+        let written = Written {
+            from: digest(bytes),
+            to: String::new(),
+        };
+        self.package.written.insert(path.to_owned(), written);
         // A link would have what it leads to written to.
         let _ = fs::remove_file(self.copy.join(path));
         Ok(kept)
@@ -926,6 +932,38 @@ package.targets += [
             .or_else(|| self.local(&fs::canonicalize(path).ok()?))
     }
 
+    /// Puts back every file as the project has it, and forgets the rest.
+    fn undo(&self) {
+        for path in self.package.written.keys() {
+            // What cannot be put back the build that comes next reports.
+            let _ = fs::copy(self.authored(path), self.copy.join(path));
+        }
+        let _ = fs::remove_dir_all(&self.place);
+    }
+
+    /// Readies the package and builds it: whether it was built already, and
+    /// what the build said. What the package is made of is known before it is
+    /// built, and so are the edits the compiler refuses.
+    fn all(&mut self) -> Result<(bool, Result<Vec<u8>, Vec<u8>>), String> {
+        self.describe()?;
+        self.ask()?;
+        self.rewrite()?;
+        self.furnish()?;
+        // Where nothing is new, the command's own build has nothing to refuse.
+        let is_built = self.state() == self.package.built;
+        let built = if is_built {
+            Ok(Vec::new())
+        } else {
+            eprintln!("[supercov] building the copy with probes");
+            self.build()?
+        };
+        self.package.built = match built {
+            Ok(_) => self.state(),
+            Err(_) => String::new(),
+        };
+        Ok((is_built, built))
+    }
+
     fn save(&self) -> Result<(), String> {
         let state = serde_json::to_vec(&self.package).expect("plain data serializes");
         write(&self.place.join("state.json"), &state)
@@ -1134,26 +1172,11 @@ fn ready(
     }
     build.package.output = build.local(&plain(&scratch)).unwrap_or_default();
     fs::create_dir_all(evidence_in(&build.place)).map_err(|error| failed(&build.place, error))?;
-    build.describe()?;
-    build.ask()?;
-    build.rewrite()?;
-    build.furnish()?;
-    // What the package is made of is known before it is built, and so are the
-    // edits the compiler refuses.
-    // Where nothing is new, the command's own build has nothing to refuse.
-    let is_built = build.state() == build.package.built;
-    let built = if is_built {
-        Ok(Vec::new())
-    } else {
-        eprintln!("[supercov] building the copy with probes");
-        build.build()?
-    };
-    build.package.built = match built {
-        Ok(_) => build.state(),
-        Err(_) => String::new(),
-    };
-    build.package.took += started.elapsed().as_millis() as u64;
-    build.save()?;
+    let done = build.all().and_then(|done| {
+        build.package.took += started.elapsed().as_millis() as u64;
+        build.save().map(|()| done)
+    });
+    let (is_built, built) = done.inspect_err(|_| build.undo())?;
     match built {
         Err(said) => return Ok(Some(said)),
         Ok(said) => {

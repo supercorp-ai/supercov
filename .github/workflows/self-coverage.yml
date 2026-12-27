@@ -284,6 +284,10 @@ jobs:
           tools: composer:v2
       # The C# tests skip without it, and the C# support then shows as gaps.
       - uses: ./.github/actions/dotnet-sdk
+      # The Dart tests skip without it, and the Dart support then shows as gaps.
+      - uses: ./.github/actions/flutter
+        with:
+          version: "3.50.4"
       # Nor do the Swift ones run without it.
       - uses: ./.github/actions/swift-toolchain
       # The Bun tests skip without it, and the map would then say they run
@@ -566,6 +570,7 @@ jobs:
           SUPERCOV_REQUIRE_RUST_WORKER: "1"
           SUPERCOV_REQUIRE_PHP: "1"
           SUPERCOV_REQUIRE_DOTNET: "1"
+          SUPERCOV_REQUIRE_DART: "1"
           SUPERCOV_REQUIRE_SWIFT: "1"
           # Each gate's time, kept with the slice's run.
           SUPERCOV_GATE_TIMINGS: ${{ runner.temp }}/out/gate-timings.tsv

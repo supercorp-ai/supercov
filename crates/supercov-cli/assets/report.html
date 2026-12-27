@@ -1908,7 +1908,7 @@
     function mutantScore(run, tally) { if (!tally) return null; const strong = mutantData(run)?.strong && tally.mutationScore != null; const score = strong ? tally.mutationScore : tally.weakScore; return score == null ? null : score * 100; }
     const MUTANT_WEAK = { "not-reached": "Not reached", "not-infected": "Not infected", infected: "Infected", unknown: "Unknown", equivalent: "Equivalent" };
     const MUTANT_OUTCOME = { killed: "Killed", timeout: "Timed out", survived: "Survived", "no-coverage": "No coverage", equivalent: "Equivalent", unviable: "Unviable", error: "Error", "not-run": "Not run", pending: "No strong verdict" };
-    const MUTANT_LANGUAGE = { javascript: "JavaScript", typescript: "TypeScript", python: "Python", rust: "Rust", go: "Go", ruby: "Ruby", java: "Java", kotlin: "Kotlin", other: "Other" };
+    const MUTANT_LANGUAGE = { javascript: "JavaScript", typescript: "TypeScript", python: "Python", rust: "Rust", go: "Go", ruby: "Ruby", dart: "Dart", java: "Java", kotlin: "Kotlin", other: "Other" };
     function mutantStatusLabel(status) { return MUTANT_WEAK[status] || status; }
     function mutantOutcomeLabel(outcome) { return MUTANT_OUTCOME[outcome] || outcome; }
     // What a mutant came to: its strong verdict, or its weak status before one.
@@ -2756,7 +2756,8 @@
       { id: "rust", name: "Rust", command: "supercov", setup: "Install the Rust crate with cargo install supercov if needed." },
       { id: "go", name: "Go", command: "go run github.com/supercorp-ai/supercov/cmd/supercov@latest" },
       { id: "java", name: "Java", command: "supercov", setup: "Use the native Supercov CLI from https://supercov.com/docs/?language=java." },
-      { id: "kotlin", name: "Kotlin", command: "supercov", setup: "Use the native Supercov CLI from https://supercov.com/docs/?language=kotlin." }
+      { id: "kotlin", name: "Kotlin", command: "supercov", setup: "Use the native Supercov CLI from https://supercov.com/docs/?language=kotlin." },
+      { id: "dart", name: "Dart", command: "supercov", setup: "Use the native Supercov CLI from https://supercov.com/docs/?language=dart." }
     ];
     function detectPromptLanguage(run, quality) {
       const command = (run?.command || []).map(value => value.replace(/\\/g, "/").split("/").pop().replace(/\.exe$/i, "")).join(" ");
@@ -2764,7 +2765,8 @@
       if (/(?:^| )(python[\d.]*|pytest|uv|tox)(?: |$)/.test(command)) return "python";
       if (/(?:^| )(cargo|rustc|nextest)(?: |$)/.test(command)) return "rust";
       if (/(?:^| )go (test|run)(?: |$)/.test(command)) return "go";
-      const extensions = { js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript", ts: "typescript", tsx: "typescript", mts: "typescript", cts: "typescript", py: "python", rb: "ruby", rs: "rust", go: "go", java: "java", kt: "kotlin", kts: "kotlin" };
+      if (/(?:^| )(dart|flutter|melos)(?: |$)/.test(command)) return "dart";
+      const extensions = { js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript", ts: "typescript", tsx: "typescript", mts: "typescript", cts: "typescript", py: "python", rb: "ruby", rs: "rust", go: "go", java: "java", kt: "kotlin", kts: "kotlin", dart: "dart" };
       const counts = {};
       for (const file of run?.files?.length ? run.files : quality?.files || []) {
         const language = extensions[(file.file || file.path || "").split(".").pop()];

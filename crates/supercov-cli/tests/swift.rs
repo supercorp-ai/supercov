@@ -352,7 +352,7 @@ fn a_package_is_measured_where_the_command_finds_it() {
     outside.write("Package.swift", "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(name: \"Out\", targets: [.executableTarget(name: \"out\")])\n");
     outside.write("Sources/out/main.swift", "print(\"outside\")\n");
     let script = format!(
-        "set -e\n(cd one/Sources && swift run one)\nswift build --package-path two\ntwo/.build/debug/two\nswift run --package-path {}\nswift --version\nif swift build; then exit 1; fi\n",
+        "set -e\n(cd one/Sources && swift run one)\nswift build --package-path two\ntwo/.build/debug/two\nswift run --package-path {}\nswift --version\nif swift test; then exit 1; fi\n",
         outside.root.display()
     );
     project.git(&["init", "-q"]);
@@ -493,14 +493,10 @@ fn a_package_that_cannot_be_readied_is_built_as_it_is() {
     for fault in [
         "fs.read#swift-build.bytes",
         "fs.create_dir_all#swift-build.write",
-        // The toolchain, the two questions of the package, what the compiler
-        // answers of `#if`, the rewriter and its build.
+        // The toolchain, a question about the package, and the rewriter.
         "spawn#swift-tools.run@1",
-        "spawn#swift-tools.run@2",
         "spawn#swift-tools.run@3",
-        "spawn#swift-tools.run@4",
         "spawn#swift-tools.run@5",
-        "spawn#swift-tools.run@6",
         "spawn#swift-build.build",
     ] {
         let said = run(fault);
@@ -508,6 +504,7 @@ fn a_package_that_cannot_be_readied_is_built_as_it_is() {
             &said,
             &[
                 "[supercov] this package is built as it is, and not measured: ",
+                "Build ",
                 "no run was published",
             ],
         );
@@ -592,10 +589,10 @@ fn a_swift_command_that_runs_no_source_publishes_nothing() {
         "swift-nothing",
         &[
             (
-                "tools/Package.swift",
-                "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(name: \"Tools\", targets: [.executableTarget(name: \"examples\", path: \"Examples\")])\n",
+                "Examples/One/Package.swift",
+                "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(name: \"Tools\", targets: [.executableTarget(name: \"one\")])\n",
             ),
-            ("tools/Examples/main.swift", "print(1)\n"),
+            ("Examples/One/Sources/one/main.swift", "print(1)\n"),
         ],
     );
     for (command, named) in [
@@ -604,7 +601,7 @@ fn a_swift_command_that_runs_no_source_publishes_nothing() {
             "it ran none of the source files Supercov measures; no run was published",
         ),
         (
-            &["--", "swift", "run", "--package-path", "tools"],
+            &["--", "swift", "run", "--package-path", "Examples/One"],
             "the command built a Swift package that has no source files Supercov measures",
         ),
         (
@@ -670,7 +667,7 @@ fn a_swift_run_within_another_is_its_own() {
     outer.write("both.sh", &script);
     outer.supercov(&["--", "sh", "both.sh"]).succeeds();
     for project in [&outer, &inner] {
-        contains_all(&summary(project), &["Branches   50.00% (1/2)"]);
+        contains_all(&summary(project), &["Branches   50.00% (2/4)"]);
     }
 }
 
