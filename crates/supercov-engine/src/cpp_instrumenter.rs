@@ -447,16 +447,26 @@ fn unparenthesized(mut node: Node) -> Node {
 
 /// Whether a node of `kinds` is in `node`, not in what `within` says to leave.
 fn holds(node: Node, kinds: &[&str], leave: &[&str]) -> bool {
+    let enters = |next: Node| next.id() == node.id() || !leave.contains(&next.kind());
+    read(node, enters).any(|next| kinds.contains(&next.kind()))
+}
+
+/// A node and what is in it, first to last, but not in what is not entered.
+fn read<'t>(node: Node<'t>, enters: impl Fn(Node) -> bool) -> impl Iterator<Item = Node<'t>> {
     let mut left = vec![node];
-    while let Some(next) = left.pop() {
-        if kinds.contains(&next.kind()) {
-            return true;
+    std::iter::from_fn(move || {
+        let next = left.pop()?;
+        if enters(next) {
+            left.extend(children(next).into_iter().rev());
         }
-        if next.id() == node.id() || !leave.contains(&next.kind()) {
-            left.extend(children(next));
-        }
-    }
-    false
+        Some(next)
+    })
+}
+
+/// What the grammar has in every node of its kind.
+fn part<'t>(node: Node<'t>, field: &str) -> Node<'t> {
+    let part = node.child_by_field_name(field);
+    part.expect("the grammar asks for it")
 }
 
 const OWN_CODE: &[&str] = &["lambda_expression", "field_declaration_list"];
@@ -598,35 +608,30 @@ pub(crate) fn instrument(
 impl<'s> Collector<'s> {
     fn finish(mut self) -> CppFile {
         let mut out = self.out;
-        for region in &self.regions.all {
-            out.regions.push(CppRegion {
-                outer: region.outer,
-                number: 0,
-                marked: region.marked && region.known,
-            });
-        }
-        let mut taken = self.written.len() as u32;
-        for region in &mut out.regions {
-            region.number = taken;
-            taken += 1;
-        }
-        // Which were not known when the marks were planned.
         let first = self.written.len() as u32;
+        let regions = self.regions.all.iter().zip(first..);
+        let regions = regions.map(|(region, number)| CppRegion {
+            outer: region.outer,
+            number,
+            marked: region.marked && region.known,
+        });
+        out.regions = regions.collect();
+        out.taken = first + out.regions.len() as u32;
+        // Which were not known when the marks were planned.
         for edit in &mut self.edits {
             if let Edit::Insertion(insertion) = edit
                 && insertion.site >= MARKS
             {
                 insertion.site = insertion.site - MARKS + first;
-                for piece in &mut insertion.pieces {
+                insertion.pieces.iter_mut().for_each(|piece| {
                     if let Piece::Number(number) = piece {
                         *number = *number - MARKS + first;
                     }
-                }
+                });
             }
         }
         sort(&mut self.edits);
         out.edits = self.edits;
-        out.taken = taken;
         out
     }
 
@@ -661,6 +666,18 @@ impl<'s> Collector<'s> {
     }
 
     fn limitation(&mut self, at: (usize, usize), kind: &str, blocking: bool, reason: &str) {
+        let region = self.region(at.0);
+        self.limitation_in(region, at, kind, blocking, reason);
+    }
+
+    fn limitation_in(
+        &mut self,
+        region: usize,
+        at: (usize, usize),
+        kind: &str,
+        blocking: bool,
+        reason: &str,
+    ) {
         let (line, column) = self.lines.position(at.0);
         let mut value = serde_json::json!({
             "id": self.id(kind, at),
@@ -674,7 +691,6 @@ impl<'s> Collector<'s> {
         if !blocking {
             value["blocking"] = false.into();
         }
-        let region = self.region(at.0);
         self.out.limitations.push(CppLimitation { value, region });
     }
 
@@ -833,17 +849,15 @@ impl<'s> Collector<'s> {
                     continue;
                 };
                 let lines = &self.regions.groups[group];
-                if place > 0 && self.lexed.directive(index) == b"endif" {
-                    let last = lines[place - 1];
-                    let mut always = self.lexed.directive(last) == b"else";
-                    for pair in lines.windows(2) {
-                        match self.before(pair[1], pair[0] + 1) {
-                            Before::Open => return Before::Open,
-                            Before::Nothing => always = false,
-                            Before::Settled => {}
-                        }
+                if self.lexed.directive(index) == b"endif" {
+                    let ends = lines.windows(2);
+                    let ends = ends.map(|pair| self.before(pair[1], pair[0] + 1));
+                    let ends = ends.collect::<Vec<_>>();
+                    if ends.contains(&Before::Open) {
+                        return Before::Open;
                     }
-                    if always {
+                    let always = self.lexed.directive(lines[place - 1]) == b"else";
+                    if always && !ends.contains(&Before::Nothing) {
                         return Before::Settled;
                     }
                 }
@@ -1022,18 +1036,13 @@ impl<'s> Collector<'s> {
     /// Finds the functions in a declaration, those of classes and lambdas
     /// among them.
     fn functions(&mut self, node: Node) {
-        let mut left = vec![node];
-        while let Some(node) = left.pop() {
-            match node.kind() {
-                "function_definition" | "lambda_expression" => self.function(node),
-                "ERROR" => {
-                    self.error(node);
-                    left.extend(children(node).into_iter().rev());
-                }
-                kind if SKIPPED.contains(&kind) => {}
-                _ => left.extend(children(node).into_iter().rev()),
-            }
-        }
+        let functions = ["function_definition", "lambda_expression"];
+        let enters = |node: Node| ![&functions, SKIPPED].concat().contains(&node.kind());
+        read(node, enters).for_each(|node| match node.kind() {
+            "ERROR" => self.error(node),
+            kind if functions.contains(&kind) => self.function(node),
+            _ => {}
+        });
     }
 
     /// Says that something was not understood, if there was code in it.
@@ -1135,21 +1144,17 @@ impl<'s> Collector<'s> {
             .or_else(|| child_of_kind(node, "constructor_try_statement"));
         let holder = tried.unwrap_or(node);
         let initializers = tried.map(children).unwrap_or_default();
-        for child in children(node).into_iter().chain(initializers) {
-            if child.kind() == "field_initializer_list" {
-                self.expressions(child);
-            }
-        }
+        let parts = children(node).into_iter().chain(initializers);
+        let given = parts.filter(|child| child.kind() == "field_initializer_list");
+        given.for_each(|child| self.expressions(child));
         let body = holder.child_by_field_name("body");
         let body = body.or_else(|| child_of_kind(holder, "compound_statement"));
         if let Some(body) = body.filter(|body| body.kind() == "compound_statement") {
             self.body(whole, label, body);
         }
-        for clause in children(holder) {
-            if clause.kind() == "catch_clause" {
-                self.caught(clause);
-            }
-        }
+        let clauses = children(holder).into_iter();
+        let clauses = clauses.filter(|clause| clause.kind() == "catch_clause");
+        clauses.for_each(|clause| self.caught(clause));
         (self.guarded, self.constant, self.switches) = outer;
         if outermost {
             self.natives = None;
@@ -1170,9 +1175,9 @@ impl<'s> Collector<'s> {
             let entries = runs.iter().map(|node| self.returned(*node));
             let entries = entries.collect::<Vec<_>>();
             self.point(whole, PointKind::Function, label, &entries.concat());
-            for (node, entry) in runs.into_iter().zip(entries) {
+            runs.into_iter().zip(entries).for_each(|(node, entry)| {
                 self.one(node, entry);
-            }
+            });
             return;
         }
         let close = body.end_byte() - 1;
@@ -1558,8 +1563,9 @@ impl<'s> Collector<'s> {
                 End::Unknown
             }
             "try_statement" | "seh_try_statement" => {
-                for child in children(node) {
-                    match child.kind() {
+                children(node)
+                    .into_iter()
+                    .for_each(|child| match child.kind() {
                         "compound_statement" => {
                             self.nested(child, reached.clone(), Vec::new());
                         }
@@ -1567,8 +1573,7 @@ impl<'s> Collector<'s> {
                             self.caught(child);
                         }
                         _ => {}
-                    }
-                }
+                    });
                 End::Unknown
             }
             "labeled_statement" | "attributed_statement" => {
@@ -1648,9 +1653,7 @@ impl<'s> Collector<'s> {
     fn if_statement(&mut self, node: Node) -> End {
         let at = (node.start_byte(), node.end_byte());
         let clause = node.child_by_field_name("condition");
-        let Some(consequence) = node.child_by_field_name("consequence") else {
-            return End::Unknown;
-        };
+        let consequence = part(node, "consequence");
         let alternative = node.child_by_field_name("alternative");
         // Where an `#if` has the `else`, what is behind it may be what the
         // `if` runs.
@@ -1751,7 +1754,7 @@ impl<'s> Collector<'s> {
             if let Some(initializer) = clause.child_by_field_name("initializer") {
                 self.expressions(initializer);
             }
-            clause.child_by_field_name("value")?
+            part(clause, "value")
         } else {
             clause
         };
@@ -1778,9 +1781,7 @@ impl<'s> Collector<'s> {
         if let Some(update) = node.child_by_field_name("update") {
             self.expressions(update);
         }
-        let Some(body) = node.child_by_field_name("body") else {
-            return End::Unknown;
-        };
+        let body = part(node, "body");
         if !self.is_written(node) {
             self.limitation(
                 at,
@@ -1882,9 +1883,7 @@ impl<'s> Collector<'s> {
                 self.expressions(child);
             }
         }
-        let Some(body) = node.child_by_field_name("body") else {
-            return;
-        };
+        let body = part(node, "body");
         if !self.together(at.0, at.1) || self.ruling(node).is_some() {
             self.nested(body, Vec::new(), Vec::new());
             self.observed_two_way(at, "for", Vec::new(), Vec::new());
@@ -1902,13 +1901,12 @@ impl<'s> Collector<'s> {
         let first = self.edits.len();
         let (_, entered) = self.nested(body, Vec::new(), flag("=1;").to_vec());
         // The flag goes with what sets it.
-        for edit in &mut self.edits[first..] {
-            if let Edit::Insertion(insertion) = edit
-                && entered.contains(&insertion.site)
-            {
+        self.edits[first..].iter_mut().for_each(|edit| match edit {
+            Edit::Insertion(insertion) if entered.contains(&insertion.site) => {
                 insertion.site = zero;
             }
-        }
+            _ => {}
+        });
         self.two_way(
             at,
             "for",
@@ -1921,14 +1919,11 @@ impl<'s> Collector<'s> {
 
     fn switch(&mut self, node: Node) {
         let at = (node.start_byte(), node.end_byte());
-        if let Some(condition) = node.child_by_field_name("condition") {
-            self.condition_of(condition).into_iter().for_each(|value| {
-                self.expressions(value);
-            });
-        }
-        let Some(body) = node.child_by_field_name("body") else {
-            return;
-        };
+        let condition = self.condition_of(part(node, "condition"));
+        condition
+            .into_iter()
+            .for_each(|value| self.expressions(value));
+        let body = part(node, "body");
         self.switches.push(Switch {
             inside: Vec::new(),
             arms: Vec::new(),
@@ -2001,11 +1996,8 @@ impl<'s> Collector<'s> {
     /// one jumps over the probe that says it was chosen.
     fn case(&mut self, node: Node, now: Now) -> End {
         let start = node.start_byte();
-        let Some(colon) = child_of_kind(node, ":") else {
-            self.error(node);
-            return End::Unknown;
-        };
-        let past = colon.end_byte();
+        let colon = child_of_kind(node, ":");
+        let past = colon.expect("the grammar asks for it").end_byte();
         if is_of_a_bare_switch(node) {
             return self.case_alone(node);
         }
@@ -2062,7 +2054,8 @@ impl<'s> Collector<'s> {
     /// the block as this one's, so no braces can stand around it.
     fn case_alone(&mut self, node: Node) -> End {
         let start = node.start_byte();
-        let past = child_of_kind(node, ":").map_or(start, |colon| colon.end_byte());
+        let colon = child_of_kind(node, ":");
+        let past = colon.expect("the grammar asks for it").end_byte();
         if is_of_a_bare_switch(node) {
             self.limitation(
                 (start, past),
@@ -2092,7 +2085,7 @@ impl<'s> Collector<'s> {
     /// falls through, which has to be right in front of the `case`.
     fn falling(&self, case: usize) -> usize {
         let mut from = None;
-        for index in (0..self.token_at(case)).rev() {
+        let before = (0..self.token_at(case)).rev().map_while(|index| {
             let name = self.lexed.text(index);
             let token = self.lexed.tokens[index];
             let word = token.kind == TokenKind::Word;
@@ -2102,13 +2095,10 @@ impl<'s> Collector<'s> {
                 b"]" | b")" | b";" => from.is_none(),
                 _ => word && from.is_none() && self.macros.falls_through(name),
             };
-            if !part {
-                break;
-            }
-            if word || from.is_some() {
-                from = Some(token.start);
-            }
-        }
+            from = from.map(|_| token.start).or(word.then_some(token.start));
+            part.then_some(from)
+        });
+        let from = before.last().flatten();
         from.filter(|from| self.together(*from, case))
             .unwrap_or(case)
     }
@@ -2288,15 +2278,15 @@ impl<'s> Collector<'s> {
         numbers
     }
 
-    /// Whether a node is an "and", or an "or", if either.
-    fn connective(&self, node: Node) -> Option<bool> {
-        let operator = (node.kind() == "binary_expression")
-            .then(|| node.child_by_field_name("operator"))
-            .flatten()?;
-        if self.reads(operator, &["&&", "and"]) {
-            return Some(true);
+    /// Whether a node is an "and", or an "or", if either, and its two sides.
+    fn connective<'t>(&self, node: Node<'t>) -> Option<(bool, Node<'t>, Node<'t>)> {
+        if node.kind() != "binary_expression" {
+            return None;
         }
-        self.reads(operator, &["||", "or"]).then_some(false)
+        let operator = part(node, "operator");
+        let and = self.reads(operator, &["&&", "and"]);
+        let either = and || self.reads(operator, &["||", "or"]);
+        either.then(|| (and, part(node, "left"), part(node, "right")))
     }
 
     /// What a `!` in front of a decision is about: one of a single condition
@@ -2326,11 +2316,7 @@ impl<'s> Collector<'s> {
         let mut next = [Next::End(true), Next::End(false)];
         loop {
             let inner = unparenthesized(node);
-            if let Some(and) = self.connective(inner)
-                && let Some((left, right)) = inner
-                    .child_by_field_name("left")
-                    .zip(inner.child_by_field_name("right"))
-            {
+            if let Some((and, left, right)) = self.connective(inner) {
                 lefts.push((left, and, next));
                 node = right;
                 continue;
@@ -2361,8 +2347,9 @@ impl<'s> Collector<'s> {
 
     /// Plans the decisions, the lambdas and the classes in an expression.
     fn expressions(&mut self, node: Node) {
-        let mut left = vec![node];
-        while let Some(node) = left.pop() {
+        let mut left = Vec::new();
+        let mut node = node;
+        loop {
             let at = (node.start_byte(), node.end_byte());
             if self.mutates {
                 self.mutate(node);
@@ -2400,14 +2387,12 @@ impl<'s> Collector<'s> {
                     }
                 }
                 "conditional_expression" => {
-                    let condition = node.child_by_field_name("condition");
+                    let condition = part(node, "condition");
                     let consequence = node.child_by_field_name("consequence");
-                    if let Some(condition) = condition {
-                        if consequence.is_some() && !self.is_constant(condition) {
-                            self.decide(at, "ternary", condition, None);
-                        } else {
-                            left.push(condition);
-                        }
+                    if consequence.is_some() && !self.is_constant(condition) {
+                        self.decide(at, "ternary", condition, None);
+                    } else {
+                        left.push(condition);
                     }
                     left.extend(consequence);
                     left.extend(node.child_by_field_name("alternative"));
@@ -2418,6 +2403,10 @@ impl<'s> Collector<'s> {
                 "declaration" if self.has_word(node, &["constexpr", "constinit"]) => {}
                 _ => left.extend(children(node).into_iter().rev()),
             }
+            let Some(next) = left.pop() else {
+                break;
+            };
+            node = next;
         }
     }
 
@@ -2433,24 +2422,25 @@ impl<'s> Collector<'s> {
         let operands = ["left", "right", "argument"].iter();
         let operands = operands.filter_map(|field| node.child_by_field_name(field));
         let plain = operands.map(|operand| {
-            let text = flat(self.source_of(operand))?;
-            String::from_utf8(text).ok()
+            let text = flat(self.source_of(operand));
+            text.and_then(|text| String::from_utf8(text).ok())
         });
         let Some(plain) = plain.collect::<Option<Vec<_>>>() else {
             return;
         };
         let site = self.numbers(at.0, found.mutants.len());
-        for (number, (mutator, replacement)) in (site..).zip(found.mutants) {
-            self.out.mutants.push(CppMutant {
-                number,
-                site,
-                region: self.regions.at(at.0),
-                mutator,
-                replacement,
-                at: operator,
-                whole: at,
-            });
-        }
+        let region = self.regions.at(at.0);
+        let mutants = (site..).zip(found.mutants);
+        let mutants = mutants.map(|(number, (mutator, replacement))| CppMutant {
+            number,
+            site,
+            region,
+            mutator,
+            replacement,
+            at: operator,
+            whole: at,
+        });
+        self.out.mutants.extend(mutants);
         let number = |offset: u32| Piece::Number(site + offset);
         let shape = if self.cpp {
             found.shape.in_cpp(&number)
@@ -2475,7 +2465,7 @@ impl<'s> Collector<'s> {
         }
         let operator = node.child_by_field_name("operator")?;
         let first = operator.start_byte() == at.0;
-        let text = std::str::from_utf8(self.source_of(operator)).ok()?;
+        let text = std::str::from_utf8(self.source_of(operator)).unwrap_or_default();
         let found = Mutable::of(node.kind(), text, first)?;
         let operands = ["left", "right", "argument"].iter();
         let operands = operands.filter_map(|field| node.child_by_field_name(field));
@@ -2531,17 +2521,18 @@ impl<'s> Collector<'s> {
         let at = (decision.start_byte(), decision.end_byte());
         let count = connectives.len() as u32;
         self.numbers(at.0, connectives.len());
-        for (number, (operator, and, whole)) in (first..).zip(connectives) {
-            self.out.mutants.push(CppMutant {
-                number,
-                site: first,
-                region: self.regions.at(at.0),
-                mutator: "LogicalOperator",
-                replacement: if and { "||" } else { "&&" },
-                at: operator,
-                whole,
-            });
-        }
+        let region = self.regions.at(at.0);
+        let mutants = (first..).zip(connectives);
+        let mutants = mutants.map(|(number, (operator, and, whole))| CppMutant {
+            number,
+            site: first,
+            region,
+            mutator: "LogicalOperator",
+            replacement: if and { "||" } else { "&&" },
+            at: operator,
+            whole,
+        });
+        self.out.mutants.extend(mutants);
         let which = if self.cpp {
             let count = format!(", {count}>()?");
             vec![
@@ -2571,13 +2562,8 @@ impl<'s> Collector<'s> {
         connectives: &mut Vec<Connective>,
     ) -> Option<Vec<Piece>> {
         let inner = unparenthesized(node);
-        let sides = inner
-            .child_by_field_name("left")
-            .zip(inner.child_by_field_name("right"));
-        if let Some(and) = self.connective(inner)
-            && let Some((left, right)) = sides
-        {
-            let operator = inner.child_by_field_name("operator")?;
+        if let Some((and, left, right)) = self.connective(inner) {
+            let operator = part(inner, "operator");
             let number = Piece::Number(first + connectives.len() as u32);
             connectives.push((
                 (operator.start_byte(), operator.end_byte()),
@@ -2588,17 +2574,19 @@ impl<'s> Collector<'s> {
                 let before = [text("(__SCV_K("), number.clone(), text(")!=!!(")];
                 [before.to_vec(), value, vec![text("))")]].concat()
             };
-            let left = turn(self.turned(left, first, connectives)?);
-            let right = turn(self.turned(right, first, connectives)?);
+            let left = self.turned(left, first, connectives);
+            let right = self.turned(right, first, connectives);
             let between = vec![text(if and { "&&" } else { "||" })];
-            return Some(turn([left, between, right].concat()));
+            let both = left.zip(right);
+            return both.map(|(left, right)| turn([turn(left), between, turn(right)].concat()));
         }
         if let Some(negated) = self.negated(inner) {
-            let negated = self.turned(negated, first, connectives)?;
-            return Some([vec![text("!(")], negated, vec![text(")")]].concat());
+            let negated = self.turned(negated, first, connectives);
+            return negated.map(|value| [vec![text("!(")], value, vec![text(")")]].concat());
         }
-        let plain = String::from_utf8(flat(self.source_of(node))?).ok()?;
-        Some(vec![Piece::Text(plain.into())])
+        let plain = flat(self.source_of(node));
+        let plain = plain.and_then(|plain| String::from_utf8(plain).ok());
+        plain.map(|plain| vec![Piece::Text(plain.into())])
     }
 
     /// Whether a call is a macro's that keeps the text of its arguments.
@@ -2608,16 +2596,10 @@ impl<'s> Collector<'s> {
     }
 
     fn decides(&self, node: Node) -> bool {
-        let mut left = vec![node];
-        while let Some(node) = left.pop() {
-            if matches!(node.kind(), "conditional_expression" | "lambda_expression")
+        read(node, |_| true).any(|node| {
+            matches!(node.kind(), "conditional_expression" | "lambda_expression")
                 || self.connective(node).is_some()
-            {
-                return true;
-            }
-            left.extend(children(node));
-        }
-        false
+        })
     }
 
     // Regions.
@@ -2661,11 +2643,11 @@ impl<'s> Collector<'s> {
         if inside.is_empty() {
             return;
         }
-        for region in &inside {
-            if self.is_changed(*region, end) {
-                self.regions.all[*region].known = false;
-            }
-        }
+        let changed = inside.iter().copied();
+        let changed = changed.filter(|region| self.is_changed(*region, end));
+        changed.collect::<Vec<_>>().into_iter().for_each(|region| {
+            self.regions.all[region].known = false;
+        });
         // Another declaration may be in one that is inside this one only by
         // half, and mark it by itself.
         let site = MARKS + *inside.iter().next().expect("not empty") as u32;
@@ -2695,18 +2677,17 @@ impl<'s> Collector<'s> {
         let groups = regions.iter().map(|region| self.regions.all[*region].group);
         for group in groups.collect::<BTreeSet<_>>() {
             let lines = &self.regions.groups[group];
-            for (place, index) in lines.iter().enumerate() {
+            let begins = |index: &&usize| self.lexed.directive(**index) != b"endif";
+            let lines = lines.iter().take_while(begins);
+            lines.enumerate().for_each(|(place, index)| {
                 let line = self.lexed.tokens[*index];
-                if self.lexed.directive(*index) == b"endif" {
-                    break;
-                }
                 pieces.extend([text("\n"), Piece::Source(line.start, line.end)]);
                 let region = regions.iter().find(|region| {
                     let region = &self.regions.all[**region];
                     (region.group, region.place) == (group, place)
                 });
                 let Some(region) = region else {
-                    continue;
+                    return;
                 };
                 if missing.contains(region) {
                     let site = MARKS + *region as u32;
@@ -2718,7 +2699,7 @@ impl<'s> Collector<'s> {
                 });
                 let inner = inner.copied().collect::<Vec<_>>();
                 self.conditions_again(&inner, inside, missing, pieces);
-            }
+            });
             pieces.push(text("\n#endif"));
         }
     }
@@ -2753,10 +2734,10 @@ impl<'s> Collector<'s> {
         let named = self.directives[..before].iter().rev().find_map(|given| {
             let text = Lexed::of_a_macro(&self.source[given.0..given.1]);
             let number = if text.text(1) == b"line" { 2 } else { 1 };
-            let number = std::str::from_utf8(text.text(number)).ok()?;
-            let number = number.parse::<usize>().ok()?;
+            let number = std::str::from_utf8(text.text(number)).unwrap_or_default();
+            let number = number.parse::<usize>().ok();
             let ends = self.lines.position(given.1).0;
-            Some(number + line - ends - 1)
+            number.map(|number| number + line - ends - 1)
         });
         named.unwrap_or(line)
     }
@@ -2771,25 +2752,23 @@ impl<'s> Collector<'s> {
             }
             last = end;
             let tokens = self.token_at(start)..self.token_at(end);
-            for index in tokens {
+            tokens.into_iter().for_each(|index| {
                 let of_the_group = self.lexed.directive(index);
                 if !matches!(of_the_group, b"else" | b"elif" | b"elifdef" | b"elifndef") {
-                    continue;
+                    return;
                 }
+                // Never marked, so what it says is said unless the build is
+                // known to leave it out.
                 let line = self.lexed.tokens[index];
-                let region = self.regions.at(line.end);
-                self.limitation(
+                self.region(line.start);
+                self.limitation_in(
+                    self.regions.at(line.end),
                     (line.start, line.end),
                     "if-branch-not-read",
                     true,
                     "an `#if` splits a statement here, and only its first branch is read, so where this one is compiled it is not measured",
                 );
-                // Never marked, so what it says is said unless the build is
-                // known to leave it out.
-                if let Some(limitation) = self.out.limitations.last_mut() {
-                    limitation.region = region;
-                }
-            }
+            });
         }
         for index in 0..self.lexed.tokens.len() {
             let line = self.lexed.tokens[index];
