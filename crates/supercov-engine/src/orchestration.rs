@@ -161,6 +161,19 @@ pub fn execute_plan(
     execute_plan_with_supervisor(&supervisor, plan, options, writer, before_phase)
 }
 
+/// The same, the first command's process started already where `early` has it.
+pub(crate) fn execute_plan_started(
+    plan: &ExecutionPlan,
+    early: Option<crate::early_start::Beside>,
+    options: SupervisionOptions,
+    writer: &mut dyn Write,
+) -> Result<ExecutionResult, OrchestrationError> {
+    let supervisor = ProcessSupervisor::new()?;
+    let early = early.and_then(crate::early_start::Beside::started);
+    let supervisor = supervisor.with_early(early);
+    execute_plan_with_supervisor(&supervisor, plan, options, writer, |_, _| Ok(()))
+}
+
 pub fn execute_plan_with_supervisor(
     supervisor: &ProcessSupervisor,
     plan: &ExecutionPlan,
