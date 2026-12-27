@@ -192,7 +192,6 @@ foreach ($listed as $file => $ours) {
     $tree = $parser->parse($source);
     $tokens = $parser->getTokens();
     $info = new SplFileInfo($path);
-    $traversers->createEnrichmentTraverser($info, new EmptyTrace($info))->traverse($tree);
     $generator = new NodeMutationGenerator($mutators, $path, $tree, $tokens, $source);
     $collector = new class($generator, $forgotten) extends NodeVisitorAbstract {
         /** @var list<array{Node, \Infection\Mutation\Mutation}> */
@@ -225,6 +224,7 @@ foreach ($listed as $file => $ours) {
     // Infection loads the classes a file names, and stops where one is of a
     // library the project does not install.
     try {
+        $traversers->createEnrichmentTraverser($info, new EmptyTrace($info))->traverse($tree);
         (new NodeTraverser($collector))->traverse($tree);
     } catch (\Throwable $problem) {
         $failed["{$file}: {$problem->getMessage()}"] = count($ours);
