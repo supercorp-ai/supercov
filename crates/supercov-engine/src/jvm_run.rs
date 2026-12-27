@@ -3220,7 +3220,7 @@ pub fn run_direct_jvm(
         if !instrumented.reruns_tests.is_empty() {
             let _ = writeln!(
                 diagnostics,
-                "[supercov] the workspace's {} runs every test task again: Gradle skips one it considers up to date, and a test that does not run records no coverage. What did not change is not compiled again. A warning about Java does not fail the copy's build.",
+                "[supercov] the workspace's {} runs every test task again: Gradle skips one it considers up to date, and a test that does not run records no coverage. What did not change is not compiled again.",
                 instrumented.reruns_tests.join(", ")
             );
         }
