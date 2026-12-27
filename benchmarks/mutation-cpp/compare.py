@@ -6,7 +6,9 @@ one machine, each from a checkout to its last verdict.
 
 Mull runs as its CTest tutorial has it: its compiler plugin and Clang's
 coverage in the build, a configuration file, and `mull-runner` once for each
-test program. leveldb's tests write to files of one name, so its workers each
+test program, all of one cache. With it Mull takes what one program did with a
+mutant for what the next would do, so its verdicts are those of one more run
+without. leveldb's tests write to files of one name, so its workers each
 get a directory of their own (apart.sh). Supercov runs as `supercov mutants --
 ctest`, with Clang and with GCC.
 
@@ -117,7 +119,7 @@ def programs(build):
             yield test["name"], test["command"], values.get("WORKING_DIRECTORY", str(build)), given
 
 
-def mull(project, source, work, log):
+def mull(project, source, work, log, cached=True):
     """Seconds, and a verdict for each place and mutator."""
     build = work / "mull"
     shutil.rmtree(build, ignore_errors=True)
@@ -141,7 +143,8 @@ def mull(project, source, work, log):
     for index, (_, (program, *arguments), directory, given) in enumerate(programs(build)):
         runner = [
             "mull-runner", "--allow-surviving", "--no-output", "--include-not-covered", "--workers", JOBS,
-            "--reporters", "SQLite", "--report-dir", reports, "--report-name", str(index), "--cache-path", cache,
+            "--reporters", "SQLite", "--report-dir", reports, "--report-name", str(index),
+            *(["--cache-path", cache] if cached else ["--no-cache"]),
             # Without this a program that takes 3 s is left out.
             "--timeout", "120000",
         ]
@@ -243,9 +246,12 @@ def main():
             times[tool].append(round(seconds, 1))
             verdicts.setdefault(tool, found)
             print(name, tool, times[tool][-1], len(found), flush=True)
+    seconds, theirs = mull(project, source, work, out / "mull-whole.log", cached=False)
+    times["mull without its cache"].append(round(seconds, 1))
+    print(name, "mull without its cache", round(seconds, 1), len(theirs), flush=True)
+    verdicts["mull"] = theirs
     summary = {"project": name, "commit": project["commit"][:7], "seconds": times}
     summary["mutants"] = {tool: len(found) for tool, found in verdicts.items()}
-    theirs = verdicts["mull"]
     for compiler in COMPILERS:
         ours = verdicts[compiler]
         table, differ = collections.Counter(), []
