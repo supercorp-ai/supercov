@@ -363,6 +363,10 @@ pub const STRONG_RUNNERS: &[&str] = &[
     // Swift's (`swift_judge`): a test process for each mutant.
     "xctest",
     "swift-testing",
+    // PHP's (`php_strong`): each mutant in a fork of the loaded suite, or
+    // where PHP cannot fork, in the command started again.
+    "phpunit",
+    "pest",
 ];
 
 /// The JavaScript runners whose strong pass is `strongJobs.mjs`: each job
@@ -416,8 +420,6 @@ pub fn driver_of<'a>(
 /// The runners the JVM driver runs: the build's test JVM drives itself.
 const JVM_RUNNERS: &[&str] = &["junit-platform", "testng", "ant-junit"];
 
-/// Whether the driver of `language` (as `driver_of` names it) runs tests
-/// under `runner`.
 /// The runners in [`STRONG_RUNNERS`] whose tests another language's driver
 /// runs: the JavaScript driver runs every other one.
 const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
@@ -435,8 +437,12 @@ const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
     "cucumber",
     "xctest",
     "swift-testing",
+    "phpunit",
+    "pest",
 ];
 
+/// Whether the driver of `language` (as `driver_of` names it) runs tests
+/// under `runner`.
 pub fn drives(language: &str, runner: &str) -> bool {
     match language {
         crate::mutant_list::JAVASCRIPT => {
@@ -458,6 +464,7 @@ pub fn drives(language: &str, runner: &str) -> bool {
         }
         #[cfg(unix)]
         crate::swift_mutants::SWIFT => matches!(runner, "xctest" | "swift-testing"),
+        crate::php_mutants::PHP => matches!(runner, "phpunit" | "pest"),
         _ => false,
     }
 }
@@ -495,6 +502,7 @@ pub fn has_driver(language: &str) -> bool {
             | crate::python_mutants::PYTHON
             | crate::ruby_mutants::RUBY
             | crate::swift_mutants::SWIFT
+            | crate::php_mutants::PHP
     )
 }
 
@@ -565,6 +573,7 @@ pub fn run_strong_pass(
         crate::python_mutants::PYTHON => crate::python_strong::run_strong_python(pass, diagnostics),
         crate::ruby_mutants::RUBY => crate::ruby_run::run_strong_ruby(pass, diagnostics),
         crate::swift_mutants::SWIFT => crate::swift_strong::run_strong_swift(pass, diagnostics),
+        crate::php_mutants::PHP => crate::php_strong::run_strong_php(pass, diagnostics),
         other => Err(format!("no strong mutation driver for {other} yet")),
     }
 }
@@ -728,6 +737,8 @@ mod tests {
         assert!(!drives("javascript", "minitest"));
         assert!(!drives("cobol", "jest"));
         // A runner no driver knows; another language's runner.
+        assert!(!drives(javascript, "karma"));
+        assert!(drives("php", "pest") && !drives("php", "jest"));
         assert!(!drives(javascript, "phpunit"));
         assert!(!drives("ruby", "pytest"));
     }

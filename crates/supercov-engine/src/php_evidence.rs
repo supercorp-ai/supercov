@@ -19,7 +19,7 @@ use crate::owned_evidence::{
     ARM_TAKEN, OwnedEvidence, OwnedTestEvidence, OwnedTestOutcome, PackedVector, ended,
     exact_per_test, owned_attribution_limitations, read_ends,
 };
-use crate::php_project::{PhpNumbers, PreparedPhpProject};
+use crate::php_project::{PhpFiles, PhpNumbers, PreparedPhpProject};
 
 /// What a test class's own work is called, after its name: its set-up, and
 /// what else runs between its tests.
@@ -37,6 +37,10 @@ const KINDS: &[(&str, &str)] = &[
     ("feature", "integration"),
     ("functional", "integration"),
 ];
+
+/// The names PHP's tests are recorded under. ParaTest runs PHPUnit's, and a
+/// project's Pest tests run in PHPUnit too.
+pub(crate) const RUNNERS: [&str; 2] = ["phpunit", "pest"];
 
 /// How PHP's runners attribute what they record. PHPUnit tells of each test
 /// it runs, and Pest and ParaTest run theirs with it.
@@ -61,7 +65,7 @@ pub fn php_declaration() -> FrontendRunDeclaration {
         frontend_version: "php-owned-v1".into(),
         language: "php".into(),
         structural_source: StructuralSource::OwnedProbes,
-        runners: vec![runner("phpunit"), runner("pest")],
+        runners: RUNNERS.map(runner).to_vec(),
         structural_limitations: Vec::new(),
     }
 }
@@ -164,6 +168,27 @@ fn legible(text: &[u8]) -> String {
         }
     }
     written
+}
+
+/// The package and the name of a test in a run, as a process calls it that
+/// says where it has the copy.
+pub(crate) fn identity(
+    files: &PhpFiles,
+    places: &[(String, String)],
+    root: &str,
+    name: &str,
+    file: &str,
+) -> (String, String) {
+    let file = file.replace('\\', "/");
+    let file = file.strip_prefix(&root.replace('\\', "/"));
+    let file = file.unwrap_or_default().trim_start_matches('/');
+    let name = if name.is_empty() {
+        file.to_owned()
+    } else {
+        let name = legible(name.as_bytes());
+        crate::workspace::project_named(&name, places).unwrap_or(name)
+    };
+    (files.package_of(file).to_owned(), name)
 }
 
 /// What a frame tells of a test or a class: `place` is where the copy is, as
@@ -890,6 +915,15 @@ mod tests {
             run.lines(&run.read(&[("1-a", written)], 0)),
             ["src/b ATest::testA src/b/ATest.php passed 0 [] []"]
         );
+    }
+
+    /// A test that is a file has no name but the file's.
+    #[test]
+    fn a_test_without_a_name_is_called_by_its_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = discover_php_files(directory.path(), "phpunit", false).unwrap();
+        let called = identity(&files, &[], "/copy", "", "/copy/tests/a.phpt");
+        assert_eq!(called.1, "tests/a.phpt");
     }
 
     /// Pest runs PHPUnit's classes too, so where one test is Pest's the

@@ -184,7 +184,8 @@ node-tap, `bun:test` and Vitest Browser Mode; cargo-mutants for Rust, under
 `cargo test` and cargo-nextest; PIT for Java and Kotlin, under JUnit 5,
 JUnit 4, Kotest, Spock and TestNG with Maven, Gradle and Ant; mutmut for
 Python, under pytest and `python -m unittest`; Gremlins for Go, under `go
-test`; and mutant for Ruby, under RSpec, Minitest, test-unit and Cucumber. The run already knows which tests reach
+test`; mutant for Ruby, under RSpec, Minitest, test-unit and Cucumber; and
+Infection for PHP, under PHPUnit, Pest and ParaTest. The run already knows which tests reach
 each mutant and which never change its value, so a mutant no test reaches or
 infects is decided without running anything, and the rest run only against
 the tests that can kill them. A plain run costs nothing more. See
@@ -354,7 +355,7 @@ Supercov uses exact per-test attribution where an adapter is available. For othe
 | pytest and `python -m unittest` | Exact test and setup/call/teardown phase identity | mutmut's mutants |
 | `go test` | Exact per test | Gremlins' mutants |
 | JUnit 5, JUnit 4, Kotest, Spock and TestNG | Exact per test | PIT's mutants |
-| PHPUnit, Pest and ParaTest | Exact per test | Not yet |
+| PHPUnit, Pest and ParaTest | Exact per test | Infection's mutants |
 | xUnit, NUnit and MSTest | Exact per test, tests that run at the same time included | Not yet |
 | XCTest and Swift Testing, in a Swift package | Exact per test, tests that run at the same time included | Muter's mutants |
 | RSpec | Exact example and before/example/after phase identity | mutant's mutants |
