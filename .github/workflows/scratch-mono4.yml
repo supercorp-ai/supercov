@@ -1,0 +1,50 @@
+name: scratch reasons of real repositories
+on:
+  push:
+    branches: [scratch/mono4]
+concurrency: { group: scratch-mono4, cancel-in-progress: true }
+permissions: { actions: read, contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: |
+          cargo build -q --profile measure -p supercov
+          mkdir -p out && cp target/measure/supercov out/new
+      - uses: actions/upload-artifact@v4
+        with: { name: bin-new, path: out/new, retention-days: 14 }
+  packages:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          - { repo: zod, only: 'packages/zod' }
+          - { repo: xstate, only: 'packages/core' }
+          - { repo: kit, only: '.' }
+          - { repo: ai, only: '.' }
+          - { repo: router, only: 'router-core' }
+          - { repo: vite, only: '^\.$' }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: bin-new, path: out }
+      - env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", COREPACK_ENABLE_STRICT: "0", NX_DAEMON: "false", HUSKY: "0", ONLY: "${{ matrix.only }}", ROUNDS: "1" }
+        run: |
+          set +e
+          chmod +x out/new
+          npm install -g --silent corepack@latest; corepack enable
+          python3 -I st/mono.py ${{ matrix.repo }} new=$GITHUB_WORKSPACE/out/new 2>&1 | cut -c1-900
+          ls -la $RUNNER_TEMP/runs
+      - uses: actions/upload-artifact@v4
+        with: { name: "runs-${{ matrix.repo }}", path: "${{ runner.temp }}/runs", retention-days: 14, include-hidden-files: true }
