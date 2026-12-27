@@ -1,0 +1,1 @@
+- A Composer package. `composer require --dev supercorp-ai/supercov` puts Supercov at `vendor/bin/supercov`, in the version of the package. The first run downloads the binary for your machine from that release.

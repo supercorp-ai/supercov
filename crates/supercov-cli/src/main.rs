@@ -575,11 +575,12 @@ pub(crate) fn refuse(command: &str, json: bool, message: String, help: &str) -> 
 }
 
 /// The command the reader used to start Supercov. The npm package sets
-/// `SUPERCOV_PACKAGE_ROOT`, the Go launcher sets `SUPERCOV_LAUNCHER=go`, and
-/// the PyPI, Ruby and Rust packages run the binary itself as `supercov`.
+/// `SUPERCOV_PACKAGE_ROOT`, the Go and Composer launchers set `SUPERCOV_LAUNCHER`,
+/// and the PyPI, Ruby and Rust packages run the binary itself as `supercov`.
 pub(crate) fn launcher_command() -> &'static str {
     match std::env::var("SUPERCOV_LAUNCHER").as_deref() {
         Ok("go") => "go run github.com/supercorp-ai/supercov/cmd/supercov@latest",
+        Ok("composer") => "vendor/bin/supercov",
         _ if std::env::var_os("SUPERCOV_PACKAGE_ROOT").is_some() => "npx supercov",
         _ => "supercov",
     }

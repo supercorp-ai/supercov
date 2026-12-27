@@ -2,7 +2,7 @@
   "name": "supercorp-ai/supercov",
   "description": "Test coverage, test by test: lines, branches and MC/DC of PHPUnit, Pest and ParaTest suites, without Xdebug or PCOV.",
   "type": "library",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "homepage": "https://supercov.com/docs/php",
   "keywords": ["dev", "coverage", "code coverage", "mcdc", "phpunit", "pest", "testing"],
   "support": {
