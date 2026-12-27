@@ -146,6 +146,7 @@ const mappings = [
     "compiler/Generators.cs",
     "compiler/Hooks.cs",
     "compiler/Library.cs",
+    "compiler/Mutants.cs",
     "compiler/Program.cs",
     "compiler/Renderer.cs",
     "compiler/Sample.cs",

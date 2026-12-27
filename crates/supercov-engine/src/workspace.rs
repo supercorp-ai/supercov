@@ -422,6 +422,22 @@ pub fn copy_path(root: &Path, copy: usize) -> Result<PathBuf, WorkspaceError> {
         .join(copy_layout(root)?))
 }
 
+/// The project's copies that there are.
+pub(crate) fn copies(root: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(workspace_container(root))
+        .into_iter()
+        .flatten();
+    let numbers = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let number = name.strip_prefix("workspace")?.strip_prefix('-');
+        number.map_or(Some(1), |number| number.parse::<usize>().ok())
+    });
+    let numbers = numbers.collect::<BTreeSet<_>>().into_iter();
+    numbers
+        .filter_map(|copy| copy_path(root, copy).ok())
+        .collect()
+}
+
 pub fn isolated_workspace_path(root: &Path, run_id: &str) -> Result<PathBuf, WorkspaceError> {
     if run_id.is_empty()
         || run_id == "."
