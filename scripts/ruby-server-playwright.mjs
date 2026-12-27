@@ -338,6 +338,7 @@ test('a test that reaches no server', async () => {
   // A failing test still publishes what it reached, and the run says it failed.
   const failing = run(binary, ['--', 'npx', 'playwright', 'test', '-c', 'both.config.js', '-g', 'not given']);
   assert.equal(failing.status, 1, failing.stdout + failing.stderr);
+  assert.match(failing.stderr, /the command exited 1: 1 test\(s\) failed: .*not given/u, failing.stderr);
   const failed = JSON.parse(run(binary, ['runs', '--json']).stdout).data.runs[0];
   assert.notEqual(failed.id, bothId, failing.stderr);
   assert.match(run(binary, ['runs', failed.id]).stdout, /status: wrapped command exited 1/u);

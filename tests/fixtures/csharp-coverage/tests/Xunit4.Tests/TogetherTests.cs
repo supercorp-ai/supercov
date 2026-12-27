@@ -7,17 +7,19 @@ using Xunit.v3;
 
 namespace Xunit4.Tests;
 
-// The tests of one class run at the same time, and each waits for the other before and after what it calls.
+// The tests of one class run at the same time, and each waits for the other before and after what it calls. By itself, as with a mutant, one
+// is not to wait long.
 public class TogetherTests
 {
     static readonly Barrier both = new(2);
+    static readonly TimeSpan wait = System.Environment.GetEnvironmentVariable("SAMPLE_ALONE") == null ? TimeSpan.FromMinutes(1) : TimeSpan.FromMilliseconds(10);
 
     static async Task<string> Meet(int number)
     {
         await Task.Yield();
-        both.SignalAndWait(TimeSpan.FromMinutes(1));
+        both.SignalAndWait(wait);
         var size = Basics.Size(number, true);
-        both.SignalAndWait(TimeSpan.FromMinutes(1));
+        both.SignalAndWait(wait);
         return size;
     }
 
