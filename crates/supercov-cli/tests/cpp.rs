@@ -528,6 +528,7 @@ fn a_cpp_run_whose_own_step_fails_says_so() {
         "fs.open#integrity.digest-paths",
         "fs.read_dir#workspace.recover-cached-workspace",
         "fs.create_dir_all#workspace.walk.create-dir-all",
+        "fs.symlink_metadata#cpp-run.forget-evidence",
         "fs.create_dir_all#cpp-run.evidence",
         "fs.read#cpp-project.prepare.read",
         "fs.create_dir_all#cpp-compiler.make-tools",
@@ -979,7 +980,7 @@ fn a_build_beside_the_sources_goes_on() {
         &[
             (
                 "Makefile",
-                "include config.mk\ncheck: t\n\t$(top)/t\nt: w.o w_test.o\n\t$(CC) -o $@ w.o w_test.o\n\
+                "include config.mk\ncheck: t\n\t$(top)/t\nt: w.o w_test.o\n\t$(CC) -o $@ w.o w_test.o\n\tln -sf $@ t.link\n\
                  w.o: src/w.c config.h\n\t$(CC) -c -o $@ src/w.c\n\
                  w_test.o: tests/w_test.c\n\t$(CC) -c -o $@ tests/w_test.c\n\
                  config.h: a.in\n\techo configured; touch $@\n\
@@ -1005,6 +1006,84 @@ fn a_build_beside_the_sources_goes_on() {
         assert_eq!(said.contains("src/w.c"), compiled, "{at}: {said}");
         contains_all(&ran.stderr(), &["1 test(s) across 1 source file(s)"]);
     }
+}
+
+/// So does a build that CMake was told to put beside the sources.
+#[test]
+fn a_build_of_cmake_may_be_beside_the_sources() {
+    if !has(&CMAKE) {
+        return;
+    }
+    let project = project("cpp-cmake-beside", &[("CMakeLists.txt", ONE_TEST)]);
+    let configured = std::process::Command::new("cmake")
+        .args(["-S", ".", "-B", "."])
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    assert!(configured.status.success(), "{configured:?}");
+    let measures = || {
+        let ran = project.supercov(&["--", "ctest"]);
+        ran.succeeds();
+        contains_all(&ran.stderr(), &["1 test(s) across 1 source file(s)"]);
+    };
+    measures();
+    // What cannot be put in the copy, or read there, ends the next run.
+    for fault in [
+        "fs.symlink_metadata#cpp-run.forget-replaced",
+        "fs.read#cpp-run.last-test-log",
+    ] {
+        let ran = project.supercov_with(&["--", "ctest"], &[("SUPERCOV_TEST_FAULT", fault)]);
+        let said = ran.stderr();
+        assert_ne!(ran.code(), 0, "{fault}: {said}");
+        assert!(fired_at(&said, fault.split('#').nth(1).unwrap()), "{said}");
+    }
+    let state = project.root.join(".supercov/workspaces/workspace");
+    let name = project.root.file_name().unwrap().to_string_lossy();
+    let configure = state.join(format!(".{name}.cpp/configure"));
+    let scripts = std::fs::read_dir(&configure).unwrap().flatten();
+    for script in scripts.map(|script| script.path()).collect::<Vec<_>>() {
+        std::fs::remove_file(&script).unwrap();
+        std::fs::create_dir_all(script.join("a")).unwrap();
+    }
+    let ran = project.supercov(&["--", "ctest"]);
+    assert_ne!(ran.code(), 0);
+    assert!(ran.stderr().contains("configure"), "{}", ran.stderr());
+    std::fs::remove_dir_all(configure).unwrap();
+    measures();
+}
+
+const ONE_TEST: &str = "cmake_minimum_required(VERSION 3.16)\nproject(w C)\nenable_testing()\n\
+                        add_executable(w src/w.c tests/w_test.c)\nadd_test(NAME w COMMAND w)\n";
+
+/// Tests that use none of the project's files measure nothing, and a run that
+/// was cut off is cleared away by the next.
+#[test]
+fn a_run_of_no_measured_file_publishes_nothing() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project("cpp-none-measured", &[]);
+    let makefile = "none:\n\t$(CC) -o none tests/none_test.c\n\t./none\n";
+    project.edit(
+        "Makefile",
+        ".PHONY: test\n",
+        &format!(".PHONY: test\n{makefile}"),
+    );
+    project.write("tests/none_test.c", "int main(void) { return 0; }\n");
+    project.write(
+        ".supercov/work/run-gone/state.json",
+        r#"{"id": "run-gone", "pid": 999999999, "root": "", "workspace": "", "startedAt": "unix-ms-1", "updatedAt": "unix-ms-1", "status": "testing"}"#,
+    );
+    let ran = project.supercov(&["--", "make", "none"]);
+    let said = ran.stderr();
+    assert_eq!(ran.code(), 1, "{said}");
+    contains_all(
+        &said,
+        &[
+            "compiled none of the source files",
+            "recovered abandoned run(s)",
+        ],
+    );
 }
 
 /// What a makefile writes a program's output to may be what is tested.
@@ -1112,7 +1191,14 @@ fn a_cpp_pass_whose_own_step_fails_says_so() {
         assert!(!said.contains("panicked at"), "{fault}: {said}");
         (ran.code(), said)
     };
-    for fault in ["fs.read#cpp-strong.plan", "fs.open_with#cpp-strong.open"] {
+    for fault in [
+        "fs.read#cpp-strong.plan",
+        "fs.open_with#cpp-strong.open",
+        "fs.read_dir#cpp-project.walk.read-dir",
+        "fs.create_dir_all#cpp-run.evidence",
+        "fs.read#cpp-mutants.of-the-build",
+        "fs.read#cpp-run.digests-of@3",
+    ] {
         let (code, said) = pass(fault);
         assert_ne!(code, 0, "{fault}: {said}");
     }

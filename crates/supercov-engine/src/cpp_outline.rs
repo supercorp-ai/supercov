@@ -138,7 +138,9 @@ pub(crate) fn outline(source: &str, cpp: bool) -> Outline {
 
     let mut declarations = Vec::new();
     // Each with where its declaration begins, and whether it is of a type.
-    let mut left = vec![(tree.root_node(), None, false)];
+    let of_the_file = children(tree.root_node()).into_iter().rev();
+    let of_the_file = of_the_file.map(|child| (child, None, false));
+    let mut left = of_the_file.collect::<Vec<_>>();
     while let Some((node, begins, of_a_type)) = left.pop() {
         let start = begins.unwrap_or(node.start_byte());
         let mut begun = None;
@@ -235,8 +237,9 @@ pub(crate) fn includers<'a>(
     }
     let of = |changed: &'a str| {
         let mut found = BTreeSet::new();
-        let mut left = vec![changed];
-        while let Some(file) = left.pop() {
+        let mut left = Vec::new();
+        let mut file = changed;
+        loop {
             for (included, by) in by_name.get(&name(file)).into_iter().flatten() {
                 let before = file.strip_suffix(included.as_str());
                 let is_it = before.is_some_and(|before| before.is_empty() || before.ends_with('/'));
@@ -244,6 +247,10 @@ pub(crate) fn includers<'a>(
                     left.push(by);
                 }
             }
+            let Some(next) = left.pop() else {
+                break;
+            };
+            file = next;
         }
         (changed, found)
     };
@@ -325,6 +332,14 @@ TEST_CASE(\"prices are right\") { check(1); }
                 "test TEST_CASE(\"prices are right\") 28",
             ]
         );
+        assert_eq!(declared("a.cpp", ""), Vec::<String>::new());
+        assert_eq!(
+            declared(
+                "a.cpp",
+                "struct A { operator int() { return 1; } };\nint f() { return = ; }\n"
+            ),
+            ["struct A 1"]
+        );
         let c = "struct class { int new; };\nint this(struct class *new) { return new->new; }\n";
         assert_eq!(
             declared("a.c", c),
@@ -393,6 +408,10 @@ int broken( { return 6; }
             ]
         );
         assert_eq!(of(&["README.md"]), []);
+        // `x-all.h` ends as `all.h` does and is another.
+        assert_eq!(of(&["inc/a/x-all.h"]), [("inc/a/x-all.h", vec![])]);
+        let nobody = super::includers(directory.path(), [], ["a.h"]);
+        assert!(nobody["a.h"].is_empty());
     }
 
     #[test]

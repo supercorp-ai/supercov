@@ -49,6 +49,47 @@ impl Again {
         // fault-site: cpp-strong.forget
         let _ = fs::remove_file(state.0.join(AGAIN));
     }
+
+    /// Whether these programs are what `command` runs of the project as it is
+    /// `now`, and are still there.
+    fn is_of(&self, command: &[String], now: &Result<BTreeMap<String, String>, String>) -> bool {
+        let built = |program: &Program| {
+            let path = Path::new(program.arguments.first().map_or("", String::as_str));
+            path.components().count() < 2 || program.directory.join(path).exists()
+        };
+        !self.programs.is_empty()
+            && self.command == command
+            && now.as_ref() == Ok(&self.digests)
+            && self.programs.iter().all(built)
+    }
+
+    /// What of `plan` there is to run. What the build has no such mutant for
+    /// is not viable.
+    fn work<'p>(&self, plan: &'p Plan, results: &Results) -> Vec<Work<'p>> {
+        let undecided = plan.mutants.iter();
+        let undecided = undecided.filter(|mutant| mutant.decided.is_none());
+        let work = undecided.filter_map(|mutant| {
+            let numbers = self.numbers.get(&mutant.file);
+            let name = mutant.id.strip_prefix(&format!("{}:", mutant.file));
+            let number = numbers
+                .zip(name)
+                .and_then(|(numbers, name)| numbers.get(name));
+            let Some(number) = number else {
+                let verdict = verdict("unviable", "the build has no such mutant");
+                results.record(&mutant.id, &verdict);
+                return None;
+            };
+            let candidates = mutant.candidates.iter();
+            let tests = candidates.filter_map(|candidate| plan.tests.get(candidate.test));
+            let tests = tests.map(|test| test.id.as_str()).collect::<BTreeSet<_>>();
+            Some(Work {
+                mutant,
+                number: *number,
+                tests: tests.into_iter().collect(),
+            })
+        });
+        work.collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -150,32 +191,7 @@ pub fn run_strong_cpp(pass: &StrongPass, diagnostics: &mut dyn Write) -> Result<
     let mut lock =
         ProjectLock::acquire(&root, &pass.run_id, &now).map_err(|error| error.to_string())?;
     let judged = prepared(pass, &root, &lock, diagnostics).and_then(|(workspace, state, again)| {
-        let mut work = Vec::new();
-        for mutant in plan
-            .mutants
-            .iter()
-            .filter(|mutant| mutant.decided.is_none())
-        {
-            let numbers = again.numbers.get(&mutant.file);
-            let name = mutant.id.strip_prefix(&format!("{}:", mutant.file));
-            match name.and_then(|name| numbers?.get(name)) {
-                Some(number) => work.push(Work {
-                    mutant,
-                    number: *number,
-                    tests: mutant
-                        .candidates
-                        .iter()
-                        .filter_map(|candidate| Some(plan.tests.get(candidate.test)?.id.as_str()))
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect(),
-                }),
-                None => results.record(
-                    &mutant.id,
-                    &verdict("unviable", "the build has no such mutant"),
-                ),
-            }
-        }
+        let work = again.work(&plan, &results);
         let started = std::time::Instant::now();
         let runs = judge(pass, &workspace, &state, &again.programs, &work, &results)?;
         results.line(&json!({
@@ -208,18 +224,10 @@ fn prepared(
     let roots = crate::source_discovery::configured_source_roots(&environment);
     let files = discover_cpp_files(root, roots.is_some())?;
     let again = state.json::<Again>(AGAIN);
-    let built = |program: &Program| {
-        let path = Path::new(program.arguments.first().map_or("", String::as_str));
-        path.components().count() < 2 || program.directory.join(path).exists()
-    };
-    if !again.programs.is_empty()
-        && again.command == pass.command
-        && again.digests == digests_of(root, &files)?
-        && again.programs.iter().all(built)
-    {
+    if again.is_of(&pass.command, &digests_of(root, &files)) {
         return Ok((workspace, state, again));
     }
-    let program = std::env::current_exe().map_err(|error| error.to_string())?;
+    let program = std::env::current_exe().unwrap_or_default();
     let copy = InCopy {
         root,
         command: &pass.command,
@@ -233,4 +241,99 @@ fn prepared(
     ran.state.forget_evidence(root);
     let again = ran.state.json(AGAIN);
     Ok((ran.workspace, ran.state, again))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn again(program: &str) -> Again {
+        Again {
+            command: vec!["make".into()],
+            digests: BTreeMap::from([("a.c".to_owned(), "1".to_owned())]),
+            numbers: BTreeMap::from([("a.c".to_owned(), BTreeMap::from([("1:2".to_owned(), 7)]))]),
+            programs: vec![Program {
+                arguments: if program.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![program.into()]
+                },
+                directory: std::env::temp_dir(),
+                ..Program::default()
+            }],
+        }
+    }
+
+    #[test]
+    fn programs_are_run_again_while_they_are_of_the_project_as_it_is() {
+        let now = Ok(again("").digests);
+        let command = ["make".to_owned()];
+        for (program, is) in [("", true), ("w_test", true), (".", true), ("./none", false)] {
+            assert_eq!(again(program).is_of(&command, &now), is, "{program}");
+        }
+        assert!(!Again::default().is_of(&command, &now));
+        assert!(!again("").is_of(&["ctest".into()], &now));
+        assert!(!again("").is_of(&command, &Err("a.c: gone".into())));
+        assert!(!again("").is_of(&command, &Ok(BTreeMap::new())));
+        let there = std::env::current_exe().unwrap();
+        assert!(again(&there.to_string_lossy()).is_of(&command, &now));
+    }
+
+    #[test]
+    fn a_plan_s_mutants_are_run_where_the_build_has_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("results");
+        let results = Results {
+            file: Mutex::new(std::fs::File::create(&path).unwrap()),
+            stop: directory.path().join("stop"),
+        };
+        let plan = json!({
+            "tests": [{"id": "b"}, {"id": "a"}],
+            "mutants": [
+                {"id": "a.c:1:2", "file": "a.c", "index": 0,
+                 "candidates": [{"test": 0}, {"test": 1}, {"test": 0}, {"test": 9}]},
+                {"id": "a.c:9:9", "file": "a.c", "index": 1},
+                {"id": "b.c:1:2", "file": "b.c", "index": 2},
+                {"id": "odd", "file": "a.c", "index": 3},
+                {"id": "a.c:1:2", "file": "a.c", "index": 4, "decided": {}},
+            ],
+        });
+        let plan = serde_json::from_value::<Plan>(plan).unwrap();
+        let work = again("").work(&plan, &results);
+        assert_eq!(work.len(), 1);
+        assert_eq!((work[0].number, &work[0].tests[..]), (7, &["a", "b"][..]));
+        let read = || std::fs::read_to_string(&path).unwrap();
+        assert_eq!(read().matches("the build has no such mutant").count(), 3);
+        // What a stop cut short says nothing.
+        std::fs::write(directory.path().join("stop"), "").unwrap();
+        let before = read();
+        results.record("a.c:1:2", &verdict("survived", ""));
+        assert_eq!(read(), before);
+    }
+
+    #[test]
+    fn a_pass_that_cannot_begin_says_so() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let run = |project: &Path, plan: &str| {
+            std::fs::write(root.join("plan"), plan).unwrap();
+            let pass = StrongPass {
+                root: project.to_owned(),
+                command: vec!["make".into()],
+                run_id: "run-1".into(),
+                watchdog_program: None,
+                strong: crate::strong_driver::StrongRun {
+                    plan: root.join("plan"),
+                    results: root.join("results"),
+                },
+            };
+            run_strong_cpp(&pass, &mut Vec::new()).unwrap_err()
+        };
+        let none = r#"{"tests": [], "mutants": []}"#;
+        assert!(run(&root.join("gone"), none).contains("gone"));
+        assert!(run(root, "{").starts_with("plan: "));
+        // Where the run's lock would be is a file.
+        std::fs::write(root.join(".supercov"), "").unwrap();
+        assert!(run(root, none).contains(".supercov"));
+    }
 }

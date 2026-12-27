@@ -107,8 +107,8 @@ pub(crate) fn digests_of(
     let names = files.sources.iter().chain(&files.tests).collect::<Vec<_>>();
     let read = crate::threads::parallel_map(&names, |file| {
         // fault-site: cpp-run.digests-of
-        let text = fs::read(root.join(file)).map_err(|error| format!("{file}: {error}"))?;
-        Ok(((*file).clone(), crate::cpp_project::digest(&text)))
+        let text = fs::read(root.join(file)).map_err(|error| format!("{file}: {error}"));
+        text.map(|text| ((*file).clone(), crate::cpp_project::digest(&text)))
     });
     read.into_iter().collect()
 }
@@ -148,9 +148,7 @@ fn files_below(root: &Path, at: &Path, found: &mut Vec<PathBuf>) {
 fn links_within(root: &Path, link: &Path) -> bool {
     let target = crate::workspace::canonicalize_simplified(link);
     let root = crate::workspace::canonicalize_simplified(root);
-    target.is_ok_and(|target| {
-        target.is_file() && root.is_ok_and(|root| target.strip_prefix(root).is_ok())
-    })
+    target.is_ok_and(|target| target.is_file() && root.is_ok_and(|root| target.starts_with(root)))
 }
 
 /// The files of the project that it was built into: in the copy they would
@@ -208,10 +206,9 @@ fn name_the_copy(root: &Path, workspace: &Path) {
         let named = named(&text, from, &workspace.to_string_lossy());
         if named != text && !named.contains('\0') {
             // A build is not to take it for one that was edited.
-            let _ = fs::metadata(&path).and_then(|metadata| {
-                fs::write(&path, named)?;
-                crate::workspace::give_time(&path, metadata.modified()?)
-            });
+            let time = fs::metadata(&path).and_then(|metadata| metadata.modified());
+            let written = fs::write(&path, named).and(time);
+            let _ = written.and_then(|time| crate::workspace::give_time(&path, time));
         }
     });
 }
@@ -391,6 +388,7 @@ impl InCopy<'_> {
         let roots =
             ExplicitSourceRoots::from_environment_in(root, &workspace, &ambient).map_err(said)?;
         let evidence = state.evidence();
+        // fault-site: cpp-run.forget-evidence
         remove_scratch_tree_deferred(root, &evidence).map_err(said)?;
         // fault-site: cpp-run.evidence
         fs::create_dir_all(&evidence).map_err(said)?;
@@ -402,10 +400,10 @@ impl InCopy<'_> {
                 wait_out(&state);
             }
             keep_times(&replaced, &workspace);
+            // fault-site: cpp-run.forget-replaced
             remove_scratch_tree_deferred(root, &replaced).map_err(said)?;
         }
         hide_rewritten_files(&workspace, &project.rewritten);
-        state.keep_json("digests.json", &project.digests)?;
         let place = Place {
             root: root.to_owned(),
             workspace: workspace.clone(),
@@ -415,9 +413,11 @@ impl InCopy<'_> {
         if state.json::<Place>("place.json").mutates != self.mutates {
             forget_compiled_headers(&workspace);
         }
-        state.keep_json("place.json", &place)?;
         let paths = std::env::var_os("PATH").unwrap_or_default();
-        make_tools(&state, self.program, &paths)?;
+        state
+            .keep_json("digests.json", &project.digests)
+            .and_then(|()| state.keep_json("place.json", &place))
+            .and_then(|()| make_tools(&state, self.program, &paths))?;
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         let _ = writeln!(
             diagnostics,
@@ -441,25 +441,22 @@ impl InCopy<'_> {
                 console: Some(names.clone()),
             };
         let mut preparation = Vec::new();
-        for build in &needed {
-            for step in build.steps(&state, root, &workspace, &says)? {
-                let log = state
-                    .0
-                    .join(format!("{}-{}.log", step.name, preparation.len()));
-                let _ = fs::remove_file(&log);
-                let mut spec = command(step.program.into(), step.arguments, Some(log));
-                let environment = spec.environment.get_or_insert_default();
-                for (name, value) in step.settings {
-                    if !environment.iter().any(|(known, _)| *known == name) {
-                        environment.push((name, value));
-                    }
-                }
-                preparation.push(ExecutionPhase {
-                    name: step.name,
-                    kind: PhaseKind::Build,
-                    command: spec,
-                });
-            }
+        let steps = needed.iter();
+        let steps = steps.map(|build| build.steps(&state, root, &workspace, &says));
+        let steps = steps.collect::<Result<Vec<_>, _>>()?;
+        for step in steps.into_iter().flatten() {
+            let log = state
+                .0
+                .join(format!("{}-{}.log", step.name, preparation.len()));
+            let _ = fs::remove_file(&log);
+            let mut spec = command(step.program.into(), step.arguments, Some(log));
+            let known = spec.environment.get_or_insert_default();
+            *known = with_settings(std::mem::take(known), step.settings);
+            preparation.push(ExecutionPhase {
+                name: step.name,
+                kind: PhaseKind::Build,
+                command: spec,
+            });
         }
         let test = self.command[1..].iter().map(OsString::from).collect();
         let mut test = command(self.command[0].clone().into(), test, None);
@@ -533,10 +530,10 @@ impl InCopy<'_> {
                 let mut ran = listed(&String::from_utf8_lossy(&text));
                 let build = workspace.join(build);
                 let told = declared_in(&build);
-                for test in &mut ran {
+                ran.iter_mut().for_each(|test| {
                     test.told = told.get(&test.name).cloned().unwrap_or_default();
                     test.build.clone_from(&build);
-                }
+                });
                 tests.extend(ran);
             }
         }
@@ -565,20 +562,23 @@ impl InCopy<'_> {
         };
         let mut recorded = credit(processes, tests, &naming, &measured, exit_code);
         if self.mutates {
-            for program in &mut recorded.programs {
-                // One that was not seen itself has none.
-                if !program.environment.is_empty() {
-                    program.environment = changes(&program.environment, &environment);
-                }
-            }
             // Nothing asks a run's record how to run its programs again.
-            Again {
-                command: self.command.to_vec(),
-                digests: digests_of(root, &project.files)?,
-                numbers: listed.numbers,
-                programs: std::mem::take(&mut recorded.programs),
-            }
-            .keep(&state)?;
+            let mut programs = std::mem::take(&mut recorded.programs);
+            // One that was not seen itself has no environment.
+            let seen = programs.iter_mut();
+            seen.filter(|program| !program.environment.is_empty())
+                .for_each(|program| {
+                    program.environment = changes(&program.environment, &environment);
+                });
+            digests_of(root, &project.files).and_then(|digests| {
+                let again = Again {
+                    command: self.command.to_vec(),
+                    digests,
+                    numbers: listed.numbers,
+                    programs,
+                };
+                again.keep(&state)
+            })?;
         }
         std::mem::forget(project);
         Ok(RanInCopy {
@@ -745,20 +745,38 @@ pub fn run_direct_cpp(
     result.and_then(|result| release.map(|()| result))
 }
 
+/// `known` with those of `settings` that it does not say already.
+fn with_settings(
+    mut known: Vec<(OsString, OsString)>,
+    settings: Vec<(OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    let names = known.iter().map(|(name, _)| name.clone());
+    let names = names.collect::<BTreeSet<_>>();
+    let new = settings.into_iter();
+    known.extend(new.filter(|(name, _)| !names.contains(name)));
+    known
+}
+
 /// What CMake wrote for ctest of each test in `build` and the directories that
 /// names.
 fn declared_in(build: &Path) -> BTreeMap<String, Declared> {
     let mut tests = BTreeMap::new();
-    let mut left = vec![build.to_path_buf()];
-    while let Some(directory) = left.pop() {
+    let mut left = Vec::new();
+    let mut directory = build.to_path_buf();
+    loop {
         // fault-site: cpp-run.declared-in
         let text = fs::read_to_string(directory.join("CTestTestfile.cmake")).unwrap_or_default();
         tests.extend(declared(&text));
         let below = text.lines().filter_map(|line| {
-            let name = line.strip_prefix("subdirs(")?.strip_suffix(')')?;
-            Some(directory.join(name.trim_matches('"')))
+            let name = line.strip_prefix("subdirs(");
+            let name = name.and_then(|name| name.strip_suffix(')'));
+            name.map(|name| directory.join(name.trim_matches('"')))
         });
-        left.extend(below);
+        left.extend(below.collect::<Vec<_>>());
+        let Some(next) = left.pop() else {
+            break;
+        };
+        directory = next;
     }
     tests
 }
@@ -773,7 +791,10 @@ fn wait_out(state: &State) {
     };
     // fault-site: cpp-run.wait-out
     let marks = fs::read_dir(state.marks()).into_iter().flatten().flatten();
-    let written = marks.filter_map(|mark| mark.metadata().ok()?.modified().ok());
+    let written = marks.filter_map(|mark| {
+        let metadata = mark.metadata();
+        metadata.and_then(|metadata| metadata.modified()).ok()
+    });
     let last = written.map(|time| second(time).as_secs()).max();
     let now = second(SystemTime::now());
     if last == Some(now.as_secs()) {
@@ -801,8 +822,8 @@ mod tests {
     #[test]
     fn what_names_the_project_names_the_copy() {
         let from = ["/tmp/p".to_owned(), "/private/tmp/p".to_owned()];
-        let text = "a = /private/tmp/p\nb = /tmp/p/x:/tmp/p-2:/tmp/p.old /tmp/q";
-        let expected = "a = /c\nb = /c/x:/tmp/p-2:/tmp/p.old /tmp/q";
+        let text = "a = /private/tmp/p\nb = /tmp/p/x:/tmp/p-2:/tmp/p.old /tmp/q /tmp/pq";
+        let expected = "a = /c\nb = /c/x:/tmp/p-2:/tmp/p.old /tmp/q /tmp/pq";
         assert_eq!(named(text, &from, "/c"), expected);
         assert_eq!(named(text, &[String::new()], "/c"), text);
         let copy = "/tmp/p/.supercov/workspaces/workspace/p";
@@ -817,5 +838,154 @@ mod tests {
             assert_eq!(named(copy, &from, r"C:\c"), copy);
         }
         assert_eq!(named(r"C:\p\a", &from, r"C:\c"), r"C:\c\a");
+    }
+
+    #[test]
+    fn a_build_is_told_only_what_it_was_not_told_already() {
+        let of = |pairs: &[(&str, &str)]| {
+            let pairs = pairs
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()));
+            pairs.collect::<Vec<(OsString, OsString)>>()
+        };
+        let told = with_settings(of(&[("CC", "a")]), of(&[("CC", "b"), ("CXX", "c")]));
+        assert_eq!(told, of(&[("CC", "a"), ("CXX", "c")]));
+    }
+
+    #[test]
+    fn a_run_without_a_command_or_a_project_is_refused() {
+        let run = |root: &Path, command: &[&str]| {
+            let request = DirectCppRunRequest {
+                root: root.to_owned(),
+                command: command.iter().map(|word| (*word).to_owned()).collect(),
+                run_id: "run-1".into(),
+                started_at: "unix-ms-1".into(),
+                program: PathBuf::new(),
+            };
+            run_direct_cpp(&request, &mut Vec::new()).unwrap_err()
+        };
+        let here = std::env::temp_dir();
+        assert_eq!(run(&here, &[]), "test command must not be empty");
+        // Its copy would have no name.
+        let top = here.ancestors().last().unwrap();
+        assert!(!run(top, &["make"]).is_empty());
+    }
+
+    /// A directory of a test's own.
+    fn directory(name: &str, files: &[&str]) -> PathBuf {
+        let name = format!("supercov-cpp-run-{name}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        for file in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        canonicalize_simplified(&root).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_s_files_are_those_and_links_to_them() {
+        let root = directory("below", &["in/a.o", "in/b/c", ".git/d", "out/e"]);
+        let at = root.join("in");
+        for (to, link) in [
+            ("a.o", "own"),
+            ("b", "directory"),
+            ("../out/e", "outside"),
+            ("none", "nothing"),
+        ] {
+            std::os::unix::fs::symlink(to, at.join(link)).unwrap();
+        }
+        let _socket = std::os::unix::net::UnixListener::bind(at.join("s"));
+        let mut found = Vec::new();
+        files_below(&at, &at, &mut found);
+        found.sort();
+        assert_eq!(found, ["a.o", "b/c", "own"].map(PathBuf::from));
+        assert!(!links_within(Path::new("/none/at/all"), &at.join("own")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn headers_kept_compiled_are_forgotten() {
+        let root = directory("kept", &["a.pch", "b/c.gch", "d.o", "e"]);
+        forget_compiled_headers(&root);
+        let mut left = Vec::new();
+        files_below(&root, &root, &mut left);
+        left.sort();
+        assert_eq!(left, ["d.o", "e"].map(PathBuf::from));
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        forget_compiled_headers(&root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_a_build_wrote_names_the_copy_and_what_is_no_text_does_not() {
+        let root = directory("names", &["copy/a", "copy/b", "copy/c", "copy/d", "copy/e"]);
+        let copy = root.join("copy");
+        let name = root.to_string_lossy().into_owned();
+        let write = |file: &str, text: &[u8]| std::fs::write(copy.join(file), text).unwrap();
+        write("a", format!("at = {name}\n").as_bytes());
+        write("b", format!("at = {name}\n\0").as_bytes());
+        write("c", format!("at = {name}-2\n").as_bytes());
+        write("d", &[name.as_bytes(), b"\xff"].concat());
+        write("e", b"none");
+        let time = std::fs::metadata(copy.join("a"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        name_the_copy(&root, &copy);
+        let read = |file: &str| std::fs::read(copy.join(file)).unwrap();
+        let named = format!("at = {}\n", copy.display());
+        assert_eq!(read("a"), named.as_bytes());
+        assert_eq!(
+            std::fs::metadata(copy.join("a"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            time
+        );
+        assert_eq!(read("b"), format!("at = {name}\n\0").as_bytes());
+        assert_eq!(read("c"), format!("at = {name}-2\n").as_bytes());
+        assert!(read("d").ends_with(b"\xff") && read("e") == b"none");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_build_goes_on_from_what_is_its_own() {
+        let root = directory("carried", &["old/out/a.o", "old/a.o", "old/b.o", "b.o"]);
+        let program = std::env::current_exe().unwrap();
+        for file in ["old/out/a.o", "old/a.o", "old/b.o"] {
+            std::fs::copy(&program, root.join(file)).unwrap();
+        }
+        let builds = [String::new(), "out".to_owned()];
+        let of = |current, built: &[&str]| {
+            let built = built.iter().map(|file| (*file).to_owned()).collect();
+            let mut carried = carried(&root, &root.join("old"), &builds, current, &built);
+            carried.sort();
+            carried
+        };
+        assert_eq!(of(true, &[]), ["a.o", "out"].map(PathBuf::from));
+        assert_eq!(of(false, &["b.o"]), ["a.o", "b.o"].map(PathBuf::from));
+        let none = carried(&root, &root.join("none"), &builds, true, &BTreeSet::new());
+        assert!(none.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tests_are_declared_in_each_directory_cmake_names() {
+        let root = directory(
+            "declared",
+            &["CTestTestfile.cmake", "a b/CTestTestfile.cmake"],
+        );
+        let declares =
+            |name: &str| format!("set_tests_properties({name} PROPERTIES  LABELS \"a\")\n");
+        let first = declares("one") + "subdirs(\"a b\")\nsubdirs(none)\nsubdirs(\n";
+        std::fs::write(root.join("CTestTestfile.cmake"), first).unwrap();
+        std::fs::write(root.join("a b/CTestTestfile.cmake"), declares("two")).unwrap();
+        let tests = declared_in(&root).into_keys().collect::<Vec<_>>();
+        assert_eq!(tests, ["one", "two"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
