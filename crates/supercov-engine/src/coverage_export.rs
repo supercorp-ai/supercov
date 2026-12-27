@@ -290,7 +290,9 @@ enum Columns {
 fn columns_of(file: &str) -> Columns {
     match file.rsplit_once('.').map_or("", |(_, extension)| extension) {
         "py" | "pyi" | "rb" | "rs" => Columns::BytesFromZero,
-        "go" | "java" | "kt" | "php" | "inc" | "module" | "phtml" | "cs" => Columns::BytesFromOne,
+        "go" | "java" | "kt" | "php" | "inc" | "module" | "phtml" | "cs" | "swift" => {
+            Columns::BytesFromOne
+        }
         _ => Columns::Utf16FromOne,
     }
 }

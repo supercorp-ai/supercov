@@ -167,6 +167,14 @@ pub mod strong_reach;
 pub mod strong_tiers;
 pub mod strong_verdicts;
 pub mod support_reach;
+pub mod swift_build;
+mod swift_command;
+pub mod swift_evidence;
+pub mod swift_map;
+mod swift_outline;
+pub mod swift_project;
+pub mod swift_run;
+pub mod swift_tools;
 pub mod test_command_discovery;
 #[cfg(test)]
 mod test_directory;

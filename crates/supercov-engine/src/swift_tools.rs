@@ -1,0 +1,270 @@
+//! Supercov's own part of a Swift build, and how a build gets to it.
+//!
+//! Swift is rewritten by a program in Swift, for only the compiler's own
+//! parser knows every Swift there is: it is built on the user's machine the
+//! first time, against the SwiftSyntax that the toolchain itself has. The
+//! command is run as it is, with a `swift` before the toolchain's on the
+//! path: this program, which readies the package that is about to be built or
+//! tested and then has Swift do what it was asked (`crate::swift_build`).
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::csharp_tools::{failed, last_lines, made_whole, short};
+use crate::fault_fs as fs;
+use crate::fault_process::Launch as _;
+
+/// The hidden command that stands in for `swift`.
+pub const SWIFT_COMMAND: &str = "__swift";
+
+/// The variables a stand-in finds its run by: this program, the copy, the
+/// directory of [`home`], and the run's own number.
+pub(crate) const CLIENT_VARIABLE: &str = "SUPERCOV_SWIFT_CLIENT";
+pub(crate) const COPY_VARIABLE: &str = "SUPERCOV_SWIFT_COPY";
+pub(crate) const HOME_VARIABLE: &str = "SUPERCOV_SWIFT_HOME";
+
+macro_rules! sources {
+    ($($path:literal),* $(,)?) => {
+        [$(($path, include_str!(concat!("../runtime-assets/swift/", $path)))),*]
+    };
+}
+
+/// Supercov's part, as it lies on the user's machine.
+const SOURCES: [(&str, &str); 8] = sources![
+    "package/SupercovProbes.swift",
+    "package/SupercovTests.swift",
+    "package/sc.c",
+    "package/sc.h",
+    "rewriter/Coverage.swift",
+    "rewriter/Edits.swift",
+    "rewriter/Project.swift",
+    "rewriter/main.swift",
+];
+
+const STAND_IN: &str = "#!/bin/sh\nexec \"$SUPERCOV_SWIFT_CLIENT\" __swift \"$@\"\n";
+
+/// On a Mac many start it by `xcrun swift`, which looks at no path.
+const XCRUN: &str = "#!/bin/sh\nif [ \"$1\" = swift ]; then shift; exec \"$SUPERCOV_SWIFT_CLIENT\" __swift \"$@\"; fi\nexec /usr/bin/xcrun \"$@\"\n";
+
+/// What two versions of that part differ by.
+pub(crate) fn version() -> String {
+    let mut digest = Sha256::new();
+    let stand_ins = [("bin/swift", STAND_IN), ("bin/xcrun", XCRUN)];
+    for (path, text) in SOURCES.into_iter().chain(stand_ins) {
+        digest.update(path);
+        digest.update([0]);
+        digest.update(text);
+        digest.update([0]);
+    }
+    short(digest)
+}
+
+/// Where Supercov keeps its part, with its sources in it: another version has
+/// a place of its own.
+pub(crate) fn home(root: &Path) -> Result<PathBuf, String> {
+    let home = root.join(".supercov/cache/swift").join(version());
+    made_whole(&home, |making| {
+        let stand_ins = [("bin/swift", STAND_IN), ("bin/xcrun", XCRUN)];
+        let stand_ins = &stand_ins[..if cfg!(target_os = "macos") { 2 } else { 1 }];
+        SOURCES
+            .iter()
+            .chain(stand_ins)
+            .try_for_each(|(path, text)| {
+                let file = making.join(path);
+                // Each path is a name in a directory.
+                fs::create_dir_all(file.parent().unwrap_or(making))
+                    // fault-site: swift-tools.home
+                    .and_then(|()| fs::write(&file, text))
+                    .and_then(|()| runnable(&file))
+                    .map_err(|error| failed(&file, error))
+            })
+    })?;
+    Ok(home)
+}
+
+#[cfg(unix)]
+fn runnable(file: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn runnable(_file: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// The text of one of Supercov's files in a package.
+pub(crate) fn text_of(name: &str) -> &'static str {
+    let mut sources = SOURCES.iter();
+    let found = sources.find(|(path, _)| path.strip_prefix("package/") == Some(name));
+    found.expect("a file of Supercov's own").1
+}
+
+/// `path` without the directory of the stand-in.
+pub(crate) fn path_without(home: &Path, path: &OsStr) -> OsString {
+    let bin = home.join("bin");
+    let rest = std::env::split_paths(path).filter(|directory| *directory != bin);
+    std::env::join_paths(rest).unwrap_or_default()
+}
+
+/// The environment that Swift gets: none of a run's own variables, for SwiftPM
+/// reads every manifest again where one is not as it was.
+pub(crate) fn environment_of(
+    home: &Path,
+    inherited: impl Iterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    inherited
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            !name.starts_with("SUPERCOV_SWIFT_") && name != crate::rust_runtime::RUN_ID_ENV
+        })
+        .map(|(name, value)| match name == "PATH" {
+            true => (name, path_without(home, &value)),
+            false => (name, value),
+        })
+        .collect()
+}
+
+/// A Swift, and what Supercov's part needs to know of it.
+#[derive(Debug, Clone)]
+pub(crate) struct Toolchain {
+    pub(crate) environment: Vec<(OsString, OsString)>,
+    /// What tells it from another: its version, and where it is.
+    pub(crate) identity: String,
+    pub(crate) version: (u32, u32),
+    /// Where the compiler finds the modules of Swift itself.
+    pub(crate) modules: Vec<PathBuf>,
+    host: PathBuf,
+}
+
+impl Toolchain {
+    pub(crate) fn of(environment: Vec<(OsString, OsString)>) -> Result<Self, String> {
+        let output = run(&environment, "swiftc", &["-print-target-info"], None)?;
+        let info = serde_json::from_slice::<Value>(&output.stdout)
+            .map_err(|error| format!("swiftc -print-target-info: {error}"))?;
+        let said = info["compilerVersion"].as_str().unwrap_or_default();
+        let resources = info["paths"]["runtimeResourcePath"]
+            .as_str()
+            .unwrap_or_default();
+        let modules = ["runtimeLibraryImportPaths", "runtimeLibraryPaths"]
+            .iter()
+            .filter_map(|paths| info["paths"][*paths].as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(PathBuf::from);
+        Ok(Self {
+            identity: format!("{said} {resources}"),
+            version: version_in(said),
+            modules: modules.collect(),
+            host: Path::new(resources).join("host"),
+            environment,
+        })
+    }
+
+    /// Runs one of its programs: what it wrote, where it ended well.
+    pub(crate) fn run(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        directory: Option<&Path>,
+    ) -> Result<Output, String> {
+        run(&self.environment, program, arguments, directory)
+    }
+
+    /// The rewriter, built the first time with this toolchain.
+    pub(crate) fn rewriter(&self, home: &Path) -> Result<PathBuf, String> {
+        let mut digest = Sha256::new();
+        digest.update(&self.identity);
+        let place = home.join(format!("for-{}", short(digest)));
+        made_whole(&place, |making| {
+            let sources = SOURCES
+                .iter()
+                .filter(|(path, _)| path.starts_with("rewriter/"))
+                .map(|(path, _)| home.join(path).display().to_string());
+            let host = self.host.display().to_string();
+            let program = making.join("rewriter").display().to_string();
+            let mut arguments = [
+                "-O",
+                "-wmo",
+                "-suppress-warnings",
+                "-module-name",
+                "SupercovRewriter",
+                "-I",
+                &host,
+                "-L",
+                &host,
+                "-Xlinker",
+                "-rpath",
+                "-Xlinker",
+                &host,
+                "-o",
+                &program,
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            arguments.extend(sources);
+            let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+            self.run("swiftc", &arguments, Some(making)).map(drop)
+        })
+        .map_err(|why| {
+            format!(
+                "Supercov's part cannot be built with this Swift ({}): {why}",
+                self.identity
+            )
+        })?;
+        Ok(place.join("rewriter"))
+    }
+}
+
+/// The first two numbers of `Apple Swift version 6.4.4 (…)`.
+fn version_in(said: &str) -> (u32, u32) {
+    let version = said.split("version ").nth(1).unwrap_or_default();
+    let mut numbers = version
+        .split(|letter: char| !letter.is_ascii_digit())
+        .map(|number| number.parse().unwrap_or_default());
+    (
+        numbers.next().unwrap_or_default(),
+        numbers.next().unwrap_or_default(),
+    )
+}
+
+fn run(
+    environment: &[(OsString, OsString)],
+    program: &str,
+    arguments: &[&str],
+    directory: Option<&Path>,
+) -> Result<Output, String> {
+    let mut command = Command::new(found(environment, program));
+    command
+        .args(arguments)
+        .env_clear()
+        .envs(environment.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::null());
+    if let Some(directory) = directory {
+        command.current_dir(directory);
+    }
+    // fault-site: swift-tools.run
+    let output = command
+        .launch_output()
+        .map_err(|error| format!("{program}: {error}"))?;
+    if output.status.success() {
+        return Ok(output);
+    }
+    let said = [output.stdout, output.stderr].concat();
+    Err(format!(
+        "{program} {}: {}",
+        arguments.first().unwrap_or(&""),
+        last_lines(&said)
+    ))
+}
+
+/// The program of this name on the environment's path.
+pub(crate) fn found(environment: &[(OsString, OsString)], program: &str) -> PathBuf {
+    let path = environment.iter().find(|(name, _)| name == "PATH");
+    path.and_then(|(_, path)| which::which_in(program, Some(path), ".").ok())
+        .unwrap_or_else(|| program.into())
+}

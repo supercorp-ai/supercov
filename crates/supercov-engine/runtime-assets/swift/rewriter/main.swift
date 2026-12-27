@@ -1,0 +1,127 @@
+// Rewrites a package's Swift sources so that they say what of them ran.
+//
+// usage: rewriter <job.json> <answer.json>
+//
+// The job names the files, where their rewritten text goes, and the numbers that each file already owns, so that an
+// edited file leaves the others as they are. The answer says what was put where.
+import Dispatch
+import Foundation
+import SwiftIfConfig
+import SwiftOperators
+import SwiftParser
+import SwiftSyntax
+
+struct Job: Decodable {
+  struct File: Decodable {
+    /// Where the file is, and where its rewritten text goes.
+    let from: String
+    let to: String
+    /// Which of the configurations its target has.
+    let config: Int
+    let base: Int
+    let room: Int
+    /// The edits that the compiler refused before.
+    let skip: [String]
+  }
+  let files: [File]
+  let configs: [StaticBuildConfiguration]
+  /// What `canImport` may answer yes to.
+  let modules: [String]
+  /// The project's other files: `files` may use what these declare.
+  let others: [String]
+  /// The files of tests, which stay as they are.
+  let tests: [String]
+  /// The first number that no file has.
+  let next: Int
+}
+
+/// The compiler's own facts, plus which modules it could import.
+struct Config: BuildConfiguration {
+  var facts: StaticBuildConfiguration
+  let modules: Set<String>
+  func isCustomConditionSet(name: String) throws -> Bool { try facts.isCustomConditionSet(name: name) }
+  func hasFeature(name: String) throws -> Bool { try facts.hasFeature(name: name) }
+  func hasAttribute(name: String) throws -> Bool { try facts.hasAttribute(name: name) }
+  func canImport(importPath: [(TokenSyntax, String)], version: CanImportVersion) throws -> Bool { modules.contains(importPath.first?.1 ?? "") }
+  func isActiveTargetOS(name: String) throws -> Bool { try facts.isActiveTargetOS(name: name) }
+  func isActiveTargetArchitecture(name: String) throws -> Bool { try facts.isActiveTargetArchitecture(name: name) }
+  func isActiveTargetEnvironment(name: String) throws -> Bool { try facts.isActiveTargetEnvironment(name: name) }
+  func isActiveTargetRuntime(name: String) throws -> Bool { try facts.isActiveTargetRuntime(name: name) }
+  func isActiveTargetPointerAuthentication(name: String) throws -> Bool { try facts.isActiveTargetPointerAuthentication(name: name) }
+  func isActiveTargetObjectFormat(name: String) throws -> Bool { try facts.isActiveTargetObjectFormat(name: name) }
+  var targetPointerBitWidth: Int { facts.targetPointerBitWidth }
+  var targetAtomicBitWidths: [Int] { facts.targetAtomicBitWidths }
+  var endianness: Endianness { facts.endianness }
+  var languageVersion: VersionTuple { facts.languageVersion }
+  var compilerVersion: VersionTuple { facts.compilerVersion }
+}
+
+struct Rewritten: Encodable {
+  /// The file's numbers are `room` from `base` on, of which it uses the first `slots`.
+  let base, room, slots: Int
+  let records: Records
+  /// The edits by name, and where each is in the rewritten text.
+  let groups: [String]
+  let places: [[Int]]
+}
+struct Answer: Encodable {
+  let next: Int
+  let files: [Rewritten]
+  /// The methods of each file of tests that XCTest may run.
+  let cases: [[Case]]
+}
+
+func inParallel<T>(_ count: Int, _ work: @escaping (Int) -> T) -> [T] {
+  let results = UnsafeMutablePointer<T?>.allocate(capacity: count)
+  results.initialize(repeating: nil, count: count)
+  DispatchQueue.concurrentPerform(iterations: count) { results[$0] = work($0) }
+  defer { results.deinitialize(count: count); results.deallocate() }
+  return (0..<count).map { results[$0]! }
+}
+
+func read(_ paths: [String]) throws -> [[UInt8]] { try paths.map { try [UInt8](Data(contentsOf: URL(fileURLWithPath: $0))) } }
+func parsed(_ sources: [[UInt8]]) -> [SourceFileSyntax] { inParallel(sources.count) { at in sources[at].withUnsafeBufferPointer { Parser.parse(source: $0) } } }
+
+do {
+  let job = try JSONDecoder().decode(Job.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
+  let sources = try read(job.files.map(\.from)), tests = try read(job.tests)
+  let trees = parsed(sources), every = trees + parsed(try read(job.others))
+  var table = OperatorTable.standardOperators
+  for tree in every where tree.description.contains("operator ") || tree.description.contains("precedencegroup ") { table.addSourceFile(tree) { _ in } }
+  for found in inParallel(every.count, { at in let survey = Survey(); survey.walk(every[at]); return survey.found }) { project.add(found) }
+
+  let visitors: [Coverage] = inParallel(sources.count) { at in
+    let file = job.files[at], source = sources[at]
+    let text = String(decoding: source, as: UTF8.self)
+    let moves = ["~Copyable", "consuming ", ".take()", "Mutex"].contains { text.contains($0) }
+    let visitor = Coverage(config: Config(facts: job.configs[file.config], modules: Set(job.modules)), skip: Set(file.skip), moves: moves, script: file.from.hasSuffix("/main.swift"))
+    visitor.walk(table.foldAll(trees[at], errorHandler: { _ in }))
+    visitor.finish()
+    return visitor
+  }
+
+  // A file keeps its numbers while they still fit, so that only edited files change.
+  var next = job.next
+  let numbers: [(base: Int, room: Int)] = zip(job.files, visitors).map { file, visitor in
+    if visitor.slots <= file.room { return (file.base, file.room) }
+    let room = (visitor.slots + visitor.slots / 4 + 15) / 16 * 16
+    defer { next += room }
+    return (next, room)
+  }
+
+  let written: [Result<Rewritten, any Error>] = inParallel(sources.count) { at in
+    Result {
+      let visitor = visitors[at]
+      let (body, places) = visitor.edits.render(sources[at], base: numbers[at].base)
+      let head = visitor.slots == 0 ? [] : Array("\(visitor.shown || shared(sources[at]) ? "public" : "internal") import SupercovProbes; ".utf8)
+      try Data(head + body).write(to: URL(fileURLWithPath: job.files[at].to))
+      return Rewritten(base: numbers[at].base, room: numbers[at].room, slots: visitor.slots, records: visitor.records,
+                       groups: visitor.edits.groups, places: places.map { [$0.0 + head.count, $0.1 + head.count] })
+    }
+  }
+  let cases = zip(tests, parsed(tests)).map { source, tree in let finder = Cases(source); finder.walk(tree); return finder.found }
+  try JSONEncoder().encode(Answer(next: next, files: written.map { try $0.get() }, cases: cases)).write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+} catch {
+  FileHandle.standardError.write(Data("\(error)\n".utf8))
+  exit(1)
+}

@@ -49,6 +49,18 @@ impl FrontendIntegrityInputs {
         }
     }
 
+    pub fn embedded_swift() -> Self {
+        Self {
+            language: "swift".into(),
+            version: "swift-owned-v1".into(),
+            root: PathBuf::from("."),
+            instrumenter_files: Vec::new(),
+            execution_files: Vec::new(),
+            engine_instrumenter_sha256: env!("SUPERCOV_SWIFT_FRONTEND_SOURCE_SHA256").into(),
+            engine_execution_sha256: env!("SUPERCOV_SHARED_SOURCE_SHA256").into(),
+        }
+    }
+
     pub fn embedded_javascript() -> Self {
         Self {
             language: "javascript".into(),

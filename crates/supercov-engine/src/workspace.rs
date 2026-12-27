@@ -2358,6 +2358,7 @@ pub fn sync_command_outputs(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandOutputs {
     CSharp,
+    Swift,
     JavaScript,
     Go,
     Jvm,
@@ -2530,6 +2531,7 @@ pub fn sync_outputs_of(
     let mut built_directories = BuiltDirectories::new(root);
     let mut cargo_targets = CargoTargets::new(workspace);
     let mut gradle_projects = BTreeMap::new();
+    let swift_builds = crate::swift_build::Outputs::of(workspace);
     let mut dotnet_builds = crate::csharp_project::Builds::of(workspace);
     for (relative, state) in &current {
         if baseline.entries.get(relative) == Some(state)
@@ -2570,6 +2572,11 @@ pub fn sync_outputs_of(
                 }
                 CommandOutputs::CSharp => {
                     if dotnet_builds.made(relative) {
+                        built.insert(relative.clone());
+                    }
+                }
+                CommandOutputs::Swift => {
+                    if swift_builds.hold(relative) {
                         built.insert(relative.clone());
                     }
                 }

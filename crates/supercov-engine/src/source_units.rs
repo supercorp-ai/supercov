@@ -764,6 +764,7 @@ pub fn code(path: &str, source: &str) -> Option<Code> {
         "kt" | "kts" => kotlin(source),
         "php" => crate::php_outline::outline(source),
         "cs" => Some(crate::csharp_outline::outline(source)),
+        "swift" => Some(crate::swift_outline::outline(source)),
         _ => return None,
     }?;
     Some(build(source, outline))

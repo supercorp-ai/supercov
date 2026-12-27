@@ -290,7 +290,7 @@ impl Text {
 
 /// What stands between two conditions, where a slash only begins a comment;
 /// the lines it is on stay as many.
-fn without_comments(joint: &str) -> String {
+pub(crate) fn without_comments(joint: &str) -> String {
     let slash = |text: &str| text.find('/').unwrap_or(text.len());
     let (before, mut rest) = joint.split_at(slash(joint));
     let mut text = before.to_owned();

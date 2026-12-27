@@ -23,6 +23,7 @@ pub enum FrontendLanguage {
     Python,
     Ruby,
     Rust,
+    Swift,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +111,13 @@ fn supported_by_command(
         launched.push((
             FrontendLanguage::CSharp,
             "the expanded test command launches a .NET test runner",
+        ));
+    }
+
+    if has_sequence(command_tokens, &["swift", "test"]) {
+        launched.push((
+            FrontendLanguage::Swift,
+            "the expanded test command launches Swift's test pipeline",
         ));
     }
 
@@ -247,6 +255,7 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
     if selected.is_empty() {
         let php = crate::php_command::has_tests(root);
         let dotnet = crate::csharp_project::is_here(root);
+        let swift = crate::swift_project::is_here(root);
         let candidates = [
             (
                 FrontendLanguage::CSharp,
@@ -299,11 +308,16 @@ pub fn detect_frontends(root: &Path, command: &[String]) -> FrontendDetection {
                 "a PHP test runner is configured and the test command is opaque",
             ),
             (
+                FrontendLanguage::Swift,
+                swift,
+                "Package.swift exists and the test command is opaque",
+            ),
+            (
                 FrontendLanguage::JavaScript,
-                // An application of either has one for what it builds its
-                // pages with.
+                // An application of these has one for what it builds its
+                // pages with, or its documentation.
                 regular_file(&root.join("package.json"))
-                    && (!(dotnet || php) || package_runs_tests(root)),
+                    && (!(dotnet || php || swift) || package_runs_tests(root)),
                 "package.json exists and the test command is opaque",
             ),
         ];
@@ -365,19 +379,14 @@ pub fn detect_unsupported_ecosystem(
 ) -> Option<UnsupportedEcosystem> {
     let expanded = expanded_command(root, command);
     let command_tokens = tokens(&expanded);
-    let by_command: &[(&str, &[&str])] = &[
-        ("Elixir", &["mix"]),
-        ("Swift", &["swift"]),
-        ("Dart/Flutter", &["flutter", "dart"]),
-    ];
+    let by_command: &[(&str, &[&str])] =
+        &[("Elixir", &["mix"]), ("Dart/Flutter", &["flutter", "dart"])];
     let launched = by_command
         .iter()
         .flat_map(|(language, runners)| runners.iter().map(move |runner| (*language, *runner)))
-        // `go test`, `swift test`, `mix test`, `gradle test`: the runner
-        // word alone is too common in shell text, so require the
-        // test-launch shape for single-word runners.
+        // `mix` alone is too common a word in shell text to mean anything.
         .find(|(_, runner)| {
-            if matches!(*runner, "go" | "swift" | "mix") {
+            if *runner == "mix" {
                 has_sequence(&command_tokens, &[runner, "test"])
             } else {
                 command_tokens.iter().any(|token| token == runner)
@@ -392,7 +401,6 @@ pub fn detect_unsupported_ecosystem(
     }
     let by_manifest: &[(&str, &[&str])] = &[
         ("Elixir", &["mix.exs"]),
-        ("Swift", &["Package.swift"]),
         ("Dart/Flutter", &["pubspec.yaml"]),
     ];
     by_manifest
@@ -501,26 +509,26 @@ mod tests {
 
     #[test]
     fn a_known_unsupported_runner_is_named_from_the_command() {
-        let root = fixture("swift-command");
-        let detected = detect_frontends(&root, &["swift".into(), "test".into()]);
+        let root = fixture("elixir-command");
+        let detected = detect_frontends(&root, &["mix".into(), "test".into()]);
         assert_eq!(detected.frontends, []);
         let ecosystem =
-            detect_unsupported_ecosystem(&root, &["swift".into(), "test".into()]).unwrap();
-        assert_eq!(ecosystem.language, "Swift");
-        assert_eq!(ecosystem.evidence, "the test command runs `swift`");
+            detect_unsupported_ecosystem(&root, &["mix".into(), "test".into()]).unwrap();
+        assert_eq!(ecosystem.language, "Elixir");
+        assert_eq!(ecosystem.evidence, "the test command runs `mix`");
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn a_known_unsupported_manifest_is_named_when_the_command_is_opaque() {
-        let root = fixture("swiftpm");
-        fs::write(root.join("Package.swift"), "// swift-tools-version:5.9\n").unwrap();
+        let root = fixture("elixir");
+        fs::write(root.join("mix.exs"), "").unwrap();
         let detected = detect_frontends(&root, &["make".into(), "test".into()]);
         assert_eq!(detected.frontends, []);
         let ecosystem =
             detect_unsupported_ecosystem(&root, &["make".into(), "test".into()]).unwrap();
-        assert_eq!(ecosystem.language, "Swift");
-        assert_eq!(ecosystem.evidence, "Package.swift is present");
+        assert_eq!(ecosystem.language, "Elixir");
+        assert_eq!(ecosystem.evidence, "mix.exs is present");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -725,13 +733,13 @@ mod tests {
 
     #[test]
     fn an_explicit_unsupported_command_is_authoritative_over_manifests() {
-        let root = fixture("swift-with-package-json");
+        let root = fixture("elixir-with-package-json");
         fs::write(root.join("package.json"), "{}").unwrap();
-        fs::write(root.join("Package.swift"), "// swift-tools-version:5.9\n").unwrap();
-        let command = vec!["swift".into(), "test".into()];
+        fs::write(root.join("mix.exs"), "").unwrap();
+        let command = vec!["mix".into(), "test".into()];
         let ecosystem = detect_unsupported_ecosystem(&root, &command).unwrap();
         assert!(ecosystem.from_command);
-        assert_eq!(ecosystem.language, "Swift");
+        assert_eq!(ecosystem.language, "Elixir");
         assert!(!command_launches_supported_frontend(&root, &command));
         // A genuinely mixed command that also launches a supported runner
         // must keep running.
@@ -815,6 +823,8 @@ mod tests {
             // The server that another language's tests are for.
             ("dotnet run & npx playwright test", vec![JavaScript]),
             ("dotnet test && npx vitest run", vec![CSharp, JavaScript]),
+            ("swift test --parallel", vec![Swift]),
+            ("swift build", vec![]),
             ("playwright-ct test", vec![JavaScript]),
             ("ts-node a.ts", vec![JavaScript]),
             ("make test", vec![]),

@@ -316,6 +316,7 @@ pub fn language(file: &str) -> &'static str {
         "kt" | "kts" => "kotlin",
         "php" => "php",
         "cs" => "cs",
+        "swift" => "swift",
         "js" | "jsx" | "mjs" | "cjs" => "javascript",
         _ => "other",
     }

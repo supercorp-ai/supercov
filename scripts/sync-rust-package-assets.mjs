@@ -130,6 +130,16 @@ const mappings = [
     "supercov_strong.py",
     "supercov_strong_pytest.py",
   ]),
+  ...runtimeFiles("swift", [
+    "package/SupercovProbes.swift",
+    "package/SupercovTests.swift",
+    "package/sc.c",
+    "package/sc.h",
+    "rewriter/Coverage.swift",
+    "rewriter/Edits.swift",
+    "rewriter/Project.swift",
+    "rewriter/main.swift",
+  ]),
   ...runtimeFiles("csharp", [
     "supercov.targets",
     "runtime/Supercov.cs",
