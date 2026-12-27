@@ -32,7 +32,7 @@ function keepWorkerArguments(options) {
     const user = inherited.slice("NODE_OPTIONS=".length, own.index) + inherited.slice(own.index + own[0].length);
     const maps = /(?:^|\s)"?--enable[-_]source[-_]maps\b/.test(user) ||
         process.execArgv.some(arg => /^--enable[-_]source[-_]maps\b/.test(arg));
-    options.args = options.args.filter(arg => arg !== own[1] && arg !== hook && (maps || arg !== "--enable-source-maps"));
+    options.args = options.args.filter(arg => arg !== own[1] && arg !== hook && arg !== process[Symbol.for("supercov.wait")] && (maps || arg !== "--enable-source-maps"));
 }
 const PATCHED = Symbol.for("supercov.v8CoverageSpawn");
 // Every child starts through `ChildProcess.prototype.spawn`, Node's test

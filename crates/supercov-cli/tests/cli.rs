@@ -22519,8 +22519,11 @@ fn a_failing_system_call_while_starting_a_command_is_named_or_retried() {
     };
     let project = Project::cart("start-faults");
     let run = |fault: &str| {
-        let output =
-            project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
+        let output = project.supercov_with(
+            // An option that keeps it from being started early.
+            &["--", "node", "--stack-trace-limit=20", "--test"],
+            &[("SUPERCOV_TEST_FAULT", fault)],
+        );
         reached(fault, &output.stderr());
         output
     };
@@ -31128,6 +31131,81 @@ fn a_copied_source_that_cannot_be_pruned_stays_in_the_copy() {
             "fs.rename#workspace.prune-cached-workspace-sources.remove-scratch-tree-deferred"
         ) > 0
     );
+}
+
+/// Where the project has a copy already, a Node command's process starts
+/// while the new one is made and waits for it. The program is told nothing of
+/// it: it runs in the new copy, with the settings and options of any other.
+#[cfg(unix)]
+#[test]
+fn a_node_command_starts_while_its_copy_is_made() {
+    let project = Project::cart("early start");
+    let tools = Project::empty("early start tools");
+    tools.write_script(
+        "seen",
+        r#"#!/usr/bin/env node
+const { readFileSync } = require("node:fs");
+console.log("seen=" + JSON.stringify({
+    early: process[Symbol.for("supercov.wait")] !== undefined,
+    arguments: process.argv.slice(2),
+    directory: process.cwd(),
+    environment: Object.keys(process.env).filter((name) => !/^SUPERCOV_(SUPERVISED|TEST_FAULT)/.test(name)).sort(),
+    options: process.env.NODE_OPTIONS,
+    preloads: process._preload_modules,
+    flags: process.execArgv,
+    text: readFileSync("note.txt", "utf8"),
+}));
+"#,
+    );
+    let path = format!(
+        "{}:{}",
+        tools.root.display(),
+        std::env::var("PATH").unwrap()
+    );
+    let seen = |variables: &[(&str, &str)]| {
+        let given = [&[("PATH", path.as_str())], variables].concat();
+        let ran = project.supercov_with(&["--", "seen", "a b", "--flag"], &given);
+        let said = ran.stdout();
+        let line = said.lines().find_map(|line| line.strip_prefix("seen="));
+        let line = line.unwrap_or_else(|| panic!("{said}{}", ran.stderr()));
+        let mut seen = serde_json::from_str::<serde_json::Value>(line).unwrap();
+        let early = seen["early"].take().as_bool().unwrap();
+        (early, seen)
+    };
+    project.write("note.txt", "one");
+    let (early, first) = seen(&[]);
+    assert!(!early, "the first run has no copy to start in");
+    assert_eq!(first["text"], "one");
+    // Not where the copy is replaced at the moment it is to start there.
+    let seen_early = || {
+        let mut started = std::iter::repeat_with(|| seen(&[])).take(5);
+        started.find(|(early, _)| *early).expect("an early start").1
+    };
+    let mut second = seen_early();
+    assert_eq!(second, first);
+    // It is the new copy it runs in.
+    project.write("note.txt", "two");
+    let third = seen_early();
+    second["text"] = "two".into();
+    assert_eq!(third, second);
+    // Node reads options of the shell's before it could wait.
+    let (early, optioned) = seen(&[("NODE_OPTIONS", "--no-warnings")]);
+    assert!(!early);
+    assert_eq!(optioned["text"], "two");
+    // Its settings may be more than a pipe holds, or its program another once
+    // the launchers of source tools are on PATH: it is started then.
+    for fault in ["early-pipe", "early-program"] {
+        let (early, again) = seen(&[("SUPERCOV_TEST_FAULT", fault)]);
+        assert!(!early, "{fault}");
+        assert_eq!(again, third, "{fault}");
+    }
+    // A run that fails before its command leaves no process waiting.
+    let failed = project.supercov_with(
+        &["--", "seen"],
+        &[("PATH", &path), ("SUPERCOV_SOURCE_ROOTS", "nowhere")],
+    );
+    assert_eq!(failed.code(), 1, "{}", failed.stderr());
+    assert!(!failed.stdout().contains("seen="), "{}", failed.stdout());
 }
 
 /// Modern Node copies NODE_OPTIONS onto test workers' command lines. Programs

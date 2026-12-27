@@ -17,7 +17,7 @@ use std::{
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
-    process::Child,
+    process::{Child, Command},
 };
 
 use crate::process_supervision::{
@@ -32,18 +32,16 @@ const NODE_OPTIONS: &str = "NODE_OPTIONS";
 /// process may still be starting when it is told to go on.
 const PIPE: usize = 16 * 1024;
 
-/// Node's options that read no file and change nothing before a preload.
+/// Node's options beside `--test` that it does not look at before it runs a
+/// preload. A script named to it is made a whole path before that, of the
+/// folder it is in by then.
 fn starts_as_usual(option: &str) -> bool {
     let name = option.split('=').next().unwrap_or(option);
     name.starts_with("--test")
         || matches!(
             name,
-            "-r" | "-e"
-                | "-p"
-                | "--"
-                | "--conditions"
+            "--conditions"
                 | "--enable-source-maps"
-                | "--eval"
                 | "--experimental-strip-types"
                 | "--experimental-test-coverage"
                 | "--experimental-test-module-mocks"
@@ -51,13 +49,9 @@ fn starts_as_usual(option: &str) -> bool {
                 | "--experimental-vm-modules"
                 | "--expose-gc"
                 | "--import"
-                | "--loader"
                 | "--max-old-space-size"
-                | "--max_old_space_size"
                 | "--no-deprecation"
                 | "--no-warnings"
-                | "--print"
-                | "--require"
                 | "--trace-warnings"
                 | "--unhandled-rejections"
         )
@@ -79,7 +73,9 @@ fn node_program(command: &[String], cwd: &Path, path: Option<&OsStr>) -> Option<
         which("node", cwd, path)?
     } else {
         let options = arguments.iter().filter(|word| word.starts_with('-'));
-        if !options.map(String::as_str).all(starts_as_usual) {
+        if !arguments.iter().any(|word| word == "--test")
+            || !options.map(String::as_str).all(starts_as_usual)
+        {
             return None;
         }
         found.clone()
@@ -100,9 +96,10 @@ pub(crate) struct EarlyStart {
     child: Option<(Child, Option<ParentDeathGuard>)>,
     gate: io::PipeWriter,
     marker: String,
+    /// The file the command's program is.
     program: PathBuf,
-    arguments: Vec<OsString>,
-    cwd: PathBuf,
+    command: Vec<OsString>,
+    directory: String,
     node_options: OsString,
     /// Without what is the wait's own.
     environment: Environment,
@@ -119,57 +116,45 @@ impl EarlyStart {
         wait: &Path,
         watchdog: &Path,
     ) -> Option<Self> {
-        let environment = environment.into_iter().collect::<Environment>();
+        let mut environment = environment.into_iter().collect::<Environment>();
         // Node reads the options someone else gave it before it waits.
-        if environment
-            .get(OsStr::new(NODE_OPTIONS))
-            .is_some_and(|own| !own.is_empty())
-            || !cwd.is_dir()
-        {
+        let own = environment.remove(OsStr::new(NODE_OPTIONS));
+        if own.is_some_and(|own| !own.is_empty()) {
             return None;
         }
         let path = environment.get(OsStr::new("PATH")).map(OsString::as_os_str);
         let program = node_program(command, cwd, path)?;
+        let directory = cwd.to_str()?.to_owned();
+        let command = command.iter().map(OsString::from).collect::<Vec<_>>();
         let (reader, gate) = io::pipe().ok()?;
         let wait = crate::javascript_run::node_option_value(&wait.display().to_string());
-        let mut given = environment.clone();
-        given.insert(
-            NODE_OPTIONS.into(),
-            format!("--require={wait} {node_options}").into(),
-        );
-        given.insert(GATE.into(), reader.as_raw_fd().to_string().into());
-        let spec = CommandSpec {
-            program: command[0].clone().into(),
-            arguments: command[1..].iter().map(OsString::from).collect(),
-            cwd: cwd.to_owned(),
-            environment: Some(given.into_iter().collect()),
-            captured_output: None,
-            keep_failed_output: false,
-            console: None,
-        };
         let marker = supervision_marker();
-        let mut starting = spec.command().ok()?;
-        starting.env(&marker, "1");
         let descriptor = reader.as_raw_fd();
+        let mut starting = Command::new(&command[0]);
+        starting
+            .args(&command[1..])
+            .current_dir(cwd)
+            .env_clear()
+            .envs(&environment)
+            .env(NODE_OPTIONS, format!("--require={wait} {node_options}"))
+            .env(GATE, descriptor.to_string())
+            .env(&marker, "1");
         // SAFETY: fcntl is async-signal-safe, and the descriptor is open in
         // the process that is made as it is here.
         unsafe {
             starting.pre_exec(move || {
-                if libc::fcntl(descriptor, libc::F_SETFD, 0) == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::last_os_error())
-                }
+                libc::fcntl(descriptor, libc::F_SETFD, 0);
+                Ok(())
             });
         }
-        let child = spawn_contained(&mut starting, &spec.program, Some(watchdog)).ok()?;
+        let child = spawn_contained(&mut starting, &command[0], Some(watchdog)).ok()?;
         Some(Self {
             child: Some(child),
             gate,
             marker,
             program,
-            arguments: spec.arguments,
-            cwd: spec.cwd,
+            command,
+            directory,
             node_options: node_options.into(),
             environment,
         })
@@ -188,40 +173,36 @@ impl EarlyStart {
             .cloned()
             .collect::<Environment>();
         let path = environment.get(OsStr::new("PATH")).map(OsString::as_os_str);
-        let same = spec.captured_output.is_none()
-            && spec.console.is_none()
-            && spec.arguments == self.arguments
-            && spec.cwd == self.cwd
-            && environment.get(OsStr::new(NODE_OPTIONS)) == Some(&self.node_options)
-            && which(spec.program.to_str()?, &spec.cwd, path).as_ref() == Some(&self.program);
-        if !same {
-            return None;
-        }
         let set = environment
             .iter()
             .filter(|(name, value)| self.environment.get(*name) != Some(*value))
-            .map(|(name, value)| Some((name.to_str()?, value.to_str()?)))
-            .collect::<Option<BTreeMap<_, _>>>()?;
-        let unset = self
-            .environment
-            .keys()
-            .filter(|name| !environment.contains_key(*name))
-            .map(|name| name.to_str())
-            .collect::<Option<Vec<_>>>()?;
-        let told = serde_json::json!({
-            "directory": spec.cwd.to_str()?,
-            "set": set,
-            "unset": unset,
-        });
+            .map(|(name, value)| (name.to_string_lossy(), value.to_string_lossy()))
+            .collect::<BTreeMap<_, _>>();
+        let told = serde_json::json!({ "directory": self.directory, "set": set });
         let told = format!("{told}\n");
-        if told.len() > PIPE {
+        let program = crate::fault::or(
+            "early-program",
+            || None,
+            || which(&spec.program.to_string_lossy(), &spec.cwd, path),
+        );
+        let fits = crate::fault::or("early-pipe", || false, || told.len() <= PIPE);
+        let same = fits
+            && environment.get(OsStr::new(NODE_OPTIONS)) == Some(&self.node_options)
+            && program.as_ref() == Some(&self.program);
+        // The rest is what the run began it with.
+        debug_assert!(
+            self.command[1..] == spec.arguments && Path::new(&self.directory) == spec.cwd
+        );
+        if !same {
             return None;
         }
         // One that has ended has said why, and how it ended is how the
         // command did.
         let _ = self.gate.write_all(told.as_bytes());
-        let (child, guard) = self.child.take()?;
-        Some((child, guard, std::mem::take(&mut self.marker)))
+        let marker = std::mem::take(&mut self.marker);
+        self.child
+            .take()
+            .map(|(child, guard)| (child, guard, marker))
     }
 }
 

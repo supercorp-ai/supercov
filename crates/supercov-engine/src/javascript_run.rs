@@ -689,11 +689,13 @@ fn start_early(
     let watchdog = request
         .watchdog_program
         .clone()
-        .filter(|_| request.strong.is_none());
+        // The project's first run has no copy yet, nor a folder for one.
+        .filter(|_| request.strong.is_none() && workspace.is_dir());
     let wait = crate::workspace::workspace_container(root).join("wait.cjs");
     let (project, workspace) = (root.to_owned(), workspace.to_owned());
     crate::threads::spawn(move || {
         crate::fault::aside(|| {
+            let watchdog = watchdog?;
             const WAIT: &str = include_str!("../runtime-assets/javascript/wait.cjs");
             if std::fs::read_to_string(&wait).ok().as_deref() != Some(WAIT) {
                 crate::lifecycle::atomic_cache_write(&project, &wait, WAIT.as_bytes()).ok()?;
@@ -704,7 +706,7 @@ fn start_early(
                 environment_with(BTreeMap::new()),
                 &node_options(&crate::javascript_frontend::preload(&workspace)),
                 &wait,
-                &watchdog?,
+                &watchdog,
             )
         })
     })

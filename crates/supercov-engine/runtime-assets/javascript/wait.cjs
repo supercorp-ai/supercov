@@ -14,9 +14,12 @@ if (gate !== undefined) {
     // Supercov ended, or starts the command another way.
     if (!told.endsWith("\n"))
         process.reallyExit(1);
-    const { directory, set, unset } = JSON.parse(told);
-    for (const name of unset)
-        delete env[name];
+    const { directory, set } = JSON.parse(told);
     Object.assign(env, set);
     process.chdir(directory);
+    // The preloads after this one are the process's first (processStart.cjs),
+    // and its test workers' flags are without this one (childProcesses.cjs).
+    const [own, ...others] = process._preload_modules;
+    Object.defineProperty(process, "_preload_modules", { configurable: true, enumerable: true, value: others });
+    process[Symbol.for("supercov.wait")] = `--require=${own}`;
 }
