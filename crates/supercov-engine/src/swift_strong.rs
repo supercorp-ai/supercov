@@ -35,12 +35,15 @@ pub fn run_strong_swift(pass: &StrongPass, diagnostics: &mut dyn Write) -> Resul
     let done = (|| {
         let files = discover_swift_files(&root)?;
         recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
-        let home = home(&root)?;
         let workspace = copied(&root, &lock, &files, Purpose::Mutants)?;
         crate::workspace::keep_supercov_out_of_scans(&workspace);
         let program = pass.watchdog_program.as_deref();
-        let program = program.ok_or("the pass has no program to stand in for swift")?;
-        let mut environment = environment(program, &pass.run_id, &home, &workspace)?;
+        let program = program.ok_or_else(|| "the pass has nothing to stand in for swift".into());
+        let environment = program.and_then(|program| {
+            let home = home(&root)?;
+            environment(program, &pass.run_id, &home, &workspace)
+        });
+        let mut environment = environment?;
         environment.push((PASS_VARIABLE.into(), results.into()));
         let phase = results.with_file_name(PHASE);
         // Only for whoever watches.

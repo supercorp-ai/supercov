@@ -432,8 +432,9 @@ pub(crate) struct Built {
 impl Package {
     /// What the compiler said of a mutant that it refused.
     pub(crate) fn said_of(&self, file: &str, mutant: &Mutant) -> Option<&str> {
-        let refused = self.refused.get(file)?;
-        refused.edits.get(&mutant.edit()).map(String::as_str)
+        let refused = self.refused.get(file);
+        let said = refused.and_then(|refused| refused.edits.get(&mutant.edit()));
+        said.map(String::as_str)
     }
 }
 
@@ -484,16 +485,17 @@ impl Build<'_> {
         if others.is_empty() {
             return Ok(());
         }
-        for (place, other) in &others {
-            for (path, written) in &other.written {
-                let file = self.copy.join(path);
-                if is(&file, &written.to) {
-                    // fault-site: swift-build.claim
-                    fs::copy(place.join("authored").join(path), &file)
-                        .map_err(|error| failed(&file, error))?;
-                }
-            }
-        }
+        let theirs = others.iter().flat_map(|(place, other)| {
+            let written = other.written.iter();
+            written.map(move |(path, written)| (place.join("authored").join(path), path, written))
+        });
+        let theirs = theirs.map(|(authored, path, it)| (authored, self.copy.join(path), it));
+        let mut theirs = theirs.filter(|(_, file, written)| is(file, &written.to));
+        theirs.try_for_each(|(authored, file, _)| {
+            // fault-site: swift-build.claim
+            let copied = fs::copy(authored, &file);
+            copied.map(drop).map_err(|error| failed(&file, error))
+        })?;
         // What another build put back is written to again.
         let package = &mut self.package;
         let given_up = |path: &String, written: &Written| is(&self.copy.join(path), &written.from);
@@ -1238,7 +1240,16 @@ fn error_in(line: &str) -> Option<(&str, usize, usize, &str)> {
     let (place, column) = place.rsplit_once(':')?;
     let (path, line) = place.rsplit_once(':')?;
     let (line, column) = (line.parse().ok()?, column.parse().ok()?);
-    Some((path.trim_start(), line, column, message))
+    // Now and then Swift 6.4 does not end the line that says how far it is:
+    // `[7 / 11] Shop/a.swift:3:14: error: …`, where the path is `/a.swift`.
+    let path = path.trim_start();
+    let far = path
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("] "));
+    let path = far.map_or(path, |(_, rest)| {
+        rest.find('/').map_or(rest, |at| &rest[at..])
+    });
+    Some((path, line, column, message))
 }
 
 /// The byte at a line and a column, both from 1.
@@ -1497,6 +1508,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_a_build_wrote_is_not_the_command_s() {
+        let outputs = Outputs {
+            copy: PathBuf::from("/nowhere/at/all"),
+            written: [PathBuf::from("Sources/a.swift")].into(),
+            directories: vec![PathBuf::new(), PathBuf::from("ours")],
+        };
+        for held in [
+            "Sources/a.swift",
+            "a/Package.resolved",
+            "ours/b",
+            ".build/c",
+        ] {
+            assert!(outputs.hold(Path::new(held)), "{held}");
+        }
+        assert!(!outputs.hold(Path::new("Sources/b.swift")));
+    }
+
+    #[test]
     fn parts_of_a_path_that_lead_back_are_taken_out() {
         for (path, read) in [
             ("/a/./b/../c", "/a/c"),
@@ -1548,6 +1577,10 @@ mod tests {
         assert_eq!(
             error_in("  /a b/c:d.swift:3:14: error: no such 'x': error: y"),
             Some(("/a b/c:d.swift", 3, 14, "no such 'x': error: y"))
+        );
+        assert_eq!(
+            error_in("[7\u{2009}/\u{2009}11] Shop/a b/[c] d.swift:3:14: error: y"),
+            Some(("/a b/[c] d.swift", 3, 14, "y"))
         );
         assert_eq!(
             error_in("/a.swift:1:2: fatal error: module"),
