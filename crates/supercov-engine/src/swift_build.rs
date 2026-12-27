@@ -1650,6 +1650,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn source_of(groups: &[&str], places: Vec<(usize, usize)>) -> Source {
         Source {
             base: 0,
@@ -1753,6 +1754,7 @@ mod tests {
         assert!(targets[0].words.join(" ").ends_with("-swift-version 6"));
     }
 
+    #[cfg(unix)]
     fn target(module: &str, kind: &str, sources: &[&str]) -> Target {
         Target {
             name: module.into(),
