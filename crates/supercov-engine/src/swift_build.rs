@@ -304,6 +304,11 @@ pub(crate) fn evidence_in(place: &Path) -> PathBuf {
     place.join("evidence")
 }
 
+/// Whether a file has the text whose digest is `of`.
+fn is(file: &Path, of: &str) -> bool {
+    fs::read(file).is_ok_and(|bytes| digest(&bytes) == of)
+}
+
 /// Gives a new copy what the one before it had built, and each file that was
 /// rewritten there from what the project still has.
 pub(crate) fn carry(replaced: &Path, copy: &Path) {
@@ -313,9 +318,8 @@ pub(crate) fn carry(replaced: &Path, copy: &Path) {
     for (place, package) in packages_of(copy) {
         // What the last run recorded is not of the next.
         let _ = fs::remove_dir_all(evidence_in(&place));
-        let is = |file: PathBuf, of: &str| fs::read(file).is_ok_and(|bytes| digest(&bytes) == of);
         let unchanged = package.written.iter().filter(|(path, written)| {
-            is(copy.join(path), &written.from) && is(replaced.join(path), &written.to)
+            is(&copy.join(path), &written.from) && is(&replaced.join(path), &written.to)
         });
         for (path, _) in unchanged {
             let _ = fs::rename(replaced.join(path), copy.join(path));
@@ -954,11 +958,15 @@ package.targets += [
             .or_else(|| self.local(&fs::canonicalize(path).ok()?))
     }
 
-    /// Puts back every file as the project has it, and forgets the rest.
+    /// Puts back every file as the project has it, and forgets the rest. One
+    /// that is not as it was left is the project's already, and newer.
     fn undo(&self) {
-        for path in self.package.written.keys() {
-            // What cannot be put back the build that comes next reports.
-            let _ = fs::copy(self.authored(path), self.copy.join(path));
+        for (path, written) in &self.package.written {
+            let file = self.copy.join(path);
+            if written.to.is_empty() || is(&file, &written.to) {
+                // What cannot be put back the build that comes next reports.
+                let _ = fs::copy(self.authored(path), file);
+            }
         }
         let _ = fs::remove_dir_all(&self.place);
     }

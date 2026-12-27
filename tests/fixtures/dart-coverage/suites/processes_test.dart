@@ -18,5 +18,10 @@ void main() {
     expect(await Isolate.run(() => Shapes.size(-1)), 'negative');
   });
 
+  test('a server', () async {
+    final server = spawnHybridUri('server/negative.dart', message: 1);
+    expect(Shapes.kind(await server.stream.first), 'number');
+  });
+
   test('here', () => expect(fibonacci(5), 5));
 }

@@ -403,6 +403,85 @@ let package = Package(
     );
 }
 
+/// A compiler older than Swift 6.3 does not list what it answers to `#if`,
+/// and is asked for each thing: what it says is what a newer one lists.
+#[test]
+fn a_compiler_that_lists_nothing_is_asked() {
+    if !swift_is_here() {
+        return;
+    }
+    let names = [
+        ("os(macOS) || os(Linux)", "here"),
+        ("os(Windows)", "elsewhere"),
+        ("arch(arm64) || arch(x86_64)", "wide"),
+        ("_pointerBitWidth(_64) && _endian(little)", "usual"),
+        ("_hasAtomicBitWidth(_64)", "atomic"),
+        ("compiler(>=6) && swift(>=6)", "newer"),
+        ("hasFeature(Macros)", "featured"),
+        ("hasFeature(Nothing)", "unheard"),
+        ("$Macros", "marked"),
+        ("hasAttribute(main)", "attributed"),
+        ("DEBUG", "tried"),
+    ];
+    let functions = names.map(|(when, name)| {
+        format!("#if {when}\npublic func {name}() -> Int {{\n    1\n}}\n#endif\n")
+    });
+    let project = project(
+        "swift-older",
+        &[("Sources/Shop/Conditions.swift", &functions.concat())],
+    );
+    let old = Project::empty("swift-older-compiler");
+    old.write_script(
+        "swiftc",
+        "#!/bin/sh\ncase \"$*\" in *-print-static-build-config*) echo \"error: unknown argument\" >&2; exit 1 ;; esac\nPATH=${PATH#*:}\nexec \"$(command -v swiftc)\" \"$@\"\n",
+    );
+    let path = std::env::var("PATH").unwrap();
+    let older = format!("{}:{path}", old.root.display());
+    let measured = |path: &str| {
+        project.supercov_with(&CHECKS, &[("PATH", path)]).succeeds();
+        let gaps = project.supercov(&[
+            "runs",
+            "latest",
+            "file",
+            "Sources/Shop/Conditions.swift",
+            "--json",
+        ]);
+        let gaps = gaps.json()["data"].to_string();
+        let found = names.map(|(_, name)| name).into_iter();
+        let found = found.filter(|name| gaps.contains(&format!("\"{name}\"")));
+        found.collect::<Vec<_>>()
+    };
+    let expected = [
+        "here",
+        "wide",
+        "usual",
+        "atomic",
+        "newer",
+        "featured",
+        "marked",
+        "attributed",
+        "tried",
+    ];
+    assert_eq!(measured(&older), expected);
+    // The sources ask for one more thing now.
+    project.edit("Sources/Shop/Conditions.swift", "Nothing", "Actors");
+    let more = measured(&older);
+    assert!(more.contains(&"unheard"), "{more:?}");
+    // What it is asked with cannot be written.
+    project.edit("Sources/Shop/Conditions.swift", "Actors", "Nothing");
+    let ran = project.supercov_with(
+        &CHECKS,
+        &[
+            ("PATH", &older),
+            ("SUPERCOV_TEST_FAULT", "fs.write#swift-facts.questions"),
+        ],
+    );
+    let said = all(&ran);
+    assert!(fired_at(&said, "swift-facts.questions"), "{said}");
+    contains_all(&said, &["is built as it is, and not measured: "]);
+    assert_eq!(measured(&path), expected);
+}
+
 /// A package below the project's root is found where the command looks for
 /// it, and one the command makes elsewhere is left alone.
 #[test]
