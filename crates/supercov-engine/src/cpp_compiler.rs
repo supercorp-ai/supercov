@@ -1256,7 +1256,10 @@ fn marks(bytes: &mut [u8], among_directives: bool) -> Vec<u32> {
         return Vec::new();
     };
     // What an assembler for Windows, or a template, has a name for.
-    let of_windows = file.format() == object::BinaryFormat::Coff;
+    let of_windows = matches!(
+        file.format(),
+        object::BinaryFormat::Coff | object::BinaryFormat::Pe
+    );
     let symbols = file.symbols().filter(|_| of_windows);
     let named = symbols.filter_map(|symbol| cpp_msvc::site(symbol.name().ok()?.as_bytes()));
     let named = named.collect::<Vec<_>>();
