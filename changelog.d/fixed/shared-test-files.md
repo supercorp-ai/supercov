@@ -1,0 +1,1 @@
+- Python and Ruby: a mutant is no longer reported killed because another mutant's test wrote or deleted the same file, or left it behind. Where your tests write files in the project, each worker now runs them in a copy of it, and the copy is put back after every mutant.

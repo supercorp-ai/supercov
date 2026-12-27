@@ -203,6 +203,7 @@ mod stable_ids;
 #[cfg(test)]
 mod store_shapes;
 pub mod strong_anchors;
+mod strong_copies;
 pub mod strong_driver;
 mod strong_order;
 pub mod strong_plan;

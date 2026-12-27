@@ -233,6 +233,12 @@ many at once as `SUPERCOV_STRONG_JOBS` (default: the machine's CPUs).
   mutated file from disk, and `SUPERCOV_STRONG_SWITCHES_ONLY`, so it runs
   its own tests and never a pass. mutant's mutations live in its own
   process only; the validation against it found no disagreement from this.
+- Tests that write files of the project run in a copy for each worker, whose
+  files are put back after every job, as Python's are (`python-mutants.md`,
+  "Tests that write files of the project"). Confirmations did not help: they
+  ran beside other mutants' tests too, mostly passed, and so upheld kills that
+  were another fork's doing. Of 76 mutants of a small project, 10 were killed
+  one at a time and 45 to 50 with eight jobs.
 - A switched file that was loaded before the runtime (a gemspec that
   requires the library, which `bundle exec` loads before `RUBYOPT`'s own
   files) has no switches: its mutants are `error`, never `survived`.

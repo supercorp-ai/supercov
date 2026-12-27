@@ -496,8 +496,9 @@ jobs:
   cpp:
     needs: plan
     if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',cpp,')) && fromJSON(needs.plan.outputs.jobs)['cpp'].run }}
-    name: C and C++, ${{ matrix.compiler }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Ubuntu 26.04, which ubuntu-latest is since December 2026, has no GCC 9.
+    name: C and C++, ${{ matrix.compiler }} (${{ matrix.compiler == 'gcc-9' && 'ubuntu-24.04' || matrix.os }})
+    runs-on: ${{ matrix.compiler == 'gcc-9' && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false

@@ -1563,6 +1563,20 @@ mod tests {
         );
     }
 
+    /// What writes where the command does is not read by a script.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_writes_where_the_command_does_judges_itself() {
+        let (reader, _writer) = std::io::pipe().unwrap();
+        crate::cpp_streams::given(&reader);
+        let own = format!("1{}", crate::cpp_streams::names(&reader)[0]);
+        for (told, redirected) in [(own.as_str(), false), ("1|other", true)] {
+            let mut log = started(1, 1, &["/w/all"]);
+            log.extend(record(9, 0, 1, told, &[]));
+            assert_eq!(process(1, &log, &[]).redirected, redirected, "{told}");
+        }
+    }
+
     /// Only ctest knows how a test went whose output a script reads.
     #[test]
     fn ctest_judges_what_it_says_more_of() {
