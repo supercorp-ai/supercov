@@ -1301,6 +1301,43 @@ mutant has no test-unit or Cucumber integration; on ostruct 0.6.3 (test-unit,
 shares, one a runner) every mutant the pass ran was run again by hand with
 the whole suite, with no disagreement.
 
+### Dart and Flutter, against mutant 0.1.0, dart_mutant 0.2.2 and mutation_test 1.8.1
+
+On GitHub's `ubuntu-latest` runners (4 CPUs, Dart 3.14.4 and Flutter 3.50.4),
+2026-12-26 and 27, every tool of a row on the same machine. The first time is a
+clean checkout, the second a run of one file after an edit to it. Supercov's
+includes its measured run:
+
+| Project | Supercov | mutant | mutant, `-j 4` | dart_mutant | mutation_test |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bloc | 20.7 / 14.4 s | 925.5 / 345.9 s | | 486.8 / 219.4 s | |
+| shelf | 14.4 / 7.3 s | 1,150.5 / 291.5 s | | | |
+| flutter_bloc | 36.6 / 19.7 s | 139.5 / 45.7 s | 117.7 / 41.3 s | | 718.3 / 173.6 s |
+| fl_chart, 3 files | 92.5 / 36.8 s | 374.4 / 87.1 s | 435.6 / 86.5 s | 717.8 / 160.5 s | |
+| dio, 3 files | 116.0 / 33.2 s | | | 318.2 / 67.4 s | |
+
+An empty cell was not measured on that machine. The tools make different
+mutants, so the times are for each tool's own set. Supercov follows mutant's
+rules, and these are the mutants both make:
+
+| Project | mutant's mutants | Joined | Same verdict | Invalid in mutant alone |
+| --- | ---: | ---: | ---: | ---: |
+| bloc | 101 | 99 | 98 | 1 |
+| shelf | 225 | 216 | 199 | 17 |
+| flutter_bloc | 91 | 83 | 83 | 0 |
+| fl_chart, 3 files | 242 | 237 | 237 | 0 |
+
+None is a soundness violation. A test catches each of the 18 in the last
+column; mutant could not load its wrapper around shelf's tests for those of
+shelf. The rest of mutant's are mostly return values and calls Supercov leaves
+out or changes differently.
+
+dart_mutant changes other things, so fewer of its mutants are the same change.
+Of bloc's 63 and dio's 56 every verdict agrees. Of fl_chart's 186, 178 agree,
+and `pie_chart_painter_test.dart` catches the other 8 here: dart_mutant was
+given the test file that belongs to each source file, as its plan is meant to
+be used, and that one belongs to another.
+
 ### PHP, against Infection 0.35.16 and Pest
 
 On GitHub's `ubuntu-latest` runners (4 CPUs, PHP 8.5, PCOV for the other

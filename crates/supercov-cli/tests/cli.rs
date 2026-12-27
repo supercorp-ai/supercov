@@ -22302,7 +22302,7 @@ fn a_python_run_whose_own_step_fails_says_so() {
             "fs.file_type@1",
             "fs.read@4",
             "fs.read_dir@5",
-            "fs.symlink_metadata@15",
+            "fs.symlink_metadata#python-evidence.read-evidence-directory-with.entry-metadata",
             "fs.open@5",
             "fs.read@10",
             "fs.read@6 => source-capture.capture.read",

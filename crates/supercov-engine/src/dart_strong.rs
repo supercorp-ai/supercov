@@ -1059,11 +1059,11 @@ mod tests {
         crate::workspace::ensure_container(&root).unwrap();
         let mut places = vec![root.clone()];
         places.extend([2, 1].map(|copy| crate::workspace::copy_path(&root, copy).unwrap()));
-        for (age, place) in places.into_iter().enumerate() {
+        for place in places {
             let assets = place.join("build/unit_test_assets");
+            // Windows gives a folder no other time than that of its making.
+            std::thread::sleep(std::time::Duration::from_millis(50));
             std::fs::create_dir_all(&assets).unwrap();
-            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(age as u64 * 100);
-            crate::workspace::give_time(&assets, time).unwrap();
             assert_eq!(built_assets(&root, ""), Some(assets));
         }
     }
