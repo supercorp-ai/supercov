@@ -103,6 +103,30 @@ pub fn read_link<P: AsRef<Path>>(path: P) -> io::Result<std::path::PathBuf> {
     checked("read_link", || std::fs::read_link(path))
 }
 
+/// A directory that is open. What is in it is found by its name from there: a
+/// copy's `node_modules` is ten directories down, and to walk there for each of
+/// its thousand links took twice as long as to read them.
+#[cfg(unix)]
+pub struct OpenDirectory(File);
+
+#[cfg(unix)]
+impl OpenDirectory {
+    #[track_caller]
+    pub fn at(path: &Path) -> io::Result<Self> {
+        open(path).map(Self)
+    }
+
+    /// What the link `name` says.
+    #[track_caller]
+    pub fn read_link(&self, name: &std::ffi::OsStr) -> io::Result<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        checked("read_link", || {
+            let text = rustix::fs::readlinkat(&self.0, name, Vec::new())?;
+            Ok(std::ffi::OsString::from_vec(text.into_bytes()).into())
+        })
+    }
+}
+
 #[track_caller]
 pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
     checked("read_to_string", || std::fs::read_to_string(path))

@@ -16,7 +16,7 @@ use supercov_contracts::EVIDENCE_ARCHIVE_SCHEMA_VERSION;
 
 use crate::query_index::{QUERY_INDEX_SCHEMA_VERSION, QueryIndexIdentity};
 use crate::{
-    coverage_index::{CoverageIndex, CoverageIndexError},
+    coverage_index::{CoverageIndex, CoverageIndexError, CoverageViewId},
     coverage_report::{
         ArchiveReportRequest, CoverageReport, ExitCodeInput, ReportError, TestFilter,
         analyze_coverage_archive,
@@ -1054,10 +1054,12 @@ fn open_or_build_query_index(
     path: &Path,
     analysis: [u8; 32],
     filter: Option<&crate::coverage_report::TestFilter>,
+    view: CoverageViewId,
 ) -> Result<QueryIndex, RunIndexError> {
     let evidence = change_stamp(&run.evidence_path);
-    // A filtered index is marked as used each time, for pruning to keep.
-    let used = filter.is_some();
+    // An index beside the run's own is marked as used each time, for
+    // pruning to keep.
+    let used = path != run.query_index_path;
     if let Some(index) = open_unchanged_query_index(run, path, analysis, evidence.as_deref()) {
         if used {
             touch(path);
@@ -1070,7 +1072,7 @@ fn open_or_build_query_index(
     let index = match open_validated_query_index(path, &identity) {
         Ok(index) => index,
         Err(_) => {
-            let (sections, read) = index_sections(run, filter)?;
+            let (sections, read) = index_sections(run, filter, view)?;
             let identity = identity_with(run, (read.sha256, read.bytes), analysis);
             write_query_index(&sections, &identity, path)?;
             crate::threads::background(move || drop(sections));
@@ -1211,11 +1213,12 @@ pub fn analyze_stored_run_filtered(
     })?)
 }
 
-/// A stored run's query index, its views built and written one at a time,
-/// with the digest of the evidence bytes they were built from.
+/// The query index of one view of a stored run, with the digest of the
+/// evidence bytes it was built from.
 fn index_sections(
     run: &StoredRun,
     filter: Option<&crate::coverage_report::TestFilter>,
+    view: CoverageViewId,
 ) -> Result<
     (
         Vec<crate::query_index::QueryIndexSection>,
@@ -1223,7 +1226,6 @@ fn index_sections(
     ),
     RunIndexError,
 > {
-    use crate::coverage_index::CoverageViewId;
     let (_, mut normalized, transport, read, mutation) =
         crate::coverage_report::archive_request(&ArchiveReportRequest {
             archive_path: run.evidence_path.clone(),
@@ -1236,32 +1238,19 @@ fn index_sections(
             test_filter: filter.cloned(),
         })?;
     crate::coverage_report::prepare_for_index(&mut normalized.raw_results);
-    // The passed view of a run whose every result passed is the whole view:
-    // its records are the whole view's, as publication writes them, and it
-    // is not built.
-    let passed_is_whole = crate::coverage_report::passing_is_every_result(&normalized.raw_results);
-    let views: &[CoverageViewId] = if passed_is_whole {
-        &[CoverageViewId::All, CoverageViewId::Failed]
-    } else {
-        &[
-            CoverageViewId::All,
-            CoverageViewId::Passed,
-            CoverageViewId::Failed,
-        ]
-    };
     let mut sections = crate::coverage_index::sections_for_views(
-        crate::coverage_report::views_with_phases(&normalized, views, Some(transport), true)?
+        crate::coverage_report::views_with_phases(&normalized, &[view], Some(transport), true)?
             .map(|view| view.map_err(RunIndexError::Report)),
-        passed_is_whole,
     )?;
     sections.extend(mutation_index_sections(mutation.as_ref()));
     crate::threads::background(move || drop(normalized)); // every test's records, freed by nobody's wait
     Ok((sections, read))
 }
 
-/// The filter as one key: its values normalized and sorted, so the same
-/// tests asked for in another order or case find the same index.
-fn filter_digest(filter: &crate::coverage_report::TestFilter) -> [u8; 32] {
+/// The view and the filter as one key: the filter's values normalized and
+/// sorted, so the same tests asked for in another order or case find the same
+/// index, and what analysis reads them, so that none outlives its analysis.
+fn part_digest(filter: &crate::coverage_report::TestFilter, view: CoverageViewId) -> [u8; 32] {
     let mut parts = [
         filter
             .tags
@@ -1295,6 +1284,8 @@ fn filter_digest(filter: &crate::coverage_report::TestFilter) -> [u8; 32] {
         "supercov-test-filter",
         QUERY_INDEX_SCHEMA_VERSION,
     ));
+    hash.update(analysis_digest());
+    hash.update([view as u8]);
     // Three parts, whatever the filter names.
     parts.iter_mut().for_each(|part| {
         part.sort();
@@ -1308,15 +1299,21 @@ fn filter_digest(filter: &crate::coverage_report::TestFilter) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// The query index of only the tests `filter` picks, built from the run's
-/// evidence the first time it is asked for and kept beside the run's own
-/// index. Nothing of it is worked out while the tests run or the run is
-/// stored: only a query that names a filter pays for it, once.
-pub fn open_or_build_filtered_query_index(
+/// The query index of one view of only the tests `filter` picks, built from
+/// the run's evidence the first time it is asked for. The run's own index
+/// holds the view of every result; the passed and failed results' views and
+/// those of a filter are kept beside it. Nothing of them is worked out while
+/// the tests run or the run is stored, nor for a query that reads another:
+/// only a query that names one pays for it, once.
+pub fn open_or_build_view_index(
     run: &StoredRun,
-    filter: &crate::coverage_report::TestFilter,
+    filter: Option<&crate::coverage_report::TestFilter>,
+    view: CoverageViewId,
 ) -> Result<QueryIndex, RunIndexError> {
-    let digest = filter_digest(filter);
+    if filter.is_none() && view == CoverageViewId::All {
+        return open_or_rebuild_query_index(run);
+    }
+    let digest = part_digest(filter.unwrap_or(&Default::default()), view);
     let name = digest
         .iter()
         .take(8)
@@ -1325,7 +1322,7 @@ pub fn open_or_build_filtered_query_index(
     let path = run
         .query_index_path
         .with_file_name(format!("filtered-{name}.index"));
-    open_or_build_query_index(run, &path, digest, Some(filter))
+    open_or_build_query_index(run, &path, digest, filter, view)
 }
 
 /// How many filtered indexes a run keeps. Each is about half the run's own
@@ -1702,7 +1699,13 @@ pub fn open_or_build_run_view<E>(
 /// otherwise invalid index is ignored and replaced by a fully authenticated
 /// new inode (`open_or_build_query_index`).
 pub fn open_or_rebuild_query_index(run: &StoredRun) -> Result<QueryIndex, RunIndexError> {
-    open_or_build_query_index(run, &run.query_index_path, analysis_digest(), None)
+    open_or_build_query_index(
+        run,
+        &run.query_index_path,
+        analysis_digest(),
+        None,
+        CoverageViewId::All,
+    )
 }
 
 /// A run's mutation sections. Its verdicts are listed file by file, so each
@@ -2013,12 +2016,12 @@ mod tests {
             kind: Some("unit".into()),
             ..Default::default()
         };
-        let first = open_or_build_filtered_query_index(&run, &filter).unwrap();
+        let first = open_or_build_view_index(&run, Some(&filter), CoverageViewId::All).unwrap();
         drop(first);
         let filtered = run
             .query_index_path
             .with_file_name(format!("filtered-{}.index", {
-                filter_digest(&filter)
+                part_digest(&filter, CoverageViewId::All)
                     .iter()
                     .take(8)
                     .map(|byte| format!("{byte:02x}"))
@@ -2026,7 +2029,7 @@ mod tests {
             }));
         let before = fs::metadata(&filtered).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        drop(open_or_build_filtered_query_index(&run, &filter).unwrap());
+        drop(open_or_build_view_index(&run, Some(&filter), CoverageViewId::All).unwrap());
         assert!(fs::metadata(&filtered).unwrap().modified().unwrap() > before);
         assert_eq!(
             fs::read_to_string(verified_record(&filtered)).unwrap(),
@@ -2052,6 +2055,45 @@ mod tests {
                 change_stamp(&run.query_index_path).unwrap()
             )
         );
+    }
+
+    /// The run's own index holds the view of every result alone. The view of
+    /// the passed or the failed ones is built when it is asked for, from the
+    /// same evidence, and kept beside it, apart from a filter's.
+    #[test]
+    fn a_view_of_the_passed_or_failed_results_is_built_when_asked_for() {
+        let root = temporary_directory("view-indexes");
+        let run = create_indexable_python_run(&root);
+        let kept = || {
+            fs::read_dir(run.query_index_path.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("filtered-") && name.ends_with(".index"))
+                .count()
+        };
+        let own = open_or_build_view_index(&run, None, CoverageViewId::All).unwrap();
+        let own = CoverageIndex::new(&own).unwrap();
+        assert!(own.summary(CoverageViewId::Passed).is_err());
+        assert_eq!(kept(), 0);
+        let report = analyze_stored_run(&run).unwrap();
+        assert!(!report.filters.passed.tests.is_empty());
+        for (count, view) in [(1, CoverageViewId::Passed), (2, CoverageViewId::Failed)] {
+            for _ in 0..2 {
+                let container = open_or_build_view_index(&run, None, view).unwrap();
+                let index = CoverageIndex::new(&container).unwrap();
+                assert_eq!(
+                    index.test_summaries(view).unwrap().len(),
+                    report.view_of(view).tests.len()
+                );
+                assert_eq!(kept(), count);
+            }
+        }
+        let filter = crate::coverage_report::TestFilter {
+            kind: Some("unit".into()),
+            ..Default::default()
+        };
+        drop(open_or_build_view_index(&run, Some(&filter), CoverageViewId::Passed).unwrap());
+        assert_eq!(kept(), 3);
     }
 
     /// A record that cannot be written leaves none behind: the next open

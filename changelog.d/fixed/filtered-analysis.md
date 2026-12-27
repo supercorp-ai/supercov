@@ -1,0 +1,1 @@
+- An answer with `--filter passed` or `--filter failed` could come from an analysis an earlier version of Supercov had kept, after the run's own had been made anew.

@@ -287,6 +287,7 @@ mod tests {
 
     fn copy(workspace: &Path) -> TimedCopy {
         TimedCopy {
+            beside: Vec::new(),
             workspace: workspace.to_path_buf(),
             newest: UNIX_EPOCH,
             left_out: BTreeMap::new(),
