@@ -16,7 +16,7 @@
 //! frontend protocol; the runtime never computes a verdict.
 
 use crate::fault_fs as fs;
-use crate::hits::Hits;
+use crate::hits::{Hits, Marks};
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -891,9 +891,9 @@ fn transport_frames(contents: &[u8]) -> (Vec<Frame<'_>>, Result<(), &'static str
     let mut frames = Vec::new();
     let mut cursor = TRANSPORT_HEADER_SIZE;
     let ended = loop {
-        match transport_frame(contents, cursor) {
-            Ok(Some((checksum, payload, next))) => {
-                frames.push((frames.len() + 1, checksum, payload));
+        match transport_frame(contents, cursor, frames.len() + 1) {
+            Ok(Some((frame, next))) => {
+                frames.push(frame);
                 cursor = next;
             }
             Ok(None) => break Ok(()),
@@ -903,12 +903,12 @@ fn transport_frames(contents: &[u8]) -> (Vec<Frame<'_>>, Result<(), &'static str
     (frames, ended)
 }
 
-/// The checksum and payload of the frame at `cursor`, and where the next one
-/// begins; none where no frame was committed there.
+/// The frame at `cursor`, and where the next one begins; none where no frame was committed there.
 fn transport_frame(
     contents: &[u8],
     cursor: usize,
-) -> Result<Option<(u32, &[u8], usize)>, &'static str> {
+    number: usize,
+) -> Result<Option<(Frame<'_>, usize)>, &'static str> {
     // Payload bytes can exist after a killed writer, but an absent commit
     // byte makes that frame and every later zeroed frame inert.
     if cursor + TRANSPORT_RECORD_HEADER_SIZE > contents.len() || contents[cursor] == 0 {
@@ -939,11 +939,8 @@ fn transport_frame(
         return Err("frame padding is not zero");
     }
     let checksum = checked_u32(contents, cursor + 8);
-    Ok(Some((
-        checksum,
-        &contents[payload_start..payload_end],
-        next_cursor,
-    )))
+    let payload = &contents[payload_start..payload_end];
+    Ok(Some(((number, checksum, payload), next_cursor)))
 }
 
 fn parse_transport(
@@ -1627,33 +1624,6 @@ impl<'a> SlotIds<'a> {
             .map(|(_, values, outcome, decision)| (decision.id.as_str(), values, outcome))
             .collect();
         (hits.ordered(), vectors)
-    }
-}
-
-/// Places in a list, each once and in order: a phase names many, next to each
-/// other, so marking them costs less than sorting them.
-struct Marks(Vec<u64>);
-
-impl Marks {
-    /// None of `length` places.
-    fn new(length: usize) -> Self {
-        Self(vec![0; length.div_ceil(64)])
-    }
-
-    fn mark(&mut self, place: u32) {
-        self.0[place as usize / 64] |= 1 << (place % 64);
-    }
-
-    fn ordered(self) -> Vec<u32> {
-        let marked = self.0.iter().map(|marks| marks.count_ones() as usize);
-        let mut places = Vec::with_capacity(marked.sum());
-        (0_u32..).zip(self.0).for_each(|(word, mut marks)| {
-            while marks != 0 {
-                places.push(word * 64 + marks.trailing_zeros());
-                marks &= marks - 1;
-            }
-        });
-        places
     }
 }
 
