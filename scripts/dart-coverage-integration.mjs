@@ -82,7 +82,11 @@ const PROCESSES = {
 const FLUTTER_LEFT = { 'lib/counter.dart': ['36:22 NumberLiteral survived', '36:27 BooleanLiteral survived'] };
 
 const run = (program, args, cwd, { shell = windows, env = environment } = {}) => {
+  const said = `${program === process.execPath ? 'supercov' : program} ${args.slice(program === process.execPath ? 1 : 0).join(' ')}`;
+  writeFileSync(process.env.HANG_FILE, JSON.stringify({ said, at: Date.now(), pid: process.pid, cwd }));
+  const began = Date.now();
   const result = spawnSync(program, args, { cwd, encoding: 'utf8', env, shell, maxBuffer: 1 << 26 });
+  if (Date.now() - began > 60000) console.log(`[slow] ${said}: ${Date.now() - began} ms, exit ${result.status} ${result.signal ?? ''}\n${result.stdout}\n${result.stderr}`);
   assert.equal(result.error, undefined, `${program} did not start: ${result.error}`);
   return result;
 };
