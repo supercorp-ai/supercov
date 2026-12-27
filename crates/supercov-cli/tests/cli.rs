@@ -6472,9 +6472,15 @@ fn printed_commands_name_the_way_supercov_was_started() {
     let run = project.measure(&[]);
     let root = project.root.to_string_lossy().into_owned();
     // The PyPI, Ruby and Rust packages run the binary itself; npm sets the
-    // package root; the Go, Composer, NuGet and pub.dev launchers say so.
+    // package root; the Go, Composer, NuGet and pub.dev launchers say so, and the Gradle and
+    // Maven plugins give the command.
     for (env, command) in [
         (vec![], "supercov"),
+        (vec![("SUPERCOV_LAUNCHER", "")], "supercov"),
+        (
+            vec![("SUPERCOV_LAUNCHER", "'/a cache/supercov'")],
+            "'/a cache/supercov'",
+        ),
         (
             vec![("SUPERCOV_PACKAGE_ROOT", root.as_str())],
             "npx supercov",
@@ -25227,6 +25233,32 @@ fn a_run_that_cannot_replace_the_last_copy_says_so() {
         assert!(stderr.contains("injected fault at fs"), "{fault}: {stderr}");
         project.supercov(&["--", "node", "--test"]).succeeds();
     }
+}
+
+/// A last copy that cannot be moved aside, as on Windows one a process has a
+/// file open in, is renewed where it is, and the run measures the project as
+/// it is now.
+#[test]
+fn a_run_whose_last_copy_cannot_be_moved_renews_it_where_it_is() {
+    let project = Project::cart("open-copy");
+    let measured = |env: &[(&str, &str)]| {
+        let ran = project.supercov_with(&["--", "node", "--test"], env);
+        ran.succeeds();
+        let run = project.supercov(&["runs", "latest", "--json"]).json();
+        (ran.stderr(), run["data"]["coverage"].clone())
+    };
+    measured(&[]);
+    project.write(
+        "src/unused.js",
+        "export const unused = () => {\n  return 1;\n};\n",
+    );
+    // Not allowed, by the system's number for it.
+    let refused = if cfg!(windows) { 5 } else { 13 };
+    let fault = format!("fs.rename:{refused}#workspace.rename");
+    let (stderr, coverage) = measured(&[("SUPERCOV_TEST_FAULT", &fault)]);
+    assert!(fired_at(&stderr, "workspace.rename"), "{stderr}");
+    let (_, expected) = measured(&[]);
+    assert_eq!(coverage, expected, "{stderr}");
 }
 
 /// A JavaScript run's own records -- the abandoned runs recovered, the run's

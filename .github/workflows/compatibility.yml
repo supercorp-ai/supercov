@@ -786,6 +786,19 @@ jobs:
         timeout-minutes: 28
         env:
           SUPERCOV_REQUIRE_JVM: "1"
+      # The Gradle and Maven plugins know the CLI by its options, its exit codes
+      # and its environment, which a change here can break: their own tests, on
+      # one system, as none of that differs between them, and the JDK every
+      # Gradle and Maven in them runs on. A change to the plugins is tested on
+      # each system (jvm-plugins.yml).
+      - if: matrix.java == '17' && matrix.os == 'ubuntu-latest'
+        name: The Gradle and Maven plugins' tests
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          node scripts/jvm-release.mjs --binary target/debug/supercov
+          (cd packaging/jvm/gradle-plugin && ./gradlew build)
+          (cd packaging/jvm/maven-plugin && ./mvnw -B -ntp install)
       # What this run fetched, kept for the next, even after a failure; by
       # one JDK of the two, which fetch the same.
       - if: ${{ !cancelled() && matrix.java == '21' }}
