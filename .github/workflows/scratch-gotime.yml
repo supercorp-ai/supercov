@@ -1,0 +1,22 @@
+name: scratch go timeline
+on:
+  push:
+    branches: [scratch/gotime]
+concurrency: { group: scratch-gotime, cancel-in-progress: true }
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: mkdir out; cargo build -q --profile measure -p supercov && cp target/measure/supercov out/new
+      - uses: actions/upload-artifact@v4
+        with: { name: out, path: out }
+      - uses: actions/setup-go@v6
+        with: { go-version: "1.24", cache: false }
+      - run: |
+          sudo apt-get install -qq -y strace >/dev/null; strace -V | head -1
+          R=$RUNNER_TEMP; git clone -q --depth 1 --branch v1.8.1 https://github.com/spf13/cobra $R/p; cd $R/p; go mod download
+          python3 -I $GITHUB_WORKSPACE/st/tl.py $GITHUB_WORKSPACE/out/new 9 command.go
