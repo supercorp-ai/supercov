@@ -2995,7 +2995,7 @@ mod tests {
             "{asked:#?}"
         );
 
-        let php = "<?php\nfunction f($x) {\n    $y = g($x);\n    [$a] = [1];\n    if ($y > 1) {\n        return $y;\n    }\n    h(\n        $y,\n    );\n    return false;\n}\n";
+        let php = "<?php\nfunction f($x) {\n    $y = g($x);\n    [$a] = [1];\n    if ($y > 1) {\n        return $y;\n    }\n    h(\n        $y,\n    );\n    return false;\n}\n$y\n    ->z = g(1);\n";
         let asked = questions_of(
             "src/a.php",
             php,
@@ -3004,6 +3004,7 @@ mod tests {
                 (5, "if ($y > 1) {\n        return $y;\n    }"),
                 (6, "return $y;"),
                 (11, "return false;"),
+                (13, "$y\n    ->z = g(1);"),
             ],
             Language::Php,
         );
@@ -3014,10 +3015,11 @@ mod tests {
             "whenever the condition `$y > 1` is false it is treated as true",
             "`return $y;` becomes `return null;` (the expression is not evaluated).",
             "`return false;` becomes `return true;`.",
+            "`$y`: the assigned value becomes null",
         ]) {
             assert!(said.contains(expected), "{asked:#?}");
         }
-        assert_eq!(asked.len(), 5, "{asked:#?}");
+        assert_eq!(asked.len(), 6, "{asked:#?}");
     }
 
     #[test]
@@ -3478,6 +3480,45 @@ mod tests {
         };
         let sources = BTreeMap::from([("src/a".to_owned(), "x\n".to_owned())]);
         population_from(&root, &input, &sources, language).test_code(0)
+    }
+
+    #[test]
+    fn a_php_test_is_shown_with_its_class_and_the_classes_beside_it() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("composer.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.path().join("vendor/composer")).unwrap();
+        std::fs::write(
+            root.path().join("vendor/composer/autoload_psr4.php"),
+            "<?php\n$baseDir = dirname(dirname(__DIR__));\nreturn array('Tests\\\\' => array($baseDir . '/tests'));\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.path().join("tests")).unwrap();
+        let test = "<?php\nnamespace Tests;\n\nclass ATest extends Base\n{\n    // Adds.\n    function testA() { $this->is(1); }\n}\n";
+        std::fs::write(root.path().join("tests/ATest.php"), test).unwrap();
+        std::fs::write(root.path().join("tests/Base.php"), "<?php // base\n").unwrap();
+        let input = AssessmentInput {
+            tests: vec![InputTest {
+                id: "a".into(),
+                file: Some("tests/ATest.php".into()),
+                name: "Tests\\ATest::testA".into(),
+                role: "test".into(),
+                runner: "phpunit".into(),
+            }],
+            points: vec![InputPoint {
+                file: "src/a.php".into(),
+                line: 1,
+                source: "f();".into(),
+                tests: vec![0],
+            }],
+            decisions: Vec::new(),
+        };
+        let sources = BTreeMap::from([("src/a.php".to_owned(), "f();\n".to_owned())]);
+        let population = population_from(root.path(), &input, &sources, Language::Php);
+        let code = population.test_code(0);
+        assert!(code.contains("7     function testA()"), "{code}");
+        assert!(code.contains("4 class ATest extends Base"), "{code}");
+        let helpers = population.helpers(0, 1);
+        assert!(helpers["tests/Base.php"].contains("1 <?php // base"));
     }
 
     /// A Ruby test's helpers are what it loads that is not measured source,
@@ -4948,6 +4989,14 @@ mod helper_shape_tests {
         ] {
             assert_eq!(Language::Rust.comment(line), comment, "{line:?}");
         }
+        for (line, comment) in [
+            ("# c", true),
+            ("  #[A]", false),
+            ("// c", true),
+            ("$a", false),
+        ] {
+            assert_eq!(Language::Php.comment(line), comment, "{line:?}");
+        }
         assert_eq!(
             name_words("parseV2Header getHTTPResponse"),
             ["header", "http", "parse", "response"]
@@ -5016,6 +5065,13 @@ mod helper_shape_tests {
                 .map(|(name, a, b)| format!("{name} {a}-{b}"))
                 .collect::<Vec<_>>()
         };
+        assert_eq!(
+            named(
+                &["private function &made() {", "}", "$a = 1;"],
+                Language::Php
+            ),
+            ["made 0-1"]
+        );
         assert_eq!(
             named(
                 &[

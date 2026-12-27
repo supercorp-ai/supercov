@@ -432,6 +432,7 @@ test($named, fn () => 3);
 test()->group('a');
 other('adds up');
 $call('adds up');
+each(fn () => it('is in another call', fn () => 4));
 "#;
         let first = "beforeEach(fn () => reset());|beforeEach(function () { fill(); });";
         for (name, expected) in [
@@ -444,6 +445,10 @@ $call('adds up');
                 "it('adds up', function () {|expect(1)->toBe(1);|})->with([[1]]); << ",
             ),
             ("ATest::adds up", "test('adds up', fn () => 1); << "),
+            (
+                "ATest::it is in another call",
+                "each(fn () => it('is in another call', fn () => 4)); << ",
+            ),
             (
                 "ATest::`a cart` → `empty` → it adds up",
                 "it(\"adds up\", fn () => 2); << describe('a cart', function () {|describe('empty', function () {|",
