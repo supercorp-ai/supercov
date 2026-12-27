@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Move Supercov's own version across the five files that carry it.
+// Move Supercov's own version across the files that carry it.
 //
 // Nothing here bumps by substring. A dependency pin can share the release's
 // prefix -- `ra_ap_syntax` is pinned at 0.0.349, which starts with 0.0.34 -- and
@@ -107,6 +107,12 @@ export function replaceCargoToml(text, from, to) {
   return { text: lines.join("\n"), count };
 }
 
+/** The pub.dev package, whose two files each say the version in a line. */
+export function replaceDartPackage(text, from, to) {
+  const line = new RegExp(`^(version: |const version = )"${escaped(from)}"(;?)$`, "gm");
+  return { text: text.replace(line, `$1"${to}"$2`), count: text.match(line)?.length ?? 0 };
+}
+
 const FILES = [
   { name: "package.json", expected: 1 + NATIVE_PACKAGES, replace: replacePackageJson },
   { name: "package-lock.json", expected: 18, replace: replaceLockfile },
@@ -115,6 +121,8 @@ const FILES = [
   { name: "plugins/supercov/.claude-plugin/plugin.json", expected: 1, replace: replacePackageJson },
   { name: "plugins/supercov/plugin.json", expected: 1, replace: replacePackageJson },
   { name: "plugins/supercov/.codex-plugin/plugin.json", expected: 1, replace: replacePackageJson },
+  { name: "packaging/pub/pubspec.yaml", expected: 1, replace: replaceDartPackage },
+  { name: "packaging/pub/lib/src/version.dart", expected: 1, replace: replaceDartPackage },
 ];
 
 export function bump(from, to, root = resolve(import.meta.dirname, "..")) {

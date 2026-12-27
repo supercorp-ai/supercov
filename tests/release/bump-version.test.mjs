@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   replaceCargoLock,
   replaceCargoToml,
+  replaceDartPackage,
   replacePackageJson,
 } from "../../scripts/bump-version.mjs";
 
@@ -76,4 +77,16 @@ test("a package manifest moves Supercov's own version and native pins, nobody el
   assert.match(text, /"@supercov\/cli-win32-x64": "2\.0\.1"$/m);
   assert.match(text, /"vitest": ">=2\.0\.0"/, "a peer range ending in the release's version stays");
   assert.match(text, /"left-pad": "2\.0\.0"/, "and so does a dependency pinned at the same version");
+});
+
+test("the pub.dev package says the version in one line of each file", () => {
+  const pubspec = 'name: supercov\nversion: "2.0.0"\nenvironment:\n  sdk: "2.0.0"\n';
+  assert.deepEqual(replaceDartPackage(pubspec, "2.0.0", "2.0.1"), {
+    text: pubspec.replace('version: "2.0.0"', 'version: "2.0.1"'),
+    count: 1,
+  });
+  assert.deepEqual(replaceDartPackage('/// The release.\nconst version = "2.0.0";\n', "2.0.0", "2.0.1"), {
+    text: '/// The release.\nconst version = "2.0.1";\n',
+    count: 1,
+  });
 });
