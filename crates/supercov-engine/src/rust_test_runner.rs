@@ -2371,11 +2371,12 @@ pub(crate) fn rust_runner_declaration(runner: &str) -> FrontendRunnerDeclaration
 /// Obligations in files the build never read, declined rather than counted.
 /// Returns the manifest to report against and the files it declined.
 ///
-/// The obligations stay in the manifest: the evidence files are named by a
-/// token derived from its obligation IDs, so removing them would orphan every
-/// record the run wrote. `unmeasured` is what the report reads to take an
-/// obligation out of the covered/uncovered denominator without pretending it
-/// was never there.
+/// A file of a crate that was built is behind a `#[cfg]` that was off, as a
+/// module for another system is: no test of this build could run it, so nothing
+/// is owed for it, as for an item left out so (`settle_cfg_gates`). What a
+/// crate that was not built has stays in the manifest, as `unmeasured`: that is
+/// what the report reads to take an obligation out of the covered/uncovered
+/// denominator without pretending it was never there.
 fn decline_uncompiled_sources(
     project: &PreparedRustProject,
     also_compiled: &BTreeSet<String>,
@@ -2404,6 +2405,33 @@ fn decline_uncompiled_sources(
     {
         return (manifest, BTreeSet::new());
     }
+    let left_out = project
+        .probes
+        .crates
+        .values()
+        .filter(|files| files.iter().any(|file| compiled.contains(file)))
+        .flatten()
+        .filter(|file| declined.contains(*file))
+        .collect::<BTreeSet<_>>();
+    let removed = manifest
+        .points
+        .iter()
+        .map(|point| (&point.id, &point.file))
+        .chain(manifest.decisions.iter().map(|it| (&it.id, &it.file)))
+        .chain(manifest.branches.iter().map(|it| (&it.id, &it.file)))
+        .filter(|(_, file)| left_out.contains(file))
+        .map(|(id, _)| id.clone())
+        .collect::<BTreeSet<_>>();
+    manifest
+        .points
+        .retain(|point| !left_out.contains(&point.file));
+    manifest
+        .decisions
+        .retain(|decision| !left_out.contains(&decision.file));
+    manifest
+        .branches
+        .retain(|branch| !left_out.contains(&branch.file));
+    manifest.unmeasured.retain(|id| !removed.contains(id));
     let mut unmeasured = manifest.unmeasured.iter().cloned().collect::<BTreeSet<_>>();
     unmeasured.extend(
         manifest
@@ -5816,39 +5844,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run.exit_code, 0);
-        // Its obligations stay in the manifest, so the evidence token still
-        // matches and the file is still addressable, but they are declined.
+        // Nothing is owed for it: no test of this build could run it.
         let manifest = &run.request.manifest;
-        assert!(
-            manifest
-                .points
-                .iter()
-                .any(|point| point.file == "src/extra.rs"),
-            "the obligations must stay in the manifest"
+        assert!(manifest.unmeasured.is_empty(), "{:?}", manifest.unmeasured);
+        let files = manifest.points.iter().map(|point| &point.file);
+        let files = files.chain(manifest.decisions.iter().map(|decision| &decision.file));
+        let files = files.chain(manifest.branches.iter().map(|branch| &branch.file));
+        assert_eq!(
+            files.collect::<BTreeSet<_>>(),
+            BTreeSet::from([&"src/lib.rs".to_owned()])
         );
-        let declined = manifest.unmeasured.iter().collect::<BTreeSet<_>>();
-        for point in &manifest.points {
-            assert_eq!(
-                declined.contains(&point.id),
-                point.file == "src/extra.rs",
-                "{} in {}",
-                point.id,
-                point.file
-            );
-        }
-        for decision in &manifest.decisions {
-            assert_eq!(
-                declined.contains(&decision.id),
-                decision.file == "src/extra.rs"
-            );
-        }
         // The tests cover everything the build compiled.
         let report =
             crate::frontend_protocol::analyze_frontend_results(&run.declaration, &run.request)
                 .unwrap();
         assert_eq!(
             report.view.summary.lines.percentage, 100.0,
-            "declined obligations must not read as uncovered"
+            "what the build left out must not read as uncovered"
         );
         // A filter can select no test even though the same compiled
         // project just produced assertion records.

@@ -3599,6 +3599,57 @@ fn rust_counts_only_the_package_selected_by_this_build() {
     }
 }
 
+/// A module for another system could never have run in this build: `runs
+/// check` judges the rest exactly. A package the command did not build could
+/// have, so nothing is judged as whole without it.
+#[test]
+fn a_module_for_another_system_does_not_stop_a_check() {
+    let project = Project::empty("cfg-module");
+    project.write(
+        "Cargo.toml",
+        "[workspace]\nresolver='2'\nmembers=['a','b']\n",
+    );
+    for name in ["a", "b"] {
+        project.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname='sample-{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        project.write(
+            &format!("{name}/src/lib.rs"),
+            "#[cfg(target_os = \"none\")]\nmod other;\npub fn value(x: u32) -> u32 {\n    if x > 0 && x < 9 { 1 } else { 2 }\n}\n#[test]\nfn check() {\n    assert_eq!([0, 1, 9].map(value), [2, 1, 2]);\n}\n",
+        );
+        project.write(
+            &format!("{name}/src/other.rs"),
+            "pub fn other(x: u32) -> u32 {\n    if x > 0 && x < 9 { 1 } else { 2 }\n}\n",
+        );
+    }
+    let check = || {
+        let floors = ["--min-lines", "100", "--min-branches", "100"];
+        let floors = [&floors[..], &["--min-mcdc", "100"]].concat();
+        project.supercov(&[&["runs", "latest", "check"][..], &floors].concat())
+    };
+    // The second run reuses what the first built.
+    for _ in 0..2 {
+        let run = project.supercov(&["--", "cargo", "test", "--workspace"]);
+        run.succeeds();
+        let said = run.stderr();
+        let left_out = said.contains("a/src/other.rs, b/src/other.rs");
+        assert!(left_out || said.contains("reusing authenticated"), "{said}");
+        check().succeeds();
+    }
+    let scope = project
+        .supercov(&["runs", "latest", "scope", "--files"])
+        .succeeds();
+    assert!(scope.contains("not compiled by this build"), "{scope}");
+    project
+        .supercov(&["--", "cargo", "test", "-p", "sample-a"])
+        .succeeds();
+    let checked = check();
+    assert_eq!(checked.code(), 2);
+    let said = format!("{}{}", checked.stdout(), checked.stderr());
+    assert!(said.contains("unmeasured"), "{said}");
+}
+
 /// A match arm behind a `#[cfg]` no build compiled stays in the match's
 /// table, and selecting a later arm passed over it. The first run counted
 /// that and then left the arm out of the denominator; the next run, which

@@ -196,8 +196,7 @@ const NUMBERS_PER_BYTE: u64 = 16;
 /// past the next step, so the files after it keep their numbers, and with
 /// them what Ruby compiled of them for an earlier run (`supercov_kept.rb`). A
 /// file's numbers so start at a block's first ([`crate::ruby_probes::RUBY_BLOCK`]).
-const LENGTH_STEP: u64 = 1024;
-const _: () = assert!(LENGTH_STEP * NUMBERS_PER_BYTE == crate::ruby_probes::RUBY_BLOCK);
+const LENGTH_STEP: u64 = crate::ruby_probes::RUBY_BLOCK / NUMBERS_PER_BYTE;
 
 fn prepare(
     root: &Path,
