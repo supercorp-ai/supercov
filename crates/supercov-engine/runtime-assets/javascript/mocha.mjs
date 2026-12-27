@@ -15,6 +15,8 @@ import { pathToFileURL } from "node:url";
 const { part } = process[Symbol.for(`supercov ${new URL("./", import.meta.url).href}`)] ?? { part: createRequire(import.meta.url) };
 const { runnerExecutionScope, runnerTestId, writeRunnerEvidence } = part("./runnerEvidence.cjs");
 const { strongJob } = part("./strongJob.cjs");
+// A failure is told before the hooks that take a test's stand-ins away.
+const { apply } = Reflect;
 
 const SETUP_HOOK = /^"(?:before|after) all" hook/;
 
@@ -70,7 +72,7 @@ export async function adaptMocha(entrypoint) {
                     this.abort();
             });
         }
-        return Reflect.apply(run, this, args);
+        return apply(run, this, args);
     };
     Runner.prototype.run.supercovMocha = true;
     // A strong pass's job loads only its own test file, of the run's.
@@ -88,7 +90,7 @@ export async function adaptMocha(entrypoint) {
         const place = asWritten();
         Runner.prototype.fail = function supercovMochaFail(runnable, error, ...rest) {
             place(error);
-            return Reflect.apply(fail, this, [runnable, error, ...rest]);
+            return apply(fail, this, [runnable, error, ...rest]);
         };
     }
 }
@@ -141,7 +143,7 @@ async function keepJobFiles(root) {
             const job = strongJob();
             if (job && Array.isArray(this.files))
                 this.files = this.files.filter((file) => job.runsFile(file));
-            return Reflect.apply(original, this, args);
+            return apply(original, this, args);
         };
     }
 }

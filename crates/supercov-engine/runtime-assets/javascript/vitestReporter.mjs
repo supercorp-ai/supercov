@@ -110,7 +110,11 @@ export default class SupercovVitestReporter {
     // says of each is written once they are read.
     waiting = [];
     constructor(configureProjects) {
-        this.configureProjects = configureProjects;
+        // Vitest makes one of its own, by its path, where the command names
+        // reporters (runnerEntry.cjs), and gives it options.
+        this.configureProjects = typeof configureProjects === "function"
+            ? configureProjects
+            : process.__SUPERCOV_VITEST_PROJECTS__;
         process.once("exit", () => this.write());
     }
     record(evidenceDirectory, payload) {
@@ -187,9 +191,11 @@ export default class SupercovVitestReporter {
             return;
         const visit = (task, inheritedFile) => {
             const file = task.file ?? inheritedFile ?? task;
-            if (task.type === "test" && task.result?.state) {
+            // One that is left out has a mode and no result.
+            const state = task.result?.state ?? (task.mode === "skip" || task.mode === "todo" ? "skip" : undefined);
+            if (task.type === "test" && state) {
                 const testFile = sourcePath(file.filepath ?? task.filepath ?? "unknown");
-                const retry = task.result.retryCount ?? 0;
+                const retry = task.result?.retryCount ?? 0;
                 if (this.reportedAttempts.has(`${task.id}:${retry}`)) {
                     return;
                 }
@@ -206,9 +212,9 @@ export default class SupercovVitestReporter {
                     testFile,
                     title: task.name ?? names.at(-1) ?? "test",
                     retry,
-                    status: rawAttemptStatus(task.result.state === "pass"
+                    status: rawAttemptStatus(state === "pass"
                         ? "passed"
-                        : task.result.state === "fail"
+                        : state === "fail"
                             ? "failed"
                             : "skipped", expectedFailure),
                     expectedStatus: expectedFailure ? "failed" : "passed",

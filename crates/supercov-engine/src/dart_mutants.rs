@@ -16,7 +16,7 @@ use tree_sitter::Node;
 
 use crate::dart_instrumenter::{
     build_dart_obligations, child, children, connective, field, import_place, negated, parse,
-    range, unparenthesized,
+    part_of, range, unparenthesized, within,
 };
 use crate::mutant_list::{CandidateMutant, ListedMutants, MutantOperator, MutantsFile};
 
@@ -180,12 +180,19 @@ fn returned_by(written: &str, inside: bool) -> Returns {
 /// The signature of a function, out of a method's.
 fn signature_of(declaration: Node) -> Option<Node> {
     let signature =
-        field(declaration, "signature").or_else(|| child(declaration, "function_signature"))?;
-    Some(if signature.kind() == "method_signature" {
-        children(signature).first().copied()?
-    } else {
-        signature
+        field(declaration, "signature").or_else(|| child(declaration, "function_signature"));
+    signature.map(|signature| {
+        if signature.kind() == "method_signature" {
+            children(signature)[0]
+        } else {
+            signature
+        }
     })
+}
+
+/// The sign that counts the other way.
+fn flipped(sign: &str) -> &'static str {
+    if sign == "++" { "--" } else { "++" }
 }
 
 impl<'s> Finder<'s> {
@@ -204,7 +211,10 @@ impl<'s> Finder<'s> {
             locals: Rc::default(),
         };
         let mut waiting = vec![(root, around)];
-        while let Some((node, around)) = waiting.pop() {
+        loop {
+            let Some((node, around)) = waiting.pop() else {
+                return;
+            };
             let inside = self.node(node, &around);
             waiting.extend(inside.into_iter().rev());
         }
@@ -213,10 +223,8 @@ impl<'s> Finder<'s> {
     /// The names of a function's parameters and variables, of those inside it
     /// too.
     fn names(&self, function: Node) -> HashSet<&'s str> {
-        let mut names = HashSet::new();
-        let mut nodes = vec![function];
-        while let Some(node) = nodes.pop() {
-            if matches!(
+        let named = within(function, |_| true).filter(|node| {
+            matches!(
                 node.kind(),
                 "formal_parameter"
                     | "variable_pattern"
@@ -224,13 +232,11 @@ impl<'s> Finder<'s> {
                     | "initialized_identifier"
                     | "for_statement"
                     | "for_element"
-            ) {
-                let name = field(node, "name").or_else(|| child(node, "identifier"));
-                names.extend(name.map(|name| self.text(name)));
-            }
-            nodes.extend(children(node));
-        }
-        names
+            )
+        });
+        let names =
+            named.filter_map(|node| field(node, "name").or_else(|| child(node, "identifier")));
+        names.map(|name| self.text(name)).collect()
     }
 
     /// Finds what can change at a node. Returns the nodes in it to read, each
@@ -270,9 +276,10 @@ impl<'s> Finder<'s> {
             }
             "function_expression" => around.returns = Returns::Unknown,
             "function_body" | "function_expression_body" => {
-                let Some(inner) = children(node).last().copied() else {
+                let inner = *children(node).last().expect("it is a block or a value");
+                if inner.kind() == "native" {
                     return Vec::new();
-                };
+                }
                 around.own = false;
                 around.constant = None;
                 let block = inner.kind() == "block";
@@ -321,17 +328,14 @@ impl<'s> Finder<'s> {
                     .collect();
             }
             "switch_statement_case" | "switch_expression_case" => {
-                let mut cursor = node.walk();
-                let mut after = false;
-                let mut inside = Vec::new();
-                for (at, part) in node.children(&mut cursor).enumerate() {
-                    let guard = node.field_name_for_child(at as u32) == Some("guard");
-                    if guard || after && part.is_named() && !part.is_extra() {
-                        inside.push((part, around.clone()));
-                    }
-                    after |= matches!(part.kind(), ":" | "=>");
-                }
-                return inside;
+                let sign = child(node, ":").or_else(|| child(node, "=>"));
+                let sign = sign.expect("it is before what is done").end_byte();
+                let guard = field(node, "guard");
+                let parts = children(node).into_iter();
+                return parts
+                    .filter(|part| guard == Some(*part) || part.start_byte() >= sign)
+                    .map(|part| (part, around.clone()))
+                    .collect();
             }
             "named_argument" => {
                 let label = child(node, "label").and_then(|label| child(label, "identifier"));
@@ -399,13 +403,11 @@ impl<'s> Finder<'s> {
                     ("||", "&&")
                 };
                 let mut cursor = node.walk();
-                let mut guarded = false;
-                for part in node.children(&mut cursor) {
-                    if part.kind() != sign {
-                        guarded |= guards(part);
-                    } else if !guarded {
-                        self.swap(node, "LogicalOperator", range(part), &[other], around);
-                    }
+                let parts = node.children(&mut cursor).collect::<Vec<_>>();
+                let at = parts.iter().position(|part| part.kind() == sign);
+                let at = at.expect("it is between two sides");
+                if !parts[..at].iter().any(|part| guards(*part)) {
+                    self.swap(node, "LogicalOperator", range(parts[at]), &[other], around);
                 }
             }
             "equality_expression" => {
@@ -439,14 +441,8 @@ impl<'s> Finder<'s> {
             }
             "unary_expression" => self.unary(node, around),
             "postfix_expression" => {
-                let Some(operator) = field(node, "operator") else {
-                    return;
-                };
-                let other = match self.text(operator) {
-                    "++" => "--",
-                    "--" => "++",
-                    _ => return,
-                };
+                let operator = part_of(node, "operator");
+                let other = flipped(self.text(operator));
                 let counted = &self.source[node.start_byte()..operator.start_byte()];
                 let text = format!("{counted}{other}");
                 self.replace(node, "UpdateOperator", other, vec![text], around);
@@ -460,12 +456,12 @@ impl<'s> Finder<'s> {
             ),
             "false" => self.replace(node, "BooleanLiteral", "true", vec!["true".into()], around),
             "if_statement" | "if_element" if child(node, "case").is_none() => {
-                self.negate(field(node, "condition"), around);
+                self.negate(part_of(node, "condition"), around);
             }
-            "conditional_expression" => self.negate(children(node).first().copied(), around),
+            "conditional_expression" => self.negate(children(node)[0], around),
             "while_statement" | "do_statement" => {
-                let condition = field(node, "condition").map(|inner| children(inner)[0]);
-                self.count(condition, field(node, "body"));
+                let condition = children(part_of(node, "condition"))[0];
+                self.count(Some(condition), field(node, "body"));
                 if node.kind() == "while_statement" {
                     self.negate(condition, around);
                 }
@@ -496,24 +492,22 @@ impl<'s> Finder<'s> {
                 let text = format!("({operand})");
                 self.replace(node, "UnaryOperator", "removed", vec![text], around);
             }
-            sign @ ("++" | "--") => {
-                let other = if sign == "++" { "--" } else { "++" };
+            // Of `-5` and `~5` only the first may be a slip.
+            "~" => {}
+            sign => {
+                let other = flipped(sign);
                 let text = format!("{other}{operand}");
                 self.replace(node, "UpdateOperator", other, vec![text], around);
             }
-            _ => {}
         }
     }
 
     /// The other operator of an expression with two sides, where it has one.
     fn operator(&mut self, node: Node, mutator: &'static str, around: &Around<'s>) {
         let mut cursor = node.walk();
-        // `a - b - c` is one with two operators, read as `(a - b) - c`.
-        let operators = node
-            .children_by_field_name("operator", &mut cursor)
-            .map(range)
-            .collect::<Vec<_>>();
-        for (start, end) in operators {
+        // `super - b - c` is one with two operators.
+        let operators = node.children_by_field_name("operator", &mut cursor);
+        operators.map(range).for_each(|(start, end)| {
             let others: &[&str] = match &self.source[start..end] {
                 "==" => &["!="],
                 "!=" => &["=="],
@@ -525,11 +519,10 @@ impl<'s> Finder<'s> {
                 "-" => &["+"],
                 // Where a whole number is asked for, the division that gives one.
                 "*" => &["/", "~/"],
-                "/" | "~/" | "%" => &["*"],
-                _ => continue,
+                _ => &["*"],
             };
             self.swap(node, mutator, (start, end), others, around);
-        }
+        });
     }
 
     fn swap(
@@ -553,30 +546,29 @@ impl<'s> Finder<'s> {
 
     /// The whole numbers a sum or a comparison is made with.
     fn numbers(&mut self, node: Node, around: &Around<'s>) {
-        for operand in children(node) {
+        children(node).into_iter().for_each(|operand| {
             let written = self.text(operand).replace('_', "");
             let next = match operand.kind() {
                 "decimal_integer_literal" => {
                     let value = written.parse::<i64>().ok();
-                    value.and_then(|value| Some(value.checked_add(1)?.to_string()))
+                    let next = value.and_then(|value| value.checked_add(1));
+                    next.map(|next| next.to_string())
                 }
                 "hex_integer_literal" => {
                     let value = i64::from_str_radix(&written[2..], 16).ok();
-                    value.and_then(|value| Some(format!("0x{:x}", value.checked_add(1)?)))
+                    let next = value.and_then(|value| value.checked_add(1));
+                    next.map(|next| format!("0x{next:x}"))
                 }
                 _ => None,
             };
             if let Some(next) = next {
                 self.replace(operand, "NumberLiteral", &next, vec![next.clone()], around);
             }
-        }
+        });
     }
 
     /// A condition the other way round, where nothing in it already does that.
-    fn negate(&mut self, condition: Option<Node>, around: &Around<'s>) {
-        let Some(condition) = condition else {
-            return;
-        };
+    fn negate(&mut self, condition: Node, around: &Around<'s>) {
         let inner = unparenthesized(condition);
         let changed = matches!(
             inner.kind(),
@@ -758,22 +750,12 @@ impl<'s> Finder<'s> {
 /// Whether the compiler learns something from a condition, which the code
 /// after it may need.
 fn guards(condition: Node) -> bool {
-    let mut nodes = vec![condition];
-    while let Some(node) = nodes.pop() {
-        match node.kind() {
-            "type_test_expression" => return true,
-            "equality_expression"
-                if children(node)
-                    .iter()
-                    .any(|operand| operand.kind() == "null_literal") =>
-            {
-                return true;
-            }
-            "function_expression" => {}
-            _ => nodes.extend(children(node)),
-        }
-    }
-    false
+    let null = |operand: &Node| operand.kind() == "null_literal";
+    let mut read = within(condition, |node| node.kind() != "function_expression");
+    read.any(|node| {
+        node.kind() == "type_test_expression"
+            || node.kind() == "equality_expression" && children(node).iter().any(null)
+    })
 }
 
 /// Line and column, both from one, the column in UTF-16 code units.
@@ -866,15 +848,14 @@ pub(crate) fn list_mutants(
     });
     let mut mutants = BTreeMap::new();
     let mut changed = Vec::new();
-    for ((file, _), listed) in files.into_iter().zip(listed) {
-        match listed {
-            Some(list) if list.is_empty() => {}
-            Some(list) => {
-                mutants.insert(file.clone(), list);
-            }
-            None => changed.push(file.clone()),
+    let files = files.into_iter().map(|(file, _)| file.clone());
+    files.zip(listed).for_each(|(file, listed)| match listed {
+        Some(list) if list.is_empty() => {}
+        Some(list) => {
+            mutants.insert(file, list);
         }
-    }
+        None => changed.push(file),
+    });
     ListedMutants {
         mutants: MutantsFile::listed(DART, MUTANT_SET, mutants),
         changed,
@@ -942,15 +923,13 @@ impl Written {
             .map(str::len)
             .sum::<usize>();
         let mut left = column.saturating_sub(1);
-        let mut at = start;
-        for character in self.text[start..].chars() {
-            if left == 0 || character == '\n' {
-                break;
-            }
+        let line = self.text[start..].chars();
+        let before = line.take_while(|character| {
+            let within = left > 0 && *character != '\n';
             left = left.saturating_sub(character.len_utf16());
-            at += character.len_utf8();
-        }
-        at
+            within
+        });
+        start + before.map(char::len_utf8).sum::<usize>()
     }
 
     /// The number of the innermost mutant whose changed code is there.
@@ -1017,12 +996,11 @@ impl Writer<'_> {
                     }
                 }
                 (_, Some(_)) => {
+                    // Edits never overlap: one inside another is in its text.
                     let ((start, end), text) = edits.next().expect("it was just seen");
-                    if *start >= at {
-                        written.push_str(&self.source[at..*start]);
-                        written.push_str(text);
-                        at = *end;
-                    }
+                    written.push_str(&self.source[at..*start]);
+                    written.push_str(text);
+                    at = *end;
                 }
                 _ => break,
             }
@@ -1274,6 +1252,140 @@ mod tests {
         ]);
     }
 
+    /// What a function gives back: only what its type lets a test see.
+    #[test]
+    fn a_function_returns_something_else_of_its_type() {
+        assert_mutants(&[
+            (
+                "Future<int> f() => a; Future<int> g() async => a; FutureOr<bool> h() async => a; Future<int>? i() async => a; Future j() async => a; dynamic k() => a; Object? l() => a; List m() => a;",
+                &["ReturnValue `a` > 0", "ReturnValue `a` > !(a)"],
+            ),
+            (
+                "int f() => 0; double g() => 0.0; int? h() => null; String i() => ''; bool j() => !a; bool k() => true;",
+                &[
+                    "ReturnValue `0` > 1",
+                    "ReturnValue `0.0` > 1.0",
+                    "BooleanLiteral `!a` > (a)",
+                    "BooleanLiteral `true` > false",
+                ],
+            ),
+            (
+                "void f() => a(); void g() => a; void h() => print(1); void i() { return; }",
+                &["CallExpression `a()` > null"],
+            ),
+            ("bool f() native 'x'; bool g() native;", &[]),
+        ]);
+        assert!(find("f( {").is_err());
+    }
+
+    /// A change that would only undo what the compiler has learnt, as that a
+    /// variable is not null, is left out.
+    #[test]
+    fn conditions_that_teach_the_compiler_something_stay() {
+        assert_mutants(&[
+            (
+                "f(a) { if (a == null) b(); if (null != a) b(); if ((a) == null) b(); }",
+                &[],
+            ),
+            (
+                "f(a) { if (c == null) x(); if (null == c) x(); if (a.d != null) x(); }",
+                &[
+                    "EqualityOperator `c == null` > c != null",
+                    "EqualityOperator `null == c` > null != c",
+                    "EqualityOperator `a.d != null` > a.d == null",
+                ],
+            ),
+        ]);
+        assert_mutants(&[(
+            "f(a) => [a is B && b, a != null || b, g((d) => d is B) && b, a is B ? 1 : 2, !a ? 1 : 2, !(a == 1) && b];",
+            &[
+                "LogicalOperator `g((d) => d is B) && b` > g((d) => d is B) || b",
+                "BooleanLiteral `!a` > (a)",
+                "LogicalOperator `!(a == 1) && b` > !(a == 1) || b",
+                "BooleanLiteral `!(a == 1)` > ((a == 1))",
+                "EqualityOperator `a == 1` > a != 1",
+            ],
+        )]);
+        assert_mutants(&[(
+            "f(a) { if (a case 1) b(); return [if (a case 1) 2, if (c) 3]; }",
+            &["NegatedCondition `c` > !(c)"],
+        )]);
+    }
+
+    #[test]
+    fn every_operator_has_another() {
+        assert_mutants(&[
+            (
+                "f() => [a != b, a / b, a ~/ b, a % b, ~a, ++a.b, --a.b, a.b--];",
+                &[
+                    "EqualityOperator `a != b` > a == b",
+                    "ArithmeticOperator `a / b` > a * b",
+                    "ArithmeticOperator `a ~/ b` > a * b",
+                    "ArithmeticOperator `a % b` > a * b",
+                    "UpdateOperator `++a.b` > --a.b",
+                    "UpdateOperator `--a.b` > ++a.b",
+                    "UpdateOperator `a.b--` > a.b++",
+                ],
+            ),
+            // The largest numbers have no next one.
+            (
+                "f() => [a & 9223372036854775807, a & 0x7FFFFFFFFFFFFFFF, a & 1_0];",
+                &["NumberLiteral `1_0` > 11"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn what_a_statement_does_is_left_out_where_it_lasts() {
+        assert_mutants(&[
+            (
+                "f(a) async { await b(); a = 1; c = 2; a.d = 3; super.e(); logger.f(); a?.g(); x..y(); }",
+                &[
+                    "CallExpression `await b();` > removed",
+                    "RemovedAssignment `c = 2;` > removed",
+                    "RemovedAssignment `a.d = 3;` > removed",
+                    "CallExpression `a?.g();` > removed",
+                ],
+            ),
+            (
+                "f(a) { switch (a) { case 1: // why\n g(); case 2: } return switch (a) { 1 when h > 2 => i > 3, _ => 4 }; }",
+                &[
+                    "CallExpression `g();` > removed",
+                    "EqualityOperator `h > 2` > h >= 2",
+                    "NumberLiteral `2` > 3",
+                    "EqualityOperator `i > 3` > i >= 3",
+                    "NumberLiteral `3` > 4",
+                ],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn what_is_around_a_change_decides_how_it_can_stand() {
+        assert_mutants(&[
+            // Names nobody tests are those of members, not of what is inside.
+            (
+                "f() { toString() => a > b; final (c, d) = e; }",
+                &["EqualityOperator `a > b` > a >= b"],
+            ),
+            (
+                "final a = !b; extension on num; class B; class C = D with E;",
+                &["BooleanLiteral `!b` > (b)"],
+            ),
+            (
+                "extension type const A(int a) { final b = !c; } class const F(int g) { final h = !i; }",
+                &[
+                    "BooleanLiteral `!c` > (c) (own)",
+                    "BooleanLiteral `!i` > (i) (own)",
+                ],
+            ),
+            (
+                "f() => const A(const B(true));",
+                &["BooleanLiteral `true` > false (const)"],
+            ),
+        ]);
+    }
+
     /// Writes every mutant of a source where it is, but for those that
     /// `places` puts elsewhere, by their numbers.
     fn written(source: &str, places: &[(usize, Place)], own: Option<usize>) -> Written {
@@ -1303,6 +1415,34 @@ mod tests {
             written("f() { while (a) b(); }", &[(1, Place::Nowhere)], None).text,
             "import 'r' as _$s;f() { while ((_$s.t()?(a):_$s.n)) b(); }",
         );
+        let counted = |source: &str| {
+            let text = written(source, &[], None).text;
+            text.strip_prefix("import 'r' as _$s;").unwrap().to_owned()
+        };
+        assert_eq!(
+            counted("f() { for (;;) a; while (true) { b; } do c; while (false); }")
+                .replace("_$s.identical(_$s.m,1)&&_$s.r()", "1")
+                .replace("_$s.identical(_$s.m,2)&&_$s.r()", "2"),
+            "f() { for (;;) {_$s.t();a;} while ((1?((false)):(true))) {_$s.t(); b; } do {_$s.t();c;} while ((2?((true)):(false))); }",
+        );
+        assert_eq!(
+            counted("f() => [for (var i = 0; a; ) i, for (;;) i];"),
+            "f() => [for (var i = 0; (_$s.t()?(a):_$s.n); ) i, for (;;) i];",
+        );
+        // So does what asks what the garbage collector did.
+        for (source, noted) in [
+            (
+                "f() => Finalizer(a);",
+                "f() => (_$s.w()?(Finalizer(a)):_$s.n);",
+            ),
+            (
+                "WeakReference? r; f() { r.target; }",
+                "WeakReference? r; f() {_$s.w(); r.target; }",
+            ),
+            ("f() => r.target;", "f() => r.target;"),
+        ] {
+            assert_eq!(counted(source), noted);
+        }
         // A constant is one no more where a part of it changes.
         assert_eq!(
             written("f() => const A(b: true);", &[], None).text,
@@ -1323,6 +1463,10 @@ mod tests {
             written(source, &own, Some(1)).text,
             "import 'r' as _$s;f(a) { if ((a != 1)) b(); }",
         );
+        assert_eq!(
+            written("f() { b(); }", &[(1, Place::Own)], Some(1)).text,
+            "import 'r' as _$s;f() { {} }",
+        );
     }
 
     /// What the compiler says of a place is about the mutant whose copy it is
@@ -1337,6 +1481,42 @@ mod tests {
         let kept = written.offset(2, line.find("a + ").unwrap() + 1);
         assert_eq!(written.mutant_at(kept), None);
         assert_eq!(written.source_line(kept), 2);
+        // A place past the end of a line, or of the file, is its end.
+        assert_eq!(&written.text[written.offset(1, 999)..][..1], "\n");
+        assert_eq!(written.offset(99, 1), written.text.len());
+    }
+
+    /// A copy of a function body has the lines of the source once more, and
+    /// the mark around a statement that can be left out has none.
+    #[test]
+    fn lines_are_counted_without_those_of_copies() {
+        let places = [(2, Place::Body)];
+        let written = written("f() {\n  a();\n  return b + c;\n}\ng() {}", &places, None);
+        let last = written.text.find("g()").unwrap();
+        assert_eq!(written.source_line(last), 5);
+        assert_eq!(written.source_line(written.text.find("else{").unwrap()), 1);
+    }
+
+    /// A mutant is linked to the function around it, and to the statement in
+    /// that function: one around the function runs whether it is called or not.
+    #[test]
+    fn a_mutant_is_in_the_innermost_function_and_its_statement() {
+        let inside = |source: &str| {
+            let points = build_dart_obligations("a.dart", source, true).unwrap();
+            let found = candidates("a.dart", source, &points.ranges);
+            let mut found = found.iter();
+            let mutant = found.find(|mutant| mutant.mutator == "BooleanLiteral");
+            let mutant = mutant.unwrap();
+            assert_eq!(
+                mutant.statement_inside,
+                mutant.statement.is_some() && mutant.function.is_some()
+            );
+            (mutant.function.is_some(), mutant.statement.is_some())
+        };
+        assert_eq!(inside("f() { x = [!a]; }"), (true, true));
+        assert!(!inside("final a = !b;").0);
+        assert_eq!(inside("f() { g(({b = !a}) => b); }"), (true, false));
+        assert_eq!(inside("f() { ({b = !a}) => b; }"), (true, false));
     }
 
     #[test]
@@ -1352,16 +1532,27 @@ mod tests {
             ("a.dart", source),
             ("b.dart", "f() {}"),
             ("c.dart", "g() {}\nh() {}"),
+            ("d.dart", "\nf() {}"),
+            ("e.dart", "f( {"),
         ] {
             std::fs::write(root.join(file), text).unwrap();
         }
-        let recorded = ["a.dart", "b.dart", "c.dart", "gone.dart"].map(|file| {
+        assert!(list_mutants(&root, &BTreeMap::new()).changed.is_empty());
+        let files = [
+            "a.dart",
+            "b.dart",
+            "c.dart",
+            "d.dart",
+            "e.dart",
+            "gone.dart",
+        ];
+        let recorded = files.map(|file| {
             let of = if file == "a.dart" { source } else { "f() {}" };
             (file.to_owned(), points(file, of))
         });
         let listed = list_mutants(&root, &BTreeMap::from(recorded));
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(listed.changed, ["c.dart", "gone.dart"]);
+        assert_eq!(listed.changed, ["c.dart", "d.dart", "e.dart", "gone.dart"]);
         let mutants = &listed.mutants.files["a.dart"];
         assert_eq!(listed.mutants.files.len(), 1);
         assert_eq!(mutants[0].id, "a.dart:1:10-1:12:BooleanLiteral:removed");

@@ -769,6 +769,7 @@ mod tests {
         assert_eq!(platform_note("jest"), "");
         assert!(drives("go", "go-test") && !drives("javascript", "go-test"));
         assert!(drives("dart", "flutter-test") && !drives("javascript", "dart-test"));
+        assert!(!drives("dart", "go-test"));
         assert_eq!(drives("swift", "xctest"), cfg!(unix));
         assert_eq!(drives("swift", "swift-testing"), cfg!(unix));
         assert!(!drives("javascript", "xctest"));

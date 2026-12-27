@@ -10,8 +10,10 @@ const runtimeUrl = pathToFileURL(resolve(import.meta.dirname, "../../runtime/jav
 // Each case runs in its own process: the runtime keeps its state on the
 // process's global, and one of them pollutes Object.prototype. The process
 // is a test's, whose adapter reads a snapshot of it, but where `server`.
-function run(body, { server = false } = {}) {
+// `before` runs before the runtime loads.
+function run(body, { server = false, before = "" } = {}) {
   const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    ${before}
     const runtime = await import(${JSON.stringify(runtimeUrl)});
     ${TEST_SNAPSHOT}
     if (${!server}) runtime.enableRuntimeSnapshotEvidence();
@@ -170,17 +172,14 @@ test("a probe hit again in the same context is not recorded again", () => {
   // record about to be written.
   const recorded = run(`
     const file = runtime.registerProbeV2({ key: "k", points: 1, decisionWidths: [] });
-    const realNow = Date.now;
-    let reads = 0;
-    Date.now = () => { reads += 1; return realNow(); };
+    reads = 0;
     for (let i = 0; i < 1000; i++) {
       runtime.coverageHitV2(file, 0);
       runtime.coverageHit("by-id");
     }
-    Date.now = realNow;
     console.log(JSON.stringify({ reads }));
-  `);
-  assert.ok(recorded.reads <= 4, `recorded ${recorded.reads} times`);
+  `, { before: "const now = Date.now; let reads; Date.now = () => { reads += 1; return now(); };" });
+  assert.ok(recorded.reads >= 2 && recorded.reads <= 4, `recorded ${recorded.reads} times`);
 });
 
 test("interleaved requests each keep their own phase, before and after a reset", () => {

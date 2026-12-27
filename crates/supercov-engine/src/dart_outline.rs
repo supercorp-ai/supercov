@@ -2,7 +2,7 @@
 
 use tree_sitter::Node;
 
-use crate::dart_instrumenter::{child, children, constructs, name_of_class, parse};
+use crate::dart_instrumenter::{child, children, constructs, field, name_of_class, parse, part_of};
 use crate::source_units::{Item, Outline, universally_significant};
 
 /// Whether the program depends on a comment: `// @dart=2.19` says which
@@ -16,18 +16,18 @@ fn read_by_dart(comment: &str) -> bool {
 /// What a class's member is called and what it is: `None` for its fields,
 /// which are the class's.
 fn member(node: Node, source: &str) -> Option<(String, &'static str)> {
-    let inner = children(node).into_iter().last()?;
-    let signature = match inner.kind() {
-        "method_declaration" => {
-            let signature = inner.child_by_field_name("signature")?;
-            children(signature).into_iter().last()?
-        }
-        "declaration" => children(inner)
+    let signature = match child(node, "declaration") {
+        Some(declaration) => children(declaration)
             .into_iter()
             .find(|part| part.kind().ends_with("_signature"))?,
-        _ => return None,
+        None => {
+            let method = child(node, "method_declaration").expect("a member is one of two");
+            // What a constructor starts its fields with comes after it.
+            children(part_of(method, "signature"))[0]
+        }
     };
-    let class = node.parent()?.parent()?;
+    let class = node.parent().and_then(|body| body.parent());
+    let class = class.expect("a member is in a class's body");
     let kind = match signature.kind() {
         "getter_signature" => "get",
         "setter_signature" => "set",
@@ -48,13 +48,13 @@ fn member(node: Node, source: &str) -> Option<(String, &'static str)> {
         };
         return Some((name, kind));
     }
-    Some((named(signature, source)?, kind))
+    named(signature, source).map(|name| (name, kind))
 }
 
 /// The name a node declares.
 fn named(node: Node, source: &str) -> Option<String> {
     if let Some(operator) = child(node, "operator") {
-        let parameters = child(node, "formal_parameter_list")?;
+        let parameters = part_of(node, "parameters");
         let written = &source[operator.end_byte()..parameters.start_byte()];
         return Some(format!("operator {}", written.trim()));
     }
@@ -76,7 +76,10 @@ pub(crate) fn outline(source: &str) -> Option<Outline> {
         separator: ".",
     };
     let mut nodes = vec![tree.root_node()];
-    while let Some(node) = nodes.pop() {
+    loop {
+        let Some(node) = nodes.pop() else {
+            return Some(outline);
+        };
         let declared = match node.kind() {
             "comment"
             | "block_comment"
@@ -140,7 +143,6 @@ pub(crate) fn outline(source: &str) -> Option<Outline> {
         let mut cursor = node.walk();
         nodes.extend(node.named_children(&mut cursor));
     }
-    Some(outline)
 }
 
 /// What an extension without a name is of, `on int`, and what an extension
@@ -152,10 +154,11 @@ fn extended(node: Node, source: &str) -> Option<String> {
             .find(|character: char| !character.is_alphanumeric() && !"_$.".contains(character));
         return Some(written[..end.unwrap_or(written.len())].to_owned());
     }
-    let on = child(node, "on")?;
-    let body = child(node, "extension_body")?;
-    let written = source[on.start_byte()..body.start_byte()].split_whitespace();
-    Some(written.collect::<Vec<_>>().join(" "))
+    let class = field(node, "class").map(|class| {
+        let written = source[class.byte_range()].split_whitespace();
+        format!("on {}", written.collect::<Vec<_>>().join(" "))
+    });
+    class.or_else(|| named(node, source))
 }
 
 /// What a file's program is made of beside it, as it is written there.
@@ -175,7 +178,11 @@ pub(crate) fn loads(source: &str) -> Option<DartLoads> {
     let mut loads = DartLoads::default();
     let mut programs = false;
     let mut nodes = vec![(tree.root_node(), false)];
-    while let Some((node, directive)) = nodes.pop() {
+    loop {
+        let Some((node, directive)) = nodes.pop() else {
+            loads.starts |= programs && loads.named.is_empty();
+            return Some(loads);
+        };
         let text = &source[node.byte_range()];
         match node.kind() {
             "string_literal" => {
@@ -203,8 +210,6 @@ pub(crate) fn loads(source: &str) -> Option<DartLoads> {
                 .map(|part| (part, directive)),
         );
     }
-    loads.starts |= programs && loads.named.is_empty();
-    Some(loads)
 }
 
 #[cfg(test)]
@@ -241,6 +246,7 @@ class A<T> extends B with C {
   final int y;
   const A(this.y);
   A.named(this.y) : super();
+  A.made() : y = 1 { s(); }
   factory A.of() => A(1);
   factory A.other() = D;
   static void s() {}
@@ -259,7 +265,8 @@ mixin N on A { void m() {} }
 enum E { one, two; void e() {} }
 extension Twice on int { int twice() => this * 2; }
 extension on List<int> { int sum() => 0; }
-extension type Id<T>.of(int v) { Id.zero() : v = 0; Id() : v = 1; int get w => v; }
+extension on num;
+extension type _Id$2<T>.of(int v) { _Id$2.zero() : v = 0; _Id$2() : v = 1; int get w => v; }
 typedef F = void Function();
 "#,
         );
@@ -278,6 +285,7 @@ typedef F = void Function();
                 ("class", "A"),
                 ("constructor", "A.new"),
                 ("constructor", "A.named"),
+                ("constructor", "A.made"),
                 ("constructor", "A.of"),
                 ("constructor", "A.other"),
                 ("method", "A.s"),
@@ -302,12 +310,27 @@ typedef F = void Function();
                 ("method", "Twice.twice"),
                 ("extension", "on List<int>"),
                 ("method", "on List<int>.sum"),
-                ("class", "Id"),
-                ("constructor", "Id.zero"),
-                ("constructor", "Id.new"),
-                ("get", "Id.w"),
+                ("extension", "on num"),
+                ("class", "_Id$2"),
+                ("constructor", "_Id$2.zero"),
+                ("constructor", "_Id$2.new"),
+                ("get", "_Id$2.w"),
             ]
         );
+    }
+
+    /// What a file adds to an extension or a type of another.
+    #[test]
+    fn an_augmented_extension_has_the_name_of_what_it_adds_to() {
+        for (source, path) in [
+            ("augment extension type Late { int get x => 1; }\n", "Late"),
+            ("augment extension More { int get x => 1; }\n", "More"),
+            ("extension type _Id$2<T>.of(int v);\n", "_Id$2"),
+            ("extension on num;\n", "on num"),
+        ] {
+            let code = read(source);
+            assert_eq!(code.units[1].path, path, "{source}");
+        }
     }
 
     #[test]
