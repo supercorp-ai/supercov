@@ -293,10 +293,7 @@ impl Tally {
             tally.strong.add(outcome(entry));
             tally.survivors += usize::from(alive(entry));
         }
-        let weak = &tally.weak;
-        let denominator = weak.infected + weak.not_infected + weak.not_reached;
-        tally.weak_score = (denominator > 0)
-            .then(|| (weak.infected as f64 / denominator as f64 * 10_000.0).round() / 10_000.0);
+        tally.weak_score = tally.weak.scores().0;
         tally.mutation_score = tally.strong.score();
         tally
     }

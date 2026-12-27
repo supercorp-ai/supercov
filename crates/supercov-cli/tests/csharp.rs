@@ -74,7 +74,7 @@ fn a_program_s_run_counts_as_a_whole() {
         &framework,
         &[(
             "tests/Checks/Program.cs",
-            "System.IO.File.WriteAllText(\"report.txt\", $\"{Shop.Price.Double(4)}\");\n",
+            "var kept = System.Environment.GetEnvironmentVariable(\"MSBUILDDISABLENODEREUSE\");\nSystem.IO.File.WriteAllText(\"report.txt\", $\"{Shop.Price.Double(4)} {kept}\");\n",
         )],
     );
     let tests = "<IsTestProject>true</IsTestProject></PropertyGroup>";
@@ -91,7 +91,8 @@ fn a_program_s_run_counts_as_a_whole() {
         ],
     );
     ran.succeeds();
-    assert_eq!(project.read("report.txt"), "8");
+    // The build's processes are this run's own: they end with it.
+    assert_eq!(project.read("report.txt"), "8 1");
     let summary = project.supercov(&["runs", "latest"]).succeeds();
     contains_all(
         &summary,

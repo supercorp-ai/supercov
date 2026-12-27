@@ -32,7 +32,7 @@ npx supercov -- swift test
 | Kotlin | Available | `npx supercov -- ./gradlew test` | PIT 1.17.1's mutants |
 | PHP | Available | `npx supercov -- vendor/bin/phpunit` | Not yet |
 | C# | Available | `npx supercov -- dotnet test` | Not yet |
-| Dart and Flutter | Available | `npx supercov -- flutter test` | Not yet |
+| Dart and Flutter | Available | `npx supercov -- flutter test` | The mutants of `package:mutant` 0.1.0's rules |
 | Swift | Available | `npx supercov -- swift test` | Muter 17's mutants |
 | Zig | Coming soon | — | — |
 | C | Coming soon | — | — |
@@ -44,8 +44,8 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 `npx supercov mutants -- <test command>` lists the mutants the language's
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
-that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go, Ruby
-and Swift are fully supported (Python's and Ruby's strong pass on Linux and
+that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go, Ruby,
+Dart and Swift are fully supported (Python's and Ruby's strong pass on Linux and
 macOS), each validated against its tool on public projects. The
 Mutation testing column of
 each runner table below says whether that runner's tests run against mutants.
@@ -1158,10 +1158,10 @@ npx supercov -- dotnet vstest tests/Shop.Tests/bin/Release/net8.0/Shop.Tests.dll
 
 | Runner | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| `dart test` | Exact per test | Dart 3.0 or newer | Not yet |
-| `flutter test`, widget tests included | Exact per test | Flutter 3.10 or newer | Not yet |
-| `melos run test`, `very_good test`, `build_runner test` | Exact per test, in the tests they start | — | Not yet |
-| A Dart program of your own | Aggregate: its coverage counts run-wide | — | Not yet |
+| `dart test` | Exact per test | Dart 3.0 or newer | Yes |
+| `flutter test`, widget tests included | Exact per test | Flutter 3.10 or newer | Yes |
+| `melos run test`, `very_good test`, `build_runner test` | Exact per test, in the tests they start | — | Yes |
+| A Dart program of your own | Aggregate: its coverage counts run-wide | — | No: it has no tests to run |
 | Tests in a browser or on a device | Not measured yet | — | Not yet |
 
 Supercov writes its probes into an isolated copy of the project and runs your
