@@ -13,6 +13,7 @@ use crate::hits::Hits;
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -461,13 +462,13 @@ struct Evidence {
     phase_starts: Vec<crate::served_tests::PhaseStart>,
 }
 
+/// A run's evidence, read on from what was `followed` while its suite ran.
 fn read_evidence_directory(
     directory: &Path,
     run_id: &str,
     plan: &RubyProbePlan,
+    followed: Option<Followed<'_>>,
 ) -> Result<Evidence, RubyEvidenceError> {
-    let mut evidence = Evidence::default();
-    let mut reading = Reading::new(plan);
     // fault-site: ruby-evidence.read-evidence-directory
     let mut files = match fs::read_dir(directory) {
         Ok(entries) => entries
@@ -477,6 +478,11 @@ fn read_evidence_directory(
         Err(error) => return Err(RubyEvidenceError::Io(error.to_string())),
     };
     files.sort_by_key(|entry| entry.file_name());
+    // What was followed is the first process's, whose records come first only
+    // where there is no other.
+    let mut followed = followed
+        .filter(|followed| files.len() == 1 && files[0].file_name() == *followed.file.name)
+        .unwrap_or_else(|| Followed::new(plan, String::new()));
     for entry in files {
         // A listed name is one component, never `.` or `..`: it cannot
         // reach outside the directory.
@@ -504,9 +510,118 @@ fn read_evidence_directory(
                 MmapOptions::new().map(&file)
             })
             .map_err(|error| RubyEvidenceError::Io(error.to_string()))?;
-        read_evidence_file(&name, &contents, run_id, &mut reading, &mut evidence)?;
+        if followed.file.name != name {
+            followed.file = ProcessFile::new(name);
+        }
+        let Followed {
+            reading,
+            evidence,
+            file,
+        } = &mut followed;
+        file.read_to_end(&contents, run_id, reading, evidence)?;
     }
-    Ok(evidence)
+    Ok(followed.evidence)
+}
+
+/// What a suite's one process had recorded when it was last looked at.
+pub struct Followed<'a> {
+    reading: Reading<'a>,
+    evidence: Evidence,
+    file: ProcessFile,
+}
+
+/// How often a running suite's evidence is looked at.
+const FOLLOWING: std::time::Duration = std::time::Duration::from_millis(20);
+/// How much of it is taken at once.
+const FOLLOWED_AT_ONCE: u64 = 256 * 1024;
+
+impl<'a> Followed<'a> {
+    fn new(plan: &'a RubyProbePlan, name: String) -> Self {
+        Self {
+            reading: Reading::new(plan),
+            evidence: Evidence::default(),
+            file: ProcessFile::new(name),
+        }
+    }
+
+    /// Reads the records of a suite in `directory` as they come, until
+    /// `ended` hangs up, so that little is left to read once it has. Only
+    /// those of a suite of one process, and none where anything is not as
+    /// expected: what this does not return is read after the suite, which
+    /// then says what is wrong with it.
+    pub fn follow(
+        directory: &Path,
+        run_id: &str,
+        plan: &'a RubyProbePlan,
+        ended: std::sync::mpsc::Receiver<std::convert::Infallible>,
+    ) -> Option<Self> {
+        let mut following = None::<(Self, std::fs::File)>;
+        while ended.recv_timeout(FOLLOWING) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            let mut names = std::fs::read_dir(directory).ok()?;
+            let Some(first) = names.next() else { continue };
+            if names.next().is_some() {
+                return None;
+            }
+            let first = first.ok()?;
+            let (followed, file) = match &mut following {
+                Some(following) => following,
+                None => {
+                    let name = first.file_name().into_string().ok()?;
+                    let file = std::fs::File::open(first.path()).ok()?;
+                    following.insert((Self::new(plan, name), file))
+                }
+            };
+            followed.take(file, run_id)?;
+        }
+        following.map(|(followed, _)| followed)
+    }
+
+    /// Reads the records that are whole.
+    fn take(&mut self, file: &mut std::fs::File, run_id: &str) -> Option<()> {
+        let mut header = [0; TRANSPORT_HEADER_SIZE];
+        file.seek(SeekFrom::Start(0)).ok()?;
+        // A process that has not written its header has no records yet.
+        if file.read_exact(&mut header).is_err() || checked_u64(&header, 32) == 0 {
+            return Some(());
+        }
+        self.file.crc32 = checked_u32(&header, 8) == TRANSPORT_VERSION;
+        self.file.pid = checked_u64(&header, 32);
+        self.file.cursor = self.file.cursor.max(TRANSPORT_HEADER_SIZE);
+        loop {
+            let mut contents = Vec::new();
+            file.seek(SeekFrom::Start(self.file.cursor as u64)).ok()?;
+            file.take(FOLLOWED_AT_ONCE)
+                .read_to_end(&mut contents)
+                .ok()?;
+            contents.truncate(whole_records(&contents, self.file.crc32));
+            if contents.is_empty() {
+                return Some(());
+            }
+            self.file
+                .read(&contents, run_id, &mut self.reading, &mut self.evidence)
+                .ok()?;
+        }
+    }
+}
+
+/// How much of `contents` is records written to their end. A record's commit
+/// byte is written last, but another process may see it before the rest: one
+/// whose bytes are not all as they should be is still to come.
+fn whole_records(contents: &[u8], crc32: bool) -> usize {
+    let mut whole = 0;
+    while contents.get(whole) == Some(&1)
+        && let Some(length) = transport_u32(contents, whole + 4)
+        && let Some(expected) = transport_u32(contents, whole + 8)
+        && let start = whole + TRANSPORT_RECORD_HEADER_SIZE
+        && let Some(end) = align_transport(start + length as usize)
+        && let Some(record) = contents.get(start..end)
+        && let (payload, padding) = record.split_at(length as usize)
+        && transport_checksum(crc32, payload) == expected
+        && padding.iter().all(|byte| *byte == 0)
+    {
+        whole = end;
+    }
+    whole
 }
 
 fn transport_u32(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -610,434 +725,493 @@ fn next_number(bytes: &mut &[u8]) -> Option<u32> {
     Some(number)
 }
 
-fn read_evidence_file(
-    name: &str,
-    contents: &[u8],
-    run_id: &str,
-    reading: &mut Reading<'_>,
-    evidence: &mut Evidence,
-) -> Result<(), RubyEvidenceError> {
-    let invalid_transport = |reason: &str| RubyEvidenceError::InvalidTransport {
-        file: name.into(),
-        reason: reason.into(),
-    };
-    if contents.len() < TRANSPORT_HEADER_SIZE
-        || contents.get(..8) != Some(TRANSPORT_MAGIC.as_slice())
-        || !matches!(
-            transport_u32(contents, 8),
-            Some(TRANSPORT_VERSION | TRANSPORT_VERSION_FNV)
-        )
-        || transport_u32(contents, 12) != Some(TRANSPORT_HEADER_SIZE as u32)
-    {
-        return Err(invalid_transport("header or version does not match"));
-    }
-    let declared_capacity = checked_u64(contents, 16);
-    if declared_capacity < TRANSPORT_HEADER_SIZE as u64 || declared_capacity > contents.len() as u64
-    {
-        return Err(invalid_transport(
-            "declared capacity is outside the mapped file",
-        ));
-    }
-    let dropped = checked_u64(contents, 24);
-    if dropped != 0 {
-        return Err(RubyEvidenceError::DroppedRecords {
-            file: name.into(),
-            count: dropped,
-        });
-    }
-    let transport_pid = checked_u64(contents, 32);
-    if transport_pid == 0 {
-        return Err(invalid_transport("process id is missing"));
-    }
-    let mut contexts = BTreeMap::<u64, Identity>::new();
-    // What each call phase recorded so far, kept until its first assertion
-    // marker moves it to the phase's assertion identity.
-    let mut before_assertion = BTreeMap::<u64, Observations>::new();
-    let mut process_worker: Option<String> = None;
-    // The attempts the file named, by number.
-    let mut attempts = Vec::<(String, String, usize)>::new();
-    // The process's id names, by the number its `hits` records use.
-    let mut interned = Vec::<String>::new();
-    let mut process_started = false;
-    let mut process_reported = false;
-    let crc32 = transport_u32(contents, 8) == Some(TRANSPORT_VERSION);
-    let mut cursor = TRANSPORT_HEADER_SIZE;
-    let mut record_index = 0;
-    while cursor + TRANSPORT_RECORD_HEADER_SIZE <= contents.len() {
-        let commit = contents[cursor];
-        if commit == 0 {
-            // Payload bytes can exist after a killed writer, but an absent
-            // commit byte makes that frame and every later zeroed frame inert.
-            break;
+/// One process's records, and what the ones read so far say of the next.
+#[derive(Default)]
+struct ProcessFile {
+    name: String,
+    crc32: bool,
+    /// Where the next record is, and how many came before it.
+    cursor: usize,
+    record_index: usize,
+    contexts: BTreeMap<u64, Identity>,
+    /// What each call phase recorded so far, kept until its first assertion
+    /// marker moves it to the phase's assertion identity.
+    before_assertion: BTreeMap<u64, Observations>,
+    process_worker: Option<String>,
+    /// The attempts the file named, by number.
+    attempts: Vec<(String, String, usize)>,
+    /// The process's id names, by the number its `hits` records use.
+    interned: Vec<String>,
+    /// The process its header names, whether it said it started, and whether
+    /// that it ended.
+    pid: u64,
+    started: bool,
+    reported: bool,
+}
+
+impl ProcessFile {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            ..Self::default()
         }
-        record_index += 1;
-        let line_number = record_index;
-        let invalid = |reason: &str| RubyEvidenceError::InvalidRecord {
+    }
+
+    /// Reads the rest of the file's `contents`, all of them.
+    fn read_to_end(
+        &mut self,
+        contents: &[u8],
+        run_id: &str,
+        reading: &mut Reading<'_>,
+        evidence: &mut Evidence,
+    ) -> Result<(), RubyEvidenceError> {
+        let name = self.name.as_str();
+        let invalid_transport = |reason: &str| RubyEvidenceError::InvalidTransport {
             file: name.into(),
-            line: line_number,
             reason: reason.into(),
         };
-        let kind = contents[cursor + 1];
-        if commit != 1
-            || kind > BOUNDARY
-            || contents[cursor + 2..cursor + 4] != [0, 0]
-            || contents[cursor + 12..cursor + 16] != [0, 0, 0, 0]
+        if contents.len() < TRANSPORT_HEADER_SIZE
+            || contents.get(..8) != Some(TRANSPORT_MAGIC.as_slice())
+            || !matches!(
+                transport_u32(contents, 8),
+                Some(TRANSPORT_VERSION | TRANSPORT_VERSION_FNV)
+            )
+            || transport_u32(contents, 12) != Some(TRANSPORT_HEADER_SIZE as u32)
         {
-            return Err(invalid("commit marker or reserved bytes are invalid"));
+            return Err(invalid_transport("header or version does not match"));
         }
-        let length = checked_u32(contents, cursor + 4) as usize;
-        if length == 0 || length > TRANSPORT_MAX_RECORD_SIZE {
-            return Err(invalid("payload length is outside the transport bound"));
-        }
-        let payload_start = cursor + TRANSPORT_RECORD_HEADER_SIZE;
-        let payload_end = payload_start
-            .checked_add(length)
-            .filter(|end| *end <= contents.len())
-            .ok_or_else(|| invalid("payload extends past the mapped file"))?;
-        let next_cursor = align_transport(payload_end)
-            .filter(|end| *end <= contents.len())
-            .ok_or_else(|| invalid("aligned frame extends past the mapped file"))?;
-        if contents[payload_end..next_cursor]
-            .iter()
-            .any(|byte| *byte != 0)
+        let declared_capacity = checked_u64(contents, 16);
+        if declared_capacity < TRANSPORT_HEADER_SIZE as u64
+            || declared_capacity > contents.len() as u64
         {
-            return Err(invalid("frame padding is not zero"));
+            return Err(invalid_transport(
+                "declared capacity is outside the mapped file",
+            ));
         }
-        let payload = &contents[payload_start..payload_end];
-        let expected_checksum = checked_u32(contents, cursor + 8);
-        if transport_checksum(crc32, payload) != expected_checksum {
-            return Err(invalid("payload checksum does not match"));
-        }
-        // Add what one context saw to what it, and its assertion if it has
-        // made none yet, observed.
-        let note = |ctx: u64,
-                    seen: Observations,
-                    evidence: &mut Evidence,
-                    before_assertion: &mut BTreeMap<u64, Observations>| {
-            if let Some(before) = before_assertion.get_mut(&ctx) {
-                before.hits.extend_from_slice(&seen.hits);
-                before.vectors.extend_from_slice(&seen.vectors);
-            }
-            seen.move_to(observations(
-                evidence,
-                &contexts,
-                process_worker.as_deref(),
-                ctx,
-                name,
-                line_number,
-            )?);
-            Ok::<_, RubyEvidenceError>(())
-        };
-        if kind == BOUNDARY {
-            let boundary =
-                Boundary::read(payload).ok_or_else(|| invalid("a boundary is cut short"))?;
-            let ctx = boundary.context;
-            let mut seen = Observations::default();
-            for evaluation in boundary.evaluations.chunks_exact(8) {
-                reading
-                    .evaluation(checked_u64(evaluation, 0), evidence)
-                    .ok_or_else(|| invalid("an evaluation cannot be read"))?
-                    .add_to(&mut seen);
-            }
-            let mut numbers = boundary.numbers;
-            while !numbers.is_empty() {
-                next_number(&mut numbers)
-                    .and_then(|number| reading.number(number, evidence))
-                    .ok_or_else(|| invalid("a number names no probe of the plan"))?
-                    .add_to(&mut seen);
-            }
-            // A context that stored nothing is no phase of the evidence.
-            let nothing = boundary.evaluations.is_empty() && boundary.numbers.is_empty();
-            if !nothing || ctx != 0 && !contexts.contains_key(&ctx) {
-                note(ctx, seen, evidence, &mut before_assertion)?;
-            }
-            // Only a call phase's first assertion moves anything; a later
-            // one, or one outside a call phase, is inert.
-            if boundary.asserted
-                && let Some(before) = before_assertion.remove(&ctx)
-            {
-                // A call phase's context is known from where it started.
-                let identity = &contexts[&ctx];
-                let asserted = evidence
-                    .per_identity
-                    .entry(Identity {
-                        phase: "assertion".into(),
-                        ..identity.clone()
-                    })
-                    .or_default();
-                before.move_to(asserted);
-            }
-            if boundary.starting != 0 {
-                let phase = match boundary.phase {
-                    1 => "setup",
-                    2 => "call",
-                    3 => "teardown",
-                    _ => return Err(invalid("unknown test phase")),
-                };
-                let (worker, test, retry) = attempts
-                    .get(boundary.attempt)
-                    .cloned()
-                    .ok_or_else(|| invalid("a phase belongs to no test named before it"))?;
-                // A request is numbered within its process, which its
-                // transport names.
-                let worker = if worker == REQUEST_WORKER {
-                    format!("{REQUEST_WORKER}:{name}")
-                } else {
-                    worker
-                };
-                let identity = Identity {
-                    worker,
-                    test,
-                    retry,
-                    phase: phase.into(),
-                };
-                if identity.worker.starts_with(REQUEST_WORKER) {
-                    evidence.requests.push((
-                        identity.clone(),
-                        boundary.at,
-                        line_number,
-                        name.to_owned(),
-                        process_worker.as_deref().unwrap_or("main").to_owned(),
-                    ));
-                } else {
-                    if identity.phase == "call" {
-                        before_assertion.insert(boundary.starting, Observations::default());
-                    }
-                    let attempt = (
-                        identity.worker.clone(),
-                        identity.test.clone(),
-                        identity.retry,
-                    );
-                    evidence
-                        .phase_starts
-                        .push((name.to_owned(), line_number, attempt.clone()));
-                    evidence
-                        .served_by
-                        .entry(name.to_owned())
-                        .or_default()
-                        .insert(attempt);
-                }
-                contexts.insert(boundary.starting, identity);
-            }
-            cursor = next_cursor;
-            continue;
-        }
-        let record: Record =
-            serde_json::from_slice(payload).map_err(|error| RubyEvidenceError::InvalidRecord {
+        let dropped = checked_u64(contents, 24);
+        if dropped != 0 {
+            return Err(RubyEvidenceError::DroppedRecords {
                 file: name.into(),
-                line: line_number,
-                reason: error.to_string(),
-            })?;
-        match record {
-            Record::Process {
-                v,
-                run,
-                pid,
-                worker,
-                ruby,
-                lines,
-                ..
-            } => {
-                if lines.as_deref() != Some("exact") {
-                    evidence.first_sighting = true;
-                }
-                if v != RUBY_EVIDENCE_VERSION {
-                    return Err(RubyEvidenceError::UnsupportedVersion(v));
-                }
-                if run != run_id {
-                    return Err(RubyEvidenceError::RunMismatch {
-                        expected: run_id.into(),
-                        actual: run,
-                    });
-                }
-                if pid != transport_pid {
-                    return Err(invalid("process record does not match the transport owner"));
-                }
-                let supported = ruby
-                    .split('.')
-                    .take(2)
-                    .map(|part| part.parse::<u32>().ok())
-                    .collect::<Option<Vec<_>>>()
-                    .is_some_and(|parts| parts.len() == 2 && (parts[0], parts[1]) >= (3, 3));
-                if !supported {
-                    return Err(RubyEvidenceError::UnsupportedRuby(ruby));
-                }
-                evidence.interpreters += 1;
-                evidence.ruby_versions.insert(ruby);
-                process_started = true;
-                process_worker = Some(worker);
-            }
-            Record::Worker { worker } => process_worker = Some(worker),
-            Record::Lines { mode } => {
-                if mode != "exact" {
-                    evidence.first_sighting = true;
-                }
-            }
-            Record::Test {
-                n,
-                worker,
-                test,
-                retry,
-            } => {
-                if n != attempts.len() {
-                    return Err(invalid(
-                        "tests must be numbered in the order they are named",
-                    ));
-                }
-                if test.trim().is_empty() || worker.trim().is_empty() {
-                    return Err(invalid("phase identity must name a worker and test"));
-                }
-                attempts.push((worker, test, retry));
-            }
-            Record::Outcome {
-                n,
-                phases,
-                runner,
-                file,
-                tags,
-                title,
-            } => {
-                for (phase, outcome, _) in &phases {
-                    if !matches!(phase.as_str(), "setup" | "call" | "teardown") {
-                        return Err(invalid("unknown test outcome phase"));
-                    }
-                    if !matches!(
-                        outcome.as_str(),
-                        "passed" | "failed" | "skipped" | "rerun" | "error"
-                    ) {
-                        return Err(invalid("unknown test outcome"));
-                    }
-                }
-                if !matches!(
-                    runner.as_str(),
-                    RSPEC_RUNNER | MINITEST_RUNNER | TEST_UNIT_RUNNER | CUCUMBER_RUNNER
-                ) {
-                    return Err(invalid("unknown Ruby test runner"));
-                }
-                let key = attempts
-                    .get(n)
-                    .cloned()
-                    .ok_or_else(|| invalid("an outcome belongs to no test named before it"))?;
-                if let Some(previous) = evidence.runners.get(&key)
-                    && previous != &runner
-                {
-                    return Err(invalid("one attempt was reported by two runners"));
-                }
-                evidence.runners.insert(key.clone(), runner);
-                if let Some(file) = file.filter(|path| !path.is_empty()) {
-                    evidence.test_files.entry(key.clone()).or_insert(file);
-                }
-                if let Some(title) = title.filter(|title| !title.is_empty()) {
-                    evidence.test_titles.entry(key.clone()).or_insert(title);
-                }
-                tags.into_iter().for_each(|tag| {
-                    let known = evidence.test_tags.entry(key.clone()).or_default();
-                    if !known.contains(&tag) {
-                        known.push(tag);
-                    }
-                });
-                let outcomes = evidence.outcomes.entry(key).or_default();
-                for (phase, outcome, xfail) in phases {
-                    fold_outcome(outcomes, phase, outcome, xfail);
-                }
-            }
-            Record::Evaluations { ctx, k } => {
-                let mut seen = Observations::default();
-                k.iter().try_for_each(|text| {
-                    Stored::read_evaluation(text)
-                        .and_then(|evaluation| reading.proven(&evaluation, evidence))
-                        .map(|noted| noted.add_to(&mut seen))
-                        .ok_or_else(|| invalid("an evaluation cannot be read"))
-                })?;
-                note(ctx, seen, evidence, &mut before_assertion)?;
-            }
-            Record::Ids { first, names } => {
-                if first != interned.len() {
-                    return Err(invalid("id names must continue where the last ones ended"));
-                }
-                interned.extend(names);
-            }
-            Record::Hits { ctx, n } => {
-                let mut seen = Observations::default();
-                for number in n {
-                    let id = interned
-                        .get(number)
-                        .ok_or_else(|| invalid("hit number has no name"))?;
-                    reading.id(id, evidence).add_to(&mut seen);
-                }
-                note(ctx, seen, evidence, &mut before_assertion)?;
-            }
-            Record::Cmps { ctx, n, o } => {
-                if n.len() != o.len() {
-                    return Err(invalid("value numbers and outcomes differ in length"));
-                }
-                let mut outcomes = Vec::new();
-                for (&number, &bits) in n.iter().zip(&o) {
-                    let id = interned
-                        .get(number)
-                        .ok_or_else(|| invalid("value number has no name"))?;
-                    for (bit, outcome) in [(1, "same"), (2, "differs"), (4, "unknown")] {
-                        if bits & bit != 0 {
-                            outcomes.push((id.clone(), outcome.to_owned()));
-                        }
-                    }
-                }
-                if let Some(before) = before_assertion.get_mut(&ctx) {
-                    for (id, outcome) in &outcomes {
-                        before
-                            .values
-                            .entry(id.clone())
-                            .or_default()
-                            .insert(outcome.clone());
-                    }
-                }
-                let values = &mut observations(
-                    evidence,
-                    &contexts,
-                    process_worker.as_deref(),
-                    ctx,
-                    name,
-                    line_number,
-                )?
-                .values;
-                for (id, outcome) in outcomes {
-                    values.entry(id).or_default().insert(outcome);
-                }
-            }
-            Record::Limitation {
-                id,
-                reason,
-                file,
-                obligation,
-            } => evidence.limitations.push(RuntimeLimitation {
-                id,
-                reason,
-                file,
-                obligation,
-            }),
-            Record::Exit { .. } => process_reported = true,
+                count: dropped,
+            });
         }
-        cursor = next_cursor;
-    }
-    // Ruby reads Coverage's own result in the `at_exit` that writes this
-    // record, so a process that never wrote one -- killed with a signal it
-    // could not catch, or left through `exit!` -- took everything it had
-    // observed since its last test boundary with it. Nothing outside that
-    // process can recover the counters or say which lines they were, so the
-    // run declares the gap instead of reporting those lines as merely
-    // uncovered. A declared limitation blocks completeness, which is the
-    // honest answer: coverage measured here is a floor, not a total.
-    if process_started && !process_reported {
-        evidence.limitations.push(RuntimeLimitation {
+        let transport_pid = checked_u64(contents, 32);
+        if transport_pid == 0 {
+            return Err(invalid_transport("process id is missing"));
+        }
+        self.crc32 = transport_u32(contents, 8) == Some(TRANSPORT_VERSION);
+        self.pid = transport_pid;
+        self.cursor = self.cursor.max(TRANSPORT_HEADER_SIZE);
+        self.read(&contents[self.cursor..], run_id, reading, evidence)?;
+        // Ruby reads Coverage's own result in the `at_exit` that writes this
+        // record, so a process that never wrote one -- killed with a signal it
+        // could not catch, or left through `exit!` -- took everything it had
+        // observed since its last test boundary with it. Nothing outside that
+        // process can recover the counters or say which lines they were, so the
+        // run declares the gap instead of reporting those lines as merely
+        // uncovered. A declared limitation blocks completeness, which is the
+        // honest answer: coverage measured here is a floor, not a total.
+        if self.started && !self.reported {
+            let pid = self.pid;
+            evidence.limitations.push(RuntimeLimitation {
             id: "ruby-process-did-not-report".into(),
             reason: format!(
-                "an interpreter process (pid {transport_pid}) ended without reporting, so line, branch and method observations it made after its last test boundary are missing; a process killed with SIGKILL, or one that left through exit!, cannot flush them"
+                "an interpreter process (pid {pid}) ended without reporting, so line, branch and method observations it made after its last test boundary are missing; a process killed with SIGKILL, or one that left through exit!, cannot flush them"
             ),
             file: None,
             obligation: None,
         });
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// Reads the records `contents`, the file's from the cursor on, begins
+    /// with.
+    fn read(
+        &mut self,
+        contents: &[u8],
+        run_id: &str,
+        reading: &mut Reading<'_>,
+        evidence: &mut Evidence,
+    ) -> Result<(), RubyEvidenceError> {
+        let Self {
+            name,
+            crc32,
+            cursor: file_cursor,
+            record_index,
+            contexts,
+            before_assertion,
+            process_worker,
+            attempts,
+            interned,
+            pid: transport_pid,
+            started,
+            reported,
+        } = self;
+        let name = name.as_str();
+        let start = *file_cursor;
+        let mut cursor = 0;
+        while cursor + TRANSPORT_RECORD_HEADER_SIZE <= contents.len() {
+            let commit = contents[cursor];
+            if commit == 0 {
+                // Payload bytes can exist after a killed writer, but an absent
+                // commit byte makes that frame and every later zeroed frame inert.
+                break;
+            }
+            *record_index += 1;
+            let line_number = *record_index;
+            let invalid = |reason: &str| RubyEvidenceError::InvalidRecord {
+                file: name.into(),
+                line: line_number,
+                reason: reason.into(),
+            };
+            let kind = contents[cursor + 1];
+            if commit != 1
+                || kind > BOUNDARY
+                || contents[cursor + 2..cursor + 4] != [0, 0]
+                || contents[cursor + 12..cursor + 16] != [0, 0, 0, 0]
+            {
+                return Err(invalid("commit marker or reserved bytes are invalid"));
+            }
+            let length = checked_u32(contents, cursor + 4) as usize;
+            if length == 0 || length > TRANSPORT_MAX_RECORD_SIZE {
+                return Err(invalid("payload length is outside the transport bound"));
+            }
+            let payload_start = cursor + TRANSPORT_RECORD_HEADER_SIZE;
+            let payload_end = payload_start
+                .checked_add(length)
+                .filter(|end| *end <= contents.len())
+                .ok_or_else(|| invalid("payload extends past the mapped file"))?;
+            let next_cursor = align_transport(payload_end)
+                .filter(|end| *end <= contents.len())
+                .ok_or_else(|| invalid("aligned frame extends past the mapped file"))?;
+            if contents[payload_end..next_cursor]
+                .iter()
+                .any(|byte| *byte != 0)
+            {
+                return Err(invalid("frame padding is not zero"));
+            }
+            let payload = &contents[payload_start..payload_end];
+            let expected_checksum = checked_u32(contents, cursor + 8);
+            if transport_checksum(*crc32, payload) != expected_checksum {
+                return Err(invalid("payload checksum does not match"));
+            }
+            // Add what one context saw to what it, and its assertion if it has
+            // made none yet, observed.
+            let note = |ctx: u64,
+                        seen: Observations,
+                        evidence: &mut Evidence,
+                        before_assertion: &mut BTreeMap<u64, Observations>| {
+                if let Some(before) = before_assertion.get_mut(&ctx) {
+                    before.hits.extend_from_slice(&seen.hits);
+                    before.vectors.extend_from_slice(&seen.vectors);
+                }
+                seen.move_to(observations(
+                    evidence,
+                    contexts,
+                    process_worker.as_deref(),
+                    ctx,
+                    name,
+                    line_number,
+                )?);
+                Ok::<_, RubyEvidenceError>(())
+            };
+            if kind == BOUNDARY {
+                let boundary =
+                    Boundary::read(payload).ok_or_else(|| invalid("a boundary is cut short"))?;
+                let ctx = boundary.context;
+                let mut seen = Observations::default();
+                for evaluation in boundary.evaluations.chunks_exact(8) {
+                    reading
+                        .evaluation(checked_u64(evaluation, 0), evidence)
+                        .ok_or_else(|| invalid("an evaluation cannot be read"))?
+                        .add_to(&mut seen);
+                }
+                let mut numbers = boundary.numbers;
+                while !numbers.is_empty() {
+                    next_number(&mut numbers)
+                        .and_then(|number| reading.number(number, evidence))
+                        .ok_or_else(|| invalid("a number names no probe of the plan"))?
+                        .add_to(&mut seen);
+                }
+                // A context that stored nothing is no phase of the evidence.
+                let nothing = boundary.evaluations.is_empty() && boundary.numbers.is_empty();
+                if !nothing || ctx != 0 && !contexts.contains_key(&ctx) {
+                    note(ctx, seen, evidence, before_assertion)?;
+                }
+                // Only a call phase's first assertion moves anything; a later
+                // one, or one outside a call phase, is inert.
+                if boundary.asserted
+                    && let Some(before) = before_assertion.remove(&ctx)
+                {
+                    // A call phase's context is known from where it started.
+                    let identity = &contexts[&ctx];
+                    let asserted = evidence
+                        .per_identity
+                        .entry(Identity {
+                            phase: "assertion".into(),
+                            ..identity.clone()
+                        })
+                        .or_default();
+                    before.move_to(asserted);
+                }
+                if boundary.starting != 0 {
+                    let phase = match boundary.phase {
+                        1 => "setup",
+                        2 => "call",
+                        3 => "teardown",
+                        _ => return Err(invalid("unknown test phase")),
+                    };
+                    let (worker, test, retry) = attempts
+                        .get(boundary.attempt)
+                        .cloned()
+                        .ok_or_else(|| invalid("a phase belongs to no test named before it"))?;
+                    // A request is numbered within its process, which its
+                    // transport names.
+                    let worker = if worker == REQUEST_WORKER {
+                        format!("{REQUEST_WORKER}:{name}")
+                    } else {
+                        worker
+                    };
+                    let identity = Identity {
+                        worker,
+                        test,
+                        retry,
+                        phase: phase.into(),
+                    };
+                    if identity.worker.starts_with(REQUEST_WORKER) {
+                        evidence.requests.push((
+                            identity.clone(),
+                            boundary.at,
+                            line_number,
+                            name.to_owned(),
+                            process_worker.as_deref().unwrap_or("main").to_owned(),
+                        ));
+                    } else {
+                        if identity.phase == "call" {
+                            before_assertion.insert(boundary.starting, Observations::default());
+                        }
+                        let attempt = (
+                            identity.worker.clone(),
+                            identity.test.clone(),
+                            identity.retry,
+                        );
+                        evidence
+                            .phase_starts
+                            .push((name.to_owned(), line_number, attempt.clone()));
+                        evidence
+                            .served_by
+                            .entry(name.to_owned())
+                            .or_default()
+                            .insert(attempt);
+                    }
+                    contexts.insert(boundary.starting, identity);
+                }
+                cursor = next_cursor;
+                *file_cursor = start + cursor;
+                continue;
+            }
+            let record: Record = serde_json::from_slice(payload).map_err(|error| {
+                RubyEvidenceError::InvalidRecord {
+                    file: name.into(),
+                    line: line_number,
+                    reason: error.to_string(),
+                }
+            })?;
+            match record {
+                Record::Process {
+                    v,
+                    run,
+                    pid,
+                    worker,
+                    ruby,
+                    lines,
+                    ..
+                } => {
+                    if lines.as_deref() != Some("exact") {
+                        evidence.first_sighting = true;
+                    }
+                    if v != RUBY_EVIDENCE_VERSION {
+                        return Err(RubyEvidenceError::UnsupportedVersion(v));
+                    }
+                    if run != run_id {
+                        return Err(RubyEvidenceError::RunMismatch {
+                            expected: run_id.into(),
+                            actual: run,
+                        });
+                    }
+                    if pid != *transport_pid {
+                        return Err(invalid("process record does not match the transport owner"));
+                    }
+                    let supported = ruby
+                        .split('.')
+                        .take(2)
+                        .map(|part| part.parse::<u32>().ok())
+                        .collect::<Option<Vec<_>>>()
+                        .is_some_and(|parts| parts.len() == 2 && (parts[0], parts[1]) >= (3, 3));
+                    if !supported {
+                        return Err(RubyEvidenceError::UnsupportedRuby(ruby));
+                    }
+                    evidence.interpreters += 1;
+                    evidence.ruby_versions.insert(ruby);
+                    *started = true;
+                    *process_worker = Some(worker);
+                }
+                Record::Worker { worker } => *process_worker = Some(worker),
+                Record::Lines { mode } => {
+                    if mode != "exact" {
+                        evidence.first_sighting = true;
+                    }
+                }
+                Record::Test {
+                    n,
+                    worker,
+                    test,
+                    retry,
+                } => {
+                    if n != attempts.len() {
+                        return Err(invalid(
+                            "tests must be numbered in the order they are named",
+                        ));
+                    }
+                    if test.trim().is_empty() || worker.trim().is_empty() {
+                        return Err(invalid("phase identity must name a worker and test"));
+                    }
+                    attempts.push((worker, test, retry));
+                }
+                Record::Outcome {
+                    n,
+                    phases,
+                    runner,
+                    file,
+                    tags,
+                    title,
+                } => {
+                    for (phase, outcome, _) in &phases {
+                        if !matches!(phase.as_str(), "setup" | "call" | "teardown") {
+                            return Err(invalid("unknown test outcome phase"));
+                        }
+                        if !matches!(
+                            outcome.as_str(),
+                            "passed" | "failed" | "skipped" | "rerun" | "error"
+                        ) {
+                            return Err(invalid("unknown test outcome"));
+                        }
+                    }
+                    if !matches!(
+                        runner.as_str(),
+                        RSPEC_RUNNER | MINITEST_RUNNER | TEST_UNIT_RUNNER | CUCUMBER_RUNNER
+                    ) {
+                        return Err(invalid("unknown Ruby test runner"));
+                    }
+                    let key = attempts
+                        .get(n)
+                        .cloned()
+                        .ok_or_else(|| invalid("an outcome belongs to no test named before it"))?;
+                    if let Some(previous) = evidence.runners.get(&key)
+                        && previous != &runner
+                    {
+                        return Err(invalid("one attempt was reported by two runners"));
+                    }
+                    evidence.runners.insert(key.clone(), runner);
+                    if let Some(file) = file.filter(|path| !path.is_empty()) {
+                        evidence.test_files.entry(key.clone()).or_insert(file);
+                    }
+                    if let Some(title) = title.filter(|title| !title.is_empty()) {
+                        evidence.test_titles.entry(key.clone()).or_insert(title);
+                    }
+                    tags.into_iter().for_each(|tag| {
+                        let known = evidence.test_tags.entry(key.clone()).or_default();
+                        if !known.contains(&tag) {
+                            known.push(tag);
+                        }
+                    });
+                    let outcomes = evidence.outcomes.entry(key).or_default();
+                    for (phase, outcome, xfail) in phases {
+                        fold_outcome(outcomes, phase, outcome, xfail);
+                    }
+                }
+                Record::Evaluations { ctx, k } => {
+                    let mut seen = Observations::default();
+                    k.iter().try_for_each(|text| {
+                        Stored::read_evaluation(text)
+                            .and_then(|evaluation| reading.proven(&evaluation, evidence))
+                            .map(|noted| noted.add_to(&mut seen))
+                            .ok_or_else(|| invalid("an evaluation cannot be read"))
+                    })?;
+                    note(ctx, seen, evidence, before_assertion)?;
+                }
+                Record::Ids { first, names } => {
+                    if first != interned.len() {
+                        return Err(invalid("id names must continue where the last ones ended"));
+                    }
+                    interned.extend(names);
+                }
+                Record::Hits { ctx, n } => {
+                    let mut seen = Observations::default();
+                    for number in n {
+                        let id = interned
+                            .get(number)
+                            .ok_or_else(|| invalid("hit number has no name"))?;
+                        reading.id(id, evidence).add_to(&mut seen);
+                    }
+                    note(ctx, seen, evidence, before_assertion)?;
+                }
+                Record::Cmps { ctx, n, o } => {
+                    if n.len() != o.len() {
+                        return Err(invalid("value numbers and outcomes differ in length"));
+                    }
+                    let mut outcomes = Vec::new();
+                    for (&number, &bits) in n.iter().zip(&o) {
+                        let id = interned
+                            .get(number)
+                            .ok_or_else(|| invalid("value number has no name"))?;
+                        for (bit, outcome) in [(1, "same"), (2, "differs"), (4, "unknown")] {
+                            if bits & bit != 0 {
+                                outcomes.push((id.clone(), outcome.to_owned()));
+                            }
+                        }
+                    }
+                    if let Some(before) = before_assertion.get_mut(&ctx) {
+                        for (id, outcome) in &outcomes {
+                            before
+                                .values
+                                .entry(id.clone())
+                                .or_default()
+                                .insert(outcome.clone());
+                        }
+                    }
+                    let values = &mut observations(
+                        evidence,
+                        contexts,
+                        process_worker.as_deref(),
+                        ctx,
+                        name,
+                        line_number,
+                    )?
+                    .values;
+                    for (id, outcome) in outcomes {
+                        values.entry(id).or_default().insert(outcome);
+                    }
+                }
+                Record::Limitation {
+                    id,
+                    reason,
+                    file,
+                    obligation,
+                } => evidence.limitations.push(RuntimeLimitation {
+                    id,
+                    reason,
+                    file,
+                    obligation,
+                }),
+                Record::Exit { .. } => *reported = true,
+            }
+            cursor = next_cursor;
+            *file_cursor = start + cursor;
+        }
+        Ok(())
+    }
 }
 
 fn observations<'a>(
@@ -1365,8 +1539,9 @@ pub fn build_ruby_frontend_run(
     generated_at: &str,
     test_exit_code: i32,
     root: &Path,
+    followed: Option<Followed<'_>>,
 ) -> Result<RubyFrontendRun, RubyEvidenceError> {
-    let mut evidence = read_evidence_directory(evidence_directory, run_id, plan)?;
+    let mut evidence = read_evidence_directory(evidence_directory, run_id, plan, followed)?;
     // A server the suite runs in its own process -- Capybara's Puma under a
     // Rails system test -- numbers the requests no test named: each is the
     // suite's test running then in that process, if only one was.
@@ -1412,7 +1587,7 @@ pub fn build_ruby_server_run(
     root: &Path,
     served: &[ServedTest],
 ) -> Result<RubyFrontendRun, RubyEvidenceError> {
-    let mut evidence = read_evidence_directory(evidence_directory, run_id, plan)?;
+    let mut evidence = read_evidence_directory(evidence_directory, run_id, plan, None)?;
     let mut by_attempt = BTreeMap::new();
     // The caller publishes no server run when no browser test reported.
     served.iter().for_each(|test| {
@@ -2230,8 +2405,7 @@ pub(crate) mod tests {
         // A runtime that could not load zlib checksums with FNV-1a, and says
         // so by its version; a record checksummed the other way is refused.
         let fnv = transport_of(false, &[process.clone(), exit.clone()]);
-        let read = |bytes: &[u8]| match read_evidence_file(
-            "main.7.a.mmap",
+        let read = |bytes: &[u8]| match ProcessFile::new("main.7.a.mmap".into()).read_to_end(
             bytes,
             "run-1",
             &mut Reading::new(&RubyProbePlan::default()),
@@ -2310,13 +2484,13 @@ pub(crate) mod tests {
     fn a_record_that_breaks_one_rule_is_refused_for_it() {
         use serde_json::json;
         let process = |ruby: &str, v: u32| json!({"t":"process","v":v,"run":"run-1","pid":7,"worker":"main","ruby":ruby,"executable":"ruby","argv":["x.rb"]});
-        let read = |records: &[serde_json::Value]| match read_evidence_file(
-            "main.7.a.mmap",
-            &transport(records),
-            "run-1",
-            &mut Reading::new(&RubyProbePlan::default()),
-            &mut Evidence::default(),
-        ) {
+        let read = |records: &[serde_json::Value]| match ProcessFile::new("main.7.a.mmap".into())
+            .read_to_end(
+                &transport(records),
+                "run-1",
+                &mut Reading::new(&RubyProbePlan::default()),
+                &mut Evidence::default(),
+            ) {
             Ok(()) => "accepted".to_owned(),
             Err(error) => error.to_string(),
         };
@@ -2503,8 +2677,7 @@ pub(crate) mod tests {
         let valid = transport(&[
             serde_json::json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"4.0.6","executable":"ruby","argv":["x.rb"]}),
         ]);
-        let read = |bytes: &[u8]| match read_evidence_file(
-            "main.7.a.mmap",
+        let read = |bytes: &[u8]| match ProcessFile::new("main.7.a.mmap".into()).read_to_end(
             bytes,
             "run-1",
             &mut Reading::new(&RubyProbePlan::default()),
@@ -2558,7 +2731,7 @@ pub(crate) mod tests {
         let directory = temporary("values");
         let read = |records: &[serde_json::Value]| {
             fs::write(directory.join("main.7.a.mmap"), transport(records)).unwrap();
-            read_evidence_directory(&directory, "run-1", &RubyProbePlan::default())
+            read_evidence_directory(&directory, "run-1", &RubyProbePlan::default(), None)
         };
         let head = [
             json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["x.rb"]}),
@@ -2637,6 +2810,7 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
+            None,
         )
         .unwrap();
         assert!(
@@ -2702,6 +2876,7 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
+            None,
         )
         .unwrap();
         let declared = serde_json::to_string(&run.request.manifest.limitations).unwrap();
@@ -2723,6 +2898,7 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
+            None,
         )
         .unwrap();
         let declared = serde_json::to_string(&run.request.manifest.limitations).unwrap();
@@ -2790,6 +2966,7 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(root),
+            None,
         )
         .unwrap();
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
@@ -2869,6 +3046,7 @@ pub(crate) mod tests {
             "now",
             1,
             Path::new(""),
+            None,
         )
         .unwrap();
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
@@ -2915,6 +3093,7 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
+            None,
         )
         .unwrap();
         fs::remove_dir_all(directory).unwrap();
@@ -2976,6 +3155,7 @@ pub(crate) mod tests {
                 "now",
                 0,
                 Path::new(""),
+                None,
             )
             .unwrap();
             validate_frontend_report_request(&run.declaration, &run.request).unwrap();
@@ -3069,6 +3249,7 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
+            None,
         )
         .unwrap();
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
@@ -3133,6 +3314,7 @@ pub(crate) mod tests {
                 "now",
                 0,
                 Path::new(""),
+                None,
             );
             fs::remove_dir_all(directory).unwrap();
             run
@@ -3203,6 +3385,7 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
+            None,
         )
         .unwrap();
         let test = run
@@ -3230,7 +3413,8 @@ pub(crate) mod tests {
                 "run-1",
                 "now",
                 0,
-                Path::new("")
+                Path::new(""),
+                None
             ),
             Err(RubyEvidenceError::NoInterpreter)
         ));
@@ -3280,6 +3464,7 @@ pub(crate) mod tests {
             directory,
             "run-1",
             &RubyProbePlan::default(),
+            None,
         ) {
             Ok(evidence) => format!("ok {}", evidence.interpreters),
             Err(error) => format!("{error:?}"),
@@ -3367,6 +3552,7 @@ pub(crate) mod tests {
                 "now",
                 0,
                 Path::new(""),
+                None,
             )
             .is_ok();
             fs::remove_dir_all(directory).unwrap();
@@ -3463,6 +3649,7 @@ pub(crate) mod tests {
                 "now",
                 0,
                 Path::new(""),
+                None,
             );
             assert!(
                 matches!(built, Err(RubyEvidenceError::UnknownObligation(ref id)) if id == "rb:unknown"),
@@ -3473,17 +3660,86 @@ pub(crate) mod tests {
         }
     }
 
+    /// A suite's records read as they come are what is read of them after it,
+    /// however much of them had come; and a suite of two processes, one whose
+    /// file is not what it should be, and one that never recorded are left to
+    /// be read after it.
+    #[test]
+    fn a_running_suite_is_followed_to_what_is_read_after_it() {
+        let directory = temporary("followed");
+        let path = directory.join("main.7.a.mmap");
+        let plan = RubyProbePlan::default();
+        let mut records = vec![
+            json!({"t":"process","v":2,"run":"run-1","pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["x.rb"]}),
+            json!({"t":"ids","first":0,"names":["a","b"]}),
+        ];
+        for index in 0..4000 {
+            records.push(json!({"t":"test","n":index,"worker":"main","test":format!("T#test_{index}"),"retry":0}));
+            records.push(json!({"t":"hits","ctx":0,"n":[index % 2]}));
+        }
+        records.push(json!({"t":"exit","at":9}));
+        let all = transport(&records);
+        assert!(all.len() as u64 > FOLLOWED_AT_ONCE);
+        let after = |followed: Option<Followed<'_>>| {
+            read_evidence_directory(&directory, "run-1", &plan, followed)
+                .map(|evidence| format!("{evidence:?}"))
+        };
+        // Follows until `cut` bytes are read, or for a few looks where it is
+        // to read none.
+        let follow = |run: &str| {
+            let (running, ended) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let (directory, plan) = (&directory, &plan);
+                let following = crate::threads::spawn_scoped(scope, move || {
+                    Followed::follow(directory, run, plan, ended)
+                });
+                std::thread::sleep(FOLLOWING * 10);
+                drop(running);
+                following.join().unwrap()
+            })
+        };
+        assert!(follow("run-1").is_none());
+        for cut in [
+            0,
+            40,
+            TRANSPORT_HEADER_SIZE,
+            TRANSPORT_HEADER_SIZE + 30,
+            all.len() / 2,
+            all.len(),
+        ] {
+            let mut written = all[..cut].to_vec();
+            written.resize(all.len(), 0);
+            std::fs::write(&path, &written).unwrap();
+            let followed = follow("run-1").unwrap();
+            assert!(
+                followed.file.cursor <= cut.max(TRANSPORT_HEADER_SIZE),
+                "{cut}"
+            );
+            assert!(cut < all.len() || followed.file.cursor == cut);
+            std::fs::write(&path, &all).unwrap();
+            assert_eq!(after(Some(followed)).unwrap(), after(None).unwrap());
+        }
+        // Another run's records, which the reading after the suite refuses.
+        assert!(follow("run-2").is_none());
+        let first = follow("run-1");
+        let other = directory.join("main.8.a.mmap");
+        std::fs::write(&other, &all).unwrap();
+        assert!(follow("run-1").is_none());
+        assert_eq!(after(first).unwrap(), after(None).unwrap());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn a_transport_without_a_process_record_declares_no_lost_process() {
         let mut evidence = Evidence::default();
-        read_evidence_file(
-            "main.7.a.mmap",
-            &transport(&[serde_json::json!({"t":"exit","at":9})]),
-            "run-1",
-            &mut Reading::new(&RubyProbePlan::default()),
-            &mut evidence,
-        )
-        .unwrap();
+        ProcessFile::new("main.7.a.mmap".into())
+            .read_to_end(
+                &transport(&[serde_json::json!({"t":"exit","at":9})]),
+                "run-1",
+                &mut Reading::new(&RubyProbePlan::default()),
+                &mut evidence,
+            )
+            .unwrap();
         assert_eq!(evidence.interpreters, 0);
         assert!(evidence.limitations.is_empty());
     }
@@ -3524,6 +3780,7 @@ pub(crate) mod tests {
                 "now",
                 0,
                 Path::new(""),
+                None,
             )
             .unwrap();
             fs::remove_dir_all(directory).unwrap();
@@ -3614,6 +3871,7 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
+            None,
         )
         .unwrap();
         fs::remove_dir_all(directory).unwrap();
@@ -3793,6 +4051,7 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
+            None,
         )
         .unwrap();
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
