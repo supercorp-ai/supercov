@@ -61,6 +61,10 @@ const ROUNDS: usize = 40;
 /// in every version that is supported, and GCC since 12.
 const FILLED: &str = "-ftrivial-auto-var-init=pattern";
 
+/// A mutant that writes past an array of a function's own may leave no other
+/// trace. Only a program with the C library can end itself for it.
+const GUARDED: &str = "-fstack-protector-strong";
+
 /// Where a copy is and what it is of.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(crate) struct Place {
@@ -506,6 +510,13 @@ fn in_a_file(arguments: Vec<OsString>, cl: bool, at: &Path) -> Vec<OsString> {
     }
 }
 
+/// Whether an argument says that the program has no such guard, or no C
+/// library to have one from.
+fn is_bare(argument: &OsString) -> bool {
+    let options = ["-ffreestanding", "-fno-stack-protector", "-nostdlib"];
+    options.iter().any(|option| *option == argument)
+}
+
 impl Compile {
     fn command(&self, arguments: impl Iterator<Item = OsString>) -> Command {
         let mut command = Command::new(&self.compiler);
@@ -550,7 +561,9 @@ impl Compile {
         };
         let filled = self.place.mutates && self.major().is_some_and(|major| major >= 12);
         let filled = filled.then_some(&FILLED);
-        let more = quiet.iter().chain(filled).chain(more);
+        let guarded = self.place.mutates && !self.asked.arguments.iter().any(is_bare);
+        let guarded = guarded.then_some(&GUARDED);
+        let more = quiet.iter().chain(filled).chain(guarded).chain(more);
         self.command(kept.chain(more.map(OsString::from)))
             .launch_output()
     }
