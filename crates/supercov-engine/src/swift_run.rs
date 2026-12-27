@@ -100,7 +100,7 @@ fn copied(root: &Path, lock: &ProjectLock, files: &SwiftFiles) -> Result<(), Str
         linked: &[],
         kept: &kept.into_iter().collect::<Vec<_>>(),
     };
-    let (workspace, replaced) = replace_workspace_as_asked(root, lock, &files.outputs, asked)
+    let (workspace, replaced) = replace_workspace_as_asked(root, lock, &[], &files.outputs, asked)
         .map_err(|error| error.to_string())?;
     let Some(replaced) = replaced else {
         return Ok(());

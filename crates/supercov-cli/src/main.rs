@@ -295,6 +295,10 @@ fn share_allocator() {
 }
 
 fn main() -> ExitCode {
+    // A build in a measured copy runs this program as its compiler.
+    if let Some(code) = supercov_engine::cpp_compiler::called_as_a_compiler() {
+        return ExitCode::from(code.clamp(0, 255) as u8);
+    }
     #[cfg(not(windows))]
     share_allocator();
     // The CLI's own fault sites, named before any fault is read.
@@ -2590,7 +2594,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
             ecosystem.language, ecosystem.evidence, ecosystem.language
         );
         eprintln!(
-            "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, and Swift test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
+            "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, C++, and Swift test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
             ecosystem.language
         );
         return ExitCode::from(2);
@@ -2603,7 +2607,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                     ecosystem.language, ecosystem.evidence, ecosystem.language
                 );
                 eprintln!(
-                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, and Swift test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
+                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, C++, and Swift test runs. If you'd like {} support, please open an issue or PR: https://github.com/supercorp-ai/supercov",
                     ecosystem.language
                 );
             }
@@ -2612,7 +2616,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
                     "[supercov] Supercov could not recognize this project's language or test framework: no supported test files or manifests were found, and the command does not launch a runner Supercov knows."
                 );
                 eprintln!(
-                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, and Swift test runs. Alternatively, Supercov may simply not support your test suite yet — if so, please open an issue or PR: https://github.com/supercorp-ai/supercov"
+                    "[supercov] Supercov currently measures JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, C++, and Swift test runs. Alternatively, Supercov may simply not support your test suite yet — if so, please open an issue or PR: https://github.com/supercorp-ai/supercov"
                 );
             }
         }
@@ -2895,6 +2899,41 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
             }
         };
     }
+    if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::Cpp] {
+        let program = std::env::current_exe().and_then(fs::canonicalize);
+        let program = match program {
+            Ok(program) => program,
+            Err(error) => {
+                eprintln!("[supercov] {error}");
+                return ExitCode::from(2);
+            }
+        };
+        let request = supercov_engine::cpp_run::DirectCppRunRequest {
+            root: root.clone(),
+            command,
+            run_id,
+            started_at,
+            program,
+        };
+        let mut diagnostics = supercov_engine::fault::diagnostics();
+        let result = supercov_engine::cpp_run::run_direct_cpp(&request, &mut diagnostics);
+        finish_trash_sweep(&root);
+        return match result {
+            Ok(result) => {
+                published(&result.run_directory);
+                eprintln!(
+                    "[supercov] C and C++ coverage: {} test(s) across {} source file(s)",
+                    result.tests, result.source_files
+                );
+                print_run_timings(&result.metadata, command_ms());
+                process_exit_code(result.exit_code)
+            }
+            Err(error) => {
+                eprintln!("[supercov] {error}");
+                could_not_measure(&error)
+            }
+        };
+    }
     if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::Php] {
         let request = supercov_engine::php_run::DirectPhpRunRequest {
             root: root.clone(),
@@ -3154,6 +3193,7 @@ enum Frontend {
     Go,
     Jvm,
     CSharp,
+    Cpp,
     Swift,
     Php,
     Dart,
@@ -3176,6 +3216,7 @@ fn frontend_of(instrumenter_version: &str) -> Frontend {
         ("supercov-python-", Frontend::Python),
         ("supercov-go-", Frontend::Go),
         ("supercov-jvm-", Frontend::Jvm),
+        ("supercov-cpp-", Frontend::Cpp),
         ("supercov-php-", Frontend::Php),
         ("supercov-csharp-", Frontend::CSharp),
         ("supercov-dart-", Frontend::Dart),
@@ -3249,6 +3290,7 @@ fn current_integrity_for_run(
         }
         Frontend::Go => supercov_engine::go_run::current_go_integrity(root, command, roots).ok(),
         Frontend::Jvm => supercov_engine::jvm_run::current_jvm_integrity(root, command, roots).ok(),
+        Frontend::Cpp => supercov_engine::cpp_run::current_cpp_integrity(root, command, roots).ok(),
         Frontend::Php => supercov_engine::php_run::current_php_integrity(root, command, roots).ok(),
         Frontend::CSharp => {
             supercov_engine::csharp_run::current_csharp_integrity(root, command, roots).ok()
@@ -4159,7 +4201,7 @@ fn has_mutants(output: &PublicQueryOutput) -> bool {
         return false;
     };
     let scope = summary.source_scope.as_ref();
-    scope.is_none_or(|scope| !matches!(scope.language.as_str(), "csharp" | "swift"))
+    scope.is_none_or(|scope| !matches!(scope.language.as_str(), "cpp" | "csharp" | "swift"))
 }
 
 /// Whether `mutants --stryker` found a mutant this run says no test infects
@@ -4752,6 +4794,7 @@ mod tests {
             ("supercov-python-python-owned-v1", Frontend::Python),
             ("supercov-go-go-owned-v1", Frontend::Go),
             ("supercov-jvm-jvm-owned-v1", Frontend::Jvm),
+            ("supercov-cpp-cpp-owned-v1", Frontend::Cpp),
             ("supercov-php-php-owned-v1", Frontend::Php),
             ("supercov-csharp-csharp-owned-v1", Frontend::CSharp),
             ("supercov-dart-dart-owned-v1", Frontend::Dart),

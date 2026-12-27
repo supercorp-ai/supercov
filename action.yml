@@ -1,5 +1,5 @@
 name: Supercov Coverage Report
-description: 'Comment on PRs with changed lines no test ran. For Jest, Vitest, pytest, Go, Rust, JVM, Ruby, PHP, C#, Flutter, Swift.'
+description: 'Comment on pull requests with changed lines no test ran. Any command: Jest, Vitest, pytest, Go, Rust, JVM, Ruby, PHP, C#, Flutter, C++, Swift.'
 author: Supercorp
 branding:
   icon: check-circle
