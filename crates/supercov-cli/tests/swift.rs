@@ -677,10 +677,12 @@ fn a_package_that_cannot_be_readied_is_built_as_it_is() {
         .args(["-frontend", "-print-static-build-config"])
         .output()
         .unwrap();
-    let manifest = if lists.status.success() { 2 } else { 4 };
+    let lists = lists.status.success();
+    let source = if lists { 2 } else { 4 };
     for fault in [
         "fs.read#swift-build.bytes",
-        &format!("fs.read#swift-build.bytes@{manifest}"),
+        &format!("fs.read#swift-build.bytes@{source}"),
+        &format!("fs.read#swift-build.bytes@{}", source + 2),
         "fs.read#swift-build.rewritten",
         "fs.create_dir_all#swift-build.write",
         "fs.create_dir_all#swift-build.write@2",
@@ -708,7 +710,26 @@ fn a_package_that_cannot_be_readied_is_built_as_it_is() {
         // What was rewritten and put back is not the command's.
         assert!(!said.contains("back to the project"), "{fault}: {said}");
     }
+    // The rewriter is there from the runs before, unless it was cleared.
+    let caches = std::fs::read_dir(project.root.join(".supercov/cache/swift")).unwrap();
+    let kept = caches.flat_map(|cache| std::fs::read_dir(cache.unwrap().path()).unwrap());
+    let kept = kept.map(|entry| entry.unwrap().path());
+    kept.filter(|path| path.join("rewriter").is_file())
+        .for_each(|path| std::fs::remove_dir_all(path).unwrap());
+    let said = run("spawn#swift-tools.run@5");
+    let why = "Supercov's part cannot be built with this Swift (";
+    // One that lists nothing is asked for each thing before that.
+    assert!(!lists || said.contains(why), "{said}");
     project.supercov(&CHECKS).succeeds();
+    // A package that a command changed is described anew by the next one, and
+    // from its manifest as the project has it.
+    let fault = "fs.create_dir_all#swift-build.write";
+    let twice = format!(
+        "swift run checks && touch Sources/Shop/New.swift && SUPERCOV_TEST_FAULT={fault} swift run checks"
+    );
+    let said = all(&project.supercov(&["--", "sh", "-c", &twice]));
+    assert!(fired_at(&said, "swift-build.write"), "{said}");
+    contains_all(&said, &["/Package.swift: injected fault"]);
     // A build that fails at no place in the source is not a probe's doing.
     project.write(
         "Sources/Shop/Gone.swift",
