@@ -125,6 +125,11 @@ fn supercov_test_finds_the_tests_of_a_build() {
     is("out/debug, out/release");
     project.write("build/CMakeCache.txt", "");
     is("ctest --test-dir build");
+    let several = "CMAKE_CONFIGURATION_TYPES:STRING=Release;Debug\n";
+    project.write("build/CMakeCache.txt", several);
+    is("ctest --test-dir build -C Debug");
+    project.edit("build/CMakeCache.txt", ";Debug", "");
+    is("ctest --test-dir build -C Release");
 }
 
 /// Two runs become one of what either reached, which is up to date for as

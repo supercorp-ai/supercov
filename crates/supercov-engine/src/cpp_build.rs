@@ -36,6 +36,19 @@ fn cache(text: &str) -> Vec<Entry> {
         .collect()
 }
 
+/// The configuration to test of a build that has several, as those of Visual
+/// Studio and Xcode do: the one `cmake --build` makes unasked, if it is there.
+pub(crate) fn one_of_several(cache: &str) -> Option<&str> {
+    let line = cache.lines().find_map(|line| {
+        let rest = line.strip_prefix("CMAKE_CONFIGURATION_TYPES:")?;
+        Some(rest.split_once('=')?.1)
+    });
+    let named = line?.split(';').filter(|name| !name.is_empty());
+    let named = named.collect::<Vec<_>>();
+    let usual = named.iter().find(|name| **name == "Debug");
+    usual.or(named.first()).copied()
+}
+
 /// What the user's command does, by its words and those of the scripts it
 /// runs.
 #[derive(Debug, Clone, Default)]
