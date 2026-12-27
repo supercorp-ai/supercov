@@ -320,17 +320,16 @@ fn walk(
     root: &Path,
     directory: &Path,
     ant: Option<&AntLayout>,
+    jvm_only: bool,
     files: &mut JvmFiles,
 ) -> Result<(), String> {
-    let jvm_only = targets_only_the_jvm(root);
     // fault-site: jvm-project.walk
     let entries = crate::fault_fs::read_dir(directory)
         .map_err(|error| format!("could not read {}: {error}", directory.display()))?;
-    let mut sorted = entries
+    let entries = entries
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("could not read {}: {error}", directory.display()))?;
-    sorted.sort_by_key(std::fs::DirEntry::path);
-    for entry in sorted {
+    for entry in entries {
         let path = entry.path();
         let relative = path
             .strip_prefix(root)
@@ -352,7 +351,7 @@ fn walk(
                     .push((relative, "build output or tooling directory"));
                 continue;
             }
-            walk(root, &path, ant, files)?;
+            walk(root, &path, ant, jvm_only, files)?;
             continue;
         }
         if !file_type.is_file() {
@@ -397,7 +396,8 @@ fn walk(
 pub fn discover_jvm_files(root: &Path) -> Result<JvmFiles, String> {
     let mut files = JvmFiles::default();
     let ant = (detect_build(root) == JvmBuild::Ant).then(|| AntLayout::of(root));
-    walk(root, root, ant.as_ref(), &mut files)?;
+    let jvm_only = targets_only_the_jvm(root);
+    walk(root, root, ant.as_ref(), jvm_only, &mut files)?;
     files.sources.sort();
     files.tests.sort();
     files.dependency_files.sort();
