@@ -12000,6 +12000,75 @@ fn a_package_that_its_tests_load_through_others_is_the_same_one_everywhere() {
     assert!(!said.contains(".supercov/workspaces"), "{said}");
 }
 
+/// The links to what is installed stay from one run to the next: of a
+/// thousand packages they took longer to make than a small package's tests.
+/// Each run has them as the checkout has them now, after one that was killed
+/// too.
+#[cfg(unix)]
+#[test]
+fn the_links_to_what_is_installed_are_kept_and_right_in_every_run() {
+    use std::os::unix::fs::MetadataExt;
+    let (repository, project) = money_and_its_users("kept-links");
+    let other = "node_modules/.pnpm/other@1.0.0";
+    for (file, contents) in [
+        (
+            &*format!("{other}/node_modules/other/package.json"),
+            r#"{ "name": "other", "type": "module", "exports": "./index.js" }"#,
+        ),
+        (&format!("{other}/node_modules/other/index.js"), ""),
+        (
+            "packages/money/test/other.test.js",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\nimport 'other';\ntest('nothing is left', () => {\n  for (const left of ['../../left', '../../../node_modules/.cache']) {\n    assert(!existsSync(new URL(left, import.meta.url)), left);\n  }\n});\n",
+        ),
+        (
+            "packages/money/stay.mjs",
+            "import { mkdirSync, writeFileSync } from 'node:fs';\nfor (const left of ['../left', '../../node_modules/.cache']) {\n  mkdirSync(new URL(left, import.meta.url));\n}\nconst started = process.ppid;\nwriteFileSync(process.env.READY, '');\nsetInterval(() => started === process.ppid || process.exit(), 20);\n",
+        ),
+    ] {
+        repository.write(file, contents);
+    }
+    let link = project.root.join("node_modules/other");
+    let to = format!("../../../{other}/node_modules/other");
+    std::os::unix::fs::symlink(to, &link).unwrap();
+    repository.commit("other");
+    let copy = std::path::Path::new(".supercov/workspaces/workspace")
+        .join(repository.root.file_name().unwrap());
+    for (place, stay) in [
+        (&project, "stay.mjs"),
+        (&repository, "packages/money/stay.mjs"),
+    ] {
+        let made = || {
+            let link = place.root.join(&copy).join(other);
+            let there = std::fs::symlink_metadata(link).unwrap();
+            assert!(there.is_symlink());
+            (there.ino(), there.ctime(), there.ctime_nsec())
+        };
+        place.supercov(&["--", "npm", "test"]).succeeds();
+        let first = made();
+        place.supercov(&["--", "npm", "test"]).succeeds();
+        assert_eq!(made(), first);
+        let ready = place.root.join(".supercov/ready");
+        let mut killed = place.supercov_command(&["--", "node", stay]);
+        let mut killed = killed.env("READY", &ready).spawn().unwrap();
+        while !ready.exists() {
+            assert!(killed.try_wait().unwrap().is_none(), "it stays");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        killed.kill().unwrap();
+        killed.wait().unwrap();
+        place.supercov(&["--", "npm", "test"]).succeeds();
+        assert_eq!(made(), first);
+    }
+    // One that is no longer installed is not found.
+    std::fs::remove_file(link).unwrap();
+    std::fs::remove_dir_all(repository.root.join(other)).unwrap();
+    for place in [&project, &repository] {
+        let ran = place.supercov(&["--", "npm", "test"]);
+        assert_eq!(ran.code(), 1, "{}", ran.stderr());
+        contains_all(&ran.stdout(), &["Cannot find package 'other'"]);
+    }
+}
+
 /// A package entered by its build is the copy's for those that use it where
 /// the command makes that build. Where it does not, they have the one the
 /// checkout has.
