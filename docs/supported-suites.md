@@ -1060,6 +1060,16 @@ They are left as they are, and the run names each: whether a `try` completed
 in a function that returns by reference, an arrow function that does (`fn&`),
 and a `?->` inside a string.
 
+Measuring costs less than PHPUnit's own line coverage does, on suites that
+take a second or two (4 CPUs, PHP 8.5, medians of five, 2026-12-27; how many
+times as long as the plain suite each takes):
+
+| Project | PHPUnit with PCOV | PHPUnit with Xdebug | Supercov |
+| --- | ---: | ---: | ---: |
+| guzzle/psr7 | 3.2x | 8.3x | 1.6x |
+| nikic/PHP-Parser | 7.8x | | 1.8x |
+| laravel/pennant | 1.9x | | 1.1x |
+
 Composer's scripts are followed, so `composer test` works as it does for you.
 Static analysers and formatters in the same script (PHPStan, Psalm, Rector,
 PHP-CS-Fixer, Pint and others in `vendor/bin`) read and fix the project's own
